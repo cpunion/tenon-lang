@@ -25,14 +25,13 @@ pub record LayoutBox {
     extra Text
 }
 
-pure fn clamp_nonneg_f(v FiniteFloat) NonNegFloat {
-    if v < 0.0 { 0.0 } else { v }
+pure fn clamp_nonneg_f(v Float) NonNegFloat {
+    if is_finite(v) && v >= 0.0 { v } else { 0.0 }
 }
 
 pure fn safe_div_pos(num NonNegFloat, denom Int) NonNegFloat {
     let d = if denom <= 0 { 1.0 } else { int_to_float(denom) }
-    let r = num / d
-    if r < 0.0 { 0.0 } else { r }
+    clamp_nonneg_f(num / d)
 }
 
 pure fn intrinsic_height(node VNode) NonNegFloat {
@@ -111,10 +110,10 @@ pure fn layout_vnode_rec(
                 })
                 let pad NonNegFloat = 16.0
                 let gap NonNegFloat = 12.0
-                let inner_x = x + pad
-                var cur_y = y + pad
+                let inner_x = clamp_nonneg_f(x + pad)
+                var cur_y = clamp_nonneg_f(y + pad)
                 let inner_w = clamp_nonneg_f(w - pad * 2.0)
-                let max_y = y + h - pad
+                let max_y = clamp_nonneg_f(y + h - pad)
                 var i = 0
                 while i < len(el.children) {
                     let ch = el.children[i]
@@ -123,7 +122,7 @@ pure fn layout_vnode_rec(
                     let child_h = if ih < rem { ih } else { rem }
                     if child_h > 0.0 {
                         layout_vnode_rec(ch, inner_x, cur_y, inner_w, child_h, depth - 1, out)
-                        cur_y = cur_y + child_h + gap
+                        cur_y = clamp_nonneg_f(cur_y + child_h + gap)
                     }
                     i += 1
                 }
@@ -138,7 +137,7 @@ pure fn layout_vnode_rec(
                 let col_w = safe_div_pos(avail_w, n)
                 var i = 0
                 while i < n {
-                    let cx = x + int_to_float(i) * (col_w + gap)
+                    let cx = clamp_nonneg_f(x + int_to_float(i) * (col_w + gap))
                     layout_vnode_rec(el.children[i], cx, y, col_w, h, depth - 1, out)
                     i += 1
                 }
@@ -194,7 +193,7 @@ pure fn layout_vnode_rec(
                 // Default vertical column container
                 let gap NonNegFloat = 8.0
                 var cur_y = y
-                let max_y = y + h
+                let max_y = clamp_nonneg_f(y + h)
                 var i = 0
                 while i < len(el.children) {
                     let ch = el.children[i]
@@ -203,7 +202,7 @@ pure fn layout_vnode_rec(
                     let child_h = if ih < rem { ih } else { rem }
                     if child_h > 0.0 {
                         layout_vnode_rec(ch, x, cur_y, w, child_h, depth - 1, out)
-                        cur_y = cur_y + child_h + gap
+                        cur_y = clamp_nonneg_f(cur_y + child_h + gap)
                     }
                     i += 1
                 }

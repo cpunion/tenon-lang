@@ -2268,7 +2268,7 @@ pub record BadGpuStruct {
 pub type FiniteFloat = Float where is_finite(self)
 pub type NonNegFloat = Float where is_finite(self) && self >= 0.0
 
-pub pure fn flex_share(total NonNegFloat, n FiniteFloat where self > 0.0) FiniteFloat {
+pub pure fn flex_share(total NonNegFloat, n FiniteFloat where self >= 1.0) FiniteFloat {
     let half = total * 0.5
     half / n
 }
@@ -3120,6 +3120,140 @@ pub fn check_zero32() Bool
             rep_bp.ok,
             "expected Bool-returning float pure fns called with 0.0 to pass: {:?}",
             rep_bp.diagnostics
+        );
+    }
+
+    #[test]
+    fn round8_float_l0_and_cast_soundness() {
+        // 1. P1-1: L0 must NEVER treat `Fin * Fin` as finite (overflows at `1e308 * 1e308 = +Inf`)!
+        let fin_mul = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn prod(x Fin, y Fin) Fin {
+    x * y
+}
+"#;
+        let rep1 = check_program(&parse(fin_mul).unwrap());
+        assert!(
+            !rep1.ok && rep1.diagnostics.iter().any(|d| d.code == "E0410" || d.code == "E0411"),
+            "expected Fin * Fin -> Fin to fail (overflows to Inf), got: {:?}",
+            rep1.diagnostics
+        );
+
+        // 2. P1-2: Negating `!(x < 0.0)` must NOT drop the `NaN` branch!
+        let nan_else_bad = r#"
+pub type NonNeg = Float where self >= 0.0
+
+pub fn bad_clamp(x Float) NonNeg {
+    if x < 0.0 { 0.0 } else { x }
+}
+
+pub fn bad_clamp_ensures(x Float) Float
+    ensures result >= 0.0
+{
+    if x < 0.0 { 0.0 } else { x }
+}
+"#;
+        let rep2 = check_program(&parse(nan_else_bad).unwrap());
+        assert!(
+            !rep2.ok && rep2.diagnostics.len() >= 2,
+            "expected unconstrained `if x < 0.0 {{ 0.0 }} else {{ x }}` to fail for NaN, got: {:?}",
+            rep2.diagnostics
+        );
+
+        let finite_else_ok = r#"
+pub type Fin = Float where is_finite(self)
+pub type NonNeg = Float where is_finite(self) && self >= 0.0
+
+pub fn ok_clamp(x Fin) NonNeg {
+    if x < 0.0 { 0.0 } else { x }
+}
+"#;
+        let rep2_ok = check_program(&parse(finite_else_ok).unwrap());
+        assert!(
+            rep2_ok.ok,
+            "expected finite `if x < 0.0 {{ 0.0 }} else {{ x }}` to pass: {:?}",
+            rep2_ok.diagnostics
+        );
+
+        // 3. P1-3: Block-local `let x = y` inside `if` must NOT inherit outer `x`'s finiteness!
+        let shadow_bad = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn bad_shadow(x Fin, y Float) Fin {
+    if true {
+        let x = y
+        x
+    } else {
+        1.0
+    }
+}
+"#;
+        let rep3 = check_program(&parse(shadow_bad).unwrap());
+        assert!(
+            !rep3.ok && rep3.diagnostics.iter().any(|d| d.code == "E0410" || d.code == "E0411"),
+            "expected shadowed `let x = y; x` to fail Fin check when y may be NaN, got: {:?}",
+            rep3.diagnostics
+        );
+
+        // 4. P1-4: L0 interval must respect `as Float32` rounding (`16777217.0 as Float32 == 16777216.0`)!
+        let f32_round_bad = r#"
+pub fn bad_f32_round(x Float) Float
+    requires x == 16777217.0
+    ensures result == 16777217.0
+{
+    (x as Float32) as Float
+}
+"#;
+        let rep4_bad = check_program(&parse(f32_round_bad).unwrap());
+        assert!(
+            !rep4_bad.ok && rep4_bad.diagnostics.iter().any(|d| d.code == "V1004"),
+            "expected `(16777217.0 as Float32) as Float == 16777217.0` to fail V1004, got: {:?}",
+            rep4_bad.diagnostics
+        );
+
+        let f32_round_ok = r#"
+pub fn ok_f32_round(x Float) Float
+    requires x == 16777217.0
+    ensures result == 16777216.0
+{
+    (x as Float32) as Float
+}
+"#;
+        let rep4_ok = check_program(&parse(f32_round_ok).unwrap());
+        assert!(
+            rep4_ok.ok,
+            "expected `(16777217.0 as Float32) as Float == 16777216.0` to pass: {:?}",
+            rep4_ok.diagnostics
+        );
+
+        // 5. P1-5: Outer `as Float32` must NOT narrow inner Float64 subtraction prematurely!
+        let f32_sub_bad = r#"
+pub fn bad_sub_f32() Float32
+    ensures result == (0.0 as Float32)
+{
+    (16777217.0 - 16777216.0) as Float32
+}
+"#;
+        let rep5_bad = check_program(&parse(f32_sub_bad).unwrap());
+        assert!(
+            !rep5_bad.ok && rep5_bad.diagnostics.iter().any(|d| d.code == "V1004"),
+            "expected `(16777217.0 - 16777216.0) as Float32 == 0.0` to fail V1004, got: {:?}",
+            rep5_bad.diagnostics
+        );
+
+        let f32_sub_ok = r#"
+pub fn ok_sub_f32() Float32
+    ensures result == (1.0 as Float32)
+{
+    (16777217.0 - 16777216.0) as Float32
+}
+"#;
+        let rep5_ok = check_program(&parse(f32_sub_ok).unwrap());
+        assert!(
+            rep5_ok.ok,
+            "expected `(16777217.0 - 16777216.0) as Float32 == 1.0` to pass: {:?}",
+            rep5_ok.diagnostics
         );
     }
 }

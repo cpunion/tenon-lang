@@ -420,6 +420,18 @@ impl JitProgram {
             .map_err(|e| e.to_string())?;
 
         let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        // On AArch64 (especially macOS ARM64 with ASLR/libmalloc zones), `SystemMemoryProvider`
+        // allocates each JIT function via a separate `alloc::alloc`, which can place two colocated
+        // `Linkage::Export` functions > 128 MiB apart and trip Cranelift's `Reloc::Arm64Call`
+        // distance assertion. Reserve a single contiguous arena (< 128 MiB) so every intra-module
+        // `BL` relocation is mathematically guaranteed in range!
+        #[cfg(target_os = "windows")]
+        let arena_bytes: usize = 16 * 1024 * 1024;
+        #[cfg(not(target_os = "windows"))]
+        let arena_bytes: usize = 64 * 1024 * 1024;
+        if let Ok(arena) = cranelift_jit::ArenaMemoryProvider::new_with_size(arena_bytes) {
+            jit_builder.memory_provider(Box::new(arena));
+        }
         jit_builder.symbol("tenon_rt_assert_fail", tenon_rt_assert_fail as *const u8);
         jit_builder.symbol("tenon_rt_print_int", tenon_rt_print_int as *const u8);
         jit_builder.symbol("tenon_rc_alloc", tenon_rc_alloc as *const u8);
@@ -6387,5 +6399,35 @@ pub fn fuzz_case_{idx}() Int {{
                 ws
             );
         }
+    }
+
+    #[test]
+    fn jit_arena_keeps_all_colocated_functions_within_arm64_bl_range() {
+        // Build a program with 64 functions calling each other to verify `ArenaMemoryProvider`
+        // keeps every `Linkage::Export` symbol within a single contiguous < 64 MiB arena
+        // (strictly inside AArch64's ±128 MiB `Reloc::Arm64Call` BL limit).
+        let mut src = String::new();
+        src.push_str("pub fn f0(x Int) Int { x + 1 }\n");
+        for i in 1..64 {
+            src.push_str(&format!("pub fn f{}(x Int) Int {{ f{}(x) + 1 }}\n", i, i - 1));
+        }
+        src.push_str("pub fn main() Int { f63(0) }\n");
+        let prog = tenon_syntax::parse(&src).unwrap();
+        let jit = JitProgram::compile(&prog).expect("JIT compile must succeed");
+        let mut min_addr = usize::MAX;
+        let mut max_addr = 0usize;
+        for name in &jit.compiled_fns {
+            let fid = *jit.func_ids.get(name).unwrap();
+            let addr = jit.module.get_finalized_function(fid) as usize;
+            min_addr = min_addr.min(addr);
+            max_addr = max_addr.max(addr);
+        }
+        let span = max_addr - min_addr;
+        assert!(
+            span < 64 * 1024 * 1024,
+            "expected all JIT functions within 64 MiB contiguous arena (< 128 MiB Arm64Call limit), got span={} bytes",
+            span
+        );
+        assert_eq!(jit.call_0("main").unwrap(), 64);
     }
 }

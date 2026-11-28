@@ -107,7 +107,7 @@ fn run_cuda_config(
     match model.destroy() {
         None => {}
         Some(rem) => {
-            match rem.destroy() {
+            match rem.retry_destroy() {
                 None => {}
                 Some(still_live) => {
                     let leaked_h = still_live.into_raw_handle()

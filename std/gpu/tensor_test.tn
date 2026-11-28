@@ -3,7 +3,7 @@
 import "std/core/types.tn"
 import "std/gpu/tensor.tn"
 
-pure fn safe_flex_ratio(w NonNegFloat, count FiniteFloat where self > 0.0) FiniteFloat {
+pure fn safe_flex_ratio(w NonNegFloat, count FiniteFloat where self >= 1.0) FiniteFloat {
     w / count
 }
 

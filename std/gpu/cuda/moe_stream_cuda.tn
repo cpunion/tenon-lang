@@ -219,10 +219,35 @@ impl CudaStreamingMoeModel {
     }
 
     /// Consumes the `@linear` model handle and releases all CUDA/GDS resources.
-    /// Returns `None` on complete release, or `Some(self)` if `tn_cumoe_free` reported a GDS
-    /// `cuFileBufDeregister` failure so the caller retains the linear handle and MUST retry or
-    /// explicitly handle the failure (statically enforced by `@linear`).
-    pub fn destroy(self) Option[CudaStreamingMoeModel] {
+    /// Returns `None` on complete release, or `Some(PendingCudaModelDestroy)` if `tn_cumoe_free`
+    /// reported a GDS `cuFileBufDeregister` failure. The returned teardown-only handle does NOT
+    /// expose `is_valid()`, `step()`, or any inference methods — callers can ONLY retry cleanup
+    /// via `retry_destroy()` or explicitly unwrap via `into_raw_handle()`.
+    pub fn destroy(self) Option[PendingCudaModelDestroy] {
+        if self.handle <= 0 {
+            return None
+        }
+        let ok = unsafe { tn_cumoe_free(self.handle) != 0 }
+        if ok {
+            None
+        } else {
+            Some(PendingCudaModelDestroy { handle = self.handle })
+        }
+    }
+}
+
+/// `@linear` Teardown-only handle returned when `CudaStreamingMoeModel.destroy()` fails
+/// (e.g. transient Linux GPUDirect Storage `cuFileBufDeregister` error).
+/// Statically prevents calling inference/query methods on a half-torn-down model.
+@linear
+pub record PendingCudaModelDestroy {
+    handle Int
+}
+
+impl PendingCudaModelDestroy {
+    /// Retries `tn_cumoe_free` until GDS buffer deregistration and full release succeed.
+    /// Returns `None` on complete release, or `Some(self)` to allow another retry.
+    pub fn retry_destroy(self) Option[PendingCudaModelDestroy] {
         if self.handle <= 0 {
             return None
         }
@@ -234,7 +259,7 @@ impl CudaStreamingMoeModel {
         }
     }
 
-    /// Explicitly consumes the `@linear` handle and returns its raw C handle ID
+    /// Explicitly consumes the `@linear` teardown handle and returns its raw C handle ID
     /// (escape hatch for reporting/exiting only after bounded destroy retries are exhausted).
     pub fn into_raw_handle(self) Int {
         self.handle

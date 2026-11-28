@@ -186,7 +186,7 @@ fn disk_cache_path() -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v2.json"))
+    Some(cwd.join(".tenon-cache").join("vc_cache_v3.json"))
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
@@ -214,7 +214,7 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
         return;
     }
     if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v2.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!("vc_cache_v3.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -2273,21 +2273,35 @@ pub fn encode_expr_with_float_env_and_params(
         },
         ExprKind::Cast { expr: inner, ty } => {
             let ty_name = ty.display_name();
-            let target_hint = match ty_name.as_str() {
-                "Float32" if default_fp.is_some_and(|s| s.is_fp()) => Some(SmtSort::Float32),
-                "Float" | "Float64" if default_fp.is_some_and(|s| s.is_fp()) => {
+            // NEVER propagate a narrowing destination precision (e.g. `as Float32`) down into
+            // compound inner arithmetic expressions! `(16777217.0 - 16777216.0) as Float32`
+            // evaluates the subtraction in Float64 (= 1.0) first and ONLY THEN narrows to Float32.
+            let inner_hint = match &inner.kind {
+                ExprKind::Float(_) if ty_name == "Float32" && default_fp.is_some_and(|s| s.is_fp()) => {
+                    Some(SmtSort::Float32)
+                }
+                ExprKind::Float(_)
+                    if matches!(ty_name.as_str(), "Float" | "Float64")
+                        && default_fp.is_some_and(|s| s.is_fp()) =>
+                {
                     Some(SmtSort::Float64)
                 }
-                _ => default_fp,
+                _ => {
+                    if default_fp.is_some_and(|s| s.is_fp()) {
+                        Some(SmtSort::Float64)
+                    } else {
+                        default_fp
+                    }
+                }
             };
-            let inner_sort = expr_float_sort(inner, subst, float_vars, float_fns, target_hint);
+            let inner_sort = expr_float_sort(inner, subst, float_vars, float_fns, inner_hint);
             let s = encode_expr_with_float_env_and_params(
                 inner,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
-                target_hint,
+                inner_hint,
             )?;
             match ty_name.as_str() {
                 "Float" | "Float64" => {

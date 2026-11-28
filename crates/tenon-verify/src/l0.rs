@@ -422,7 +422,43 @@ impl L0Env {
         }
     }
 
+    /// Simulates block statements (`let` shadowing) in a cloned `L0Env`, clearing any outer
+    /// variable facts shadowed by inner `let` bindings so inner `{ let x = y; x }` can NEVER
+    /// inherit outer `x`'s finiteness, float interval, or integer interval!
+    /// Returns `None` if the block contains assignments, control flow, or other side effects.
+    fn eval_block_env(&self, blk: &Block, self_var: Option<&str>) -> Option<L0Env> {
+        if blk.stmts.is_empty() {
+            return Some(self.clone());
+        }
+        let mut benv = self.clone();
+        for stmt in &blk.stmts {
+            match stmt {
+                Stmt::Let { name, value, .. } => {
+                    let f_fin = benv.eval_is_finite(value, self_var);
+                    let f_iv = benv.eval_abs_float(value, self_var);
+                    let i_abs = benv.eval_abs_int(value, self_var);
+                    benv.finite_floats.remove(name);
+                    benv.floats.remove(name);
+                    benv.nonzero_floats.remove(name);
+                    benv.ints.remove(name);
+                    benv.bools.remove(name);
+                    if f_fin {
+                        benv.finite_floats.insert(name.clone());
+                    }
+                    if let Some((lo, hi)) = f_iv {
+                        benv.floats.insert(name.clone(), (lo, hi));
+                    }
+                    benv.ints.insert(name.clone(), i_abs);
+                }
+                _ => return None,
+            }
+        }
+        Some(benv)
+    }
+
     /// Static NaN/Inf-freedom evaluator for `is_finite(expr)` (Flexbox layout & GPU uniforms).
+    /// Strictly sound for IEEE-754: NEVER assumes finite op finite is finite without proving
+    /// overflow-freedom (via bounded finite interval or exact magnitude-preserving identities).
     pub fn eval_is_finite(&self, expr: &Expr, self_var: Option<&str>) -> bool {
         match &expr.kind {
             ExprKind::Float(x) => x.is_finite(),
@@ -438,25 +474,52 @@ impl L0Env {
                 }
                 false
             }
-            ExprKind::Cast { expr: inner, .. } => self.eval_is_finite(inner, self_var),
-            ExprKind::Unary { op: UnOp::Neg, expr: inner } => self.eval_is_finite(inner, self_var),
-            ExprKind::Binary { op, left, right } => match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                    self.eval_is_finite(left, self_var) && self.eval_is_finite(right, self_var)
-                }
-                BinOp::Div => {
-                    let denom_nz = self
-                        .eval_abs_float(right, self_var)
-                        .is_some_and(|(r0, r1)| r0 > 0.0 || r1 < 0.0)
-                        || expr_var_name(right, self_var)
-                            .is_some_and(|rv| self.nonzero_floats.contains(&rv))
-                        || self.eval_abs_int(right, self_var).non_zero;
-                    self.eval_is_finite(left, self_var)
-                        && self.eval_is_finite(right, self_var)
-                        && denom_nz
-                }
+            ExprKind::Cast { expr: inner, ty } => match ty.display_name().as_str() {
+                "Float" | "Float64" => self.eval_is_finite(inner, self_var),
+                "Float32" => self
+                    .eval_abs_float(expr, self_var)
+                    .is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite()),
                 _ => false,
             },
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => self.eval_is_finite(inner, self_var),
+            ExprKind::Binary { op, left, right } => {
+                // 1. Bounded finite interval proof (exact in IEEE-754 f64 monotonic interval arithmetic).
+                if let Some((lo, hi)) = self.eval_abs_float(expr, self_var) {
+                    if lo.is_finite() && hi.is_finite() {
+                        return true;
+                    }
+                }
+                // 2. Overflow-impossible IEEE-754 algebraic identities when both operands are finite:
+                //    - Same-sign subtraction: `a >= 0, b >= 0` or `a <= 0, b <= 0` => `|a - b| <= max(|a|, |b|) <= MAX`
+                //    - Opposite-sign addition: `a >= 0, b <= 0` or `a <= 0, b >= 0` => `|a + b| <= max(|a|, |b|) <= MAX`
+                //    - Contracting multiply: `|a| <= 1.0` or `|b| <= 1.0` => `|a * b| <= max(|a|, |b|) <= MAX`
+                //    - Contracting divide: `|b| >= 1.0` => `|a / b| <= |a| <= MAX` (and `b != 0`)
+                if !self.eval_is_finite(left, self_var) || !self.eval_is_finite(right, self_var) {
+                    return false;
+                }
+                let lv = self.eval_abs_float(left, self_var);
+                let rv = self.eval_abs_float(right, self_var);
+                match op {
+                    BinOp::Sub => match (lv, rv) {
+                        (Some((l0, l1)), Some((r0, r1))) => {
+                            (l0 >= 0.0 && r0 >= 0.0) || (l1 <= 0.0 && r1 <= 0.0)
+                        }
+                        _ => false,
+                    },
+                    BinOp::Add => match (lv, rv) {
+                        (Some((l0, l1)), Some((r0, r1))) => {
+                            (l0 >= 0.0 && r1 <= 0.0) || (l1 <= 0.0 && r0 >= 0.0)
+                        }
+                        _ => false,
+                    },
+                    BinOp::Mul => {
+                        lv.is_some_and(|(l0, l1)| l0 >= -1.0 && l1 <= 1.0)
+                            || rv.is_some_and(|(r0, r1)| r0 >= -1.0 && r1 <= 1.0)
+                    }
+                    BinOp::Div => rv.is_some_and(|(r0, r1)| r0 >= 1.0 || r1 <= -1.0),
+                    _ => false,
+                }
+            }
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     if fname == "int_to_float" && args.len() == 1 {
@@ -486,10 +549,13 @@ impl L0Env {
                 let mut te = self.clone();
                 te.assume_expr(cond, self_var);
                 te.assume_float_expr(cond, self_var);
+                let Some(tb_env) = te.eval_block_env(then_block, self_var) else {
+                    return false;
+                };
                 let ok_t = then_block
                     .tail
                     .as_deref()
-                    .is_some_and(|e| te.eval_is_finite(e, self_var));
+                    .is_some_and(|e| tb_env.eval_is_finite(e, self_var));
                 if !ok_t {
                     return false;
                 }
@@ -503,15 +569,20 @@ impl L0Env {
                         span: cond.span,
                     };
                     ee.assume_expr(&neg, self_var);
+                    ee.assume_float_expr(&neg, self_var);
                     ee.eval_is_finite(eb, self_var)
                 } else {
                     false
                 }
             }
-            ExprKind::Block(b) => b
-                .tail
-                .as_deref()
-                .is_some_and(|e| self.eval_is_finite(e, self_var)),
+            ExprKind::Block(b) => {
+                let Some(benv) = self.eval_block_env(b, self_var) else {
+                    return false;
+                };
+                b.tail
+                    .as_deref()
+                    .is_some_and(|e| benv.eval_is_finite(e, self_var))
+            }
             _ => false,
         }
     }
@@ -535,7 +606,25 @@ impl L0Env {
                 let k = expr_var_name(expr, self_var)?;
                 self.floats.get(&k).copied().or_else(|| self.eval_abs_float(inner, self_var))
             }
-            ExprKind::Cast { expr: inner, .. } => self.eval_abs_float(inner, self_var),
+            ExprKind::Cast { expr: inner, ty } => match ty.display_name().as_str() {
+                "Float" | "Float64" => self.eval_abs_float(inner, self_var),
+                "Float32" => {
+                    // Narrowing `f64 -> f32` rounds via monotonic IEEE-754 RNE (and may overflow to `±Inf`)!
+                    let (lo, hi) = self.eval_abs_float(inner, self_var)?;
+                    if lo.is_nan() || hi.is_nan() {
+                        return None;
+                    }
+                    let lo32 = (lo as f32) as f64;
+                    let hi32 = (hi as f32) as f64;
+                    if lo32.is_nan() || hi32.is_nan() {
+                        None
+                    } else {
+                        Some((lo32, hi32))
+                    }
+                }
+                // `Float16`, `BFloat16`, integer casts: do NOT fabricate a `Float64` interval!
+                _ => None,
+            },
             ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
                 let (lo, hi) = self.eval_abs_float(inner, self_var)?;
                 Some((-hi, -lo))
@@ -636,10 +725,11 @@ impl L0Env {
                 let mut te = self.clone();
                 te.assume_expr(cond, self_var);
                 te.assume_float_expr(cond, self_var);
+                let tb_env = te.eval_block_env(then_block, self_var)?;
                 let (t0, t1) = then_block
                     .tail
                     .as_deref()
-                    .and_then(|e| te.eval_abs_float(e, self_var))?;
+                    .and_then(|e| tb_env.eval_abs_float(e, self_var))?;
                 let eb = else_branch.as_deref()?;
                 let mut ee = self.clone();
                 let neg = Expr {
@@ -651,7 +741,10 @@ impl L0Env {
                 let (e0, e1) = ee.eval_abs_float(eb, self_var)?;
                 Some((t0.min(e0), t1.max(e1)))
             }
-            ExprKind::Block(b) => b.tail.as_deref().and_then(|e| self.eval_abs_float(e, self_var)),
+            ExprKind::Block(b) => {
+                let benv = self.eval_block_env(b, self_var)?;
+                b.tail.as_deref().and_then(|e| benv.eval_abs_float(e, self_var))
+            }
             _ => None,
         }
     }
@@ -660,23 +753,28 @@ impl L0Env {
         match &expr.kind {
             ExprKind::Unary { op: UnOp::Not, expr: inner } => {
                 if let ExprKind::Binary { op, left, right } = &inner.kind {
-                    let flipped = match op {
-                        BinOp::Lt => Some(BinOp::Ge),
-                        BinOp::Le => Some(BinOp::Gt),
-                        BinOp::Gt => Some(BinOp::Le),
-                        BinOp::Ge => Some(BinOp::Lt),
-                        _ => None,
-                    };
-                    if let Some(fop) = flipped {
-                        let rewritten = Expr {
-                            kind: ExprKind::Binary {
-                                op: fop,
-                                left: left.clone(),
-                                right: right.clone(),
-                            },
-                            span: inner.span,
+                    // IEEE-754 soundness: `!(a < b)` implies `a >= b` ONLY when NEITHER `a` nor
+                    // `b` can be `NaN`! When either operand may be `NaN`, `NaN < 0.0` is false
+                    // (entering the else branch) yet `NaN >= 0.0` is ALSO false.
+                    if self.eval_is_finite(left, self_var) && self.eval_is_finite(right, self_var) {
+                        let flipped = match op {
+                            BinOp::Lt => Some(BinOp::Ge),
+                            BinOp::Le => Some(BinOp::Gt),
+                            BinOp::Gt => Some(BinOp::Le),
+                            BinOp::Ge => Some(BinOp::Lt),
+                            _ => None,
                         };
-                        self.assume_float_expr(&rewritten, self_var);
+                        if let Some(fop) = flipped {
+                            let rewritten = Expr {
+                                kind: ExprKind::Binary {
+                                    op: fop,
+                                    left: left.clone(),
+                                    right: right.clone(),
+                                },
+                                span: inner.span,
+                            };
+                            self.assume_float_expr(&rewritten, self_var);
+                        }
                     }
                 }
             }
@@ -1253,10 +1351,9 @@ impl L0Env {
             } => {
                 let mut then_env = self.clone();
                 then_env.assume_expr(cond, self_var);
-                let then_val = then_block
-                    .tail
-                    .as_deref()
-                    .map(|e| then_env.eval_abs_int(e, self_var))
+                let then_val = then_env
+                    .eval_block_env(then_block, self_var)
+                    .and_then(|tb_env| then_block.tail.as_deref().map(|e| tb_env.eval_abs_int(e, self_var)))
                     .unwrap_or_else(AbsInt::top);
                 if let Some(eb) = else_branch {
                     let mut else_env = self.clone();

@@ -10,12 +10,15 @@ echo "=== [Stage 1 -> Stage 2] Rust tenon compiles tenon_selfhost.tn ==="
 
 echo "=== [Stage 2 -> Stage 3] Pure Tenon compiles ITSELF (0% Rust!) ==="
 TENON_IN="$SELF" TENON_OUT=/tmp/s3.ll /tmp/tenon_s2
-clang -O2 -Wno-override-module -c /tmp/s3.ll -o /tmp/s3.o
+# Compile via identical input basename so ELF `STT_FILE` symbol matches byte-for-byte on Linux x86_64!
+cp /tmp/s3.ll /tmp/tenon_fp_stage.ll
+clang -O2 -Wno-override-module -c /tmp/tenon_fp_stage.ll -o /tmp/s3.o
 clang -O2 /tmp/s3.o "$RT" -o /tmp/tenon_s3
 
 echo "=== [Stage 3 -> Stage 4] Self-hosted Stage-3 compiles ITSELF (0% Rust!) ==="
 TENON_IN="$SELF" TENON_OUT=/tmp/s4.ll /tmp/tenon_s3
-clang -O2 -Wno-override-module -c /tmp/s4.ll -o /tmp/s4.o
+cp /tmp/s4.ll /tmp/tenon_fp_stage.ll
+clang -O2 -Wno-override-module -c /tmp/tenon_fp_stage.ll -o /tmp/s4.o
 clang -O2 /tmp/s4.o "$RT" -o /tmp/tenon_s4
 
 echo "=== [Fixed-Point Verification: SHA-256(Stage-3) == SHA-256(Stage-4)] ==="
@@ -24,7 +27,7 @@ cmp /tmp/s3.ll /tmp/s4.ll
 echo "  -> LLVM IR (.ll) Fixed Point: BIT-EXACT IDENTICAL!"
 shasum -a 256 /tmp/s3.o /tmp/s4.o
 cmp /tmp/s3.o /tmp/s4.o
-echo "  -> ARM64 Machine Code (.o) Fixed Point: BIT-EXACT IDENTICAL!"
+echo "  -> Native Machine Code (.o) Fixed Point: BIT-EXACT IDENTICAL!"
 
 echo "=== [Stage-4 End-to-End Multi-File Import Target Compilation + L0 Div-Zero Rejection] ==="
 /tmp/tenon_s4
@@ -78,5 +81,5 @@ else
   echo "  -> Stage-4 L0 Verifier Rejected Unproved Division by Zero (E0401) OK!"
 fi
 
-rm -f /tmp/tenon_s2 /tmp/tenon_s3 /tmp/tenon_s4 /tmp/s3.ll /tmp/s4.ll /tmp/s3.o /tmp/s4.o /tmp/s4_math.tn /tmp/s4_good.tn /tmp/s4_good.ll /tmp/s4_good_bin /tmp/s4_bad.tn /tmp/s4_bad.ll
+rm -f /tmp/tenon_s2 /tmp/tenon_s3 /tmp/tenon_s4 /tmp/s3.ll /tmp/s4.ll /tmp/tenon_fp_stage.ll /tmp/s3.o /tmp/s4.o /tmp/s4_math.tn /tmp/s4_good.tn /tmp/s4_good.ll /tmp/s4_good_bin /tmp/s4_bad.tn /tmp/s4_bad.ll
 echo "=== STAGE-3 FIXED-POINT SELF-HOSTING BOOTSTRAP: 100% VERIFIED! ==="

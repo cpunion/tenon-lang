@@ -13160,6 +13160,7 @@ typedef struct {
 
 typedef struct {
     int active;
+    int teardown_pending; // 1 once teardown starts; rejects operational APIs until retry succeeds
     int n_shards;
     int fds[CM_MAX_SHARDS];
     size_t shard_sizes[CM_MAX_SHARDS];
@@ -17027,6 +17028,14 @@ static int64_t cm_hybrid_2d_step(CmModel* m, int64_t tok_id, uint32_t pos) {
 // ============================================================================
 static int cm_model_release_resources(CmModel* m, int64_t handle);
 
+// Operational handle guard: rejects inactive slots AND models whose GDS teardown failed
+// (`teardown_pending == 1`, where non-GDS VRAM/host allocations may already be released).
+// Only `tn_cumoe_free()` may continue operating on a `teardown_pending` slot to retry cleanup.
+static inline int cm_handle_usable(int64_t handle) {
+    return handle > 0 && handle < CM_MAX_MODELS
+        && g_cm[handle].active && !g_cm[handle].teardown_pending;
+}
+
 int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64_t use_nocache, int64_t enable_overlap) {
     if (!tn_cumoe_init() || !path_cstr) return 0;
     int slot = -1;
@@ -18087,7 +18096,7 @@ int64_t tn_cumoe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr
 int64_t tn_cumoe_paged_prefill(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos);
 
 int64_t tn_cumoe_step(int64_t handle, int64_t tok_id, int64_t pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (m->is_gemma3 || m->is_qwen35 || m->is_gpt_oss) {
         int64_t tid_a = tok_id, pos_a = pos, slt_a = m->cur_kv_slot, out_a = 0;
@@ -18714,7 +18723,7 @@ int64_t tn_cumoe_step(int64_t handle, int64_t tok_id, int64_t pos) {
 }
 
 int64_t tn_cumoe_info(int64_t handle, int64_t field_id) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     switch (field_id) {
         case 0: return m->n_layers;
@@ -19512,7 +19521,7 @@ static int64_t cm_prefill_or_verify(CmModel* m, int64_t handle, const int64_t* i
 }
 
 int64_t tn_cumoe_prefill(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || n_toks <= 0) return 0;
     if (g_cm[handle].is_gemma3 || g_cm[handle].is_qwen35 || g_cm[handle].is_gpt_oss) {
         return tn_cumoe_paged_prefill(handle, g_cm[handle].cur_kv_slot, tok_ids_ptr, n_toks, start_pos);
     }
@@ -19520,13 +19529,13 @@ int64_t tn_cumoe_prefill(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks, in
 }
 
 int64_t tn_cumoe_verify_batch(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos, int64_t out_argmax_ptr) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || !out_argmax_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || !out_argmax_ptr || n_toks <= 0) return 0;
     (void)cm_prefill_or_verify(&g_cm[handle], handle, (const int64_t*)(uintptr_t)tok_ids_ptr, n_toks, start_pos, (int64_t*)(uintptr_t)out_argmax_ptr);
     return n_toks;
 }
 
 int64_t tn_cumoe_kv_slot_set(int64_t handle, int64_t slot_id) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (slot_id < 0 || slot_id >= m->n_kv_slots) return 0;
     if (m->cur_kv_slot == (int)slot_id) return 1;
@@ -19555,7 +19564,7 @@ int64_t tn_cumoe_kv_slot_set(int64_t handle, int64_t slot_id) {
 }
 
 int64_t tn_cumoe_copy_logits(int64_t handle, int64_t out_f32_ptr, int64_t max_vocab) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !out_f32_ptr || max_vocab <= 0) return 0;
+    if (!cm_handle_usable(handle) || !out_f32_ptr || max_vocab <= 0) return 0;
     CmModel* m = &g_cm[handle];
     int64_t n = (m->vocab_size < max_vocab) ? m->vocab_size : max_vocab;
     if (n <= 0 || !m->d_logits) return 0;
@@ -19702,7 +19711,7 @@ int64_t tn_cumoe_sample_next(
     double temp, int64_t top_k, double top_p, double min_p, double repeat_penalty,
     int64_t recent_ptr, int64_t n_recent, int64_t seed
 ) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (tok_id >= 0) {
         int64_t argmax_id = tn_cumoe_step(handle, tok_id, pos);
@@ -19767,7 +19776,7 @@ int64_t tn_cumoe_sample_next(
 
 int64_t tn_cumoe_get_arch(int64_t handle) {
     static char empty[2] = "";
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return (int64_t)(uintptr_t)empty;
+    if (!cm_handle_usable(handle)) return (int64_t)(uintptr_t)empty;
     return (int64_t)(uintptr_t)g_cm[handle].arch;
 }
 
@@ -19853,7 +19862,7 @@ static int64_t cm_bpe_encode_chunked(CmModel* m, const unsigned char* p, size_t 
 }
 
 int64_t tn_cumoe_tokenize(int64_t handle, int64_t text_cstr, int64_t out_ids_ptr, int64_t max_tokens) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !text_cstr || !out_ids_ptr) return 0;
+    if (!cm_handle_usable(handle) || !text_cstr || !out_ids_ptr) return 0;
     CmModel* m = &g_cm[handle];
     if (!m->vocab_tokens) return 0;
     cm_bpe_ensure_tables(m);
@@ -20007,7 +20016,7 @@ static void cm_gdn_copy_slot(CmModel* m, int src_slot, int dst_slot) {
 }
 
 int64_t tn_cumoe_reset(int64_t handle) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     m->cache_hits = 0; m->cache_misses = 0; m->prefetch_hits = 0;
     m->io_bytes_read = 0; m->pcie_h2d_bytes = 0;
@@ -20020,7 +20029,7 @@ int64_t tn_cumoe_reset(int64_t handle) {
 
 int64_t tn_cumoe_token_cstr(int64_t handle, int64_t tok_id) {
     static char g_tok[512]; g_tok[0] = 0;
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return (int64_t)(uintptr_t)g_tok;
+    if (!cm_handle_usable(handle)) return (int64_t)(uintptr_t)g_tok;
     CmModel* m = &g_cm[handle];
     if (!m->vocab_tokens || tok_id < 0 || tok_id >= m->vocab_size || !m->vocab_tokens[tok_id]) return (int64_t)(uintptr_t)g_tok;
     cm_init_gpt2_tables();
@@ -20051,7 +20060,7 @@ int64_t tn_cumoe_token_cstr(int64_t handle, int64_t tok_id) {
 double tn_cumoe_now_ms(void) { return cm_now_ms(); }
 
 double tn_cumoe_last_timing_ms(int64_t handle, int64_t which) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0.0;
+    if (!cm_handle_usable(handle)) return 0.0;
     CmModel* m = &g_cm[handle];
     return (which == 0) ? m->last_total_ms : (which == 1) ? m->last_io_ms : m->last_gpu_ms;
 }
@@ -20284,7 +20293,7 @@ static void cm_pa_sync_bt(CmModel* m) {
 }
 
 int64_t tn_cumoe_paged_kv_info(int64_t handle, int64_t field_id) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     switch (field_id) {
         case 0: return CM_PA_BLOCK_SIZE;
@@ -20304,7 +20313,7 @@ int64_t tn_cumoe_paged_kv_info(int64_t handle, int64_t field_id) {
 }
 
 int64_t tn_cumoe_paged_seq_free(int64_t handle, int64_t slot_id) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (slot_id < 0 || slot_id >= CM_PA_MAX_SEQS) return 0;
     int freed = 0;
@@ -20330,7 +20339,7 @@ int64_t tn_cumoe_paged_seq_free(int64_t handle, int64_t slot_id) {
 }
 
 int64_t tn_cumoe_prefix_cache_register(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || n_toks <= 0) return 0;
     CmModel* m = &g_cm[handle];
     if (m->is_qwen35 || !m->pa_blk_hash) return 0; // Hybrid GDN recurrent state is not KV-block-only
     int s = (int)slot_id;
@@ -20369,7 +20378,7 @@ int64_t tn_cumoe_prefix_cache_register(int64_t handle, int64_t slot_id, int64_t 
 }
 
 int64_t tn_cumoe_prefix_cache_attach(int64_t handle, int64_t dst_slot, int64_t tok_ids_ptr, int64_t n_toks) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || n_toks <= 0) return 0;
     CmModel* m = &g_cm[handle];
     if (m->is_qwen35 || !m->pa_blk_hash) return 0;
     int s = (int)dst_slot;
@@ -20540,7 +20549,7 @@ int64_t tn_cumoe_nvfp4_self_test(void) {
 }
 
 int64_t tn_cumoe_paged_seq_fork(int64_t handle, int64_t src_slot, int64_t dst_slot, int64_t prefix_len) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (src_slot < 0 || src_slot >= CM_PA_MAX_SEQS || dst_slot < 0 || dst_slot >= CM_PA_MAX_SEQS || src_slot == dst_slot) return 0;
     if (prefix_len <= 0) { tn_cumoe_paged_seq_free(handle, dst_slot); return 0; }
@@ -22244,7 +22253,7 @@ static int cm_supports_paged_cb(CmModel* m) {
 }
 
 int64_t tn_cumoe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr, int64_t slot_ids_ptr, int64_t n_active, int64_t out_toks_ptr) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || !pos_ptr || !slot_ids_ptr || !out_toks_ptr || n_active <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || !pos_ptr || !slot_ids_ptr || !out_toks_ptr || n_active <= 0) return 0;
     CmModel* m = &g_cm[handle];
     const int64_t* ids = (const int64_t*)(uintptr_t)tok_ids_ptr;
     const int64_t* pos = (const int64_t*)(uintptr_t)pos_ptr;
@@ -22478,7 +22487,7 @@ int64_t tn_cumoe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr
 // Tenon v8: Native Zero-Migration In-Slot Speculative Verification directly on PagedAttention `slot_id`
 // (Works across 1x Dense, Multi-GPU TP=2..8, Latent MLA, EP=1 MoE, and 2D TP x EP with ZERO KV migration!)
 int64_t tn_cumoe_paged_verify_batch(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos, int64_t out_argmax_ptr) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || !out_argmax_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || !out_argmax_ptr || n_toks <= 0) return 0;
     if (n_toks > CM_PREFILL_MAX_B) n_toks = CM_PREFILL_MAX_B;
     int64_t pos_arr[CM_PREFILL_MAX_B], slot_arr[CM_PREFILL_MAX_B];
     for (int64_t i = 0; i < n_toks; i++) { pos_arr[i] = start_pos + i; slot_arr[i] = slot_id; }
@@ -22486,7 +22495,7 @@ int64_t tn_cumoe_paged_verify_batch(int64_t handle, int64_t slot_id, int64_t tok
 }
 
 int64_t tn_cumoe_copy_logits_batch(int64_t handle, int64_t batch_idx, int64_t dst_f32_ptr) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !dst_f32_ptr) return 0;
+    if (!cm_handle_usable(handle) || !dst_f32_ptr) return 0;
     CmModel* m = &g_cm[handle];
     if (!m->d_batch_logits || batch_idx < 0 || batch_idx >= m->batch_logits_cap) return 0;
     g_cu.cuCtxSetCurrent(g_cu.ctx);
@@ -22497,7 +22506,7 @@ int64_t tn_cumoe_copy_logits_batch(int64_t handle, int64_t batch_idx, int64_t ds
 }
 
 int64_t tn_cumoe_paged_prefill(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || n_toks <= 0) return 0;
     CmModel* m = &g_cm[handle];
     const int64_t* ids = (const int64_t*)(uintptr_t)tok_ids_ptr;
     if (!cm_supports_paged_cb(m)) {
@@ -22619,7 +22628,7 @@ int64_t tn_cumoe_step_embd_mrope(int64_t handle, int64_t embd_f32_ptr, int64_t n
 
 int64_t tn_cumoe_paged_step_embd(int64_t handle, int64_t slot_id, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos,
                                  int64_t grid_t, int64_t grid_h, int64_t grid_w) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !embd_f32_ptr || n_vecs <= 0) return 0;
+    if (!cm_handle_usable(handle) || !embd_f32_ptr || n_vecs <= 0) return 0;
     CmModel* m = &g_cm[handle];
     if (!cm_supports_paged_cb(m) || m->tp_size > 1) {
         if (grid_t > 1 || grid_h > 1 || grid_w > 1)
@@ -22692,7 +22701,7 @@ static uint64_t cm_fnv1a64(const uint8_t* p, size_t n) {
 }
 
 int64_t tn_cumoe_kv_slot_bytes(int64_t handle, int64_t slot_id, int64_t seq_len) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     int slen = (seq_len > 0) ? (int)seq_len : m->pa_seq_len[s];
@@ -22706,7 +22715,7 @@ int64_t tn_cumoe_kv_slot_bytes(int64_t handle, int64_t slot_id, int64_t seq_len)
 }
 
 int64_t tn_cumoe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t out_ptr, int64_t cap_bytes) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !out_ptr) return 0;
+    if (!cm_handle_usable(handle) || !out_ptr) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     int slen = (seq_len > 0) ? (int)seq_len : m->pa_seq_len[s];
@@ -22776,7 +22785,7 @@ int64_t tn_cumoe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t seq_len
 }
 
 int64_t tn_cumoe_kv_import_slot(int64_t handle, int64_t slot_id, int64_t in_ptr, int64_t n_bytes) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !in_ptr) return 0;
+    if (!cm_handle_usable(handle) || !in_ptr) return 0;
     if (n_bytes < (int64_t)sizeof(TenonCuKvBlobHeader)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
@@ -22918,7 +22927,7 @@ typedef struct {
 } TenonCuKvIpcMeta;
 
 int64_t tn_cumoe_kv_export_ipc(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t out_meta_ptr, int64_t cap_bytes) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !out_meta_ptr) return 0;
+    if (!cm_handle_usable(handle) || !out_meta_ptr) return 0;
     if (!g_cu.cuIpcGetMemHandle || cap_bytes < (int64_t)sizeof(TenonCuKvIpcMeta)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
@@ -22999,7 +23008,7 @@ int64_t tn_cumoe_kv_export_ipc(int64_t handle, int64_t slot_id, int64_t seq_len,
 }
 
 int64_t tn_cumoe_kv_import_ipc(int64_t handle, int64_t slot_id, int64_t in_meta_ptr, int64_t n_bytes) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !in_meta_ptr) return 0;
+    if (!cm_handle_usable(handle) || !in_meta_ptr) return 0;
     if (!g_cu.cuIpcOpenMemHandle || !g_cu.cuIpcCloseMemHandle || n_bytes < (int64_t)sizeof(TenonCuKvIpcMeta)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
@@ -23071,7 +23080,7 @@ int64_t tn_cumoe_kv_import_ipc(int64_t handle, int64_t slot_id, int64_t in_meta_
 }
 
 int64_t tn_cumoe_kv_release_ipc(int64_t handle) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (m->tp_size > 1 && m->tp) {
         for (int r = 0; r < m->tp_size; r++) {
@@ -23103,7 +23112,7 @@ typedef struct {
 } TenonCuKvLayerHeader;
 
 int64_t tn_cumoe_kv_layer_bytes(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t layer_start, int64_t layer_count) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     int slen = (seq_len > 0) ? (int)seq_len : m->pa_seq_len[s];
@@ -23117,7 +23126,7 @@ int64_t tn_cumoe_kv_layer_bytes(int64_t handle, int64_t slot_id, int64_t seq_len
 }
 
 int64_t tn_cumoe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t layer_start, int64_t layer_count, int64_t out_ptr, int64_t cap_bytes) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !out_ptr) return 0;
+    if (!cm_handle_usable(handle) || !out_ptr) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     int slen = (seq_len > 0) ? (int)seq_len : m->pa_seq_len[s];
@@ -23184,7 +23193,7 @@ int64_t tn_cumoe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t seq_le
 }
 
 int64_t tn_cumoe_kv_import_layer(int64_t handle, int64_t slot_id, int64_t in_ptr, int64_t n_bytes) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !in_ptr) return 0;
+    if (!cm_handle_usable(handle) || !in_ptr) return 0;
     if ((size_t)n_bytes < sizeof(TenonCuKvLayerHeader)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
@@ -23459,7 +23468,7 @@ static void launch_layer_attn_tree(CmModel* m, CUstream st, int L, uint32_t star
 }
 
 int64_t tn_cumoe_verify_tree(int64_t handle, int64_t tok_ids_ptr, int64_t parents_ptr, int64_t n_nodes, int64_t start_pos, int64_t out_toks_ptr) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || !parents_ptr || !out_toks_ptr || n_nodes <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || !parents_ptr || !out_toks_ptr || n_nodes <= 0) return 0;
     CmModel* m = &g_cm[handle];
     if (n_nodes > CM_TREE_MAX_NODES) n_nodes = CM_TREE_MAX_NODES;
     const int64_t* ids = (const int64_t*)(uintptr_t)tok_ids_ptr;
@@ -23571,7 +23580,7 @@ int64_t tn_cumoe_verify_tree(int64_t handle, int64_t tok_ids_ptr, int64_t parent
 }
 
 int64_t tn_cumoe_commit_tree_path(int64_t handle, int64_t path_nodes_ptr, int64_t path_len, int64_t start_pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !path_nodes_ptr || path_len <= 0) return 0;
+    if (!cm_handle_usable(handle) || !path_nodes_ptr || path_len <= 0) return 0;
     CmModel* m = &g_cm[handle];
     const int64_t* nodes = (const int64_t*)(uintptr_t)path_nodes_ptr;
     size_t row_b = m->kv_quant_q8
@@ -23603,7 +23612,7 @@ int64_t tn_cumoe_commit_tree_path(int64_t handle, int64_t path_nodes_ptr, int64_
 // Tenon v6: Native MTP (`nextn_layers`) Full-Block Forward Predictor (`tn_cumoe_mtp_predict`)
 // =========================================================================
 int64_t tn_cumoe_mtp_predict(int64_t handle, int64_t tok_id, int64_t pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return -1;
+    if (!cm_handle_usable(handle)) return -1;
     CmModel* m = &g_cm[handle];
     if (!m->has_mtp || !m->mtp_enorm.dptr || !m->mtp_hnorm.dptr || !m->mtp_eh_proj.dptr || !m->d_last_hidden || !m->d_mtp_cat) return -1;
     uint32_t dm = (uint32_t)m->d_model;
@@ -23658,7 +23667,7 @@ int64_t tn_cumoe_mtp_predict(int64_t handle, int64_t tok_id, int64_t pos) {
 // Tenon v6: Text Embeddings (`tn_cumoe_embed_text`) & Vision/Soft-Prompt Injection (`tn_cumoe_step_embd`)
 // =========================================================================
 int64_t tn_cumoe_embed_text(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks, int64_t out_f32_ptr, int64_t max_dim) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !tok_ids_ptr || !out_f32_ptr || n_toks <= 0) return 0;
+    if (!cm_handle_usable(handle) || !tok_ids_ptr || !out_f32_ptr || n_toks <= 0) return 0;
     CmModel* m = &g_cm[handle];
     int dm = m->d_model;
     if (max_dim < dm) return 0;
@@ -23687,7 +23696,7 @@ int64_t tn_cumoe_embed_text(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks,
 }
 
 int64_t tn_cumoe_step_embd(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !embd_f32_ptr || n_vecs <= 0) return 0;
+    if (!cm_handle_usable(handle) || !embd_f32_ptr || n_vecs <= 0) return 0;
     CmModel* m = &g_cm[handle];
     const float* vecs = (const float*)(uintptr_t)embd_f32_ptr;
     double t0 = cm_now_ms();
@@ -24200,7 +24209,7 @@ int64_t tn_cumoe_mmproj_encode_anyres(
 }
 
 int64_t tn_cumoe_set_mrope_pos(int64_t handle, int64_t pos_t, int64_t pos_h, int64_t pos_w) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (pos_t < 0) {
         m->has_mrope = (m->mrope_sections[0] > 0 || m->mrope_sections[1] > 0) ? 1 : 0;
@@ -24246,7 +24255,7 @@ static void cm_dequant_f32_cpu(const uint8_t* src, uint32_t gtype, size_t n_elem
 }
 
 int64_t tn_cumoe_lora_load(int64_t handle, int64_t path_cstr, double scale) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !path_cstr) return 0;
+    if (!cm_handle_usable(handle) || !path_cstr) return 0;
     CmModel* m = &g_cm[handle];
     int lslot = -1;
     for (int i = 1; i < CM_MAX_LORAS; i++) if (!m->loras[i].active) { lslot = i; break; }
@@ -24348,7 +24357,7 @@ int64_t tn_cumoe_lora_load(int64_t handle, int64_t path_cstr, double scale) {
 }
 
 int64_t tn_cumoe_lora_set(int64_t handle, int64_t lora_id, double scale) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     m->use_batch_lora = 0;
     if (lora_id <= 0) { m->active_lora = 0; return 1; }
@@ -24360,7 +24369,7 @@ int64_t tn_cumoe_lora_set(int64_t handle, int64_t lora_id, double scale) {
 
 // Tenon v9: Per-Batch-Slot Heterogeneous Multi-Tenant LoRA Assignment (`S-LoRA / Punica BGMV`)!
 int64_t tn_cumoe_lora_set_batch(int64_t handle, int64_t lora_ids_ptr, int64_t n_active) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (!lora_ids_ptr || n_active <= 0) { m->use_batch_lora = 0; return 1; }
     if (n_active > CM_PREFILL_MAX_B) n_active = CM_PREFILL_MAX_B;
@@ -24384,7 +24393,7 @@ int64_t tn_cumoe_lora_set_batch(int64_t handle, int64_t lora_ids_ptr, int64_t n_
 }
 
 int64_t tn_cumoe_lora_free(int64_t handle, int64_t lora_id) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (lora_id <= 0 || lora_id >= CM_MAX_LORAS || !m->loras[lora_id].active) return 0;
     if (m->active_lora == (int)lora_id) m->active_lora = 0;
@@ -24402,7 +24411,7 @@ int64_t tn_cumoe_lora_free(int64_t handle, int64_t lora_id) {
 }
 
 int64_t tn_cumoe_lora_info(int64_t handle, int64_t lora_id, int64_t field_id) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
     if (field_id == 4) return m->active_lora;
     if (lora_id <= 0 || lora_id >= CM_MAX_LORAS || !m->loras[lora_id].active) return 0;
@@ -24421,7 +24430,7 @@ int64_t tn_cumoe_lora_info(int64_t handle, int64_t lora_id, int64_t field_id) {
 // =========================================================================
 int64_t tn_cumoe_step_embd_mrope(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos,
                                  int64_t grid_t, int64_t grid_h, int64_t grid_w) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active || !embd_f32_ptr || n_vecs <= 0) return 0;
+    if (!cm_handle_usable(handle) || !embd_f32_ptr || n_vecs <= 0) return 0;
     CmModel* m = &g_cm[handle];
     int64_t gt = grid_t > 0 ? grid_t : 1;
     int64_t gh = grid_h > 0 ? grid_h : 1;
@@ -24845,6 +24854,9 @@ static void cm_free_dptr(CUdeviceptr* p) { if (*p) { g_cu.cuMemFree(*p); *p = 0;
 // affected `dense_ring_dptr[s]`, its GDS registration entry, and `m->active` are retained for retry).
 static int cm_model_release_resources(CmModel* m, int64_t handle) {
     if (!m) return 1;
+    // Mark teardown_pending immediately so no operational API (`step`, `prefill`, `info`, etc.)
+    // can touch partially freed VRAM/host buffers if a subsequent GDS deregister fails.
+    m->teardown_pending = 1;
     int gds_dereg_failed = 0;
     int n_layers_clean = m->n_layers;
     if (n_layers_clean < 0) n_layers_clean = 0;
@@ -25142,11 +25154,13 @@ static int cm_model_release_resources(CmModel* m, int64_t handle) {
         if (m->fds[s] >= 0) { cm_close_fd(m->fds[s]); m->fds[s] = -1; }
     }
     m->n_shards = 0;
+    m->teardown_pending = 0;
     m->active = 0;
     return 1;
 }
 
 int64_t tn_cumoe_free(int64_t handle) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    // Intentionally allows `g_cm[handle].teardown_pending == 1` so callers can retry GDS deregister!
+    if (handle <= 0 || handle >= CM_MAX_MODELS || g_cm[handle].active == 0) return 0;
     return cm_model_release_resources(&g_cm[handle], handle) ? 1 : 0;
 }
