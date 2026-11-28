@@ -1811,7 +1811,143 @@ mod os_reactor {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod os_reactor {
+    use super::*;
+
+    // Linux kernel ABI: `struct epoll_event` is packed (12 bytes) ONLY on x86_64;
+    // on aarch64 and other 64-bit Linux architectures it has natural alignment (16 bytes).
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C, packed)]
+    #[derive(Clone, Copy, Default)]
+    struct EpollEvent {
+        events: u32,
+        u64: u64,
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct EpollEvent {
+        events: u32,
+        u64: u64,
+    }
+
+    const EPOLL_CLOEXEC: i32 = 0o2000000;
+    const EPOLL_CTL_ADD: i32 = 1;
+    const EPOLL_CTL_DEL: i32 = 2;
+    const EPOLL_CTL_MOD: i32 = 3;
+    const EPOLLIN: u32 = 0x001;
+    const EPOLLOUT: u32 = 0x004;
+    const EPOLLERR: u32 = 0x008;
+    const EPOLLHUP: u32 = 0x010;
+    const EPOLLRDHUP: u32 = 0x2000;
+    const EEXIST: i32 = 17;
+
+    unsafe extern "C" {
+        fn epoll_create1(flags: i32) -> i32;
+        fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+        fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+
+    pub fn new() -> i64 {
+        unsafe { epoll_create1(EPOLL_CLOEXEC) as i64 }
+    }
+
+    pub fn register(rfd: i64, handle: i64, mask: i64, token: i64) -> i64 {
+        if rfd < 0 {
+            return 0;
+        }
+        let Some(fd) = handle_to_raw_fd(handle) else {
+            return 0;
+        };
+        let mut events: u32 = 0;
+        if (mask & 1) != 0 {
+            events |= EPOLLIN | EPOLLRDHUP;
+        }
+        if (mask & 2) != 0 {
+            events |= EPOLLOUT;
+        }
+        let mut ev = EpollEvent {
+            events,
+            u64: token as u64,
+        };
+        let rc = unsafe { epoll_ctl(rfd as i32, EPOLL_CTL_ADD, fd, &mut ev) };
+        if rc == 0 {
+            return 1;
+        }
+        // Match macOS `kqueue(EV_ADD)` semantics: re-registering an existing fd updates its mask/token.
+        if std::io::Error::last_os_error().raw_os_error() == Some(EEXIST) {
+            let rc2 = unsafe { epoll_ctl(rfd as i32, EPOLL_CTL_MOD, fd, &mut ev) };
+            return if rc2 == 0 { 1 } else { 0 };
+        }
+        0
+    }
+
+    pub fn remove(rfd: i64, handle: i64) -> i64 {
+        if rfd < 0 {
+            return 0;
+        }
+        let Some(fd) = handle_to_raw_fd(handle) else {
+            return 0;
+        };
+        unsafe {
+            let _ = epoll_ctl(rfd as i32, EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+        }
+        1
+    }
+
+    pub fn wait(rfd: i64, timeout_ms: i64, max_events: i64) -> i64 {
+        if rfd < 0 {
+            if timeout_ms > 0 {
+                thread::sleep(Duration::from_millis(timeout_ms as u64));
+            }
+            return tenon_rc_alloc(TAG_LIST, 0);
+        }
+        let cap = max_events.clamp(1, 1024) as usize;
+        let mut evs = vec![EpollEvent::default(); cap];
+        let timeout = if timeout_ms < 0 {
+            -1
+        } else {
+            timeout_ms.min(i32::MAX as i64) as i32
+        };
+        let n = unsafe { epoll_wait(rfd as i32, evs.as_mut_ptr(), cap as i32, timeout) };
+        let count = n.max(0) as usize;
+        let list = tenon_rc_alloc(TAG_LIST, count as i64) as *mut ObjHeader;
+        unsafe {
+            let fp = fields_ptr(list);
+            for i in 0..count {
+                let ev_flags = evs[i].events;
+                let ev_data = evs[i].u64;
+                let mut rev: i64 = 0;
+                if (ev_flags & EPOLLIN) != 0 {
+                    rev |= 1;
+                }
+                if (ev_flags & EPOLLOUT) != 0 {
+                    rev |= 2;
+                }
+                if (ev_flags & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0 {
+                    rev |= 4;
+                }
+                let tok = ev_data as i64;
+                *fp.add(i) = (tok << 8) | rev;
+            }
+        }
+        list as i64
+    }
+
+    pub fn close_fd(rfd: i64) -> i64 {
+        if rfd >= 0 {
+            unsafe {
+                let _ = close(rfd as i32);
+            }
+        }
+        0
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
 mod os_reactor {
     use super::*;
     pub fn new() -> i64 { 0 }
@@ -2220,5 +2356,53 @@ pub extern "C" fn tenon_simd_u8x16_reduce_sum(v: i64) -> i64 {
             s += *p.add(i) as i64;
         }
         s
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod reactor_tests {
+    use super::*;
+
+    #[test]
+    fn reactor_wait_delivers_ready_tcp_listener_event() {
+        let addr_txt = make_text("127.0.0.1:0");
+        let lhandle = tenon_net_tcp_listen(addr_txt);
+        tenon_rc_dec(addr_txt);
+        assert!(lhandle > 0, "expected valid tcp listener handle");
+        assert_eq!(tenon_net_set_nonblocking(lhandle, 1), 1);
+
+        let port = tenon_net_tcp_local_port(lhandle);
+        assert!(port > 0, "expected ephemeral port > 0");
+
+        let rfd = tenon_reactor_new();
+        assert!(rfd >= 0, "expected valid reactor fd");
+        assert_eq!(tenon_reactor_add(rfd, lhandle, 1, 77), 1);
+        // Re-registering same handle should succeed cleanly (epoll EPOLL_CTL_MOD / kqueue EV_ADD).
+        assert_eq!(tenon_reactor_add(rfd, lhandle, 1, 77), 1);
+
+        let _client = TcpStream::connect(("127.0.0.1", port as u16))
+            .expect("loopback client connect must succeed");
+
+        let evs = tenon_reactor_wait(rfd, 500, 16);
+        assert!(evs != 0, "expected non-null event list");
+        let hdr = unsafe { &*(evs as *const ObjHeader) };
+        assert!(
+            hdr.len >= 1,
+            "expected at least 1 readable event on listening socket, got 0"
+        );
+        let first_ev = unsafe { *fields_ptr(evs as *mut ObjHeader) };
+        let tok = first_ev >> 8;
+        let rev = first_ev & 0xff;
+        assert_eq!(tok, 77, "expected reactor token 77, got {}", tok);
+        assert_ne!(rev & 1, 0, "expected EVENT_READ bit set, got rev={}", rev);
+        tenon_rc_dec(evs);
+
+        let ahandle = tenon_net_tcp_accept(lhandle);
+        assert!(ahandle > 0, "expected accepted peer handle > 0");
+
+        let _ = tenon_reactor_del(rfd, lhandle);
+        let _ = tenon_reactor_close(rfd);
+        let _ = tenon_net_close(ahandle);
+        let _ = tenon_net_close(lhandle);
     }
 }

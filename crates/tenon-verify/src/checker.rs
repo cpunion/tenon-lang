@@ -694,8 +694,16 @@ impl CheckerCtx {
                         float_fns.insert(name.clone(), crate::smt::SmtSort::Float64);
                     }
                 }
+                let mut fn_param_sorts = crate::smt::fn_param_sorts_from_map(&smt_pure_fns);
+                if let Some(ps) = crate::smt::fn_param_sorts_for_decl(&f_inlined) {
+                    fn_param_sorts.insert(name.clone(), ps);
+                }
                 if !free.is_empty()
-                    || !crate::smt::can_encode_pure_fn_with_float_fns(&f_inlined, &float_fns)
+                    || !crate::smt::can_encode_pure_fn_with_env(
+                        &f_inlined,
+                        &float_fns,
+                        &fn_param_sorts,
+                    )
                 {
                     continue;
                 }
@@ -7789,6 +7797,12 @@ impl CheckerCtx {
         let self_var_name = if let Some(se) = self_val_expr {
             let abs = env.eval_abs_int(se, None);
             check_env.set_int("__val", abs);
+            if let Some((lo, hi)) = env.eval_abs_float(se, None) {
+                check_env.floats.insert("__val".into(), (lo, hi));
+            }
+            if env.eval_is_finite(se, None) {
+                check_env.finite_floats.insert("__val".into());
+            }
             Some("__val")
         } else {
             None
@@ -7816,7 +7830,29 @@ impl CheckerCtx {
                 self.declare_query_vars(&mut q, smt_int_vars);
                 let mut subst = BTreeMap::new();
                 if let Some(se) = self_val_expr {
-                    q.declare_int("__val");
+                    let fvars = q.float_var_sorts();
+                    let ffns = q.float_fn_sorts();
+                    match crate::smt::expr_float_sort(
+                        se,
+                        &BTreeMap::new(),
+                        &fvars,
+                        &ffns,
+                        Some(crate::smt::SmtSort::Float64),
+                    ) {
+                        Some(crate::smt::SmtSort::Float32) => q.declare_f32("__val"),
+                        Some(crate::smt::SmtSort::Float64 | crate::smt::SmtSort::Real) => {
+                            q.declare_f64("__val");
+                        }
+                        _ => {
+                            let is_bool = matches!(&se.kind, ExprKind::Bool(_))
+                                || matches!(&se.kind, ExprKind::Ident(n) if self.cur_bool_vars.contains(n));
+                            if is_bool {
+                                q.declare_bool("__val");
+                            } else {
+                                q.declare_int("__val");
+                            }
+                        }
+                    }
                     subst.insert("self".into(), "__val".into());
                     if q.add_binding_eq("__val", se, &BTreeMap::new()).is_err() {
                         self.diagnostics.push(Diagnostic {
@@ -8935,19 +8971,152 @@ impl CheckerCtx {
         };
         let pred = &pred_owned;
 
-        // Float refinement verification: L0 constant -> L0 branch -> L0 float interval -> L1 Z3 `Real`!
+        // Float refinement verification: structural branch/block/match decomposition -> L0 -> L1 Z3 IEEE-754!
         if self.is_float_ty(ty) {
-            if let ExprKind::If { then_block, else_branch: Some(eb), .. } = &expr.kind {
-                if then_block.stmts.is_empty() {
-                    if let Some(then_e) = &then_block.tail {
+            if let ExprKind::If { cond, then_block, else_branch: Some(eb) } = &expr.kind {
+                let diag_before = self.diagnostics.len();
+                let proofs_before = self.proofs.len();
+                let mut then_env = env.clone();
+                then_env.assume_expr(cond, None);
+                then_env.assume_float_expr(cond, None);
+                let mut then_prems = smt_premises.to_vec();
+                if self.expr_smt_encodable(cond) {
+                    then_prems.push((cond.as_ref().clone(), BTreeMap::new()));
+                }
+                let neg_cond = Expr {
+                    kind: ExprKind::Unary {
+                        op: UnOp::Not,
+                        expr: cond.clone(),
+                    },
+                    span: cond.span,
+                };
+                let mut else_env = env.clone();
+                else_env.assume_expr(&neg_cond, None);
+                else_env.assume_float_expr(&neg_cond, None);
+                let mut else_prems = smt_premises.to_vec();
+                if self.expr_smt_encodable(&neg_cond) {
+                    else_prems.push((neg_cond, BTreeMap::new()));
+                }
+                let then_expr = Expr {
+                    kind: ExprKind::Block(then_block.clone()),
+                    span: then_block.span,
+                };
+                self.check_expr_satisfies_type(
+                    &then_expr,
+                    ty,
+                    &then_env,
+                    smt_int_vars,
+                    &then_prems,
+                    context,
+                    span,
+                );
+                self.check_expr_satisfies_type(
+                    eb,
+                    ty,
+                    &else_env,
+                    smt_int_vars,
+                    &else_prems,
+                    context,
+                    span,
+                );
+                if self.diagnostics.len() == diag_before {
+                    return;
+                }
+                self.diagnostics.truncate(diag_before);
+                self.proofs.truncate(proofs_before);
+            } else if let ExprKind::Block(blk) = &expr.kind {
+                let only_pure_lets = blk
+                    .stmts
+                    .iter()
+                    .all(|s| matches!(s, Stmt::Let { .. } | Stmt::Expr { .. }));
+                if only_pure_lets {
+                    if let Some(tail_e) = &blk.tail {
+                        let shadowed: BTreeSet<String> = blk
+                            .stmts
+                            .iter()
+                            .filter_map(|s| match s {
+                                Stmt::Let { name, .. } => Some(name.clone()),
+                                _ => None,
+                            })
+                            .collect();
+                        let mut inner_env = env.clone();
+                        for s in &shadowed {
+                            inner_env.floats.remove(s);
+                            inner_env.finite_floats.remove(s);
+                        }
+                        let inner_prems: Vec<(Expr, BTreeMap<String, String>)> = if shadowed.is_empty() {
+                            smt_premises.to_vec()
+                        } else {
+                            smt_premises
+                                .iter()
+                                .filter(|(p, sub)| {
+                                    let mut used = BTreeSet::new();
+                                    collect_expr_var_refs(p, sub, &mut used);
+                                    used.is_disjoint(&shadowed)
+                                })
+                                .cloned()
+                                .collect()
+                        };
                         let diag_before = self.diagnostics.len();
-                        self.check_expr_satisfies_type(then_e, ty, env, smt_int_vars, smt_premises, context, span);
-                        self.check_expr_satisfies_type(eb, ty, env, smt_int_vars, smt_premises, context, span);
+                        let proofs_before = self.proofs.len();
+                        self.check_expr_satisfies_type(
+                            tail_e,
+                            ty,
+                            &inner_env,
+                            smt_int_vars,
+                            &inner_prems,
+                            context,
+                            span,
+                        );
                         if self.diagnostics.len() == diag_before {
                             return;
                         }
                         self.diagnostics.truncate(diag_before);
+                        self.proofs.truncate(proofs_before);
                     }
+                }
+            } else if let ExprKind::Match { arms, .. } = &expr.kind {
+                if !arms.is_empty() {
+                    let diag_before = self.diagnostics.len();
+                    let proofs_before = self.proofs.len();
+                    for arm in arms {
+                        let mut bound = BTreeSet::new();
+                        for pat in &arm.patterns {
+                            collect_pattern_bindings(pat, &mut bound);
+                        }
+                        let mut arm_env = env.clone();
+                        for b in &bound {
+                            arm_env.floats.remove(b);
+                            arm_env.finite_floats.remove(b);
+                        }
+                        let arm_prems: Vec<(Expr, BTreeMap<String, String>)> = if bound.is_empty() {
+                            smt_premises.to_vec()
+                        } else {
+                            smt_premises
+                                .iter()
+                                .filter(|(p, sub)| {
+                                    let mut used = BTreeSet::new();
+                                    collect_expr_var_refs(p, sub, &mut used);
+                                    used.is_disjoint(&bound)
+                                })
+                                .cloned()
+                                .collect()
+                        };
+                        self.check_expr_satisfies_type(
+                            &arm.body,
+                            ty,
+                            &arm_env,
+                            smt_int_vars,
+                            &arm_prems,
+                            context,
+                            span,
+                        );
+                    }
+                    if self.diagnostics.len() == diag_before {
+                        return;
+                    }
+                    self.diagnostics.truncate(diag_before);
+                    self.proofs.truncate(proofs_before);
                 }
             }
             if let Some(fval) = eval_const_float(expr, &self.consts) {
@@ -9005,85 +9174,148 @@ impl CheckerCtx {
                     return;
                 }
             }
-            // L0 symbolic float interval check (e.g. `(a + b) * 0.5` where `a, b in [0.0, 1.0]`)
-            if let Some((lo, hi)) = env.eval_abs_float(expr, None) {
-                if check_float_refinement_l0(effective_pred, lo) == Some(true)
-                    && check_float_refinement_l0(effective_pred, hi) == Some(true)
-                {
+            // L0 symbolic float interval check (strictly sound for convex predicates & finite `Float64` intervals!)
+            let val_fsort = self
+                .float_sort_of_ty(ty)
+                .unwrap_or(crate::smt::SmtSort::Float64);
+            if val_fsort == crate::smt::SmtSort::Float64 {
+                if let Some((lo, hi)) = env.eval_abs_float(expr, None) {
+                    if lo.is_finite()
+                        && hi.is_finite()
+                        && lo <= hi
+                        && check_float_interval_l0(effective_pred, lo, hi) == Some(true)
+                    {
+                        self.proofs.push(ProofRecord {
+                            obligation: format!("{} satisfies float refinement `{}` (interval [{}, {}])", context, name, lo, hi),
+                            tier: ProofTier::L0Fast,
+                            span,
+                        });
+                        return;
+                    }
+                }
+            }
+            // L1 Z3 IEEE-754 Floating-Point symbolic proof (`Float64`/`Float32`), with sound
+            // Stage-1 dead-binding pruning (avoids bit-blasting unrelated `fp.div`/`fp.mul` locals)
+            // and sound IEEE-754 RNE Real-abstraction fallback ONLY when `QF_FP` returns `Unknown`
+            // on provably finite & bounded variables (never overriding a `Counterexample`!).
+            let mut fail_note: String = "expression outside supported float SMT fragment".into();
+            if self.expr_smt_encodable(expr) {
+                let mut subst = BTreeMap::new();
+                subst.insert("self".into(), "__val".into());
+                let mut needed_vars = BTreeSet::new();
+                collect_expr_var_refs(expr, &BTreeMap::new(), &mut needed_vars);
+                collect_expr_var_refs(pred, &subst, &mut needed_vars);
+
+                let run_float_smt = |prems: &[(Expr, BTreeMap<String, String>)]| -> Result<SmtOutcome, String> {
+                    let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                    self.declare_query_vars(&mut q, smt_int_vars);
+                    match val_fsort {
+                        crate::smt::SmtSort::Float32 => q.declare_f32("__val"),
+                        _ => q.declare_f64("__val"),
+                    }
+                    for (p, s) in prems {
+                        let _ = q.add_premise_expr(p, s);
+                    }
+                    q.add_binding_eq("__val", expr, &BTreeMap::new())?;
+                    q.set_goal_expr(pred, &subst)?;
+                    Ok(q.solve())
+                };
+
+                // Stage 1 (strictly sound subset): keep only premises relevant to `needed_vars`
+                // and drop dead `(__smt_bind_eq lhs rhs)` bindings for unrelated variables.
+                let relevant_prems: Vec<(Expr, BTreeMap<String, String>)> = smt_premises
+                    .iter()
+                    .filter(|(p, s)| {
+                        if let ExprKind::Call { callee, args } = &p.kind {
+                            if matches!(&callee.kind, ExprKind::Ident(f) if f == "__smt_bind_eq")
+                                && args.len() == 2
+                            {
+                                let mut lhs_vars = BTreeSet::new();
+                                collect_expr_var_refs(&args[0].value, s, &mut lhs_vars);
+                                return !lhs_vars.is_disjoint(&needed_vars);
+                            }
+                        }
+                        let mut pvars = BTreeSet::new();
+                        collect_expr_var_refs(p, s, &mut pvars);
+                        !pvars.is_disjoint(&needed_vars)
+                    })
+                    .cloned()
+                    .collect();
+
+                let stage1_outcome = if relevant_prems.len() < smt_premises.len() {
+                    run_float_smt(&relevant_prems)
+                } else {
+                    Err("skip".into())
+                };
+                if matches!(stage1_outcome, Ok(SmtOutcome::Proved)) {
                     self.proofs.push(ProofRecord {
-                        obligation: format!("{} satisfies float refinement `{}` (interval [{}, {}])", context, name, lo, hi),
-                        tier: ProofTier::L0Fast,
+                        obligation: format!("{} satisfies float refinement `{}`", context, name),
+                        tier: ProofTier::L1Smt,
                         span,
                     });
                     return;
                 }
-            }
-            // L1 Z3 IEEE-754 Floating-Point symbolic proof (`Float64`/`Float32`), with sound
-            // IEEE-754 RNE Real-abstraction fallback ONLY when `QF_FP` returns `Unknown` on
-            // provably finite & bounded variables (never overriding a `Counterexample`!).
-            if self.expr_smt_encodable(expr) {
-                let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-                self.declare_query_vars(&mut q, smt_int_vars);
-                let val_fsort = self
-                    .float_sort_of_ty(ty)
-                    .unwrap_or(crate::smt::SmtSort::Float64);
-                match val_fsort {
-                    crate::smt::SmtSort::Float32 => q.declare_f32("__val"),
-                    _ => q.declare_f64("__val"),
-                }
-                for (p, s) in smt_premises {
-                    let _ = q.add_premise_expr(p, s);
-                }
-                if q.add_binding_eq("__val", expr, &BTreeMap::new()).is_ok() {
-                    let mut subst = BTreeMap::new();
-                    subst.insert("self".into(), "__val".into());
-                    if q.set_goal_expr(pred, &subst).is_ok() {
-                        match q.solve() {
-                            SmtOutcome::Proved => {
+
+                // Stage 2: full premises (required before emitting Counterexample or Unknown!)
+                match run_float_smt(smt_premises) {
+                    Ok(SmtOutcome::Proved) => {
+                        self.proofs.push(ProofRecord {
+                            obligation: format!("{} satisfies float refinement `{}`", context, name),
+                            tier: ProofTier::L1Smt,
+                            span,
+                        });
+                        return;
+                    }
+                    Ok(SmtOutcome::Counterexample(ce)) => {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0410".into(),
+                            message: format!("{} may violate float refinement `{}`", context, name),
+                            span,
+                            notes: vec!["counterexample found by L1 SMT (Z3 IEEE-754)".into()],
+                            counterexample: ce,
+                        });
+                        return;
+                    }
+                    Ok(SmtOutcome::Unknown(msg)) => {
+                        if let Some(bounds) = self.collect_bounded_floats_for_expr(expr, env) {
+                            if crate::smt::try_prove_bounded_ieee_real_abstraction(
+                                expr,
+                                effective_pred,
+                                &subst,
+                                "__val",
+                                &bounds,
+                                smt_premises,
+                                &self.smt_pure_fns,
+                            ) {
                                 self.proofs.push(ProofRecord {
-                                    obligation: format!("{} satisfies float refinement `{}`", context, name),
+                                    obligation: format!(
+                                        "{} satisfies float refinement `{}`",
+                                        context, name
+                                    ),
                                     tier: ProofTier::L1Smt,
                                     span,
                                 });
                                 return;
                             }
-                            SmtOutcome::Counterexample(ce) => {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0410".into(),
-                                    message: format!("{} may violate float refinement `{}`", context, name),
-                                    span,
-                                    notes: vec!["counterexample found by L1 SMT (Z3 IEEE-754)".into()],
-                                    counterexample: ce,
-                                });
-                                return;
-                            }
-                            SmtOutcome::Unknown(_) => {
-                                if let Some(bounds) = self.collect_bounded_floats_for_expr(expr, env) {
-                                    if crate::smt::try_prove_bounded_ieee_real_abstraction(
-                                        expr,
-                                        effective_pred,
-                                        &subst,
-                                        "__val",
-                                        &bounds,
-                                        smt_premises,
-                                        &self.smt_pure_fns,
-                                    ) {
-                                        self.proofs.push(ProofRecord {
-                                            obligation: format!(
-                                                "{} satisfies float refinement `{}`",
-                                                context, name
-                                            ),
-                                            tier: ProofTier::L1Smt,
-                                            span,
-                                        });
-                                        return;
-                                    }
-                                }
-                            }
                         }
+                        fail_note = msg;
+                    }
+                    Err(e) => {
+                        fail_note = e;
                     }
                 }
             }
+            // Fail-Closed: never silently accept an unproved float refinement!
+            self.diagnostics.push(Diagnostic {
+                code: "E0411".into(),
+                message: format!(
+                    "unproved float refinement `{}` for {} (Fail-Closed)",
+                    name, context
+                ),
+                span,
+                notes: vec![fail_note],
+                counterexample: BTreeMap::new(),
+            });
             return;
         }
 
@@ -10739,6 +10971,141 @@ fn check_float_refinement_l0(pred: &Expr, self_val: f64) -> Option<bool> {
             Some(eval_float_term(&args[0].value, self_val)?.is_finite())
         }
         _ => None,
+    }
+}
+
+/// Strictly sound float interval predicate check for `self in [lo, hi]` (with finite `lo <= hi`).
+/// Unlike naive endpoint evaluation (which is unsound for non-convex predicates like `self != 0.0`
+/// on `[-1.0, 1.0]`), this only returns `Some(true)` when EVERY `x in [lo, hi]` satisfies `pred`.
+fn check_float_interval_l0(pred: &Expr, lo: f64, hi: f64) -> Option<bool> {
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return None;
+    }
+    fn const_float(e: &Expr) -> Option<f64> {
+        match &e.kind {
+            ExprKind::Float(x) if x.is_finite() => Some(*x),
+            ExprKind::Int(n) => Some(*n as f64),
+            ExprKind::Unary { op: UnOp::Neg, expr } => const_float(expr).map(|v| -v),
+            _ => None,
+        }
+    }
+    let is_self = |e: &Expr| matches!(&e.kind, ExprKind::Ident(s) if s == "self");
+    match &pred.kind {
+        ExprKind::Binary { op: BinOp::And, left, right } => Some(
+            check_float_interval_l0(left, lo, hi)? && check_float_interval_l0(right, lo, hi)?,
+        ),
+        ExprKind::Binary { op: BinOp::Or, left, right } => {
+            if check_float_interval_l0(left, lo, hi) == Some(true)
+                || check_float_interval_l0(right, lo, hi) == Some(true)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let (norm_op, c) = if is_self(left) {
+                (*op, const_float(right)?)
+            } else if is_self(right) {
+                let flipped = match op {
+                    BinOp::Lt => BinOp::Gt,
+                    BinOp::Le => BinOp::Ge,
+                    BinOp::Gt => BinOp::Lt,
+                    BinOp::Ge => BinOp::Le,
+                    BinOp::Eq => BinOp::Eq,
+                    BinOp::Ne => BinOp::Ne,
+                    _ => return None,
+                };
+                (flipped, const_float(left)?)
+            } else {
+                return None;
+            };
+            match norm_op {
+                BinOp::Ge => Some(lo >= c),
+                BinOp::Gt => Some(lo > c),
+                BinOp::Le => Some(hi <= c),
+                BinOp::Lt => Some(hi < c),
+                BinOp::Eq => Some(lo == c && hi == c),
+                BinOp::Ne => Some(hi < c || lo > c),
+                _ => None,
+            }
+        }
+        ExprKind::Call { callee, args }
+            if matches!(&callee.kind, ExprKind::Ident(f) if f == "is_finite")
+                && args.len() == 1
+                && is_self(&args[0].value) =>
+        {
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
+fn collect_expr_var_refs(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    out: &mut BTreeSet<String>,
+) {
+    match &expr.kind {
+        ExprKind::Ident(s) => {
+            if let Some(rep) = subst.get(s) {
+                out.insert(rep.clone());
+            } else {
+                out.insert(s.clone());
+            }
+        }
+        ExprKind::Field { target, field } => {
+            if let ExprKind::Ident(b) = &target.kind {
+                let base = subst.get(b).map(|s| s.as_str()).unwrap_or(b.as_str());
+                out.insert(format!("{}.{}", base, field));
+                out.insert(base.to_string());
+            } else {
+                collect_expr_var_refs(target, subst, out);
+            }
+        }
+        ExprKind::Old(inner)
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. } => {
+            collect_expr_var_refs(inner, subst, out);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_var_refs(left, subst, out);
+            collect_expr_var_refs(right, subst, out);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_var_refs(&a.value, subst, out);
+            }
+        }
+        ExprKind::Index { target, index } => {
+            collect_expr_var_refs(target, subst, out);
+            collect_expr_var_refs(index, subst, out);
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_expr_var_refs(cond, subst, out);
+            if let Some(t) = &then_block.tail {
+                collect_expr_var_refs(t, subst, out);
+            }
+            if let Some(eb) = else_branch {
+                collect_expr_var_refs(eb, subst, out);
+            }
+        }
+        ExprKind::Block(b) => {
+            if let Some(t) = &b.tail {
+                collect_expr_var_refs(t, subst, out);
+            }
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_expr_var_refs(lo, subst, out);
+            collect_expr_var_refs(hi, subst, out);
+            collect_expr_var_refs(body, subst, out);
+        }
+        _ => {}
     }
 }
 

@@ -482,15 +482,20 @@ impl IncrementalDb {
     }
 }
 
-/// Persistent disk verification cache (`.tenon-cache/verify_v3.json`) keyed by full structural
+/// Cache format/semantics version for `.tenon-cache/verify_<ver>.json`.
+/// Bump whenever verifier semantics change (e.g. IEEE-754 float SMT / Fail-Closed rules)
+/// so previously cached PASS reports from older verifier versions are never reused.
+pub const VERIFY_CACHE_VERSION: &str = "v4";
+
+/// Persistent disk verification cache (`.tenon-cache/verify_v4.json`) keyed by full structural
 /// SHA-256 hash (`program_full_hash` covering all items, fields, variadic flags, views, metadata).
 /// Returns `(CheckReport, cache_hit)`.
 pub fn check_program_cached_on_disk(
     prog: &Program,
     cache_dir: &std::path::Path,
 ) -> (CheckReport, bool) {
-    let key = format!("v3_{}", program_full_hash(prog));
-    let cache_file = cache_dir.join("verify_v3.json");
+    let key = format!("{}_{}", VERIFY_CACHE_VERSION, program_full_hash(prog));
+    let cache_file = cache_dir.join(format!("verify_{}.json", VERIFY_CACHE_VERSION));
     let mut map: BTreeMap<String, CheckReport> = std::fs::read_to_string(&cache_file)
         .ok()
         .and_then(|txt| serde_json::from_str(&txt).ok())
@@ -508,7 +513,11 @@ pub fn check_program_cached_on_disk(
         map.insert(key, report.clone());
         let _ = std::fs::create_dir_all(cache_dir);
         if let Ok(json) = serde_json::to_string(&map) {
-            let tmp = cache_dir.join(format!("verify_v3_{}.tmp", std::process::id()));
+            let tmp = cache_dir.join(format!(
+                "verify_{}_{}.tmp",
+                VERIFY_CACHE_VERSION,
+                std::process::id()
+            ));
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, &cache_file);
             }
@@ -609,6 +618,44 @@ pub fn main() Int {
             !r2.ok && r2.diagnostics.iter().any(|d| d.code == "E0202"),
             "non-variadic call with extra arg must fail with E0202, got: {:?}",
             r2.diagnostics
+        );
+    }
+
+    #[test]
+    fn stale_v3_disk_cache_is_invalidated_by_v4_verifier() {
+        let src = r#"
+pub pure fn inc(x Float) Float { x + 1.0 }
+pub fn check_inc(x Float) Float
+    ensures result > x
+{
+    inc(x)
+}
+"#;
+        let prog = parse(src).unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tenon_verify_v4_cache_invalidation_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        // Seed a legacy `verify_v3.json` entry claiming PASS (as produced by b689745).
+        let fake_pass = check_program(&parse("pub fn ok() Int { 1 }").unwrap());
+        assert!(fake_pass.ok);
+        let mut stale_map = BTreeMap::new();
+        stale_map.insert(format!("v3_{}", program_full_hash(&prog)), fake_pass);
+        std::fs::write(
+            cache_dir.join("verify_v3.json"),
+            serde_json::to_string(&stale_map).unwrap(),
+        )
+        .unwrap();
+
+        let (report, hit) = check_program_cached_on_disk(&prog, &cache_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert!(!hit, "v4 verifier must NEVER hit stale verify_v3.json cache");
+        assert!(
+            !report.ok && report.diagnostics.iter().any(|d| d.code == "V1004"),
+            "unbounded float inc(x) > x must fail with V1004, got: {:?}",
+            report.diagnostics
         );
     }
 }

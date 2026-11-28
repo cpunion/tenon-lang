@@ -2658,8 +2658,9 @@ pub pure fn lerp_unit(a UnitFloat, b UnitFloat, t UnitFloat) UnitFloat {
         q_int.add_premise_expr(expr, &subst_int).unwrap();
         let rendered_int = q_int.render_smtlib().unwrap();
         assert!(
-            rendered_int.contains("(and ok (>= (to_real n) 0.0))"),
-            "expected `(and ok (>= (to_real n) 0.0))`, got:\n{}",
+            rendered_int.contains("(and ok (fp.geq ((_ to_fp 11 53) RNE (to_real n)) (fp #b0 ")
+                && !rendered_int.contains("(to_real ok)"),
+            "expected Bool `ok` untouched and Int `n` promoted to IEEE-754 Float64, got:\n{}",
             rendered_int
         );
 
@@ -2789,8 +2790,8 @@ pub pure fn inc32_bounded_ok(x SmallF32) Float32
             "expected IEEE-754 Float64 pure fn `fid` in SMT proof certificates"
         );
         assert!(
-            certs_ok.iter().any(|c| c.smtlib2.contains("(fp.add RNE x ((_ to_fp 11 53) RNE 1.0))")),
-            "expected IEEE-754 Float64 `fp.add RNE` for `inc` in SMT proof certificates"
+            certs_ok.iter().any(|c| c.smtlib2.contains("(fp.add RNE x (fp #b0 #b01111111111 #b0000000000000000000000000000000000000000000000000000))")),
+            "expected exact IEEE-754 Float64 bit-pattern `fp.add RNE` for `inc` in SMT proof certificates"
         );
 
         // 2. SOUNDNESS: Unbounded `inc(x) > x` (even with `is_finite(x)`!) MUST be rejected with V1004
@@ -2940,6 +2941,185 @@ pub pure fn tensor_fill_and_discard(n Int where self >= 1, factor Float) Int
             rep.ok,
             "expected Bool ensures (param + record field), Float32 list_filled, and `_` discards to verify cleanly: {:?}",
             rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn round7_float_soundness_fail_closed_overflow_literal_rtz_and_bool_pure_fn() {
+        // 1. P1-1: Float refinement `NoZero` MUST fail-closed (never silently pass on Z3 unknown)
+        //    and non-convex `self != 0.0` on `[-1.0, 1.0]` must also be rejected.
+        let nozero_src = r#"
+pub type NoZero = Float where self != 0.0
+pub type UnitSym = Float where -1.0 <= self && self <= 1.0
+
+pub fn bad_mul(x Float, y Float) NoZero {
+    x * y
+}
+
+pub fn bad_sym(x UnitSym) NoZero {
+    x
+}
+"#;
+        let rep_nz = check_program(&parse(nozero_src).unwrap());
+        assert!(
+            !rep_nz.ok && rep_nz.diagnostics.len() >= 2,
+            "expected both bad_mul and bad_sym to fail with E0410/E0411, got: {:?}",
+            rep_nz.diagnostics
+        );
+        assert!(
+            rep_nz
+                .diagnostics
+                .iter()
+                .all(|d| d.code == "E0410" || d.code == "E0411"),
+            "expected E0410/E0411 diagnostics, got: {:?}",
+            rep_nz.diagnostics
+        );
+
+        // 2. P1-2: Intermediate overflow `(x * y) * 0.0` on `[1.0, 1e308]` can produce `Inf * 0.0 = NaN`
+        //    so `ensures result == 0.0` MUST be rejected! Whereas safe `[1.0, 1000.0]` MUST pass.
+        let overflow_bad = r#"
+pub type HugePos = Float where self >= 1.0 && self <= 1e308
+
+pub fn mul_overflow_zero(x HugePos, y HugePos) Float
+    ensures result == 0.0
+{
+    (x * y) * 0.0
+}
+"#;
+        let rep_ovf = check_program(&parse(overflow_bad).unwrap());
+        assert!(
+            !rep_ovf.ok
+                && rep_ovf
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "V1004" || d.code == "V1005"),
+            "expected intermediate overflow `(x * y) * 0.0 == 0.0` on [1, 1e308] to fail, got: {:?}",
+            rep_ovf.diagnostics
+        );
+
+        let safe_mul_zero = r#"
+pub type SmallPos = Float where self >= 1.0 && self <= 1000.0
+
+pub fn mul_safe_zero(x SmallPos, y SmallPos) Float
+    ensures result == 0.0
+{
+    (x * y) * 0.0
+}
+"#;
+        let rep_safe = check_program(&parse(safe_mul_zero).unwrap());
+        assert!(
+            rep_safe.ok,
+            "expected non-overflowing `(x * y) * 0.0 == 0.0` on [1, 1000] to pass: {:?}",
+            rep_safe.diagnostics
+        );
+
+        // 3. P1-3: Tiny literal `0.0000000000001` (1e-13) MUST NOT be rounded to `0.0`!
+        let tiny_bad = r#"
+pub pure fn tiny(x Float) Float { x + 0.0000000000001 }
+
+pub fn bad_tiny(x Float) Float
+    requires x == 0.0
+    ensures result == x
+{
+    tiny(x)
+}
+"#;
+        let rep_tiny_bad = check_program(&parse(tiny_bad).unwrap());
+        assert!(
+            !rep_tiny_bad.ok && rep_tiny_bad.diagnostics.iter().any(|d| d.code == "V1004"),
+            "expected tiny(0.0) == 0.0 to be disproved with V1004, got: {:?}",
+            rep_tiny_bad.diagnostics
+        );
+
+        let tiny_ok = r#"
+pub pure fn tiny(x Float) Float { x + 0.0000000000001 }
+
+pub fn ok_tiny(x Float) Float
+    requires x == 0.0
+    ensures result > x
+{
+    tiny(x)
+}
+"#;
+        let rep_tiny_ok = check_program(&parse(tiny_ok).unwrap());
+        assert!(
+            rep_tiny_ok.ok,
+            "expected tiny(0.0) > 0.0 to pass: {:?}",
+            rep_tiny_ok.diagnostics
+        );
+
+        // 4. P1-4: Negative float-to-int cast truncates toward zero (RTZ): `-1.5 as Int == -1`, NOT `-2`!
+        let rtz_bad = r#"
+pub fn bad_floor(x Float) Int
+    requires x == -1.5
+    ensures result == -2
+{
+    x as Int
+}
+"#;
+        let rep_rtz_bad = check_program(&parse(rtz_bad).unwrap());
+        assert!(
+            !rep_rtz_bad.ok && rep_rtz_bad.diagnostics.iter().any(|d| d.code == "V1004"),
+            "expected `-1.5 as Int == -2` to be disproved with V1004, got: {:?}",
+            rep_rtz_bad.diagnostics
+        );
+
+        let rtz_ok = r#"
+pub fn ok_neg(x Float) Int
+    requires x == -1.5
+    ensures result == -1
+{
+    x as Int
+}
+
+pub fn ok_pos(x Float) Int
+    requires x == 1.9
+    ensures result == 1
+{
+    x as Int
+}
+
+pub fn ok_neg_half(x Float) Int
+    requires x == -0.5
+    ensures result == 0
+{
+    x as Int
+}
+"#;
+        let rep_rtz_ok = check_program(&parse(rtz_ok).unwrap());
+        assert!(
+            rep_rtz_ok.ok,
+            "expected RTZ float-to-int casts (-1.5->-1, 1.9->1, -0.5->0) to pass: {:?}",
+            rep_rtz_ok.diagnostics
+        );
+
+        // 5. P2-7: Bool-returning pure function taking Float / Float32 called with float literal!
+        let bool_pure_fn = r#"
+pub pure fn nonnegative(x Float) Bool {
+    x >= 0.0
+}
+
+pub pure fn nonnegative32(x Float32) Bool {
+    x >= 0.0
+}
+
+pub fn check_zero() Bool
+    ensures result == true
+{
+    nonnegative(0.0)
+}
+
+pub fn check_zero32() Bool
+    ensures result == true
+{
+    nonnegative32(0.0)
+}
+"#;
+        let rep_bp = check_program(&parse(bool_pure_fn).unwrap());
+        assert!(
+            rep_bp.ok,
+            "expected Bool-returning float pure fns called with 0.0 to pass: {:?}",
+            rep_bp.diagnostics
         );
     }
 }

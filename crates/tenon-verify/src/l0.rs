@@ -543,33 +543,62 @@ impl L0Env {
             ExprKind::Binary { op, left, right } => {
                 let (l0, l1) = self.eval_abs_float(left, self_var)?;
                 let (r0, r1) = self.eval_abs_float(right, self_var)?;
+                if l0.is_nan() || l1.is_nan() || r0.is_nan() || r1.is_nan() {
+                    return None;
+                }
                 match op {
-                    BinOp::Add => Some((l0 + r0, l1 + r1)),
-                    BinOp::Sub => Some((l0 - r1, l1 - r0)),
-                    BinOp::Mul => {
-                        if l0 >= 0.0 && r0 >= 0.0 {
-                            let hi = if l1.is_finite() && r1.is_finite() { l1 * r1 } else { f64::INFINITY };
-                            return Some((l0 * r0, hi));
+                    BinOp::Add => {
+                        let lo = l0 + r0;
+                        let hi = l1 + r1;
+                        if lo.is_nan() || hi.is_nan() {
+                            None
+                        } else {
+                            Some((lo, hi))
                         }
+                    }
+                    BinOp::Sub => {
+                        let lo = l0 - r1;
+                        let hi = l1 - r0;
+                        if lo.is_nan() || hi.is_nan() {
+                            None
+                        } else {
+                            Some((lo, hi))
+                        }
+                    }
+                    BinOp::Mul => {
                         if l0.is_finite() && l1.is_finite() && r0.is_finite() && r1.is_finite() {
                             let ps = [l0 * r0, l0 * r1, l1 * r0, l1 * r1];
+                            if ps.iter().any(|v| v.is_nan()) {
+                                return None;
+                            }
                             let mn = ps.iter().copied().fold(f64::INFINITY, f64::min);
                             let mx = ps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                             Some((mn, mx))
+                        } else if l0 > 0.0 && r0 > 0.0 {
+                            let lo = l0 * r0;
+                            let hi = l1 * r1;
+                            if lo.is_nan() || hi.is_nan() {
+                                None
+                            } else {
+                                Some((lo, hi))
+                            }
                         } else {
+                            // `0.0 * Inf` produces `NaN`; refuse to fabricate a finite interval!
                             None
                         }
                     }
                     BinOp::Div if r0 > 0.0 || r1 < 0.0 => {
-                        if l0 >= 0.0 && r0 > 0.0 {
-                            let hi = if l1.is_finite() { l1 / r0 } else { f64::INFINITY };
-                            return Some((0.0, hi));
-                        }
                         if l0.is_finite() && l1.is_finite() && r0.is_finite() && r1.is_finite() {
                             let qs = [l0 / r0, l0 / r1, l1 / r0, l1 / r1];
+                            if qs.iter().any(|v| v.is_nan()) {
+                                return None;
+                            }
                             let mn = qs.iter().copied().fold(f64::INFINITY, f64::min);
                             let mx = qs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                             Some((mn, mx))
+                        } else if l0 >= 0.0 && r0 > 0.0 && r1.is_finite() {
+                            let hi = if l1.is_finite() { l1 / r0 } else { f64::INFINITY };
+                            if hi.is_nan() { None } else { Some((0.0, hi)) }
                         } else {
                             None
                         }

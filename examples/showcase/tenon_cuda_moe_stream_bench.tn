@@ -104,7 +104,18 @@ fn run_cuda_config(
     if print_text {
         println("  OUTPUT >> " ++ gen_text)
     }
-    model.destroy()
+    match model.destroy() {
+        None => {}
+        Some(rem) => {
+            match rem.destroy() {
+                None => {}
+                Some(still_live) => {
+                    let leaked_h = still_live.into_raw_handle()
+                    println("[tenon-cuda-bench] error: CUDA/GDS model destroy failed after retry (handle=" ++ int_to_text(leaked_h) ++ ")")
+                }
+            }
+        }
+    }
     out_ids
 }
 

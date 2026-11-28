@@ -186,7 +186,7 @@ fn disk_cache_path() -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v1.json"))
+    Some(cwd.join(".tenon-cache").join("vc_cache_v2.json"))
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
@@ -214,7 +214,7 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
         return;
     }
     if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v1.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!("vc_cache_v2.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -328,6 +328,23 @@ impl SmtQuery {
 
     pub fn uses_ieee_fp(&self) -> bool {
         self.vars.values().any(|s| s.is_fp())
+            || self
+                .premises
+                .iter()
+                .any(|p| p.contains("(fp ") || p.contains("fp."))
+            || self.goal.contains("(fp ")
+            || self.goal.contains("fp.")
+            || self.pure_fns.values().any(|f| {
+                f.ret_ty
+                    .as_ref()
+                    .and_then(|t| type_to_smt_sort_enum(t).ok())
+                    .is_some_and(|s| s.is_fp())
+                    || f.params.iter().any(|p| {
+                        type_to_smt_sort_enum(&p.ty)
+                            .ok()
+                            .is_some_and(|s| s.is_fp())
+                    })
+            })
     }
 
     pub fn float_var_sorts(&self) -> BTreeMap<String, SmtSort> {
@@ -345,6 +362,10 @@ impl SmtQuery {
                 if s.is_float_like() { Some((name.clone(), s)) } else { None }
             })
             .collect()
+    }
+
+    pub fn fn_param_sorts(&self) -> BTreeMap<String, Vec<SmtSort>> {
+        fn_param_sorts_from_map(&self.pure_fns)
     }
 
     pub fn real_var_set(&self) -> BTreeSet<String> {
@@ -474,14 +495,28 @@ impl SmtQuery {
         }
         let fvars = self.float_var_sorts();
         let ffns = self.float_fn_sorts();
+        let fparams = self.fn_param_sorts();
         let eff_default = default_fp.or_else(|| {
-            if self.uses_ieee_fp() {
-                Some(SmtSort::Float64)
-            } else {
+            if self.vars.values().any(|s| *s == SmtSort::Real)
+                && !self.vars.values().any(|s| s.is_fp())
+            {
                 None
+            } else {
+                Some(SmtSort::Float64)
             }
         });
-        encode_expr_with_float_env(expr, subst, &fvars, &ffns, eff_default)
+        let eff_subst_owned;
+        let eff_subst = if !subst.contains_key("self")
+            && self.vars.keys().any(|k| k.starts_with("self."))
+        {
+            let mut s = subst.clone();
+            s.insert("self".into(), "self".into());
+            eff_subst_owned = s;
+            &eff_subst_owned
+        } else {
+            subst
+        };
+        encode_expr_with_float_env_and_params(expr, eff_subst, &fvars, &ffns, &fparams, eff_default)
     }
 
     pub fn encode_block(
@@ -506,14 +541,28 @@ impl SmtQuery {
         }
         let fvars = self.float_var_sorts();
         let ffns = self.float_fn_sorts();
+        let fparams = self.fn_param_sorts();
         let eff_default = default_fp.or_else(|| {
-            if self.uses_ieee_fp() {
-                Some(SmtSort::Float64)
-            } else {
+            if self.vars.values().any(|s| *s == SmtSort::Real)
+                && !self.vars.values().any(|s| s.is_fp())
+            {
                 None
+            } else {
+                Some(SmtSort::Float64)
             }
         });
-        encode_block_with_float_env(blk, subst, &fvars, &ffns, eff_default)
+        let eff_subst_owned;
+        let eff_subst = if !subst.contains_key("self")
+            && self.vars.keys().any(|k| k.starts_with("self."))
+        {
+            let mut s = subst.clone();
+            s.insert("self".into(), "self".into());
+            eff_subst_owned = s;
+            &eff_subst_owned
+        } else {
+            subst
+        };
+        encode_block_with_float_env_and_params(blk, eff_subst, &fvars, &ffns, &fparams, eff_default)
     }
 
     /// Adds a structural assignment binding `(= <lhs> <rhs>)` — ALWAYS safe for IEEE-754 `NaN`/`-0.0`!
@@ -527,11 +576,24 @@ impl SmtQuery {
             return Err("binding references non-SMT variable".into());
         }
         let lhs_sort = self.vars.get(lhs).copied();
-        let default_fp = lhs_sort.filter(|s| s.is_float_like());
+        let default_fp = lhs_sort
+            .filter(|s| s.is_float_like())
+            .or(Some(SmtSort::Float64));
         let rhs_s = self.encode_expr_with_default_fp(rhs, subst, default_fp)?;
         let fvars = self.float_var_sorts();
         let ffns = self.float_fn_sorts();
-        let rhs_sort = expr_float_sort(rhs, subst, &fvars, &ffns, default_fp);
+        let eff_subst_owned;
+        let eff_subst = if !subst.contains_key("self")
+            && self.vars.keys().any(|k| k.starts_with("self."))
+        {
+            let mut s = subst.clone();
+            s.insert("self".into(), "self".into());
+            eff_subst_owned = s;
+            &eff_subst_owned
+        } else {
+            subst
+        };
+        let rhs_sort = expr_float_sort(rhs, eff_subst, &fvars, &ffns, default_fp);
         let rhs_coerced = match lhs_sort {
             Some(target) if target.is_float_like() => coerce_to_float_sort(rhs_s, rhs_sort, target),
             _ => rhs_s,
@@ -754,6 +816,7 @@ impl SmtQuery {
         // Topologically emit pure functions; recursive pure functions get sound bounded fuel unrolling (k=4).
         let ordered = order_pure_fns(&self.pure_fns);
         let float_fns = self.float_fn_sorts();
+        let fn_param_sorts = self.fn_param_sorts();
         let mut emitted = BTreeSet::new();
         for f in ordered {
             let mut deps = Vec::new();
@@ -764,12 +827,14 @@ impl SmtQuery {
                 continue;
             }
             if !is_rec {
-                if let Ok(def) = encode_pure_fn(&f, &float_fns) {
+                if let Ok(def) = encode_pure_fn_with_params(&f, &float_fns, &fn_param_sorts) {
                     out.push_str(&def);
                     out.push('\n');
                     emitted.insert(f.name.clone());
                 }
-            } else if let Ok(defs) = encode_recursive_pure_fn(&f, 4, &float_fns) {
+            } else if let Ok(defs) =
+                encode_recursive_pure_fn_with_params(&f, 4, &float_fns, &fn_param_sorts)
+            {
                 out.push_str(&defs);
                 out.push('\n');
                 emitted.insert(f.name.clone());
@@ -1316,8 +1381,25 @@ fn type_to_smt_sort_enum(ty: &TypeExpr) -> Result<SmtSort, String> {
     }
 }
 
+pub fn fn_param_sorts_for_decl(f: &FnDecl) -> Option<Vec<SmtSort>> {
+    let mut ps = Vec::with_capacity(f.params.len());
+    for p in &f.params {
+        ps.push(type_to_smt_sort_enum(&p.ty).ok()?);
+    }
+    Some(ps)
+}
+
+pub fn fn_param_sorts_from_map(
+    pure_fns: &BTreeMap<String, FnDecl>,
+) -> BTreeMap<String, Vec<SmtSort>> {
+    pure_fns
+        .iter()
+        .filter_map(|(name, f)| Some((name.clone(), fn_param_sorts_for_decl(f)?)))
+        .collect()
+}
+
 pub fn can_encode_pure_fn(f: &FnDecl) -> bool {
-    can_encode_pure_fn_with_float_fns(f, &BTreeMap::new())
+    can_encode_pure_fn_with_env(f, &BTreeMap::new(), &BTreeMap::new())
 }
 
 pub fn can_encode_pure_fn_with_real_fns(f: &FnDecl, real_fns: &BTreeSet<String>) -> bool {
@@ -1325,14 +1407,22 @@ pub fn can_encode_pure_fn_with_real_fns(f: &FnDecl, real_fns: &BTreeSet<String>)
         .iter()
         .map(|n| (n.clone(), SmtSort::Float64))
         .collect();
-    encode_pure_fn(f, &fns).is_ok()
+    encode_pure_fn_with_params(f, &fns, &BTreeMap::new()).is_ok()
 }
 
 pub fn can_encode_pure_fn_with_float_fns(
     f: &FnDecl,
     float_fns: &BTreeMap<String, SmtSort>,
 ) -> bool {
-    encode_pure_fn(f, float_fns).is_ok()
+    encode_pure_fn_with_params(f, float_fns, &BTreeMap::new()).is_ok()
+}
+
+pub fn can_encode_pure_fn_with_env(
+    f: &FnDecl,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+) -> bool {
+    encode_pure_fn_with_params(f, float_fns, fn_param_sorts).is_ok()
 }
 
 pub fn pure_fn_callees(f: &FnDecl) -> Vec<String> {
@@ -1365,7 +1455,11 @@ fn collect_prefixed_symbols(s: &str, prefix: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn encode_pure_fn(f: &FnDecl, float_fns: &BTreeMap<String, SmtSort>) -> Result<String, String> {
+fn encode_pure_fn_with_params(
+    f: &FnDecl,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+) -> Result<String, String> {
     if !f.is_pure {
         return Err("non-pure function".into());
     }
@@ -1386,10 +1480,21 @@ fn encode_pure_fn(f: &FnDecl, float_fns: &BTreeMap<String, SmtSort>) -> Result<S
     let default_fp = if ret_sort_enum.is_fp() {
         Some(ret_sort_enum)
     } else {
-        float_vars.values().copied().find(|s| s.is_fp())
+        float_vars
+            .values()
+            .copied()
+            .find(|s| s.is_fp())
+            .or(Some(SmtSort::Float64))
     };
     let subst = BTreeMap::new();
-    let body = encode_block_with_float_env(&f.body, &subst, &float_vars, float_fns, default_fp)?;
+    let body = encode_block_with_float_env_and_params(
+        &f.body,
+        &subst,
+        &float_vars,
+        float_fns,
+        fn_param_sorts,
+        default_fp,
+    )?;
     Ok(format!(
         "(define-fun {} ({}) {} {})",
         smt_ident(&f.name),
@@ -1399,10 +1504,11 @@ fn encode_pure_fn(f: &FnDecl, float_fns: &BTreeMap<String, SmtSort>) -> Result<S
     ))
 }
 
-fn encode_recursive_pure_fn(
+fn encode_recursive_pure_fn_with_params(
     f: &FnDecl,
     fuel: usize,
     float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
 ) -> Result<String, String> {
     if !f.is_pure {
         return Err("non-pure function".into());
@@ -1428,7 +1534,11 @@ fn encode_recursive_pure_fn(
     let default_fp = if ret_sort_enum.is_fp() {
         Some(ret_sort_enum)
     } else {
-        float_vars.values().copied().find(|s| s.is_fp())
+        float_vars
+            .values()
+            .copied()
+            .find(|s| s.is_fp())
+            .or(Some(SmtSort::Float64))
     };
     let fname = smt_ident(&f.name);
     let mut out = String::new();
@@ -1441,8 +1551,14 @@ fn encode_recursive_pure_fn(
     for k in 1..=fuel {
         let mut subst = BTreeMap::new();
         subst.insert(format!("__fn__{}", f.name), format!("{}__{}", fname, k - 1));
-        let body =
-            encode_block_with_float_env(&f.body, &subst, &float_vars, float_fns, default_fp)?;
+        let body = encode_block_with_float_env_and_params(
+            &f.body,
+            &subst,
+            &float_vars,
+            float_fns,
+            fn_param_sorts,
+            default_fp,
+        )?;
         out.push_str(&format!(
             "(define-fun {}__{} ({}) {} {})\n",
             fname,
@@ -1507,12 +1623,32 @@ pub fn encode_block_with_float_env(
     float_fns: &BTreeMap<String, SmtSort>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
+    let empty_params = BTreeMap::new();
+    encode_block_with_float_env_and_params(
+        blk,
+        subst,
+        float_vars,
+        float_fns,
+        &empty_params,
+        default_fp,
+    )
+}
+
+pub fn encode_block_with_float_env_and_params(
+    blk: &Block,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    default_fp: Option<SmtSort>,
+) -> Result<String, String> {
     encode_stmts(
         &blk.stmts,
         blk.tail.as_deref(),
         subst,
         float_vars,
         float_fns,
+        fn_param_sorts,
         default_fp,
     )
 }
@@ -1523,17 +1659,32 @@ fn encode_stmts(
     subst: &BTreeMap<String, String>,
     float_vars: &BTreeMap<String, SmtSort>,
     float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
     let Some((first, rest)) = stmts.split_first() else {
         return match tail {
-            Some(e) => encode_expr_with_float_env(e, subst, float_vars, float_fns, default_fp),
+            Some(e) => encode_expr_with_float_env_and_params(
+                e,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            ),
             None => Err("empty block in pure SMT function".into()),
         };
     };
     match first {
         Stmt::Let { name, value, .. } => {
-            let v = encode_expr_with_float_env(value, subst, float_vars, float_fns, default_fp)?;
+            let v = encode_expr_with_float_env_and_params(
+                value,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             let mut next_subst = subst.clone();
             next_subst.remove(name);
             let mut next_floats = float_vars.clone();
@@ -1542,12 +1693,25 @@ fn encode_stmts(
             } else {
                 next_floats.remove(name);
             }
-            let body = encode_stmts(rest, tail, &next_subst, &next_floats, float_fns, default_fp)?;
+            let body = encode_stmts(
+                rest,
+                tail,
+                &next_subst,
+                &next_floats,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             Ok(format!("(let (({} {})) {})", smt_ident(name), v, body))
         }
-        Stmt::Return { value: Some(e), .. } => {
-            encode_expr_with_float_env(e, subst, float_vars, float_fns, default_fp)
-        }
+        Stmt::Return { value: Some(e), .. } => encode_expr_with_float_env_and_params(
+            e,
+            subst,
+            float_vars,
+            float_fns,
+            fn_param_sorts,
+            default_fp,
+        ),
         Stmt::Expr {
             expr:
                 Expr {
@@ -1561,41 +1725,129 @@ fn encode_stmts(
                 },
             ..
         } => {
-            let c = encode_expr_with_float_env(cond, subst, float_vars, float_fns, default_fp)?;
-            let t =
-                encode_block_with_float_env(then_block, subst, float_vars, float_fns, default_fp)?;
-            let e = encode_stmts(rest, tail, subst, float_vars, float_fns, default_fp)?;
+            let c = encode_expr_with_float_env_and_params(
+                cond,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
+            let t = encode_block_with_float_env_and_params(
+                then_block,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
+            let e = encode_stmts(
+                rest,
+                tail,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         _ => Err("unsupported statement in pure SMT function".into()),
     }
 }
 
+/// Computes the exact decimal representation of `mant * 2^shift` (zero precision loss, zero scientific notation).
+fn big_mul_pow2_dec(mant: u64, shift: u32) -> String {
+    const BASE: u64 = 1_000_000_000;
+    let mut limbs: Vec<u32> = Vec::new();
+    let mut v = mant;
+    if v == 0 {
+        return "0".into();
+    }
+    while v > 0 {
+        limbs.push((v % BASE) as u32);
+        v /= BASE;
+    }
+    let mut rem = shift;
+    while rem > 0 {
+        let step = rem.min(28);
+        let mult = 1u64 << step;
+        let mut carry: u64 = 0;
+        for d in &mut limbs {
+            let cur = (*d as u64) * mult + carry;
+            *d = (cur % BASE) as u32;
+            carry = cur / BASE;
+        }
+        while carry > 0 {
+            limbs.push((carry % BASE) as u32);
+            carry /= BASE;
+        }
+        rem -= step;
+    }
+    let mut s = limbs.pop().unwrap().to_string();
+    for d in limbs.into_iter().rev() {
+        s.push_str(&format!("{:09}", d));
+    }
+    s
+}
+
+/// Exact SMT-LIB2 `Real` representation of any finite IEEE-754 `f64` (exact dyadic rational,
+/// ZERO decimal truncation or scientific notation).
 fn format_smt_real(x: f64) -> Result<String, String> {
     if !x.is_finite() {
-        return Err("non-finite float in SMT".into());
+        return Err("non-finite float in SMT Real".into());
     }
+    if x == 0.0 {
+        return Ok("0.0".into());
+    }
+    let neg = x.is_sign_negative();
     let abs = x.abs();
-    let s = format!("{:.12}", abs);
-    let trimmed = s.trim_end_matches('0');
-    let dec = if trimmed.ends_with('.') {
-        format!("{}0", trimmed)
+    let mag = if abs.fract() == 0.0 && abs < 9_007_199_254_740_992.0 {
+        format!("{:.1}", abs)
     } else {
-        trimmed.to_string()
+        let bits = abs.to_bits();
+        let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & ((1u64 << 52) - 1);
+        let (mut mant, mut exp2) = if raw_exp == 0 {
+            (frac, 1 - 1023 - 52)
+        } else {
+            ((1u64 << 52) | frac, raw_exp - 1023 - 52)
+        };
+        let tz = mant.trailing_zeros() as i32;
+        mant >>= tz;
+        exp2 += tz;
+        if exp2 >= 0 {
+            format!("{}.0", big_mul_pow2_dec(mant, exp2 as u32))
+        } else {
+            format!("(/ {}.0 {}.0)", mant, big_mul_pow2_dec(1, (-exp2) as u32))
+        }
     };
-    if x < 0.0 {
-        Ok(format!("(- {})", dec))
+    if neg {
+        Ok(format!("(- {})", mag))
     } else {
-        Ok(dec)
+        Ok(mag)
     }
 }
 
+/// Bit-exact IEEE-754 SMT-LIB2 literal encoder: encodes `Float64` / `Float32` directly from
+/// their exact IEEE-754 bit patterns `(fp #bS #bE #bM)` so tiny literals like `1e-13` are NEVER rounded!
 fn format_fp_literal(x: f64, sort: SmtSort) -> Result<String, String> {
-    let dec = format_smt_real(x)?;
     match sort {
-        SmtSort::Float64 => Ok(format!("((_ to_fp 11 53) RNE {})", dec)),
-        SmtSort::Float32 => Ok(format!("((_ to_fp 8 24) RNE {})", dec)),
-        _ => Ok(dec),
+        SmtSort::Float64 => {
+            let bits = x.to_bits();
+            let sign = (bits >> 63) & 1;
+            let exp = (bits >> 52) & 0x7ff;
+            let sig = bits & 0x000f_ffff_ffff_ffff;
+            Ok(format!("(fp #b{} #b{:011b} #b{:052b})", sign, exp, sig))
+        }
+        SmtSort::Float32 => {
+            let bits = (x as f32).to_bits();
+            let sign = (bits >> 31) & 1;
+            let exp = (bits >> 23) & 0xff;
+            let sig = bits & 0x007f_ffff;
+            Ok(format!("(fp #b{} #b{:08b} #b{:023b})", sign, exp, sig))
+        }
+        _ => format_smt_real(x),
     }
 }
 
@@ -1682,6 +1934,14 @@ fn smt_term_float_sort(
         let &head = parts.first()?;
         if let Some(&fs) = float_fns.get(head) {
             return Some(fs);
+        }
+        if head == "fp" && parts.len() == 4 {
+            if parts[2].len() == 13 {
+                return Some(SmtSort::Float64);
+            }
+            if parts[2].len() == 10 {
+                return Some(SmtSort::Float32);
+            }
         }
         if head == "(_ to_fp 11 53)" {
             return Some(SmtSort::Float64);
@@ -1925,11 +2185,55 @@ pub fn encode_expr_with_real_env(
     encode_expr_with_float_env(expr, subst, &fvars, &ffns, None)
 }
 
+fn encode_fp_to_int_rtz(encoded_fp: &str, ty_name: &str) -> String {
+    match ty_name {
+        "UInt8" => format!("(bv2nat ((_ fp.to_ubv 8) RTZ {}))", encoded_fp),
+        "UInt16" => format!("(bv2nat ((_ fp.to_ubv 16) RTZ {}))", encoded_fp),
+        "UInt32" => format!("(bv2nat ((_ fp.to_ubv 32) RTZ {}))", encoded_fp),
+        "UInt64" | "USize" => format!("(bv2nat ((_ fp.to_ubv 64) RTZ {}))", encoded_fp),
+        "Int8" => format!(
+            "(let ((__tn_bv ((_ fp.to_sbv 8) RTZ {}))) (ite (bvslt __tn_bv #x00) (- (bv2nat __tn_bv) 256) (bv2nat __tn_bv)))",
+            encoded_fp
+        ),
+        "Int16" => format!(
+            "(let ((__tn_bv ((_ fp.to_sbv 16) RTZ {}))) (ite (bvslt __tn_bv #x0000) (- (bv2nat __tn_bv) 65536) (bv2nat __tn_bv)))",
+            encoded_fp
+        ),
+        "Int32" => format!(
+            "(let ((__tn_bv ((_ fp.to_sbv 32) RTZ {}))) (ite (bvslt __tn_bv #x00000000) (- (bv2nat __tn_bv) 4294967296) (bv2nat __tn_bv)))",
+            encoded_fp
+        ),
+        _ => format!(
+            "(let ((__tn_bv ((_ fp.to_sbv 64) RTZ {}))) (ite (bvslt __tn_bv #x0000000000000000) (- (bv2nat __tn_bv) 18446744073709551616) (bv2nat __tn_bv)))",
+            encoded_fp
+        ),
+    }
+}
+
 pub fn encode_expr_with_float_env(
     expr: &Expr,
     subst: &BTreeMap<String, String>,
     float_vars: &BTreeMap<String, SmtSort>,
     float_fns: &BTreeMap<String, SmtSort>,
+    default_fp: Option<SmtSort>,
+) -> Result<String, String> {
+    let empty_params = BTreeMap::new();
+    encode_expr_with_float_env_and_params(
+        expr,
+        subst,
+        float_vars,
+        float_fns,
+        &empty_params,
+        default_fp,
+    )
+}
+
+pub fn encode_expr_with_float_env_and_params(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
     match &expr.kind {
@@ -1968,7 +2272,8 @@ pub fn encode_expr_with_float_env(
             _ => Err("old(...) expects variable or field in SMT".into()),
         },
         ExprKind::Cast { expr: inner, ty } => {
-            let target_hint = match ty.display_name().as_str() {
+            let ty_name = ty.display_name();
+            let target_hint = match ty_name.as_str() {
                 "Float32" if default_fp.is_some_and(|s| s.is_fp()) => Some(SmtSort::Float32),
                 "Float" | "Float64" if default_fp.is_some_and(|s| s.is_fp()) => {
                     Some(SmtSort::Float64)
@@ -1976,8 +2281,15 @@ pub fn encode_expr_with_float_env(
                 _ => default_fp,
             };
             let inner_sort = expr_float_sort(inner, subst, float_vars, float_fns, target_hint);
-            let s = encode_expr_with_float_env(inner, subst, float_vars, float_fns, target_hint)?;
-            match ty.display_name().as_str() {
+            let s = encode_expr_with_float_env_and_params(
+                inner,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                target_hint,
+            )?;
+            match ty_name.as_str() {
                 "Float" | "Float64" => {
                     let tgt = if default_fp.is_some_and(|d| d.is_fp()) {
                         SmtSort::Float64
@@ -1997,9 +2309,14 @@ pub fn encode_expr_with_float_env(
                 "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32"
                 | "UInt64" | "USize" | "ISize" => match inner_sort {
                     Some(SmtSort::Float64 | SmtSort::Float32) => {
-                        Ok(format!("(to_int (fp.to_real {}))", s))
+                        // Tenon runtime (Cranelift `fcvt_to_sint_sat` & LLVM `fptosi`/`fptoui`)
+                        // truncates toward zero (`RTZ`), NEVER floors (`to_int`)!
+                        Ok(encode_fp_to_int_rtz(&s, ty_name.as_str()))
                     }
-                    Some(SmtSort::Real) => Ok(format!("(to_int {})", s)),
+                    Some(SmtSort::Real) => Ok(format!(
+                        "(let ((__tn_r {})) (ite (>= __tn_r 0.0) (to_int __tn_r) (- (to_int (- __tn_r)))))",
+                        s
+                    )),
                     _ => Ok(s),
                 },
                 _ => Ok(s),
@@ -2023,7 +2340,14 @@ pub fn encode_expr_with_float_env(
         }
         ExprKind::Unary { op, expr } => {
             let inner_sort = expr_float_sort(expr, subst, float_vars, float_fns, default_fp);
-            let inner = encode_expr_with_float_env(expr, subst, float_vars, float_fns, default_fp)?;
+            let inner = encode_expr_with_float_env_and_params(
+                expr,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             match op {
                 UnOp::Neg => {
                     if inner_sort.is_some_and(|s| s.is_fp()) {
@@ -2060,10 +2384,22 @@ pub fn encode_expr_with_float_env(
             let op_default = target_float.or(default_fp);
             let left_sort = expr_float_sort(left, subst, float_vars, float_fns, op_default);
             let right_sort = expr_float_sort(right, subst, float_vars, float_fns, op_default);
-            let mut l =
-                encode_expr_with_float_env(left, subst, float_vars, float_fns, op_default)?;
-            let mut r =
-                encode_expr_with_float_env(right, subst, float_vars, float_fns, op_default)?;
+            let mut l = encode_expr_with_float_env_and_params(
+                left,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                op_default,
+            )?;
+            let mut r = encode_expr_with_float_env_and_params(
+                right,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                op_default,
+            )?;
             if let Some(tf) = target_float {
                 l = coerce_to_float_sort(l, left_sort, tf);
                 r = coerce_to_float_sort(r, right_sort, tf);
@@ -2146,25 +2482,62 @@ pub fn encode_expr_with_float_env(
             then_block,
             else_branch,
         } => {
-            let c = encode_expr_with_float_env(cond, subst, float_vars, float_fns, default_fp)?;
-            let t =
-                encode_block_with_float_env(then_block, subst, float_vars, float_fns, default_fp)?;
+            let c = encode_expr_with_float_env_and_params(
+                cond,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
+            let t = encode_block_with_float_env_and_params(
+                then_block,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             let e = match else_branch {
-                Some(eb) => {
-                    encode_expr_with_float_env(eb, subst, float_vars, float_fns, default_fp)?
-                }
+                Some(eb) => encode_expr_with_float_env_and_params(
+                    eb,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    fn_param_sorts,
+                    default_fp,
+                )?,
                 None => return Err("if without else in pure SMT expression".into()),
             };
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         ExprKind::Match { scrutinee, arms } => {
-            let sc =
-                encode_expr_with_float_env(scrutinee, subst, float_vars, float_fns, default_fp)?;
-            encode_match_arms(&sc, arms, subst, float_vars, float_fns, default_fp)
+            let sc = encode_expr_with_float_env_and_params(
+                scrutinee,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
+            encode_match_arms(
+                &sc,
+                arms,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )
         }
-        ExprKind::Block(blk) => {
-            encode_block_with_float_env(blk, subst, float_vars, float_fns, default_fp)
-        }
+        ExprKind::Block(blk) => encode_block_with_float_env_and_params(
+            blk,
+            subst,
+            float_vars,
+            float_fns,
+            fn_param_sorts,
+            default_fp,
+        ),
         ExprKind::Index { target, index } => {
             let arr_s = match &target.kind {
                 ExprKind::Ident(v) => {
@@ -2193,7 +2566,14 @@ pub fn encode_expr_with_float_env(
                 }
                 _ => return Err("complex array target in SMT".into()),
             };
-            let idx_s = encode_expr_with_float_env(index, subst, float_vars, float_fns, None)?;
+            let idx_s = encode_expr_with_float_env_and_params(
+                index,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                None,
+            )?;
             Ok(format!("(select {} {})", arr_s, idx_s))
         }
         ExprKind::Quantifier {
@@ -2203,12 +2583,32 @@ pub fn encode_expr_with_float_env(
             hi,
             body,
         } => {
-            let lo_s = encode_expr_with_float_env(lo, subst, float_vars, float_fns, default_fp)?;
-            let hi_s = encode_expr_with_float_env(hi, subst, float_vars, float_fns, default_fp)?;
+            let lo_s = encode_expr_with_float_env_and_params(
+                lo,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
+            let hi_s = encode_expr_with_float_env_and_params(
+                hi,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             let mut inner_subst = subst.clone();
             inner_subst.remove(var);
-            let body_s =
-                encode_expr_with_float_env(body, &inner_subst, float_vars, float_fns, default_fp)?;
+            let body_s = encode_expr_with_float_env_and_params(
+                body,
+                &inner_subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                default_fp,
+            )?;
             let v_s = smt_ident(var);
             if *is_forall {
                 Ok(format!(
@@ -2247,11 +2647,12 @@ pub fn encode_expr_with_float_env(
                 if fname == "is_finite" && args.len() == 1 {
                     let arg_sort =
                         expr_float_sort(&args[0].value, subst, float_vars, float_fns, default_fp);
-                    let arg_s = encode_expr_with_float_env(
+                    let arg_s = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         default_fp,
                     )?;
                     if arg_sort.is_some_and(|s| s.is_fp()) {
@@ -2267,18 +2668,20 @@ pub fn encode_expr_with_float_env(
                     let rs = expr_float_sort(&args[1].value, subst, float_vars, float_fns, None);
                     let target = combine_float_sorts(ls, rs, default_fp);
                     let eff = target.or(default_fp);
-                    let l = encode_expr_with_float_env(
+                    let l = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         eff,
                     )?;
-                    let r = encode_expr_with_float_env(
+                    let r = encode_expr_with_float_env_and_params(
                         &args[1].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         eff,
                     )?;
                     let l_s = expr_float_sort(&args[0].value, subst, float_vars, float_fns, eff);
@@ -2294,66 +2697,73 @@ pub fn encode_expr_with_float_env(
                     return Ok(format!("(= {} {})", lf, rf));
                 }
                 if fname == "__smt_const_array" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env(
+                    let v_s = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         None,
                     )?;
                     return Ok(format!("((as const (Array Int Int)) {})", v_s));
                 }
                 if fname == "__smt_store" && args.len() == 3 {
-                    let a_s = encode_expr_with_float_env(
+                    let a_s = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         None,
                     )?;
-                    let i_s = encode_expr_with_float_env(
+                    let i_s = encode_expr_with_float_env_and_params(
                         &args[1].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         None,
                     )?;
-                    let v_s = encode_expr_with_float_env(
+                    let v_s = encode_expr_with_float_env_and_params(
                         &args[2].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         None,
                     )?;
                     return Ok(format!("(store {} {} {})", a_s, i_s, v_s));
                 }
                 // Algebraic Datatype constructors (`Option[Int]` / `Result[Int, Int]`)
                 if fname == "Some" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env(
+                    let v_s = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         default_fp,
                     )?;
                     return Ok(format!("(TN_Some {})", v_s));
                 }
                 if fname == "Ok" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env(
+                    let v_s = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         default_fp,
                     )?;
                     return Ok(format!("(TN_Ok {})", v_s));
                 }
                 if fname == "Err" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env(
+                    let v_s = encode_expr_with_float_env_and_params(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
+                        fn_param_sorts,
                         default_fp,
                     )?;
                     return Ok(format!("(TN_Err {})", v_s));
@@ -2361,11 +2771,12 @@ pub fn encode_expr_with_float_env(
                 // Z3 Set / Map theories (`(Array Int Bool)` & `(Array Int Int)`)
                 if fname == "set_contains" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env(
+                        let k_s = encode_expr_with_float_env_and_params(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
+                            fn_param_sorts,
                             None,
                         )?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__set__{}", svar)), k_s));
@@ -2373,11 +2784,12 @@ pub fn encode_expr_with_float_env(
                 }
                 if fname == "set_insert" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env(
+                        let k_s = encode_expr_with_float_env_and_params(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
+                            fn_param_sorts,
                             None,
                         )?;
                         return Ok(format!("(store {} {} true)", smt_ident(&format!("__set__{}", svar)), k_s));
@@ -2385,11 +2797,12 @@ pub fn encode_expr_with_float_env(
                 }
                 if fname == "set_remove" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env(
+                        let k_s = encode_expr_with_float_env_and_params(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
+                            fn_param_sorts,
                             None,
                         )?;
                         return Ok(format!("(store {} {} false)", smt_ident(&format!("__set__{}", svar)), k_s));
@@ -2397,11 +2810,12 @@ pub fn encode_expr_with_float_env(
                 }
                 if fname == "map_get" && args.len() == 2 {
                     if let ExprKind::Ident(mvar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env(
+                        let k_s = encode_expr_with_float_env_and_params(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
+                            fn_param_sorts,
                             None,
                         )?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__arr__{}", mvar)), k_s));
@@ -2409,11 +2823,12 @@ pub fn encode_expr_with_float_env(
                 }
                 if fname == "map_contains" && args.len() == 2 {
                     if let ExprKind::Ident(mvar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env(
+                        let k_s = encode_expr_with_float_env_and_params(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
+                            fn_param_sorts,
                             None,
                         )?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__set__{}", mvar)), k_s));
@@ -2423,15 +2838,29 @@ pub fn encode_expr_with_float_env(
                     .get(&format!("__fn__{}", fname))
                     .cloned()
                     .unwrap_or_else(|| smt_ident(fname));
+                let param_sorts = fn_param_sorts.get(fname);
                 let mut enc_args = Vec::new();
-                for a in args {
-                    enc_args.push(encode_expr_with_float_env(
+                for (idx, a) in args.iter().enumerate() {
+                    let expected_sort = param_sorts.and_then(|ps| ps.get(idx)).copied();
+                    let arg_default = expected_sort
+                        .filter(|s| s.is_float_like())
+                        .or(default_fp);
+                    let actual_sort =
+                        expr_float_sort(&a.value, subst, float_vars, float_fns, arg_default);
+                    let mut arg_s = encode_expr_with_float_env_and_params(
                         &a.value,
                         subst,
                         float_vars,
                         float_fns,
-                        default_fp,
-                    )?);
+                        fn_param_sorts,
+                        arg_default,
+                    )?;
+                    if let Some(exp) = expected_sort {
+                        if exp.is_float_like() {
+                            arg_s = coerce_to_float_sort(arg_s, actual_sort, exp);
+                        }
+                    }
+                    enc_args.push(arg_s);
                 }
                 if enc_args.is_empty() {
                     Ok(call_name)
@@ -2452,14 +2881,21 @@ fn encode_match_arms(
     subst: &BTreeMap<String, String>,
     float_vars: &BTreeMap<String, SmtSort>,
     float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
     if arms.is_empty() {
         return Err("empty match".into());
     }
     let last = arms.last().unwrap();
-    let mut acc =
-        encode_expr_with_float_env(&last.body, subst, float_vars, float_fns, default_fp)?;
+    let mut acc = encode_expr_with_float_env_and_params(
+        &last.body,
+        subst,
+        float_vars,
+        float_fns,
+        fn_param_sorts,
+        default_fp,
+    )?;
     for arm in arms[..arms.len() - 1].iter().rev() {
         let mut arm_subst = subst.clone();
         let mut conds = Vec::new();
@@ -2495,8 +2931,14 @@ fn encode_match_arms(
                 _ => return Err("unsupported pattern in SMT match".into()),
             }
         }
-        let body =
-            encode_expr_with_float_env(&arm.body, &arm_subst, float_vars, float_fns, default_fp)?;
+        let body = encode_expr_with_float_env_and_params(
+            &arm.body,
+            &arm_subst,
+            float_vars,
+            float_fns,
+            fn_param_sorts,
+            default_fp,
+        )?;
         let cond = if conds.len() == 1 {
             conds.pop().unwrap()
         } else {
@@ -2532,12 +2974,67 @@ pub fn solve_raw_smtlib(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOu
     outcome
 }
 
-/// Sound IEEE-754 RNE Real-Abstraction encoder:
-/// Models every floating-point operation `op(a, b)` as `r_k = exact_k + eps_k` with the exact
-/// IEEE-754 rounding error envelope (`|eps_k| <= u * |exact_k| + eta`, `|exact_k| <= M`, and
-/// divisor `!= 0`), plus optional proven IEEE-754 RNE unit-interval lerp axioms (Sterbenz's Lemma
-/// + RNE monotonicity: for `0 <= t <= 1`, `fl(fl(1 - t) + t) <= 1.0`).
-/// ONLY valid when ALL input float variables are proved finite!
+/// Returns `true` iff `expr` is a safe Real-abstraction predicate/goal (boolean combination of
+/// comparisons over variables, record fields, `is_finite(...)`, and finite numeric literals,
+/// with NO un-enveloped float arithmetic `+`/`-`/`*`/`/` or pure-function calls).
+fn expr_is_safe_real_pred(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Ident(_) => true,
+        ExprKind::Float(x) => x.is_finite(),
+        ExprKind::Field { target, .. } => matches!(&target.kind, ExprKind::Ident(_)),
+        ExprKind::Unary {
+            op: UnOp::Not,
+            expr: inner,
+        } => expr_is_safe_real_pred(inner),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => matches!(
+            &inner.kind,
+            ExprKind::Float(x) if x.is_finite()
+        ) || matches!(&inner.kind, ExprKind::Int(_) | ExprKind::Ident(_)),
+        ExprKind::Binary { op, left, right }
+            if matches!(
+                op,
+                BinOp::And
+                    | BinOp::Or
+                    | BinOp::Implies
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+            ) =>
+        {
+            expr_is_safe_real_pred(left) && expr_is_safe_real_pred(right)
+        }
+        ExprKind::Call { callee, args }
+            if matches!(&callee.kind, ExprKind::Ident(f) if f == "is_finite") && args.len() == 1 =>
+        {
+            expr_is_safe_real_pred(&args[0].value)
+        }
+        _ => false,
+    }
+}
+
+struct EnvelopedOp {
+    decls: Vec<String>,
+    /// Side-condition that MUST be proved (`unsat` when negated) BEFORE assuming `def_asserts`!
+    /// Guarantees the intermediate IEEE-754 operation neither overflows nor divides by zero.
+    safety_check: String,
+    def_asserts: Vec<String>,
+}
+
+/// Sound IEEE-754 RNE Real-Abstraction encoder (Two-Phase Inductive Safety Proof):
+///   - Phase 1: Inductively PROVES every intermediate operation `op_k` stays strictly within
+///     `[-MAX_FIN, MAX_FIN]` (no overflow to `±Inf`, no `Inf * 0 = NaN`) and has non-zero
+///     divisor (for `Div`), using ONLY input bounds and already-proved earlier ops `0..k`.
+///     NEVER assumes non-overflow as a premise!
+///   - Phase 2: Only after EVERY intermediate op is proved finite, checks `goal_pred` under
+///     the exact IEEE-754 rounding error envelope (`|eps_k| <= u * |exact_k| + eta`).
+/// ONLY valid when ALL input float variables are proved finite and `goal_pred` contains no
+/// un-enveloped float arithmetic!
 pub fn try_prove_bounded_ieee_real_abstraction(
     expr: &Expr,
     goal_pred: &Expr,
@@ -2548,6 +3045,7 @@ pub fn try_prove_bounded_ieee_real_abstraction(
     pure_fns: &BTreeMap<String, FnDecl>,
 ) -> bool {
     if float_bounds.is_empty()
+        || !expr_is_safe_real_pred(goal_pred)
         || float_bounds
             .values()
             .any(|(lo, hi, _)| !lo.is_finite() || !hi.is_finite() || lo > hi)
@@ -2555,7 +3053,8 @@ pub fn try_prove_bounded_ieee_real_abstraction(
         return false;
     }
     // Check if `expr` matches the proven IEEE-754 RNE convex combination `(1.0 - t) * a + t * b`
-    // (or `t * b + (1.0 - t) * a`) where `a, b, t` are proved finite in `[0.0, 1.0]`.
+    // (or `t * b + (1.0 - t) * a`) where `a, b, t` are proved finite in `[0.0, 1.0]`
+    // (every intermediate operand is strictly in `[0.0, 1.0]`, impossible to overflow in F32/F64).
     if let Some((a_id, b_id, t_id)) = match_unit_lerp_expr(expr) {
         let in_unit = |v: &str| {
             float_bounds
@@ -2627,24 +3126,36 @@ pub fn try_prove_bounded_ieee_real_abstraction(
         .map(|(_, _, s)| *s)
         .find(|s| *s == SmtSort::Float32)
         .unwrap_or(SmtSort::Float64);
-    let max_f64 = format!("17976931348623157{}.0", "0".repeat(292));
-    let (inv_u, eta_denom, max_fin): (&str, &str, &str) = if target_sort == SmtSort::Float32 {
+    let max_f64_val: f64 = f64::MAX;
+    let max_f32_val: f64 = f32::MAX as f64;
+    let max_val = if target_sort == SmtSort::Float32 {
+        max_f32_val
+    } else {
+        max_f64_val
+    };
+    if float_bounds
+        .values()
+        .any(|(lo, hi, _)| lo.abs() > max_val || hi.abs() > max_val)
+    {
+        return false;
+    }
+    let Ok(max_fin_str) = format_smt_real(max_val) else {
+        return false;
+    };
+    let (inv_u, eta_denom): (&str, &str) = if target_sort == SmtSort::Float32 {
         (
             "16777216.0",
             "100000000000000000000000000000000000000000000.0",
-            "340282346638528859811704183484516925440.0",
         )
     } else {
         (
             "9007199254740992.0",
             "100000000000000000000000000000000000000000000.0",
-            &max_f64,
         )
     };
     let mut rvars: BTreeSet<String> = float_bounds.keys().cloned().collect();
     rvars.insert(val_var.to_string());
-    let mut eps_decls = Vec::new();
-    let mut eps_asserts = Vec::new();
+    let mut ops: Vec<EnvelopedOp> = Vec::new();
     let mut counter = 0usize;
     let Ok(env_expr_s) = encode_ieee_enveloped_expr(
         expr,
@@ -2652,40 +3163,77 @@ pub fn try_prove_bounded_ieee_real_abstraction(
         pure_fns,
         inv_u,
         eta_denom,
-        max_fin,
+        &max_fin_str,
         &mut counter,
-        &mut eps_decls,
-        &mut eps_asserts,
+        &mut ops,
     ) else {
         return false;
     };
     let Ok(goal_s) = encode_expr_with_reals(goal_pred, goal_subst, &rvars) else {
         return false;
     };
-    let mut out = String::new();
-    out.push_str("(set-logic ALL)\n");
-    out.push_str("(set-option :rlimit 500000)\n");
-    out.push_str("(set-option :smt.random_seed 42)\n");
-    out.push_str(&format!("(declare-const {} Real)\n", smt_ident(val_var)));
+
+    // Build shared input header (input bounds + ONLY safe non-float-arithmetic premises).
+    let mut base_header = String::new();
+    base_header.push_str("(set-logic ALL)\n");
+    base_header.push_str("(set-option :rlimit 500000)\n");
+    base_header.push_str("(set-option :smt.random_seed 42)\n");
     for (v, (lo, hi, _)) in float_bounds {
         let vn = smt_ident(v);
-        out.push_str(&format!("(declare-const {} Real)\n", vn));
+        base_header.push_str(&format!("(declare-const {} Real)\n", vn));
         if let (Ok(lo_s), Ok(hi_s)) = (format_smt_real(*lo), format_smt_real(*hi)) {
-            out.push_str(&format!("(assert (and (>= {} {}) (<= {} {})))\n", vn, lo_s, vn, hi_s));
+            base_header.push_str(&format!(
+                "(assert (and (>= {} {}) (<= {} {})))\n",
+                vn, lo_s, vn, hi_s
+            ));
+        } else {
+            return false;
         }
     }
-    for d in &eps_decls {
-        out.push_str(&format!("(declare-const {} Real)\n", d));
-    }
     for (p, s) in premises {
-        if let Ok(ps) = encode_expr_with_reals(p, s, &rvars) {
-            if !ps.contains("fp.") && !ps.contains("is_finite") {
-                out.push_str(&format!("(assert {})\n", ps));
+        if expr_is_safe_real_pred(p) {
+            if let Ok(ps) = encode_expr_with_reals(p, s, &rvars) {
+                if !ps.contains("fp.") && !ps.contains("(fp ") && !ps.contains("is_finite") {
+                    base_header.push_str(&format!("(assert {})\n", ps));
+                }
             }
         }
     }
-    for a in &eps_asserts {
-        out.push_str(&format!("(assert {})\n", a));
+
+    // Phase 1 (Inductive Finiteness / Non-Overflow Proof):
+    // Prove EVERY intermediate operation `ops[idx]` stays strictly finite (|exact| <= MAX_FIN
+    // and divisor != 0) BEFORE relying on its rounding envelope!
+    for idx in 0..ops.len() {
+        let mut check_script = base_header.clone();
+        for prev in &ops[..idx] {
+            for d in &prev.decls {
+                check_script.push_str(&format!("(declare-const {} Real)\n", d));
+            }
+        }
+        for prev in &ops[..idx] {
+            for a in &prev.def_asserts {
+                check_script.push_str(&format!("(assert {})\n", a));
+            }
+        }
+        check_script.push_str(&format!("(assert (not {}))\n(check-sat)\n", ops[idx].safety_check));
+        if solve_raw_smtlib(&check_script, &BTreeMap::new()) != SmtOutcome::Proved {
+            return false;
+        }
+    }
+
+    // Phase 2 (Goal Proof):
+    // All intermediate operations are now inductively proved finite; check `goal_s` under their envelopes.
+    let mut out = base_header;
+    out.push_str(&format!("(declare-const {} Real)\n", smt_ident(val_var)));
+    for op in &ops {
+        for d in &op.decls {
+            out.push_str(&format!("(declare-const {} Real)\n", d));
+        }
+    }
+    for op in &ops {
+        for a in &op.def_asserts {
+            out.push_str(&format!("(assert {})\n", a));
+        }
     }
     out.push_str(&format!("(assert (= {} {}))\n", smt_ident(val_var), env_expr_s));
     out.push_str(&format!("(assert (not {}))\n(check-sat)\n", goal_s));
@@ -2768,8 +3316,7 @@ fn encode_ieee_enveloped_expr(
     eta_denom: &str,
     max_fin: &str,
     counter: &mut usize,
-    decls: &mut Vec<String>,
-    asserts: &mut Vec<String>,
+    ops: &mut Vec<EnvelopedOp>,
 ) -> Result<String, String> {
     match &expr.kind {
         ExprKind::Float(x) => format_smt_real(*x),
@@ -2795,32 +3342,21 @@ fn encode_ieee_enveloped_expr(
             expr: inner,
         } => {
             let s = encode_ieee_enveloped_expr(
-                inner, rvars, pure_fns, inv_u, eta_denom, max_fin, counter, decls, asserts,
+                inner, rvars, pure_fns, inv_u, eta_denom, max_fin, counter, ops,
             )?;
             Ok(format!("(- {})", s))
         }
         ExprKind::Binary { op, left, right }
             if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
         {
+            // ALWAYS encode BOTH children first so every subexpression emits its own
+            // overflow / div-by-zero safety obligation in `ops`!
             let l = encode_ieee_enveloped_expr(
-                left, rvars, pure_fns, inv_u, eta_denom, max_fin, counter, decls, asserts,
+                left, rvars, pure_fns, inv_u, eta_denom, max_fin, counter, ops,
             )?;
             let r = encode_ieee_enveloped_expr(
-                right, rvars, pure_fns, inv_u, eta_denom, max_fin, counter, decls, asserts,
+                right, rvars, pure_fns, inv_u, eta_denom, max_fin, counter, ops,
             )?;
-            // Exact IEEE-754 identities have zero rounding error for finite operands
-            let is_zero = |e: &Expr| matches!(&e.kind, ExprKind::Float(x) if *x == 0.0);
-            let is_one = |e: &Expr| matches!(&e.kind, ExprKind::Float(x) if *x == 1.0);
-            match op {
-                BinOp::Add if is_zero(right) => return Ok(l),
-                BinOp::Add if is_zero(left) => return Ok(r),
-                BinOp::Sub if is_zero(right) => return Ok(l),
-                BinOp::Mul if is_one(right) => return Ok(l),
-                BinOp::Mul if is_one(left) => return Ok(r),
-                BinOp::Div if is_one(right) => return Ok(l),
-                BinOp::Mul if is_zero(left) || is_zero(right) => return Ok("0.0".into()),
-                _ => {}
-            }
             let sym = match op {
                 BinOp::Add => "+",
                 BinOp::Sub => "-",
@@ -2833,25 +3369,56 @@ fn encode_ieee_enveloped_expr(
             let exact_v = format!("__fp_ex_{}", id);
             let eps_v = format!("__fp_eps_{}", id);
             let res_v = format!("__fp_r_{}", id);
-            decls.push(exact_v.clone());
-            decls.push(eps_v.clone());
-            decls.push(res_v.clone());
-            if *op == BinOp::Div {
-                // Non-zero divisor required for finite IEEE-754 division!
-                asserts.push(format!("(not (= {} 0.0))", r));
-            }
-            asserts.push(format!("(= {} ({} {} {}))", exact_v, sym, l, r));
-            // Must not overflow finite range
-            asserts.push(format!("(and (>= {} (- {})) (<= {} {}))", exact_v, max_fin, exact_v, max_fin));
-            let abs_ex = format!("(ite (>= {} 0.0) {} (- {}))", exact_v, exact_v, exact_v);
-            let bound = if matches!(op, BinOp::Add | BinOp::Sub) {
-                // IEEE-754 add/sub never suffers subnormal underflow error
-                format!("(/ {} {})", abs_ex, inv_u)
+            let exact_expr = format!("({} {} {})", sym, l, r);
+            let safety_check = if *op == BinOp::Div {
+                format!(
+                    "(and (not (= {} 0.0)) (>= {} (- {})) (<= {} {}))",
+                    r, exact_expr, max_fin, exact_expr, max_fin
+                )
             } else {
-                format!("(+ (/ {} {}) (/ 1.0 {}))", abs_ex, inv_u, eta_denom)
+                format!(
+                    "(and (>= {} (- {})) (<= {} {}))",
+                    exact_expr, max_fin, exact_expr, max_fin
+                )
             };
-            asserts.push(format!("(and (>= {} (- {})) (<= {} {}))", eps_v, bound, eps_v, bound));
-            asserts.push(format!("(= {} (+ {} {}))", res_v, exact_v, eps_v));
+            let is_zero = |e: &Expr| matches!(&e.kind, ExprKind::Float(x) if *x == 0.0);
+            let is_one = |e: &Expr| matches!(&e.kind, ExprKind::Float(x) if *x == 1.0);
+            let is_exact_zero_err = match op {
+                BinOp::Add => is_zero(left) || is_zero(right),
+                BinOp::Sub => is_zero(right),
+                BinOp::Mul => is_zero(left) || is_zero(right) || is_one(left) || is_one(right),
+                BinOp::Div => is_one(right),
+                _ => false,
+            };
+            let mut def_asserts = Vec::new();
+            def_asserts.push(format!("(= {} {})", exact_v, exact_expr));
+            if is_exact_zero_err {
+                // Sound because Phase 1 independently proved BOTH `l` and `r` are finite!
+                def_asserts.push(format!("(= {} 0.0)", eps_v));
+            } else {
+                let abs_ex = format!("(ite (>= {} 0.0) {} (- {}))", exact_v, exact_v, exact_v);
+                let bound = if matches!(op, BinOp::Add | BinOp::Sub) {
+                    // IEEE-754 add/sub never suffers subnormal underflow error
+                    format!("(/ {} {})", abs_ex, inv_u)
+                } else {
+                    format!("(+ (/ {} {}) (/ 1.0 {}))", abs_ex, inv_u, eta_denom)
+                };
+                def_asserts.push(format!(
+                    "(and (>= {} (- {})) (<= {} {}))",
+                    eps_v, bound, eps_v, bound
+                ));
+            }
+            def_asserts.push(format!("(= {} (+ {} {}))", res_v, exact_v, eps_v));
+            // Monotonicity of IEEE-754 RNE: once Phase 1 proves |exact| <= MAX_FIN, |fl(exact)| <= MAX_FIN.
+            def_asserts.push(format!(
+                "(and (>= {} (- {})) (<= {} {}))",
+                res_v, max_fin, res_v, max_fin
+            ));
+            ops.push(EnvelopedOp {
+                decls: vec![exact_v, eps_v, res_v.clone()],
+                safety_check,
+                def_asserts,
+            });
             Ok(res_v)
         }
         _ => Err("unsupported expr in IEEE rounding envelope".into()),

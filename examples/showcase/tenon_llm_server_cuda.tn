@@ -1577,7 +1577,18 @@ fn main() Int {
     let lfd = net_tcp_listen(addr)
     if lfd < 0 {
         println("[tenon-native-v10] listen failed on [" ++ addr ++ "]")
-        model.destroy()
+        match model.destroy() {
+            None => {}
+            Some(rem) => {
+                match rem.destroy() {
+                    None => {}
+                    Some(still_live) => {
+                        let leaked_h = still_live.into_raw_handle()
+                        println("[tenon-native-v10] error: CUDA/GDS model destroy failed after retry (handle=" ++ int_to_text(leaked_h) ++ ")")
+                    }
+                }
+            }
+        }
         return 1
     }
     let port = net_tcp_local_port(lfd)
@@ -2689,7 +2700,23 @@ fn main() Int {
     let _ = reactor_del(rfd, lfd)
     let _ = reactor_close(rfd)
     let _ = net_close(lfd)
-    model.destroy()
-    println("[tenon-native-v10] graceful shutdown complete.")
-    0
+    match model.destroy() {
+        None => {
+            println("[tenon-native-v10] graceful shutdown complete.")
+            0
+        }
+        Some(rem) => {
+            match rem.destroy() {
+                None => {
+                    println("[tenon-native-v10] graceful shutdown complete (after GDS retry).")
+                    0
+                }
+                Some(still_live) => {
+                    let leaked_h = still_live.into_raw_handle()
+                    println("[tenon-native-v10] error: CUDA/GDS model destroy failed after retry (handle=" ++ int_to_text(leaked_h) ++ ")")
+                    1
+                }
+            }
+        }
+    }
 }

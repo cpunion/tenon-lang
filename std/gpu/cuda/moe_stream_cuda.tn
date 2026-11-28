@@ -218,7 +218,25 @@ impl CudaStreamingMoeModel {
         unsafe { cstr_to_text(tn_cumoe_token_cstr(self.handle, tok_id)) }
     }
 
-    pub fn destroy(self) {
-        let _ = unsafe { tn_cumoe_free(self.handle) }
+    /// Consumes the `@linear` model handle and releases all CUDA/GDS resources.
+    /// Returns `None` on complete release, or `Some(self)` if `tn_cumoe_free` reported a GDS
+    /// `cuFileBufDeregister` failure so the caller retains the linear handle and MUST retry or
+    /// explicitly handle the failure (statically enforced by `@linear`).
+    pub fn destroy(self) Option[CudaStreamingMoeModel] {
+        if self.handle <= 0 {
+            return None
+        }
+        let ok = unsafe { tn_cumoe_free(self.handle) != 0 }
+        if ok {
+            None
+        } else {
+            Some(self)
+        }
+    }
+
+    /// Explicitly consumes the `@linear` handle and returns its raw C handle ID
+    /// (escape hatch for reporting/exiting only after bounded destroy retries are exhausted).
+    pub fn into_raw_handle(self) Int {
+        self.handle
     }
 }

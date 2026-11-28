@@ -1807,9 +1807,13 @@ int64_t tenon_reactor_add(int64_t rfd, int64_t fd, int64_t mask, int64_t token) 
     return kevent((int)rfd, ch, n, NULL, 0, NULL) >= 0 ? 1 : 0;
 #elif defined(__linux__)
     struct epoll_event ev;
-    ev.events = ((mask & 1) ? EPOLLIN : 0) | ((mask & 2) ? EPOLLOUT : 0);
+    ev.events = ((mask & 1) ? (EPOLLIN | EPOLLRDHUP) : 0) | ((mask & 2) ? EPOLLOUT : 0);
     ev.data.u64 = (uint64_t)token;
-    return epoll_ctl((int)rfd, EPOLL_CTL_ADD, (int)fd, &ev) == 0 ? 1 : 0;
+    if (epoll_ctl((int)rfd, EPOLL_CTL_ADD, (int)fd, &ev) == 0) return 1;
+    if (errno == EEXIST) {
+        return epoll_ctl((int)rfd, EPOLL_CTL_MOD, (int)fd, &ev) == 0 ? 1 : 0;
+    }
+    return 0;
 #elif defined(_WIN32)
     TnWinReactor* wr = (TnWinReactor*)(uintptr_t)rfd;
     if (!wr || wr->count >= TN_WIN_REACTOR_MAX) return 0;
