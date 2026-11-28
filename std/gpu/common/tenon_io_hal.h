@@ -398,13 +398,19 @@ static inline int tn_io_gds_register_vram(TnIoEngine* io, void* gpu_dptr, size_t
 #endif
 }
 
-static inline void tn_io_gds_deregister_vram(TnIoEngine* io, void* gpu_dptr) {
+static inline int tn_io_gds_deregister_vram(TnIoEngine* io, void* gpu_dptr) {
 #if defined(__linux__)
-    if (!io || !io->gds_ready || !io->cuFileBufDeregister || !gpu_dptr) return;
+    if (!io || !io->gds_ready || !io->cuFileBufDeregister || !gpu_dptr) return 1;
+    int ok = 1;
     while (__sync_lock_test_and_set(&io->gds_lock, 1)) {}
     for (int i = 0; i < io->gds_vbuf_count; i++) {
         if (io->gds_vbufs[i] == gpu_dptr) {
-            (void)io->cuFileBufDeregister(gpu_dptr);
+            TnCUfileError st = io->cuFileBufDeregister(gpu_dptr);
+            if (st.err != 0) {
+                fprintf(stderr, "[tenon-io-hal] cuFileBufDeregister(%p) failed: err=%d cu_err=%d\n",
+                        gpu_dptr, st.err, st.cu_err);
+                ok = 0;
+            }
             io->gds_vbufs[i] = io->gds_vbufs[io->gds_vbuf_count - 1];
             io->gds_vlens[i] = io->gds_vlens[io->gds_vbuf_count - 1];
             io->gds_vbuf_count--;
@@ -412,8 +418,10 @@ static inline void tn_io_gds_deregister_vram(TnIoEngine* io, void* gpu_dptr) {
         }
     }
     __sync_lock_release(&io->gds_lock);
+    return ok;
 #else
     (void)io; (void)gpu_dptr;
+    return 1;
 #endif
 }
 
@@ -439,7 +447,13 @@ static inline void tn_io_destroy(TnIoEngine* io) {
     if (io->gds_ready) {
         if (io->cuFileBufDeregister) {
             for (int i = 0; i < io->gds_vbuf_count; i++) {
-                if (io->gds_vbufs[i]) (void)io->cuFileBufDeregister(io->gds_vbufs[i]);
+                if (io->gds_vbufs[i]) {
+                    TnCUfileError st = io->cuFileBufDeregister(io->gds_vbufs[i]);
+                    if (st.err != 0) {
+                        fprintf(stderr, "[tenon-io-hal] tn_io_destroy cuFileBufDeregister(%p) failed: err=%d cu_err=%d\n",
+                                io->gds_vbufs[i], st.err, st.cu_err);
+                    }
+                }
             }
         }
         if (io->cuFileHandleDeregister) {

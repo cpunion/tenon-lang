@@ -25005,6 +25005,13 @@ static void cm_model_release_resources(CmModel* m, int64_t handle) {
     cm_free_dptr(&m->d_gdn_qkv); cm_free_dptr(&m->d_gdn_conv); cm_free_dptr(&m->d_gdn_z);
     cm_free_dptr(&m->d_gdn_o); cm_free_dptr(&m->d_gdn_alpha); cm_free_dptr(&m->d_gdn_beta); cm_free_dptr(&m->d_gdn_wy);
     for (int s = 0; s < 4; s++) {
+        if (m->dense_ring_dptr[s]) {
+            // NVIDIA cuFile specification requires cuFileBufDeregister strictly BEFORE cuMemFree
+            // (worker threads are already joined and CUDA streams synchronized above).
+            if (!tn_io_gds_deregister_vram(&m->io_eng, (void*)(uintptr_t)m->dense_ring_dptr[s])) {
+                fprintf(stderr, "[tenon-cuda-stream] warning: cuFileBufDeregister failed for dense_ring_dptr[%d]\n", s);
+            }
+        }
         cm_free_dptr(&m->dense_ring_dptr[s]);
         if (m->dense_ring_host[s]) { g_cu.cuMemFreeHost(m->dense_ring_host[s]); m->dense_ring_host[s] = NULL; }
         if (m->dense_slot_ready[s]) { g_cu.cuEventDestroy(m->dense_slot_ready[s]); m->dense_slot_ready[s] = NULL; }

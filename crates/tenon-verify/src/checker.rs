@@ -602,26 +602,28 @@ impl CheckerCtx {
             }
         }
 
-        // Compute fixpoint subset of `pure_fns` that are strictly scalar (Int/Bool) and SMT-encodable
-        let is_scalar_smt_ty = |ty: &TypeExpr| -> bool {
+        // Compute fixpoint subset of `pure_fns` that are strictly scalar (Int/Float/Bool) and SMT-encodable
+        let resolve_scalar_smt_ty = |ty: &TypeExpr| -> Option<TypeExpr> {
             let mut cur = ty;
             for _ in 0..8 {
                 if let TypeExpr::Named { name, args, .. } = cur {
                     if !args.is_empty() {
-                        return false;
+                        return None;
                     }
-                    if ScalarKind::from_name(name).is_some_and(|k| k.is_int()) || name == "Bool" {
-                        return true;
+                    if ScalarKind::from_name(name).is_some_and(|k| k.is_int() || k.is_float())
+                        || name == "Bool"
+                    {
+                        return Some(cur.clone());
                     }
                     if let Some(alias) = type_aliases.get(name) {
                         cur = &alias.base;
                         continue;
                     }
-                    return false;
+                    return None;
                 }
-                return false;
+                return None;
             }
-            false
+            None
         };
         let mut consts: BTreeMap<String, (ConstDecl, Option<i64>, Option<f64>)> = BTreeMap::new();
         for c in raw_consts {
@@ -637,12 +639,27 @@ impl CheckerCtx {
                 if smt_pure_fns.contains_key(name) {
                     continue;
                 }
-                let ret_ok = f.ret_ty.as_ref().is_some_and(&is_scalar_smt_ty);
-                let params_ok = f.params.iter().all(|p| is_scalar_smt_ty(&p.ty));
-                if !ret_ok || !params_ok {
+                let Some(resolved_ret) = f.ret_ty.as_ref().and_then(&resolve_scalar_smt_ty) else {
+                    continue;
+                };
+                let mut resolved_params = Vec::with_capacity(f.params.len());
+                let mut params_ok = true;
+                for p in &f.params {
+                    if let Some(pt) = resolve_scalar_smt_ty(&p.ty) {
+                        let mut p2 = p.clone();
+                        p2.ty = pt;
+                        resolved_params.push(p2);
+                    } else {
+                        params_ok = false;
+                        break;
+                    }
+                }
+                if !params_ok {
                     continue;
                 }
                 let mut f_inlined = f.clone();
+                f_inlined.params = resolved_params;
+                f_inlined.ret_ty = Some(resolved_ret);
                 inline_int_consts_in_block(&mut f_inlined.body, &consts);
                 let mut bound: BTreeSet<String> = f_inlined.params.iter().map(|p| p.name.clone()).collect();
                 let mut free = BTreeSet::new();
@@ -652,7 +669,23 @@ impl CheckerCtx {
                 for c in &callees {
                     free.remove(c);
                 }
-                if !free.is_empty() || !crate::smt::can_encode_pure_fn(&f_inlined) {
+                let mut real_fns: BTreeSet<String> = smt_pure_fns
+                    .iter()
+                    .filter_map(|(fn_name, fd)| {
+                        let is_r = fd.ret_ty.as_ref().is_some_and(|rt| {
+                            matches!(rt, TypeExpr::Named { name: n, .. } if matches!(n.as_str(), "Float" | "Float32" | "Float64"))
+                        });
+                        if is_r { Some(fn_name.clone()) } else { None }
+                    })
+                    .collect();
+                if f_inlined.ret_ty.as_ref().is_some_and(|rt| {
+                    matches!(rt, TypeExpr::Named { name: n, .. } if matches!(n.as_str(), "Float" | "Float32" | "Float64"))
+                }) {
+                    real_fns.insert(name.clone());
+                }
+                if !free.is_empty()
+                    || !crate::smt::can_encode_pure_fn_with_real_fns(&f_inlined, &real_fns)
+                {
                     continue;
                 }
                 if callees.iter().all(|c| c == name || smt_pure_fns.contains_key(c)) {
@@ -5232,7 +5265,13 @@ impl CheckerCtx {
             );
         }
         let mut mutated_any = false;
-        apply_mutate_block_symbolic(var, body, &mut sym_fields, &mut mutated_any);
+        apply_mutate_block_symbolic(
+            var,
+            body,
+            &mut sym_fields,
+            &self.cur_real_vars,
+            &mut mutated_any,
+        );
 
         let mut subst = BTreeMap::new();
         subst.insert("self".into(), var.to_string());
@@ -9153,19 +9192,31 @@ impl CheckerCtx {
         }
         if f.ret_ty.as_ref().is_some_and(|rt| self.is_float_ty(rt)) {
             q.declare_real("result");
+        } else if f.ret_ty.as_ref().is_some_and(|rt| {
+            matches!(self.resolve_base_type(rt), TypeExpr::Named { ref name, .. } if name == "Bool")
+        }) {
+            q.declare_bool("result");
         } else {
             q.declare_int("result");
         }
         for (p, s) in smt_premises {
             let _ = q.add_premise_expr(p, s);
         }
+        let rvars = q.real_var_set();
+        let rfns = q.real_fn_set();
         if let Some(te) = tail_expr {
             if let ExprKind::RecordLit { fields, .. } = &te.kind {
                 for (fname, fexpr) in fields {
                     let rf_smt = format!("result__{}", fname);
-                    if let Ok(fe_smt) = crate::smt::encode_expr(fexpr, &BTreeMap::new()) {
-                        q.declare_int(rf_smt.clone());
-                        q.premises.push(format!("(= {} {})", rf_smt, fe_smt));
+                    if q.is_expr_declared(fexpr, &BTreeMap::new()) {
+                        if let Ok(fe_smt) = q.encode_expr(fexpr, &BTreeMap::new()) {
+                            if crate::smt::expr_is_real_in(fexpr, &BTreeMap::new(), &rvars, &rfns) {
+                                q.declare_real(rf_smt.clone());
+                            } else {
+                                q.declare_int(rf_smt.clone());
+                            }
+                            q.premises.push(format!("(= {} {})", rf_smt, fe_smt));
+                        }
                     }
                     if let Some(fp) = expr_simple_path(fexpr) {
                         let rlk = format!("__len__result__{}", fname);
@@ -9175,12 +9226,18 @@ impl CheckerCtx {
                         q.premises.push(format!("(= {} {})", rlk, slk));
                     }
                 }
-            } else if let Ok(te_smt) = crate::smt::encode_expr(te, &BTreeMap::new()) {
+            } else if q.is_expr_declared(te, &BTreeMap::new())
+                && let Ok(te_smt) = q.encode_expr(te, &BTreeMap::new())
+            {
                 q.premises.push(format!("(= result {})", te_smt));
-            } else if let Ok(body_smt) = crate::smt::encode_block(&f.body, &BTreeMap::new()) {
+            } else if q.is_block_declared(&f.body, &BTreeMap::new())
+                && let Ok(body_smt) = q.encode_block(&f.body, &BTreeMap::new())
+            {
                 q.premises.push(format!("(= result {})", body_smt));
             }
-        } else if let Ok(body_smt) = crate::smt::encode_block(&f.body, &BTreeMap::new()) {
+        } else if q.is_block_declared(&f.body, &BTreeMap::new())
+            && let Ok(body_smt) = q.encode_block(&f.body, &BTreeMap::new())
+        {
             q.premises.push(format!("(= result {})", body_smt));
         }
         if let Err(e) = q.set_goal_expr(ens, &BTreeMap::new()) {
@@ -9320,11 +9377,32 @@ impl CheckerCtx {
         if let Some(lpath) = expr_simple_path(list_expr) {
             q.declare_int(format!("__len__{}", lpath.replace('.', "__")));
         }
-        for (p, s) in smt_premises {
-            let _ = q.add_premise_expr(p, s);
+        // Stage 1: prove index bounds using quantifier-free length/coordinate/loop premises first.
+        // Adding unrelated `forall` array-element value constraints (e.g. `List[PosInt]`) forces
+        // Z3 4.13.3 out of QF_NIA into the quantified array engine, returning `unknown` on 2D
+        // nonlinear indices like `grid[y * w + x]`. Dropping premises is strictly sound.
+        let mut quantified_premises: Vec<&(Expr, BTreeMap<String, String>)> = Vec::new();
+        for pair in smt_premises {
+            if expr_contains_quantifier(&pair.0) {
+                quantified_premises.push(pair);
+            } else {
+                let _ = q.add_premise_expr(&pair.0, &pair.1);
+            }
         }
-        if q.set_goal_expr(&goal, &BTreeMap::new()).is_ok() && q.solve() == SmtOutcome::Proved {
+        if q.set_goal_expr(&goal, &BTreeMap::new()).is_err() {
+            return None;
+        }
+        if q.solve() == SmtOutcome::Proved {
             return Some(ProofTier::L1Smt);
+        }
+        // Stage 2: fallback with quantified element premises for indices derived from array elements.
+        if !quantified_premises.is_empty() {
+            for (p, s) in quantified_premises {
+                let _ = q.add_premise_expr(p, s);
+            }
+            if q.solve() == SmtOutcome::Proved {
+                return Some(ProofTier::L1Smt);
+            }
         }
         None
     }
@@ -10099,10 +10177,58 @@ fn expr_to_sql(expr: &Expr, self_col: Option<&str>) -> Option<String> {
     }
 }
 
+fn expr_contains_quantifier(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Quantifier { .. } => true,
+        ExprKind::Binary { left, right, .. } => {
+            expr_contains_quantifier(left) || expr_contains_quantifier(right)
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Old(inner) => expr_contains_quantifier(inner),
+        ExprKind::Field { target, .. } => expr_contains_quantifier(target),
+        ExprKind::Index { target, index } => {
+            expr_contains_quantifier(target) || expr_contains_quantifier(index)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_contains_quantifier(callee)
+                || args.iter().any(|a| expr_contains_quantifier(&a.value))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_contains_quantifier(cond)
+                || block_contains_quantifier(then_block)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_contains_quantifier)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_contains_quantifier(scrutinee)
+                || arms.iter().any(|a| expr_contains_quantifier(&a.body))
+        }
+        ExprKind::Block(b) => block_contains_quantifier(b),
+        _ => false,
+    }
+}
+
+fn block_contains_quantifier(blk: &Block) -> bool {
+    blk.stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. } => expr_contains_quantifier(value),
+        Stmt::Return { value: Some(e), .. } | Stmt::Expr { expr: e, .. } => {
+            expr_contains_quantifier(e)
+        }
+        _ => false,
+    }) || blk.tail.as_deref().is_some_and(expr_contains_quantifier)
+}
+
 fn apply_mutate_block_symbolic(
     var: &str,
     blk: &Block,
     sym_fields: &mut BTreeMap<String, String>,
+    real_vars: &BTreeSet<String>,
     mutated_any: &mut bool,
 ) {
     for stmt in &blk.stmts {
@@ -10117,17 +10243,25 @@ fn apply_mutate_block_symbolic(
                             subst.insert(format!("{}.{}", var, k), v.clone());
                             subst.insert(k.clone(), v.clone());
                         }
-                        if let Ok(rhs) = crate::smt::encode_expr(value, &subst) {
+                        if let Ok(rhs) = crate::smt::encode_expr_with_reals(value, &subst, real_vars) {
                             let cur = sym_fields
                                 .get(field)
                                 .cloned()
                                 .unwrap_or_else(|| crate::smt::smt_ident(&format!("{}.{}", var, field)));
+                            let is_real_field = real_vars.contains(&format!("{}.{}", var, field))
+                                || real_vars.contains(&crate::smt::smt_ident(&format!("{}.{}", var, field)));
                             let updated = match op {
                                 AssignOp::Set => rhs,
                                 AssignOp::AddSet => format!("(+ {} {})", cur, rhs),
                                 AssignOp::SubSet => format!("(- {} {})", cur, rhs),
                                 AssignOp::MulSet => format!("(* {} {})", cur, rhs),
-                                AssignOp::DivSet => format!("(div {} {})", cur, rhs),
+                                AssignOp::DivSet => {
+                                    if is_real_field {
+                                        format!("(/ {} {})", cur, rhs)
+                                    } else {
+                                        format!("(div {} {})", cur, rhs)
+                                    }
+                                }
                                 AssignOp::BitAndSet
                                 | AssignOp::BitOrSet
                                 | AssignOp::BitXorSet
@@ -10141,13 +10275,13 @@ fn apply_mutate_block_symbolic(
                 }
             }
             Stmt::Expr { expr, .. } => {
-                apply_mutate_expr_symbolic(var, expr, sym_fields, mutated_any);
+                apply_mutate_expr_symbolic(var, expr, sym_fields, real_vars, mutated_any);
             }
             _ => {}
         }
     }
     if let Some(tail) = &blk.tail {
-        apply_mutate_expr_symbolic(var, tail, sym_fields, mutated_any);
+        apply_mutate_expr_symbolic(var, tail, sym_fields, real_vars, mutated_any);
     }
 }
 
@@ -10155,6 +10289,7 @@ fn apply_mutate_expr_symbolic(
     var: &str,
     expr: &Expr,
     sym_fields: &mut BTreeMap<String, String>,
+    real_vars: &BTreeSet<String>,
     mutated_any: &mut bool,
 ) {
     match &expr.kind {
@@ -10168,16 +10303,16 @@ fn apply_mutate_expr_symbolic(
                 subst.insert(format!("{}.{}", var, k), v.clone());
                 subst.insert(k.clone(), v.clone());
             }
-            let Ok(cond_smt) = crate::smt::encode_expr(cond, &subst) else {
+            let Ok(cond_smt) = crate::smt::encode_expr_with_reals(cond, &subst, real_vars) else {
                 return;
             };
             let mut then_fields = sym_fields.clone();
             let mut else_fields = sym_fields.clone();
             let mut m1 = false;
             let mut m2 = false;
-            apply_mutate_block_symbolic(var, then_block, &mut then_fields, &mut m1);
+            apply_mutate_block_symbolic(var, then_block, &mut then_fields, real_vars, &mut m1);
             if let Some(eb) = else_branch {
-                apply_mutate_expr_symbolic(var, eb, &mut else_fields, &mut m2);
+                apply_mutate_expr_symbolic(var, eb, &mut else_fields, real_vars, &mut m2);
             }
             if m1 || m2 {
                 *mutated_any = true;
@@ -10191,7 +10326,9 @@ fn apply_mutate_expr_symbolic(
                 }
             }
         }
-        ExprKind::Block(b) => apply_mutate_block_symbolic(var, b, sym_fields, mutated_any),
+        ExprKind::Block(b) => {
+            apply_mutate_block_symbolic(var, b, sym_fields, real_vars, mutated_any)
+        }
         _ => {}
     }
 }

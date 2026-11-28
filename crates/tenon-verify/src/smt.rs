@@ -306,20 +306,214 @@ impl SmtQuery {
         self.vars.insert(name.into(), SmtSort::Real);
     }
 
-    fn real_var_set(&self) -> BTreeSet<String> {
+    pub fn real_var_set(&self) -> BTreeSet<String> {
         self.vars
             .iter()
             .filter_map(|(k, v)| if *v == SmtSort::Real { Some(k.clone()) } else { None })
             .collect()
     }
 
-    pub fn add_premise_expr(&mut self, expr: &Expr, subst: &BTreeMap<String, String>) -> Result<(), String> {
-        let mut bound = BTreeSet::new();
-        if !self.expr_vars_declared(expr, subst, &mut bound) {
-            return Err("premise references non-SMT variable".into());
+    pub fn real_fn_set(&self) -> BTreeSet<String> {
+        self.pure_fns
+            .iter()
+            .filter_map(|(name, f)| {
+                let is_real = f
+                    .ret_ty
+                    .as_ref()
+                    .and_then(|t| type_to_smt_sort(t).ok())
+                    .is_some_and(|s| s == "Real");
+                if is_real { Some(name.clone()) } else { None }
+            })
+            .collect()
+    }
+
+    fn is_builtin_smt_fn(fname: &str) -> bool {
+        matches!(
+            fname,
+            "len"
+                | "__smt_const_array"
+                | "__smt_store"
+                | "Some"
+                | "Ok"
+                | "Err"
+                | "set_contains"
+                | "set_insert"
+                | "set_remove"
+                | "map_get"
+                | "map_contains"
+        )
+    }
+
+    fn find_undefined_callee(&self, expr: &Expr) -> Option<String> {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(fname) = &callee.kind {
+                    if !Self::is_builtin_smt_fn(fname) && !self.pure_fns.contains_key(fname) {
+                        return Some(fname.clone());
+                    }
+                }
+                for a in args {
+                    if let Some(missing) = self.find_undefined_callee(&a.value) {
+                        return Some(missing);
+                    }
+                }
+                None
+            }
+            ExprKind::Binary { left, right, .. } => self
+                .find_undefined_callee(left)
+                .or_else(|| self.find_undefined_callee(right)),
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Old(inner) => self.find_undefined_callee(inner),
+            ExprKind::Field { target, .. } => self.find_undefined_callee(target),
+            ExprKind::Index { target, index } => self
+                .find_undefined_callee(target)
+                .or_else(|| self.find_undefined_callee(index)),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self
+                .find_undefined_callee(cond)
+                .or_else(|| self.find_undefined_callee_block(then_block))
+                .or_else(|| {
+                    else_branch
+                        .as_deref()
+                        .and_then(|e| self.find_undefined_callee(e))
+                }),
+            ExprKind::Match { scrutinee, arms } => self
+                .find_undefined_callee(scrutinee)
+                .or_else(|| arms.iter().find_map(|a| self.find_undefined_callee(&a.body))),
+            ExprKind::Block(b) => self.find_undefined_callee_block(b),
+            ExprKind::Quantifier { lo, hi, body, .. } => self
+                .find_undefined_callee(lo)
+                .or_else(|| self.find_undefined_callee(hi))
+                .or_else(|| self.find_undefined_callee(body)),
+            _ => None,
+        }
+    }
+
+    fn find_undefined_callee_block(&self, blk: &Block) -> Option<String> {
+        for s in &blk.stmts {
+            match s {
+                Stmt::Let { value, .. } => {
+                    if let Some(m) = self.find_undefined_callee(value) {
+                        return Some(m);
+                    }
+                }
+                Stmt::Return { value: Some(e), .. } => {
+                    if let Some(m) = self.find_undefined_callee(e) {
+                        return Some(m);
+                    }
+                }
+                Stmt::Expr { expr, .. } => {
+                    if let Some(m) = self.find_undefined_callee(expr) {
+                        return Some(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        blk.tail
+            .as_deref()
+            .and_then(|e| self.find_undefined_callee(e))
+    }
+
+    pub fn encode_expr(
+        &self,
+        expr: &Expr,
+        subst: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        if let Some(missing) = self.find_undefined_callee(expr) {
+            return Err(format!(
+                "expression references function `{}` which has no SMT definition",
+                missing
+            ));
         }
         let rvars = self.real_var_set();
-        let s = encode_expr_with_reals(expr, subst, &rvars)?;
+        let rfns = self.real_fn_set();
+        encode_expr_with_real_env(expr, subst, &rvars, &rfns)
+    }
+
+    pub fn encode_block(
+        &self,
+        blk: &Block,
+        subst: &BTreeMap<String, String>,
+    ) -> Result<String, String> {
+        if let Some(missing) = self.find_undefined_callee_block(blk) {
+            return Err(format!(
+                "block references function `{}` which has no SMT definition",
+                missing
+            ));
+        }
+        let rvars = self.real_var_set();
+        let rfns = self.real_fn_set();
+        encode_block_with_real_env(blk, subst, &rvars, &rfns)
+    }
+
+    pub fn is_expr_declared(&self, expr: &Expr, subst: &BTreeMap<String, String>) -> bool {
+        let mut bound = BTreeSet::new();
+        self.expr_vars_declared(expr, subst, &mut bound)
+    }
+
+    pub fn is_block_declared(&self, blk: &Block, subst: &BTreeMap<String, String>) -> bool {
+        let mut bound = BTreeSet::new();
+        self.block_vars_declared(blk, subst, &mut bound)
+    }
+
+    fn block_vars_declared(
+        &self,
+        blk: &Block,
+        subst: &BTreeMap<String, String>,
+        bound: &mut BTreeSet<String>,
+    ) -> bool {
+        let mut newly_bound = Vec::new();
+        let mut ok = true;
+        for s in &blk.stmts {
+            match s {
+                Stmt::Let { name, value, .. } => {
+                    if !self.expr_vars_declared(value, subst, bound) {
+                        ok = false;
+                        break;
+                    }
+                    if bound.insert(name.clone()) {
+                        newly_bound.push(name.clone());
+                    }
+                }
+                Stmt::Return { value: Some(e), .. } => {
+                    if !self.expr_vars_declared(e, subst, bound) {
+                        ok = false;
+                    }
+                    break;
+                }
+                Stmt::Expr { expr, .. } => {
+                    if !self.expr_vars_declared(expr, subst, bound) {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            if let Some(tail) = &blk.tail {
+                ok = self.expr_vars_declared(tail, subst, bound);
+            }
+        }
+        for name in newly_bound {
+            bound.remove(&name);
+        }
+        ok
+    }
+
+    pub fn add_premise_expr(&mut self, expr: &Expr, subst: &BTreeMap<String, String>) -> Result<(), String> {
+        if !self.is_expr_declared(expr, subst) {
+            return Err("premise references non-SMT variable".into());
+        }
+        let s = self.encode_expr(expr, subst)?;
         self.premises.push(s);
         Ok(())
     }
@@ -435,16 +629,22 @@ impl SmtQuery {
             }
             ExprKind::If { cond, then_block, else_branch } => {
                 self.expr_vars_declared(cond, subst, bound)
-                    && then_block.tail.as_deref().is_some_and(|t| self.expr_vars_declared(t, subst, bound))
-                    && else_branch.as_deref().is_some_and(|e| self.expr_vars_declared(e, subst, bound))
+                    && self.block_vars_declared(then_block, subst, bound)
+                    && else_branch.as_deref().is_none_or(|e| self.expr_vars_declared(e, subst, bound))
             }
+            ExprKind::Block(blk) => self.block_vars_declared(blk, subst, bound),
             _ => false,
         }
     }
 
     pub fn set_goal_expr(&mut self, expr: &Expr, subst: &BTreeMap<String, String>) -> Result<(), String> {
-        let rvars = self.real_var_set();
-        self.goal = encode_expr_with_reals(expr, subst, &rvars)?;
+        if let Some(missing) = self.find_undefined_callee(expr) {
+            return Err(format!(
+                "goal references function `{}` which has no SMT definition",
+                missing
+            ));
+        }
+        self.goal = self.encode_expr(expr, subst)?;
         Ok(())
     }
 
@@ -456,6 +656,7 @@ impl SmtQuery {
 
         // Topologically emit pure functions; recursive pure functions get sound bounded fuel unrolling (k=4).
         let ordered = order_pure_fns(&self.pure_fns);
+        let real_fns = self.real_fn_set();
         let mut emitted = BTreeSet::new();
         for f in ordered {
             let mut deps = Vec::new();
@@ -466,12 +667,12 @@ impl SmtQuery {
                 continue;
             }
             if !is_rec {
-                if let Ok(def) = encode_pure_fn(&f) {
+                if let Ok(def) = encode_pure_fn(&f, &real_fns) {
                     out.push_str(&def);
                     out.push('\n');
                     emitted.insert(f.name.clone());
                 }
-            } else if let Ok(defs) = encode_recursive_pure_fn(&f, 4) {
+            } else if let Ok(defs) = encode_recursive_pure_fn(&f, 4, &real_fns) {
                 out.push_str(&defs);
                 out.push('\n');
                 emitted.insert(f.name.clone());
@@ -565,6 +766,15 @@ impl SmtQuery {
     }
 }
 
+fn collect_z3_errors<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(str::trim)
+        .filter(|l| l.starts_with("(error") || l.contains("(error "))
+        .map(ToString::to_string)
+        .collect()
+}
+
 struct PersistentZ3 {
     child: Child,
     stdin: ChildStdin,
@@ -609,6 +819,14 @@ impl PersistentZ3 {
                 status_lines.push(t.to_string());
             }
         }
+        // Fail-Closed: ANY `(error ...)` emitted by Z3 invalidates subsequent `sat`/`unsat` lines!
+        let z3_errors = collect_z3_errors(status_lines.iter().map(String::as_str));
+        if !z3_errors.is_empty() {
+            return Ok(SmtOutcome::Unknown(format!(
+                "z3 solver error (Fail-Closed): {}",
+                z3_errors.join("; ")
+            )));
+        }
         let first = status_lines.last().map(|s| s.as_str()).unwrap_or("");
         match first {
             "unsat" => Ok(SmtOutcome::Proved),
@@ -628,6 +846,13 @@ impl PersistentZ3 {
                         break;
                     }
                     model_buf.push_str(&line);
+                }
+                let model_errors = collect_z3_errors(model_buf.lines());
+                if !model_errors.is_empty() {
+                    return Ok(SmtOutcome::Unknown(format!(
+                        "z3 model error (Fail-Closed): {}",
+                        model_errors.join("; ")
+                    )));
                 }
                 let model = parse_z3_model(&model_buf, vars);
                 Ok(SmtOutcome::Counterexample(model))
@@ -700,6 +925,14 @@ fn run_z3(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
     };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let z3_errors = collect_z3_errors(stdout.lines().chain(stderr.lines()));
+    if !z3_errors.is_empty() {
+        return SmtOutcome::Unknown(format!(
+            "z3 solver error (Fail-Closed): {}",
+            z3_errors.join("; ")
+        ));
+    }
     let first_line = stdout.lines().next().unwrap_or("").trim();
     match first_line {
         "unsat" => SmtOutcome::Proved,
@@ -710,7 +943,7 @@ fn run_z3(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
         other => SmtOutcome::Unknown(format!(
             "z3 returned `{}` (Fail-Closed): {}",
             other,
-            String::from_utf8_lossy(&output.stderr).trim()
+            stderr.trim()
         )),
     }
 }
@@ -849,7 +1082,11 @@ fn type_to_smt_sort(ty: &TypeExpr) -> Result<&'static str, String> {
 }
 
 pub fn can_encode_pure_fn(f: &FnDecl) -> bool {
-    encode_pure_fn(f).is_ok()
+    can_encode_pure_fn_with_real_fns(f, &BTreeSet::new())
+}
+
+pub fn can_encode_pure_fn_with_real_fns(f: &FnDecl, real_fns: &BTreeSet<String>) -> bool {
+    encode_pure_fn(f, real_fns).is_ok()
 }
 
 pub fn pure_fn_callees(f: &FnDecl) -> Vec<String> {
@@ -882,7 +1119,7 @@ fn collect_prefixed_symbols(s: &str, prefix: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn encode_pure_fn(f: &FnDecl) -> Result<String, String> {
+fn encode_pure_fn(f: &FnDecl, real_fns: &BTreeSet<String>) -> Result<String, String> {
     if !f.is_pure {
         return Err("non-pure function".into());
     }
@@ -900,7 +1137,7 @@ fn encode_pure_fn(f: &FnDecl) -> Result<String, String> {
         params_str.push_str(&format!("({} {}) ", smt_ident(&p.name), s));
     }
     let subst = BTreeMap::new();
-    let body = encode_block_with_reals(&f.body, &subst, &real_vars)?;
+    let body = encode_block_with_real_env(&f.body, &subst, &real_vars, real_fns)?;
     Ok(format!(
         "(define-fun {} ({}) {} {})",
         smt_ident(&f.name),
@@ -910,7 +1147,11 @@ fn encode_pure_fn(f: &FnDecl) -> Result<String, String> {
     ))
 }
 
-fn encode_recursive_pure_fn(f: &FnDecl, fuel: usize) -> Result<String, String> {
+fn encode_recursive_pure_fn(
+    f: &FnDecl,
+    fuel: usize,
+    real_fns: &BTreeSet<String>,
+) -> Result<String, String> {
     if !f.is_pure {
         return Err("non-pure function".into());
     }
@@ -942,7 +1183,7 @@ fn encode_recursive_pure_fn(f: &FnDecl, fuel: usize) -> Result<String, String> {
     for k in 1..=fuel {
         let mut subst = BTreeMap::new();
         subst.insert(format!("__fn__{}", f.name), format!("{}__{}", fname, k - 1));
-        let body = encode_block_with_reals(&f.body, &subst, &real_vars)?;
+        let body = encode_block_with_real_env(&f.body, &subst, &real_vars, real_fns)?;
         out.push_str(&format!(
             "(define-fun {}__{} ({}) {} {})\n",
             fname,
@@ -968,7 +1209,7 @@ fn encode_recursive_pure_fn(f: &FnDecl, fuel: usize) -> Result<String, String> {
 }
 
 pub fn encode_block(blk: &Block, subst: &BTreeMap<String, String>) -> Result<String, String> {
-    encode_block_with_reals(blk, subst, &BTreeSet::new())
+    encode_block_with_real_env(blk, subst, &BTreeSet::new(), &BTreeSet::new())
 }
 
 pub fn encode_block_with_reals(
@@ -976,7 +1217,16 @@ pub fn encode_block_with_reals(
     subst: &BTreeMap<String, String>,
     real_vars: &BTreeSet<String>,
 ) -> Result<String, String> {
-    encode_stmts(&blk.stmts, blk.tail.as_deref(), subst, real_vars)
+    encode_block_with_real_env(blk, subst, real_vars, &BTreeSet::new())
+}
+
+pub fn encode_block_with_real_env(
+    blk: &Block,
+    subst: &BTreeMap<String, String>,
+    real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
+) -> Result<String, String> {
+    encode_stmts(&blk.stmts, blk.tail.as_deref(), subst, real_vars, real_fns)
 }
 
 fn encode_stmts(
@@ -984,28 +1234,31 @@ fn encode_stmts(
     tail: Option<&Expr>,
     subst: &BTreeMap<String, String>,
     real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
 ) -> Result<String, String> {
     let Some((first, rest)) = stmts.split_first() else {
         return match tail {
-            Some(e) => encode_expr_with_reals(e, subst, real_vars),
+            Some(e) => encode_expr_with_real_env(e, subst, real_vars, real_fns),
             None => Err("empty block in pure SMT function".into()),
         };
     };
     match first {
         Stmt::Let { name, value, .. } => {
-            let v = encode_expr_with_reals(value, subst, real_vars)?;
+            let v = encode_expr_with_real_env(value, subst, real_vars, real_fns)?;
             let mut next_subst = subst.clone();
             next_subst.remove(name);
             let mut next_reals = real_vars.clone();
-            if expr_is_real(value, subst, real_vars) {
+            if expr_is_real_in(value, subst, real_vars, real_fns) {
                 next_reals.insert(name.clone());
             } else {
                 next_reals.remove(name);
             }
-            let body = encode_stmts(rest, tail, &next_subst, &next_reals)?;
+            let body = encode_stmts(rest, tail, &next_subst, &next_reals, real_fns)?;
             Ok(format!("(let (({} {})) {})", smt_ident(name), v, body))
         }
-        Stmt::Return { value: Some(e), .. } => encode_expr_with_reals(e, subst, real_vars),
+        Stmt::Return { value: Some(e), .. } => {
+            encode_expr_with_real_env(e, subst, real_vars, real_fns)
+        }
         Stmt::Expr {
             expr:
                 Expr {
@@ -1019,9 +1272,9 @@ fn encode_stmts(
                 },
             ..
         } => {
-            let c = encode_expr_with_reals(cond, subst, real_vars)?;
-            let t = encode_block_with_reals(then_block, subst, real_vars)?;
-            let e = encode_stmts(rest, tail, subst, real_vars)?;
+            let c = encode_expr_with_real_env(cond, subst, real_vars, real_fns)?;
+            let t = encode_block_with_real_env(then_block, subst, real_vars, real_fns)?;
+            let e = encode_stmts(rest, tail, subst, real_vars, real_fns)?;
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         _ => Err("unsupported statement in pure SMT function".into()),
@@ -1089,7 +1342,11 @@ fn split_smt_sexpr_args(sexpr: &str) -> Vec<&str> {
     parts
 }
 
-fn smt_term_is_real(term: &str, real_vars: &BTreeSet<String>) -> bool {
+fn smt_term_is_real(
+    term: &str,
+    real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
+) -> bool {
     let t = term.trim();
     if t.is_empty() {
         return false;
@@ -1105,13 +1362,19 @@ fn smt_term_is_real(term: &str, real_vars: &BTreeSet<String>) -> bool {
         let Some(&head) = parts.first() else {
             return false;
         };
+        if real_fns.contains(head) {
+            return true;
+        }
         return match head {
             "to_real" => true,
-            "+" | "-" | "*" | "/" => parts[1..].iter().any(|arg| smt_term_is_real(arg, real_vars)),
+            "+" | "-" | "*" | "/" => parts[1..]
+                .iter()
+                .any(|arg| smt_term_is_real(arg, real_vars, real_fns)),
             "ite" if parts.len() == 4 => {
-                smt_term_is_real(parts[2], real_vars) || smt_term_is_real(parts[3], real_vars)
+                smt_term_is_real(parts[2], real_vars, real_fns)
+                    || smt_term_is_real(parts[3], real_vars, real_fns)
             }
-            "let" if parts.len() == 3 => smt_term_is_real(parts[2], real_vars),
+            "let" if parts.len() == 3 => smt_term_is_real(parts[2], real_vars, real_fns),
             _ => false,
         };
     }
@@ -1122,13 +1385,14 @@ fn block_is_real(
     blk: &Block,
     subst: &BTreeMap<String, String>,
     real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
 ) -> bool {
     let mut cur_subst = subst.clone();
     let mut cur_reals = real_vars.clone();
     for stmt in &blk.stmts {
         match stmt {
             Stmt::Let { name, value, .. } => {
-                let is_r = expr_is_real(value, &cur_subst, &cur_reals);
+                let is_r = expr_is_real_in(value, &cur_subst, &cur_reals, real_fns);
                 cur_subst.remove(name);
                 if is_r {
                     cur_reals.insert(name.clone());
@@ -1137,26 +1401,27 @@ fn block_is_real(
                 }
             }
             Stmt::Return { value: Some(e), .. } => {
-                return expr_is_real(e, &cur_subst, &cur_reals);
+                return expr_is_real_in(e, &cur_subst, &cur_reals, real_fns);
             }
             _ => {}
         }
     }
     blk.tail
         .as_deref()
-        .is_some_and(|e| expr_is_real(e, &cur_subst, &cur_reals))
+        .is_some_and(|e| expr_is_real_in(e, &cur_subst, &cur_reals, real_fns))
 }
 
-fn expr_is_real(
+pub fn expr_is_real_in(
     expr: &Expr,
     subst: &BTreeMap<String, String>,
     real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
 ) -> bool {
     match &expr.kind {
         ExprKind::Float(_) => true,
         ExprKind::Ident(s) => {
             if let Some(rep) = subst.get(s) {
-                smt_term_is_real(rep, real_vars)
+                smt_term_is_real(rep, real_vars, real_fns)
             } else {
                 real_vars.contains(s) || real_vars.contains(&smt_ident(s))
             }
@@ -1165,7 +1430,7 @@ fn expr_is_real(
             if let ExprKind::Ident(base) = &target.kind {
                 let full = format!("{}.{}", base, field);
                 if let Some(rep) = subst.get(&full) {
-                    return smt_term_is_real(rep, real_vars);
+                    return smt_term_is_real(rep, real_vars, real_fns);
                 }
                 if base == "self" {
                     if let Some(prefix) = subst.get("self") {
@@ -1182,23 +1447,28 @@ fn expr_is_real(
         ExprKind::Old(inner) => match &inner.kind {
             ExprKind::Ident(s) => {
                 let old_name = format!("old__{}", s);
-                real_vars.contains(&old_name) || expr_is_real(inner, subst, real_vars)
+                real_vars.contains(&old_name) || expr_is_real_in(inner, subst, real_vars, real_fns)
             }
             ExprKind::Field { target, field } => {
                 if let ExprKind::Ident(base) = &target.kind {
                     let old_name = format!("old__{}__{}", base, field);
-                    real_vars.contains(&old_name) || expr_is_real(inner, subst, real_vars)
+                    real_vars.contains(&old_name)
+                        || expr_is_real_in(inner, subst, real_vars, real_fns)
                 } else {
-                    expr_is_real(inner, subst, real_vars)
+                    expr_is_real_in(inner, subst, real_vars, real_fns)
                 }
             }
-            _ => expr_is_real(inner, subst, real_vars),
+            _ => expr_is_real_in(inner, subst, real_vars, real_fns),
         },
-        ExprKind::Unary { op: UnOp::Neg, expr: inner } => expr_is_real(inner, subst, real_vars),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => expr_is_real_in(inner, subst, real_vars, real_fns),
         ExprKind::Unary { .. } => false,
         ExprKind::Binary { op, left, right } => match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                expr_is_real(left, subst, real_vars) || expr_is_real(right, subst, real_vars)
+                expr_is_real_in(left, subst, real_vars, real_fns)
+                    || expr_is_real_in(right, subst, real_vars, real_fns)
             }
             _ => false,
         },
@@ -1207,12 +1477,19 @@ fn expr_is_real(
             else_branch,
             ..
         } => {
-            block_is_real(then_block, subst, real_vars)
+            block_is_real(then_block, subst, real_vars, real_fns)
                 || else_branch
                     .as_deref()
-                    .is_some_and(|e| expr_is_real(e, subst, real_vars))
+                    .is_some_and(|e| expr_is_real_in(e, subst, real_vars, real_fns))
         }
-        ExprKind::Block(blk) => block_is_real(blk, subst, real_vars),
+        ExprKind::Block(blk) => block_is_real(blk, subst, real_vars, real_fns),
+        ExprKind::Call { callee, .. } => {
+            if let ExprKind::Ident(fname) = &callee.kind {
+                real_fns.contains(fname) || real_fns.contains(&smt_ident(fname))
+            } else {
+                false
+            }
+        }
         ExprKind::Cast { ty, .. } => matches!(
             ty.display_name().as_str(),
             "Float" | "Float32" | "Float64"
@@ -1222,13 +1499,22 @@ fn expr_is_real(
 }
 
 pub fn encode_expr(expr: &Expr, subst: &BTreeMap<String, String>) -> Result<String, String> {
-    encode_expr_with_reals(expr, subst, &BTreeSet::new())
+    encode_expr_with_real_env(expr, subst, &BTreeSet::new(), &BTreeSet::new())
 }
 
 pub fn encode_expr_with_reals(
     expr: &Expr,
     subst: &BTreeMap<String, String>,
     real_vars: &BTreeSet<String>,
+) -> Result<String, String> {
+    encode_expr_with_real_env(expr, subst, real_vars, &BTreeSet::new())
+}
+
+pub fn encode_expr_with_real_env(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
 ) -> Result<String, String> {
     match &expr.kind {
         ExprKind::Int(n) => {
@@ -1266,10 +1552,10 @@ pub fn encode_expr_with_reals(
             _ => Err("old(...) expects variable or field in SMT".into()),
         },
         ExprKind::Cast { expr: inner, ty } => {
-            let s = encode_expr_with_reals(inner, subst, real_vars)?;
+            let s = encode_expr_with_real_env(inner, subst, real_vars, real_fns)?;
             match ty.display_name().as_str() {
                 "Float" | "Float32" | "Float64" => {
-                    if expr_is_real(inner, subst, real_vars) {
+                    if expr_is_real_in(inner, subst, real_vars, real_fns) {
                         Ok(s)
                     } else {
                         Ok(format!("(to_real {})", s))
@@ -1277,7 +1563,7 @@ pub fn encode_expr_with_reals(
                 }
                 "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32"
                 | "UInt64" | "USize" | "ISize" => {
-                    if expr_is_real(inner, subst, real_vars) {
+                    if expr_is_real_in(inner, subst, real_vars, real_fns) {
                         Ok(format!("(to_int {})", s))
                     } else {
                         Ok(s)
@@ -1303,7 +1589,7 @@ pub fn encode_expr_with_reals(
             Err("complex field projection in SMT".into())
         }
         ExprKind::Unary { op, expr } => {
-            let inner = encode_expr_with_reals(expr, subst, real_vars)?;
+            let inner = encode_expr_with_real_env(expr, subst, real_vars, real_fns)?;
             match op {
                 UnOp::Neg => Ok(format!("(- {})", inner)),
                 UnOp::Not => Ok(format!("(not {})", inner)),
@@ -1324,11 +1610,11 @@ pub fn encode_expr_with_reals(
                     | BinOp::Gt
                     | BinOp::Ge
             );
-            let left_real = expr_is_real(left, subst, real_vars);
-            let right_real = expr_is_real(right, subst, real_vars);
+            let left_real = expr_is_real_in(left, subst, real_vars, real_fns);
+            let right_real = expr_is_real_in(right, subst, real_vars, real_fns);
             let is_real_op = supports_real_coercion && (left_real || right_real);
-            let mut l = encode_expr_with_reals(left, subst, real_vars)?;
-            let mut r = encode_expr_with_reals(right, subst, real_vars)?;
+            let mut l = encode_expr_with_real_env(left, subst, real_vars, real_fns)?;
+            let mut r = encode_expr_with_real_env(right, subst, real_vars, real_fns)?;
             if is_real_op {
                 if !left_real {
                     l = format!("(to_real {})", l);
@@ -1394,19 +1680,19 @@ pub fn encode_expr_with_reals(
             then_block,
             else_branch,
         } => {
-            let c = encode_expr_with_reals(cond, subst, real_vars)?;
-            let t = encode_block_with_reals(then_block, subst, real_vars)?;
+            let c = encode_expr_with_real_env(cond, subst, real_vars, real_fns)?;
+            let t = encode_block_with_real_env(then_block, subst, real_vars, real_fns)?;
             let e = match else_branch {
-                Some(eb) => encode_expr_with_reals(eb, subst, real_vars)?,
+                Some(eb) => encode_expr_with_real_env(eb, subst, real_vars, real_fns)?,
                 None => return Err("if without else in pure SMT expression".into()),
             };
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         ExprKind::Match { scrutinee, arms } => {
-            let sc = encode_expr_with_reals(scrutinee, subst, real_vars)?;
-            encode_match_arms(&sc, arms, subst, real_vars)
+            let sc = encode_expr_with_real_env(scrutinee, subst, real_vars, real_fns)?;
+            encode_match_arms(&sc, arms, subst, real_vars, real_fns)
         }
-        ExprKind::Block(blk) => encode_block_with_reals(blk, subst, real_vars),
+        ExprKind::Block(blk) => encode_block_with_real_env(blk, subst, real_vars, real_fns),
         ExprKind::Index { target, index } => {
             let arr_s = match &target.kind {
                 ExprKind::Ident(v) => {
@@ -1435,7 +1721,7 @@ pub fn encode_expr_with_reals(
                 }
                 _ => return Err("complex array target in SMT".into()),
             };
-            let idx_s = encode_expr_with_reals(index, subst, real_vars)?;
+            let idx_s = encode_expr_with_real_env(index, subst, real_vars, real_fns)?;
             Ok(format!("(select {} {})", arr_s, idx_s))
         }
         ExprKind::Quantifier {
@@ -1445,11 +1731,11 @@ pub fn encode_expr_with_reals(
             hi,
             body,
         } => {
-            let lo_s = encode_expr_with_reals(lo, subst, real_vars)?;
-            let hi_s = encode_expr_with_reals(hi, subst, real_vars)?;
+            let lo_s = encode_expr_with_real_env(lo, subst, real_vars, real_fns)?;
+            let hi_s = encode_expr_with_real_env(hi, subst, real_vars, real_fns)?;
             let mut inner_subst = subst.clone();
             inner_subst.remove(var);
-            let body_s = encode_expr_with_reals(body, &inner_subst, real_vars)?;
+            let body_s = encode_expr_with_real_env(body, &inner_subst, real_vars, real_fns)?;
             let v_s = smt_ident(var);
             if *is_forall {
                 Ok(format!(
@@ -1486,56 +1772,56 @@ pub fn encode_expr_with_reals(
                     }
                 }
                 if fname == "__smt_const_array" && args.len() == 1 {
-                    let v_s = encode_expr_with_reals(&args[0].value, subst, real_vars)?;
+                    let v_s = encode_expr_with_real_env(&args[0].value, subst, real_vars, real_fns)?;
                     return Ok(format!("((as const (Array Int Int)) {})", v_s));
                 }
                 if fname == "__smt_store" && args.len() == 3 {
-                    let a_s = encode_expr_with_reals(&args[0].value, subst, real_vars)?;
-                    let i_s = encode_expr_with_reals(&args[1].value, subst, real_vars)?;
-                    let v_s = encode_expr_with_reals(&args[2].value, subst, real_vars)?;
+                    let a_s = encode_expr_with_real_env(&args[0].value, subst, real_vars, real_fns)?;
+                    let i_s = encode_expr_with_real_env(&args[1].value, subst, real_vars, real_fns)?;
+                    let v_s = encode_expr_with_real_env(&args[2].value, subst, real_vars, real_fns)?;
                     return Ok(format!("(store {} {} {})", a_s, i_s, v_s));
                 }
                 // Algebraic Datatype constructors (`Option[Int]` / `Result[Int, Int]`)
                 if fname == "Some" && args.len() == 1 {
-                    let v_s = encode_expr_with_reals(&args[0].value, subst, real_vars)?;
+                    let v_s = encode_expr_with_real_env(&args[0].value, subst, real_vars, real_fns)?;
                     return Ok(format!("(TN_Some {})", v_s));
                 }
                 if fname == "Ok" && args.len() == 1 {
-                    let v_s = encode_expr_with_reals(&args[0].value, subst, real_vars)?;
+                    let v_s = encode_expr_with_real_env(&args[0].value, subst, real_vars, real_fns)?;
                     return Ok(format!("(TN_Ok {})", v_s));
                 }
                 if fname == "Err" && args.len() == 1 {
-                    let v_s = encode_expr_with_reals(&args[0].value, subst, real_vars)?;
+                    let v_s = encode_expr_with_real_env(&args[0].value, subst, real_vars, real_fns)?;
                     return Ok(format!("(TN_Err {})", v_s));
                 }
                 // Z3 Set / Map theories (`(Array Int Bool)` & `(Array Int Int)`)
                 if fname == "set_contains" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_reals(&args[1].value, subst, real_vars)?;
+                        let k_s = encode_expr_with_real_env(&args[1].value, subst, real_vars, real_fns)?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__set__{}", svar)), k_s));
                     }
                 }
                 if fname == "set_insert" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_reals(&args[1].value, subst, real_vars)?;
+                        let k_s = encode_expr_with_real_env(&args[1].value, subst, real_vars, real_fns)?;
                         return Ok(format!("(store {} {} true)", smt_ident(&format!("__set__{}", svar)), k_s));
                     }
                 }
                 if fname == "set_remove" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_reals(&args[1].value, subst, real_vars)?;
+                        let k_s = encode_expr_with_real_env(&args[1].value, subst, real_vars, real_fns)?;
                         return Ok(format!("(store {} {} false)", smt_ident(&format!("__set__{}", svar)), k_s));
                     }
                 }
                 if fname == "map_get" && args.len() == 2 {
                     if let ExprKind::Ident(mvar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_reals(&args[1].value, subst, real_vars)?;
+                        let k_s = encode_expr_with_real_env(&args[1].value, subst, real_vars, real_fns)?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__arr__{}", mvar)), k_s));
                     }
                 }
                 if fname == "map_contains" && args.len() == 2 {
                     if let ExprKind::Ident(mvar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_reals(&args[1].value, subst, real_vars)?;
+                        let k_s = encode_expr_with_real_env(&args[1].value, subst, real_vars, real_fns)?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__set__{}", mvar)), k_s));
                     }
                 }
@@ -1545,7 +1831,7 @@ pub fn encode_expr_with_reals(
                     .unwrap_or_else(|| smt_ident(fname));
                 let mut enc_args = Vec::new();
                 for a in args {
-                    enc_args.push(encode_expr_with_reals(&a.value, subst, real_vars)?);
+                    enc_args.push(encode_expr_with_real_env(&a.value, subst, real_vars, real_fns)?);
                 }
                 if enc_args.is_empty() {
                     Ok(call_name)
@@ -1565,12 +1851,13 @@ fn encode_match_arms(
     arms: &[MatchArm],
     subst: &BTreeMap<String, String>,
     real_vars: &BTreeSet<String>,
+    real_fns: &BTreeSet<String>,
 ) -> Result<String, String> {
     if arms.is_empty() {
         return Err("empty match".into());
     }
     let last = arms.last().unwrap();
-    let mut acc = encode_expr_with_reals(&last.body, subst, real_vars)?;
+    let mut acc = encode_expr_with_real_env(&last.body, subst, real_vars, real_fns)?;
     for arm in arms[..arms.len() - 1].iter().rev() {
         let mut arm_subst = subst.clone();
         let mut conds = Vec::new();
@@ -1606,7 +1893,7 @@ fn encode_match_arms(
                 _ => return Err("unsupported pattern in SMT match".into()),
             }
         }
-        let body = encode_expr_with_reals(&arm.body, &arm_subst, real_vars)?;
+        let body = encode_expr_with_real_env(&arm.body, &arm_subst, real_vars, real_fns)?;
         let cond = if conds.len() == 1 {
             conds.pop().unwrap()
         } else {

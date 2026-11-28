@@ -2683,4 +2683,131 @@ pub pure fn lerp_unit(a UnitFloat, b UnitFloat, t UnitFloat) UnitFloat {
             rendered_real
         );
     }
+
+    #[test]
+    fn grid_2d_index_proof_omits_unrelated_forall_quantifier() {
+        let src = r#"
+pub type PosInt = Int where self > 0
+
+pub pure fn grid_read_and_div(
+    grid List[PosInt],
+    w Int where 1 <= self && self <= 1024,
+    h Int where 1 <= self && self <= 1024,
+) Int
+    requires len(grid) == w * h
+{
+    var acc = 0
+    var y = 0
+    while y < h {
+        var x = 0
+        while x < w {
+            let cell = grid[y * w + x]
+            acc = acc + 1000 / cell
+            x += 1
+        }
+        y += 1
+    }
+    acc
+}
+"#;
+        let prog = parse(src).unwrap();
+        begin_proof_recording();
+        let rep = check_program(&prog);
+        let certs = end_proof_recording();
+        assert!(rep.ok, "2D grid failed: {:?}", rep.diagnostics);
+        assert!(
+            !rep.mir.proved_safe_indices.is_empty(),
+            "expected `grid[y * w + x]` to be proved safe"
+        );
+        let idx_cert = certs
+            .iter()
+            .find(|c| c.smtlib2.contains("(< (+ (* y w) x) __len__grid)"))
+            .expect("expected SMT-LIB2 proof certificate for `grid[y * w + x]`");
+        assert!(
+            !idx_cert.smtlib2.contains("(forall "),
+            "2D index bounds proof should not include unrelated `forall` element constraints:\n{}",
+            idx_cert.smtlib2
+        );
+    }
+
+    #[test]
+    fn float_ensures_identity_float_pure_fn_and_z3_error_fail_closed() {
+        // 1. Float identity `ensures result == x` with `x + 0.0` must NOT emit `(to_real x)`.
+        let src_id = r#"
+pub pure fn identity(x Float) Float
+    ensures result == x
+{
+    x + 0.0
+}
+
+pub pure fn fid(x Float) Float {
+    x
+}
+
+pub pure fn uses_fid(x Float) Float
+    ensures fid(x) == x
+{
+    x
+}
+"#;
+        let prog_id = parse(src_id).unwrap();
+        begin_proof_recording();
+        let rep_id = check_program(&prog_id);
+        let certs_id = end_proof_recording();
+        assert!(
+            rep_id.ok,
+            "expected float `identity` and `uses_fid` to verify cleanly: {:?}",
+            rep_id.diagnostics
+        );
+        for c in &certs_id {
+            assert!(
+                !c.smtlib2.contains("(to_real "),
+                "unexpected `(to_real ...)` in float ensures proof:\n{}",
+                c.smtlib2
+            );
+        }
+        assert!(
+            certs_id.iter().any(|c| c.smtlib2.contains("(define-fun fid ((x Real)) Real x)")),
+            "expected float pure fn `fid` to be defined in SMT proof certificates: {:?}",
+            certs_id.iter().map(|c| &c.smtlib2).collect::<Vec<_>>()
+        );
+
+        // 2. Goal referencing a non-SMT-encodable function must fail-closed (V1005), NEVER V1004 counterexample!
+        let src_undef = r#"
+pub fn impure_f(x Float) Float { x }
+
+pub fn bad_ens(x Float) Float
+    ensures impure_f(x) == x
+{
+    x
+}
+"#;
+        let rep_undef = check_program(&parse(src_undef).unwrap());
+        assert!(
+            !rep_undef.ok
+                && rep_undef.diagnostics.iter().any(|d| d.code == "V1005")
+                && !rep_undef.diagnostics.iter().any(|d| d.code == "V1004"),
+            "expected V1005 Fail-Closed (not V1004 counterexample) for undefined SMT fn, got {:?}",
+            rep_undef.diagnostics
+        );
+
+        // 3. Persistent Z3 session MUST return `SmtOutcome::Unknown` (preserving Z3's `(error ...)`
+        //    message) whenever Z3 emits `(error ...)` followed by `sat` — NEVER `Counterexample`!
+        let mut q_err = smt::SmtQuery::new(std::collections::BTreeMap::new());
+        q_err.declare_real("x");
+        q_err.goal = "(= (missing_z3_fn x) x)".into();
+        match q_err.solve() {
+            smt::SmtOutcome::Unknown(msg) => {
+                assert!(
+                    msg.contains("error") && msg.contains("missing_z3_fn"),
+                    "expected Z3 error detail to be preserved in Unknown message, got: {}",
+                    msg
+                );
+            }
+            other => panic!(
+                "expected SmtOutcome::Unknown on Z3 `(error ...)` + `sat`, got {:?}",
+                other
+            ),
+        }
+    }
 }
