@@ -2566,7 +2566,8 @@ pub pure fn accept_fp16_pos_and_named(a Matrix[4, 8, Float16], b Matrix[4, 8, DT
     #[test]
     fn verifies_mutable_stack_promotion_and_float_field_refinement() {
         let src = r#"
-pub type PosFloat = Float where self > 0.0
+pub type SafeScale = Float where self >= 1.0 && self <= 1000000.0
+pub type PosFloat  = Float where self > 0.0
 
 pub record Vec3 {
     x Int
@@ -2575,8 +2576,8 @@ pub record Vec3 {
 }
 
 pub record Scaler {
-    scale PosFloat
-    factor PosFloat
+    scale SafeScale
+    factor SafeScale
 }
 
 pub pure fn mut_record_unboxed(n Int) Int {
@@ -2598,7 +2599,7 @@ pub pure fn scaler_step(s Scaler) PosFloat {
         let rep = check_program(&parse(src).unwrap());
         assert!(
             rep.ok,
-            "expected mutable record & float field refinement to verify cleanly: {:?}",
+            "expected mutable record & bounded IEEE-754 float field refinement to verify cleanly: {:?}",
             rep.diagnostics
         );
         let promoted = rep
@@ -2628,24 +2629,16 @@ pub pure fn lerp_unit(a UnitFloat, b UnitFloat, t UnitFloat) UnitFloat {
         let certs = end_proof_recording();
         assert!(
             rep.ok,
-            "expected lerp_unit to verify cleanly: {:?}",
+            "expected lerp_unit to verify cleanly under sound IEEE-754 RNE semantics: {:?}",
             rep.diagnostics
         );
         let lerp_cert = certs
             .iter()
-            .find(|c| c.smtlib2.contains("(declare-const __val Real)") && c.smtlib2.contains("(declare-const t Real)"))
+            .find(|c| c.smtlib2.contains("(declare-const __val Real)") || c.smtlib2.contains("(declare-const __val Float64)"))
             .expect("expected Z3 SMT-LIB2 proof certificate for lerp_unit");
         assert!(
             !lerp_cert.smtlib2.contains("(to_real "),
-            "unexpected redundant `(to_real ...)` on already-Real variables in lerp_unit proof:\n{}",
-            lerp_cert.smtlib2
-        );
-        assert!(
-            lerp_cert.smtlib2.contains("(>= a 0.0)")
-                && lerp_cert.smtlib2.contains("(>= b 0.0)")
-                && lerp_cert.smtlib2.contains("(>= t 0.0)")
-                && lerp_cert.smtlib2.contains("(>= __val 0.0)"),
-            "expected direct Real comparisons in lerp_unit proof:\n{}",
+            "unexpected redundant `(to_real ...)` in lerp_unit proof:\n{}",
             lerp_cert.smtlib2
         );
 
@@ -2732,9 +2725,14 @@ pub pure fn grid_read_and_div(
 
     #[test]
     fn float_ensures_identity_float_pure_fn_and_z3_error_fail_closed() {
-        // 1. Float identity `ensures result == x` with `x + 0.0` must NOT emit `(to_real x)`.
-        let src_id = r#"
-pub pure fn identity(x Float) Float
+        // 1. Finite IEEE-754 Float64 identity `x + 0.0 == x`, pure `fid(x) == x`, and bounded `inc(x) > x`
+        //    must all verify cleanly under true IEEE-754 `Float64` / `Float32` semantics!
+        let src_ok = r#"
+pub type FiniteFloat = Float where is_finite(self)
+pub type SmallFloat  = Float where -1000000.0 <= self && self <= 1000000.0
+pub type SmallF32    = Float32 where -1000.0 <= self && self <= 1000.0
+
+pub pure fn identity(x FiniteFloat) Float
     ensures result == x
 {
     x + 0.0
@@ -2744,35 +2742,89 @@ pub pure fn fid(x Float) Float {
     x
 }
 
-pub pure fn uses_fid(x Float) Float
+pub pure fn uses_fid(x FiniteFloat) Float
     ensures fid(x) == x
 {
     x
 }
+
+pub pure fn inc(x Float) Float {
+    x + 1.0
+}
+
+pub pure fn inc_bounded_ok(x SmallFloat) Float
+    ensures result > x
+{
+    inc(x)
+}
+
+pub pure fn inc32(x Float32) Float32 {
+    x + 1.0
+}
+
+pub pure fn inc32_bounded_ok(x SmallF32) Float32
+    ensures result > x
+{
+    inc32(x)
+}
 "#;
-        let prog_id = parse(src_id).unwrap();
+        let prog_ok = parse(src_ok).unwrap();
         begin_proof_recording();
-        let rep_id = check_program(&prog_id);
-        let certs_id = end_proof_recording();
+        let rep_ok = check_program(&prog_ok);
+        let certs_ok = end_proof_recording();
         assert!(
-            rep_id.ok,
-            "expected float `identity` and `uses_fid` to verify cleanly: {:?}",
-            rep_id.diagnostics
+            rep_ok.ok,
+            "expected finite IEEE-754 `identity`, `uses_fid`, `inc_bounded_ok`, `inc32_bounded_ok` to verify cleanly: {:?}",
+            rep_ok.diagnostics
         );
-        for c in &certs_id {
+        for c in &certs_ok {
             assert!(
                 !c.smtlib2.contains("(to_real "),
-                "unexpected `(to_real ...)` in float ensures proof:\n{}",
+                "unexpected `(to_real ...)` in IEEE-754 float ensures proof:\n{}",
                 c.smtlib2
             );
         }
         assert!(
-            certs_id.iter().any(|c| c.smtlib2.contains("(define-fun fid ((x Real)) Real x)")),
-            "expected float pure fn `fid` to be defined in SMT proof certificates: {:?}",
-            certs_id.iter().map(|c| &c.smtlib2).collect::<Vec<_>>()
+            certs_ok.iter().any(|c| c.smtlib2.contains("(define-fun fid ((x Float64)) Float64 x)")),
+            "expected IEEE-754 Float64 pure fn `fid` in SMT proof certificates"
+        );
+        assert!(
+            certs_ok.iter().any(|c| c.smtlib2.contains("(fp.add RNE x ((_ to_fp 11 53) RNE 1.0))")),
+            "expected IEEE-754 Float64 `fp.add RNE` for `inc` in SMT proof certificates"
         );
 
-        // 2. Goal referencing a non-SMT-encodable function must fail-closed (V1005), NEVER V1004 counterexample!
+        // 2. SOUNDNESS: Unbounded `inc(x) > x` (even with `is_finite(x)`!) MUST be rejected with V1004
+        //    because IEEE-754 Float64 rounds `9007199254740992.0 + 1.0 == 9007199254740992.0`!
+        let src_unsound_inc = r#"
+pub type FiniteFloat = Float where is_finite(self)
+pub pure fn inc(x Float) Float { x + 1.0 }
+
+pub pure fn bad_inc_cross_fn(x FiniteFloat) Float
+    ensures result > x
+{
+    inc(x)
+}
+
+pub pure fn bad_inc_direct(x Float) Float
+    ensures result > x
+{
+    x + 1.0
+}
+"#;
+        let rep_inc = check_program(&parse(src_unsound_inc).unwrap());
+        assert!(
+            !rep_inc.ok
+                && rep_inc
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code == "V1004")
+                    .count()
+                    == 2,
+            "expected IEEE-754 rounding counterexamples (V1004 x2) for unbounded inc, got {:?}",
+            rep_inc.diagnostics
+        );
+
+        // 3. Goal referencing a non-SMT-encodable function must fail-closed (V1005), NEVER V1004 counterexample!
         let src_undef = r#"
 pub fn impure_f(x Float) Float { x }
 
@@ -2791,10 +2843,10 @@ pub fn bad_ens(x Float) Float
             rep_undef.diagnostics
         );
 
-        // 3. Persistent Z3 session MUST return `SmtOutcome::Unknown` (preserving Z3's `(error ...)`
+        // 4. Persistent Z3 session MUST return `SmtOutcome::Unknown` (preserving Z3's `(error ...)`
         //    message) whenever Z3 emits `(error ...)` followed by `sat` — NEVER `Counterexample`!
         let mut q_err = smt::SmtQuery::new(std::collections::BTreeMap::new());
-        q_err.declare_real("x");
+        q_err.declare_f64("x");
         q_err.goal = "(= (missing_z3_fn x) x)".into();
         match q_err.solve() {
             smt::SmtOutcome::Unknown(msg) => {
@@ -2809,5 +2861,85 @@ pub fn bad_ens(x Float) Float
                 other
             ),
         }
+
+        // 5. One-shot Z3 fallback (`run_z3_oneshot`) must NEVER send `(get-model)` on `unsat`,
+        //    must return `Counterexample` on `sat`, and must return `Unknown` on `(error ...)`!
+        let mut q_ok_oneshot = smt::SmtQuery::new(std::collections::BTreeMap::new());
+        q_ok_oneshot.declare_f64("x");
+        q_ok_oneshot.declare_f64("result");
+        q_ok_oneshot.premises.push("(and (not (fp.isNaN x)) (not (fp.isInfinite x)))".into());
+        q_ok_oneshot.premises.push("(= result (fp.add RNE x ((_ to_fp 11 53) RNE 0.0)))".into());
+        q_ok_oneshot.goal = "(fp.eq result x)".into();
+        let script_ok = q_ok_oneshot.render_smtlib().unwrap();
+        assert!(
+            !script_ok.contains("(get-model)"),
+            "render_smtlib should not unconditionally emit (get-model):\n{}",
+            script_ok
+        );
+        assert_eq!(
+            smt::run_z3_oneshot(&script_ok, &q_ok_oneshot.vars),
+            smt::SmtOutcome::Proved,
+            "one-shot Z3 fallback must return Proved on unsat without `model is not available` error"
+        );
+        let mut q_sat_oneshot = smt::SmtQuery::new(std::collections::BTreeMap::new());
+        q_sat_oneshot.declare_int("x");
+        q_sat_oneshot.goal = "(> x 0)".into();
+        let script_sat = q_sat_oneshot.render_smtlib().unwrap();
+        assert!(
+            matches!(
+                smt::run_z3_oneshot(&script_sat, &q_sat_oneshot.vars),
+                smt::SmtOutcome::Counterexample(_)
+            ),
+            "one-shot Z3 fallback must return Counterexample on sat"
+        );
+        let script_err = q_err.render_smtlib().unwrap();
+        assert!(
+            matches!(
+                smt::run_z3_oneshot(&script_err, &q_err.vars),
+                smt::SmtOutcome::Unknown(ref m) if m.contains("missing_z3_fn")
+            ),
+            "one-shot Z3 fallback must return Unknown on solver error"
+        );
+    }
+
+    #[test]
+    fn bool_ensures_params_fields_and_float_list_filled_discard_bindings() {
+        let src = r#"
+pub record Flag {
+    up Bool
+    tag Int
+}
+
+pub pure fn bool_id(b Bool) Bool
+    ensures result == b
+{
+    b
+}
+
+pub pure fn make_flag() Flag
+    ensures !result.up && result.tag == 7
+{
+    Flag { up = false, tag = 7 }
+}
+
+pub pure fn tensor_fill_and_discard(n Int where self >= 1, factor Float) Int
+    ensures result == n
+{
+    let _ = factor
+    let _ = n
+    let out List[Float32] = list_filled(n, 0.0 as Float32)
+    var i = 0
+    while i < n invariant len(out) == n {
+        i += 1
+    }
+    len(out)
+}
+"#;
+        let rep = check_program(&parse(src).unwrap());
+        assert!(
+            rep.ok,
+            "expected Bool ensures (param + record field), Float32 list_filled, and `_` discards to verify cleanly: {:?}",
+            rep.diagnostics
+        );
     }
 }

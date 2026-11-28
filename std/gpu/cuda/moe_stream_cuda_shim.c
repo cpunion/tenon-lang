@@ -17025,7 +17025,7 @@ static int64_t cm_hybrid_2d_step(CmModel* m, int64_t tok_id, uint32_t pos) {
 // ============================================================================
 // Public Exported C ABI for Tenon (`std/gpu/cuda/moe_stream_cuda.tn`)
 // ============================================================================
-static void cm_model_release_resources(CmModel* m, int64_t handle);
+static int cm_model_release_resources(CmModel* m, int64_t handle);
 
 int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64_t use_nocache, int64_t enable_overlap) {
     if (!tn_cumoe_init() || !path_cstr) return 0;
@@ -18079,7 +18079,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
 load_fail:
     free(tlist);
     tlist = NULL;
-    cm_model_release_resources(m, (int64_t)slot);
+    (void)cm_model_release_resources(m, (int64_t)slot);
     return 0;
 }
 
@@ -24841,8 +24841,11 @@ static void cm_free_dptr(CUdeviceptr* p) { if (*p) { g_cu.cuMemFree(*p); *p = 0;
 // Unified resource teardown shared by `tn_cumoe_free` AND every partial-load error path in
 // `tn_cumoe_load_gguf`, guaranteeing zero leaked Windows `io_hfiles` / IOCP registrations /
 // `fds` / `mmap` views / `io_eng` / VRAM / host pinned allocations on mid-load OOM or parse failure.
-static void cm_model_release_resources(CmModel* m, int64_t handle) {
-    if (!m) return;
+// Returns 1 on complete release, or 0 if any GDS `cuFileBufDeregister` failed (in which case the
+// affected `dense_ring_dptr[s]`, its GDS registration entry, and `m->active` are retained for retry).
+static int cm_model_release_resources(CmModel* m, int64_t handle) {
+    if (!m) return 1;
+    int gds_dereg_failed = 0;
     int n_layers_clean = m->n_layers;
     if (n_layers_clean < 0) n_layers_clean = 0;
     if (n_layers_clean > CM_MAX_LAYERS) n_layers_clean = CM_MAX_LAYERS;
@@ -25008,11 +25011,15 @@ static void cm_model_release_resources(CmModel* m, int64_t handle) {
         if (m->dense_ring_dptr[s]) {
             // NVIDIA cuFile specification requires cuFileBufDeregister strictly BEFORE cuMemFree
             // (worker threads are already joined and CUDA streams synchronized above).
-            if (!tn_io_gds_deregister_vram(&m->io_eng, (void*)(uintptr_t)m->dense_ring_dptr[s])) {
-                fprintf(stderr, "[tenon-cuda-stream] warning: cuFileBufDeregister failed for dense_ring_dptr[%d]\n", s);
+            // On deregister failure, retain BOTH the VRAM buffer and its GDS registration entry
+            // so the caller can retry `tn_cumoe_free` without freeing registered VRAM.
+            if (tn_io_gds_deregister_vram(&m->io_eng, (void*)(uintptr_t)m->dense_ring_dptr[s])) {
+                cm_free_dptr(&m->dense_ring_dptr[s]);
+            } else {
+                gds_dereg_failed = 1;
+                fprintf(stderr, "[tenon-cuda-stream] error: cuFileBufDeregister failed for dense_ring_dptr[%d]; retaining VRAM ownership for retry\n", s);
             }
         }
-        cm_free_dptr(&m->dense_ring_dptr[s]);
         if (m->dense_ring_host[s]) { g_cu.cuMemFreeHost(m->dense_ring_host[s]); m->dense_ring_host[s] = NULL; }
         if (m->dense_slot_ready[s]) { g_cu.cuEventDestroy(m->dense_slot_ready[s]); m->dense_slot_ready[s] = NULL; }
         if (m->dense_slot_consumed[s]) { g_cu.cuEventDestroy(m->dense_slot_consumed[s]); m->dense_slot_consumed[s] = NULL; }
@@ -25115,7 +25122,16 @@ static void cm_model_release_resources(CmModel* m, int64_t handle) {
         }
     }
 #endif
-    tn_io_destroy(&m->io_eng);
+    if (gds_dereg_failed) {
+        // Retain `m->io_eng`, shard fds (for registered GDS handles), affected
+        // `dense_ring_dptr[s]`, and `m->active` so caller can retry `tn_cumoe_free`.
+        return 0;
+    }
+    if (!tn_io_destroy(&m->io_eng)) {
+        // Remaining GDS buffer deregistration failed inside `tn_io_destroy`; retain
+        // `m->io_eng` and `m->active` so caller can retry `tn_cumoe_free`.
+        return 0;
+    }
     for (int s = 0; s < CM_MAX_SHARDS; s++) {
 #if defined(_WIN32)
         if (m->mmap_ptrs[s]) { UnmapViewOfFile(m->mmap_ptrs[s]); m->mmap_ptrs[s] = NULL; }
@@ -25127,10 +25143,10 @@ static void cm_model_release_resources(CmModel* m, int64_t handle) {
     }
     m->n_shards = 0;
     m->active = 0;
+    return 1;
 }
 
 int64_t tn_cumoe_free(int64_t handle) {
     if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
-    cm_model_release_resources(&g_cm[handle], handle);
-    return 1;
+    return cm_model_release_resources(&g_cm[handle], handle) ? 1 : 0;
 }

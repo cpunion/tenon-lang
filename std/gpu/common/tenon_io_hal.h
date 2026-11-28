@@ -407,13 +407,16 @@ static inline int tn_io_gds_deregister_vram(TnIoEngine* io, void* gpu_dptr) {
         if (io->gds_vbufs[i] == gpu_dptr) {
             TnCUfileError st = io->cuFileBufDeregister(gpu_dptr);
             if (st.err != 0) {
+                // Keep registration entry intact so caller can retry deregistration
+                // before freeing the GPU buffer (NVIDIA cuFile spec).
                 fprintf(stderr, "[tenon-io-hal] cuFileBufDeregister(%p) failed: err=%d cu_err=%d\n",
                         gpu_dptr, st.err, st.cu_err);
                 ok = 0;
+            } else {
+                io->gds_vbufs[i] = io->gds_vbufs[io->gds_vbuf_count - 1];
+                io->gds_vlens[i] = io->gds_vlens[io->gds_vbuf_count - 1];
+                io->gds_vbuf_count--;
             }
-            io->gds_vbufs[i] = io->gds_vbufs[io->gds_vbuf_count - 1];
-            io->gds_vlens[i] = io->gds_vlens[io->gds_vbuf_count - 1];
-            io->gds_vbuf_count--;
             break;
         }
     }
@@ -425,18 +428,20 @@ static inline int tn_io_gds_deregister_vram(TnIoEngine* io, void* gpu_dptr) {
 #endif
 }
 
-static inline void tn_io_destroy(TnIoEngine* io) {
-    if (!io) return;
+static inline int tn_io_destroy(TnIoEngine* io) {
+    if (!io) return 1;
+    int all_ok = 1;
 #if defined(__linux__) && defined(TENON_HAVE_IO_URING_HDR)
     if (io->uring_ready) {
 #  if defined(__NR_io_uring_register)
         if (io->reg_buf_count > 0) (void)syscall(__NR_io_uring_register, io->uring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0u);
         if (io->reg_file_count > 0) (void)syscall(__NR_io_uring_register, io->uring_fd, IORING_UNREGISTER_FILES, NULL, 0u);
 #  endif
-        if (io->sq_ring) munmap(io->sq_ring, io->sq_ring_sz);
-        if (io->cq_ring) munmap(io->cq_ring, io->cq_ring_sz);
-        if (io->sqes)    munmap(io->sqes, io->sqes_sz);
+        if (io->sq_ring) { munmap(io->sq_ring, io->sq_ring_sz); io->sq_ring = NULL; }
+        if (io->cq_ring) { munmap(io->cq_ring, io->cq_ring_sz); io->cq_ring = NULL; }
+        if (io->sqes)    { munmap(io->sqes, io->sqes_sz);       io->sqes = NULL; }
         if (io->uring_fd >= 0) close(io->uring_fd);
+        io->uring_fd = -1;
         io->uring_ready = 0;
         io->sqpoll_active = 0;
         io->reg_buf_count = 0;
@@ -446,27 +451,40 @@ static inline void tn_io_destroy(TnIoEngine* io) {
 #if defined(__linux__)
     if (io->gds_ready) {
         if (io->cuFileBufDeregister) {
-            for (int i = 0; i < io->gds_vbuf_count; i++) {
+            int i = 0;
+            while (i < io->gds_vbuf_count) {
                 if (io->gds_vbufs[i]) {
                     TnCUfileError st = io->cuFileBufDeregister(io->gds_vbufs[i]);
                     if (st.err != 0) {
                         fprintf(stderr, "[tenon-io-hal] tn_io_destroy cuFileBufDeregister(%p) failed: err=%d cu_err=%d\n",
                                 io->gds_vbufs[i], st.err, st.cu_err);
+                        all_ok = 0;
+                        i++;
+                        continue;
                     }
                 }
+                io->gds_vbufs[i] = io->gds_vbufs[io->gds_vbuf_count - 1];
+                io->gds_vlens[i] = io->gds_vlens[io->gds_vbuf_count - 1];
+                io->gds_vbuf_count--;
             }
         }
         if (io->cuFileHandleDeregister) {
             for (int i = 0; i < io->gds_handle_count; i++) {
-                if (io->gds_handles[i]) io->cuFileHandleDeregister(io->gds_handles[i]);
+                if (io->gds_handles[i]) {
+                    io->cuFileHandleDeregister(io->gds_handles[i]);
+                    io->gds_handles[i] = NULL;
+                }
             }
         }
-        io->gds_vbuf_count = 0;
         io->gds_handle_count = 0;
-        if (io->cuFileDriverClose) io->cuFileDriverClose();
-        io->gds_ready = 0;
+        // Only close the cuFile driver and unload libcufile once every registered buffer
+        // has been successfully deregistered so callers can retry on transient errors.
+        if (io->gds_vbuf_count == 0) {
+            if (io->cuFileDriverClose) io->cuFileDriverClose();
+            io->gds_ready = 0;
+        }
     }
-    if (io->cufile_lib) {
+    if (io->gds_vbuf_count == 0 && io->cufile_lib) {
         dlclose(io->cufile_lib);
         io->cufile_lib = NULL;
     }
@@ -477,6 +495,7 @@ static inline void tn_io_destroy(TnIoEngine* io) {
     io->iocp_leader_active = 0;
     io->iocp_file_count = 0;
 #endif
+    return all_ok;
 }
 
 // Non-blocking OS NVMe lookahead hint: issues async kernel prefetch for layer L+1 WHILE GPU computes layer L!

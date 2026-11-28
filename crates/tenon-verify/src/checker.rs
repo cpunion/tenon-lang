@@ -322,7 +322,8 @@ struct CheckerCtx {
     in_ghost: bool,
     in_critical_section: Option<&'static str>,
     ssa_counter: usize,
-    cur_real_vars: BTreeSet<String>,
+    cur_float_sorts: BTreeMap<String, crate::smt::SmtSort>,
+    cur_bool_vars: BTreeSet<String>,
     cur_file_id: u32,
     file_packages: Vec<u32>,
     test_file_ids: BTreeSet<u32>,
@@ -669,22 +670,32 @@ impl CheckerCtx {
                 for c in &callees {
                     free.remove(c);
                 }
-                let mut real_fns: BTreeSet<String> = smt_pure_fns
+                let mut float_fns: BTreeMap<String, crate::smt::SmtSort> = smt_pure_fns
                     .iter()
                     .filter_map(|(fn_name, fd)| {
-                        let is_r = fd.ret_ty.as_ref().is_some_and(|rt| {
-                            matches!(rt, TypeExpr::Named { name: n, .. } if matches!(n.as_str(), "Float" | "Float32" | "Float64"))
-                        });
-                        if is_r { Some(fn_name.clone()) } else { None }
+                        let fs = fd.ret_ty.as_ref().and_then(|rt| match rt {
+                            TypeExpr::Named { name: n, .. } if n == "Float32" => {
+                                Some(crate::smt::SmtSort::Float32)
+                            }
+                            TypeExpr::Named { name: n, .. }
+                                if matches!(n.as_str(), "Float" | "Float64") =>
+                            {
+                                Some(crate::smt::SmtSort::Float64)
+                            }
+                            _ => None,
+                        })?;
+                        Some((fn_name.clone(), fs))
                     })
                     .collect();
-                if f_inlined.ret_ty.as_ref().is_some_and(|rt| {
-                    matches!(rt, TypeExpr::Named { name: n, .. } if matches!(n.as_str(), "Float" | "Float32" | "Float64"))
-                }) {
-                    real_fns.insert(name.clone());
+                if let Some(TypeExpr::Named { name: rn, .. }) = &f_inlined.ret_ty {
+                    if rn == "Float32" {
+                        float_fns.insert(name.clone(), crate::smt::SmtSort::Float32);
+                    } else if matches!(rn.as_str(), "Float" | "Float64") {
+                        float_fns.insert(name.clone(), crate::smt::SmtSort::Float64);
+                    }
                 }
                 if !free.is_empty()
-                    || !crate::smt::can_encode_pure_fn_with_real_fns(&f_inlined, &real_fns)
+                    || !crate::smt::can_encode_pure_fn_with_float_fns(&f_inlined, &float_fns)
                 {
                     continue;
                 }
@@ -728,7 +739,8 @@ impl CheckerCtx {
             in_ghost: false,
             in_critical_section: None,
             ssa_counter: 0,
-            cur_real_vars: BTreeSet::new(),
+            cur_float_sorts: BTreeMap::new(),
+            cur_bool_vars: BTreeSet::new(),
             cur_file_id: 0,
             file_packages: program.file_packages.clone(),
             test_file_ids: program.test_file_ids.iter().copied().collect(),
@@ -1725,6 +1737,101 @@ impl CheckerCtx {
         )
     }
 
+    fn is_bool_ty(&self, ty: &TypeExpr) -> bool {
+        matches!(
+            self.resolve_base_type(ty),
+            TypeExpr::Named { ref name, args, .. } if name == "Bool" && args.is_empty()
+        )
+    }
+
+    fn float_sort_of_ty(&self, ty: &TypeExpr) -> Option<crate::smt::SmtSort> {
+        match self.scalar_kind_of_ty(ty) {
+            Some(ScalarKind::F32) => Some(crate::smt::SmtSort::Float32),
+            Some(k) if k.is_float() => Some(crate::smt::SmtSort::Float64),
+            _ => None,
+        }
+    }
+
+    fn declare_query_vars(&self, q: &mut SmtQuery, smt_int_vars: &BTreeSet<String>) {
+        for v in smt_int_vars {
+            if v == "_"
+                || self.cur_float_sorts.contains_key(v)
+                || self.cur_bool_vars.contains(v)
+            {
+                continue;
+            }
+            q.declare_int(v.clone());
+        }
+        for (fv, &sort) in &self.cur_float_sorts {
+            if fv == "_" {
+                continue;
+            }
+            match sort {
+                crate::smt::SmtSort::Float32 => q.declare_f32(fv.clone()),
+                crate::smt::SmtSort::Float64 => q.declare_f64(fv.clone()),
+                _ => q.declare_real(fv.clone()),
+            }
+        }
+        for bv in &self.cur_bool_vars {
+            if bv == "_" {
+                continue;
+            }
+            q.declare_bool(bv.clone());
+        }
+    }
+
+    fn make_bind_eq(lhs: String, rhs: Expr, span: Span) -> Expr {
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("__smt_bind_eq".into()),
+                    span,
+                }),
+                args: vec![
+                    CallArg {
+                        name: None,
+                        value: Expr {
+                            kind: ExprKind::Ident(lhs),
+                            span,
+                        },
+                    },
+                    CallArg {
+                        name: None,
+                        value: rhs,
+                    },
+                ],
+            },
+            span,
+        }
+    }
+
+    fn collect_bounded_floats_for_expr(
+        &self,
+        expr: &Expr,
+        env: &L0Env,
+    ) -> Option<BTreeMap<String, (f64, f64, crate::smt::SmtSort)>> {
+        let mut needed = BTreeSet::new();
+        collect_expr_float_refs(expr, &mut needed);
+        let mut bounds = BTreeMap::new();
+        for name in needed {
+            let Some(&sort) = self.cur_float_sorts.get(&name) else {
+                continue;
+            };
+            let Some((lo, hi)) = env.floats.get(&name).copied() else {
+                return None;
+            };
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return None;
+            }
+            bounds.insert(name, (lo, hi, sort));
+        }
+        if bounds.is_empty() {
+            None
+        } else {
+            Some(bounds)
+        }
+    }
+
     fn expr_smt_encodable(&self, expr: &Expr) -> bool {
         match &expr.kind {
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => true,
@@ -2603,7 +2710,8 @@ impl CheckerCtx {
         let prev_bounds = self.cur_type_param_bounds.clone();
         let prev_unsafe = self.in_unsafe;
         let prev_ghost = self.in_ghost;
-        let prev_reals = std::mem::take(&mut self.cur_real_vars);
+        let prev_floats = std::mem::take(&mut self.cur_float_sorts);
+        let prev_bools = std::mem::take(&mut self.cur_bool_vars);
         let prev_file_id = self.cur_file_id;
         self.in_unsafe = f.is_unsafe;
         self.in_ghost = f.is_ghost;
@@ -2634,7 +2742,13 @@ impl CheckerCtx {
             }
             if let Some(x) = fv {
                 env.set_float(cname, *x, *x);
-                self.cur_real_vars.insert(cname.clone());
+                let fsort = self
+                    .float_sort_of_ty(&cdecl.ty)
+                    .unwrap_or(crate::smt::SmtSort::Float64);
+                self.cur_float_sorts.insert(cname.clone(), fsort);
+            }
+            if self.is_bool_ty(&cdecl.ty) {
+                self.cur_bool_vars.insert(cname.clone());
             }
         }
 
@@ -2681,20 +2795,27 @@ impl CheckerCtx {
                         },
                         BTreeMap::new(),
                     ));
-                } else if self.is_float_ty(&p.ty) {
+                } else if let Some(fsort) = self.float_sort_of_ty(&p.ty) {
                     if let Some((lo, hi)) = env.floats.get(&p.name).copied() {
                         env.set_float(old_k.clone(), lo, hi);
                     }
-                    self.cur_real_vars.insert(old_k.clone());
+                    self.cur_float_sorts.insert(old_k.clone(), fsort);
                     smt_premises.push((
-                        Expr {
-                            kind: ExprKind::Binary {
-                                op: BinOp::Eq,
-                                left: Box::new(Expr { kind: ExprKind::Ident(old_k), span: p.span }),
-                                right: Box::new(Expr { kind: ExprKind::Ident(p.name.clone()), span: p.span }),
-                            },
-                            span: p.span,
-                        },
+                        Self::make_bind_eq(
+                            old_k,
+                            Expr { kind: ExprKind::Ident(p.name.clone()), span: p.span },
+                            p.span,
+                        ),
+                        BTreeMap::new(),
+                    ));
+                } else if self.is_bool_ty(&p.ty) {
+                    self.cur_bool_vars.insert(old_k.clone());
+                    smt_premises.push((
+                        Self::make_bind_eq(
+                            old_k,
+                            Expr { kind: ExprKind::Ident(p.name.clone()), span: p.span },
+                            p.span,
+                        ),
                         BTreeMap::new(),
                     ));
                 } else if let TypeExpr::Named { name: rname, .. } = self.resolve_base_type(&p.ty) {
@@ -2885,7 +3006,7 @@ impl CheckerCtx {
                 );
             }
             for ens in &f.ensures {
-                self.check_ensures(f, ens, Some(ret_expr), &env, &smt_int_vars, &smt_premises);
+                self.check_ensures(f, ens, Some(ret_expr), &env, &smt_int_vars, &smt_premises, &var_types);
             }
             // I4: Interprocedural Pure Return Summary Inference — automatically infer `[lo, hi]`
             // return bounds for pure integer functions without explicit `ensures` so callers benefit!
@@ -2947,7 +3068,7 @@ impl CheckerCtx {
             }
         } else if !saw_return {
             for ens in &f.ensures {
-                self.check_ensures(f, ens, None, &env, &smt_int_vars, &smt_premises);
+                self.check_ensures(f, ens, None, &env, &smt_int_vars, &smt_premises, &var_types);
             }
         }
         // 6. Post-checking contracts: `@checkfree` (E0622) and `@linear`/`@must_use` resource tokens (E0821)
@@ -3129,7 +3250,8 @@ impl CheckerCtx {
         self.cur_type_param_bounds = prev_bounds;
         self.in_unsafe = prev_unsafe;
         self.in_ghost = prev_ghost;
-        self.cur_real_vars = prev_reals;
+        self.cur_float_sorts = prev_floats;
+        self.cur_bool_vars = prev_bools;
         self.cur_file_id = prev_file_id;
     }
 
@@ -3614,6 +3736,12 @@ impl CheckerCtx {
             return;
         }
         if let TypeExpr::Named { name, args, span, .. } = ty {
+            if name == "Bool" && args.is_empty() {
+                if var_name != "_" {
+                    self.cur_bool_vars.insert(var_name.to_string());
+                }
+                return;
+            }
             if name == "List" && args.len() == 1 {
                 if let Some(eabs) = self.compute_elem_abs_int(&args[0], env) {
                     env.elem_ints.insert(var_name.to_string(), eabs);
@@ -3623,7 +3751,9 @@ impl CheckerCtx {
             }
             if let Some(sk) = ScalarKind::from_name(name) {
                 if sk.is_int() {
-                    smt_int_vars.insert(var_name.to_string());
+                    if var_name != "_" {
+                        smt_int_vars.insert(var_name.to_string());
+                    }
                     if let (Some(lo), Some(hi)) = (sk.min_i128(), sk.max_i128()) {
                         if sk != ScalarKind::I64 {
                             env.set_int(
@@ -3633,7 +3763,14 @@ impl CheckerCtx {
                         }
                     }
                 } else if sk.is_float() {
-                    self.cur_real_vars.insert(var_name.to_string());
+                    if var_name != "_" {
+                        let fsort = if sk == ScalarKind::F32 {
+                            crate::smt::SmtSort::Float32
+                        } else {
+                            crate::smt::SmtSort::Float64
+                        };
+                        self.cur_float_sorts.insert(var_name.to_string(), fsort);
+                    }
                 }
             } else if let Some(alias) = self.type_aliases.get(name).cloned() {
                 self.assume_type_facts(var_name, &alias.base, env, smt_int_vars, smt_premises);
@@ -3780,6 +3917,46 @@ impl CheckerCtx {
                         inferred
                     };
 
+                    // Discard binding `let _ = expr`: never declare `_` (reserved SMT-LIB2 keyword!)
+                    // or let multiple discards collide; only propagate callee postconditions if any.
+                    if name == "_" {
+                        if let ExprKind::Call { callee, args } = &value.kind {
+                            let fd_opt = match &callee.kind {
+                                ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned(),
+                                ExprKind::Field { target, field } => {
+                                    if let ExprKind::Ident(tname) = &target.kind {
+                                        self.resolve_assoc_method_sig(tname, field)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(fdecl) = fd_opt {
+                                if !fdecl.ensures.is_empty() && fdecl.params.len() == args.len() {
+                                    let dname = format!("__discard_{}", self.ssa_counter);
+                                    self.ssa_counter += 1;
+                                    self.assume_type_facts(&dname, &effective_ty, env, smt_int_vars, smt_premises);
+                                    let mut map = BTreeMap::new();
+                                    map.insert(
+                                        "result".to_string(),
+                                        Expr { kind: ExprKind::Ident(dname), span: *span },
+                                    );
+                                    for (p, a) in fdecl.params.iter().zip(args.iter()) {
+                                        map.insert(p.name.clone(), a.value.clone());
+                                    }
+                                    for ens in &fdecl.ensures {
+                                        let inst = substitute_expr_idents(ens, &map);
+                                        env.assume_expr(&inst, None);
+                                        env.assume_float_expr(&inst, None);
+                                        smt_premises.push((inst, BTreeMap::new()));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     var_types.insert(name.clone(), effective_ty.clone());
                     if *is_mut {
                         mutable_vars.insert(name.clone());
@@ -3790,12 +3967,27 @@ impl CheckerCtx {
 
                     // Propagate concrete RecordLit fields or copied Ident record fields into `env` & `smt_premises`!
                     match &value.kind {
-                        ExprKind::RecordLit { fields, .. } => {
+                        ExprKind::RecordLit { name: rname, fields, .. } => {
+                            let rec_decl = self.records.get(rname).cloned();
                             for (fname, fexpr) in fields {
                                 let fkey = format!("{}.{}", name, fname);
+                                let fty = rec_decl
+                                    .as_ref()
+                                    .and_then(|r| r.fields.iter().find(|f| f.name == *fname))
+                                    .map(|f| f.ty.clone())
+                                    .unwrap_or_else(|| self.infer_expr_type(fexpr, var_types));
                                 let fabs = env.eval_abs_int(fexpr, None);
                                 env.set_int(fkey.clone(), fabs);
-                                smt_int_vars.insert(fkey.clone());
+                                if let Some(fsort) = self.float_sort_of_ty(&fty) {
+                                    self.cur_float_sorts.insert(fkey.clone(), fsort);
+                                    if let Some((lo, hi)) = env.eval_abs_float(fexpr, None) {
+                                        env.set_float(fkey.clone(), lo, hi);
+                                    }
+                                } else if self.is_bool_ty(&fty) {
+                                    self.cur_bool_vars.insert(fkey.clone());
+                                } else if self.is_int_ty(&fty) {
+                                    smt_int_vars.insert(fkey.clone());
+                                }
                                 if let Some(fp) = expr_simple_path(fexpr) {
                                     env.diffs.insert((fkey.clone(), fp.clone()), 0);
                                     env.diffs.insert((fp.clone(), fkey.clone()), 0);
@@ -3839,18 +4031,14 @@ impl CheckerCtx {
                                         BTreeMap::new(),
                                     ));
                                 }
-                                let eq = Expr {
-                                    kind: ExprKind::Binary {
-                                        op: BinOp::Eq,
-                                        left: Box::new(Expr {
-                                            kind: ExprKind::Ident(fkey),
-                                            span: fexpr.span,
-                                        }),
-                                        right: Box::new(fexpr.clone()),
-                                    },
-                                    span: fexpr.span,
-                                };
-                                smt_premises.push((eq, BTreeMap::new()));
+                                if (self.is_int_ty(&fty) || self.is_float_ty(&fty) || self.is_bool_ty(&fty))
+                                    && self.expr_smt_encodable(fexpr)
+                                {
+                                    smt_premises.push((
+                                        Self::make_bind_eq(fkey, fexpr.clone(), fexpr.span),
+                                        BTreeMap::new(),
+                                    ));
+                                }
                             }
                         }
                         ExprKind::Ident(src) => {
@@ -3861,22 +4049,40 @@ impl CheckerCtx {
                                         let dst_k = format!("{}.{}", name, f.name);
                                         let fabs = env.get_int(&src_k);
                                         env.set_int(dst_k.clone(), fabs);
-                                        smt_int_vars.insert(dst_k.clone());
-                                        let eq = Expr {
-                                            kind: ExprKind::Binary {
-                                                op: BinOp::Eq,
-                                                left: Box::new(Expr {
-                                                    kind: ExprKind::Ident(dst_k),
-                                                    span: *span,
-                                                }),
-                                                right: Box::new(Expr {
-                                                    kind: ExprKind::Ident(src_k),
-                                                    span: *span,
-                                                }),
-                                            },
-                                            span: *span,
-                                        };
-                                        smt_premises.push((eq, BTreeMap::new()));
+                                        if let Some(fsort) = self.float_sort_of_ty(&f.ty) {
+                                            self.cur_float_sorts.insert(dst_k.clone(), fsort);
+                                            if let Some((lo, hi)) = env.floats.get(&src_k).copied() {
+                                                env.set_float(dst_k.clone(), lo, hi);
+                                            }
+                                            smt_premises.push((
+                                                Self::make_bind_eq(
+                                                    dst_k,
+                                                    Expr { kind: ExprKind::Ident(src_k), span: *span },
+                                                    *span,
+                                                ),
+                                                BTreeMap::new(),
+                                            ));
+                                        } else if self.is_bool_ty(&f.ty) {
+                                            self.cur_bool_vars.insert(dst_k.clone());
+                                            smt_premises.push((
+                                                Self::make_bind_eq(
+                                                    dst_k,
+                                                    Expr { kind: ExprKind::Ident(src_k), span: *span },
+                                                    *span,
+                                                ),
+                                                BTreeMap::new(),
+                                            ));
+                                        } else if self.is_int_ty(&f.ty) {
+                                            smt_int_vars.insert(dst_k.clone());
+                                            smt_premises.push((
+                                                Self::make_bind_eq(
+                                                    dst_k,
+                                                    Expr { kind: ExprKind::Ident(src_k), span: *span },
+                                                    *span,
+                                                ),
+                                                BTreeMap::new(),
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -3893,8 +4099,8 @@ impl CheckerCtx {
                         non_zero: existing.non_zero || abs.non_zero,
                     };
                     env.set_int(name.clone(), refined);
-                    if self.is_float_ty(&effective_ty) {
-                        self.cur_real_vars.insert(name.clone());
+                    if let Some(fsort) = self.float_sort_of_ty(&effective_ty) {
+                        self.cur_float_sorts.insert(name.clone(), fsort);
                         if let Some((lo, hi)) = env.eval_abs_float(value, None) {
                             env.set_float(name.clone(), lo, hi);
                         }
@@ -3902,15 +4108,18 @@ impl CheckerCtx {
                             env.finite_floats.insert(name.clone());
                         }
                         if self.expr_smt_encodable(value) {
-                            let eq = Expr {
-                                kind: ExprKind::Binary {
-                                    op: BinOp::Eq,
-                                    left: Box::new(Expr { kind: ExprKind::Ident(name.clone()), span: *span }),
-                                    right: Box::new(value.clone()),
-                                },
-                                span: *span,
-                            };
-                            smt_premises.push((eq, BTreeMap::new()));
+                            smt_premises.push((
+                                Self::make_bind_eq(name.clone(), value.clone(), *span),
+                                BTreeMap::new(),
+                            ));
+                        }
+                    } else if self.is_bool_ty(&effective_ty) {
+                        self.cur_bool_vars.insert(name.clone());
+                        if self.expr_smt_encodable(value) {
+                            smt_premises.push((
+                                Self::make_bind_eq(name.clone(), value.clone(), *span),
+                                BTreeMap::new(),
+                            ));
                         }
                     }
                     // Track symbolic List / Bytes lengths `__len__<name>` for bounds-check elimination!
@@ -3979,7 +4188,12 @@ impl CheckerCtx {
                                         BTreeMap::new(),
                                     ));
                                 }
-                                if self.expr_smt_encodable(&args[1].value) {
+                                // `__arr__<name>` has SMT sort `(Array Int Int)`, so only emit
+                                // `((as const (Array Int Int)) val)` for integer-typed element lists!
+                                let fill_elem_ty = self.infer_expr_type(&args[1].value, var_types);
+                                if self.is_int_ty(&fill_elem_ty)
+                                    && self.expr_smt_encodable(&args[1].value)
+                                {
                                     let ak = format!("__arr__{}", name);
                                     smt_premises.push((
                                         Expr {
@@ -4271,8 +4485,8 @@ impl CheckerCtx {
                                 // Sound SSA renaming in `smt_premises`: preserves `old(x)` & loop inductive relations!
                                 let prev_name = format!("__ssa_{}_{}", vname, self.ssa_counter);
                                 self.ssa_counter += 1;
-                                if var_types.get(vname).is_some_and(|t| self.is_float_ty(t)) {
-                                    self.cur_real_vars.insert(prev_name.clone());
+                                if let Some(fsort) = var_types.get(vname).and_then(|t| self.float_sort_of_ty(t)) {
+                                    self.cur_float_sorts.insert(prev_name.clone(), fsort);
                                     if let Some((lo, hi)) = env.eval_abs_float(&new_expr, None) {
                                         env.set_float(vname.clone(), lo, hi);
                                     }
@@ -4285,14 +4499,7 @@ impl CheckerCtx {
                                 rename_ident_in_premises(smt_premises, vname, &prev_name);
                                 env.diffs.retain(|(a, b), _| a != vname && b != vname);
                                 smt_premises.push((
-                                    Expr {
-                                        kind: ExprKind::Binary {
-                                            op: BinOp::Eq,
-                                            left: Box::new(Expr { kind: ExprKind::Ident(vname.clone()), span: *span }),
-                                            right: Box::new(rhs_renamed),
-                                        },
-                                        span: *span,
-                                    },
+                                    Self::make_bind_eq(vname.clone(), rhs_renamed, *span),
                                     BTreeMap::new(),
                                 ));
                             } else {
@@ -4423,9 +4630,11 @@ impl CheckerCtx {
                                         });
                                     }
                                     if let ExprKind::Ident(lvar) = &list_expr.kind {
-                                        // Track SSA array state `__arr__<lvar> = (store prev idx val)` for quantifier proofs!
+                                        // Track SSA array state `__arr__<lvar> = (store prev idx val)` for Int lists only!
+                                        let store_val_ty = self.infer_expr_type(value, var_types);
                                         if ln == "List"
                                             && *op == AssignOp::Set
+                                            && self.is_int_ty(&store_val_ty)
                                             && self.expr_smt_encodable(index)
                                             && self.expr_smt_encodable(value)
                                         {
@@ -4806,7 +5015,7 @@ impl CheckerCtx {
                             );
                         }
                         for ens in &cur_fn.ensures {
-                            self.check_ensures(cur_fn, ens, Some(e), env, smt_int_vars, smt_premises);
+                            self.check_ensures(cur_fn, ens, Some(e), env, smt_int_vars, smt_premises, var_types);
                         }
                     }
                 }
@@ -5265,11 +5474,12 @@ impl CheckerCtx {
             );
         }
         let mut mutated_any = false;
+        let real_var_names: BTreeSet<String> = self.cur_float_sorts.keys().cloned().collect();
         apply_mutate_block_symbolic(
             var,
             body,
             &mut sym_fields,
-            &self.cur_real_vars,
+            &real_var_names,
             &mut mutated_any,
         );
 
@@ -7603,30 +7813,12 @@ impl CheckerCtx {
             }
             L0Result::Unknown => {
                 let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-                for v in smt_int_vars {
-                    if !self.cur_real_vars.contains(v) {
-                        q.declare_int(v.clone());
-                    }
-                }
-                for rv in &self.cur_real_vars {
-                    q.declare_real(rv.clone());
-                }
+                self.declare_query_vars(&mut q, smt_int_vars);
                 let mut subst = BTreeMap::new();
                 if let Some(se) = self_val_expr {
                     q.declare_int("__val");
                     subst.insert("self".into(), "__val".into());
-                    let eq = Expr {
-                        kind: ExprKind::Binary {
-                            op: BinOp::Eq,
-                            left: Box::new(Expr {
-                                kind: ExprKind::Ident("__val".into()),
-                                span,
-                            }),
-                            right: Box::new(se.clone()),
-                        },
-                        span,
-                    };
-                    if q.add_premise_expr(&eq, &BTreeMap::new()).is_err() {
+                    if q.add_binding_eq("__val", se, &BTreeMap::new()).is_err() {
                         self.diagnostics.push(Diagnostic {
                             code: unknown_code.into(),
                             message: format!("unproved {} (Fail-Closed)", context),
@@ -8826,34 +9018,26 @@ impl CheckerCtx {
                     return;
                 }
             }
-            // L1 Z3 `Real` symbolic proof for arbitrary float expressions!
+            // L1 Z3 IEEE-754 Floating-Point symbolic proof (`Float64`/`Float32`), with sound
+            // IEEE-754 RNE Real-abstraction fallback ONLY when `QF_FP` returns `Unknown` on
+            // provably finite & bounded variables (never overriding a `Counterexample`!).
             if self.expr_smt_encodable(expr) {
                 let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-                for v in smt_int_vars {
-                    if !self.cur_real_vars.contains(v) {
-                        q.declare_int(v.clone());
-                    }
+                self.declare_query_vars(&mut q, smt_int_vars);
+                let val_fsort = self
+                    .float_sort_of_ty(ty)
+                    .unwrap_or(crate::smt::SmtSort::Float64);
+                match val_fsort {
+                    crate::smt::SmtSort::Float32 => q.declare_f32("__val"),
+                    _ => q.declare_f64("__val"),
                 }
-                for rv in &self.cur_real_vars {
-                    q.declare_real(rv.clone());
-                }
-                q.declare_real("__val");
                 for (p, s) in smt_premises {
-                    let p_clean = strip_is_finite_conjuncts(p);
-                    let _ = q.add_premise_expr(p_clean.as_ref().unwrap_or(p), s);
+                    let _ = q.add_premise_expr(p, s);
                 }
-                let eq = Expr {
-                    kind: ExprKind::Binary {
-                        op: BinOp::Eq,
-                        left: Box::new(Expr { kind: ExprKind::Ident("__val".into()), span }),
-                        right: Box::new(expr.clone()),
-                    },
-                    span,
-                };
-                if q.add_premise_expr(&eq, &BTreeMap::new()).is_ok() {
+                if q.add_binding_eq("__val", expr, &BTreeMap::new()).is_ok() {
                     let mut subst = BTreeMap::new();
                     subst.insert("self".into(), "__val".into());
-                    if q.set_goal_expr(effective_pred, &subst).is_ok() {
+                    if q.set_goal_expr(pred, &subst).is_ok() {
                         match q.solve() {
                             SmtOutcome::Proved => {
                                 self.proofs.push(ProofRecord {
@@ -8868,12 +9052,34 @@ impl CheckerCtx {
                                     code: "E0410".into(),
                                     message: format!("{} may violate float refinement `{}`", context, name),
                                     span,
-                                    notes: vec!["counterexample found by L1 SMT (Z3 Real)".into()],
+                                    notes: vec!["counterexample found by L1 SMT (Z3 IEEE-754)".into()],
                                     counterexample: ce,
                                 });
                                 return;
                             }
-                            SmtOutcome::Unknown(_) => {}
+                            SmtOutcome::Unknown(_) => {
+                                if let Some(bounds) = self.collect_bounded_floats_for_expr(expr, env) {
+                                    if crate::smt::try_prove_bounded_ieee_real_abstraction(
+                                        expr,
+                                        effective_pred,
+                                        &subst,
+                                        "__val",
+                                        &bounds,
+                                        smt_premises,
+                                        &self.smt_pure_fns,
+                                    ) {
+                                        self.proofs.push(ProofRecord {
+                                            obligation: format!(
+                                                "{} satisfies float refinement `{}`",
+                                                context, name
+                                            ),
+                                            tier: ProofTier::L1Smt,
+                                            span,
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -8967,13 +9173,14 @@ impl CheckerCtx {
                 }
                 L0Result::Unknown => {
                     let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-                    for v in smt_int_vars.iter().chain(extra_smt_vars.iter()) {
-                        if !self.cur_real_vars.contains(v) {
+                    self.declare_query_vars(&mut q, smt_int_vars);
+                    for v in &extra_smt_vars {
+                        if v != "_"
+                            && !self.cur_float_sorts.contains_key(v)
+                            && !self.cur_bool_vars.contains(v)
+                        {
                             q.declare_int(v.clone());
                         }
-                    }
-                    for rv in &self.cur_real_vars {
-                        q.declare_real(rv.clone());
                     }
                     for (p, s) in smt_premises.iter().chain(extra_smt_premises.iter()) {
                         let _ = q.add_premise_expr(p, s);
@@ -9054,30 +9261,12 @@ impl CheckerCtx {
             }
             L0Result::Unknown => {
                 let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-                for v in smt_int_vars {
-                    if !self.cur_real_vars.contains(v) {
-                        q.declare_int(v.clone());
-                    }
-                }
-                for rv in &self.cur_real_vars {
-                    q.declare_real(rv.clone());
-                }
+                self.declare_query_vars(&mut q, smt_int_vars);
                 q.declare_int("__val");
                 for (p, s) in smt_premises {
                     let _ = q.add_premise_expr(p, s);
                 }
-                let eq = Expr {
-                    kind: ExprKind::Binary {
-                        op: BinOp::Eq,
-                        left: Box::new(Expr {
-                            kind: ExprKind::Ident("__val".into()),
-                            span,
-                        }),
-                        right: Box::new(expr.clone()),
-                    },
-                    span,
-                };
-                if q.add_premise_expr(&eq, &BTreeMap::new()).is_err() {
+                if q.add_binding_eq("__val", expr, &BTreeMap::new()).is_err() {
                     self.diagnostics.push(Diagnostic {
                         code: "E0411".into(),
                         message: format!("unproved refinement `{}` for {} (Fail-Closed)", name, context),
@@ -9132,6 +9321,7 @@ impl CheckerCtx {
         env: &L0Env,
         smt_int_vars: &BTreeSet<String>,
         smt_premises: &[(Expr, BTreeMap<String, String>)],
+        var_types: &BTreeMap<String, TypeExpr>,
     ) {
         let mut check_env = env.clone();
         if let Some(te) = tail_expr {
@@ -9182,19 +9372,14 @@ impl CheckerCtx {
         }
 
         let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-        for v in smt_int_vars {
-            if !self.cur_real_vars.contains(v) {
-                q.declare_int(v.clone());
+        self.declare_query_vars(&mut q, smt_int_vars);
+        let ret_fp_sort = f.ret_ty.as_ref().and_then(|rt| self.float_sort_of_ty(rt));
+        if let Some(fsort) = ret_fp_sort {
+            match fsort {
+                crate::smt::SmtSort::Float32 => q.declare_f32("result"),
+                _ => q.declare_f64("result"),
             }
-        }
-        for rv in &self.cur_real_vars {
-            q.declare_real(rv.clone());
-        }
-        if f.ret_ty.as_ref().is_some_and(|rt| self.is_float_ty(rt)) {
-            q.declare_real("result");
-        } else if f.ret_ty.as_ref().is_some_and(|rt| {
-            matches!(self.resolve_base_type(rt), TypeExpr::Named { ref name, .. } if name == "Bool")
-        }) {
+        } else if f.ret_ty.as_ref().is_some_and(|rt| self.is_bool_ty(rt)) {
             q.declare_bool("result");
         } else {
             q.declare_int("result");
@@ -9202,20 +9387,29 @@ impl CheckerCtx {
         for (p, s) in smt_premises {
             let _ = q.add_premise_expr(p, s);
         }
-        let rvars = q.real_var_set();
-        let rfns = q.real_fn_set();
         if let Some(te) = tail_expr {
-            if let ExprKind::RecordLit { fields, .. } = &te.kind {
+            if let ExprKind::RecordLit { name: rname, fields, .. } = &te.kind {
+                let rec_decl = self.records.get(rname).cloned();
                 for (fname, fexpr) in fields {
                     let rf_smt = format!("result__{}", fname);
+                    let fty = rec_decl
+                        .as_ref()
+                        .and_then(|r| r.fields.iter().find(|fld| fld.name == *fname))
+                        .map(|fld| fld.ty.clone())
+                        .unwrap_or_else(|| self.infer_expr_type(fexpr, var_types));
                     if q.is_expr_declared(fexpr, &BTreeMap::new()) {
-                        if let Ok(fe_smt) = q.encode_expr(fexpr, &BTreeMap::new()) {
-                            if crate::smt::expr_is_real_in(fexpr, &BTreeMap::new(), &rvars, &rfns) {
-                                q.declare_real(rf_smt.clone());
-                            } else {
-                                q.declare_int(rf_smt.clone());
+                        if let Some(fsort) = self.float_sort_of_ty(&fty) {
+                            match fsort {
+                                crate::smt::SmtSort::Float32 => q.declare_f32(rf_smt.clone()),
+                                _ => q.declare_f64(rf_smt.clone()),
                             }
-                            q.premises.push(format!("(= {} {})", rf_smt, fe_smt));
+                            let _ = q.add_binding_eq(&rf_smt, fexpr, &BTreeMap::new());
+                        } else if self.is_bool_ty(&fty) {
+                            q.declare_bool(rf_smt.clone());
+                            let _ = q.add_binding_eq(&rf_smt, fexpr, &BTreeMap::new());
+                        } else if self.is_int_ty(&fty) {
+                            q.declare_int(rf_smt.clone());
+                            let _ = q.add_binding_eq(&rf_smt, fexpr, &BTreeMap::new());
                         }
                     }
                     if let Some(fp) = expr_simple_path(fexpr) {
@@ -9226,17 +9420,15 @@ impl CheckerCtx {
                         q.premises.push(format!("(= {} {})", rlk, slk));
                     }
                 }
-            } else if q.is_expr_declared(te, &BTreeMap::new())
-                && let Ok(te_smt) = q.encode_expr(te, &BTreeMap::new())
-            {
-                q.premises.push(format!("(= result {})", te_smt));
+            } else if q.add_binding_eq("result", te, &BTreeMap::new()).is_ok() {
+                // bound structurally via `(= result <te>)`
             } else if q.is_block_declared(&f.body, &BTreeMap::new())
-                && let Ok(body_smt) = q.encode_block(&f.body, &BTreeMap::new())
+                && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
             {
                 q.premises.push(format!("(= result {})", body_smt));
             }
         } else if q.is_block_declared(&f.body, &BTreeMap::new())
-            && let Ok(body_smt) = q.encode_block(&f.body, &BTreeMap::new())
+            && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
         {
             q.premises.push(format!("(= result {})", body_smt));
         }
@@ -9263,13 +9455,35 @@ impl CheckerCtx {
                 notes: vec!["counterexample found by L1 SMT (Z3)".into()],
                 counterexample: ce,
             }),
-            SmtOutcome::Unknown(msg) => self.diagnostics.push(Diagnostic {
-                code: "V1005".into(),
-                message: format!("unproved `ensures` on `{}` (Fail-Closed)", f.name),
-                span: ens.span,
-                notes: vec![msg],
-                counterexample: BTreeMap::new(),
-            }),
+            SmtOutcome::Unknown(msg) => {
+                if q.uses_ieee_fp()
+                    && let Some(te) = tail_expr
+                    && let Some(bounds) = self.collect_bounded_floats_for_expr(te, env)
+                    && crate::smt::try_prove_bounded_ieee_real_abstraction(
+                        te,
+                        ens,
+                        &BTreeMap::new(),
+                        "result",
+                        &bounds,
+                        smt_premises,
+                        &self.smt_pure_fns,
+                    )
+                {
+                    self.proofs.push(ProofRecord {
+                        obligation: format!("ensures on `{}`", f.name),
+                        tier: ProofTier::L1Smt,
+                        span: ens.span,
+                    });
+                    return;
+                }
+                self.diagnostics.push(Diagnostic {
+                    code: "V1005".into(),
+                    message: format!("unproved `ensures` on `{}` (Fail-Closed)", f.name),
+                    span: ens.span,
+                    notes: vec![msg],
+                    counterexample: BTreeMap::new(),
+                });
+            }
         }
     }
 
@@ -9370,8 +9584,16 @@ impl CheckerCtx {
         }
         let mut q = SmtQuery::new(self.smt_pure_fns.clone());
         for v in smt_int_vars {
-            if !self.cur_real_vars.contains(v) {
+            if v != "_"
+                && !self.cur_float_sorts.contains_key(v)
+                && !self.cur_bool_vars.contains(v)
+            {
                 q.declare_int(v.clone());
+            }
+        }
+        for bv in &self.cur_bool_vars {
+            if bv != "_" {
+                q.declare_bool(bv.clone());
             }
         }
         if let Some(lpath) = expr_simple_path(list_expr) {
@@ -9606,32 +9828,21 @@ impl CheckerCtx {
             return CastVerdict::Fallible;
         }
         let mut q = SmtQuery::new(self.smt_pure_fns.clone());
-        for v in smt_int_vars {
-            if !self.cur_real_vars.contains(v) {
-                q.declare_int(v.clone());
+        self.declare_query_vars(&mut q, smt_int_vars);
+        if let Some(fsort) = self.float_sort_of_ty(dst_ty) {
+            match fsort {
+                crate::smt::SmtSort::Float32 => q.declare_f32("__cast_v"),
+                _ => q.declare_f64("__cast_v"),
             }
-        }
-        for rv in &self.cur_real_vars {
-            q.declare_real(rv.clone());
-        }
-        let is_f = self.is_float_ty(dst_ty);
-        if is_f {
-            q.declare_real("__cast_v");
+        } else if self.is_bool_ty(dst_ty) {
+            q.declare_bool("__cast_v");
         } else {
             q.declare_int("__cast_v");
         }
         for (p, s) in smt_premises {
             let _ = q.add_premise_expr(p, s);
         }
-        let eq = Expr {
-            kind: ExprKind::Binary {
-                op: BinOp::Eq,
-                left: Box::new(Expr { kind: ExprKind::Ident("__cast_v".into()), span: inner.span }),
-                right: Box::new(inner.clone()),
-            },
-            span: inner.span,
-        };
-        if q.add_premise_expr(&eq, &BTreeMap::new()).is_err() {
+        if q.add_binding_eq("__cast_v", inner, &BTreeMap::new()).is_err() {
             return CastVerdict::Fallible;
         }
         let mut subst = BTreeMap::new();
@@ -10174,6 +10385,51 @@ fn expr_to_sql(expr: &Expr, self_col: Option<&str>) -> Option<String> {
             Some(format!("({} {} {})", l, sym, r))
         }
         _ => None,
+    }
+}
+
+fn collect_expr_float_refs(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(s) => {
+            out.insert(s.clone());
+        }
+        ExprKind::Field { target, field } => {
+            if let ExprKind::Ident(base) = &target.kind {
+                out.insert(format!("{}.{}", base, field));
+            }
+        }
+        ExprKind::Old(inner) => collect_expr_float_refs(inner, out),
+        ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
+            collect_expr_float_refs(inner, out);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_float_refs(left, out);
+            collect_expr_float_refs(right, out);
+        }
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                collect_expr_float_refs(&a.value, out);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_expr_float_refs(cond, out);
+            if let Some(t) = &then_block.tail {
+                collect_expr_float_refs(t, out);
+            }
+            if let Some(e) = else_branch {
+                collect_expr_float_refs(e, out);
+            }
+        }
+        ExprKind::Block(b) => {
+            if let Some(t) = &b.tail {
+                collect_expr_float_refs(t, out);
+            }
+        }
+        _ => {}
     }
 }
 
