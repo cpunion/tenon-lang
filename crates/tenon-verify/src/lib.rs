@@ -3733,4 +3733,345 @@ pub fn ok_cross_type_shadow(x Float, i Int) Int
             rep7.diagnostics
         );
     }
+
+    #[test]
+    fn round11_internal_symbols_branch_assign_inout_push_list_field_const_stmt_if_match_guard() {
+        // 1. P1-1: Internal symbols (`result`, `__sh_x_0`, `__val`, param `result`) must NEVER collide with user vars!
+        let bad_result_local = r#"
+pub fn bad_let_result(y Int) Int
+    ensures result == 1
+{
+    let result = 1
+    y
+}
+"#;
+        let r1a = check_program(&parse(bad_result_local).unwrap());
+        assert!(!r1a.ok, "expected `let result = 1; y` with `ensures result == 1` to fail, got PASS");
+
+        let bad_sh_collision = r#"
+pub fn bad_sh_param(x Int, __sh_x_0 Int) Int
+    ensures result == __sh_x_0
+{
+    let x = 7
+    x
+}
+"#;
+        let r1b = check_program(&parse(bad_sh_collision).unwrap());
+        assert!(!r1b.ok, "expected `__sh_x_0` param collision to fail, got PASS");
+
+        let bad_result_param = r#"
+pub type Pos = Int where self > 0
+
+pub fn bad_param_result(result Pos, y Int) Int
+    ensures result > 0
+{
+    y
+}
+"#;
+        let r1c = check_program(&parse(bad_result_param).unwrap());
+        assert!(!r1c.ok, "expected param named `result` NOT to satisfy `ensures result > 0` for y, got PASS");
+
+        let bad_val_param = r#"
+pub type Pos = Int where self > 0
+
+pub fn bad_param_val(__val Pos, y Int) Pos {
+    y
+}
+"#;
+        let r1d = check_program(&parse(bad_val_param).unwrap());
+        assert!(!r1d.ok, "expected param named `__val` NOT to satisfy `Pos` for y, got PASS");
+
+        // 2. P1-2: Outer variable mutations inside `if`, `match`, `for`, `{ ... }` MUST update post-branch state!
+        let bad_if_assign = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn bad_if_branch_assign(b Bool, y Float) Fin {
+    var x = 1.0
+    if b {
+        x = y
+    }
+    x
+}
+
+pub fn bad_for_assign(n Int, y Float) Fin {
+    var x = 1.0
+    for i in 0..n {
+        x = y
+    }
+    x
+}
+
+pub fn bad_match_assign(k Int, y Float) Fin {
+    var x = 1.0
+    match k {
+        0 => { x = y },
+        _ => {},
+    }
+    x
+}
+"#;
+        let r2 = check_program(&parse(bad_if_assign).unwrap());
+        assert!(
+            !r2.ok && r2.diagnostics.len() >= 3,
+            "expected all 3 branch/loop float mutation functions to fail Fin check, got: {:?}",
+            r2.diagnostics
+        );
+
+        let ok_if_assign = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn ok_if_branch_assign(b Bool) Fin {
+    var x = 1.0
+    if b {
+        x = 2.0
+    }
+    x
+}
+"#;
+        let r2_ok = check_program(&parse(ok_if_assign).unwrap());
+        assert!(r2_ok.ok, "expected both-finite if-assign to pass: {:?}", r2_ok.diagnostics);
+
+        // 3. P1-3: `inout` calls (direct fn AND `inout self` method) MUST clear `finite_floats` & stale premises!
+        let bad_inout_finite = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn replace(inout x Float, y Float) {
+    x = y
+}
+
+pub fn bad_inout_call(y Float) Fin {
+    var x = 1.0
+    replace(x, y)
+    x
+}
+
+pub record BoxF {
+    v Float
+}
+
+impl BoxF {
+    pub fn set_v(inout self, y Float) {
+        self.v = y
+    }
+}
+
+pub fn bad_inout_method(y Float) Fin {
+    var b = BoxF { v = 1.0 }
+    b.set_v(y)
+    b.v
+}
+"#;
+        let r3 = check_program(&parse(bad_inout_finite).unwrap());
+        assert!(
+            !r3.ok && r3.diagnostics.len() >= 2,
+            "expected both `inout` fn and `inout self` method to invalidate Fin, got: {:?}",
+            r3.diagnostics
+        );
+
+        // 4. P1-4: `xs = push(xs, 9)` (and `xs[0] += 1`) MUST update `__arr__xs`!
+        let bad_push_arr = r#"
+pub fn bad_push_elem() Int
+    ensures result == 7
+{
+    var xs = list_filled(1, 7)
+    xs = push(xs, 9)
+    xs[1]
+}
+
+pub fn bad_index_add_assign() Int
+    ensures result == 7
+{
+    var xs = list_filled(2, 7)
+    xs[0] += 1
+    xs[0]
+}
+"#;
+        let r4 = check_program(&parse(bad_push_arr).unwrap());
+        assert!(
+            !r4.ok && r4.diagnostics.len() >= 2,
+            "expected stale array after push and += index write to fail, got: {:?}",
+            r4.diagnostics
+        );
+
+        let ok_push_arr = r#"
+pub fn ok_push_elem() Int
+    ensures result == 9
+{
+    var xs = list_filled(1, 7)
+    xs = push(xs, 9)
+    xs[1]
+}
+"#;
+        let r4_ok = check_program(&parse(ok_push_arr).unwrap());
+        assert!(
+            r4_ok.ok,
+            "expected `xs = push(xs, 9); xs[1] == 9` to pass: {:?}",
+            r4_ok.diagnostics
+        );
+
+        // 5. P1-5: Replacing record list field `p.xs` MUST invalidate `__len__p__xs` in both L0 and L1!
+        let bad_field_list_len = r#"
+pub record Holder {
+    xs List[Int]
+}
+
+pub fn bad_field_len() Int
+    ensures result == 1
+{
+    var p = Holder { xs = [7] }
+    p.xs = [1, 2]
+    len(p.xs)
+}
+"#;
+        let r5 = check_program(&parse(bad_field_list_len).unwrap());
+        assert!(
+            !r5.ok,
+            "expected `p.xs = [1, 2]; len(p.xs) == 1` to fail, got PASS"
+        );
+
+        // 6. P1-6: Pure function SMT modeling MUST NOT replace shadowed param or local with global int const!
+        let bad_pure_const_shadow = r#"
+const RATE Int = 4
+
+pub pure fn ident_param(RATE Int) Int {
+    RATE
+}
+
+pub pure fn ident_local(y Int) Int {
+    let RATE = y
+    RATE
+}
+
+pub fn bad_caller_param(v Int) Int
+    ensures result == 4
+{
+    ident_param(v)
+}
+
+pub fn bad_caller_local(v Int) Int
+    ensures result == 4
+{
+    ident_local(v)
+}
+"#;
+        let r6 = check_program(&parse(bad_pure_const_shadow).unwrap());
+        assert!(
+            !r6.ok && r6.diagnostics.len() >= 2,
+            "expected pure fn shadowed const (param & local) NOT to prove `== 4`, got: {:?}",
+            r6.diagnostics
+        );
+
+        let ok_pure_const_shadow = r#"
+const RATE Int = 4
+
+pub pure fn ident_param(RATE Int) Int {
+    RATE
+}
+
+pub fn ok_caller_param(v Int) Int
+    ensures result == v
+{
+    ident_param(v)
+}
+"#;
+        let r6_ok = check_program(&parse(ok_pure_const_shadow).unwrap());
+        assert!(
+            r6_ok.ok,
+            "expected shadowed param `ident_param(v) == v` to pass: {:?}",
+            r6_ok.diagnostics
+        );
+
+        // 7. P1-7: Statement-position `if` without explicit `return` MUST NOT be treated as function return!
+        let bad_stmt_if_return = r#"
+pub pure fn stmt_if_noop(x Int) Int {
+    if true {
+        let x = 7
+        x
+    }
+    x
+}
+
+pub fn bad_stmt_if_caller(v Int) Int
+    ensures result == 7
+{
+    stmt_if_noop(v)
+}
+"#;
+        let r7 = check_program(&parse(bad_stmt_if_return).unwrap());
+        assert!(
+            !r7.ok,
+            "expected statement-position non-returning `if` NOT to prove `== 7`, got PASS"
+        );
+
+        let ok_early_return_if = r#"
+pub pure fn abs_ret(x Int) Int {
+    if x < 0 {
+        return -x
+    }
+    x
+}
+
+pub fn ok_abs_caller(v Int) Int
+    ensures result >= 0
+{
+    abs_ret(v)
+}
+"#;
+        let r7_ok = check_program(&parse(ok_early_return_if).unwrap());
+        assert!(
+            r7_ok.ok,
+            "expected genuine early-return `if x < 0 {{ return -x }}` to still pass: {:?}",
+            r7_ok.diagnostics
+        );
+
+        // 8. P1-8: Both L0 CTFE and L1 SMT match encoding MUST respect `arm.guard`!
+        let bad_match_guard = r#"
+pub pure fn guarded_match(x Int) Int {
+    match x {
+        1 if false => 7,
+        _ => 9,
+    }
+}
+
+pub fn bad_guard_const() Int
+    ensures result == 7
+{
+    guarded_match(1)
+}
+
+pub fn bad_guard_sym(x Int) Int
+    requires x == 1
+    ensures result == 7
+{
+    guarded_match(x)
+}
+"#;
+        let r8 = check_program(&parse(bad_match_guard).unwrap());
+        assert!(
+            !r8.ok && r8.diagnostics.len() >= 2,
+            "expected guarded match `1 if false => 7` to fail both const L0 and sym L1, got: {:?}",
+            r8.diagnostics
+        );
+
+        let ok_match_guard = r#"
+pub pure fn guarded_match(x Int) Int {
+    match x {
+        1 if false => 7,
+        _ => 9,
+    }
+}
+
+pub fn ok_guard_const() Int
+    ensures result == 9
+{
+    guarded_match(1)
+}
+"#;
+        let r8_ok = check_program(&parse(ok_match_guard).unwrap());
+        assert!(
+            r8_ok.ok,
+            "expected `guarded_match(1) == 9` to pass: {:?}",
+            r8_ok.diagnostics
+        );
+    }
 }

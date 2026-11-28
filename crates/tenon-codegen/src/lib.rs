@@ -6509,16 +6509,18 @@ pub fn fuzz_case_{idx}() Int {{
         let _perceus_guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         perceus::reset_stats();
         let src = r#"
-pub fn spawn_bg() Int {
+pub fn spawn_bg(ready_ch Int, release_ch Int) Int {
     thread_spawn(|| {
-        thread_sleep_ms(120)
+        chan_send(ready_ch, 1)
+        let _ = chan_recv(release_ch)
         42
     })
 }
 
-pub fn spawn_sched() Int {
+pub fn spawn_sched(ready_ch Int, release_ch Int) Int {
     task_spawn(|| {
-        thread_sleep_ms(100)
+        chan_send(ready_ch, 2)
+        let _ = chan_recv(release_ch)
         99
     })
 }
@@ -6526,30 +6528,46 @@ pub fn spawn_sched() Int {
         let prog = tenon_syntax::parse(src).unwrap();
         let jit = JitProgram::compile(&prog).expect("JIT compile bg tasks");
         let arena_weak = std::sync::Arc::downgrade(&jit.arena);
-        let th_os = jit.call_0("spawn_bg").expect("spawn_bg");
-        let th_sched = jit.call_0("spawn_sched").expect("spawn_sched");
-        // Drop `JitProgram` IMMEDIATELY while BOTH the OS thread and M:N scheduler task
-        // are still sleeping inside JIT-compiled closures!
+        let ready_ch = systems::tenon_chan_new(0);
+        let release_ch = systems::tenon_chan_new(0);
+
+        let th_os = jit
+            .call_2("spawn_bg", ready_ch, release_ch)
+            .expect("spawn_bg");
+        let th_sched = jit
+            .call_2("spawn_sched", ready_ch, release_ch)
+            .expect("spawn_sched");
+
+        // Deterministically wait until BOTH the OS thread and M:N scheduler task have
+        // entered their JIT-compiled closures and are blocked on `release_ch`.
+        let r1 = systems::tenon_chan_recv(ready_ch);
+        perceus::tenon_rc_dec(r1);
+        let r2 = systems::tenon_chan_recv(ready_ch);
+        perceus::tenon_rc_dec(r2);
+
+        // Drop `JitProgram` while BOTH background workers are provably alive inside JIT code.
         drop(jit);
         assert!(
             arena_weak.upgrade().is_some(),
             "JIT arena must stay alive while spawned background thread/task still run"
         );
+
+        // Release both workers after `drop(jit)` and the liveness assertion have completed.
+        assert_eq!(systems::tenon_chan_send(release_ch, 1), 1);
+        assert_eq!(systems::tenon_chan_send(release_ch, 2), 1);
+
         let res_os = systems::tenon_thread_join(th_os);
         let res_sched = systems::tenon_sched_join(th_sched);
         assert_eq!(res_os, 42, "OS thread must complete safely after JitProgram::drop");
         assert_eq!(res_sched, 99, "M:N sched task must complete safely after JitProgram::drop");
-        // Once all background tasks exit, the arena must be released (no leak!).
-        let mut released = false;
-        for _ in 0..50 {
-            if arena_weak.upgrade().is_none() {
-                released = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+
+        perceus::tenon_rc_dec(ready_ch);
+        perceus::tenon_rc_dec(release_ch);
+
+        // Both `tenon_thread_join` and `tenon_sched_join` synchronize-with `_jit_guard` drop,
+        // so the arena must be released immediately with zero sleeps.
         assert!(
-            released,
+            arena_weak.upgrade().is_none(),
             "JIT arena must be freed once both JitProgram and all background tasks finish"
         );
         assert_eq!(

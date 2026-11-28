@@ -186,7 +186,7 @@ fn disk_cache_path() -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v5.json"))
+    Some(cwd.join(".tenon-cache").join("vc_cache_v6.json"))
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
@@ -214,7 +214,7 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
         return;
     }
     if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v5.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!("vc_cache_v6.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -447,7 +447,14 @@ impl SmtQuery {
                 }),
             ExprKind::Match { scrutinee, arms } => self
                 .find_undefined_callee(scrutinee)
-                .or_else(|| arms.iter().find_map(|a| self.find_undefined_callee(&a.body))),
+                .or_else(|| {
+                    arms.iter().find_map(|a| {
+                        a.guard
+                            .as_ref()
+                            .and_then(|g| self.find_undefined_callee(g))
+                            .or_else(|| self.find_undefined_callee(&a.body))
+                    })
+                }),
             ExprKind::Block(b) => self.find_undefined_callee_block(b),
             ExprKind::Quantifier { lo, hi, body, .. } => self
                 .find_undefined_callee(lo)
@@ -1393,6 +1400,9 @@ fn collect_calls_in_expr(e: &Expr, out: &mut Vec<String>) {
         ExprKind::Match { scrutinee, arms } => {
             collect_calls_in_expr(scrutinee, out);
             for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_calls_in_expr(g, out);
+                }
                 collect_calls_in_expr(&a.body, out);
             }
         }
@@ -1747,6 +1757,22 @@ pub fn encode_block_with_float_env_and_params(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockMode {
+    /// Inside a normal value subexpression (`let` RHS, arithmetic operand, `if` cond, etc.):
+    /// `Stmt::Return` and statement-position `if` are forbidden so early returns cannot be
+    /// conflated with ordinary subexpression values.
+    ValueExpr,
+    /// Top-level / tail return position of a pure function body:
+    /// both explicit `Stmt::Return` and tail expressions produce the function return value,
+    /// while statement-position `if` branches MUST explicitly `return` (`MustReturn`).
+    FnReturn,
+    /// Inside a statement-position branch (`if cond { ... }` followed by more statements):
+    /// EVERY path MUST terminate in an explicit `Stmt::Return`; a plain tail value is
+    /// discarded at runtime and MUST NOT be encoded as the function return value!
+    MustReturn,
+}
+
 pub fn encode_block_with_float_env_and_aliases(
     blk: &Block,
     subst: &BTreeMap<String, String>,
@@ -1765,6 +1791,7 @@ pub fn encode_block_with_float_env_and_aliases(
         fn_param_sorts,
         type_aliases,
         default_fp,
+        BlockMode::FnReturn,
     )
 }
 
@@ -1785,10 +1812,11 @@ fn encode_stmts(
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     type_aliases: &BTreeMap<String, TypeAliasDecl>,
     default_fp: Option<SmtSort>,
+    mode: BlockMode,
 ) -> Result<String, String> {
     let Some((first, rest)) = stmts.split_first() else {
         return match tail {
-            Some(e) => encode_expr_with_float_env_and_aliases(
+            Some(e) => encode_expr_with_mode(
                 e,
                 subst,
                 float_vars,
@@ -1796,13 +1824,14 @@ fn encode_stmts(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                mode,
             ),
             None => Err("empty block in pure SMT function".into()),
         };
     };
     match first {
         Stmt::Let { name, value, .. } => {
-            let v = encode_expr_with_float_env_and_aliases(
+            let v = encode_expr_with_mode(
                 value,
                 subst,
                 float_vars,
@@ -1810,7 +1839,21 @@ fn encode_stmts(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                BlockMode::ValueExpr,
             )?;
+            if name == "_" {
+                return encode_stmts(
+                    rest,
+                    tail,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    fn_param_sorts,
+                    type_aliases,
+                    default_fp,
+                    mode,
+                );
+            }
             let mut next_subst = subst.clone();
             next_subst.retain(|k, _| !smt_key_matches_var(k, name));
             let mut next_floats = float_vars.clone();
@@ -1834,18 +1877,25 @@ fn encode_stmts(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                mode,
             )?;
             Ok(format!("(let (({} {})) {})", smt_ident(name), v, body))
         }
-        Stmt::Return { value: Some(e), .. } => encode_expr_with_float_env_and_aliases(
-            e,
-            subst,
-            float_vars,
-            float_fns,
-            fn_param_sorts,
-            type_aliases,
-            default_fp,
-        ),
+        Stmt::Return { value: Some(e), .. } => {
+            if mode == BlockMode::ValueExpr {
+                return Err("early return inside value-position expression in SMT".into());
+            }
+            encode_expr_with_mode(
+                e,
+                subst,
+                float_vars,
+                float_fns,
+                fn_param_sorts,
+                type_aliases,
+                default_fp,
+                BlockMode::ValueExpr,
+            )
+        }
         Stmt::Expr {
             expr:
                 Expr {
@@ -1853,13 +1903,16 @@ fn encode_stmts(
                         ExprKind::If {
                             cond,
                             then_block,
-                            else_branch: None,
+                            else_branch,
                         },
                     ..
                 },
             ..
         } => {
-            let c = encode_expr_with_float_env_and_aliases(
+            if mode == BlockMode::ValueExpr {
+                return Err("statement-position if inside value-position block in SMT".into());
+            }
+            let c = encode_expr_with_mode(
                 cond,
                 subst,
                 float_vars,
@@ -1867,26 +1920,44 @@ fn encode_stmts(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                BlockMode::ValueExpr,
             )?;
-            let t = encode_block_with_float_env_and_aliases(
-                then_block,
+            // A statement-position `if` can only short-circuit the enclosing function when
+            // `then_block` explicitly returns on EVERY path (`BlockMode::MustReturn`).
+            let t = encode_stmts(
+                &then_block.stmts,
+                then_block.tail.as_deref(),
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                BlockMode::MustReturn,
             )?;
-            let e = encode_stmts(
-                rest,
-                tail,
-                subst,
-                float_vars,
-                float_fns,
-                fn_param_sorts,
-                type_aliases,
-                default_fp,
-            )?;
+            let e = match else_branch {
+                None => encode_stmts(
+                    rest,
+                    tail,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    fn_param_sorts,
+                    type_aliases,
+                    default_fp,
+                    mode,
+                )?,
+                Some(eb) => encode_expr_with_mode(
+                    eb,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    fn_param_sorts,
+                    type_aliases,
+                    default_fp,
+                    BlockMode::MustReturn,
+                )?,
+            };
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         _ => Err("unsupported statement in pure SMT function".into()),
@@ -2537,6 +2608,37 @@ pub fn encode_expr_with_float_env_and_aliases(
     type_aliases: &BTreeMap<String, TypeAliasDecl>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
+    encode_expr_with_mode(
+        expr,
+        subst,
+        float_vars,
+        float_fns,
+        fn_param_sorts,
+        type_aliases,
+        default_fp,
+        BlockMode::ValueExpr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_expr_with_mode(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    default_fp: Option<SmtSort>,
+    mode: BlockMode,
+) -> Result<String, String> {
+    if mode == BlockMode::MustReturn
+        && !matches!(
+            &expr.kind,
+            ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_)
+        )
+    {
+        return Err("non-returning tail expression in statement-position branch".into());
+    }
     match &expr.kind {
         ExprKind::Int(n) => {
             if *n < 0 {
@@ -2853,7 +2955,7 @@ pub fn encode_expr_with_float_env_and_aliases(
             then_block,
             else_branch,
         } => {
-            let c = encode_expr_with_float_env_and_aliases(
+            let c = encode_expr_with_mode(
                 cond,
                 subst,
                 float_vars,
@@ -2861,18 +2963,21 @@ pub fn encode_expr_with_float_env_and_aliases(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                BlockMode::ValueExpr,
             )?;
-            let t = encode_block_with_float_env_and_aliases(
-                then_block,
+            let t = encode_stmts(
+                &then_block.stmts,
+                then_block.tail.as_deref(),
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                mode,
             )?;
             let e = match else_branch {
-                Some(eb) => encode_expr_with_float_env_and_aliases(
+                Some(eb) => encode_expr_with_mode(
                     eb,
                     subst,
                     float_vars,
@@ -2880,13 +2985,14 @@ pub fn encode_expr_with_float_env_and_aliases(
                     fn_param_sorts,
                     type_aliases,
                     default_fp,
+                    mode,
                 )?,
                 None => return Err("if without else in pure SMT expression".into()),
             };
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         ExprKind::Match { scrutinee, arms } => {
-            let sc = encode_expr_with_float_env_and_aliases(
+            let sc = encode_expr_with_mode(
                 scrutinee,
                 subst,
                 float_vars,
@@ -2894,6 +3000,7 @@ pub fn encode_expr_with_float_env_and_aliases(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                BlockMode::ValueExpr,
             )?;
             encode_match_arms(
                 &sc,
@@ -2904,16 +3011,19 @@ pub fn encode_expr_with_float_env_and_aliases(
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
+                mode,
             )
         }
-        ExprKind::Block(blk) => encode_block_with_float_env_and_aliases(
-            blk,
+        ExprKind::Block(blk) => encode_stmts(
+            &blk.stmts,
+            blk.tail.as_deref(),
             subst,
             float_vars,
             float_fns,
             fn_param_sorts,
             type_aliases,
             default_fp,
+            mode,
         ),
         ExprKind::Index { target, index } => {
             let arr_s = match &target.kind {
@@ -3332,68 +3442,149 @@ fn encode_match_arms(
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     type_aliases: &BTreeMap<String, TypeAliasDecl>,
     default_fp: Option<SmtSort>,
+    mode: BlockMode,
 ) -> Result<String, String> {
     if arms.is_empty() {
         return Err("empty match".into());
     }
     let last = arms.last().unwrap();
-    let mut acc = encode_expr_with_float_env_and_aliases(
+    if last.guard.is_some() {
+        return Err("guarded final match arm in SMT".into());
+    }
+    let mut last_subst = subst.clone();
+    let mut last_floats = float_vars.clone();
+    if last.patterns.len() == 1 {
+        match &last.patterns[0] {
+            Pattern::Ident(v, _) if v != "_" && v != "None" => {
+                last_subst.insert(v.clone(), scrutinee.to_string());
+                last_floats.retain(|k, _| !smt_key_matches_var(k, v));
+            }
+            Pattern::Variant { name, binding: Some(b), .. } if name == "Some" => {
+                if b != "_" {
+                    last_subst.insert(b.clone(), format!("(tn_some_val {})", scrutinee));
+                    last_floats.retain(|k, _| !smt_key_matches_var(k, b));
+                }
+            }
+            Pattern::Variant { name, binding: Some(b), .. } if name == "Ok" => {
+                if b != "_" {
+                    last_subst.insert(b.clone(), format!("(tn_ok_val {})", scrutinee));
+                    last_floats.retain(|k, _| !smt_key_matches_var(k, b));
+                }
+            }
+            Pattern::Variant { name, binding: Some(b), .. } if name == "Err" => {
+                if b != "_" {
+                    last_subst.insert(b.clone(), format!("(tn_err_val {})", scrutinee));
+                    last_floats.retain(|k, _| !smt_key_matches_var(k, b));
+                }
+            }
+            Pattern::Wildcard(_) | Pattern::Ident(_, _) | Pattern::Bool(_, _) | Pattern::Variant { .. } => {}
+            _ if arms.len() == 1 => return Err("non-exhaustive single-arm match in SMT".into()),
+            _ => {}
+        }
+    }
+    let mut acc = encode_expr_with_mode(
         &last.body,
-        subst,
-        float_vars,
+        &last_subst,
+        &last_floats,
         float_fns,
         fn_param_sorts,
         type_aliases,
         default_fp,
+        mode,
     )?;
     for arm in arms[..arms.len() - 1].iter().rev() {
         let mut arm_subst = subst.clone();
+        let mut arm_floats = float_vars.clone();
         let mut conds = Vec::new();
         for pat in &arm.patterns {
             match pat {
-                Pattern::Int(n, _) => conds.push(format!("(= {} {})", scrutinee, n)),
+                Pattern::Int(n, _) => {
+                    let lit = if *n < 0 {
+                        format!("(- {})", -(*n as i128))
+                    } else {
+                        n.to_string()
+                    };
+                    conds.push(format!("(= {} {})", scrutinee, lit));
+                }
                 Pattern::Bool(b, _) => {
                     conds.push(format!("(= {} {})", scrutinee, if *b { "true" } else { "false" }))
                 }
                 Pattern::Wildcard(_) => conds.push("true".into()),
-                Pattern::Ident(v, _) if v == "None" => conds.push(format!("((_ is TN_None) {})", scrutinee)),
+                Pattern::Ident(v, _) if v == "_" => conds.push("true".into()),
+                Pattern::Ident(v, _) if v == "None" => {
+                    conds.push(format!("((_ is TN_None) {})", scrutinee))
+                }
+                Pattern::Ident(v, _) if arm.patterns.len() == 1 => {
+                    conds.push("true".into());
+                    arm_subst.insert(v.clone(), scrutinee.to_string());
+                    arm_floats.retain(|k, _| !smt_key_matches_var(k, v));
+                }
                 Pattern::Variant { name, binding, .. } if name == "None" && binding.is_none() => {
                     conds.push(format!("((_ is TN_None) {})", scrutinee));
                 }
                 Pattern::Variant { name, binding, .. } if name == "Some" => {
                     conds.push(format!("((_ is TN_Some) {})", scrutinee));
                     if let Some(b) = binding {
-                        arm_subst.insert(b.clone(), format!("(tn_some_val {})", scrutinee));
+                        if b != "_" {
+                            arm_subst.insert(b.clone(), format!("(tn_some_val {})", scrutinee));
+                            arm_floats.retain(|k, _| !smt_key_matches_var(k, b));
+                        }
                     }
                 }
                 Pattern::Variant { name, binding, .. } if name == "Ok" => {
                     conds.push(format!("((_ is TN_Ok) {})", scrutinee));
                     if let Some(b) = binding {
-                        arm_subst.insert(b.clone(), format!("(tn_ok_val {})", scrutinee));
+                        if b != "_" {
+                            arm_subst.insert(b.clone(), format!("(tn_ok_val {})", scrutinee));
+                            arm_floats.retain(|k, _| !smt_key_matches_var(k, b));
+                        }
                     }
                 }
                 Pattern::Variant { name, binding, .. } if name == "Err" => {
                     conds.push(format!("((_ is TN_Err) {})", scrutinee));
                     if let Some(b) = binding {
-                        arm_subst.insert(b.clone(), format!("(tn_err_val {})", scrutinee));
+                        if b != "_" {
+                            arm_subst.insert(b.clone(), format!("(tn_err_val {})", scrutinee));
+                            arm_floats.retain(|k, _| !smt_key_matches_var(k, b));
+                        }
                     }
                 }
                 _ => return Err("unsupported pattern in SMT match".into()),
             }
         }
-        let body = encode_expr_with_float_env_and_aliases(
+        let body = encode_expr_with_mode(
             &arm.body,
             &arm_subst,
-            float_vars,
+            &arm_floats,
             float_fns,
             fn_param_sorts,
             type_aliases,
             default_fp,
+            mode,
         )?;
-        let cond = if conds.len() == 1 {
+        let pat_cond = if conds.len() == 1 {
             conds.pop().unwrap()
         } else {
             format!("(or {})", conds.join(" "))
+        };
+        let cond = if let Some(guard) = &arm.guard {
+            let guard_s = encode_expr_with_mode(
+                guard,
+                &arm_subst,
+                &arm_floats,
+                float_fns,
+                fn_param_sorts,
+                type_aliases,
+                default_fp,
+                BlockMode::ValueExpr,
+            )?;
+            if pat_cond == "true" {
+                guard_s
+            } else {
+                format!("(and {} {})", pat_cond, guard_s)
+            }
+        } else {
+            pat_cond
         };
         acc = format!("(ite {} {} {})", cond, body, acc);
     }

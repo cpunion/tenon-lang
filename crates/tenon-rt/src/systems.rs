@@ -867,8 +867,17 @@ thread_local! {
 /// RAII guard binding the currently executing Cranelift JIT module's lifetime token
 /// to the active thread so any background thread or M:N scheduler task spawned while
 /// JIT code is running retains the module's executable arena until the task exits.
+///
+/// `!Send` and `!Sync` so the guard cannot be moved to another thread (dropping it
+/// MUST restore the originating thread's TLS slot):
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<tenon_rt::systems::ActiveJitGuard>();
+/// ```
 pub struct ActiveJitGuard {
     prev: Option<JitOwnerToken>,
+    _not_send_sync: std::marker::PhantomData<*const ()>,
 }
 
 impl Drop for ActiveJitGuard {
@@ -882,7 +891,10 @@ impl Drop for ActiveJitGuard {
 
 pub fn enter_jit_owner(owner: JitOwnerToken) -> ActiveJitGuard {
     let prev = ACTIVE_JIT_OWNER.with(|slot| slot.borrow_mut().replace(owner));
-    ActiveJitGuard { prev }
+    ActiveJitGuard {
+        prev,
+        _not_send_sync: std::marker::PhantomData,
+    }
 }
 
 fn current_jit_owner() -> Option<JitOwnerToken> {
@@ -1019,6 +1031,9 @@ fn run_jit_task(t: &JitTask) {
         0
     };
     tenon_rc_dec(cl);
+    // Release the JIT arena token BEFORE signaling completion (`t.done = true`) so
+    // `tenon_sched_join` observes a deterministic happens-after edge with arena release.
+    drop(_jit_guard);
     t.result.store(res, Ordering::Release);
     t.done.store(true, Ordering::Release);
     jit_sched().completed.fetch_add(1, Ordering::Relaxed);
@@ -2447,5 +2462,29 @@ mod reactor_tests {
         let _ = tenon_reactor_close(rfd);
         let _ = tenon_net_close(ahandle);
         let _ = tenon_net_close(lhandle);
+    }
+
+    #[test]
+    fn active_jit_guard_restores_tls_and_releases_owner_on_drop() {
+        let tok1: JitOwnerToken = std::sync::Arc::new(1u64);
+        let tok2: JitOwnerToken = std::sync::Arc::new(2u64);
+        assert_eq!(std::sync::Arc::strong_count(&tok1), 1);
+        assert_eq!(std::sync::Arc::strong_count(&tok2), 1);
+        {
+            let _g1 = enter_jit_owner(tok1.clone());
+            assert_eq!(std::sync::Arc::strong_count(&tok1), 2);
+            {
+                let _g2 = enter_jit_owner(tok2.clone());
+                assert_eq!(std::sync::Arc::strong_count(&tok2), 2);
+                // `tok1` is stashed in `_g2.prev`, still held once more until `_g2` drops.
+                assert_eq!(std::sync::Arc::strong_count(&tok1), 2);
+            }
+            // `_g2` dropped -> `tok2` released, `tok1` restored to TLS.
+            assert_eq!(std::sync::Arc::strong_count(&tok2), 1);
+            assert_eq!(std::sync::Arc::strong_count(&tok1), 2);
+        }
+        // `_g1` dropped -> TLS cleared, `tok1` released.
+        assert_eq!(std::sync::Arc::strong_count(&tok1), 1);
+        assert!(current_jit_owner().is_none());
     }
 }

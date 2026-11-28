@@ -293,7 +293,7 @@ fn f64_to_f32_up(x: f64) -> f32 {
     }
 }
 
-fn key_matches_var(key: &str, name: &str) -> bool {
+pub fn key_matches_var(key: &str, name: &str) -> bool {
     if key == name {
         return true;
     }
@@ -302,12 +302,14 @@ fn key_matches_var(key: &str, name: &str) -> bool {
             return true;
         }
     }
-    if let Some(after_len) = key.strip_prefix("__len__") {
-        if after_len == name {
-            return true;
-        }
-        if let Some(rest) = after_len.strip_prefix(name) {
-            if rest.starts_with("__") {
+    let name_flat = name.replace('.', "__");
+    for pfx in ["__len__", "__arr__", "__set__"] {
+        if let Some(after) = key.strip_prefix(pfx) {
+            if after == name_flat
+                || after
+                    .strip_prefix(&name_flat)
+                    .is_some_and(|rest| rest.starts_with("__"))
+            {
                 return true;
             }
         }
@@ -694,6 +696,72 @@ impl L0Env {
         }
     }
 
+    fn expr_is_side_effect_free(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Str(_)
+            | ExprKind::Ident(_)
+            | ExprKind::UnitValue { .. }
+            | ExprKind::TypeImplements { .. } => true,
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::TryCast { expr: inner, .. }
+            | ExprKind::Field { target: inner, .. }
+            | ExprKind::TupleIndex { target: inner, .. }
+            | ExprKind::Old(inner)
+            | ExprKind::ArrayRepeat { value: inner, .. } => self.expr_is_side_effect_free(inner),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index { target: left, index: right }
+            | ExprKind::Range { start: left, end: right } => {
+                self.expr_is_side_effect_free(left) && self.expr_is_side_effect_free(right)
+            }
+            ExprKind::Tuple(es) | ExprKind::List(es) => {
+                es.iter().all(|e| self.expr_is_side_effect_free(e))
+            }
+            ExprKind::RecordLit { fields, .. } => {
+                fields.iter().all(|(_, e)| self.expr_is_side_effect_free(e))
+            }
+            ExprKind::Call { callee, args } => {
+                let callee_pure = match &callee.kind {
+                    ExprKind::Ident(fname) => {
+                        self.pure_fns.contains_key(fname)
+                            || matches!(fname.as_str(), "len" | "is_finite" | "int_to_float" | "byte_at")
+                    }
+                    ExprKind::GenericInst { expr: inner, .. } => {
+                        matches!(&inner.kind, ExprKind::Ident(n) if n == "refine_cast")
+                    }
+                    _ => false,
+                };
+                callee_pure && args.iter().all(|a| self.expr_is_side_effect_free(&a.value))
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.expr_is_side_effect_free(cond)
+                    && self.block_is_side_effect_free(then_block)
+                    && else_branch
+                        .as_deref()
+                        .is_none_or(|e| self.expr_is_side_effect_free(e))
+            }
+            ExprKind::Block(b) => self.block_is_side_effect_free(b),
+            _ => false,
+        }
+    }
+
+    fn block_is_side_effect_free(&self, blk: &Block) -> bool {
+        blk.stmts.iter().all(|s| match s {
+            Stmt::Let { value, .. } => self.expr_is_side_effect_free(value),
+            _ => false,
+        }) && blk
+            .tail
+            .as_deref()
+            .is_none_or(|e| self.expr_is_side_effect_free(e))
+    }
+
     /// Simulates block statements (`let` shadowing) in a cloned `L0Env`, clearing any outer
     /// variable facts AND dotted record-field facts (`p.*`) shadowed by inner `let` bindings
     /// so inner `{ let x = y; x }` or `{ let p = other; p.v }` can NEVER inherit outer facts!
@@ -706,6 +774,9 @@ impl L0Env {
         for stmt in &blk.stmts {
             match stmt {
                 Stmt::Let { name, ty, value, .. } => {
+                    if !benv.expr_is_side_effect_free(value) {
+                        return None;
+                    }
                     let target_sk = ty
                         .as_ref()
                         .and_then(|t| benv.resolve_base_scalar(t))
@@ -2306,15 +2377,16 @@ impl L0Env {
         if budget == 0 {
             return None;
         }
+        let mut block_locals = locals.clone();
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let { name, value, .. } => {
-                    let v = self.ctfe_expr(value, locals, budget - 1)?;
-                    locals.insert(name.clone(), v);
+                    let v = self.ctfe_expr(value, &mut block_locals, budget - 1)?;
+                    block_locals.insert(name.clone(), v);
                 }
                 Stmt::Return { value, .. } => {
                     return match value {
-                        Some(e) => self.ctfe_expr(e, locals, budget - 1),
+                        Some(e) => self.ctfe_expr(e, &mut block_locals, budget - 1),
                         None => Some(CtfeVal::Unit),
                     };
                 }
@@ -2322,7 +2394,7 @@ impl L0Env {
             }
         }
         match &block.tail {
-            Some(e) => self.ctfe_expr(e, locals, budget - 1),
+            Some(e) => self.ctfe_expr(e, &mut block_locals, budget - 1),
             None => Some(CtfeVal::Unit),
         }
     }
@@ -2388,14 +2460,69 @@ impl L0Env {
             ExprKind::Match { scrutinee, arms } => {
                 let sv = self.ctfe_expr(scrutinee, locals, budget - 1)?;
                 for arm in arms {
-                    let matched = arm.patterns.iter().any(|p| match (p, &sv) {
-                        (Pattern::Wildcard(_), _) => true,
-                        (Pattern::Int(n, _), CtfeVal::Int(v)) => (*n as i128) == *v,
-                        (Pattern::Bool(b, _), CtfeVal::Bool(v)) => b == v,
-                        _ => false,
-                    });
-                    if matched {
-                        return self.ctfe_expr(&arm.body, locals, budget - 1);
+                    enum PatOutcome {
+                        Yes(Option<(String, CtfeVal)>),
+                        No,
+                        Unknown,
+                    }
+                    let mut arm_outcome = PatOutcome::No;
+                    for p in &arm.patterns {
+                        let res = match (p, &sv) {
+                            (Pattern::Wildcard(_), _) => PatOutcome::Yes(None),
+                            (Pattern::Int(n, _), CtfeVal::Int(v)) => {
+                                if (*n as i128) == *v {
+                                    PatOutcome::Yes(None)
+                                } else {
+                                    PatOutcome::No
+                                }
+                            }
+                            (Pattern::Bool(b, _), CtfeVal::Bool(v)) => {
+                                if b == v {
+                                    PatOutcome::Yes(None)
+                                } else {
+                                    PatOutcome::No
+                                }
+                            }
+                            (Pattern::Ident(s, _), v) if s == "_" => {
+                                let _ = v;
+                                PatOutcome::Yes(None)
+                            }
+                            (Pattern::Ident(s, _), v)
+                                if s != "None" && matches!(v, CtfeVal::Int(_) | CtfeVal::Bool(_)) =>
+                            {
+                                PatOutcome::Yes(Some((s.clone(), v.clone())))
+                            }
+                            _ => PatOutcome::Unknown,
+                        };
+                        match res {
+                            PatOutcome::Yes(bind) => {
+                                arm_outcome = PatOutcome::Yes(bind);
+                                break;
+                            }
+                            PatOutcome::Unknown => {
+                                arm_outcome = PatOutcome::Unknown;
+                            }
+                            PatOutcome::No => {}
+                        }
+                    }
+                    match arm_outcome {
+                        PatOutcome::Yes(bind) => {
+                            let mut arm_locals = locals.clone();
+                            if let Some((bname, bval)) = bind {
+                                arm_locals.insert(bname, bval);
+                            }
+                            if let Some(guard) = &arm.guard {
+                                match self.ctfe_expr(guard, &mut arm_locals, budget - 1) {
+                                    Some(CtfeVal::Bool(true)) => {}
+                                    Some(CtfeVal::Bool(false)) => continue,
+                                    _ => return None,
+                                }
+                            }
+                            return self.ctfe_expr(&arm.body, &mut arm_locals, budget - 1);
+                        }
+                        // Fail-Closed: NEVER fall through past an arm whose pattern match is unknown!
+                        PatOutcome::Unknown => return None,
+                        PatOutcome::No => {}
                     }
                 }
                 None
