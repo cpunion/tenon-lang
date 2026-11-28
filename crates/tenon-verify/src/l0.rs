@@ -240,6 +240,112 @@ impl AbsInt {
     }
 }
 
+/// Internal floating-point precision tag for strictly sound L0 float interval arithmetic
+/// and NaN-aware comparison reasoning across `Float64`, `Float32`, `Float16`, and `BFloat16`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatPrec {
+    Literal,
+    F64,
+    F32,
+    SubF32,
+}
+
+fn f32_next_up(x: f32) -> f32 {
+    if x.is_nan() || x == f32::INFINITY {
+        return x;
+    }
+    if x == 0.0 {
+        return f32::from_bits(1);
+    }
+    let bits = x.to_bits();
+    if x > 0.0 {
+        f32::from_bits(bits + 1)
+    } else {
+        f32::from_bits(bits - 1)
+    }
+}
+
+fn f32_next_down(x: f32) -> f32 {
+    -f32_next_up(-x)
+}
+
+fn f64_to_f32_down(x: f64) -> f32 {
+    let r = x as f32;
+    if r.is_nan() || r == f32::NEG_INFINITY {
+        return r;
+    }
+    if (r as f64) > x {
+        f32_next_down(r)
+    } else {
+        r
+    }
+}
+
+fn f64_to_f32_up(x: f64) -> f32 {
+    let r = x as f32;
+    if r.is_nan() || r == f32::INFINITY {
+        return r;
+    }
+    if (r as f64) < x {
+        f32_next_up(r)
+    } else {
+        r
+    }
+}
+
+fn key_matches_var(key: &str, name: &str) -> bool {
+    if key == name {
+        return true;
+    }
+    if let Some(rest) = key.strip_prefix(name) {
+        if rest.starts_with('.') {
+            return true;
+        }
+    }
+    if let Some(after_len) = key.strip_prefix("__len__") {
+        if after_len == name {
+            return true;
+        }
+        if let Some(rest) = after_len.strip_prefix(name) {
+            if rest.starts_with("__") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn proved_call_mentions_var(call_key: &str, name: &str) -> bool {
+    let Some(open) = call_key.find('(') else {
+        return false;
+    };
+    let Some(close) = call_key.rfind(')') else {
+        return false;
+    };
+    if close <= open {
+        return false;
+    }
+    call_key[open + 1..close]
+        .split(',')
+        .any(|arg| key_matches_var(arg.trim(), name))
+}
+
+fn collect_l0_pattern_bindings(pat: &Pattern, out: &mut BTreeSet<String>) {
+    match pat {
+        Pattern::Ident(s, _) => {
+            if s != "None" && s != "_" {
+                out.insert(s.clone());
+            }
+        }
+        Pattern::Variant { binding: Some(b), .. } => {
+            if b != "_" {
+                out.insert(b.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Abstract environment for L0 fast verification.
 #[derive(Debug, Clone, Default)]
 pub struct L0Env {
@@ -251,6 +357,8 @@ pub struct L0Env {
     pub finite_floats: BTreeSet<String>,
     /// Float variables statically proved strictly positive (`x > 0.0`) or strictly negative (`x < 0.0`).
     pub nonzero_floats: BTreeSet<String>,
+    /// Known scalar float precision (`F64` / `F32` / `F16` / `BF16`) of variables and record fields.
+    pub float_precisions: BTreeMap<String, ScalarKind>,
     /// Difference bounds `a - b <= c` stored as `(a, b) -> c`.
     pub diffs: BTreeMap<(String, String), i128>,
     /// Symbolic product lower bounds `var >= a * b` (used to prove 2D row-major `y * w + x < len(grid)` in L0!).
@@ -422,9 +530,168 @@ impl L0Env {
         }
     }
 
+    /// Removes ALL L0 facts keyed by `name` as well as any dotted record field (`name.*`)
+    /// or symbolic length (`__len__<name>`, `__len__<name>__*`) derived from `name`.
+    /// Must be called whenever a variable is shadowed (`let p = other`) or widened.
+    pub fn remove_var_and_fields(&mut self, name: &str) {
+        self.ints.retain(|k, _| !key_matches_var(k, name));
+        self.bools.retain(|k, _| !key_matches_var(k, name));
+        self.floats.retain(|k, _| !key_matches_var(k, name));
+        self.finite_floats.retain(|k| !key_matches_var(k, name));
+        self.nonzero_floats.retain(|k| !key_matches_var(k, name));
+        self.float_precisions.retain(|k, _| !key_matches_var(k, name));
+        self.diffs
+            .retain(|(a, b), _| !key_matches_var(a, name) && !key_matches_var(b, name));
+        self.product_lbs.retain(|k, pairs| {
+            if key_matches_var(k, name) {
+                return false;
+            }
+            pairs.retain(|(a, b)| !key_matches_var(a, name) && !key_matches_var(b, name));
+            !pairs.is_empty()
+        });
+        self.elem_ints.retain(|k, _| !key_matches_var(k, name));
+        self.fn_var_ret_tys.retain(|k, _| !key_matches_var(k, name));
+        self.proved_calls
+            .retain(|c| !proved_call_mentions_var(c, name));
+    }
+
+    /// Resolves a `TypeExpr` through `self.type_aliases` chains to its underlying `ScalarKind`.
+    pub fn resolve_base_scalar(&self, ty: &TypeExpr) -> Option<ScalarKind> {
+        let mut cur = ty;
+        for _ in 0..16 {
+            match cur {
+                TypeExpr::Named { name, .. } => {
+                    if let Some(sk) = ScalarKind::from_name(name) {
+                        return Some(sk);
+                    }
+                    if let Some(alias) = self.type_aliases.get(name) {
+                        cur = &alias.base;
+                        continue;
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn scalar_to_float_prec(sk: ScalarKind) -> Option<FloatPrec> {
+        match sk {
+            ScalarKind::F64 => Some(FloatPrec::F64),
+            ScalarKind::F32 => Some(FloatPrec::F32),
+            ScalarKind::F16 | ScalarKind::BF16 => Some(FloatPrec::SubF32),
+            _ => None,
+        }
+    }
+
+    fn combine_float_prec(lp: Option<FloatPrec>, rp: Option<FloatPrec>) -> Option<FloatPrec> {
+        match (lp, rp) {
+            (Some(FloatPrec::SubF32), _) | (_, Some(FloatPrec::SubF32)) => Some(FloatPrec::SubF32),
+            (Some(FloatPrec::F32), Some(FloatPrec::F32 | FloatPrec::Literal) | None)
+            | (Some(FloatPrec::Literal) | None, Some(FloatPrec::F32)) => Some(FloatPrec::F32),
+            (Some(FloatPrec::F64), _) | (_, Some(FloatPrec::F64)) => Some(FloatPrec::F64),
+            (Some(FloatPrec::Literal), _) | (_, Some(FloatPrec::Literal)) => {
+                Some(FloatPrec::Literal)
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn expr_float_prec(&self, expr: &Expr, self_var: Option<&str>) -> Option<FloatPrec> {
+        match &expr.kind {
+            ExprKind::Float(_) => Some(FloatPrec::Literal),
+            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Old(_) => {
+                let k = expr_var_name(expr, self_var)?;
+                if let Some(&sk) = self.float_precisions.get(&k) {
+                    return Self::scalar_to_float_prec(sk);
+                }
+                if let ExprKind::Old(inner) = &expr.kind {
+                    if let Some(p) = self.expr_float_prec(inner, self_var) {
+                        return Some(p);
+                    }
+                }
+                if self.floats.contains_key(&k)
+                    || self.finite_floats.contains(&k)
+                    || self.nonzero_floats.contains(&k)
+                {
+                    return Some(FloatPrec::F64);
+                }
+                None
+            }
+            ExprKind::Cast { ty, .. } => self
+                .resolve_base_scalar(ty)
+                .and_then(Self::scalar_to_float_prec),
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
+                self.expr_float_prec(inner, self_var)
+            }
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+            {
+                let lp = self.expr_float_prec(left, self_var);
+                let rp = self.expr_float_prec(right, self_var);
+                Self::combine_float_prec(lp, rp)
+            }
+            ExprKind::Call { callee, .. } => {
+                if let ExprKind::Ident(fname) = &callee.kind {
+                    if fname == "int_to_float" {
+                        return Some(FloatPrec::F64);
+                    }
+                    if let Some(rt) = self.pure_fns.get(fname).and_then(|f| f.ret_ty.as_ref()) {
+                        return self
+                            .resolve_base_scalar(rt)
+                            .and_then(Self::scalar_to_float_prec);
+                    }
+                    if let Some(rt) = self.fn_var_ret_tys.get(fname) {
+                        return self
+                            .resolve_base_scalar(rt)
+                            .and_then(Self::scalar_to_float_prec);
+                    }
+                }
+                None
+            }
+            ExprKind::Block(b) => {
+                let benv = self.eval_block_env(b, self_var)?;
+                b.tail
+                    .as_deref()
+                    .and_then(|e| benv.expr_float_prec(e, self_var))
+            }
+            ExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                let tp = self.eval_block_env(then_block, self_var).and_then(|benv| {
+                    then_block
+                        .tail
+                        .as_deref()
+                        .and_then(|e| benv.expr_float_prec(e, self_var))
+                });
+                let ep = else_branch
+                    .as_deref()
+                    .and_then(|e| self.expr_float_prec(e, self_var));
+                Self::combine_float_prec(tp, ep)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn expr_is_float(&self, expr: &Expr, self_var: Option<&str>) -> bool {
+        self.expr_float_prec(expr, self_var).is_some()
+    }
+
+    pub fn expr_float_scalar(&self, expr: &Expr, self_var: Option<&str>) -> Option<ScalarKind> {
+        match self.expr_float_prec(expr, self_var) {
+            Some(FloatPrec::F32) => Some(ScalarKind::F32),
+            Some(FloatPrec::F64 | FloatPrec::Literal) => Some(ScalarKind::F64),
+            Some(FloatPrec::SubF32) => Some(ScalarKind::F16),
+            None => None,
+        }
+    }
+
     /// Simulates block statements (`let` shadowing) in a cloned `L0Env`, clearing any outer
-    /// variable facts shadowed by inner `let` bindings so inner `{ let x = y; x }` can NEVER
-    /// inherit outer `x`'s finiteness, float interval, or integer interval!
+    /// variable facts AND dotted record-field facts (`p.*`) shadowed by inner `let` bindings
+    /// so inner `{ let x = y; x }` or `{ let p = other; p.v }` can NEVER inherit outer facts!
     /// Returns `None` if the block contains assignments, control flow, or other side effects.
     fn eval_block_env(&self, blk: &Block, self_var: Option<&str>) -> Option<L0Env> {
         if blk.stmts.is_empty() {
@@ -433,15 +700,61 @@ impl L0Env {
         let mut benv = self.clone();
         for stmt in &blk.stmts {
             match stmt {
-                Stmt::Let { name, value, .. } => {
-                    let f_fin = benv.eval_is_finite(value, self_var);
-                    let f_iv = benv.eval_abs_float(value, self_var);
+                Stmt::Let { name, ty, value, .. } => {
+                    let target_sk = ty
+                        .as_ref()
+                        .and_then(|t| benv.resolve_base_scalar(t))
+                        .filter(|sk| sk.is_float());
+                    let f_fin = benv.eval_is_finite_with_prec(value, self_var, target_sk);
+                    let f_iv = benv.eval_abs_float_with_prec(value, self_var, target_sk);
+                    let f_prec = target_sk.or_else(|| match benv.expr_float_prec(value, self_var) {
+                        Some(FloatPrec::F32) => Some(ScalarKind::F32),
+                        Some(FloatPrec::F64 | FloatPrec::Literal) => Some(ScalarKind::F64),
+                        Some(FloatPrec::SubF32) => Some(ScalarKind::F16),
+                        None => None,
+                    });
                     let i_abs = benv.eval_abs_int(value, self_var);
-                    benv.finite_floats.remove(name);
-                    benv.floats.remove(name);
-                    benv.nonzero_floats.remove(name);
-                    benv.ints.remove(name);
-                    benv.bools.remove(name);
+                    // Snapshot record-field facts if copying `let p = other` BEFORE clearing `p.*`.
+                    let copied_fields = if let ExprKind::Ident(src) = &value.kind {
+                        let pfx = format!("{}.", src);
+                        let ints: Vec<(String, AbsInt)> = benv
+                            .ints
+                            .iter()
+                            .filter_map(|(k, v)| k.strip_prefix(&pfx).map(|f| (f.to_string(), *v)))
+                            .collect();
+                        let bools: Vec<(String, bool)> = benv
+                            .bools
+                            .iter()
+                            .filter_map(|(k, v)| k.strip_prefix(&pfx).map(|f| (f.to_string(), *v)))
+                            .collect();
+                        let floats: Vec<(String, (f64, f64))> = benv
+                            .floats
+                            .iter()
+                            .filter_map(|(k, v)| k.strip_prefix(&pfx).map(|f| (f.to_string(), *v)))
+                            .collect();
+                        let finites: Vec<String> = benv
+                            .finite_floats
+                            .iter()
+                            .filter_map(|k| k.strip_prefix(&pfx).map(ToString::to_string))
+                            .collect();
+                        let nonzeros: Vec<String> = benv
+                            .nonzero_floats
+                            .iter()
+                            .filter_map(|k| k.strip_prefix(&pfx).map(ToString::to_string))
+                            .collect();
+                        let precs: Vec<(String, ScalarKind)> = benv
+                            .float_precisions
+                            .iter()
+                            .filter_map(|(k, v)| k.strip_prefix(&pfx).map(|f| (f.to_string(), *v)))
+                            .collect();
+                        Some((ints, bools, floats, finites, nonzeros, precs))
+                    } else {
+                        None
+                    };
+                    benv.remove_var_and_fields(name);
+                    if let Some(sk) = f_prec {
+                        benv.float_precisions.insert(name.clone(), sk);
+                    }
                     if f_fin {
                         benv.finite_floats.insert(name.clone());
                     }
@@ -449,6 +762,26 @@ impl L0Env {
                         benv.floats.insert(name.clone(), (lo, hi));
                     }
                     benv.ints.insert(name.clone(), i_abs);
+                    if let Some((ints, bools, floats, finites, nonzeros, precs)) = copied_fields {
+                        for (f, v) in ints {
+                            benv.ints.insert(format!("{}.{}", name, f), v);
+                        }
+                        for (f, v) in bools {
+                            benv.bools.insert(format!("{}.{}", name, f), v);
+                        }
+                        for (f, v) in floats {
+                            benv.floats.insert(format!("{}.{}", name, f), v);
+                        }
+                        for f in finites {
+                            benv.finite_floats.insert(format!("{}.{}", name, f));
+                        }
+                        for f in nonzeros {
+                            benv.nonzero_floats.insert(format!("{}.{}", name, f));
+                        }
+                        for (f, v) in precs {
+                            benv.float_precisions.insert(format!("{}.{}", name, f), v);
+                        }
+                    }
                 }
                 _ => return None,
             }
@@ -457,11 +790,24 @@ impl L0Env {
     }
 
     /// Static NaN/Inf-freedom evaluator for `is_finite(expr)` (Flexbox layout & GPU uniforms).
-    /// Strictly sound for IEEE-754: NEVER assumes finite op finite is finite without proving
-    /// overflow-freedom (via bounded finite interval or exact magnitude-preserving identities).
+    /// Strictly sound for IEEE-754 across `Float64` and `Float32`: NEVER assumes finite op finite
+    /// is finite without proving overflow-freedom in the expression's ACTUAL precision!
     pub fn eval_is_finite(&self, expr: &Expr, self_var: Option<&str>) -> bool {
+        self.eval_is_finite_with_prec(expr, self_var, None)
+    }
+
+    pub fn eval_is_finite_with_prec(
+        &self,
+        expr: &Expr,
+        self_var: Option<&str>,
+        default_prec: Option<ScalarKind>,
+    ) -> bool {
         match &expr.kind {
-            ExprKind::Float(x) => x.is_finite(),
+            ExprKind::Float(x) => match default_prec {
+                Some(ScalarKind::F32) => (*x as f32).is_finite(),
+                Some(ScalarKind::F16 | ScalarKind::BF16) => false,
+                _ => x.is_finite(),
+            },
             ExprKind::Int(_) => true,
             ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Old(_) => {
                 if let Some(k) = expr_var_name(expr, self_var) {
@@ -474,17 +820,39 @@ impl L0Env {
                 }
                 false
             }
-            ExprKind::Cast { expr: inner, ty } => match ty.display_name().as_str() {
-                "Float" | "Float64" => self.eval_is_finite(inner, self_var),
-                "Float32" => self
-                    .eval_abs_float(expr, self_var)
-                    .is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite()),
+            ExprKind::Cast { expr: inner, ty } => match self.resolve_base_scalar(ty) {
+                Some(ScalarKind::F64) => self.eval_is_finite(inner, self_var),
+                Some(ScalarKind::F32) => {
+                    if self.expr_float_prec(inner, self_var) == Some(FloatPrec::F32)
+                        && self.eval_is_finite(inner, self_var)
+                    {
+                        return true;
+                    }
+                    self.eval_abs_float(expr, self_var)
+                        .is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite())
+                }
                 _ => false,
             },
-            ExprKind::Unary { op: UnOp::Neg, expr: inner } => self.eval_is_finite(inner, self_var),
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
+                self.eval_is_finite_with_prec(inner, self_var, default_prec)
+            }
             ExprKind::Binary { op, left, right } => {
-                // 1. Bounded finite interval proof (exact in IEEE-754 f64 monotonic interval arithmetic).
-                if let Some((lo, hi)) = self.eval_abs_float(expr, self_var) {
+                let eff_prec = self
+                    .expr_float_prec(expr, self_var)
+                    .and_then(|p| match p {
+                        FloatPrec::Literal => default_prec.and_then(Self::scalar_to_float_prec).or(Some(FloatPrec::F64)),
+                        other => Some(other),
+                    })
+                    .or_else(|| default_prec.and_then(Self::scalar_to_float_prec));
+                if eff_prec == Some(FloatPrec::SubF32) {
+                    return false;
+                }
+                let op_sk = match eff_prec {
+                    Some(FloatPrec::F32) => Some(ScalarKind::F32),
+                    _ => default_prec,
+                };
+                // 1. Bounded finite interval proof in the expression's ACTUAL precision (`f32` or `f64`).
+                if let Some((lo, hi)) = self.eval_abs_float_with_prec(expr, self_var, op_sk) {
                     if lo.is_finite() && hi.is_finite() {
                         return true;
                     }
@@ -494,11 +862,13 @@ impl L0Env {
                 //    - Opposite-sign addition: `a >= 0, b <= 0` or `a <= 0, b >= 0` => `|a + b| <= max(|a|, |b|) <= MAX`
                 //    - Contracting multiply: `|a| <= 1.0` or `|b| <= 1.0` => `|a * b| <= max(|a|, |b|) <= MAX`
                 //    - Contracting divide: `|b| >= 1.0` => `|a / b| <= |a| <= MAX` (and `b != 0`)
-                if !self.eval_is_finite(left, self_var) || !self.eval_is_finite(right, self_var) {
+                if !self.eval_is_finite_with_prec(left, self_var, op_sk)
+                    || !self.eval_is_finite_with_prec(right, self_var, op_sk)
+                {
                     return false;
                 }
-                let lv = self.eval_abs_float(left, self_var);
-                let rv = self.eval_abs_float(right, self_var);
+                let lv = self.eval_abs_float_with_prec(left, self_var, op_sk);
+                let rv = self.eval_abs_float_with_prec(right, self_var, op_sk);
                 match op {
                     BinOp::Sub => match (lv, rv) {
                         (Some((l0, l1)), Some((r0, r1))) => {
@@ -555,7 +925,7 @@ impl L0Env {
                 let ok_t = then_block
                     .tail
                     .as_deref()
-                    .is_some_and(|e| tb_env.eval_is_finite(e, self_var));
+                    .is_some_and(|e| tb_env.eval_is_finite_with_prec(e, self_var, default_prec));
                 if !ok_t {
                     return false;
                 }
@@ -570,7 +940,7 @@ impl L0Env {
                     };
                     ee.assume_expr(&neg, self_var);
                     ee.assume_float_expr(&neg, self_var);
-                    ee.eval_is_finite(eb, self_var)
+                    ee.eval_is_finite_with_prec(eb, self_var, default_prec)
                 } else {
                     false
                 }
@@ -581,15 +951,31 @@ impl L0Env {
                 };
                 b.tail
                     .as_deref()
-                    .is_some_and(|e| benv.eval_is_finite(e, self_var))
+                    .is_some_and(|e| benv.eval_is_finite_with_prec(e, self_var, default_prec))
             }
             _ => false,
         }
     }
 
     pub fn eval_abs_float(&self, expr: &Expr, self_var: Option<&str>) -> Option<(f64, f64)> {
+        self.eval_abs_float_with_prec(expr, self_var, None)
+    }
+
+    pub fn eval_abs_float_with_prec(
+        &self,
+        expr: &Expr,
+        self_var: Option<&str>,
+        default_prec: Option<ScalarKind>,
+    ) -> Option<(f64, f64)> {
         match &expr.kind {
-            ExprKind::Float(x) if x.is_finite() => Some((*x, *x)),
+            ExprKind::Float(x) if x.is_finite() => match default_prec {
+                Some(ScalarKind::F32) => {
+                    let v = (*x as f32) as f64;
+                    Some((v, v))
+                }
+                Some(ScalarKind::F16 | ScalarKind::BF16) => None,
+                _ => Some((*x, *x)),
+            },
             ExprKind::Int(n) => {
                 let f = *n as f64;
                 Some((f, f))
@@ -604,11 +990,14 @@ impl L0Env {
             }
             ExprKind::Old(inner) => {
                 let k = expr_var_name(expr, self_var)?;
-                self.floats.get(&k).copied().or_else(|| self.eval_abs_float(inner, self_var))
+                self.floats
+                    .get(&k)
+                    .copied()
+                    .or_else(|| self.eval_abs_float_with_prec(inner, self_var, default_prec))
             }
-            ExprKind::Cast { expr: inner, ty } => match ty.display_name().as_str() {
-                "Float" | "Float64" => self.eval_abs_float(inner, self_var),
-                "Float32" => {
+            ExprKind::Cast { expr: inner, ty } => match self.resolve_base_scalar(ty) {
+                Some(ScalarKind::F64) => self.eval_abs_float(inner, self_var),
+                Some(ScalarKind::F32) => {
                     // Narrowing `f64 -> f32` rounds via monotonic IEEE-754 RNE (and may overflow to `±Inf`)!
                     let (lo, hi) = self.eval_abs_float(inner, self_var)?;
                     if lo.is_nan() || hi.is_nan() {
@@ -626,12 +1015,93 @@ impl L0Env {
                 _ => None,
             },
             ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
-                let (lo, hi) = self.eval_abs_float(inner, self_var)?;
+                let (lo, hi) = self.eval_abs_float_with_prec(inner, self_var, default_prec)?;
                 Some((-hi, -lo))
             }
             ExprKind::Binary { op, left, right } => {
-                let (l0, l1) = self.eval_abs_float(left, self_var)?;
-                let (r0, r1) = self.eval_abs_float(right, self_var)?;
+                let eff_prec = match self.expr_float_prec(expr, self_var) {
+                    Some(FloatPrec::SubF32) => FloatPrec::SubF32,
+                    Some(FloatPrec::F32) => FloatPrec::F32,
+                    Some(FloatPrec::F64) => FloatPrec::F64,
+                    Some(FloatPrec::Literal) | None => default_prec
+                        .and_then(Self::scalar_to_float_prec)
+                        .unwrap_or(FloatPrec::F64),
+                };
+                if eff_prec == FloatPrec::SubF32 {
+                    return None;
+                }
+                if eff_prec == FloatPrec::F32 {
+                    let (l0_raw, l1_raw) =
+                        self.eval_abs_float_with_prec(left, self_var, Some(ScalarKind::F32))?;
+                    let (r0_raw, r1_raw) =
+                        self.eval_abs_float_with_prec(right, self_var, Some(ScalarKind::F32))?;
+                    if l0_raw.is_nan() || l1_raw.is_nan() || r0_raw.is_nan() || r1_raw.is_nan() {
+                        return None;
+                    }
+                    let (l0, l1) = if let ExprKind::Float(x) = left.kind {
+                        let v = x as f32;
+                        (v, v)
+                    } else {
+                        (f64_to_f32_down(l0_raw), f64_to_f32_up(l1_raw))
+                    };
+                    let (r0, r1) = if let ExprKind::Float(x) = right.kind {
+                        let v = x as f32;
+                        (v, v)
+                    } else {
+                        (f64_to_f32_down(r0_raw), f64_to_f32_up(r1_raw))
+                    };
+                    let res32 = match op {
+                        BinOp::Add => {
+                            let lo = l0 + r0;
+                            let hi = l1 + r1;
+                            if lo.is_nan() || hi.is_nan() { None } else { Some((lo, hi)) }
+                        }
+                        BinOp::Sub => {
+                            let lo = l0 - r1;
+                            let hi = l1 - r0;
+                            if lo.is_nan() || hi.is_nan() { None } else { Some((lo, hi)) }
+                        }
+                        BinOp::Mul => {
+                            if l0.is_finite() && l1.is_finite() && r0.is_finite() && r1.is_finite() {
+                                let ps = [l0 * r0, l0 * r1, l1 * r0, l1 * r1];
+                                if ps.iter().any(|v| v.is_nan()) {
+                                    None
+                                } else {
+                                    let mn = ps.iter().copied().fold(f32::INFINITY, f32::min);
+                                    let mx = ps.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                    Some((mn, mx))
+                                }
+                            } else if l0 > 0.0 && r0 > 0.0 {
+                                let lo = l0 * r0;
+                                let hi = l1 * r1;
+                                if lo.is_nan() || hi.is_nan() { None } else { Some((lo, hi)) }
+                            } else {
+                                None
+                            }
+                        }
+                        BinOp::Div if r0 > 0.0 || r1 < 0.0 => {
+                            if l0.is_finite() && l1.is_finite() && r0.is_finite() && r1.is_finite() {
+                                let qs = [l0 / r0, l0 / r1, l1 / r0, l1 / r1];
+                                if qs.iter().any(|v| v.is_nan()) {
+                                    None
+                                } else {
+                                    let mn = qs.iter().copied().fold(f32::INFINITY, f32::min);
+                                    let mx = qs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                                    Some((mn, mx))
+                                }
+                            } else if l0 >= 0.0 && r0 > 0.0 && r1.is_finite() {
+                                let hi = if l1.is_finite() { l1 / r0 } else { f32::INFINITY };
+                                if hi.is_nan() { None } else { Some((0.0_f32, hi)) }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }?;
+                    return Some((res32.0 as f64, res32.1 as f64));
+                }
+                let (l0, l1) = self.eval_abs_float_with_prec(left, self_var, default_prec)?;
+                let (r0, r1) = self.eval_abs_float_with_prec(right, self_var, default_prec)?;
                 if l0.is_nan() || l1.is_nan() || r0.is_nan() || r1.is_nan() {
                     return None;
                 }
@@ -729,7 +1199,7 @@ impl L0Env {
                 let (t0, t1) = then_block
                     .tail
                     .as_deref()
-                    .and_then(|e| tb_env.eval_abs_float(e, self_var))?;
+                    .and_then(|e| tb_env.eval_abs_float_with_prec(e, self_var, default_prec))?;
                 let eb = else_branch.as_deref()?;
                 let mut ee = self.clone();
                 let neg = Expr {
@@ -738,12 +1208,14 @@ impl L0Env {
                 };
                 ee.assume_expr(&neg, self_var);
                 ee.assume_float_expr(&neg, self_var);
-                let (e0, e1) = ee.eval_abs_float(eb, self_var)?;
+                let (e0, e1) = ee.eval_abs_float_with_prec(eb, self_var, default_prec)?;
                 Some((t0.min(e0), t1.max(e1)))
             }
             ExprKind::Block(b) => {
                 let benv = self.eval_block_env(b, self_var)?;
-                b.tail.as_deref().and_then(|e| benv.eval_abs_float(e, self_var))
+                b.tail
+                    .as_deref()
+                    .and_then(|e| benv.eval_abs_float_with_prec(e, self_var, default_prec))
             }
             _ => None,
         }
@@ -885,10 +1357,26 @@ impl L0Env {
                         self.assume_expr(&nl, self_var);
                         self.assume_expr(&nr, self_var);
                     }
-                    BinOp::Lt => self.assume_cmp(BinOp::Ge, left, right, self_var),
-                    BinOp::Le => self.assume_cmp(BinOp::Gt, left, right, self_var),
-                    BinOp::Gt => self.assume_cmp(BinOp::Le, left, right, self_var),
-                    BinOp::Ge => self.assume_cmp(BinOp::Lt, left, right, self_var),
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        // IEEE-754 soundness: `!(x < y)` implies `x >= y` ONLY for integers OR when
+                        // BOTH floating-point operands are statically proved non-NaN (`is_finite`).
+                        // Otherwise `NaN < y` is false (entering `else`) yet `NaN >= y` is ALSO false!
+                        let is_float_ord = self.expr_is_float(left, self_var)
+                            || self.expr_is_float(right, self_var);
+                        if !is_float_ord
+                            || (self.eval_is_finite(left, self_var)
+                                && self.eval_is_finite(right, self_var))
+                        {
+                            let flipped = match op {
+                                BinOp::Lt => BinOp::Ge,
+                                BinOp::Le => BinOp::Gt,
+                                BinOp::Gt => BinOp::Le,
+                                BinOp::Ge => BinOp::Lt,
+                                _ => unreachable!(),
+                            };
+                            self.assume_cmp(flipped, left, right, self_var);
+                        }
+                    }
                     BinOp::Eq => self.assume_cmp(BinOp::Ne, left, right, self_var),
                     BinOp::Ne => self.assume_cmp(BinOp::Eq, left, right, self_var),
                     _ => {}
@@ -900,6 +1388,38 @@ impl L0Env {
     }
 
     fn assume_cmp(&mut self, op: BinOp, left: &Expr, right: &Expr, self_var: Option<&str>) {
+        let is_float_cmp =
+            self.expr_is_float(left, self_var) || self.expr_is_float(right, self_var);
+        if is_float_cmp {
+            // For positive float comparisons (`a < b`, `a <= b`, `a > b`, `a >= b`, `a == b`),
+            // neither operand can be `NaN` when the comparison holds, so relational ordering in
+            // `self.diffs` is sound; skip integer-only `mod`/interval/product refinements.
+            if let (Some(a), Some(b)) = (
+                expr_var_name(left, self_var),
+                expr_var_name(right, self_var),
+            ) {
+                match op {
+                    BinOp::Le => {
+                        self.diffs.insert((a, b), 0);
+                    }
+                    BinOp::Lt => {
+                        self.diffs.insert((a, b), -1);
+                    }
+                    BinOp::Ge => {
+                        self.diffs.insert((b, a), 0);
+                    }
+                    BinOp::Gt => {
+                        self.diffs.insert((b, a), -1);
+                    }
+                    BinOp::Eq => {
+                        self.diffs.insert((a.clone(), b.clone()), 0);
+                        self.diffs.insert((b, a), 0);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         // Pattern: `x % m == r` or `x % 2 != 0`
         if let ExprKind::Binary {
             op: BinOp::Mod,
@@ -1338,8 +1858,11 @@ impl L0Env {
                 AbsInt::top()
             }
             ExprKind::Block(blk) => {
+                let Some(benv) = self.eval_block_env(blk, self_var) else {
+                    return AbsInt::top();
+                };
                 if let Some(tail) = &blk.tail {
-                    self.eval_abs_int(tail, self_var)
+                    benv.eval_abs_int(tail, self_var)
                 } else {
                     AbsInt::top()
                 }
@@ -1385,7 +1908,19 @@ impl L0Env {
                             continue;
                         }
                     }
-                    let av = self.eval_abs_int(&arm.body, self_var);
+                    let mut bound = BTreeSet::new();
+                    for pat in &arm.patterns {
+                        collect_l0_pattern_bindings(pat, &mut bound);
+                    }
+                    let av = if bound.is_empty() {
+                        self.eval_abs_int(&arm.body, self_var)
+                    } else {
+                        let mut arm_env = self.clone();
+                        for b in &bound {
+                            arm_env.remove_var_and_fields(b);
+                        }
+                        arm_env.eval_abs_int(&arm.body, self_var)
+                    };
                     joined = Some(match joined {
                         Some(acc) => acc.join(av),
                         None => av,
@@ -1555,11 +2090,22 @@ impl L0Env {
         }
 
         // 2. Difference bound check (`a - b <= c`)
+        let is_float_cmp =
+            self.expr_is_float(left, self_var) || self.expr_is_float(right, self_var);
         if let (Some(a), Some(b)) = (
             expr_var_name(left, self_var),
             expr_var_name(right, self_var),
         ) {
             if a == b {
+                let may_be_nan = is_float_cmp && !self.eval_is_finite(left, self_var);
+                if may_be_nan {
+                    return match op {
+                        BinOp::Lt | BinOp::Gt => {
+                            L0Result::Disproved(format!("`{} {} {}` is always false", a, op.symbol(), b))
+                        }
+                        _ => L0Result::Unknown,
+                    };
+                }
                 return match op {
                     BinOp::Eq | BinOp::Le | BinOp::Ge => L0Result::Proved,
                     BinOp::Ne | BinOp::Lt | BinOp::Gt => {
@@ -1586,26 +2132,21 @@ impl L0Env {
 
         // 2b. 2D Row-Major Index In-Bounds Theorem:
         // If `0 <= row < h` and `0 <= col < w`, then `row * w + col < w * h` (and `< bound` whenever `bound >= w * h`)!
-        if op == BinOp::Lt && self.try_prove_2d_index_lt(left, right, self_var) {
-            return L0Result::Proved;
-        }
-        if op == BinOp::Gt && self.try_prove_2d_index_lt(right, left, self_var) {
-            return L0Result::Proved;
+        if !is_float_cmp {
+            if op == BinOp::Lt && self.try_prove_2d_index_lt(left, right, self_var) {
+                return L0Result::Proved;
+            }
+            if op == BinOp::Gt && self.try_prove_2d_index_lt(right, left, self_var) {
+                return L0Result::Proved;
+            }
         }
 
         // 2c. Float interval comparison check (`NonNegFloat` / `FiniteFloat` bounds in <0.01ms!)
-        if let (Some((l0, l1)), Some((r0, r1))) = (
-            self.eval_abs_float(left, self_var),
-            self.eval_abs_float(right, self_var),
-        ) {
-            let is_float_cmp = !matches!(&left.kind, ExprKind::Int(_))
-                || !matches!(&right.kind, ExprKind::Int(_));
-            if is_float_cmp
-                && (matches!(&left.kind, ExprKind::Float(_))
-                    || matches!(&right.kind, ExprKind::Float(_))
-                    || expr_var_name(left, self_var).is_some_and(|v| self.floats.contains_key(&v) || self.finite_floats.contains(&v))
-                    || expr_var_name(right, self_var).is_some_and(|v| self.floats.contains_key(&v) || self.finite_floats.contains(&v)))
-            {
+        if is_float_cmp {
+            if let (Some((l0, l1)), Some((r0, r1))) = (
+                self.eval_abs_float(left, self_var),
+                self.eval_abs_float(right, self_var),
+            ) {
                 match op {
                     BinOp::Ge if l0 >= r1 => return L0Result::Proved,
                     BinOp::Gt if l0 > r1 => return L0Result::Proved,
@@ -1614,6 +2155,8 @@ impl L0Env {
                     _ => {}
                 }
             }
+            // Never fall through to integer `eval_abs_int` for floating-point comparisons!
+            return L0Result::Unknown;
         }
 
         // 3. Interval check

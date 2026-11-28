@@ -3256,4 +3256,253 @@ pub fn ok_sub_f32() Float32
             rep5_ok.diagnostics
         );
     }
+
+    #[test]
+    fn round9_float32_l0_nan_rels_alias_cast_int_block_and_record_shadow_soundness() {
+        // 1. P1-1: L0 must NOT use Float64 intervals to prove Float32 arithmetic!
+        //    (a) 1e20_f32 * 1e20_f32 overflows to +Inf in Float32 (even though finite in Float64).
+        let f32_mul_ovf = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn bad_f32_mul_ovf(x Float32, y Float32) Fin
+    requires x >= 0.0 && x <= 1.0e20 && y >= 0.0 && y <= 1.0e20
+{
+    (x * y) as Float
+}
+"#;
+        let rep1a = check_program(&parse(f32_mul_ovf).unwrap());
+        assert!(
+            !rep1a.ok && rep1a.diagnostics.iter().any(|d| d.code == "E0410" || d.code == "E0411"),
+            "expected Float32 1e20 * 1e20 overflow to fail Fin check, got: {:?}",
+            rep1a.diagnostics
+        );
+
+        //    (b) 16777216.0_f32 + 1.0_f32 == 16777216.0_f32 (NOT 16777217.0 in Float64)!
+        let f32_add_round = r#"
+pub type Eq16777217 = Float where self == 16777217.0
+
+pub fn bad_f32_add_var(x Float32, y Float32) Eq16777217
+    requires x == 16777216.0 && y == 1.0
+{
+    (x + y) as Float
+}
+
+pub fn bad_f32_add_lit() Float
+    ensures result == 16777217.0
+{
+    ((16777216.0 as Float32) + (1.0 as Float32)) as Float
+}
+
+pub fn bad_f32_add_cast_ensures() Float32
+    ensures (result as Float) == 16777217.0
+{
+    (16777216.0 as Float32) + (1.0 as Float32)
+}
+"#;
+        let rep1b = check_program(&parse(f32_add_round).unwrap());
+        assert!(
+            !rep1b.ok && rep1b.diagnostics.len() >= 3,
+            "expected Float32 16777216 + 1 == 16777217 to be rejected in all 3 forms, got: {:?}",
+            rep1b.diagnostics
+        );
+
+        let f32_add_exact_ok = r#"
+pub fn ok_f32_add_lit() Float
+    ensures result == 16777216.0
+{
+    ((16777216.0 as Float32) + (1.0 as Float32)) as Float
+}
+"#;
+        let rep1b_ok = check_program(&parse(f32_add_exact_ok).unwrap());
+        assert!(
+            rep1b_ok.ok,
+            "expected ((16777216.0 as Float32) + (1.0 as Float32)) as Float == 16777216.0 to pass: {:?}",
+            rep1b_ok.diagnostics
+        );
+
+        //    Positive control: bounded Float32 arithmetic within f32 range still proves finite!
+        let f32_safe = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn ok_f32_mul(x Float32, y Float32) Fin
+    requires x >= 0.0 && x <= 1000.0 && y >= 0.0 && y <= 1000.0
+{
+    (x * y) as Float
+}
+"#;
+        let rep1_ok = check_program(&parse(f32_safe).unwrap());
+        assert!(
+            rep1_ok.ok,
+            "expected safe Float32 [0, 1000] * [0, 1000] to pass: {:?}",
+            rep1_ok.diagnostics
+        );
+
+        // 2. P1-2: In `if x < y { ... } else { need_ge(x, y) }`, `else` MUST NOT assume `x >= y`
+        //    when `x` or `y` can be `NaN`!
+        let nan_rel_bad = r#"
+pub fn need_ge(x Float, y Float) Float
+    requires x >= y
+{
+    x
+}
+
+pub fn bad_else_ge(x Float, y Float) Float {
+    if x < y {
+        y
+    } else {
+        need_ge(x, y)
+    }
+}
+"#;
+        let rep2_bad = check_program(&parse(nan_rel_bad).unwrap());
+        assert!(
+            !rep2_bad.ok && rep2_bad.diagnostics.iter().any(|d| d.code == "E0440" || d.code == "E0441"),
+            "expected unconstrained `else` of `if x < y` to reject `requires x >= y` (NaN counterexample), got: {:?}",
+            rep2_bad.diagnostics
+        );
+
+        let finite_rel_ok = r#"
+pub type Fin = Float where is_finite(self)
+
+pub fn need_ge_f(x Fin, y Fin) Float
+    requires x >= y
+{
+    x
+}
+
+pub fn ok_else_ge(x Fin, y Fin) Float {
+    if x < y {
+        y
+    } else {
+        need_ge_f(x, y)
+    }
+}
+"#;
+        let rep2_ok = check_program(&parse(finite_rel_ok).unwrap());
+        assert!(
+            rep2_ok.ok,
+            "expected finite `if x < y` else branch to prove `x >= y`: {:?}",
+            rep2_ok.diagnostics
+        );
+
+        // 3. P1-3: `is_finite(x as Scalar)` where `type Scalar = Float` MUST NOT encode as `true`!
+        let alias_is_finite_bad = r#"
+pub type Scalar = Float
+
+pub fn bad_alias_is_finite(x Float) Bool
+    ensures result == true
+{
+    is_finite(x as Scalar)
+}
+"#;
+        let rep3_bad = check_program(&parse(alias_is_finite_bad).unwrap());
+        assert!(
+            !rep3_bad.ok && rep3_bad.diagnostics.iter().any(|d| d.code == "V1004" || d.code == "V1005"),
+            "expected `is_finite(x as Scalar)` with unconstrained x to fail `ensures result == true`, got: {:?}",
+            rep3_bad.diagnostics
+        );
+
+        let alias_is_finite_ok = r#"
+pub type Scalar = Float
+pub type Fin = Float where is_finite(self)
+
+pub fn ok_alias_is_finite(x Fin) Bool
+    ensures result == true
+{
+    is_finite(x as Scalar)
+}
+"#;
+        let rep3_ok = check_program(&parse(alias_is_finite_ok).unwrap());
+        assert!(
+            rep3_ok.ok,
+            "expected `is_finite(x as Scalar)` with finite x to pass: {:?}",
+            rep3_ok.diagnostics
+        );
+
+        // 4. P1-4: Integer `Block` expressions (standalone and in `else`) MUST respect inner `let` shadowing!
+        let int_block_shadow_bad = r#"
+pub type Pos = Int where self > 0
+
+pub fn bad_int_block(x Pos, y Int) Pos {
+    let r Pos = {
+        let x = y
+        x
+    }
+    r
+}
+
+pub fn bad_int_else_block(cond Bool, x Pos, y Int) Pos {
+    if cond {
+        x
+    } else {
+        let x = y
+        x
+    }
+}
+"#;
+        let rep4_bad = check_program(&parse(int_block_shadow_bad).unwrap());
+        assert!(
+            !rep4_bad.ok && rep4_bad.diagnostics.len() >= 2,
+            "expected shadowed integer block & else-block `let x = y; x` to fail Pos refinement, got: {:?}",
+            rep4_bad.diagnostics
+        );
+
+        // 5. P1-5: Shadowing a record variable `let p = other` MUST invalidate old `p.v` facts!
+        let rec_shadow_bad = r#"
+pub type Fin = Float where is_finite(self)
+
+pub record BoxF {
+    v Float
+}
+
+pub fn bad_rec_shadow_nested(p BoxF, other BoxF) Fin
+    requires is_finite(p.v)
+{
+    if true {
+        let p = other
+        p.v
+    } else {
+        1.0
+    }
+}
+
+pub fn bad_rec_shadow_body(p BoxF, other BoxF) Fin
+    requires is_finite(p.v)
+{
+    let p = other
+    p.v
+}
+"#;
+        let rep5_bad = check_program(&parse(rec_shadow_bad).unwrap());
+        assert!(
+            !rep5_bad.ok && rep5_bad.diagnostics.len() >= 2,
+            "expected shadowed record `let p = other; p.v` to fail Fin check in both nested & body blocks, got: {:?}",
+            rep5_bad.diagnostics
+        );
+
+        let rec_shadow_ok = r#"
+pub type Fin = Float where is_finite(self)
+
+pub record BoxF {
+    v Float
+}
+
+pub fn ok_rec_shadow(p BoxF, other BoxF) Fin
+    requires is_finite(other.v)
+{
+    if true {
+        let p = other
+        p.v
+    } else {
+        1.0
+    }
+}
+"#;
+        let rep5_ok = check_program(&parse(rec_shadow_ok).unwrap());
+        assert!(
+            rep5_ok.ok,
+            "expected `let p = other; p.v` with `requires is_finite(other.v)` to pass: {:?}",
+            rep5_ok.diagnostics
+        );
+    }
 }

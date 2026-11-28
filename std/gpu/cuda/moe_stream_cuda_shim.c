@@ -24392,13 +24392,11 @@ int64_t tn_cumoe_lora_set_batch(int64_t handle, int64_t lora_ids_ptr, int64_t n_
     return 1;
 }
 
-int64_t tn_cumoe_lora_free(int64_t handle, int64_t lora_id) {
-    if (!cm_handle_usable(handle)) return 0;
-    CmModel* m = &g_cm[handle];
-    if (lora_id <= 0 || lora_id >= CM_MAX_LORAS || !m->loras[lora_id].active) return 0;
+static int64_t cm_lora_free_internal(CmModel* m, int64_t lora_id) {
+    if (!m || lora_id <= 0 || lora_id >= CM_MAX_LORAS || !m->loras[lora_id].active) return 0;
     if (m->active_lora == (int)lora_id) m->active_lora = 0;
     cm_cb_graph_clear(m);
-    g_cu.cuCtxSetCurrent(g_cu.ctx);
+    if (g_cu.ctx && g_cu.cuCtxSetCurrent) g_cu.cuCtxSetCurrent(g_cu.ctx);
     for (int L = 0; L < CM_MAX_LAYERS; L++) {
         for (int p = 0; p < 7; p++) {
             if (m->loras[lora_id].a[L][p]) { g_cu.cuMemFree(m->loras[lora_id].a[L][p]); m->loras[lora_id].a[L][p] = 0; }
@@ -24408,6 +24406,11 @@ int64_t tn_cumoe_lora_free(int64_t handle, int64_t lora_id) {
     }
     memset(&m->loras[lora_id], 0, sizeof(m->loras[lora_id]));
     return 1;
+}
+
+int64_t tn_cumoe_lora_free(int64_t handle, int64_t lora_id) {
+    if (!cm_handle_usable(handle)) return 0;
+    return cm_lora_free_internal(&g_cm[handle], lora_id);
 }
 
 int64_t tn_cumoe_lora_info(int64_t handle, int64_t lora_id, int64_t field_id) {
@@ -25097,7 +25100,8 @@ static int cm_model_release_resources(CmModel* m, int64_t handle) {
         cm_free_dptr(&ml->mla_wuk_f16); cm_free_dptr(&ml->mla_wuv_f16);
         free(m->mtp_layer); m->mtp_layer = NULL; m->has_mtp_layer = 0;
     }
-    for (int lid = 1; lid < CM_MAX_LORAS; lid++) if (m->loras[lid].active) tn_cumoe_lora_free(handle, lid);
+    for (int lid = 1; lid < CM_MAX_LORAS; lid++) if (m->loras[lid].active) cm_lora_free_internal(m, lid);
+    (void)handle;
     cm_free_dptr(&m->d_lora_tmp);
     cm_free_dptr(&m->d_argmax_batch);
     if (m->h_argmax_batch) { g_cu.cuMemFreeHost(m->h_argmax_batch); m->h_argmax_batch = NULL; }

@@ -389,11 +389,24 @@ struct RtFuncs {
 }
 
 pub struct JitProgram {
-    module: JITModule,
+    module: Option<JITModule>,
     func_ids: BTreeMap<String, FuncId>,
     pub compiled_fns: Vec<String>,
     pub derived_parsers: Vec<String>,
     _interned_strings: Vec<Box<[u8]>>,
+}
+
+impl Drop for JitProgram {
+    fn drop(&mut self) {
+        if let Some(module) = self.module.take() {
+            // SAFETY: `JitProgram` owns the Cranelift `JITModule` arena exclusively and only
+            // invokes finalized functions synchronously via `&self` (`call_0` / `call_2`), so
+            // releasing the arena on `Drop` unmaps the 64 MiB virtual memory region cleanly.
+            unsafe {
+                module.free_memory();
+            }
+        }
+    }
 }
 
 impl JitProgram {
@@ -1389,7 +1402,7 @@ impl JitProgram {
 
         module.finalize_definitions().map_err(|e| e.to_string())?;
         Ok(Self {
-            module,
+            module: Some(module),
             func_ids,
             compiled_fns,
             derived_parsers,
@@ -1403,7 +1416,11 @@ impl JitProgram {
             .func_ids
             .get(name)
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
-        let ptr = self.module.get_finalized_function(id);
+        let ptr = self
+            .module
+            .as_ref()
+            .ok_or_else(|| "JIT module already freed".to_string())?
+            .get_finalized_function(id);
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
         let res = f();
         let failed = perceus::last_assert_failed();
@@ -1419,7 +1436,11 @@ impl JitProgram {
             .func_ids
             .get(name)
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
-        let ptr = self.module.get_finalized_function(id);
+        let ptr = self
+            .module
+            .as_ref()
+            .ok_or_else(|| "JIT module already freed".to_string())?
+            .get_finalized_function(id);
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
         let res = f(a, b);
         let failed = perceus::last_assert_failed();
@@ -6418,7 +6439,7 @@ pub fn fuzz_case_{idx}() Int {{
         let mut max_addr = 0usize;
         for name in &jit.compiled_fns {
             let fid = *jit.func_ids.get(name).unwrap();
-            let addr = jit.module.get_finalized_function(fid) as usize;
+            let addr = jit.module.as_ref().unwrap().get_finalized_function(fid) as usize;
             min_addr = min_addr.min(addr);
             max_addr = max_addr.max(addr);
         }
@@ -6429,5 +6450,45 @@ pub fn fuzz_case_{idx}() Int {{
             span
         );
         assert_eq!(jit.call_0("main").unwrap(), 64);
+    }
+
+    #[test]
+    fn jit_drop_frees_arena_without_unbounded_vmem_growth() {
+        let src = "pub fn main() Int { 42 }\n";
+        let prog = tenon_syntax::parse(src).unwrap();
+        // Warm up 2 compile/run/drop cycles so allocator caches settle.
+        for _ in 0..2 {
+            let jit = JitProgram::compile(&prog).expect("warmup JIT compile");
+            assert_eq!(jit.call_0("main").unwrap(), 42);
+            drop(jit);
+        }
+        #[cfg(unix)]
+        let read_vsz_kib = || -> Option<u64> {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "vsz=", "-p", &std::process::id().to_string()])
+                .output()
+                .ok()?;
+            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+        };
+        #[cfg(unix)]
+        let vsz_before = read_vsz_kib();
+        // 16 compile/run/drop cycles would leak 16 * 64 MiB = 1024 MiB of virtual memory
+        // if `JitProgram::drop` did not call `JITModule::free_memory()`.
+        for _ in 0..16 {
+            let jit = JitProgram::compile(&prog).expect("loop JIT compile");
+            assert_eq!(jit.call_0("main").unwrap(), 42);
+            drop(jit);
+        }
+        #[cfg(unix)]
+        if let (Some(before), Some(after)) = (vsz_before, read_vsz_kib()) {
+            let delta_kib = after.saturating_sub(before);
+            assert!(
+                delta_kib < 192 * 1024,
+                "dropping 16 JitProgram instances grew virtual memory by {} KiB (before={} KiB, after={} KiB); ArenaMemoryProvider leaked!",
+                delta_kib,
+                before,
+                after
+            );
+        }
     }
 }

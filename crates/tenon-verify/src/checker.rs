@@ -673,36 +673,36 @@ impl CheckerCtx {
                 let mut float_fns: BTreeMap<String, crate::smt::SmtSort> = smt_pure_fns
                     .iter()
                     .filter_map(|(fn_name, fd)| {
-                        let fs = fd.ret_ty.as_ref().and_then(|rt| match rt {
-                            TypeExpr::Named { name: n, .. } if n == "Float32" => {
-                                Some(crate::smt::SmtSort::Float32)
-                            }
-                            TypeExpr::Named { name: n, .. }
-                                if matches!(n.as_str(), "Float" | "Float64") =>
-                            {
-                                Some(crate::smt::SmtSort::Float64)
-                            }
-                            _ => None,
-                        })?;
+                        let fs = fd
+                            .ret_ty
+                            .as_ref()
+                            .and_then(|rt| {
+                                crate::smt::type_to_smt_sort_enum_with_aliases(rt, &type_aliases).ok()
+                            })
+                            .filter(|s| s.is_float_like())?;
                         Some((fn_name.clone(), fs))
                     })
                     .collect();
-                if let Some(TypeExpr::Named { name: rn, .. }) = &f_inlined.ret_ty {
-                    if rn == "Float32" {
-                        float_fns.insert(name.clone(), crate::smt::SmtSort::Float32);
-                    } else if matches!(rn.as_str(), "Float" | "Float64") {
-                        float_fns.insert(name.clone(), crate::smt::SmtSort::Float64);
+                if let Some(rt) = &f_inlined.ret_ty {
+                    if let Ok(fs) = crate::smt::type_to_smt_sort_enum_with_aliases(rt, &type_aliases) {
+                        if fs.is_float_like() {
+                            float_fns.insert(name.clone(), fs);
+                        }
                     }
                 }
-                let mut fn_param_sorts = crate::smt::fn_param_sorts_from_map(&smt_pure_fns);
-                if let Some(ps) = crate::smt::fn_param_sorts_for_decl(&f_inlined) {
+                let mut fn_param_sorts =
+                    crate::smt::fn_param_sorts_from_map_with_aliases(&smt_pure_fns, &type_aliases);
+                if let Some(ps) =
+                    crate::smt::fn_param_sorts_for_decl_with_aliases(&f_inlined, &type_aliases)
+                {
                     fn_param_sorts.insert(name.clone(), ps);
                 }
                 if !free.is_empty()
-                    || !crate::smt::can_encode_pure_fn_with_env(
+                    || !crate::smt::can_encode_pure_fn_with_aliases(
                         &f_inlined,
                         &float_fns,
                         &fn_param_sorts,
+                        &type_aliases,
                     )
                 {
                     continue;
@@ -3724,6 +3724,22 @@ impl CheckerCtx {
         smt_premises.push((q, BTreeMap::new()));
     }
 
+    fn new_smt_query(&self) -> SmtQuery {
+        SmtQuery::new(self.smt_pure_fns.clone()).with_type_aliases(self.type_aliases.clone())
+    }
+
+    fn float_scalar_of_ty(&self, ty: &TypeExpr) -> Option<ScalarKind> {
+        let base = self.resolve_base_type(ty);
+        if let TypeExpr::Named { name, .. } = base {
+            if let Some(sk) = ScalarKind::from_name(&name) {
+                if sk.is_float() {
+                    return Some(sk);
+                }
+            }
+        }
+        None
+    }
+
     fn assume_type_facts(
         &mut self,
         var_name: &str,
@@ -3772,6 +3788,7 @@ impl CheckerCtx {
                     }
                 } else if sk.is_float() {
                     if var_name != "_" {
+                        env.float_precisions.insert(var_name.to_string(), sk);
                         let fsort = if sk == ScalarKind::F32 {
                             crate::smt::SmtSort::Float32
                         } else {
@@ -3965,6 +3982,115 @@ impl CheckerCtx {
                         continue;
                     }
 
+                    let was_shadowed = var_types.contains_key(name);
+                    let old_var_ty = var_types.get(name).cloned();
+                    let target_fscalar = self.float_scalar_of_ty(&effective_ty);
+                    // Evaluate RHS abstract facts BEFORE clearing shadowed outer `name` / `name.*`!
+                    let pre_abs = env.eval_abs_int(value, None);
+                    let pre_float_iv = env.eval_abs_float_with_prec(value, None, target_fscalar);
+                    let pre_is_finite = env.eval_is_finite_with_prec(value, None, target_fscalar);
+                    let mut val_refs = BTreeSet::new();
+                    collect_expr_var_refs(value, &BTreeMap::new(), &mut val_refs);
+                    let value_mentions_name = val_refs.contains(name);
+
+                    // Snapshot record-literal / copied-record field facts BEFORE clearing shadowed `name.*`.
+                    let pre_reclit_fields: Option<Vec<(String, TypeExpr, AbsInt, Option<(f64, f64)>, bool, Option<ScalarKind>, Option<(String, AbsInt, Vec<(String, String)>)>, Expr)>> =
+                        if let ExprKind::RecordLit { name: rname, fields, .. } = &value.kind {
+                            let rec_decl = self.records.get(rname).cloned();
+                            let mut snap = Vec::with_capacity(fields.len());
+                            for (fname, fexpr) in fields {
+                                let fty = rec_decl
+                                    .as_ref()
+                                    .and_then(|r| r.fields.iter().find(|f| f.name == *fname))
+                                    .map(|f| f.ty.clone())
+                                    .unwrap_or_else(|| self.infer_expr_type(fexpr, var_types));
+                                let fsk = self.float_scalar_of_ty(&fty);
+                                let fabs = env.eval_abs_int(fexpr, None);
+                                let fiv = env.eval_abs_float_with_prec(fexpr, None, fsk);
+                                let ffin = env.eval_is_finite_with_prec(fexpr, None, fsk);
+                                let fp_info = expr_simple_path(fexpr).map(|fp| {
+                                    let src_lk = format!("__len__{}", fp.replace('.', "__"));
+                                    let labs = env.get_int(&src_lk);
+                                    let prods = env.product_lbs.get(&src_lk).cloned().unwrap_or_default();
+                                    (fp, labs, prods)
+                                });
+                                snap.push((fname.clone(), fty, fabs, fiv, ffin, fsk, fp_info, fexpr.clone()));
+                            }
+                            Some(snap)
+                        } else {
+                            None
+                        };
+                    let pre_ident_rec_fields: Option<(String, Vec<(String, TypeExpr, AbsInt, Option<(f64, f64)>, bool, Option<ScalarKind>)>)> =
+                        if let ExprKind::Ident(src) = &value.kind {
+                            if let TypeExpr::Named { name: rname, .. } = self.resolve_base_type(&effective_ty) {
+                                self.records.get(&rname).map(|rec| {
+                                    let fs = rec
+                                        .fields
+                                        .iter()
+                                        .map(|f| {
+                                            let src_k = format!("{}.{}", src, f.name);
+                                            let fabs = env.get_int(&src_k);
+                                            let fiv = env.floats.get(&src_k).copied();
+                                            let ffin = env.finite_floats.contains(&src_k);
+                                            let fsk = self.float_scalar_of_ty(&f.ty);
+                                            (f.name.clone(), f.ty.clone(), fabs, fiv, ffin, fsk)
+                                        })
+                                        .collect();
+                                    (src.clone(), fs)
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let pre_list_filled_n: Option<AbsInt> = match &value.kind {
+                        ExprKind::Call { callee, args }
+                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
+                                && args.len() == 2 =>
+                        {
+                            Some(env.eval_abs_int(&args[0].value, None))
+                        }
+                        _ => None,
+                    };
+
+                    // When `let name = ...` shadows an existing binding in scope, wipe ALL old
+                    // L0 facts (including dotted record fields `name.*`!) and stale SMT premises!
+                    let mut rhs_for_smt = value.clone();
+                    let mut allow_smt_bind_eq = true;
+                    if was_shadowed {
+                        env.remove_var_and_fields(name);
+                        let is_scalar_self_shadow = value_mentions_name
+                            && self.expr_smt_encodable(value)
+                            && old_var_ty.as_ref().is_some_and(|t| {
+                                self.is_int_ty(t) || self.is_float_ty(t) || self.is_bool_ty(t)
+                            });
+                        if is_scalar_self_shadow {
+                            let prev_name = format!("__ssa_{}_{}", name, self.ssa_counter);
+                            self.ssa_counter += 1;
+                            if let Some(ot) = &old_var_ty {
+                                if let Some(fsort) = self.float_sort_of_ty(ot) {
+                                    self.cur_float_sorts.insert(prev_name.clone(), fsort);
+                                } else if self.is_bool_ty(ot) {
+                                    self.cur_bool_vars.insert(prev_name.clone());
+                                } else {
+                                    smt_int_vars.insert(prev_name.clone());
+                                }
+                            }
+                            rename_ident_in_expr(&mut rhs_for_smt, name, &prev_name);
+                            rename_ident_in_premises(smt_premises, name, &prev_name);
+                        } else {
+                            smt_premises.retain(|(p, s)| {
+                                let mut pvars = BTreeSet::new();
+                                collect_expr_var_refs(p, s, &mut pvars);
+                                !pvars.contains(name)
+                            });
+                            if value_mentions_name {
+                                allow_smt_bind_eq = false;
+                            }
+                        }
+                    }
+
                     var_types.insert(name.clone(), effective_ty.clone());
                     if *is_mut {
                         mutable_vars.insert(name.clone());
@@ -3974,41 +4100,37 @@ impl CheckerCtx {
                     self.assume_type_facts(name, &effective_ty, env, smt_int_vars, smt_premises);
 
                     // Propagate concrete RecordLit fields or copied Ident record fields into `env` & `smt_premises`!
-                    match &value.kind {
-                        ExprKind::RecordLit { name: rname, fields, .. } => {
-                            let rec_decl = self.records.get(rname).cloned();
-                            for (fname, fexpr) in fields {
-                                let fkey = format!("{}.{}", name, fname);
-                                let fty = rec_decl
-                                    .as_ref()
-                                    .and_then(|r| r.fields.iter().find(|f| f.name == *fname))
-                                    .map(|f| f.ty.clone())
-                                    .unwrap_or_else(|| self.infer_expr_type(fexpr, var_types));
-                                let fabs = env.eval_abs_int(fexpr, None);
-                                env.set_int(fkey.clone(), fabs);
-                                if let Some(fsort) = self.float_sort_of_ty(&fty) {
-                                    self.cur_float_sorts.insert(fkey.clone(), fsort);
-                                    if let Some((lo, hi)) = env.eval_abs_float(fexpr, None) {
-                                        env.set_float(fkey.clone(), lo, hi);
-                                    }
-                                } else if self.is_bool_ty(&fty) {
-                                    self.cur_bool_vars.insert(fkey.clone());
-                                } else if self.is_int_ty(&fty) {
-                                    smt_int_vars.insert(fkey.clone());
+                    if let Some(fields_snap) = pre_reclit_fields {
+                        for (fname, fty, fabs, fiv, ffin, fsk, fp_info, fexpr) in fields_snap {
+                            let fkey = format!("{}.{}", name, fname);
+                            env.set_int(fkey.clone(), fabs);
+                            if let Some(fsort) = self.float_sort_of_ty(&fty) {
+                                self.cur_float_sorts.insert(fkey.clone(), fsort);
+                                if let Some(sk) = fsk {
+                                    env.float_precisions.insert(fkey.clone(), sk);
                                 }
-                                if let Some(fp) = expr_simple_path(fexpr) {
+                                if let Some((lo, hi)) = fiv {
+                                    env.set_float(fkey.clone(), lo, hi);
+                                }
+                                if ffin {
+                                    env.finite_floats.insert(fkey.clone());
+                                }
+                            } else if self.is_bool_ty(&fty) {
+                                self.cur_bool_vars.insert(fkey.clone());
+                            } else if self.is_int_ty(&fty) {
+                                smt_int_vars.insert(fkey.clone());
+                            }
+                            if let Some((fp, labs, prods)) = fp_info {
+                                if !was_shadowed || !fp.starts_with(&format!("{}.", name)) && fp != *name {
                                     env.diffs.insert((fkey.clone(), fp.clone()), 0);
                                     env.diffs.insert((fp.clone(), fkey.clone()), 0);
                                     let dst_lk = format!("__len__{}__{}", name, fname);
                                     let src_lk = format!("__len__{}", fp.replace('.', "__"));
-                                    let labs = env.get_int(&src_lk);
                                     env.set_int(dst_lk.clone(), labs);
                                     env.diffs.insert((dst_lk.clone(), src_lk.clone()), 0);
                                     env.diffs.insert((src_lk.clone(), dst_lk.clone()), 0);
-                                    if let Some(prods) = env.product_lbs.get(&src_lk).cloned() {
-                                        for (a, b) in prods {
-                                            env.record_product_lb(dst_lk.clone(), a, b);
-                                        }
+                                    for (a, b) in prods {
+                                        env.record_product_lb(dst_lk.clone(), a, b);
                                     }
                                     smt_int_vars.insert(dst_lk.clone());
                                     smt_premises.push((
@@ -4022,110 +4144,118 @@ impl CheckerCtx {
                                         },
                                         BTreeMap::new(),
                                     ));
-                                } else if let ExprKind::List(elems) = &fexpr.kind {
-                                    let dst_lk = format!("__len__{}__{}", name, fname);
-                                    let n = elems.len() as i64;
-                                    env.set_int(dst_lk.clone(), AbsInt::exact(n as i128));
-                                    smt_int_vars.insert(dst_lk.clone());
-                                    smt_premises.push((
-                                        Expr {
-                                            kind: ExprKind::Binary {
-                                                op: BinOp::Eq,
-                                                left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: fexpr.span }),
-                                                right: Box::new(Expr { kind: ExprKind::Int(n), span: fexpr.span }),
-                                            },
-                                            span: fexpr.span,
+                                }
+                            } else if let ExprKind::List(elems) = &fexpr.kind {
+                                let dst_lk = format!("__len__{}__{}", name, fname);
+                                let n = elems.len() as i64;
+                                env.set_int(dst_lk.clone(), AbsInt::exact(n as i128));
+                                smt_int_vars.insert(dst_lk.clone());
+                                smt_premises.push((
+                                    Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Eq,
+                                            left: Box::new(Expr { kind: ExprKind::Ident(dst_lk), span: fexpr.span }),
+                                            right: Box::new(Expr { kind: ExprKind::Int(n), span: fexpr.span }),
                                         },
-                                        BTreeMap::new(),
-                                    ));
+                                        span: fexpr.span,
+                                    },
+                                    BTreeMap::new(),
+                                ));
+                            }
+                            if allow_smt_bind_eq
+                                && (self.is_int_ty(&fty) || self.is_float_ty(&fty) || self.is_bool_ty(&fty))
+                                && self.expr_smt_encodable(&fexpr)
+                            {
+                                smt_premises.push((
+                                    Self::make_bind_eq(fkey, fexpr.clone(), fexpr.span),
+                                    BTreeMap::new(),
+                                ));
+                            }
+                        }
+                    } else if let Some((src, fields_snap)) = pre_ident_rec_fields {
+                        for (fname, fty, fabs, fiv, ffin, fsk) in fields_snap {
+                            let src_k = format!("{}.{}", src, fname);
+                            let dst_k = format!("{}.{}", name, fname);
+                            env.set_int(dst_k.clone(), fabs);
+                            if let Some(fsort) = self.float_sort_of_ty(&fty) {
+                                self.cur_float_sorts.insert(dst_k.clone(), fsort);
+                                if let Some(sk) = fsk {
+                                    env.float_precisions.insert(dst_k.clone(), sk);
                                 }
-                                if (self.is_int_ty(&fty) || self.is_float_ty(&fty) || self.is_bool_ty(&fty))
-                                    && self.expr_smt_encodable(fexpr)
-                                {
+                                if let Some((lo, hi)) = fiv {
+                                    env.set_float(dst_k.clone(), lo, hi);
+                                }
+                                if ffin {
+                                    env.finite_floats.insert(dst_k.clone());
+                                }
+                                if src != *name {
                                     smt_premises.push((
-                                        Self::make_bind_eq(fkey, fexpr.clone(), fexpr.span),
+                                        Self::make_bind_eq(
+                                            dst_k,
+                                            Expr { kind: ExprKind::Ident(src_k), span: *span },
+                                            *span,
+                                        ),
+                                        BTreeMap::new(),
+                                    ));
+                                }
+                            } else if self.is_bool_ty(&fty) {
+                                self.cur_bool_vars.insert(dst_k.clone());
+                                if src != *name {
+                                    smt_premises.push((
+                                        Self::make_bind_eq(
+                                            dst_k,
+                                            Expr { kind: ExprKind::Ident(src_k), span: *span },
+                                            *span,
+                                        ),
+                                        BTreeMap::new(),
+                                    ));
+                                }
+                            } else if self.is_int_ty(&fty) {
+                                smt_int_vars.insert(dst_k.clone());
+                                if src != *name {
+                                    smt_premises.push((
+                                        Self::make_bind_eq(
+                                            dst_k,
+                                            Expr { kind: ExprKind::Ident(src_k), span: *span },
+                                            *span,
+                                        ),
                                         BTreeMap::new(),
                                     ));
                                 }
                             }
                         }
-                        ExprKind::Ident(src) => {
-                            if let TypeExpr::Named { name: rname, .. } = self.resolve_base_type(&effective_ty) {
-                                if let Some(rec) = self.records.get(&rname).cloned() {
-                                    for f in &rec.fields {
-                                        let src_k = format!("{}.{}", src, f.name);
-                                        let dst_k = format!("{}.{}", name, f.name);
-                                        let fabs = env.get_int(&src_k);
-                                        env.set_int(dst_k.clone(), fabs);
-                                        if let Some(fsort) = self.float_sort_of_ty(&f.ty) {
-                                            self.cur_float_sorts.insert(dst_k.clone(), fsort);
-                                            if let Some((lo, hi)) = env.floats.get(&src_k).copied() {
-                                                env.set_float(dst_k.clone(), lo, hi);
-                                            }
-                                            smt_premises.push((
-                                                Self::make_bind_eq(
-                                                    dst_k,
-                                                    Expr { kind: ExprKind::Ident(src_k), span: *span },
-                                                    *span,
-                                                ),
-                                                BTreeMap::new(),
-                                            ));
-                                        } else if self.is_bool_ty(&f.ty) {
-                                            self.cur_bool_vars.insert(dst_k.clone());
-                                            smt_premises.push((
-                                                Self::make_bind_eq(
-                                                    dst_k,
-                                                    Expr { kind: ExprKind::Ident(src_k), span: *span },
-                                                    *span,
-                                                ),
-                                                BTreeMap::new(),
-                                            ));
-                                        } else if self.is_int_ty(&f.ty) {
-                                            smt_int_vars.insert(dst_k.clone());
-                                            smt_premises.push((
-                                                Self::make_bind_eq(
-                                                    dst_k,
-                                                    Expr { kind: ExprKind::Ident(src_k), span: *span },
-                                                    *span,
-                                                ),
-                                                BTreeMap::new(),
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
                     }
 
-                    let abs = env.eval_abs_int(value, None);
-                    // Preserve refined type facts when `eval_abs_int` returns Top!
+                    // Preserve newly assumed refined type facts when `pre_abs` returns Top!
                     let existing = env.get_int(name);
                     let refined = AbsInt {
-                        interval: existing.interval.intersect(abs.interval),
-                        cong: existing.cong.meet(abs.cong),
-                        non_zero: existing.non_zero || abs.non_zero,
+                        interval: existing.interval.intersect(pre_abs.interval),
+                        cong: existing.cong.meet(pre_abs.cong),
+                        non_zero: existing.non_zero || pre_abs.non_zero,
                     };
                     env.set_int(name.clone(), refined);
                     if let Some(fsort) = self.float_sort_of_ty(&effective_ty) {
                         self.cur_float_sorts.insert(name.clone(), fsort);
-                        if let Some((lo, hi)) = env.eval_abs_float(value, None) {
+                        if let Some(sk) = target_fscalar {
+                            env.float_precisions.insert(name.clone(), sk);
+                        }
+                        if let Some((lo, hi)) = pre_float_iv {
                             env.set_float(name.clone(), lo, hi);
                         }
-                        if env.eval_is_finite(value, None) {
+                        if pre_is_finite {
                             env.finite_floats.insert(name.clone());
                         }
-                        if self.expr_smt_encodable(value) {
+                        if allow_smt_bind_eq && self.expr_smt_encodable(&rhs_for_smt) {
                             smt_premises.push((
-                                Self::make_bind_eq(name.clone(), value.clone(), *span),
+                                Self::make_bind_eq(name.clone(), rhs_for_smt.clone(), *span),
                                 BTreeMap::new(),
                             ));
                         }
                     } else if self.is_bool_ty(&effective_ty) {
                         self.cur_bool_vars.insert(name.clone());
-                        if self.expr_smt_encodable(value) {
+                        if allow_smt_bind_eq && self.expr_smt_encodable(&rhs_for_smt) {
                             smt_premises.push((
-                                Self::make_bind_eq(name.clone(), value.clone(), *span),
+                                Self::make_bind_eq(name.clone(), rhs_for_smt.clone(), *span),
                                 BTreeMap::new(),
                             ));
                         }
@@ -4154,7 +4284,7 @@ impl CheckerCtx {
                                 && args.len() == 2 =>
                         {
                             let lk = format!("__len__{}", name);
-                            let n_abs = env.eval_abs_int(&args[0].value, None);
+                            let n_abs = pre_list_filled_n.unwrap_or_else(AbsInt::top);
                             let non_neg_iv = Interval {
                                 min: n_abs.interval.min.max(0),
                                 max: n_abs.interval.max.max(0),
@@ -4776,15 +4906,12 @@ impl CheckerCtx {
 
                     // 2. Soundly widen variables mutated inside the loop before checking cond & body!
                     for mv in &mutated {
-                        env.ints.remove(mv);
-                        let lk = format!("__len__{}", mv);
-                        env.ints.remove(&lk);
-                        env.bools.remove(mv);
-                        env.floats.remove(mv);
-                        env.finite_floats.remove(mv);
-                        env.nonzero_floats.remove(mv);
-                        env.diffs.retain(|(a, b), _| a != mv && b != mv && a != &lk && b != &lk);
-                        smt_premises.retain(|(p, _)| !expr_mentions_ident(p, mv) && !expr_mentions_ident(p, &lk));
+                        env.remove_var_and_fields(mv);
+                        smt_premises.retain(|(p, s)| {
+                            let mut pvars = BTreeSet::new();
+                            collect_expr_var_refs(p, s, &mut pvars);
+                            !pvars.contains(mv)
+                        });
                         if let Some(mty) = var_types.get(mv).cloned() {
                             self.assume_type_facts(mv, &mty, env, smt_int_vars, smt_premises);
                         }
@@ -5541,7 +5668,7 @@ impl CheckerCtx {
                         });
                     }
                     L0Result::Unknown => {
-                        let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                        let mut q = self.new_smt_query();
                         for v in smt_int_vars {
                             q.declare_int(v.clone());
                         }
@@ -5606,7 +5733,7 @@ impl CheckerCtx {
         }
 
         for wc in &rec.where_clauses {
-            let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+            let mut q = self.new_smt_query();
             for v in smt_int_vars {
                 q.declare_int(v.clone());
             }
@@ -7797,6 +7924,9 @@ impl CheckerCtx {
         let self_var_name = if let Some(se) = self_val_expr {
             let abs = env.eval_abs_int(se, None);
             check_env.set_int("__val", abs);
+            if let Some(sk) = env.expr_float_scalar(se, None) {
+                check_env.float_precisions.insert("__val".into(), sk);
+            }
             if let Some((lo, hi)) = env.eval_abs_float(se, None) {
                 check_env.floats.insert("__val".into(), (lo, hi));
             }
@@ -7826,17 +7956,18 @@ impl CheckerCtx {
                 });
             }
             L0Result::Unknown => {
-                let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                let mut q = self.new_smt_query();
                 self.declare_query_vars(&mut q, smt_int_vars);
                 let mut subst = BTreeMap::new();
                 if let Some(se) = self_val_expr {
                     let fvars = q.float_var_sorts();
                     let ffns = q.float_fn_sorts();
-                    match crate::smt::expr_float_sort(
+                    match crate::smt::expr_float_sort_with_aliases(
                         se,
                         &BTreeMap::new(),
                         &fvars,
                         &ffns,
+                        &self.type_aliases,
                         Some(crate::smt::SmtSort::Float64),
                     ) {
                         Some(crate::smt::SmtSort::Float32) => q.declare_f32("__val"),
@@ -7993,7 +8124,7 @@ impl CheckerCtx {
                         });
                     }
                     L0Result::Unknown => {
-                        let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                        let mut q = self.new_smt_query();
                         for v in &local_vars {
                             q.declare_int(v.clone());
                         }
@@ -8079,7 +8210,7 @@ impl CheckerCtx {
                     });
                 }
                 L0Result::Unknown => {
-                    let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                    let mut q = self.new_smt_query();
                     for v in &local_vars {
                         q.declare_int(v.clone());
                     }
@@ -9041,8 +9172,7 @@ impl CheckerCtx {
                             .collect();
                         let mut inner_env = env.clone();
                         for s in &shadowed {
-                            inner_env.floats.remove(s);
-                            inner_env.finite_floats.remove(s);
+                            inner_env.remove_var_and_fields(s);
                         }
                         let inner_prems: Vec<(Expr, BTreeMap<String, String>)> = if shadowed.is_empty() {
                             smt_premises.to_vec()
@@ -9086,8 +9216,7 @@ impl CheckerCtx {
                         }
                         let mut arm_env = env.clone();
                         for b in &bound {
-                            arm_env.floats.remove(b);
-                            arm_env.finite_floats.remove(b);
+                            arm_env.remove_var_and_fields(b);
                         }
                         let arm_prems: Vec<(Expr, BTreeMap<String, String>)> = if bound.is_empty() {
                             smt_premises.to_vec()
@@ -9119,7 +9248,11 @@ impl CheckerCtx {
                     self.proofs.truncate(proofs_before);
                 }
             }
-            if let Some(fval) = eval_const_float(expr, &self.consts) {
+            let val_fscalar = self.float_scalar_of_ty(ty);
+            let val_fsort = self
+                .float_sort_of_ty(ty)
+                .unwrap_or(crate::smt::SmtSort::Float64);
+            if let Some(fval) = eval_const_float_for_scalar(expr, &self.consts, val_fscalar) {
                 match check_float_refinement_l0(pred, fval) {
                     Some(true) => {
                         self.proofs.push(ProofRecord {
@@ -9145,8 +9278,8 @@ impl CheckerCtx {
                     None => {}
                 }
             }
-            // Strip `is_finite(self)` conjuncts when L0 already proves `expr` is finite (so Z3 `Real` proves `self > 0.0` etc. cleanly!)
-            let expr_is_finite = env.eval_is_finite(expr, None);
+            // Strip `is_finite(self)` conjuncts when L0 already proves `expr` is finite (in its actual precision!).
+            let expr_is_finite = env.eval_is_finite_with_prec(expr, None, val_fscalar);
             let stripped_pred_owned: Option<Expr> = if expr_is_finite {
                 strip_is_finite_conjuncts(pred)
             } else {
@@ -9159,10 +9292,13 @@ impl CheckerCtx {
             // L0 symbolic finiteness & predicate check (handles `is_finite(self)` / `FiniteFloat`!)
             {
                 let mut fenv = env.clone();
+                if let Some(sk) = val_fscalar {
+                    fenv.float_precisions.insert("__val".into(), sk);
+                }
                 if expr_is_finite {
                     fenv.finite_floats.insert("__val".into());
                 }
-                if let Some((lo, hi)) = env.eval_abs_float(expr, None) {
+                if let Some((lo, hi)) = env.eval_abs_float_with_prec(expr, None, val_fscalar) {
                     fenv.floats.insert("__val".into(), (lo, hi));
                 }
                 if fenv.check_predicate(effective_pred, Some("__val")) == L0Result::Proved {
@@ -9174,12 +9310,10 @@ impl CheckerCtx {
                     return;
                 }
             }
-            // L0 symbolic float interval check (strictly sound for convex predicates & finite `Float64` intervals!)
-            let val_fsort = self
-                .float_sort_of_ty(ty)
-                .unwrap_or(crate::smt::SmtSort::Float64);
-            if val_fsort == crate::smt::SmtSort::Float64 {
-                if let Some((lo, hi)) = env.eval_abs_float(expr, None) {
+            // L0 symbolic float interval check (strictly sound for convex predicates & finite intervals
+            // computed in the expression's ACTUAL precision — `Float64` or `Float32`!)
+            if matches!(val_fscalar, Some(ScalarKind::F64 | ScalarKind::F32)) {
+                if let Some((lo, hi)) = env.eval_abs_float_with_prec(expr, None, val_fscalar) {
                     if lo.is_finite()
                         && hi.is_finite()
                         && lo <= hi
@@ -9207,7 +9341,7 @@ impl CheckerCtx {
                 collect_expr_var_refs(pred, &subst, &mut needed_vars);
 
                 let run_float_smt = |prems: &[(Expr, BTreeMap<String, String>)]| -> Result<SmtOutcome, String> {
-                    let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                    let mut q = self.new_smt_query();
                     self.declare_query_vars(&mut q, smt_int_vars);
                     match val_fsort {
                         crate::smt::SmtSort::Float32 => q.declare_f32("__val"),
@@ -9404,7 +9538,7 @@ impl CheckerCtx {
                     return;
                 }
                 L0Result::Unknown => {
-                    let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                    let mut q = self.new_smt_query();
                     self.declare_query_vars(&mut q, smt_int_vars);
                     for v in &extra_smt_vars {
                         if v != "_"
@@ -9492,7 +9626,7 @@ impl CheckerCtx {
                 });
             }
             L0Result::Unknown => {
-                let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+                let mut q = self.new_smt_query();
                 self.declare_query_vars(&mut q, smt_int_vars);
                 q.declare_int("__val");
                 for (p, s) in smt_premises {
@@ -9603,7 +9737,7 @@ impl CheckerCtx {
             L0Result::Unknown => {}
         }
 
-        let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+        let mut q = self.new_smt_query();
         self.declare_query_vars(&mut q, smt_int_vars);
         let ret_fp_sort = f.ret_ty.as_ref().and_then(|rt| self.float_sort_of_ty(rt));
         if let Some(fsort) = ret_fp_sort {
@@ -9814,7 +9948,7 @@ impl CheckerCtx {
         if !self.expr_smt_encodable(index) {
             return None;
         }
-        let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+        let mut q = self.new_smt_query();
         for v in smt_int_vars {
             if v != "_"
                 && !self.cur_float_sorts.contains_key(v)
@@ -9933,7 +10067,7 @@ impl CheckerCtx {
             L0Result::Unknown => {}
         }
         // 2. L1 Z3 subsumption: `P_src(__src) => P_dst(__src)`
-        let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+        let mut q = self.new_smt_query();
         for v in &smt_int_vars {
             if !tmp_reals.contains(v) {
                 q.declare_int(v.clone());
@@ -10012,6 +10146,7 @@ impl CheckerCtx {
                         }
                     }
                 } else if sk.is_float() {
+                    env.float_precisions.insert(var_name.to_string(), sk);
                     real_vars.insert(var_name.to_string());
                 }
             } else if let Some(alias) = self.type_aliases.get(name) {
@@ -10048,8 +10183,18 @@ impl CheckerCtx {
         let mut check_env = env.clone();
         let abs = env.eval_abs_int(inner, None);
         check_env.set_int("__cast_v", abs);
-        if let Some((lo, hi)) = env.eval_abs_float(inner, None) {
-            check_env.set_float("__cast_v", lo, hi);
+        let dst_fsk = self.float_scalar_of_ty(dst_ty);
+        if let Some(sk) = dst_fsk {
+            check_env.float_precisions.insert("__cast_v".into(), sk);
+        }
+        if let Some((lo, hi)) = env.eval_abs_float_with_prec(inner, None, dst_fsk) {
+            if dst_fsk == Some(ScalarKind::F32) {
+                let lo32 = (lo as f32) as f64;
+                let hi32 = (hi as f32) as f64;
+                check_env.set_float("__cast_v", lo32, hi32);
+            } else if dst_fsk == Some(ScalarKind::F64) {
+                check_env.set_float("__cast_v", lo, hi);
+            }
         }
         match check_env.check_predicate(&pred, Some("__cast_v")) {
             L0Result::Proved => return CastVerdict::Infallible,
@@ -10059,7 +10204,7 @@ impl CheckerCtx {
         if !self.expr_smt_encodable(inner) {
             return CastVerdict::Fallible;
         }
-        let mut q = SmtQuery::new(self.smt_pure_fns.clone());
+        let mut q = self.new_smt_query();
         self.declare_query_vars(&mut q, smt_int_vars);
         if let Some(fsort) = self.float_sort_of_ty(dst_ty) {
             match fsort {
@@ -10903,21 +11048,55 @@ fn eval_const_float(
     expr: &Expr,
     consts: &BTreeMap<String, (ConstDecl, Option<i64>, Option<f64>)>,
 ) -> Option<f64> {
-    match &expr.kind {
-        ExprKind::Float(f) => Some(*f),
-        ExprKind::Ident(s) => consts.get(s).and_then(|(_, _, fv)| *fv),
-        ExprKind::Unary { op: UnOp::Neg, expr: inner } => eval_const_float(inner, consts).map(|v| -v),
-        ExprKind::Binary { op, left, right } => {
-            let l = eval_const_float(left, consts)?;
-            let r = eval_const_float(right, consts)?;
-            match op {
-                BinOp::Add => Some(l + r),
-                BinOp::Sub => Some(l - r),
-                BinOp::Mul => Some(l * r),
-                BinOp::Div => Some(l / r),
-                _ => None,
+    eval_const_float_for_scalar(expr, consts, Some(ScalarKind::F64))
+}
+
+fn eval_const_float_for_scalar(
+    expr: &Expr,
+    consts: &BTreeMap<String, (ConstDecl, Option<i64>, Option<f64>)>,
+    scalar: Option<ScalarKind>,
+) -> Option<f64> {
+    match scalar {
+        Some(ScalarKind::F64) | None => match &expr.kind {
+            ExprKind::Float(f) => Some(*f),
+            ExprKind::Ident(s) => consts.get(s).and_then(|(_, _, fv)| *fv),
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
+                eval_const_float_for_scalar(inner, consts, Some(ScalarKind::F64)).map(|v| -v)
             }
-        }
+            ExprKind::Binary { op, left, right } => {
+                let l = eval_const_float_for_scalar(left, consts, Some(ScalarKind::F64))?;
+                let r = eval_const_float_for_scalar(right, consts, Some(ScalarKind::F64))?;
+                match op {
+                    BinOp::Add => Some(l + r),
+                    BinOp::Sub => Some(l - r),
+                    BinOp::Mul => Some(l * r),
+                    BinOp::Div => Some(l / r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        Some(ScalarKind::F32) => match &expr.kind {
+            ExprKind::Float(f) => Some((*f as f32) as f64),
+            ExprKind::Ident(s) => consts.get(s).and_then(|(_, _, fv)| fv.map(|v| (v as f32) as f64)),
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
+                eval_const_float_for_scalar(inner, consts, Some(ScalarKind::F32)).map(|v| (-(v as f32)) as f64)
+            }
+            ExprKind::Binary { op, left, right } => {
+                let l = eval_const_float_for_scalar(left, consts, Some(ScalarKind::F32))? as f32;
+                let r = eval_const_float_for_scalar(right, consts, Some(ScalarKind::F32))? as f32;
+                let res = match op {
+                    BinOp::Add => l + r,
+                    BinOp::Sub => l - r,
+                    BinOp::Mul => l * r,
+                    BinOp::Div => l / r,
+                    _ => return None,
+                };
+                Some(res as f64)
+            }
+            _ => None,
+        },
+        // `Float16` / `BFloat16`: never fabricate an `f64` constant result!
         _ => None,
     }
 }
@@ -11041,6 +11220,21 @@ fn check_float_interval_l0(pred: &Expr, lo: f64, hi: f64) -> Option<bool> {
     }
 }
 
+fn insert_var_and_root(v: &str, out: &mut BTreeSet<String>) {
+    out.insert(v.to_string());
+    if let Some((root, _)) = v.split_once('.') {
+        out.insert(root.to_string());
+    }
+    for pfx in ["__len__", "__arr__", "__set__"] {
+        if let Some(rest) = v.strip_prefix(pfx) {
+            out.insert(rest.to_string());
+            if let Some((root, _)) = rest.split_once("__") {
+                out.insert(root.to_string());
+            }
+        }
+    }
+}
+
 fn collect_expr_var_refs(
     expr: &Expr,
     subst: &BTreeMap<String, String>,
@@ -11049,16 +11243,16 @@ fn collect_expr_var_refs(
     match &expr.kind {
         ExprKind::Ident(s) => {
             if let Some(rep) = subst.get(s) {
-                out.insert(rep.clone());
+                insert_var_and_root(rep, out);
             } else {
-                out.insert(s.clone());
+                insert_var_and_root(s, out);
             }
         }
         ExprKind::Field { target, field } => {
             if let ExprKind::Ident(b) = &target.kind {
                 let base = subst.get(b).map(|s| s.as_str()).unwrap_or(b.as_str());
-                out.insert(format!("{}.{}", base, field));
-                out.insert(base.to_string());
+                insert_var_and_root(&format!("{}.{}", base, field), out);
+                insert_var_and_root(base, out);
             } else {
                 collect_expr_var_refs(target, subst, out);
             }

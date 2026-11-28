@@ -186,7 +186,7 @@ fn disk_cache_path() -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v3.json"))
+    Some(cwd.join(".tenon-cache").join("vc_cache_v4.json"))
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
@@ -214,7 +214,7 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
         return;
     }
     if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v3.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!("vc_cache_v4.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -252,6 +252,7 @@ pub fn solve_batch_parallel(queries: &[SmtQuery]) -> Vec<SmtOutcome> {
 
 pub struct SmtQuery {
     pub pure_fns: BTreeMap<String, FnDecl>,
+    pub type_aliases: BTreeMap<String, TypeAliasDecl>,
     pub vars: BTreeMap<String, SmtSort>,
     pub premises: Vec<String>,
     pub goal: String,
@@ -299,11 +300,17 @@ impl SmtQuery {
     pub fn new(pure_fns: BTreeMap<String, FnDecl>) -> Self {
         Self {
             pure_fns,
+            type_aliases: BTreeMap::new(),
             vars: BTreeMap::new(),
             premises: Vec::new(),
             goal: "true".into(),
             rlimit: 500_000,
         }
+    }
+
+    pub fn with_type_aliases(mut self, type_aliases: BTreeMap<String, TypeAliasDecl>) -> Self {
+        self.type_aliases = type_aliases;
+        self
     }
 
     pub fn declare_int(&mut self, name: impl Into<String>) {
@@ -337,10 +344,10 @@ impl SmtQuery {
             || self.pure_fns.values().any(|f| {
                 f.ret_ty
                     .as_ref()
-                    .and_then(|t| type_to_smt_sort_enum(t).ok())
+                    .and_then(|t| type_to_smt_sort_enum_with_aliases(t, &self.type_aliases).ok())
                     .is_some_and(|s| s.is_fp())
                     || f.params.iter().any(|p| {
-                        type_to_smt_sort_enum(&p.ty)
+                        type_to_smt_sort_enum_with_aliases(&p.ty, &self.type_aliases)
                             .ok()
                             .is_some_and(|s| s.is_fp())
                     })
@@ -358,14 +365,17 @@ impl SmtQuery {
         self.pure_fns
             .iter()
             .filter_map(|(name, f)| {
-                let s = f.ret_ty.as_ref().and_then(|t| type_to_smt_sort_enum(t).ok())?;
+                let s = f
+                    .ret_ty
+                    .as_ref()
+                    .and_then(|t| type_to_smt_sort_enum_with_aliases(t, &self.type_aliases).ok())?;
                 if s.is_float_like() { Some((name.clone(), s)) } else { None }
             })
             .collect()
     }
 
     pub fn fn_param_sorts(&self) -> BTreeMap<String, Vec<SmtSort>> {
-        fn_param_sorts_from_map(&self.pure_fns)
+        fn_param_sorts_from_map_with_aliases(&self.pure_fns, &self.type_aliases)
     }
 
     pub fn real_var_set(&self) -> BTreeSet<String> {
@@ -516,7 +526,15 @@ impl SmtQuery {
         } else {
             subst
         };
-        encode_expr_with_float_env_and_params(expr, eff_subst, &fvars, &ffns, &fparams, eff_default)
+        encode_expr_with_float_env_and_aliases(
+            expr,
+            eff_subst,
+            &fvars,
+            &ffns,
+            &fparams,
+            &self.type_aliases,
+            eff_default,
+        )
     }
 
     pub fn encode_block(
@@ -562,7 +580,15 @@ impl SmtQuery {
         } else {
             subst
         };
-        encode_block_with_float_env_and_params(blk, eff_subst, &fvars, &ffns, &fparams, eff_default)
+        encode_block_with_float_env_and_aliases(
+            blk,
+            eff_subst,
+            &fvars,
+            &ffns,
+            &fparams,
+            &self.type_aliases,
+            eff_default,
+        )
     }
 
     /// Adds a structural assignment binding `(= <lhs> <rhs>)` — ALWAYS safe for IEEE-754 `NaN`/`-0.0`!
@@ -593,7 +619,8 @@ impl SmtQuery {
         } else {
             subst
         };
-        let rhs_sort = expr_float_sort(rhs, eff_subst, &fvars, &ffns, default_fp);
+        let rhs_sort =
+            expr_float_sort_with_aliases(rhs, eff_subst, &fvars, &ffns, &self.type_aliases, default_fp);
         let rhs_coerced = match lhs_sort {
             Some(target) if target.is_float_like() => coerce_to_float_sort(rhs_s, rhs_sort, target),
             _ => rhs_s,
@@ -827,14 +854,20 @@ impl SmtQuery {
                 continue;
             }
             if !is_rec {
-                if let Ok(def) = encode_pure_fn_with_params(&f, &float_fns, &fn_param_sorts) {
+                if let Ok(def) =
+                    encode_pure_fn_with_aliases(&f, &float_fns, &fn_param_sorts, &self.type_aliases)
+                {
                     out.push_str(&def);
                     out.push('\n');
                     emitted.insert(f.name.clone());
                 }
-            } else if let Ok(defs) =
-                encode_recursive_pure_fn_with_params(&f, 4, &float_fns, &fn_param_sorts)
-            {
+            } else if let Ok(defs) = encode_recursive_pure_fn_with_aliases(
+                &f,
+                4,
+                &float_fns,
+                &fn_param_sorts,
+                &self.type_aliases,
+            ) {
                 out.push_str(&defs);
                 out.push('\n');
                 emitted.insert(f.name.clone());
@@ -1368,34 +1401,82 @@ fn collect_calls_in_expr(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn type_to_smt_sort_enum(ty: &TypeExpr) -> Result<SmtSort, String> {
-    match ty {
-        TypeExpr::Named { name, args, .. } if args.is_empty() => match name.as_str() {
-            "Bool" => Ok(SmtSort::Bool),
-            "Float" | "Float64" => Ok(SmtSort::Float64),
-            "Float32" => Ok(SmtSort::Float32),
-            "Text" | "String" | "Any" => Err(format!("non-scalar SMT sort `{}`", name)),
-            _ => Ok(SmtSort::Int),
-        },
-        _ => Err(format!("unsupported SMT sort {:?}", ty)),
+/// Resolves `ty` through any chain of `type_aliases` to its base named type identifier.
+pub fn resolve_alias_base_name<'a>(
+    ty: &'a TypeExpr,
+    type_aliases: &'a BTreeMap<String, TypeAliasDecl>,
+) -> Option<&'a str> {
+    let mut cur = ty;
+    for _ in 0..16 {
+        match cur {
+            TypeExpr::Named { name, args, .. } => {
+                if let Some(alias) = type_aliases.get(name) {
+                    cur = &alias.base;
+                    continue;
+                }
+                if args.is_empty() {
+                    return Some(name.as_str());
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub fn type_to_smt_sort_enum_with_aliases(
+    ty: &TypeExpr,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+) -> Result<SmtSort, String> {
+    let Some(base_name) = resolve_alias_base_name(ty, type_aliases) else {
+        return Err(format!("unsupported SMT sort {:?}", ty));
+    };
+    match base_name {
+        "Bool" => Ok(SmtSort::Bool),
+        "Float" | "Float64" => Ok(SmtSort::Float64),
+        "Float32" => Ok(SmtSort::Float32),
+        "Float16" | "BFloat16" | "Text" | "String" | "Any" => {
+            Err(format!("unsupported SMT sort `{}`", base_name))
+        }
+        _ => Ok(SmtSort::Int),
     }
 }
 
-pub fn fn_param_sorts_for_decl(f: &FnDecl) -> Option<Vec<SmtSort>> {
+pub fn fn_param_sorts_for_decl_with_aliases(
+    f: &FnDecl,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+) -> Option<Vec<SmtSort>> {
     let mut ps = Vec::with_capacity(f.params.len());
     for p in &f.params {
-        ps.push(type_to_smt_sort_enum(&p.ty).ok()?);
+        ps.push(type_to_smt_sort_enum_with_aliases(&p.ty, type_aliases).ok()?);
     }
     Some(ps)
+}
+
+pub fn fn_param_sorts_from_map_with_aliases(
+    pure_fns: &BTreeMap<String, FnDecl>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+) -> BTreeMap<String, Vec<SmtSort>> {
+    pure_fns
+        .iter()
+        .filter_map(|(name, f)| {
+            Some((
+                name.clone(),
+                fn_param_sorts_for_decl_with_aliases(f, type_aliases)?,
+            ))
+        })
+        .collect()
+}
+
+pub fn fn_param_sorts_for_decl(f: &FnDecl) -> Option<Vec<SmtSort>> {
+    fn_param_sorts_for_decl_with_aliases(f, &BTreeMap::new())
 }
 
 pub fn fn_param_sorts_from_map(
     pure_fns: &BTreeMap<String, FnDecl>,
 ) -> BTreeMap<String, Vec<SmtSort>> {
-    pure_fns
-        .iter()
-        .filter_map(|(name, f)| Some((name.clone(), fn_param_sorts_for_decl(f)?)))
-        .collect()
+    fn_param_sorts_from_map_with_aliases(pure_fns, &BTreeMap::new())
 }
 
 pub fn can_encode_pure_fn(f: &FnDecl) -> bool {
@@ -1407,14 +1488,14 @@ pub fn can_encode_pure_fn_with_real_fns(f: &FnDecl, real_fns: &BTreeSet<String>)
         .iter()
         .map(|n| (n.clone(), SmtSort::Float64))
         .collect();
-    encode_pure_fn_with_params(f, &fns, &BTreeMap::new()).is_ok()
+    encode_pure_fn_with_aliases(f, &fns, &BTreeMap::new(), &BTreeMap::new()).is_ok()
 }
 
 pub fn can_encode_pure_fn_with_float_fns(
     f: &FnDecl,
     float_fns: &BTreeMap<String, SmtSort>,
 ) -> bool {
-    encode_pure_fn_with_params(f, float_fns, &BTreeMap::new()).is_ok()
+    encode_pure_fn_with_aliases(f, float_fns, &BTreeMap::new(), &BTreeMap::new()).is_ok()
 }
 
 pub fn can_encode_pure_fn_with_env(
@@ -1422,7 +1503,16 @@ pub fn can_encode_pure_fn_with_env(
     float_fns: &BTreeMap<String, SmtSort>,
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
 ) -> bool {
-    encode_pure_fn_with_params(f, float_fns, fn_param_sorts).is_ok()
+    encode_pure_fn_with_aliases(f, float_fns, fn_param_sorts, &BTreeMap::new()).is_ok()
+}
+
+pub fn can_encode_pure_fn_with_aliases(
+    f: &FnDecl,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+) -> bool {
+    encode_pure_fn_with_aliases(f, float_fns, fn_param_sorts, type_aliases).is_ok()
 }
 
 pub fn pure_fn_callees(f: &FnDecl) -> Vec<String> {
@@ -1455,23 +1545,24 @@ fn collect_prefixed_symbols(s: &str, prefix: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn encode_pure_fn_with_params(
+fn encode_pure_fn_with_aliases(
     f: &FnDecl,
     float_fns: &BTreeMap<String, SmtSort>,
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
 ) -> Result<String, String> {
     if !f.is_pure {
         return Err("non-pure function".into());
     }
     let ret_sort_enum = match &f.ret_ty {
-        Some(t) => type_to_smt_sort_enum(t)?,
+        Some(t) => type_to_smt_sort_enum_with_aliases(t, type_aliases)?,
         None => return Err("unit function".into()),
     };
     let ret_sort = ret_sort_enum.as_str();
     let mut params_str = String::new();
     let mut float_vars = BTreeMap::new();
     for p in &f.params {
-        let s_enum = type_to_smt_sort_enum(&p.ty)?;
+        let s_enum = type_to_smt_sort_enum_with_aliases(&p.ty, type_aliases)?;
         if s_enum.is_float_like() {
             float_vars.insert(p.name.clone(), s_enum);
         }
@@ -1487,12 +1578,13 @@ fn encode_pure_fn_with_params(
             .or(Some(SmtSort::Float64))
     };
     let subst = BTreeMap::new();
-    let body = encode_block_with_float_env_and_params(
+    let body = encode_block_with_float_env_and_aliases(
         &f.body,
         &subst,
         &float_vars,
         float_fns,
         fn_param_sorts,
+        type_aliases,
         default_fp,
     )?;
     Ok(format!(
@@ -1504,17 +1596,18 @@ fn encode_pure_fn_with_params(
     ))
 }
 
-fn encode_recursive_pure_fn_with_params(
+fn encode_recursive_pure_fn_with_aliases(
     f: &FnDecl,
     fuel: usize,
     float_fns: &BTreeMap<String, SmtSort>,
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
 ) -> Result<String, String> {
     if !f.is_pure {
         return Err("non-pure function".into());
     }
     let ret_sort_enum = match &f.ret_ty {
-        Some(t) => type_to_smt_sort_enum(t)?,
+        Some(t) => type_to_smt_sort_enum_with_aliases(t, type_aliases)?,
         None => return Err("unit function".into()),
     };
     let ret_sort = ret_sort_enum.as_str();
@@ -1523,7 +1616,7 @@ fn encode_recursive_pure_fn_with_params(
     let mut param_names = Vec::new();
     let mut float_vars = BTreeMap::new();
     for p in &f.params {
-        let s_enum = type_to_smt_sort_enum(&p.ty)?;
+        let s_enum = type_to_smt_sort_enum_with_aliases(&p.ty, type_aliases)?;
         if s_enum.is_float_like() {
             float_vars.insert(p.name.clone(), s_enum);
         }
@@ -1551,12 +1644,13 @@ fn encode_recursive_pure_fn_with_params(
     for k in 1..=fuel {
         let mut subst = BTreeMap::new();
         subst.insert(format!("__fn__{}", f.name), format!("{}__{}", fname, k - 1));
-        let body = encode_block_with_float_env_and_params(
+        let body = encode_block_with_float_env_and_aliases(
             &f.body,
             &subst,
             &float_vars,
             float_fns,
             fn_param_sorts,
+            type_aliases,
             default_fp,
         )?;
         out.push_str(&format!(
@@ -1642,6 +1736,26 @@ pub fn encode_block_with_float_env_and_params(
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
+    encode_block_with_float_env_and_aliases(
+        blk,
+        subst,
+        float_vars,
+        float_fns,
+        fn_param_sorts,
+        &BTreeMap::new(),
+        default_fp,
+    )
+}
+
+pub fn encode_block_with_float_env_and_aliases(
+    blk: &Block,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    default_fp: Option<SmtSort>,
+) -> Result<String, String> {
     encode_stmts(
         &blk.stmts,
         blk.tail.as_deref(),
@@ -1649,10 +1763,19 @@ pub fn encode_block_with_float_env_and_params(
         float_vars,
         float_fns,
         fn_param_sorts,
+        type_aliases,
         default_fp,
     )
 }
 
+fn smt_key_matches_var(key: &str, name: &str) -> bool {
+    key == name
+        || key
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_stmts(
     stmts: &[Stmt],
     tail: Option<&Expr>,
@@ -1660,16 +1783,18 @@ fn encode_stmts(
     float_vars: &BTreeMap<String, SmtSort>,
     float_fns: &BTreeMap<String, SmtSort>,
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
     let Some((first, rest)) = stmts.split_first() else {
         return match tail {
-            Some(e) => encode_expr_with_float_env_and_params(
+            Some(e) => encode_expr_with_float_env_and_aliases(
                 e,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             ),
             None => Err("empty block in pure SMT function".into()),
@@ -1677,21 +1802,28 @@ fn encode_stmts(
     };
     match first {
         Stmt::Let { name, value, .. } => {
-            let v = encode_expr_with_float_env_and_params(
+            let v = encode_expr_with_float_env_and_aliases(
                 value,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             let mut next_subst = subst.clone();
-            next_subst.remove(name);
+            next_subst.retain(|k, _| !smt_key_matches_var(k, name));
             let mut next_floats = float_vars.clone();
-            if let Some(fs) = expr_float_sort(value, subst, float_vars, float_fns, default_fp) {
+            next_floats.retain(|k, _| !smt_key_matches_var(k, name));
+            if let Some(fs) = expr_float_sort_with_aliases(
+                value,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                default_fp,
+            ) {
                 next_floats.insert(name.clone(), fs);
-            } else {
-                next_floats.remove(name);
             }
             let body = encode_stmts(
                 rest,
@@ -1700,16 +1832,18 @@ fn encode_stmts(
                 &next_floats,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             Ok(format!("(let (({} {})) {})", smt_ident(name), v, body))
         }
-        Stmt::Return { value: Some(e), .. } => encode_expr_with_float_env_and_params(
+        Stmt::Return { value: Some(e), .. } => encode_expr_with_float_env_and_aliases(
             e,
             subst,
             float_vars,
             float_fns,
             fn_param_sorts,
+            type_aliases,
             default_fp,
         ),
         Stmt::Expr {
@@ -1725,20 +1859,22 @@ fn encode_stmts(
                 },
             ..
         } => {
-            let c = encode_expr_with_float_env_and_params(
+            let c = encode_expr_with_float_env_and_aliases(
                 cond,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
-            let t = encode_block_with_float_env_and_params(
+            let t = encode_block_with_float_env_and_aliases(
                 then_block,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             let e = encode_stmts(
@@ -1748,6 +1884,7 @@ fn encode_stmts(
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             Ok(format!("(ite {} {} {})", c, t, e))
@@ -1973,30 +2110,55 @@ fn block_float_sort(
     subst: &BTreeMap<String, String>,
     float_vars: &BTreeMap<String, SmtSort>,
     float_fns: &BTreeMap<String, SmtSort>,
-    default_fp: Option<SmtSort>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    ieee_fp_mode: bool,
+    literal_fp: Option<SmtSort>,
 ) -> Option<SmtSort> {
     let mut cur_subst = subst.clone();
     let mut cur_floats = float_vars.clone();
     for stmt in &blk.stmts {
         match stmt {
             Stmt::Let { name, value, .. } => {
-                let fs = expr_float_sort(value, &cur_subst, &cur_floats, float_fns, default_fp);
-                cur_subst.remove(name);
+                let fs = expr_float_sort_core(
+                    value,
+                    &cur_subst,
+                    &cur_floats,
+                    float_fns,
+                    type_aliases,
+                    ieee_fp_mode,
+                    literal_fp,
+                );
+                cur_subst.retain(|k, _| !smt_key_matches_var(k, name));
+                cur_floats.retain(|k, _| !smt_key_matches_var(k, name));
                 if let Some(s) = fs {
                     cur_floats.insert(name.clone(), s);
-                } else {
-                    cur_floats.remove(name);
                 }
             }
             Stmt::Return { value: Some(e), .. } => {
-                return expr_float_sort(e, &cur_subst, &cur_floats, float_fns, default_fp);
+                return expr_float_sort_core(
+                    e,
+                    &cur_subst,
+                    &cur_floats,
+                    float_fns,
+                    type_aliases,
+                    ieee_fp_mode,
+                    literal_fp,
+                );
             }
             _ => {}
         }
     }
-    blk.tail
-        .as_deref()
-        .and_then(|e| expr_float_sort(e, &cur_subst, &cur_floats, float_fns, default_fp))
+    blk.tail.as_deref().and_then(|e| {
+        expr_float_sort_core(
+            e,
+            &cur_subst,
+            &cur_floats,
+            float_fns,
+            type_aliases,
+            ieee_fp_mode,
+            literal_fp,
+        )
+    })
 }
 
 pub fn expr_float_sort(
@@ -2006,8 +2168,47 @@ pub fn expr_float_sort(
     float_fns: &BTreeMap<String, SmtSort>,
     default_fp: Option<SmtSort>,
 ) -> Option<SmtSort> {
+    expr_float_sort_with_aliases(
+        expr,
+        subst,
+        float_vars,
+        float_fns,
+        &BTreeMap::new(),
+        default_fp,
+    )
+}
+
+pub fn expr_float_sort_with_aliases(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    default_fp: Option<SmtSort>,
+) -> Option<SmtSort> {
+    expr_float_sort_core(
+        expr,
+        subst,
+        float_vars,
+        float_fns,
+        type_aliases,
+        default_fp.is_some_and(|s| s.is_fp()),
+        default_fp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expr_float_sort_core(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    ieee_fp_mode: bool,
+    literal_fp: Option<SmtSort>,
+) -> Option<SmtSort> {
     match &expr.kind {
-        ExprKind::Float(_) => Some(default_fp.unwrap_or(SmtSort::Real)),
+        ExprKind::Float(_) => Some(literal_fp.unwrap_or(SmtSort::Real)),
         ExprKind::Ident(s) => {
             if let Some(rep) = subst.get(s) {
                 smt_term_float_sort(rep, float_vars, float_fns)
@@ -2047,34 +2248,88 @@ pub fn expr_float_sort(
         ExprKind::Old(inner) => match &inner.kind {
             ExprKind::Ident(s) => {
                 let old_name = format!("old__{}", s);
-                float_vars
-                    .get(&old_name)
-                    .copied()
-                    .or_else(|| expr_float_sort(inner, subst, float_vars, float_fns, default_fp))
+                float_vars.get(&old_name).copied().or_else(|| {
+                    expr_float_sort_core(
+                        inner,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        ieee_fp_mode,
+                        literal_fp,
+                    )
+                })
             }
             ExprKind::Field { target, field } => {
                 if let ExprKind::Ident(base) = &target.kind {
                     let old_name = format!("old__{}__{}", base, field);
-                    float_vars
-                        .get(&old_name)
-                        .copied()
-                        .or_else(|| expr_float_sort(inner, subst, float_vars, float_fns, default_fp))
+                    float_vars.get(&old_name).copied().or_else(|| {
+                        expr_float_sort_core(
+                            inner,
+                            subst,
+                            float_vars,
+                            float_fns,
+                            type_aliases,
+                            ieee_fp_mode,
+                            literal_fp,
+                        )
+                    })
                 } else {
-                    expr_float_sort(inner, subst, float_vars, float_fns, default_fp)
+                    expr_float_sort_core(
+                        inner,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        ieee_fp_mode,
+                        literal_fp,
+                    )
                 }
             }
-            _ => expr_float_sort(inner, subst, float_vars, float_fns, default_fp),
+            _ => expr_float_sort_core(
+                inner,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                ieee_fp_mode,
+                literal_fp,
+            ),
         },
         ExprKind::Unary {
             op: UnOp::Neg,
             expr: inner,
-        } => expr_float_sort(inner, subst, float_vars, float_fns, default_fp),
+        } => expr_float_sort_core(
+            inner,
+            subst,
+            float_vars,
+            float_fns,
+            type_aliases,
+            ieee_fp_mode,
+            literal_fp,
+        ),
         ExprKind::Unary { .. } => None,
         ExprKind::Binary { op, left, right } => match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
-                let ls = expr_float_sort(left, subst, float_vars, float_fns, None);
-                let rs = expr_float_sort(right, subst, float_vars, float_fns, None);
-                combine_float_sorts(ls, rs, default_fp)
+                let ls = expr_float_sort_core(
+                    left,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    type_aliases,
+                    ieee_fp_mode,
+                    None,
+                );
+                let rs = expr_float_sort_core(
+                    right,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    type_aliases,
+                    ieee_fp_mode,
+                    None,
+                );
+                combine_float_sorts(ls, rs, literal_fp)
             }
             _ => None,
         },
@@ -2082,12 +2337,37 @@ pub fn expr_float_sort(
             then_block,
             else_branch,
             ..
-        } => block_float_sort(then_block, subst, float_vars, float_fns, default_fp).or_else(|| {
-            else_branch
-                .as_deref()
-                .and_then(|e| expr_float_sort(e, subst, float_vars, float_fns, default_fp))
+        } => block_float_sort(
+            then_block,
+            subst,
+            float_vars,
+            float_fns,
+            type_aliases,
+            ieee_fp_mode,
+            literal_fp,
+        )
+        .or_else(|| {
+            else_branch.as_deref().and_then(|e| {
+                expr_float_sort_core(
+                    e,
+                    subst,
+                    float_vars,
+                    float_fns,
+                    type_aliases,
+                    ieee_fp_mode,
+                    literal_fp,
+                )
+            })
         }),
-        ExprKind::Block(blk) => block_float_sort(blk, subst, float_vars, float_fns, default_fp),
+        ExprKind::Block(blk) => block_float_sort(
+            blk,
+            subst,
+            float_vars,
+            float_fns,
+            type_aliases,
+            ieee_fp_mode,
+            literal_fp,
+        ),
         ExprKind::Call { callee, .. } => {
             if let ExprKind::Ident(fname) = &callee.kind {
                 float_fns
@@ -2098,13 +2378,13 @@ pub fn expr_float_sort(
                 None
             }
         }
-        ExprKind::Cast { ty, .. } => match ty.display_name().as_str() {
-            "Float32" => Some(if default_fp.is_some_and(|s| s.is_fp()) {
+        ExprKind::Cast { ty, .. } => match resolve_alias_base_name(ty, type_aliases) {
+            Some("Float32") => Some(if ieee_fp_mode {
                 SmtSort::Float32
             } else {
                 SmtSort::Real
             }),
-            "Float" | "Float64" => Some(if default_fp.is_some_and(|s| s.is_fp()) {
+            Some("Float" | "Float64") => Some(if ieee_fp_mode {
                 SmtSort::Float64
             } else {
                 SmtSort::Real
@@ -2236,6 +2516,27 @@ pub fn encode_expr_with_float_env_and_params(
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
+    encode_expr_with_float_env_and_aliases(
+        expr,
+        subst,
+        float_vars,
+        float_fns,
+        fn_param_sorts,
+        &BTreeMap::new(),
+        default_fp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_expr_with_float_env_and_aliases(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    float_vars: &BTreeMap<String, SmtSort>,
+    float_fns: &BTreeMap<String, SmtSort>,
+    fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    default_fp: Option<SmtSort>,
+) -> Result<String, String> {
     match &expr.kind {
         ExprKind::Int(n) => {
             if *n < 0 {
@@ -2272,16 +2573,20 @@ pub fn encode_expr_with_float_env_and_params(
             _ => Err("old(...) expects variable or field in SMT".into()),
         },
         ExprKind::Cast { expr: inner, ty } => {
-            let ty_name = ty.display_name();
+            let resolved_name = resolve_alias_base_name(ty, type_aliases)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| ty.display_name());
             // NEVER propagate a narrowing destination precision (e.g. `as Float32`) down into
             // compound inner arithmetic expressions! `(16777217.0 - 16777216.0) as Float32`
             // evaluates the subtraction in Float64 (= 1.0) first and ONLY THEN narrows to Float32.
             let inner_hint = match &inner.kind {
-                ExprKind::Float(_) if ty_name == "Float32" && default_fp.is_some_and(|s| s.is_fp()) => {
+                ExprKind::Float(_)
+                    if resolved_name == "Float32" && default_fp.is_some_and(|s| s.is_fp()) =>
+                {
                     Some(SmtSort::Float32)
                 }
                 ExprKind::Float(_)
-                    if matches!(ty_name.as_str(), "Float" | "Float64")
+                    if matches!(resolved_name.as_str(), "Float" | "Float64")
                         && default_fp.is_some_and(|s| s.is_fp()) =>
                 {
                     Some(SmtSort::Float64)
@@ -2294,16 +2599,24 @@ pub fn encode_expr_with_float_env_and_params(
                     }
                 }
             };
-            let inner_sort = expr_float_sort(inner, subst, float_vars, float_fns, inner_hint);
-            let s = encode_expr_with_float_env_and_params(
+            let inner_sort = expr_float_sort_with_aliases(
+                inner,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                inner_hint,
+            );
+            let s = encode_expr_with_float_env_and_aliases(
                 inner,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 inner_hint,
             )?;
-            match ty_name.as_str() {
+            match resolved_name.as_str() {
                 "Float" | "Float64" => {
                     let tgt = if default_fp.is_some_and(|d| d.is_fp()) {
                         SmtSort::Float64
@@ -2320,12 +2633,15 @@ pub fn encode_expr_with_float_env_and_params(
                     };
                     Ok(coerce_to_float_sort(s, inner_sort, tgt))
                 }
+                "Float16" | "BFloat16" => {
+                    Err(format!("unsupported `{}` cast in SMT (Fail-Closed)", resolved_name))
+                }
                 "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32"
                 | "UInt64" | "USize" | "ISize" => match inner_sort {
                     Some(SmtSort::Float64 | SmtSort::Float32) => {
                         // Tenon runtime (Cranelift `fcvt_to_sint_sat` & LLVM `fptosi`/`fptoui`)
                         // truncates toward zero (`RTZ`), NEVER floors (`to_int`)!
-                        Ok(encode_fp_to_int_rtz(&s, ty_name.as_str()))
+                        Ok(encode_fp_to_int_rtz(&s, resolved_name.as_str()))
                     }
                     Some(SmtSort::Real) => Ok(format!(
                         "(let ((__tn_r {})) (ite (>= __tn_r 0.0) (to_int __tn_r) (- (to_int (- __tn_r)))))",
@@ -2353,13 +2669,21 @@ pub fn encode_expr_with_float_env_and_params(
             Err("complex field projection in SMT".into())
         }
         ExprKind::Unary { op, expr } => {
-            let inner_sort = expr_float_sort(expr, subst, float_vars, float_fns, default_fp);
-            let inner = encode_expr_with_float_env_and_params(
+            let inner_sort = expr_float_sort_with_aliases(
+                expr,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                default_fp,
+            );
+            let inner = encode_expr_with_float_env_and_aliases(
                 expr,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             match op {
@@ -2388,30 +2712,63 @@ pub fn encode_expr_with_float_env_and_params(
                     | BinOp::Gt
                     | BinOp::Ge
             );
-            let ls_raw = expr_float_sort(left, subst, float_vars, float_fns, None);
-            let rs_raw = expr_float_sort(right, subst, float_vars, float_fns, None);
+            let ieee_fp_mode = default_fp.is_some_and(|s| s.is_fp());
+            let ls_raw = expr_float_sort_core(
+                left,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                ieee_fp_mode,
+                None,
+            );
+            let rs_raw = expr_float_sort_core(
+                right,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                ieee_fp_mode,
+                None,
+            );
             let target_float = if supports_float_coercion {
                 combine_float_sorts(ls_raw, rs_raw, default_fp)
             } else {
                 None
             };
             let op_default = target_float.or(default_fp);
-            let left_sort = expr_float_sort(left, subst, float_vars, float_fns, op_default);
-            let right_sort = expr_float_sort(right, subst, float_vars, float_fns, op_default);
-            let mut l = encode_expr_with_float_env_and_params(
+            let left_sort = expr_float_sort_with_aliases(
+                left,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                op_default,
+            );
+            let right_sort = expr_float_sort_with_aliases(
+                right,
+                subst,
+                float_vars,
+                float_fns,
+                type_aliases,
+                op_default,
+            );
+            let mut l = encode_expr_with_float_env_and_aliases(
                 left,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 op_default,
             )?;
-            let mut r = encode_expr_with_float_env_and_params(
+            let mut r = encode_expr_with_float_env_and_aliases(
                 right,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 op_default,
             )?;
             if let Some(tf) = target_float {
@@ -2496,29 +2853,32 @@ pub fn encode_expr_with_float_env_and_params(
             then_block,
             else_branch,
         } => {
-            let c = encode_expr_with_float_env_and_params(
+            let c = encode_expr_with_float_env_and_aliases(
                 cond,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
-            let t = encode_block_with_float_env_and_params(
+            let t = encode_block_with_float_env_and_aliases(
                 then_block,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             let e = match else_branch {
-                Some(eb) => encode_expr_with_float_env_and_params(
+                Some(eb) => encode_expr_with_float_env_and_aliases(
                     eb,
                     subst,
                     float_vars,
                     float_fns,
                     fn_param_sorts,
+                    type_aliases,
                     default_fp,
                 )?,
                 None => return Err("if without else in pure SMT expression".into()),
@@ -2526,12 +2886,13 @@ pub fn encode_expr_with_float_env_and_params(
             Ok(format!("(ite {} {} {})", c, t, e))
         }
         ExprKind::Match { scrutinee, arms } => {
-            let sc = encode_expr_with_float_env_and_params(
+            let sc = encode_expr_with_float_env_and_aliases(
                 scrutinee,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             encode_match_arms(
@@ -2541,15 +2902,17 @@ pub fn encode_expr_with_float_env_and_params(
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )
         }
-        ExprKind::Block(blk) => encode_block_with_float_env_and_params(
+        ExprKind::Block(blk) => encode_block_with_float_env_and_aliases(
             blk,
             subst,
             float_vars,
             float_fns,
             fn_param_sorts,
+            type_aliases,
             default_fp,
         ),
         ExprKind::Index { target, index } => {
@@ -2580,12 +2943,13 @@ pub fn encode_expr_with_float_env_and_params(
                 }
                 _ => return Err("complex array target in SMT".into()),
             };
-            let idx_s = encode_expr_with_float_env_and_params(
+            let idx_s = encode_expr_with_float_env_and_aliases(
                 index,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 None,
             )?;
             Ok(format!("(select {} {})", arr_s, idx_s))
@@ -2597,30 +2961,33 @@ pub fn encode_expr_with_float_env_and_params(
             hi,
             body,
         } => {
-            let lo_s = encode_expr_with_float_env_and_params(
+            let lo_s = encode_expr_with_float_env_and_aliases(
                 lo,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
-            let hi_s = encode_expr_with_float_env_and_params(
+            let hi_s = encode_expr_with_float_env_and_aliases(
                 hi,
                 subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             let mut inner_subst = subst.clone();
             inner_subst.remove(var);
-            let body_s = encode_expr_with_float_env_and_params(
+            let body_s = encode_expr_with_float_env_and_aliases(
                 body,
                 &inner_subst,
                 float_vars,
                 float_fns,
                 fn_param_sorts,
+                type_aliases,
                 default_fp,
             )?;
             let v_s = smt_ident(var);
@@ -2659,47 +3026,94 @@ pub fn encode_expr_with_float_env_and_params(
                     }
                 }
                 if fname == "is_finite" && args.len() == 1 {
-                    let arg_sort =
-                        expr_float_sort(&args[0].value, subst, float_vars, float_fns, default_fp);
-                    let arg_s = encode_expr_with_float_env_and_params(
+                    let arg_sort = expr_float_sort_with_aliases(
+                        &args[0].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        default_fp,
+                    );
+                    let arg_s = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         default_fp,
                     )?;
-                    if arg_sort.is_some_and(|s| s.is_fp()) {
-                        return Ok(format!(
+                    return match arg_sort {
+                        Some(SmtSort::Float64 | SmtSort::Float32) => Ok(format!(
                             "(and (not (fp.isNaN {})) (not (fp.isInfinite {})))",
                             arg_s, arg_s
-                        ));
-                    }
-                    return Ok("true".into());
+                        )),
+                        Some(SmtSort::Real) => Ok("true".into()),
+                        _ => {
+                            if matches!(&args[0].value.kind, ExprKind::Int(_)) {
+                                Ok("true".into())
+                            } else {
+                                Err("is_finite argument has unresolved/non-FP SMT sort (Fail-Closed)".into())
+                            }
+                        }
+                    };
                 }
                 if fname == "__smt_bind_eq" && args.len() == 2 {
-                    let ls = expr_float_sort(&args[0].value, subst, float_vars, float_fns, None);
-                    let rs = expr_float_sort(&args[1].value, subst, float_vars, float_fns, None);
+                    let ieee_fp_mode = default_fp.is_some_and(|s| s.is_fp());
+                    let ls = expr_float_sort_core(
+                        &args[0].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        ieee_fp_mode,
+                        None,
+                    );
+                    let rs = expr_float_sort_core(
+                        &args[1].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        ieee_fp_mode,
+                        None,
+                    );
                     let target = combine_float_sorts(ls, rs, default_fp);
                     let eff = target.or(default_fp);
-                    let l = encode_expr_with_float_env_and_params(
+                    let l = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         eff,
                     )?;
-                    let r = encode_expr_with_float_env_and_params(
+                    let r = encode_expr_with_float_env_and_aliases(
                         &args[1].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         eff,
                     )?;
-                    let l_s = expr_float_sort(&args[0].value, subst, float_vars, float_fns, eff);
-                    let r_s = expr_float_sort(&args[1].value, subst, float_vars, float_fns, eff);
+                    let l_s = expr_float_sort_with_aliases(
+                        &args[0].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        eff,
+                    );
+                    let r_s = expr_float_sort_with_aliases(
+                        &args[1].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        eff,
+                    );
                     let (lf, rf) = if let Some(tf) = target {
                         (
                             coerce_to_float_sort(l, l_s, tf),
@@ -2711,73 +3125,80 @@ pub fn encode_expr_with_float_env_and_params(
                     return Ok(format!("(= {} {})", lf, rf));
                 }
                 if fname == "__smt_const_array" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env_and_params(
+                    let v_s = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         None,
                     )?;
                     return Ok(format!("((as const (Array Int Int)) {})", v_s));
                 }
                 if fname == "__smt_store" && args.len() == 3 {
-                    let a_s = encode_expr_with_float_env_and_params(
+                    let a_s = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         None,
                     )?;
-                    let i_s = encode_expr_with_float_env_and_params(
+                    let i_s = encode_expr_with_float_env_and_aliases(
                         &args[1].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         None,
                     )?;
-                    let v_s = encode_expr_with_float_env_and_params(
+                    let v_s = encode_expr_with_float_env_and_aliases(
                         &args[2].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         None,
                     )?;
                     return Ok(format!("(store {} {} {})", a_s, i_s, v_s));
                 }
                 // Algebraic Datatype constructors (`Option[Int]` / `Result[Int, Int]`)
                 if fname == "Some" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env_and_params(
+                    let v_s = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         default_fp,
                     )?;
                     return Ok(format!("(TN_Some {})", v_s));
                 }
                 if fname == "Ok" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env_and_params(
+                    let v_s = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         default_fp,
                     )?;
                     return Ok(format!("(TN_Ok {})", v_s));
                 }
                 if fname == "Err" && args.len() == 1 {
-                    let v_s = encode_expr_with_float_env_and_params(
+                    let v_s = encode_expr_with_float_env_and_aliases(
                         &args[0].value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         default_fp,
                     )?;
                     return Ok(format!("(TN_Err {})", v_s));
@@ -2785,12 +3206,13 @@ pub fn encode_expr_with_float_env_and_params(
                 // Z3 Set / Map theories (`(Array Int Bool)` & `(Array Int Int)`)
                 if fname == "set_contains" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env_and_params(
+                        let k_s = encode_expr_with_float_env_and_aliases(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
                             fn_param_sorts,
+                            type_aliases,
                             None,
                         )?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__set__{}", svar)), k_s));
@@ -2798,12 +3220,13 @@ pub fn encode_expr_with_float_env_and_params(
                 }
                 if fname == "set_insert" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env_and_params(
+                        let k_s = encode_expr_with_float_env_and_aliases(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
                             fn_param_sorts,
+                            type_aliases,
                             None,
                         )?;
                         return Ok(format!("(store {} {} true)", smt_ident(&format!("__set__{}", svar)), k_s));
@@ -2811,12 +3234,13 @@ pub fn encode_expr_with_float_env_and_params(
                 }
                 if fname == "set_remove" && args.len() == 2 {
                     if let ExprKind::Ident(svar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env_and_params(
+                        let k_s = encode_expr_with_float_env_and_aliases(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
                             fn_param_sorts,
+                            type_aliases,
                             None,
                         )?;
                         return Ok(format!("(store {} {} false)", smt_ident(&format!("__set__{}", svar)), k_s));
@@ -2824,12 +3248,13 @@ pub fn encode_expr_with_float_env_and_params(
                 }
                 if fname == "map_get" && args.len() == 2 {
                     if let ExprKind::Ident(mvar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env_and_params(
+                        let k_s = encode_expr_with_float_env_and_aliases(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
                             fn_param_sorts,
+                            type_aliases,
                             None,
                         )?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__arr__{}", mvar)), k_s));
@@ -2837,12 +3262,13 @@ pub fn encode_expr_with_float_env_and_params(
                 }
                 if fname == "map_contains" && args.len() == 2 {
                     if let ExprKind::Ident(mvar) = &args[0].value.kind {
-                        let k_s = encode_expr_with_float_env_and_params(
+                        let k_s = encode_expr_with_float_env_and_aliases(
                             &args[1].value,
                             subst,
                             float_vars,
                             float_fns,
                             fn_param_sorts,
+                            type_aliases,
                             None,
                         )?;
                         return Ok(format!("(select {} {})", smt_ident(&format!("__set__{}", mvar)), k_s));
@@ -2859,14 +3285,21 @@ pub fn encode_expr_with_float_env_and_params(
                     let arg_default = expected_sort
                         .filter(|s| s.is_float_like())
                         .or(default_fp);
-                    let actual_sort =
-                        expr_float_sort(&a.value, subst, float_vars, float_fns, arg_default);
-                    let mut arg_s = encode_expr_with_float_env_and_params(
+                    let actual_sort = expr_float_sort_with_aliases(
+                        &a.value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        type_aliases,
+                        arg_default,
+                    );
+                    let mut arg_s = encode_expr_with_float_env_and_aliases(
                         &a.value,
                         subst,
                         float_vars,
                         float_fns,
                         fn_param_sorts,
+                        type_aliases,
                         arg_default,
                     )?;
                     if let Some(exp) = expected_sort {
@@ -2889,6 +3322,7 @@ pub fn encode_expr_with_float_env_and_params(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_match_arms(
     scrutinee: &str,
     arms: &[MatchArm],
@@ -2896,18 +3330,20 @@ fn encode_match_arms(
     float_vars: &BTreeMap<String, SmtSort>,
     float_fns: &BTreeMap<String, SmtSort>,
     fn_param_sorts: &BTreeMap<String, Vec<SmtSort>>,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
     default_fp: Option<SmtSort>,
 ) -> Result<String, String> {
     if arms.is_empty() {
         return Err("empty match".into());
     }
     let last = arms.last().unwrap();
-    let mut acc = encode_expr_with_float_env_and_params(
+    let mut acc = encode_expr_with_float_env_and_aliases(
         &last.body,
         subst,
         float_vars,
         float_fns,
         fn_param_sorts,
+        type_aliases,
         default_fp,
     )?;
     for arm in arms[..arms.len() - 1].iter().rev() {
@@ -2945,12 +3381,13 @@ fn encode_match_arms(
                 _ => return Err("unsupported pattern in SMT match".into()),
             }
         }
-        let body = encode_expr_with_float_env_and_params(
+        let body = encode_expr_with_float_env_and_aliases(
             &arm.body,
             &arm_subst,
             float_vars,
             float_fns,
             fn_param_sorts,
+            type_aliases,
             default_fp,
         )?;
         let cond = if conds.len() == 1 {
