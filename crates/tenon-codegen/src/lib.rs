@@ -388,25 +388,37 @@ struct RtFuncs {
     bf16_to_f64: FuncId,
 }
 
-pub struct JitProgram {
+/// Reference-counted owner for a finalized Cranelift `JITModule` arena and its interned strings.
+/// Shared with any background OS threads (`thread_spawn`) or M:N scheduler tasks (`task_spawn`)
+/// spawned while this JIT module is executing, ensuring `JITModule::free_memory()` runs ONLY
+/// after BOTH `JitProgram` AND every spawned background task have completed.
+struct JitModuleArena {
     module: Option<JITModule>,
-    func_ids: BTreeMap<String, FuncId>,
-    pub compiled_fns: Vec<String>,
-    pub derived_parsers: Vec<String>,
     _interned_strings: Vec<Box<[u8]>>,
 }
 
-impl Drop for JitProgram {
+// SAFETY: `JitModuleArena` is never mutated or read through `&self` after `finalize_definitions()`.
+// All finalized function pointers are cached in `JitProgram::func_ptrs` and point to immutable
+// RX pages; `Drop` executes exclusively on the last `Arc` release (synchronized by `Arc`'s
+// Release/Acquire fence) when zero callers or background tasks remain inside the arena.
+unsafe impl Send for JitModuleArena {}
+unsafe impl Sync for JitModuleArena {}
+
+impl Drop for JitModuleArena {
     fn drop(&mut self) {
         if let Some(module) = self.module.take() {
-            // SAFETY: `JitProgram` owns the Cranelift `JITModule` arena exclusively and only
-            // invokes finalized functions synchronously via `&self` (`call_0` / `call_2`), so
-            // releasing the arena on `Drop` unmaps the 64 MiB virtual memory region cleanly.
             unsafe {
                 module.free_memory();
             }
         }
     }
+}
+
+pub struct JitProgram {
+    arena: std::sync::Arc<JitModuleArena>,
+    func_ptrs: BTreeMap<String, usize>,
+    pub compiled_fns: Vec<String>,
+    pub derived_parsers: Vec<String>,
 }
 
 impl JitProgram {
@@ -1401,27 +1413,32 @@ impl JitProgram {
         }
 
         module.finalize_definitions().map_err(|e| e.to_string())?;
-        Ok(Self {
+        let mut func_ptrs = BTreeMap::new();
+        for name in &compiled_fns {
+            if let Some(fid) = func_ids.get(name) {
+                func_ptrs.insert(name.clone(), module.get_finalized_function(*fid) as usize);
+            }
+        }
+        let arena = std::sync::Arc::new(JitModuleArena {
             module: Some(module),
-            func_ids,
+            _interned_strings: interned_strings,
+        });
+        Ok(Self {
+            arena,
+            func_ptrs,
             compiled_fns,
             derived_parsers,
-            _interned_strings: interned_strings,
         })
     }
 
     pub fn call_0(&self, name: &str) -> Result<i64, String> {
         perceus::clear_assert_failed();
-        let id = *self
-            .func_ids
+        let addr = *self
+            .func_ptrs
             .get(name)
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
-        let ptr = self
-            .module
-            .as_ref()
-            .ok_or_else(|| "JIT module already freed".to_string())?
-            .get_finalized_function(id);
-        let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(ptr) };
+        let _jit_guard = systems::enter_jit_owner(self.arena.clone());
+        let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f();
         let failed = perceus::last_assert_failed();
         if failed != 0 {
@@ -1432,16 +1449,12 @@ impl JitProgram {
 
     pub fn call_2(&self, name: &str, a: i64, b: i64) -> Result<i64, String> {
         perceus::clear_assert_failed();
-        let id = *self
-            .func_ids
+        let addr = *self
+            .func_ptrs
             .get(name)
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
-        let ptr = self
-            .module
-            .as_ref()
-            .ok_or_else(|| "JIT module already freed".to_string())?
-            .get_finalized_function(id);
-        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(ptr) };
+        let _jit_guard = systems::enter_jit_owner(self.arena.clone());
+        let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f(a, b);
         let failed = perceus::last_assert_failed();
         if failed != 0 {
@@ -6438,8 +6451,7 @@ pub fn fuzz_case_{idx}() Int {{
         let mut min_addr = usize::MAX;
         let mut max_addr = 0usize;
         for name in &jit.compiled_fns {
-            let fid = *jit.func_ids.get(name).unwrap();
-            let addr = jit.module.as_ref().unwrap().get_finalized_function(fid) as usize;
+            let addr = *jit.func_ptrs.get(name).unwrap();
             min_addr = min_addr.min(addr);
             max_addr = max_addr.max(addr);
         }
@@ -6490,5 +6502,60 @@ pub fn fuzz_case_{idx}() Int {{
                 after
             );
         }
+    }
+
+    #[test]
+    fn jit_drop_keeps_arena_alive_while_background_thread_and_sched_task_run() {
+        let _perceus_guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        perceus::reset_stats();
+        let src = r#"
+pub fn spawn_bg() Int {
+    thread_spawn(|| {
+        thread_sleep_ms(120)
+        42
+    })
+}
+
+pub fn spawn_sched() Int {
+    task_spawn(|| {
+        thread_sleep_ms(100)
+        99
+    })
+}
+"#;
+        let prog = tenon_syntax::parse(src).unwrap();
+        let jit = JitProgram::compile(&prog).expect("JIT compile bg tasks");
+        let arena_weak = std::sync::Arc::downgrade(&jit.arena);
+        let th_os = jit.call_0("spawn_bg").expect("spawn_bg");
+        let th_sched = jit.call_0("spawn_sched").expect("spawn_sched");
+        // Drop `JitProgram` IMMEDIATELY while BOTH the OS thread and M:N scheduler task
+        // are still sleeping inside JIT-compiled closures!
+        drop(jit);
+        assert!(
+            arena_weak.upgrade().is_some(),
+            "JIT arena must stay alive while spawned background thread/task still run"
+        );
+        let res_os = systems::tenon_thread_join(th_os);
+        let res_sched = systems::tenon_sched_join(th_sched);
+        assert_eq!(res_os, 42, "OS thread must complete safely after JitProgram::drop");
+        assert_eq!(res_sched, 99, "M:N sched task must complete safely after JitProgram::drop");
+        // Once all background tasks exit, the arena must be released (no leak!).
+        let mut released = false;
+        for _ in 0..50 {
+            if arena_weak.upgrade().is_none() {
+                released = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            released,
+            "JIT arena must be freed once both JitProgram and all background tasks finish"
+        );
+        assert_eq!(
+            perceus::snapshot_stats().live_objects,
+            0,
+            "background thread/sched closures must leave 0 leaked Perceus objects"
+        );
     }
 }

@@ -3505,4 +3505,232 @@ pub fn ok_rec_shadow(p BoxF, other BoxF) Fin
             rep5_ok.diagnostics
         );
     }
+
+    #[test]
+    fn round10_shadow_ssa_contract_param_f32_cmp_tuple_match_const_scope_and_assign_soundness() {
+        // 1. P1-2: Self-shadowing `let` (int, record rebuild, list length, callee ensures)
+        //    must NEVER generate contradictory SMT premises proving arbitrary `ensures result == 0`!
+        let self_shadow_bad = r#"
+pub record BoxI {
+    v Int
+}
+
+pub fn inc_i(a Int) Int
+    ensures result == a + 1
+{
+    a + 1
+}
+
+pub fn bad_int_self_shadow(x Int) Int
+    ensures result == 0
+{
+    let x = x + 1
+    9
+}
+
+pub fn bad_rec_self_shadow(p BoxI) Int
+    ensures result == 0
+{
+    let p = BoxI { v = p.v + 1 }
+    9
+}
+
+pub fn bad_list_self_shadow(a List[Int]) Int
+    ensures result == 0
+{
+    let a = list_filled(len(a) + 1, 0)
+    9
+}
+
+pub fn bad_call_ensures_self_shadow(x Int) Int
+    ensures result == 0
+{
+    let x = inc_i(x)
+    9
+}
+"#;
+        let rep1 = check_program(&parse(self_shadow_bad).unwrap());
+        assert!(
+            !rep1.ok && rep1.diagnostics.iter().filter(|d| d.code == "V1004").count() == 4,
+            "expected all 4 self-shadowing functions to fail `ensures result == 0` with V1004, got: {:?}",
+            rep1.diagnostics
+        );
+
+        // Positive control: self-shadowing preserves accurate SSA relation (`x_new == x_old + 1`)!
+        let self_shadow_ok = r#"
+pub fn ok_int_self_shadow(x Int) Int
+    ensures result == x + 1
+{
+    let x = x + 1
+    x
+}
+"#;
+        let rep1_ok = check_program(&parse(self_shadow_ok).unwrap());
+        assert!(
+            rep1_ok.ok,
+            "expected `let x = x + 1; x` to prove `ensures result == x + 1`: {:?}",
+            rep1_ok.diagnostics
+        );
+
+        // 2. P1-3: `ensures result == x` MUST refer to parameter `x`, NOT a shadowed `let x = 7`!
+        let contract_param_shadow_bad = r#"
+pub fn bad_param_shadow(x Int) Int
+    ensures result == x
+{
+    let x = 7
+    x
+}
+"#;
+        let rep2 = check_program(&parse(contract_param_shadow_bad).unwrap());
+        assert!(
+            !rep2.ok && rep2.diagnostics.iter().any(|d| d.code == "V1004"),
+            "expected `fn f(x) ensures result == x {{ let x = 7; x }}` to fail V1004, got: {:?}",
+            rep2.diagnostics
+        );
+
+        // 3. P1-4: Float32 comparison `x <= 16777219.0` rounds RHS to `16777220.0_f32` at runtime!
+        let f32_cmp_bad = r#"
+pub type Le16777219 = Float where self <= 16777219.0
+
+pub fn bad_f32_cmp(x Float32) Le16777219 {
+    if x <= 16777219.0 {
+        x as Float
+    } else {
+        0.0
+    }
+}
+"#;
+        let rep3_bad = check_program(&parse(f32_cmp_bad).unwrap());
+        assert!(
+            !rep3_bad.ok && rep3_bad.diagnostics.iter().any(|d| d.code == "E0410" || d.code == "E0411"),
+            "expected Float32 `x <= 16777219.0` returning `Le16777219` to fail (x=16777220), got: {:?}",
+            rep3_bad.diagnostics
+        );
+
+        let f32_cmp_ok = r#"
+pub type Le16777220 = Float where self <= 16777220.0
+
+pub fn ok_f32_cmp(x Float32) Le16777220 {
+    if x <= 16777219.0 {
+        x as Float
+    } else {
+        0.0
+    }
+}
+"#;
+        let rep3_ok = check_program(&parse(f32_cmp_ok).unwrap());
+        assert!(
+            rep3_ok.ok,
+            "expected Float32 `x <= 16777219.0` returning `Le16777220` to pass: {:?}",
+            rep3_ok.diagnostics
+        );
+
+        // 4. P1-5: Tuple & VariantMulti pattern bindings must NOT inherit outer `Pos` constraint!
+        let tuple_match_bad = r#"
+pub type Pos = Int where self > 0
+
+pub enum PairE {
+    Pair(Int, Int),
+}
+
+pub fn bad_tuple_match(x Pos, p (Int, Int)) Pos {
+    match p {
+        (x, _) => x,
+    }
+}
+
+pub fn bad_variant_multi_match(x Pos, e PairE) Pos {
+    match e {
+        Pair(x, _) => x,
+    }
+}
+"#;
+        let rep4 = check_program(&parse(tuple_match_bad).unwrap());
+        assert!(
+            !rep4.ok && rep4.diagnostics.len() >= 2,
+            "expected shadowed tuple & VariantMulti pattern bindings to fail Pos check, got: {:?}",
+            rep4.diagnostics
+        );
+
+        // 5. P1-6: Global `const RATE Float = 1.0` must NOT override parameter or local `RATE`!
+        let const_shadow_bad = r#"
+pub type Fin = Float where is_finite(self)
+
+const RATE Float = 1.0
+
+pub fn bad_param_const_shadow(RATE Float) Fin {
+    RATE
+}
+
+pub fn bad_let_const_shadow(y Float) Fin {
+    let RATE = y
+    RATE
+}
+"#;
+        let rep5_bad = check_program(&parse(const_shadow_bad).unwrap());
+        assert!(
+            !rep5_bad.ok && rep5_bad.diagnostics.len() >= 2,
+            "expected parameter and local shadowing global const `RATE` to fail Fin check, got: {:?}",
+            rep5_bad.diagnostics
+        );
+
+        let const_unshadowed_ok = r#"
+pub type Fin = Float where is_finite(self)
+
+const RATE Float = 1.0
+
+pub fn ok_global_const() Fin {
+    RATE
+}
+"#;
+        let rep5_ok = check_program(&parse(const_unshadowed_ok).unwrap());
+        assert!(
+            rep5_ok.ok,
+            "expected unshadowed global const `RATE` to satisfy Fin: {:?}",
+            rep5_ok.diagnostics
+        );
+
+        // 6. P1-7: Scalar (`x = y`) and field (`p.v = y`) assignments must clear old float facts!
+        let assign_float_bad = r#"
+pub type Fin = Float where is_finite(self)
+
+pub record BoxF {
+    v Float
+}
+
+pub fn bad_scalar_assign(y Float) Fin {
+    var x = 1.0
+    x = y
+    x
+}
+
+pub fn bad_field_assign(y Float) Fin {
+    var p = BoxF { v = 1.0 }
+    p.v = y
+    p.v
+}
+"#;
+        let rep6 = check_program(&parse(assign_float_bad).unwrap());
+        assert!(
+            !rep6.ok && rep6.diagnostics.len() >= 2,
+            "expected scalar & field float assignment to unconstrained y to fail Fin check, got: {:?}",
+            rep6.diagnostics
+        );
+
+        // 7. P2-8: Cross-type shadowing (`x Float` -> `let x = i Int`) must NOT cause Z3 sort error!
+        let cross_type_shadow_ok = r#"
+pub fn ok_cross_type_shadow(x Float, i Int) Int
+    ensures result == i
+{
+    let x = i
+    x
+}
+"#;
+        let rep7 = check_program(&parse(cross_type_shadow_ok).unwrap());
+        assert!(
+            rep7.ok,
+            "expected cross-type shadowing `x Float` -> `let x = i Int` to prove `ensures result == i`: {:?}",
+            rep7.diagnostics
+        );
+    }
 }

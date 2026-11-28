@@ -186,7 +186,7 @@ fn disk_cache_path() -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v4.json"))
+    Some(cwd.join(".tenon-cache").join("vc_cache_v5.json"))
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
@@ -214,7 +214,7 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
         return;
     }
     if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v4.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!("vc_cache_v5.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }

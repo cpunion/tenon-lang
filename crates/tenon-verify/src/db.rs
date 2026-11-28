@@ -485,7 +485,7 @@ impl IncrementalDb {
 /// Cache format/semantics version for `.tenon-cache/verify_<ver>.json`.
 /// Bump whenever verifier semantics change (e.g. IEEE-754 float SMT / L0 / Fail-Closed rules)
 /// so previously cached PASS reports from older verifier versions are never reused.
-pub const VERIFY_CACHE_VERSION: &str = "v6";
+pub const VERIFY_CACHE_VERSION: &str = "v7";
 
 /// Persistent disk verification cache (`.tenon-cache/verify_v4.json`) keyed by full structural
 /// SHA-256 hash (`program_full_hash` covering all items, fields, variadic flags, views, metadata).

@@ -330,7 +330,7 @@ fn proved_call_mentions_var(call_key: &str, name: &str) -> bool {
         .any(|arg| key_matches_var(arg.trim(), name))
 }
 
-fn collect_l0_pattern_bindings(pat: &Pattern, out: &mut BTreeSet<String>) {
+pub fn collect_pattern_bindings(pat: &Pattern, out: &mut BTreeSet<String>) {
     match pat {
         Pattern::Ident(s, _) => {
             if s != "None" && s != "_" {
@@ -340,6 +340,11 @@ fn collect_l0_pattern_bindings(pat: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Variant { binding: Some(b), .. } => {
             if b != "_" {
                 out.insert(b.clone());
+            }
+        }
+        Pattern::VariantMulti { patterns, .. } | Pattern::Tuple(patterns, _) => {
+            for p in patterns {
+                collect_pattern_bindings(p, out);
             }
         }
         _ => {}
@@ -976,10 +981,17 @@ impl L0Env {
                 Some(ScalarKind::F16 | ScalarKind::BF16) => None,
                 _ => Some((*x, *x)),
             },
-            ExprKind::Int(n) => {
-                let f = *n as f64;
-                Some((f, f))
-            }
+            ExprKind::Int(n) => match default_prec {
+                Some(ScalarKind::F32) => {
+                    let f = (*n as f32) as f64;
+                    Some((f, f))
+                }
+                Some(ScalarKind::F16 | ScalarKind::BF16) => None,
+                _ => {
+                    let f = *n as f64;
+                    Some((f, f))
+                }
+            },
             ExprKind::Ident(s) => {
                 let k = resolve_self(s, self_var);
                 self.floats.get(&k).copied()
@@ -1182,6 +1194,12 @@ impl L0Env {
                                         type_aliases: self.type_aliases.clone(),
                                         ..Default::default()
                                     };
+                                    if let Some(sk) = self
+                                        .resolve_base_scalar(&alias.base)
+                                        .filter(|k| k.is_float())
+                                    {
+                                        senv.float_precisions.insert("result".into(), sk);
+                                    }
                                     senv.assume_float_expr(&pred, Some("result"));
                                     return senv.floats.get("result").copied();
                                 }
@@ -1255,43 +1273,64 @@ impl L0Env {
                 self.assume_float_expr(right, self_var);
             }
             ExprKind::Binary { op, left, right } => {
-                if let (Some(v), Some((r0, r1))) = (
-                    expr_var_name(left, self_var),
-                    self.eval_abs_float(right, self_var),
-                ) {
-                    let (cur_lo, cur_hi) = self.floats.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
-                    let (nlo, nhi) = match op {
-                        BinOp::Ge | BinOp::Gt => {
-                            if (*op == BinOp::Gt && r0 >= 0.0) || (*op == BinOp::Ge && r0 > 0.0) {
-                                self.nonzero_floats.insert(v.clone());
-                            }
-                            (cur_lo.max(r0), cur_hi)
-                        }
-                        BinOp::Le | BinOp::Lt => {
-                            if (*op == BinOp::Lt && r1 <= 0.0) || (*op == BinOp::Le && r1 < 0.0) {
-                                self.nonzero_floats.insert(v.clone());
-                            }
-                            (cur_lo, cur_hi.min(r1))
-                        }
-                        BinOp::Eq => (cur_lo.max(r0), cur_hi.min(r1)),
-                        _ => (cur_lo, cur_hi),
-                    };
-                    if nlo <= nhi {
-                        self.floats.insert(v, (nlo, nhi));
+                if let Some(v) = expr_var_name(left, self_var) {
+                    let v_sk = self.float_precisions.get(&v).copied();
+                    if matches!(v_sk, Some(ScalarKind::F16 | ScalarKind::BF16)) {
+                        return;
                     }
-                } else if let (Some((l0, l1)), Some(v)) = (
-                    self.eval_abs_float(left, self_var),
-                    expr_var_name(right, self_var),
-                ) {
-                    let (cur_lo, cur_hi) = self.floats.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
-                    let (nlo, nhi) = match op {
-                        BinOp::Le | BinOp::Lt => (cur_lo.max(l0), cur_hi),
-                        BinOp::Ge | BinOp::Gt => (cur_lo, cur_hi.min(l1)),
-                        BinOp::Eq => (cur_lo.max(l0), cur_hi.min(l1)),
-                        _ => (cur_lo, cur_hi),
-                    };
-                    if nlo <= nhi {
-                        self.floats.insert(v, (nlo, nhi));
+                    if let Some((r0_raw, r1_raw)) = self.eval_abs_float_with_prec(right, self_var, v_sk) {
+                        // In `Float32` comparisons (`x <= 16777219.0`), runtime rounds the RHS
+                        // literal to `f32` (`16777220.0_f32`) BEFORE comparing; ensure outward
+                        // rounding in `f32` so `x <= 16777219.0` records upper bound `16777220.0`!
+                        let (r0, r1) = if v_sk == Some(ScalarKind::F32) {
+                            (f64_to_f32_down(r0_raw) as f64, f64_to_f32_up(r1_raw) as f64)
+                        } else {
+                            (r0_raw, r1_raw)
+                        };
+                        let (cur_lo, cur_hi) = self.floats.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                        let (nlo, nhi) = match op {
+                            BinOp::Ge | BinOp::Gt => {
+                                if (*op == BinOp::Gt && r0 >= 0.0) || (*op == BinOp::Ge && r0 > 0.0) {
+                                    self.nonzero_floats.insert(v.clone());
+                                }
+                                (cur_lo.max(r0), cur_hi)
+                            }
+                            BinOp::Le | BinOp::Lt => {
+                                if (*op == BinOp::Lt && r1 <= 0.0) || (*op == BinOp::Le && r1 < 0.0) {
+                                    self.nonzero_floats.insert(v.clone());
+                                }
+                                (cur_lo, cur_hi.min(r1))
+                            }
+                            BinOp::Eq => (cur_lo.max(r0), cur_hi.min(r1)),
+                            _ => (cur_lo, cur_hi),
+                        };
+                        if nlo <= nhi {
+                            self.floats.insert(v, (nlo, nhi));
+                        }
+                        return;
+                    }
+                }
+                if let Some(v) = expr_var_name(right, self_var) {
+                    let v_sk = self.float_precisions.get(&v).copied();
+                    if matches!(v_sk, Some(ScalarKind::F16 | ScalarKind::BF16)) {
+                        return;
+                    }
+                    if let Some((l0_raw, l1_raw)) = self.eval_abs_float_with_prec(left, self_var, v_sk) {
+                        let (l0, l1) = if v_sk == Some(ScalarKind::F32) {
+                            (f64_to_f32_down(l0_raw) as f64, f64_to_f32_up(l1_raw) as f64)
+                        } else {
+                            (l0_raw, l1_raw)
+                        };
+                        let (cur_lo, cur_hi) = self.floats.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                        let (nlo, nhi) = match op {
+                            BinOp::Le | BinOp::Lt => (cur_lo.max(l0), cur_hi),
+                            BinOp::Ge | BinOp::Gt => (cur_lo, cur_hi.min(l1)),
+                            BinOp::Eq => (cur_lo.max(l0), cur_hi.min(l1)),
+                            _ => (cur_lo, cur_hi),
+                        };
+                        if nlo <= nhi {
+                            self.floats.insert(v, (nlo, nhi));
+                        }
                     }
                 }
             }
@@ -1910,7 +1949,7 @@ impl L0Env {
                     }
                     let mut bound = BTreeSet::new();
                     for pat in &arm.patterns {
-                        collect_l0_pattern_bindings(pat, &mut bound);
+                        collect_pattern_bindings(pat, &mut bound);
                     }
                     let av = if bound.is_empty() {
                         self.eval_abs_int(&arm.body, self_var)
@@ -2143,9 +2182,20 @@ impl L0Env {
 
         // 2c. Float interval comparison check (`NonNegFloat` / `FiniteFloat` bounds in <0.01ms!)
         if is_float_cmp {
+            let cmp_prec = Self::combine_float_prec(
+                self.expr_float_prec(left, self_var),
+                self.expr_float_prec(right, self_var),
+            );
+            if cmp_prec == Some(FloatPrec::SubF32) {
+                return L0Result::Unknown;
+            }
+            let cmp_sk = match cmp_prec {
+                Some(FloatPrec::F32) => Some(ScalarKind::F32),
+                _ => Some(ScalarKind::F64),
+            };
             if let (Some((l0, l1)), Some((r0, r1))) = (
-                self.eval_abs_float(left, self_var),
-                self.eval_abs_float(right, self_var),
+                self.eval_abs_float_with_prec(left, self_var, cmp_sk),
+                self.eval_abs_float_with_prec(right, self_var, cmp_sk),
             ) {
                 match op {
                     BinOp::Ge if l0 >= r1 => return L0Result::Proved,

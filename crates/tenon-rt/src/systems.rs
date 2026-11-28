@@ -857,6 +857,38 @@ pub extern "C" fn tenon_bf16_to_f64(bits: i64) -> i64 {
 // 4. Real OS Multi-Threading, Explicit-Ordering Atomics, Mutex & Channel
 // =========================================================================
 
+type JitOwnerToken = std::sync::Arc<dyn std::any::Any + Send + Sync>;
+
+thread_local! {
+    static ACTIVE_JIT_OWNER: std::cell::RefCell<Option<JitOwnerToken>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard binding the currently executing Cranelift JIT module's lifetime token
+/// to the active thread so any background thread or M:N scheduler task spawned while
+/// JIT code is running retains the module's executable arena until the task exits.
+pub struct ActiveJitGuard {
+    prev: Option<JitOwnerToken>,
+}
+
+impl Drop for ActiveJitGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_JIT_OWNER.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+pub fn enter_jit_owner(owner: JitOwnerToken) -> ActiveJitGuard {
+    let prev = ACTIVE_JIT_OWNER.with(|slot| slot.borrow_mut().replace(owner));
+    ActiveJitGuard { prev }
+}
+
+fn current_jit_owner() -> Option<JitOwnerToken> {
+    ACTIVE_JIT_OWNER.with(|slot| slot.borrow().clone())
+}
+
 static NEXT_THREAD_ID: AtomicI64 = AtomicI64::new(1);
 
 fn thread_table() -> &'static Mutex<BTreeMap<i64, JoinHandle<i64>>> {
@@ -870,7 +902,11 @@ pub extern "C" fn tenon_thread_spawn(closure_ptr: i64) -> i64 {
         return 0;
     }
     let retained = tenon_rc_inc(closure_ptr);
+    let jit_owner = current_jit_owner();
     let handle = thread::spawn(move || {
+        // Keep the JIT arena mapped for the full duration of this OS thread
+        // (and propagate it to any nested `thread_spawn` / `task_spawn` calls).
+        let _jit_guard = jit_owner.map(enter_jit_owner);
         let fn_addr = unsafe { *fields_ptr(retained as *mut ObjHeader) };
         let res = if fn_addr != 0 {
             let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fn_addr as usize) };
@@ -916,6 +952,7 @@ pub extern "C" fn tenon_thread_hw_concurrency() -> i64 {
 
 struct JitTask {
     closure: i64,
+    jit_owner: Mutex<Option<JitOwnerToken>>,
     done: std::sync::atomic::AtomicBool,
     result: AtomicI64,
 }
@@ -968,6 +1005,11 @@ fn ensure_jit_workers_started() {
 }
 
 fn run_jit_task(t: &JitTask) {
+    // Take ownership of the JIT arena token for the full duration of this task
+    // (propagating it to nested spawns and releasing it immediately after completion
+    // even if the caller never joins the handle).
+    let owner = t.jit_owner.lock().unwrap().take();
+    let _jit_guard = owner.map(enter_jit_owner);
     let cl = t.closure;
     let fn_addr = unsafe { *fields_ptr(cl as *mut ObjHeader) };
     let res = if fn_addr != 0 {
@@ -990,6 +1032,7 @@ pub extern "C" fn tenon_sched_spawn(closure_ptr: i64) -> i64 {
     ensure_jit_workers_started();
     let t = std::sync::Arc::new(JitTask {
         closure: tenon_rc_inc(closure_ptr),
+        jit_owner: Mutex::new(current_jit_owner()),
         done: std::sync::atomic::AtomicBool::new(false),
         result: AtomicI64::new(0),
     });
