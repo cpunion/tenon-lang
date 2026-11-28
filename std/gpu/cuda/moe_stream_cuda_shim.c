@@ -17025,6 +17025,8 @@ static int64_t cm_hybrid_2d_step(CmModel* m, int64_t tok_id, uint32_t pos) {
 // ============================================================================
 // Public Exported C ABI for Tenon (`std/gpu/cuda/moe_stream_cuda.tn`)
 // ============================================================================
+static void cm_model_release_resources(CmModel* m, int64_t handle);
+
 int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64_t use_nocache, int64_t enable_overlap) {
     if (!tn_cumoe_init() || !path_cstr) return 0;
     int slot = -1;
@@ -17049,15 +17051,15 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
     strncpy(shard_paths[0], path0, sizeof(shard_paths[0]) - 1);
 
     CmTensorInfo* tlist = NULL; uint64_t tcount = 0; int split_count = 1;
-    if (!cm_parse_shard(shard_paths[0], 0, 1, m, &tlist, &tcount, &split_count)) { free(tlist); return 0; }
+    if (!cm_parse_shard(shard_paths[0], 0, 1, m, &tlist, &tcount, &split_count)) goto load_fail;
     if (split_count > CM_MAX_SHARDS) split_count = CM_MAX_SHARDS;
     m->n_shards = split_count;
     for (int s = 1; s < split_count; s++) {
         const char* mk = strstr(path0, "-00001-of-");
-        if (!mk) { free(tlist); return 0; }
+        if (!mk) goto load_fail;
         size_t pref = (size_t)(mk - path0);
         snprintf(shard_paths[s], sizeof(shard_paths[s]), "%.*s-%05d-of-%s", (int)pref, path0, s + 1, mk + 10);
-        if (!cm_parse_shard(shard_paths[s], s, 0, m, &tlist, &tcount, NULL)) { free(tlist); return 0; }
+        if (!cm_parse_shard(shard_paths[s], s, 0, m, &tlist, &tcount, NULL)) goto load_fail;
     }
 
     if (m->nextn_layers > 0 && m->n_layers > m->nextn_layers) m->n_layers -= m->nextn_layers;
@@ -17227,14 +17229,18 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
 
     for (int s = 0; s < m->n_shards; s++) {
         cm_stat_t st;
-        if (cm_stat(shard_paths[s], &st) != 0) { free(tlist); return 0; }
+        if (cm_stat(shard_paths[s], &st) != 0) goto load_fail;
         m->shard_sizes[s] = (size_t)st.st_size;
         m->total_disk_bytes += (uint64_t)st.st_size;
         m->fds[s] = cm_open_ro(shard_paths[s]);
-        if (m->fds[s] < 0) { free(tlist); return 0; }
+        if (m->fds[s] < 0) goto load_fail;
 #if defined(_WIN32)
-        // Dedicated FILE_FLAG_OVERLAPPED handle so production shard reads enter Windows 11 IOCP!
+        // Dedicated FILE_FLAG_OVERLAPPED handle explicitly attached to this model's IOCP
+        // (and deterministically detached + closed in `cm_model_release_resources`).
         m->io_hfiles[s] = tn_io_win_open_overlapped(shard_paths[s], 0);
+        if (m->io_hfiles[s] != INVALID_HANDLE_VALUE) {
+            (void)tn_io_win_attach_iocp(&m->io_eng, m->io_hfiles[s]);
+        }
 #endif
         if (!m->use_nocache) {
 #if defined(_WIN32)
@@ -17554,6 +17560,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
         }
     }
     free(tlist);
+    tlist = NULL;
     for (int L = 0; L < m->n_layers; L++) {
         CmLayer* ly = &m->layers[L];
         if (!ly->ffn_norm.dptr && ly->post_attn_norm.dptr) {
@@ -17820,7 +17827,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
                     if (g_cu.cuMemAlloc(&m->ep[r].cache_dptr[L], cbytes_r) != CUDA_SUCCESS) {
                         free(tmp_exp); g_cu.cuCtxSetCurrent(g_cu.ctx);
                         fprintf(stderr, "[tenon-cuda-stream] EP GPU %d OOM allocating layer %d (%zu MiB)\n", r, L, cbytes_r >> 20);
-                        return 0;
+                        goto load_fail;
                     }
                     if (tmp_exp) {
                         for (int ls = 0; ls < m->ep_exp_per_rank; ls++) {
@@ -17838,7 +17845,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
                 size_t cbytes = (size_t)m->cache_slots_per_layer * (size_t)ly->slot_stride_bytes;
                 if (g_cu.cuMemAlloc(&ly->cache_dptr, cbytes) != CUDA_SUCCESS) {
                     fprintf(stderr, "[tenon-cuda-stream] VRAM OOM allocating layer %d cache (%zu MiB)\n", L, cbytes >> 20);
-                    return 0;
+                    goto load_fail;
                 }
                 if (m->resident_mode) {
                     // Tenon v7: Preload ALL resident experts directly into VRAM (`slot == eid`) -> ZERO-sync GPU fast-path!
@@ -18068,6 +18075,12 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
 
     m->active = 1;
     return (int64_t)slot;
+
+load_fail:
+    free(tlist);
+    tlist = NULL;
+    cm_model_release_resources(m, (int64_t)slot);
+    return 0;
 }
 
 int64_t tn_cumoe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr, int64_t slot_ids_ptr, int64_t n_active, int64_t out_toks_ptr);
@@ -24825,9 +24838,14 @@ int64_t tn_cumoe_audio_free(int64_t audio_h) {
 
 static void cm_free_dptr(CUdeviceptr* p) { if (*p) { g_cu.cuMemFree(*p); *p = 0; } }
 
-int64_t tn_cumoe_free(int64_t handle) {
-    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
-    CmModel* m = &g_cm[handle];
+// Unified resource teardown shared by `tn_cumoe_free` AND every partial-load error path in
+// `tn_cumoe_load_gguf`, guaranteeing zero leaked Windows `io_hfiles` / IOCP registrations /
+// `fds` / `mmap` views / `io_eng` / VRAM / host pinned allocations on mid-load OOM or parse failure.
+static void cm_model_release_resources(CmModel* m, int64_t handle) {
+    if (!m) return;
+    int n_layers_clean = m->n_layers;
+    if (n_layers_clean < 0) n_layers_clean = 0;
+    if (n_layers_clean > CM_MAX_LAYERS) n_layers_clean = CM_MAX_LAYERS;
     cm_promo_stop(m);
     cm_cpu_pool_stop(m);
     cm_io_pool_stop(m);
@@ -24835,19 +24853,19 @@ int64_t tn_cumoe_free(int64_t handle) {
     if (m->dma_stream) g_cu.cuStreamSynchronize(m->dma_stream);
     if (m->tp_size > 1 && m->tp) {
         for (int r = 0; r < m->tp_size; r++) {
-            g_cu.cuCtxSetCurrent(g_cu.gpus[m->tp[r].dev_idx].ctx);
+            if (g_cu.gpus[m->tp[r].dev_idx].ctx) g_cu.cuCtxSetCurrent(g_cu.gpus[m->tp[r].dev_idx].ctx);
             if (m->tp[r].stream) g_cu.cuStreamSynchronize(m->tp[r].stream);
         }
-        g_cu.cuCtxSetCurrent(g_cu.ctx);
+        if (g_cu.ctx) g_cu.cuCtxSetCurrent(g_cu.ctx);
     }
     // CRITICAL: Destroy ALL captured CUDA GraphExecs (1x & Multi-GPU NCCL TP graphs) BEFORE ncclCommDestroy & cuMemFree!
     cm_cb_graph_clear(m);
     if (m->tp_size > 1 && m->tp) {
         for (int r = 0; r < m->tp_size; r++) {
             CmTpRank* tr = &m->tp[r];
-            g_cu.cuCtxSetCurrent(g_cu.gpus[tr->dev_idx].ctx);
+            if (g_cu.gpus[tr->dev_idx].ctx) g_cu.cuCtxSetCurrent(g_cu.gpus[tr->dev_idx].ctx);
             if (tr->stream) g_cu.cuStreamSynchronize(tr->stream);
-            for (int L = 0; L < m->n_layers; L++) {
+            for (int L = 0; L < n_layers_clean; L++) {
                 CmTpLayer* tl = &tr->layers[L];
                 cm_free_dptr(&tl->k_cache_base); cm_free_dptr(&tl->v_cache_base);
                 cm_free_dptr(&tl->attn_norm.dptr); cm_free_dptr(&tl->wq.dptr); cm_free_dptr(&tl->wk.dptr);
@@ -24892,7 +24910,7 @@ int64_t tn_cumoe_free(int64_t handle) {
             if (g_cu.ncclGroupEnd) g_cu.ncclGroupEnd();
             m->tp_nccl_ok = 0;
         }
-        g_cu.cuCtxSetCurrent(g_cu.ctx);
+        if (g_cu.ctx) g_cu.cuCtxSetCurrent(g_cu.ctx);
         for (int r = 0; r < m->tp_size; r++) { if (m->h_tp_buf[r]) { g_cu.cuMemFreeHost(m->h_tp_buf[r]); m->h_tp_buf[r] = NULL; } }
         if (m->h_tp_sum) { g_cu.cuMemFreeHost(m->h_tp_sum); m->h_tp_sum = NULL; }
         free(m->tp); m->tp = NULL; m->tp_size = 0; m->tp_host_cap = 0;
@@ -24904,15 +24922,15 @@ int64_t tn_cumoe_free(int64_t handle) {
         }
         for (int r = 0; r < m->ep_size; r++) {
             CmEpRank* er = &m->ep[r];
-            g_cu.cuCtxSetCurrent(g_cu.gpus[er->dev_idx].ctx);
+            if (g_cu.gpus[er->dev_idx].ctx) g_cu.cuCtxSetCurrent(g_cu.gpus[er->dev_idx].ctx);
             if (er->stream) g_cu.cuStreamSynchronize(er->stream);
-            for (int L = 0; L < m->n_layers; L++) cm_free_dptr(&er->cache_dptr[L]);
+            for (int L = 0; L < n_layers_clean; L++) cm_free_dptr(&er->cache_dptr[L]);
             cm_free_dptr(&er->d_xn); cm_free_dptr(&er->d_eidx); cm_free_dptr(&er->d_ewt);
             cm_free_dptr(&er->d_h); cm_free_dptr(&er->d_part);
             if (er->ev_done) { g_cu.cuEventDestroy(er->ev_done); er->ev_done = NULL; }
             if (er->stream)  { g_cu.cuStreamDestroy(er->stream); er->stream = NULL; }
         }
-        g_cu.cuCtxSetCurrent(g_cu.ctx);
+        if (g_cu.ctx) g_cu.cuCtxSetCurrent(g_cu.ctx);
         for (int r = 0; r < m->ep_size; r++) {
             if (m->ep[r].h_eidx) { g_cu.cuMemFreeHost(m->ep[r].h_eidx); m->ep[r].h_eidx = NULL; }
             if (m->ep[r].h_ewt)  { g_cu.cuMemFreeHost(m->ep[r].h_ewt);  m->ep[r].h_ewt = NULL; }
@@ -24923,9 +24941,9 @@ int64_t tn_cumoe_free(int64_t handle) {
     if (m->pp_size > 1 && m->pp) {
         int P = m->pp_size;
         for (int r = 0; r < P; r++) {
-            g_cu.cuCtxSetCurrent(g_cu.gpus[r].ctx);
+            if (g_cu.gpus[r].ctx) g_cu.cuCtxSetCurrent(g_cu.gpus[r].ctx);
             CmTpRank* tr = &m->pp[r];
-            for (int L = m->pp_start[r]; L < m->pp_end[r]; L++) {
+            for (int L = m->pp_start[r]; L < m->pp_end[r] && L < n_layers_clean; L++) {
                 CmLayer* ly = &m->layers[L];
                 cm_free_dptr(&ly->k_cache_base); cm_free_dptr(&ly->v_cache_base);
                 ly->k_cache = 0; ly->v_cache = 0;
@@ -24945,14 +24963,14 @@ int64_t tn_cumoe_free(int64_t handle) {
             if (m->h_pp_bf16[r][0]) { g_cu.cuMemFreeHost(m->h_pp_bf16[r][0]); m->h_pp_bf16[r][0] = NULL; }
             if (m->h_pp_bf16[r][1]) { g_cu.cuMemFreeHost(m->h_pp_bf16[r][1]); m->h_pp_bf16[r][1] = NULL; }
         }
-        g_cu.cuCtxSetCurrent(g_cu.gpus[P - 1].ctx);
+        if (g_cu.gpus[P - 1].ctx) g_cu.cuCtxSetCurrent(g_cu.gpus[P - 1].ctx);
         cm_free_dptr(&m->out_norm.dptr); cm_free_dptr(&m->lm_head.dptr);
         cm_free_dptr(&m->pp_d_logits); cm_free_dptr(&m->pp_d_batch_logits);
         cm_free_dptr(&m->pp_d_argmax); cm_free_dptr(&m->pp_d_argmax_batch);
-        g_cu.cuCtxSetCurrent(g_cu.ctx);
+        if (g_cu.ctx) g_cu.cuCtxSetCurrent(g_cu.ctx);
         free(m->pp); m->pp = NULL; m->pp_size = 0;
     }
-    for (int L = 0; L < m->n_layers; L++) {
+    for (int L = 0; L < n_layers_clean; L++) {
         CmLayer* ly = &m->layers[L];
         free(ly->exp_bias_host); ly->exp_bias_host = NULL;
 #if defined(_WIN32)
@@ -25082,20 +25100,30 @@ int64_t tn_cumoe_free(int64_t handle) {
     }
     free(m->bpe_tok_ht); m->bpe_tok_ht = NULL; m->bpe_tok_cap = 0;
     free(m->bpe_merge_ht); m->bpe_merge_ht = NULL; m->bpe_merge_cap = 0;
+#if defined(_WIN32)
+    // Detach & close every overlapped shard HANDLE BEFORE destroying `m->io_eng` (and its IOCP CS).
+    for (int s = 0; s < CM_MAX_SHARDS; s++) {
+        if (m->io_hfiles[s] && m->io_hfiles[s] != INVALID_HANDLE_VALUE) {
+            tn_io_win_close_overlapped(&m->io_eng, &m->io_hfiles[s]);
+        }
+    }
+#endif
     tn_io_destroy(&m->io_eng);
-    for (int s = 0; s < m->n_shards; s++) {
+    for (int s = 0; s < CM_MAX_SHARDS; s++) {
 #if defined(_WIN32)
         if (m->mmap_ptrs[s]) { UnmapViewOfFile(m->mmap_ptrs[s]); m->mmap_ptrs[s] = NULL; }
         if (m->mmap_handles[s]) { CloseHandle(m->mmap_handles[s]); m->mmap_handles[s] = NULL; }
-        if (m->io_hfiles[s] && m->io_hfiles[s] != INVALID_HANDLE_VALUE) {
-            CloseHandle(m->io_hfiles[s]);
-            m->io_hfiles[s] = INVALID_HANDLE_VALUE;
-        }
 #else
         if (m->mmap_ptrs[s]) { munmap(m->mmap_ptrs[s], m->shard_sizes[s]); m->mmap_ptrs[s] = NULL; }
 #endif
         if (m->fds[s] >= 0) { cm_close_fd(m->fds[s]); m->fds[s] = -1; }
     }
+    m->n_shards = 0;
     m->active = 0;
+}
+
+int64_t tn_cumoe_free(int64_t handle) {
+    if (handle <= 0 || handle >= CM_MAX_MODELS || !g_cm[handle].active) return 0;
+    cm_model_release_resources(&g_cm[handle], handle);
     return 1;
 }

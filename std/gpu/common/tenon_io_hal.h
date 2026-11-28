@@ -557,7 +557,13 @@ static inline HANDLE tn_io_win_req_handle(const TnIoReq* r) {
     }
     return INVALID_HANDLE_VALUE;
 }
-static inline int tn_io_win_ensure_iocp_file(TnIoEngine* io, HANDLE hfile) {
+// Explicit lifecycle-bound Windows IOCP handle registration.
+// Never lazily cache caller-owned HANDLE numeric values in `tn_io_read_batch`:
+// if a caller closes a file and Windows reuses the HANDLE value for a new file,
+// a stale numeric cache entry would skip `CreateIoCompletionPort` and hang forever.
+// Instead, long-lived overlapped file owners call `tn_io_win_attach_iocp()` on open
+// and `tn_io_win_detach_iocp()` (or `tn_io_win_close_overlapped()`) strictly before close.
+static inline int tn_io_win_attach_iocp(TnIoEngine* io, HANDLE hfile) {
     if (!io || !io->iocp || !io->iocp_cs_ready || hfile == INVALID_HANDLE_VALUE || !hfile) return 0;
     EnterCriticalSection(&io->iocp_cs);
     for (int i = 0; i < io->iocp_file_count; i++) {
@@ -572,6 +578,38 @@ static inline int tn_io_win_ensure_iocp_file(TnIoEngine* io, HANDLE hfile) {
     }
     LeaveCriticalSection(&io->iocp_cs);
     return ok;
+}
+
+static inline void tn_io_win_detach_iocp(TnIoEngine* io, HANDLE hfile) {
+    if (!io || !io->iocp_cs_ready || hfile == INVALID_HANDLE_VALUE || !hfile) return;
+    EnterCriticalSection(&io->iocp_cs);
+    for (int i = 0; i < io->iocp_file_count; i++) {
+        if (io->iocp_files[i] == hfile) {
+            io->iocp_files[i] = io->iocp_files[--io->iocp_file_count];
+            io->iocp_files[io->iocp_file_count] = NULL;
+            break;
+        }
+    }
+    LeaveCriticalSection(&io->iocp_cs);
+}
+
+static inline void tn_io_win_close_overlapped(TnIoEngine* io, HANDLE* phfile) {
+    if (!phfile || !*phfile || *phfile == INVALID_HANDLE_VALUE) return;
+    HANDLE h = *phfile;
+    *phfile = INVALID_HANDLE_VALUE;
+    if (io) tn_io_win_detach_iocp(io, h);
+    CloseHandle(h);
+}
+
+static inline int tn_io_win_is_iocp_attached(TnIoEngine* io, HANDLE hfile) {
+    if (!io || !io->iocp || !io->iocp_cs_ready || hfile == INVALID_HANDLE_VALUE || !hfile) return 0;
+    int found = 0;
+    EnterCriticalSection(&io->iocp_cs);
+    for (int i = 0; i < io->iocp_file_count; i++) {
+        if (io->iocp_files[i] == hfile) { found = 1; break; }
+    }
+    LeaveCriticalSection(&io->iocp_cs);
+    return found;
 }
 #endif
 
@@ -705,7 +743,7 @@ static inline size_t tn_io_read_batch(TnIoEngine* io, const TnIoReq* reqs, int n
         handles[i] = tn_io_win_req_handle(&reqs[i]);
         use_iocp[i] = 0;
         if (reqs[i].len == 0 || !reqs[i].dst || handles[i] == INVALID_HANDLE_VALUE) continue;
-        if (can_iocp && tn_io_win_ensure_iocp_file(io, handles[i])) {
+        if (can_iocp && tn_io_win_is_iocp_attached(io, handles[i])) {
             use_iocp[i] = 1;
             n_iocp_reqs++;
         } else {
@@ -926,6 +964,7 @@ static inline int tn_io_self_test(void) {
             CloseHandle(hw);
             HANDLE hr = tn_io_win_open_overlapped(fname, 0);
             if (hr != INVALID_HANDLE_VALUE) {
+                int attached = tn_io_win_attach_iocp(&io, hr);
                 TnIoReq reqs[4];
                 memset(reqs, 0, sizeof(reqs));
                 for (int i = 0; i < 4; i++) {
@@ -935,8 +974,20 @@ static inline int tn_io_self_test(void) {
                     reqs[i].off   = (uint64_t)i * 16384u;
                 }
                 size_t got = tn_io_read_batch(&io, reqs, 4);
-                CloseHandle(hr);
-                if (got == N && memcmp(ref, dst, N) == 0 && io.iocp_batches > 0) ok = 1;
+                tn_io_win_close_overlapped(&io, &hr);
+                int iocp_ok = (attached && got == N && memcmp(ref, dst, N) == 0 && io.iocp_batches == 1 && io.iocp_file_count == 0);
+                // Verify unregistered / reopened handles (even if OS reuses the HANDLE value)
+                // NEVER hit a stale IOCP cache entry and complete cleanly via event-OVERLAPPED Path B.
+                int ev_ok = 0;
+                HANDLE hr2 = tn_io_win_open_overlapped(fname, 0);
+                if (hr2 != INVALID_HANDLE_VALUE) {
+                    memset(dst, 0, N);
+                    for (int i = 0; i < 4; i++) reqs[i].hfile = hr2;
+                    size_t got2 = tn_io_read_batch(&io, reqs, 4);
+                    CloseHandle(hr2);
+                    if (got2 == N && memcmp(ref, dst, N) == 0 && io.iocp_batches == 1) ev_ok = 1;
+                }
+                if (iocp_ok && ev_ok) ok = 1;
             }
             DeleteFileA(fname);
         }

@@ -2612,4 +2612,75 @@ pub pure fn scaler_step(s Scaler) PosFloat {
             promoted
         );
     }
+
+    #[test]
+    fn lerp_unit_emits_no_redundant_to_real_on_real_vars() {
+        let src = r#"
+pub type UnitFloat = Float where self >= 0.0 && self <= 1.0
+
+pub pure fn lerp_unit(a UnitFloat, b UnitFloat, t UnitFloat) UnitFloat {
+    (1.0 - t) * a + t * b
+}
+"#;
+        let prog = parse(src).unwrap();
+        begin_proof_recording();
+        let rep = check_program(&prog);
+        let certs = end_proof_recording();
+        assert!(
+            rep.ok,
+            "expected lerp_unit to verify cleanly: {:?}",
+            rep.diagnostics
+        );
+        let lerp_cert = certs
+            .iter()
+            .find(|c| c.smtlib2.contains("(declare-const __val Real)") && c.smtlib2.contains("(declare-const t Real)"))
+            .expect("expected Z3 SMT-LIB2 proof certificate for lerp_unit");
+        assert!(
+            !lerp_cert.smtlib2.contains("(to_real "),
+            "unexpected redundant `(to_real ...)` on already-Real variables in lerp_unit proof:\n{}",
+            lerp_cert.smtlib2
+        );
+        assert!(
+            lerp_cert.smtlib2.contains("(>= a 0.0)")
+                && lerp_cert.smtlib2.contains("(>= b 0.0)")
+                && lerp_cert.smtlib2.contains("(>= t 0.0)")
+                && lerp_cert.smtlib2.contains("(>= __val 0.0)"),
+            "expected direct Real comparisons in lerp_unit proof:\n{}",
+            lerp_cert.smtlib2
+        );
+
+        // Confirm Bool && Float never coerces Bool operands, Int -> Real still coerces Int,
+        // and Real-substituted `self` never gets redundant `(to_real ...)`.
+        let p_expr = parse("pub pure fn f() Bool { ok && self >= 0.0 }").unwrap();
+        let tenon_syntax::Item::Fn(fn_decl) = &p_expr.items[0] else {
+            panic!("expected fn");
+        };
+        let expr = fn_decl.body.tail.as_ref().unwrap();
+
+        let mut q_int = smt::SmtQuery::new(std::collections::BTreeMap::new());
+        q_int.declare_bool("ok");
+        q_int.declare_int("n");
+        let mut subst_int = std::collections::BTreeMap::new();
+        subst_int.insert("self".into(), "n".into());
+        q_int.add_premise_expr(expr, &subst_int).unwrap();
+        let rendered_int = q_int.render_smtlib().unwrap();
+        assert!(
+            rendered_int.contains("(and ok (>= (to_real n) 0.0))"),
+            "expected `(and ok (>= (to_real n) 0.0))`, got:\n{}",
+            rendered_int
+        );
+
+        let mut q_real = smt::SmtQuery::new(std::collections::BTreeMap::new());
+        q_real.declare_bool("ok");
+        q_real.declare_real("x");
+        let mut subst_real = std::collections::BTreeMap::new();
+        subst_real.insert("self".into(), "x".into());
+        q_real.add_premise_expr(expr, &subst_real).unwrap();
+        let rendered_real = q_real.render_smtlib().unwrap();
+        assert!(
+            rendered_real.contains("(and ok (>= x 0.0))") && !rendered_real.contains("(to_real "),
+            "expected `(and ok (>= x 0.0))` without `to_real`, got:\n{}",
+            rendered_real
+        );
+    }
 }

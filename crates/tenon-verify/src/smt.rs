@@ -994,7 +994,15 @@ fn encode_stmts(
     match first {
         Stmt::Let { name, value, .. } => {
             let v = encode_expr_with_reals(value, subst, real_vars)?;
-            let body = encode_stmts(rest, tail, subst, real_vars)?;
+            let mut next_subst = subst.clone();
+            next_subst.remove(name);
+            let mut next_reals = real_vars.clone();
+            if expr_is_real(value, subst, real_vars) {
+                next_reals.insert(name.clone());
+            } else {
+                next_reals.remove(name);
+            }
+            let body = encode_stmts(rest, tail, &next_subst, &next_reals)?;
             Ok(format!("(let (({} {})) {})", smt_ident(name), v, body))
         }
         Stmt::Return { value: Some(e), .. } => encode_expr_with_reals(e, subst, real_vars),
@@ -1039,15 +1047,172 @@ fn format_smt_real(x: f64) -> Result<String, String> {
     }
 }
 
-fn expr_is_real(expr: &Expr, real_vars: &BTreeSet<String>) -> bool {
+fn split_smt_sexpr_args(sexpr: &str) -> Vec<&str> {
+    let trimmed = sexpr.trim();
+    let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return Vec::new();
+    };
+    let bytes = inner.as_bytes();
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        if bytes[i] == b'(' {
+            let mut depth = 0usize;
+            while i < bytes.len() {
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'(' && bytes[i] != b')' {
+                i += 1;
+            }
+        }
+        if i > start {
+            parts.push(&inner[start..i]);
+        }
+    }
+    parts
+}
+
+fn smt_term_is_real(term: &str, real_vars: &BTreeSet<String>) -> bool {
+    let t = term.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if real_vars.contains(t) || real_vars.contains(&smt_ident(t)) {
+        return true;
+    }
+    if t.contains('.') && t.parse::<f64>().is_ok() {
+        return true;
+    }
+    if t.starts_with('(') {
+        let parts = split_smt_sexpr_args(t);
+        let Some(&head) = parts.first() else {
+            return false;
+        };
+        return match head {
+            "to_real" => true,
+            "+" | "-" | "*" | "/" => parts[1..].iter().any(|arg| smt_term_is_real(arg, real_vars)),
+            "ite" if parts.len() == 4 => {
+                smt_term_is_real(parts[2], real_vars) || smt_term_is_real(parts[3], real_vars)
+            }
+            "let" if parts.len() == 3 => smt_term_is_real(parts[2], real_vars),
+            _ => false,
+        };
+    }
+    false
+}
+
+fn block_is_real(
+    blk: &Block,
+    subst: &BTreeMap<String, String>,
+    real_vars: &BTreeSet<String>,
+) -> bool {
+    let mut cur_subst = subst.clone();
+    let mut cur_reals = real_vars.clone();
+    for stmt in &blk.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                let is_r = expr_is_real(value, &cur_subst, &cur_reals);
+                cur_subst.remove(name);
+                if is_r {
+                    cur_reals.insert(name.clone());
+                } else {
+                    cur_reals.remove(name);
+                }
+            }
+            Stmt::Return { value: Some(e), .. } => {
+                return expr_is_real(e, &cur_subst, &cur_reals);
+            }
+            _ => {}
+        }
+    }
+    blk.tail
+        .as_deref()
+        .is_some_and(|e| expr_is_real(e, &cur_subst, &cur_reals))
+}
+
+fn expr_is_real(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+    real_vars: &BTreeSet<String>,
+) -> bool {
     match &expr.kind {
         ExprKind::Float(_) => true,
-        ExprKind::Ident(s) => real_vars.contains(s),
-        ExprKind::Old(inner) => expr_is_real(inner, real_vars),
-        ExprKind::Unary { expr: inner, .. } => expr_is_real(inner, real_vars),
-        ExprKind::Binary { left, right, .. } => {
-            expr_is_real(left, real_vars) || expr_is_real(right, real_vars)
+        ExprKind::Ident(s) => {
+            if let Some(rep) = subst.get(s) {
+                smt_term_is_real(rep, real_vars)
+            } else {
+                real_vars.contains(s) || real_vars.contains(&smt_ident(s))
+            }
         }
+        ExprKind::Field { target, field } => {
+            if let ExprKind::Ident(base) = &target.kind {
+                let full = format!("{}.{}", base, field);
+                if let Some(rep) = subst.get(&full) {
+                    return smt_term_is_real(rep, real_vars);
+                }
+                if base == "self" {
+                    if let Some(prefix) = subst.get("self") {
+                        let resolved = format!("{}.{}", prefix, field);
+                        return real_vars.contains(&resolved)
+                            || real_vars.contains(&smt_ident(&resolved));
+                    }
+                    return real_vars.contains(field) || real_vars.contains(&smt_ident(field));
+                }
+                return real_vars.contains(&full) || real_vars.contains(&smt_ident(&full));
+            }
+            false
+        }
+        ExprKind::Old(inner) => match &inner.kind {
+            ExprKind::Ident(s) => {
+                let old_name = format!("old__{}", s);
+                real_vars.contains(&old_name) || expr_is_real(inner, subst, real_vars)
+            }
+            ExprKind::Field { target, field } => {
+                if let ExprKind::Ident(base) = &target.kind {
+                    let old_name = format!("old__{}__{}", base, field);
+                    real_vars.contains(&old_name) || expr_is_real(inner, subst, real_vars)
+                } else {
+                    expr_is_real(inner, subst, real_vars)
+                }
+            }
+            _ => expr_is_real(inner, subst, real_vars),
+        },
+        ExprKind::Unary { op: UnOp::Neg, expr: inner } => expr_is_real(inner, subst, real_vars),
+        ExprKind::Unary { .. } => false,
+        ExprKind::Binary { op, left, right } => match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                expr_is_real(left, subst, real_vars) || expr_is_real(right, subst, real_vars)
+            }
+            _ => false,
+        },
+        ExprKind::If {
+            then_block,
+            else_branch,
+            ..
+        } => {
+            block_is_real(then_block, subst, real_vars)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|e| expr_is_real(e, subst, real_vars))
+        }
+        ExprKind::Block(blk) => block_is_real(blk, subst, real_vars),
         ExprKind::Cast { ty, .. } => matches!(
             ty.display_name().as_str(),
             "Float" | "Float32" | "Float64"
@@ -1104,7 +1269,7 @@ pub fn encode_expr_with_reals(
             let s = encode_expr_with_reals(inner, subst, real_vars)?;
             match ty.display_name().as_str() {
                 "Float" | "Float32" | "Float64" => {
-                    if expr_is_real(inner, real_vars) {
+                    if expr_is_real(inner, subst, real_vars) {
                         Ok(s)
                     } else {
                         Ok(format!("(to_real {})", s))
@@ -1112,7 +1277,7 @@ pub fn encode_expr_with_reals(
                 }
                 "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt8" | "UInt16" | "UInt32"
                 | "UInt64" | "USize" | "ISize" => {
-                    if expr_is_real(inner, real_vars) {
+                    if expr_is_real(inner, subst, real_vars) {
                         Ok(format!("(to_int {})", s))
                     } else {
                         Ok(s)
@@ -1146,14 +1311,29 @@ pub fn encode_expr_with_reals(
             }
         }
         ExprKind::Binary { op, left, right } => {
-            let is_real_op = expr_is_real(left, real_vars) || expr_is_real(right, real_vars);
+            let supports_real_coercion = matches!(
+                op,
+                BinOp::Add
+                    | BinOp::Sub
+                    | BinOp::Mul
+                    | BinOp::Div
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+            );
+            let left_real = expr_is_real(left, subst, real_vars);
+            let right_real = expr_is_real(right, subst, real_vars);
+            let is_real_op = supports_real_coercion && (left_real || right_real);
             let mut l = encode_expr_with_reals(left, subst, real_vars)?;
             let mut r = encode_expr_with_reals(right, subst, real_vars)?;
             if is_real_op {
-                if !expr_is_real(left, real_vars) {
+                if !left_real {
                     l = format!("(to_real {})", l);
                 }
-                if !expr_is_real(right, real_vars) {
+                if !right_real {
                     r = format!("(to_real {})", r);
                 }
             }
