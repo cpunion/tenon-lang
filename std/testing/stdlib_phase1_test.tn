@@ -1,4 +1,4 @@
-// std/stdlib_phase1_test.tn — Phase 1+2 Stdlib & Security Hardening Comprehensive Test Suite
+// std/testing/stdlib_phase1_test.tn — Phase 1+2 Stdlib & Security Hardening Comprehensive Test Suite
 // Verifies across Cranelift JIT & LLVM AOT (`live_objects == 0`):
 //   1. `std/collections/bitvec.tn` (`BitVec` popcnt/ctz/tail-masking/bitwise bulk ops)
 //   2. `std/collections/ordered_set.tn` (`OrderedSet[T Ord]` range/floor/ceil/algebra)
@@ -317,5 +317,5 @@ pub fn main() Int {
         test_args_and_log() +
         test_hashdos_and_dense_store()
     let _ = print_int(total)
-    total
+    if total == 7 { 0 } else { 1 }
 }
