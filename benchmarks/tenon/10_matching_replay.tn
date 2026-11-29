@@ -85,7 +85,8 @@ pub pure fn hist_percentile(hist List[Int], total Int, pct_num Int, pct_den Int 
 }
 
 // Mode A: Idiomatic boxed `Order` / `FillResult` replay
-pub fn run_record_replay(n_events Int, record_hist Bool, inout hist_out List[Int]) Int {
+// `lat_mode`: 0 = raw throughput, 1 = 64-order batch amortized, 2 = true single-order sampling
+pub fn run_record_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int {
     let slots = 4096
     let ticks = 256
     var book List[Order] = []
@@ -101,11 +102,12 @@ pub fn run_record_replay(n_events Int, record_hist Bool, inout hist_out List[Int
     var next_id = 1
     var checksum = 0
     var ev = 0
-    var batch_t0 = if record_hist { time_now_ns() } else { 0 }
+    var batch_t0 = if lat_mode == 1 { time_now_ns() } else { 0 }
     while ev < n_events {
-        if record_hist && (ev & 63) == 0 {
+        if lat_mode == 1 && (ev & 63) == 0 {
             batch_t0 = time_now_ns()
         }
+        let ord_t0 = if lat_mode == 2 { time_now_ns() } else { 0 }
 
         rng = next_rng(rng)
         let kind = rng % 100
@@ -200,8 +202,12 @@ pub fn run_record_replay(n_events Int, record_hist Bool, inout hist_out List[Int
             }
         }
 
-        if record_hist && (ev & 63) == 63 {
+        if lat_mode == 1 && (ev & 63) == 63 {
             let dt = (time_now_ns() - batch_t0) / 64
+            let b = if dt < 0 { 0 } else if dt >= 4095 { 4095 } else { dt }
+            hist_out[b] = hist_out[b] + 1
+        } else if lat_mode == 2 {
+            let dt = time_now_ns() - ord_t0
             let b = if dt < 0 { 0 } else if dt >= 4095 { 4095 } else { dt }
             hist_out[b] = hist_out[b] + 1
         }
@@ -216,7 +222,7 @@ pub fn run_record_replay(n_events Int, record_hist Bool, inout hist_out List[Int
 }
 
 // Mode B: Flat SoA `List[Int]` book (zero per-order record boxing, identical semantics & checksum)
-pub fn run_flat_replay(n_events Int, record_hist Bool, inout hist_out List[Int]) Int {
+pub fn run_flat_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int {
     let slots = 4096
     let ticks = 256
     var ord_id List[Int] = list_filled(slots, 0)
@@ -230,11 +236,12 @@ pub fn run_flat_replay(n_events Int, record_hist Bool, inout hist_out List[Int])
     var next_id = 1
     var checksum = 0
     var ev = 0
-    var batch_t0 = if record_hist { time_now_ns() } else { 0 }
+    var batch_t0 = if lat_mode == 1 { time_now_ns() } else { 0 }
     while ev < n_events {
-        if record_hist && (ev & 63) == 0 {
+        if lat_mode == 1 && (ev & 63) == 0 {
             batch_t0 = time_now_ns()
         }
+        let ord_t0 = if lat_mode == 2 { time_now_ns() } else { 0 }
 
         rng = next_rng(rng)
         let kind = rng % 100
@@ -333,8 +340,12 @@ pub fn run_flat_replay(n_events Int, record_hist Bool, inout hist_out List[Int])
             }
         }
 
-        if record_hist && (ev & 63) == 63 {
+        if lat_mode == 1 && (ev & 63) == 63 {
             let dt = (time_now_ns() - batch_t0) / 64
+            let b = if dt < 0 { 0 } else if dt >= 4095 { 4095 } else { dt }
+            hist_out[b] = hist_out[b] + 1
+        } else if lat_mode == 2 {
+            let dt = time_now_ns() - ord_t0
             let b = if dt < 0 { 0 } else if dt >= 4095 { 4095 } else { dt }
             hist_out[b] = hist_out[b] + 1
         }
@@ -349,7 +360,7 @@ pub fn run_flat_replay(n_events Int, record_hist Bool, inout hist_out List[Int])
 }
 
 // Mode C: Record book + `Map[Int, Int]` order-ID -> slot hash index
-pub fn run_map_replay(n_events Int, record_hist Bool, inout hist_out List[Int]) Int {
+pub fn run_map_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int {
     let slots = 4096
     let ticks = 256
     var book List[Order] = []
@@ -366,11 +377,12 @@ pub fn run_map_replay(n_events Int, record_hist Bool, inout hist_out List[Int]) 
     var next_id = 1
     var checksum = 0
     var ev = 0
-    var batch_t0 = if record_hist { time_now_ns() } else { 0 }
+    var batch_t0 = if lat_mode == 1 { time_now_ns() } else { 0 }
     while ev < n_events {
-        if record_hist && (ev & 63) == 0 {
+        if lat_mode == 1 && (ev & 63) == 0 {
             batch_t0 = time_now_ns()
         }
+        let ord_t0 = if lat_mode == 2 { time_now_ns() } else { 0 }
 
         rng = next_rng(rng)
         let kind = rng % 100
@@ -480,8 +492,12 @@ pub fn run_map_replay(n_events Int, record_hist Bool, inout hist_out List[Int]) 
             }
         }
 
-        if record_hist && (ev & 63) == 63 {
+        if lat_mode == 1 && (ev & 63) == 63 {
             let dt = (time_now_ns() - batch_t0) / 64
+            let b = if dt < 0 { 0 } else if dt >= 4095 { 4095 } else { dt }
+            hist_out[b] = hist_out[b] + 1
+        } else if lat_mode == 2 {
+            let dt = time_now_ns() - ord_t0
             let b = if dt < 0 { 0 } else if dt >= 4095 { 4095 } else { dt }
             hist_out[b] = hist_out[b] + 1
         }
@@ -500,47 +516,79 @@ pub fn main() Int {
     let mode = if mode_raw == "flat" { "flat" } else if mode_raw == "map" { "map" } else { "record" }
     let n_throughput = 200000
     let n_batches = 2000
-    let n_latency = n_batches * 64
+    let n_batch_orders = n_batches * 64
+    let n_single_orders = 50000
     var dummy_hist List[Int] = list_filled(4096, 0)
-    var lat_hist List[Int] = list_filled(4096, 0)
+    var batch_hist List[Int] = list_filled(4096, 0)
+    var single_hist List[Int] = list_filled(4096, 0)
 
-    // 1. Raw throughput pass (no per-order clock overhead)
+    // Measure empty `time_now_ns()` pair baseline so single-order quantiles show timer floor transparently
+    var clk_hist List[Int] = list_filled(4096, 0)
+    var ci = 0
+    while ci < 4096 {
+        let ct0 = time_now_ns()
+        let cdt = time_now_ns() - ct0
+        let cb = if cdt < 0 { 0 } else if cdt >= 4095 { 4095 } else { cdt }
+        clk_hist[cb] = clk_hist[cb] + 1
+        ci += 1
+    }
+    let clock_p50 = hist_percentile(clk_hist, 4096, 50, 100)
+
+    // 1. Raw throughput pass (zero per-order clock overhead)
     let t0 = time_now_ns()
     let cs = if mode == "flat" {
-        run_flat_replay(n_throughput, false, dummy_hist)
+        run_flat_replay(n_throughput, 0, dummy_hist)
     } else if mode == "map" {
-        run_map_replay(n_throughput, false, dummy_hist)
+        run_map_replay(n_throughput, 0, dummy_hist)
     } else {
-        run_record_replay(n_throughput, false, dummy_hist)
+        run_record_replay(n_throughput, 0, dummy_hist)
     }
     let elapsed_ns = time_now_ns() - t0
     let ns_per_order = if elapsed_ns > 0 { elapsed_ns / n_throughput } else { 1 }
     let orders_per_sec = if elapsed_ns > 0 { (n_throughput * 1000000000) / elapsed_ns } else { 0 }
 
-    // 2. Per-order amortized latency histogram pass (2,000 x 64-order micro-batches = 128,000 orders)
-    let cs_lat = if mode == "flat" {
-        run_flat_replay(n_latency, true, lat_hist)
+    // 2. 64-order micro-batch amortized latency quantiles (2,000 batches = 128,000 orders)
+    let cs_batch = if mode == "flat" {
+        run_flat_replay(n_batch_orders, 1, batch_hist)
     } else if mode == "map" {
-        run_map_replay(n_latency, true, lat_hist)
+        run_map_replay(n_batch_orders, 1, batch_hist)
     } else {
-        run_record_replay(n_latency, true, lat_hist)
+        run_record_replay(n_batch_orders, 1, batch_hist)
     }
-    let p50 = hist_percentile(lat_hist, n_batches, 50, 100)
-    let p95 = hist_percentile(lat_hist, n_batches, 95, 100)
-    let p99 = hist_percentile(lat_hist, n_batches, 99, 100)
+    let batch64_p50 = hist_percentile(batch_hist, n_batches, 50, 100)
+    let batch64_p95 = hist_percentile(batch_hist, n_batches, 95, 100)
+    let batch64_p99 = hist_percentile(batch_hist, n_batches, 99, 100)
 
+    // 3. True single-order per-event latency quantiles (50,000 individual orders; includes timer resolution floor)
+    let cs_single = if mode == "flat" {
+        run_flat_replay(n_single_orders, 2, single_hist)
+    } else if mode == "map" {
+        run_map_replay(n_single_orders, 2, single_hist)
+    } else {
+        run_record_replay(n_single_orders, 2, single_hist)
+    }
+    let order_p50 = hist_percentile(single_hist, n_single_orders, 50, 100)
+    let order_p95 = hist_percentile(single_hist, n_single_orders, 95, 100)
+    let order_p99 = hist_percentile(single_hist, n_single_orders, 99, 100)
+
+    let total_orders = n_throughput + n_batch_orders + n_single_orders
     let _ = sys_write_stdout(
         "LOB mode=" ++ mode
         ++ " orders=" ++ int_to_text(n_throughput)
-        ++ " total_orders=" ++ int_to_text(n_throughput + n_latency)
+        ++ " total_orders=" ++ int_to_text(total_orders)
         ++ " elapsed_ms=" ++ int_to_text(elapsed_ns / 1000000)
         ++ " throughput_ops=" ++ int_to_text(orders_per_sec)
         ++ " avg_ns=" ++ int_to_text(ns_per_order)
-        ++ " p50_ns=" ++ int_to_text(p50)
-        ++ " p95_ns=" ++ int_to_text(p95)
-        ++ " p99_ns=" ++ int_to_text(p99)
+        ++ " batch64_p50_ns=" ++ int_to_text(batch64_p50)
+        ++ " batch64_p95_ns=" ++ int_to_text(batch64_p95)
+        ++ " batch64_p99_ns=" ++ int_to_text(batch64_p99)
+        ++ " order_p50_ns=" ++ int_to_text(order_p50)
+        ++ " order_p95_ns=" ++ int_to_text(order_p95)
+        ++ " order_p99_ns=" ++ int_to_text(order_p99)
+        ++ " clock_p50_ns=" ++ int_to_text(clock_p50)
         ++ " checksum=" ++ int_to_text(cs)
-        ++ " lat_checksum=" ++ int_to_text(cs_lat)
+        ++ " batch_checksum=" ++ int_to_text(cs_batch)
+        ++ " single_checksum=" ++ int_to_text(cs_single)
         ++ "\n"
     )
     0

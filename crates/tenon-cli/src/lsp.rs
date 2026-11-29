@@ -3530,5 +3530,34 @@ pub fn check_undet(x Int) Int
             undet_lsp_msg
         );
         let _ = undet_cli;
+
+        // 4. P2-2 regression: long multibyte UTF-8 (Chinese) condition (>140 bytes, byte 137 mid-char)
+        //    MUST NOT panic in CLI or LSP snippet truncation!
+        let cjk_src = r#"pub fn check_cjk(a Int, b Int) Int
+    ensures result == a + b && a >= 0 && b >= 0 && a + b >= 0 && a + b + 1 >= 1 && a + b + 2 >= 2 && a + b + 3 >= 3 /* 中文超长契约条件截断边界测试：确保按字符而非按字节截断不会触发多字节字符中间切片 panic */
+{
+    a - b
+}
+"#;
+        let cjk_prog = tenon_syntax::parse(cjk_src).unwrap();
+        let cjk_rep = tenon_verify::check_program(&cjk_prog);
+        assert!(!cjk_rep.ok);
+        let cjk_cli: String = cjk_rep
+            .diagnostics
+            .iter()
+            .map(|d| crate::format_rich_diagnostic_with_src("cjk.tn", &cjk_prog, d, Some(cjk_src)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(cjk_cli.contains("= condition:"));
+        // Also directly test `extract_span_snippet` on pure >150-char Chinese span
+        let pure_cjk: String = "中文契约条件测试字符".repeat(20);
+        let sn = crate::extract_span_snippet(
+            &pure_cjk,
+            tenon_syntax::Span { start: 0, end: pure_cjk.len(), line: 1, col: 1, file_id: 0 },
+        )
+        .expect("pure CJK snippet must truncate safely");
+        assert!(sn.ends_with("...") && sn.chars().count() == 140);
+        let cjk_lsp = run_lsp_diags("file:///tmp/cjk_cond.tn", cjk_src);
+        assert!(!cjk_lsp.is_empty());
     }
 }

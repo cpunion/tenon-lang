@@ -4488,6 +4488,47 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 self.builder.seal_block(merge_b);
                 Ok(self.builder.block_params(merge_b)[0])
             }
+            ExprKind::Binary {
+                op: BinOp::Implies,
+                left,
+                right,
+            } => {
+                let mut ltemps = Vec::new();
+                let l = self.lower_expr_borrowed(left, &mut ltemps)?;
+                if self.terminated {
+                    return Ok(l);
+                }
+                self.flush_temps(&ltemps);
+                let z = self.builder.ins().iconst(types::I64, 0);
+                let lb = self.builder.ins().icmp(IntCC::NotEqual, l, z);
+                let rhs_b = self.builder.create_block();
+                let short_b = self.builder.create_block();
+                let merge_b = self.builder.create_block();
+                self.builder.append_block_param(merge_b, types::I64);
+                // `left => right`: if `left` is true evaluate `right`; if `left` is false short-circuit to `true` (1).
+                self.builder.ins().brif(lb, rhs_b, &[], short_b, &[]);
+
+                self.builder.switch_to_block(short_b);
+                self.builder.seal_block(short_b);
+                let tval = self.builder.ins().iconst(types::I64, 1);
+                self.builder.ins().jump(merge_b, &[tval.into()]);
+
+                self.builder.switch_to_block(rhs_b);
+                self.builder.seal_block(rhs_b);
+                let mut rtemps = Vec::new();
+                let r = self.lower_expr_borrowed(right, &mut rtemps)?;
+                if !self.terminated {
+                    self.flush_temps(&rtemps);
+                    let rz = self.builder.ins().iconst(types::I64, 0);
+                    let rb = self.builder.ins().icmp(IntCC::NotEqual, r, rz);
+                    let rval = self.builder.ins().uextend(types::I64, rb);
+                    self.builder.ins().jump(merge_b, &[rval.into()]);
+                }
+                self.terminated = false;
+                self.builder.switch_to_block(merge_b);
+                self.builder.seal_block(merge_b);
+                Ok(self.builder.block_params(merge_b)[0])
+            }
             ExprKind::Binary { op, left, right } => {
                 let text_cmp = self.is_text_expr(left) || self.is_text_expr(right);
                 let lk = self.scalar_kind_of_expr(left);
@@ -6493,6 +6534,30 @@ pub fn fuzz_case_{idx}() Int {{
 
     #[test]
     fn jit_drop_frees_arena_without_unbounded_vmem_growth() {
+        // Run VSZ growth check in an isolated subprocess so concurrent tests in the same
+        // `cargo test` binary (which allocate 16 MiB stack threads, LLVM modules, and other
+        // 64 MiB JIT arenas in parallel) cannot pollute this process's virtual memory delta.
+        #[cfg(unix)]
+        if std::env::var("TENON_JIT_VMEM_ISOLATED").ok().as_deref() != Some("1") {
+            let exe = std::env::current_exe().expect("locate current test executable");
+            let out = std::process::Command::new(exe)
+                .env("TENON_JIT_VMEM_ISOLATED", "1")
+                .args([
+                    "--exact",
+                    "tests::jit_drop_frees_arena_without_unbounded_vmem_growth",
+                    "--nocapture",
+                ])
+                .output()
+                .expect("spawn isolated jit vmem subprocess");
+            assert!(
+                out.status.success(),
+                "isolated jit_drop_frees_arena_without_unbounded_vmem_growth failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
         let src = "pub fn main() Int { 42 }\n";
         let prog = tenon_syntax::parse(src).unwrap();
         // Warm up 2 compile/run/drop cycles so allocator caches settle.

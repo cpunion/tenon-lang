@@ -1246,6 +1246,32 @@ pub fn if_var_mutation_and_merge(a Int, b Int) Int {
     v + acc
 }
 
+pub fn compound_assign_rhs_side_effect(a Int, b Int) Int {
+    var x = a
+    x += {
+        x = b
+        2
+    }
+    x
+}
+
+pub fn implies_short_circuit_side_effect(a Int, b Int) Int {
+    var side = 0
+    let ok = (a > 0) => {
+        side = 1
+        b > 0
+    }
+    if ok { 10 + side } else { side }
+}
+
+pub fn implies_rhs_early_return(a Int, b Int) Int {
+    let ok = (a > 0) => {
+        if b < 0 { return -77 }
+        b > 5
+    }
+    if ok { 1 } else { 0 }
+}
+
 pub fn main() Int {
     let xs = [-2, 0, 1, 7]
     let ys = [-3, 0, 2, 8]
@@ -1268,6 +1294,9 @@ pub fn main() Int {
             let r9 = or_rhs_early_return(a, b)
             let r10 = let_early_return_and_shadow(a, b)
             let r11 = if_var_mutation_and_merge(a, b)
+            let r12 = compound_assign_rhs_side_effect(a, b)
+            let r13 = implies_short_circuit_side_effect(a, b)
+            let r14 = implies_rhs_early_return(a, b)
             let _ = print_int(a)
             let _ = print_int(b)
             let _ = print_int(r0)
@@ -1282,7 +1311,10 @@ pub fn main() Int {
             let _ = print_int(r9)
             let _ = print_int(r10)
             let _ = print_int(r11)
-            checksum += r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11
+            let _ = print_int(r12)
+            let _ = print_int(r13)
+            let _ = print_int(r14)
+            checksum += r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12 + r13 + r14
             j += 1
         }
         i += 1
@@ -1334,6 +1366,9 @@ pub fn main() Int {
         "or_rhs_early_return",
         "let_early_return_and_shadow",
         "if_var_mutation_and_merge",
+        "compound_assign_rhs_side_effect",
+        "implies_short_circuit_side_effect",
+        "implies_rhs_early_return",
     ];
 
     let mut llvm_rows: std::collections::BTreeMap<(i64, i64), Vec<i64>> = std::collections::BTreeMap::new();
@@ -1399,7 +1434,19 @@ pub fn main() Int {
             }
         }
     }
-    assert_eq!(checked_cases, 192);
+    assert_eq!(checked_cases, 240);
+    // Explicitly check P1-1 case: x = 1; x += { x = 10; 2 } == 12 across MIR & JIT!
+    let p1_mir = tenon_mir::eval_mir_fn(
+        &base_mir,
+        "compound_assign_rhs_side_effect",
+        &[tenon_mir::MirValue::Int(1), tenon_mir::MirValue::Int(10)],
+    )
+    .unwrap()
+    .as_i64()
+    .unwrap();
+    let p1_jit = jit.call_2("compound_assign_rhs_side_effect", 1, 10).unwrap();
+    assert_eq!(p1_mir, 12);
+    assert_eq!(p1_jit, 12);
 }
 
 

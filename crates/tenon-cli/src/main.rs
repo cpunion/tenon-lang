@@ -132,12 +132,13 @@ pub(crate) fn extract_span_snippet(src: &str, span: tenon_syntax::Span) -> Optio
     if raw.is_empty() {
         return None;
     }
-    // Collapse multiline whitespace to a single readable condition line (capped at 140 chars)
+    // Collapse multiline whitespace to a single readable condition line (capped at 140 Unicode chars)
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.is_empty() {
         None
-    } else if compact.len() > 140 {
-        Some(format!("{}...", &compact[..137]))
+    } else if compact.chars().count() > 140 {
+        let prefix: String = compact.chars().take(137).collect();
+        Some(format!("{}...", prefix))
     } else {
         Some(compact)
     }

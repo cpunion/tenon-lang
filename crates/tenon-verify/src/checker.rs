@@ -7237,12 +7237,12 @@ impl CheckerCtx {
                     active_mutate,
                     saw_return,
                 );
-                if matches!(op, BinOp::And | BinOp::Or) {
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) {
                     let pre_env = env.clone();
                     let mut r_env = env.clone();
                     let mut r_smt_vars = smt_int_vars.clone();
                     let mut r_premises = smt_premises.clone();
-                    if *op == BinOp::And {
+                    if matches!(op, BinOp::And | BinOp::Implies) {
                         r_env.assume_expr(left, None);
                         r_env.assume_float_expr(left, None);
                         r_premises.push(((**left).clone(), BTreeMap::new()));

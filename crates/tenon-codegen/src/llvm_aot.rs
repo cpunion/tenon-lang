@@ -7008,6 +7008,49 @@ impl<'a> LlvmFnGen<'a> {
                     .push_str(&format!("  {} = load i64, ptr {}\n", out, slot));
                 Ok(out)
             }
+            ExprKind::Binary {
+                op: BinOp::Implies,
+                left,
+                right,
+            } => {
+                self.slot_id += 1;
+                let slot = format!("%imp_{}", self.slot_id);
+                self.entry_allocas.push_str(&format!(
+                    "  {} = alloca i64\n  store i64 0, ptr {}\n",
+                    slot, slot
+                ));
+                let mut ltemps = Vec::new();
+                let l = self.lower_expr_borrowed(left, &mut ltemps)?;
+                if self.terminated {
+                    return Ok(l);
+                }
+                self.flush_temps(&ltemps);
+                let lb = self.fresh_tmp();
+                let rhs_l = self.fresh_lbl("imp_rhs");
+                let end_l = self.fresh_lbl("imp_end");
+                // `left => right`: store 1 (true); if `left != 0`, branch to `rhs_l`, else short-circuit to `end_l`!
+                self.code.push_str(&format!(
+                    "  store i64 1, ptr {}\n  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n",
+                    slot, lb, l, lb, rhs_l, end_l, rhs_l
+                ));
+                let mut rtemps = Vec::new();
+                let r = self.lower_expr_borrowed(right, &mut rtemps)?;
+                if !self.terminated {
+                    self.flush_temps(&rtemps);
+                    let rb = self.fresh_tmp();
+                    let rz = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n  store i64 {}, ptr {}\n  br label %{}\n",
+                        rb, r, rz, rb, rz, slot, end_l
+                    ));
+                }
+                self.terminated = false;
+                self.code.push_str(&format!("{}:\n", end_l));
+                let out = self.fresh_tmp();
+                self.code
+                    .push_str(&format!("  {} = load i64, ptr {}\n", out, slot));
+                Ok(out)
+            }
             ExprKind::Binary { op, left, right } => {
                 let tcmp = self.is_text_expr(left) || self.is_text_expr(right);
                 let lk = self.scalar_kind_of_expr(left);

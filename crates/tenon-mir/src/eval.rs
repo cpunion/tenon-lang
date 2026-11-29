@@ -150,6 +150,9 @@ fn eval_mir_fn_bounded(
                     vals.insert(*dst, rv);
                 }
                 MirInst::RcMove { .. } => {}
+                MirInst::Unsupported { reason, .. } => {
+                    return Err(format!("unsupported MIR op in `{}`: {}", fn_name, reason));
+                }
                 other => {
                     return Err(format!(
                         "unsupported MIR instruction in Milestone-1 evaluator: {:?}",

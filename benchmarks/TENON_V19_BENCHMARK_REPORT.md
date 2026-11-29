@@ -214,48 +214,53 @@
 
 ### 1. MIR 控制流一致性里程碑 1（`if` + 短路 `&&`/`||`/`=>` + 提前 `return`）
 - **依赖方向修正**：`tenon-syntax -> tenon-mir -> tenon-verify -> tenon-codegen -> tenon-cli`（`tenon-mir` 彻底移除对 `tenon-verify` 的依赖）。
-- **MLIR 块参数 CFG + 静态 IR Verifier + 独立求值器 + 并行 MIR 验证器**：
-  - `crates/tenon-mir/src/{lib.rs,verify.rs,eval.rs}`：支持显式 `MirType`、`BasicBlock.params`、跳转/分支边参数、`LocalSlot` 词法遮蔽；静态 IR Verifier 检查严格支配关系、块参数个数/类型与 `Branch.cond : Bool`；同步修复 Cranelift JIT 与 LLVM AOT 在 `if cond` 及 `&&`/`||` 提前 `return` 时的终结块守卫。
-  - **三端差分测试**（`mir_cranelift_llvm_control_flow_consistency_if_short_circuit_and_early_return`）：12 个控制流函数 × 16 组输入 = **192/192** 用例达成 `base MIR Eval == opt MIR Eval == Cranelift JIT == LLVM AOT -O2` 比特一致且 `live_objects=0`。
-  - **并行 MIR 验证器**（`crates/tenon-verify/src/mir_verify.rs`）：直接消费基础 MIR CFG 进行路径敏感 Z3 证明，覆盖 `if`/提前 `return`/短路副作用与除零守卫；子集外特性（循环、浮点、函数调用）严格返回 `Unsupported`（Fail-Closed）。在精确短路副作用（`flag || { side = 1; ... }`）上，MIR CFG 验证器已可证明旧 AST 展宽路径无法直接证明的精确路径相关性。
+- **MLIR 风格块参数 CFG + 静态 IR Verifier + 独立求值器 + 并行 MIR 验证器**：
+  - `crates/tenon-mir/src/{lib.rs,verify.rs,eval.rs}`：支持显式 `MirType`、`BasicBlock.params`、跳转/分支边参数、`LocalSlot` 词法遮蔽；复合赋值统一为先求值右侧再读取左侧（与 Cranelift JIT / LLVM AOT 一致）；所有子集外语法（`match`、窄化 `as` 转换、闭包等）显式生成 `MirInst::Unsupported` 而不擦除语义；静态 IR Verifier 检查严格支配关系、块参数个数/类型与 `Branch.cond : Bool`。
+  - 同步在 Cranelift JIT 与 LLVM AOT 补齐 `if cond`、`&&`/`||` 终结块守卫及短路 `=>`（`BinOp::Implies`）三端一致实现。
+  - **三端差分测试**（`mir_cranelift_llvm_control_flow_consistency_if_short_circuit_and_early_return`）：15 个控制流函数（含 `if`、提前 `return`、`&&`/`||`/`=>` 短路副作用与右侧提前返回、带右侧副作用的复合赋值 `x += { x = b; 2 }`）× 16 组输入 = **240/240** 用例达成 `base MIR Eval == opt MIR Eval == Cranelift JIT == LLVM AOT -O2` 比特一致且 `live_objects=0`。
+  - **并行 MIR 验证器**（`crates/tenon-verify/src/mir_verify.rs`）：降级前执行严格 AST 子集校验，参数与返回值自动解析并注入精化类型别名谓词（如 `Positive = Int where self > 0`），按 64 位有符号补码精确语义编码 `Add`/`Sub`/`Neg`（含 `i64::MIN`/`i64::MAX` 边界），对 `Mul` 强制证明无溢出并对 `Div`/`Mod` 同时检查除零与 `i64::MIN / -1`；子集外特性（`match`、转换、循环、浮点、调用）严格返回 `Unsupported`（Fail-Closed）。
 
 ### 2. 撮合引擎部分成交规则 + 契约诊断体验升级（CLI & LSP）
 - `examples/dogfood/matching_engine.tn` 新增经验证的 `FillResult` 与 `apply_partial_fill(o Order, fill_qty Qty) FillResult`（`requires fill_qty <= o.qty`、`ensures result.filled_qty == fill_qty && result.remaining_qty == o.qty - fill_qty && result.remaining_qty >= 0`），并在 `adjust_order_qty` 补齐模块化后置条件；`VERIFY_CACHE_VERSION` 升级为 `v10`。
-- `crates/tenon-verify/src/checker.rs` + `crates/tenon-cli/src/{main.rs,lsp.rs}`：过滤内部符号（`__ssa_*`、`__dec_entry_*`、`__call_ret_*`、`__val`、冗余标量占位符）及无关全局常量（`SQLITE_OK`/`SQLITE_DONE`），还原结构体字段点号格式（`o__qty -> o.qty`），显式引用失败源码条件并区分 `refuted (concrete counterexample found)` 与 `undetermined (fail-closed)`；CLI 与 LSP 自动化验收测试覆盖正确实现、边界写错实现与未判定条件三类场景。
+- `crates/tenon-verify/src/checker.rs` + `crates/tenon-cli/src/{main.rs,lsp.rs}`：过滤内部符号（`__ssa_*`、`__dec_entry_*`、`__call_ret_*`、`__val`、冗余标量占位符）及无关全局常量（`SQLITE_OK`/`SQLITE_DONE`），还原结构体字段点号格式（`o__qty -> o.qty`），按 Unicode 字符边界安全截断超长中文/多字节条件，显式引用失败源码条件并区分 `refuted (concrete counterexample found)` 与 `undetermined (fail-closed)`；CLI 与 LSP 自动化验收测试覆盖正确实现、边界写错实现、未判定条件及超长中文条件四类场景。
 
 ### 3. 撮合引擎回放 CPU 基准（Apple M4 Max, `tenon build --opt O3`）
-- **基准文件**：[`benchmarks/tenon/10_matching_replay.tn`](tenon/10_matching_replay.tn)（200,000 单纯吞吐回放 + 128,000 单 64-单微批延迟分布 = **328,000 单**，含限价挂单、跨价部分/全额撮合、手续费与撤单；5 次运行中位数；全模式统一校验和 `checksum=32709424`、`lat_checksum=20824399`、`live_objects=0`、`cow_clones=0`）。
+- **基准文件**：[`benchmarks/tenon/10_matching_replay.tn`](tenon/10_matching_replay.tn)（200,000 单纯吞吐回放 + 128,000 单 64-单微批摊销采样 + 50,000 单逐笔独立采样 = **378,000 单**；5 次运行中位数；三模式校验和完全一致：`checksum=32709424` / `batch=20824399` / `single=7991016`、`live_objects=0`、`cow_clones=0`；逐笔采样使用 macOS `CLOCK_UPTIME_RAW` 41.67 ns 硬件时钟刻度，空时钟对 P50 = `0 ns`）。
 
-| 模式 | 吞吐（中位数） | 均值延迟 | P50 | P95 | P99 | 总堆分配（328k 单） | 分配 / 单 | `unique_reuse_hits` | `live_objects` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`flat`**（SoA `List[Int]` + `@no_heap_alloc`） | **`54.53M ops/s`** | **`18 ns`** | **`18 ns`** | **`20 ns`** | **`22 ns`** | **`46`** | **`0.00014`** | `0` | `0` |
-| **`record`**（惯用 `List[Order]` + `FillResult` + `@fip`） | **`24.19M ops/s`** (`0.44×`) | **`41 ns`** | **`41 ns`** | **`46 ns`** | **`49 ns`** | **`429,094`** | **`1.31`** | `8,192` | `0` |
-| **`map`**（`record` + `Map[Int, Int]` 订单 ID 索引） | **`13.10M ops/s`** (`0.24×`) | **`76 ns`** | **`74 ns`** | **`87 ns`** | **`101 ns`** | **`1,002,515`** | **`3.06`** | `420,473` | `0` |
+| 模式 | 吞吐（中位数） | 均值延迟 | 64-单批次摊销 P50/P95/P99 | 逐笔单单 P50/P95/P99（42ns 刻度） | 总堆分配（378k 单） | 分配 / 单 | `unique_reuse_hits` | `live_objects` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`flat`**（SoA `List[Int]` + `@no_heap_alloc`） | **`54.08M ops/s`** | **`18 ns`** | `18 / 20 / 22 ns` | **`0 / 42 / 42 ns`** | **`67`** | **`0.00018`** | `0` | `0` |
+| **`record`**（惯用 `List[Order]` + `FillResult` + `@fip`） | **`24.95M ops/s`** (`0.46×`) | **`40 ns`** | `39 / 44 / 46 ns` | **`42 / 83 / 84 ns`** | **`495,773`** | **`1.31`** | `12,288` | `0` |
+| **`map`**（`record` + `Map[Int, Int]` 订单 ID 索引） | **`13.62M ops/s`** (`0.25×`) | **`73 ns`** | `72 / 84 / 106 ns` | **`42 / 166 / 208 ns`** | **`1,151,100`** | **`3.05`** | `487,797` | `0` |
 
 - **数据驱动的 CPU 优化优先级结论**：
-  1. **首要热点（`+23 ns/单`, `+1.31 allocs/单`）**：小记录值布局（`FillResult` 多返回值标量化 / 逃逸消除）与 `List[Order]` 扁平内联存储（避免逐元素堆装箱及 `let cur = book[sidx]` 阻断 `@fip` 原地复用）。
-  2. **次要热点（`+35 ns/单`, `+1.75 allocs/单`）**：`Option[Int]` 无装箱寄存器表示与 `Map` 方法原地头更新（当前 `cow_clones=0` 说明 COW 复用生效，分配主要来自 `Option` 装箱与结构体头重建）。
+  1. **首要热点（均值 `+22 ns/单`、逐笔 P99 `42 → 84 ns`、`+1.31 allocs/单`）**：小记录值布局（`FillResult` 多返回值标量化 / 逃逸消除）与 `List[Order]` 扁平内联存储（避免逐元素堆装箱及 `let cur = book[sidx]` 阻断 `@fip` 原地复用）。
+  2. **次要热点（均值 `+33 ns/单`、逐笔 P99 `84 → 208 ns`、`+1.74 allocs/单`）**：`Option[Int]` 无装箱寄存器表示与 `Map` 方法原地头更新（当前 `cow_clones=0` 说明 COW 复用生效，分配主要来自 `Option` 装箱与结构体头重建）。
 
 ### 4. GPU 单算子 A/B 实验：Tile-IR 生成 Metal MSL RMSNorm vs 手写 Metal Shim（Apple M4 Max）
-- **生成路径**：`tenon_codegen::tile_ir::emit_metal::emit_tile_dynamic_rmsnorm_msl` 零手改自动生成 [`std/gpu/metal/tile_rmsnorm_generated.h`](../std/gpu/metal/tile_rmsnorm_generated.h)（单元测试 `tile_ir_generated_metal_rmsnorm_header_is_byte_exact` 逐字节锁定防漂移），运行时经 `MTLDevice newLibraryWithSource:` 编译，并通过 `TENON_TILE_RMSNORM=1` 无缝接入 [`std/gpu/metal/moe_stream_shim.m`](../std/gpu/metal/moe_stream_shim.m)。
-- **独立单算子多形状实测**（[`benchmarks/gpu/metal_rmsnorm_ab.m`](gpu/metal_rmsnorm_ab.m)，Apple M4 Max，Metal GPU 硬件时间戳 `GPUEndTime - GPUStartTime`，21 批中位数，全形状原地别名 `out == x` 误差 `0.000e+00`）：
+- **生成路径**：`tenon_codegen::tile_ir::emit_metal::emit_tile_dynamic_rmsnorm_msl` 零手改自动生成 [`std/gpu/metal/tile_rmsnorm_generated.h`](../std/gpu/metal/tile_rmsnorm_generated.h)（单元测试 `tile_ir_generated_metal_rmsnorm_header_is_byte_exact` 逐字节锁定防漂移），运行时经 `MTLDevice newLibraryWithSource:` 编译，并通过 `TENON_TILE_RMSNORM=1` 接入 [`std/gpu/metal/moe_stream_shim.m`](../std/gpu/metal/moe_stream_shim.m) 全部 `moe_rmsnorm` 调度点。
+- **独立单算子配对交替实测**（[`benchmarks/gpu/metal_rmsnorm_ab.m`](gpu/metal_rmsnorm_ab.m)，Apple M4 Max，每批次校验 `MTLCommandBufferStatusCompleted` 与逐元素 `isfinite()` 防 NaN/Inf 漏检；21 轮偶数 `HW→TileIR`、奇数 `TileIR→HW` 配对交替计时，报告中位数与 IQR，全形状原地别名 `out == x` 误差 `0.000e+00`）：
 
-| Shape (`rows×dim`) | 手写 `moe_rmsnorm` (µs) | Tile-IR `tenon_tile_rmsnorm` (µs) | 加速比 | 手写 GB/s | Tile-IR GB/s | vs FP64 `max_abs_err` | vs FP64 `max_rel_err` | Tile-IR vs 手写 |
+| Shape (`rows×dim`) | 手写 med (IQR) µs | Tile-IR med (IQR) µs | 配对加速比中位数 | 手写 GB/s | Tile-IR GB/s | vs FP64 `max_abs_err` | vs FP64 `max_rel_err` | Tile-IR vs 手写 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `1×1024` | `3.37` | **`2.61`** | **`1.29×`** | `3.6` | `4.7` | `2.04e-7` | `1.03e-7` | `0.00e+0` |
-| `1×2048` | `5.23` | **`3.15`** | **`1.66×`** | `4.7` | `7.8` | `2.31e-7` | `1.38e-7` | `4.77e-7` |
-| `1×4096` | `8.33` | **`4.26`** | **`1.96×`** | `5.9` | `11.5` | `3.02e-7` | `1.50e-7` | `0.00e+0` |
-| `1×8192` | `13.43` | **`5.61`** | **`2.39×`** | `7.3` | `17.5` | `2.54e-7` | `1.31e-7` | `0.00e+0` |
-| `32×1024` | `3.27` | **`2.24`** | **`1.46×`** | `81.4` | `118.8` | `3.95e-7` | `2.11e-7` | `4.77e-7` |
-| `32×2048` | `4.39` | **`2.66`** | **`1.65×`** | `121.2` | `200.4` | `4.08e-7` | `2.05e-7` | `4.77e-7` |
-| `32×4096` | `6.84` | **`3.53`** | **`1.94×`** | `155.7` | `301.6` | `4.01e-7` | `1.99e-7` | `4.77e-7` |
-| `32×8192` | `11.09` | **`4.81`** | **`2.31×`** | `192.0` | `442.8` | `4.53e-7` | `2.10e-7` | `4.77e-7` |
-| `512×1024` | `5.27` | **`4.60`** | **`1.15×`** | `796.4` | `912.9` | `4.74e-7` | `2.31e-7` | `4.77e-7` |
-| `512×2048` | `8.47` | **`7.17`** | **`1.18×`** | `991.4` | `1170.9` | `5.11e-7` | `2.33e-7` | `7.15e-7` |
-| `512×4096` | `25.63` | **`21.82`** | **`1.17×`** | `655.2` | `769.6` | `4.78e-7` | `2.30e-7` | `7.15e-7` |
-| `512×8192` | `57.79` | **`51.97`** | **`1.11×`** | `581.2` | `646.2` | `5.20e-7` | `2.39e-7` | `7.15e-7` |
-| `32×1027`（非 4 对齐尾路径） | `2.68` | `2.79` | `0.96×` | `99.5` | `95.6` | `4.21e-7` | `2.17e-7` | `0.00e+0` |
+| `1×1024` | `5.28 (0.07)` | **`3.81 (0.04)`** | **`1.39×`** | `2.3` | `3.2` | `2.04e-7` | `1.03e-7` | `0.00e+0` |
+| `1×2048` | `6.14 (0.04)` | **`3.67 (0.03)`** | **`1.68×`** | `4.0` | `6.7` | `2.31e-7` | `1.38e-7` | `4.77e-7` |
+| `1×4096` | `8.33 (0.02)` | **`4.24 (0.03)`** | **`1.96×`** | `5.9` | `11.6` | `3.02e-7` | `1.50e-7` | `0.00e+0` |
+| `1×8192` | `12.82 (0.79)` | **`5.56 (0.59)`** | **`2.29×`** | `7.7` | `17.7` | `2.54e-7` | `1.31e-7` | `0.00e+0` |
+| `32×1024` | `2.97 (0.22)` | **`2.18 (0.05)`** | **`1.37×`** | `89.6` | `122.0` | `3.95e-7` | `2.11e-7` | `4.77e-7` |
+| `32×2048` | `3.98 (0.03)` | **`2.42 (0.01)`** | **`1.64×`** | `133.9` | `220.2` | `4.08e-7` | `2.05e-7` | `4.77e-7` |
+| `32×4096` | `6.03 (0.03)` | **`3.11 (0.02)`** | **`1.94×`** | `176.5` | `342.6` | `4.01e-7` | `1.99e-7` | `4.77e-7` |
+| `32×8192` | `10.04 (0.13)` | **`4.41 (0.08)`** | **`2.27×`** | `212.1` | `483.4` | `4.53e-7` | `2.10e-7` | `4.77e-7` |
+| `512×1024` | `4.79 (0.03)` | **`4.15 (0.02)`** | **`1.15×`** | `876.8` | `1012.7` | `4.74e-7` | `2.31e-7` | `4.77e-7` |
+| `512×2048` | `8.56 (0.07)` | **`6.76 (0.04)`** | **`1.27×`** | `981.2` | `1242.5` | `5.11e-7` | `2.33e-7` | `7.15e-7` |
+| `512×4096` | `26.08 (1.08)` | **`21.44 (0.84)`** | **`1.22×`** | `644.0` | `783.2` | `4.78e-7` | `2.30e-7` | `7.15e-7` |
+| `512×8192` | `57.87 (0.89)` | **`52.13 (0.82)`** | **`1.11×`** | `580.4` | `644.4` | `5.20e-7` | `2.39e-7` | `7.15e-7` |
+| `32×1027`（非 4 对齐尾路径） | `2.67 (0.02)` | `2.77 (0.02)` | `0.96×` | `100.2` | `96.5` | `4.21e-7` | `2.17e-7` | `0.00e+0` |
 
-- **整模型端到端 A/B 验证**（[`benchmarks/tenon/gpu_rmsnorm_e2e_ab.tn`](tenon/gpu_rmsnorm_e2e_ab.tn)，交替 `TENON_TILE_RMSNORM=0/1` × 3 轮中位数）：
-  - **`Llama-3.2-1B-Instruct-Q4_0.gguf`**（16 层, `d=2048`）：**`32/32` Token 100% 比特一致**；`pp512` `1,354.5 → 1,360.7 tok/s`（`+0.5%`），`tg32` `170.2 → 174.0 tok/s`（`+2.2%`）。
-  - **`Qwen3.5-0.8B-Q4_K_M.gguf`**（24 层, `d=1024`）：**`32/32` Token 100% 比特一致**；`pp512` `5,949.1` vs `5,687.0`（最优 `5,892.4`），`tg32` `263.8` vs `244.5`（最优 `265.4`，误差带内持平；RMSNorm 仅占整网时间 `<2%`，下一阶段 Tile-IR 迁移主战场为 Q4_0/Q4_K 量化 GEMV/GEMM）。
+- **整模型端到端 5 组配对交替 A/B 验证**（[`benchmarks/tenon/gpu_rmsnorm_e2e_ab.tn`](tenon/gpu_rmsnorm_e2e_ab.tn)，每次独立进程输出原始单次耗时，偶数对 `0→1`、奇数对 `1→0`）：
+  - **`Llama-3.2-1B-Instruct-Q4_0.gguf`**（16 层, `d=2048`）：**10/10 轮 `32/32` Token 100% 比特一致**；
+    - `pp512`：手写 med `1,573.9`（IQR `249.6`）vs Tile-IR med `1,702.8`（IQR `11.5`），配对差值中位数 **`-0.05%`**（5 组配对：`+17.60%, -2.14%, -0.05%, +8.19%, -11.60%`）；
+    - `tg32`：手写 med `190.7`（IQR `11.8`）vs Tile-IR med `200.5`（IQR `3.5`），配对差值中位数 **`+2.16%`**（5 组配对：`+0.96%, +2.16%, +6.37%, +6.75%, -8.68%`，4/5 组为正）。
+  - **`Qwen3.5-0.8B-Q4_K_M.gguf`**（24 层, `d=1024`）：**10/10 轮 `32/32` Token 100% 比特一致**；
+    - `pp512`：手写 med `5,919.8`（IQR `590.0`）vs Tile-IR med `5,842.0`（IQR `798.3`），配对差值中位数 **`-1.57%`**（5 组配对：`+10.57%, -5.35%, +1.03%, -2.58%, -1.57%`）；
+    - `tg32`：手写 med `238.2`（IQR `47.3`）vs Tile-IR med `253.3`（IQR `33.6`），配对差值中位数 **`+6.36%`**（5 组配对：`+7.96%, +6.36%, +85.98%, -19.03%, +1.37%`，4/5 组为正；桌面 GPU 调度抖动 IQR `33.6–47.3 tok/s` 远大于 RMSNorm 自身 `<2%` 整网占比，下一阶段 Tile-IR 迁移主战场为 Q4_0/Q4_K 量化 GEMV/GEMM）。

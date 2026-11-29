@@ -1,6 +1,8 @@
 // benchmarks/tenon/gpu_rmsnorm_e2e_ab.tn
 // Whole-model end-to-end A/B validation harness for Tile-IR Metal RMSNorm (`TENON_TILE_RMSNORM=1`)
 // vs handwritten Metal shim RMSNorm (`TENON_TILE_RMSNORM=0`) on real local GGUF models.
+// Emits EVERY individual timed sample (never hides variance behind min-of-N) so external paired
+// A/B harnesses can compute exact paired deltas, medians, and IQRs.
 
 import "std/core/types.tn"
 import "std/os/io.tn"
@@ -49,17 +51,17 @@ pub fn main() Int {
         wi += 1
     }
 
-    // 3 timed runs of pp512 + tg32
-    var best_pp_ms = 1000000.0
-    var best_tg_ms = 1000000.0
+    // Single timed run per invocation (paired externally via alternating HW/TileIR process runs)
+    // plus optional multi-trial output when `TENON_E2E_TRIALS` > 1 (default 1 = exact paired trial).
+    let trials_env = sys_env("TENON_E2E_TRIALS")
+    let trials = if trials_env == "3" { 3 } else if trials_env == "5" { 5 } else { 1 }
     var tok_list_str = ""
     var r = 0
-    while r < 3 {
+    while r < trials {
         model.reset()
         let t0 = moe_now_ms()
         var tok = model.prefill(prompt512, 0)
         let pp_ms = moe_now_ms() - t0
-        if pp_ms < best_pp_ms { best_pp_ms = pp_ms }
 
         let t1 = moe_now_ms()
         var ids_s = int_to_text(tok)
@@ -70,25 +72,25 @@ pub fn main() Int {
             s += 1
         }
         let tg_ms = moe_now_ms() - t1
-        if tg_ms < best_tg_ms { best_tg_ms = tg_ms }
+        let pp_tps = if pp_ms > 0.0 { 512000.0 / pp_ms } else { 0.0 }
+        let tg_tps = if tg_ms > 0.0 { 31000.0 / tg_ms } else { 0.0 }
+        let _ = sys_write_stdout(
+            "E2E_SAMPLE trial=" ++ int_to_text(r)
+            ++ " mode=" ++ mode_tag
+            ++ " model=" ++ model_path
+            ++ " layers=" ++ int_to_text(model.n_layers())
+            ++ " d_model=" ++ int_to_text(model.d_model())
+            ++ " pp512_ms=" ++ float_to_text(pp_ms)
+            ++ " pp512_tps=" ++ float_to_text(pp_tps)
+            ++ " tg32_ms=" ++ float_to_text(tg_ms)
+            ++ " tg32_tps=" ++ float_to_text(tg_tps)
+            ++ "\n"
+        )
         if r == 0 { tok_list_str = ids_s }
         r += 1
     }
 
-    let pp_tps = if best_pp_ms > 0.0 { 512000.0 / best_pp_ms } else { 0.0 }
-    let tg_tps = if best_tg_ms > 0.0 { 31000.0 / best_tg_ms } else { 0.0 }
-
-    let _ = sys_write_stdout(
-        "E2E mode=" ++ mode_tag
-        ++ " model=" ++ model_path
-        ++ " layers=" ++ int_to_text(model.n_layers())
-        ++ " d_model=" ++ int_to_text(model.d_model())
-        ++ " pp512_ms=" ++ float_to_text(best_pp_ms)
-        ++ " pp512_tps=" ++ float_to_text(pp_tps)
-        ++ " tg32_ms=" ++ float_to_text(best_tg_ms)
-        ++ " tg32_tps=" ++ float_to_text(tg_tps)
-        ++ "\nTOKENS=" ++ tok_list_str ++ "\n"
-    )
+    let _ = sys_write_stdout("TOKENS=" ++ tok_list_str ++ "\n")
     model.destroy()
     0
 }

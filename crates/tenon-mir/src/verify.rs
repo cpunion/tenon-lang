@@ -396,6 +396,7 @@ pub fn inst_def(inst: &MirInst) -> Option<(MirVal, MirType)> {
         MirInst::AllocRecord { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::FieldLoad { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::Call { dst, ty, .. } => Some((*dst, *ty)),
+        MirInst::Unsupported { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::StoreLocal { .. } | MirInst::StoreIndex { .. } | MirInst::RcMove { .. } => None,
     }
 }
@@ -416,6 +417,7 @@ pub fn inst_uses(inst: &MirInst) -> Vec<MirVal> {
         | MirInst::ConstText { .. }
         | MirInst::ConstUnit { .. }
         | MirInst::LoadLocal { .. }
-        | MirInst::RcMove { .. } => Vec::new(),
+        | MirInst::RcMove { .. }
+        | MirInst::Unsupported { .. } => Vec::new(),
     }
 }

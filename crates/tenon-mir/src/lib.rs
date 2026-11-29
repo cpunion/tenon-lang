@@ -124,6 +124,11 @@ pub enum MirInst {
     FieldLoad { dst: MirVal, target: MirVal, field: String },
     Call { dst: MirVal, callee: String, args: Vec<MirVal>, ty: MirType },
     RcMove { var: String, span_start: usize },
+    /// Explicit Fail-Closed placeholder emitted whenever an AST construct's exact semantics
+    /// are outside the current MIR lowering subset (e.g., `match`, narrowing casts, `try`).
+    /// Never folded away by DCE; causes `eval_mir_fn` to return `Err` and `verify_program_via_mir`
+    /// to return `MirVerifyOutcome::Unsupported`.
+    Unsupported { dst: MirVal, reason: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,26 +391,30 @@ impl<'a> FnLowerer<'a> {
                     let Some(v) = self.lower_expr(value, None) else {
                         break;
                     };
+                    let u = self.fresh_val(MirType::Any);
+                    self.emit(MirInst::Unsupported {
+                        dst: u,
+                        reason: "tuple destructuring `let (..)` not lowered in MIR Milestone 1".into(),
+                    });
+                    let _ = v;
                     for n in names {
                         if n != "_" {
                             let slot = self.alloc_local_slot(n, MirType::Any);
-                            self.emit(MirInst::StoreLocal { name: slot, val: v });
+                            self.emit(MirInst::StoreLocal { name: slot, val: u });
                         }
                     }
                 }
                 Stmt::Assign { target, op, value, span } => {
                     match &target.kind {
                         ExprKind::Ident(n) => {
-                            let slot = self.resolve_slot(n);
-                            let cur_val = if *op != AssignOp::Set {
-                                Some(self.record_load(n, target.span.start))
-                            } else {
-                                None
-                            };
+                            // Evaluate RHS BEFORE loading LHS for compound assignment (`x += rhs`),
+                            // matching Cranelift JIT and LLVM AOT evaluation order!
                             let Some(rhs) = self.lower_expr(value, None) else {
                                 break;
                             };
-                            let store_val = if let Some(lhs) = cur_val {
+                            let slot = self.resolve_slot(n);
+                            let store_val = if *op != AssignOp::Set {
+                                let lhs = self.record_load(n, target.span.start);
                                 let bop = assign_op_name(*op);
                                 let ty = self.val_ty(lhs).unify(self.val_ty(rhs));
                                 let d = self.fresh_val(ty);
@@ -425,11 +434,6 @@ impl<'a> FnLowerer<'a> {
                             self.emit(MirInst::StoreLocal { name: slot, val: store_val });
                         }
                         ExprKind::Field { target: obj, .. } => {
-                            if *op != AssignOp::Set {
-                                if self.lower_expr(target, None).is_none() {
-                                    break;
-                                }
-                            }
                             if self.lower_expr(value, None).is_none() {
                                 break;
                             }
@@ -439,13 +443,13 @@ impl<'a> FnLowerer<'a> {
                             if let ExprKind::Ident(n) = &obj.kind {
                                 self.non_movable.insert(self.resolve_slot(n));
                             }
+                            let u = self.fresh_val(MirType::Any);
+                            self.emit(MirInst::Unsupported {
+                                dst: u,
+                                reason: "record field assignment not lowered in MIR Milestone 1".into(),
+                            });
                         }
                         ExprKind::Index { target: arr, index } => {
-                            if *op != AssignOp::Set {
-                                if self.lower_expr(target, None).is_none() {
-                                    break;
-                                }
-                            }
                             let Some(v) = self.lower_expr(value, None) else {
                                 break;
                             };
@@ -461,6 +465,13 @@ impl<'a> FnLowerer<'a> {
                                     "<expr>".into()
                                 }
                             };
+                            if *op != AssignOp::Set {
+                                let u = self.fresh_val(MirType::Any);
+                                self.emit(MirInst::Unsupported {
+                                    dst: u,
+                                    reason: "compound index assignment not lowered in MIR Milestone 1".into(),
+                                });
+                            }
                             let safe = self.hints.proved_safe_indices.contains(&target.span.start);
                             self.emit(MirInst::StoreIndex {
                                 target: aname,
@@ -473,6 +484,11 @@ impl<'a> FnLowerer<'a> {
                             let _ = self.lower_expr(value, None);
                             if !self.cur_terminated {
                                 let _ = self.lower_expr(target, None);
+                                let u = self.fresh_val(MirType::Any);
+                                self.emit(MirInst::Unsupported {
+                                    dst: u,
+                                    reason: "non-local assignment target not lowered in MIR Milestone 1".into(),
+                                });
                             }
                         }
                     }
@@ -491,10 +507,20 @@ impl<'a> FnLowerer<'a> {
                     self.set_term(MirTerminator::Return(rv));
                     break;
                 }
-                Stmt::Expr { expr, .. } | Stmt::Assert { cond: expr, .. } => {
+                Stmt::Expr { expr, .. } => {
                     if self.lower_expr(expr, None).is_none() {
                         break;
                     }
+                }
+                Stmt::Assert { cond, .. } => {
+                    if self.lower_expr(cond, None).is_none() {
+                        break;
+                    }
+                    let u = self.fresh_val(MirType::Any);
+                    self.emit(MirInst::Unsupported {
+                        dst: u,
+                        reason: "runtime `assert` statement not lowered in MIR Milestone 1".into(),
+                    });
                 }
                 Stmt::While { cond, body, .. } => {
                     let hdr = self.new_block("while_hdr");
@@ -570,10 +596,24 @@ impl<'a> FnLowerer<'a> {
                     self.non_movable.insert(self.resolve_slot(target));
                     let _ = self.record_load(target, 0);
                     let _ = self.lower_block(body);
+                    if !self.cur_terminated {
+                        let u = self.fresh_val(MirType::Any);
+                        self.emit(MirInst::Unsupported {
+                            dst: u,
+                            reason: "`mutate` block not lowered in MIR Milestone 1".into(),
+                        });
+                    }
                 }
                 Stmt::Defer { body, .. } => {
                     collect_idents_in_block(body, &mut self.non_movable);
                     let _ = self.lower_block(body);
+                    if !self.cur_terminated {
+                        let u = self.fresh_val(MirType::Any);
+                        self.emit(MirInst::Unsupported {
+                            dst: u,
+                            reason: "`defer` statement not lowered in MIR Milestone 1".into(),
+                        });
+                    }
                 }
                 Stmt::Ghost { .. } => {}
             }
@@ -902,132 +942,90 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                let sv = self.lower_expr(scrutinee, None)?;
-                let merge_bb = self.new_block("match_merge");
-                let start_bb = self.cur_bb;
-                if arms.is_empty() {
-                    self.blocks[start_bb].term = MirTerminator::Jump {
-                        target: merge_bb,
-                        args: Vec::new(),
-                    };
-                    self.switch_to(merge_bb);
-                    return Some(self.emit_unit());
-                }
-                let mut reaching_arms: Vec<(usize, Option<MirVal>)> = Vec::new();
-                let mut prev_else_bb: Option<usize> = None;
-                for (idx, arm) in arms.iter().enumerate() {
-                    let arm_bb = self.new_block(format!("match_arm_{}", idx));
-                    let is_last = idx + 1 == arms.len();
-                    let dispatch_bb = prev_else_bb.unwrap_or(start_bb);
-                    if is_last {
-                        self.blocks[dispatch_bb].term = MirTerminator::Jump {
-                            target: arm_bb,
-                            args: Vec::new(),
-                        };
-                        prev_else_bb = None;
-                    } else {
-                        let next_chk = self.new_block(format!("match_chk_{}", idx));
-                        // Emit a Bool predicate placeholder in `dispatch_bb` so `Branch.cond`
-                        // always satisfies strict `Bool` typing in the IR Verifier.
-                        let cond_b = self.fresh_val(MirType::Bool);
-                        let zero_v = self.fresh_val(MirType::Any);
-                        self.blocks[dispatch_bb].insts.push(MirInst::ConstInt { dst: zero_v, val: idx as i64 });
-                        self.blocks[dispatch_bb].insts.push(MirInst::BinOp {
-                            dst: cond_b,
-                            op: "Eq".into(),
-                            lhs: sv,
-                            rhs: zero_v,
-                            ty: MirType::Bool,
-                            proved_no_overflow: false,
-                        });
-                        self.blocks[dispatch_bb].term = MirTerminator::Branch {
-                            cond: cond_b,
-                            then_bb: arm_bb,
-                            then_args: Vec::new(),
-                            else_bb: next_chk,
-                            else_args: Vec::new(),
-                        };
-                        prev_else_bb = Some(next_chk.0 as usize);
-                    }
-                    self.switch_to(arm_bb);
-                    let saved_arm = self.var_map.clone();
+                // Keep liveness conservative for last-use move pass, and emit an explicit
+                // `MirInst::Unsupported` rather than fabricating fake arm-index comparisons!
+                let _ = self.lower_expr(scrutinee, None)?;
+                for arm in arms {
                     if let Some(g) = &arm.guard {
-                        if self.lower_expr(g, None).is_none() {
-                            self.var_map = saved_arm;
-                            continue;
-                        }
+                        collect_idents_in_expr(g, &mut self.non_movable);
                     }
-                    let av = self.lower_expr(&arm.body, None);
-                    self.var_map = saved_arm;
-                    if !self.cur_terminated {
-                        reaching_arms.push((self.cur_bb, av));
-                    }
+                    collect_idents_in_expr(&arm.body, &mut self.non_movable);
                 }
-                if reaching_arms.is_empty() {
-                    self.cur_terminated = true;
-                    return None;
-                }
-                let mut res_ty = MirType::Unit;
-                for (_, av) in &reaching_arms {
-                    if let Some(v) = av {
-                        let vt = self.val_ty(*v);
-                        if vt != MirType::Unit {
-                            res_ty = if res_ty == MirType::Unit {
-                                vt
-                            } else {
-                                res_ty.unify(vt)
-                            };
-                        }
-                    }
-                }
-                if res_ty == MirType::Unit {
-                    for (bi, _) in reaching_arms {
-                        self.blocks[bi].term = MirTerminator::Jump {
-                            target: merge_bb,
-                            args: Vec::new(),
-                        };
-                    }
-                    self.switch_to(merge_bb);
-                    Some(self.emit_unit())
-                } else {
-                    let mp = self.add_block_param(merge_bb, res_ty);
-                    for (bi, av) in reaching_arms {
-                        let arg = av.unwrap_or_else(|| {
-                            self.switch_to(BlockId(bi as u32));
-                            self.emit_unit()
-                        });
-                        self.blocks[bi].term = MirTerminator::Jump {
-                            target: merge_bb,
-                            args: vec![arg],
-                        };
-                    }
-                    self.switch_to(merge_bb);
-                    Some(mp)
-                }
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "`match` pattern matching not lowered in MIR Milestone 1".into(),
+                });
+                Some(d)
             }
             ExprKind::Lambda { body, .. } => {
                 self.has_try_or_closure_or_loop_break = true;
                 collect_idents_in_expr(body, &mut self.non_movable);
                 let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::ConstInt { dst: d, val: 0 });
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "closure/lambda not lowered in MIR Milestone 1".into(),
+                });
                 Some(d)
             }
             ExprKind::Range { start, end } => {
                 let _ = self.lower_expr(start, None)?;
-                self.lower_expr(end, None)
+                let _ = self.lower_expr(end, None)?;
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "range expression not lowered in MIR Milestone 1".into(),
+                });
+                Some(d)
             }
             ExprKind::Try(inner) => {
                 self.has_try_or_closure_or_loop_break = true;
-                self.lower_expr(inner, None)
+                let _ = self.lower_expr(inner, None)?;
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "`?` try propagation not lowered in MIR Milestone 1".into(),
+                });
+                Some(d)
             }
-            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => self.lower_block(b),
+            ExprKind::Block(b) => self.lower_block(b),
+            ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                let _ = self.lower_block(b)?;
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "`unsafe`/`comptime` block not lowered in MIR Milestone 1".into(),
+                });
+                Some(d)
+            }
+            ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
+                let _ = self.lower_expr(inner, None)?;
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: format!("cast to `{}` not modeled in MIR Milestone 1", ty.display_name()),
+                });
+                Some(d)
+            }
             ExprKind::Await(inner)
-            | ExprKind::Cast { expr: inner, .. }
-            | ExprKind::TryCast { expr: inner, .. }
             | ExprKind::GenericInst { expr: inner, .. }
-            | ExprKind::Old(inner) => self.lower_expr(inner, None),
+            | ExprKind::Old(inner) => {
+                let _ = self.lower_expr(inner, None)?;
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "`await`/generic-inst/`old` not modeled in MIR Milestone 1".into(),
+                });
+                Some(d)
+            }
             ExprKind::Forall { body, .. } | ExprKind::Quantifier { body, .. } => {
-                self.lower_expr(body, None)
+                collect_idents_in_expr(body, &mut self.non_movable);
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "quantifier expression not modeled in MIR Milestone 1".into(),
+                });
+                Some(d)
             }
             ExprKind::ComptimeIf { cond, then_block, else_branch } => {
                 let _ = self.lower_expr(cond, None);
@@ -1036,14 +1034,20 @@ impl<'a> FnLowerer<'a> {
                     let _ = self.lower_expr(eb, None);
                 }
                 let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::ConstInt { dst: d, val: 0 });
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "`comptime if` not modeled in MIR Milestone 1".into(),
+                });
                 Some(d)
             }
             ExprKind::ComptimeFor { iter, body, .. } => {
                 let _ = self.lower_expr(iter, None);
                 let _ = self.lower_block(body);
                 let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::ConstInt { dst: d, val: 0 });
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "`comptime for` not modeled in MIR Milestone 1".into(),
+                });
                 Some(d)
             }
             ExprKind::MacroCall { args, .. } => {
@@ -1051,12 +1055,18 @@ impl<'a> FnLowerer<'a> {
                     let _ = self.lower_expr(a, None);
                 }
                 let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::ConstInt { dst: d, val: 0 });
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "macro call not modeled in MIR Milestone 1".into(),
+                });
                 Some(d)
             }
             ExprKind::TypeImplements { .. } | ExprKind::UnitValue { .. } => {
                 let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::ConstInt { dst: d, val: 0 });
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: "type-implements/unit literal not modeled in MIR Milestone 1".into(),
+                });
                 Some(d)
             }
         }
@@ -1670,6 +1680,7 @@ pub fn format_mir(mir: &MirProgram) -> String {
                         out.push_str(&format!("    %{} = call {}({})\n", dst.0, callee, av.join(", ")));
                     }
                     MirInst::RcMove { var, .. } => out.push_str(&format!("    rc.move ${}\n", var)),
+                    MirInst::Unsupported { dst, reason } => out.push_str(&format!("    %{} = unsupported {:?}\n", dst.0, reason)),
                 }
             }
             match &bb.term {

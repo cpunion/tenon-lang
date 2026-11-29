@@ -4784,6 +4784,7 @@ pub fn if_max(a Int, b Int) Int
 }
 
 pub fn early_return_abs(x Int) Int
+    requires x > -9223372036854775807 - 1
     ensures result >= 0 && (result == x || result == -x)
 {
     if x < 0 {
@@ -4802,6 +4803,7 @@ pub fn early_return_in_cond(a Int, b Int) Int
 }
 
 pub fn short_circuit_and_guards_div(a Int, b Int) Int
+    requires a > -9223372036854775807 - 1
     ensures result >= 0 && result <= 1
 {
     if b != 0 && (a / b) > 0 { 1 } else { 0 }
@@ -4829,7 +4831,7 @@ pub fn short_circuit_and_rhs_early_return(a Int, b Int) Int
 }
 
 pub fn branch_var_mutation_and_shadow(flag Bool, x Int) Int
-    requires x >= 0
+    requires x >= 0 && x <= 1000000
     ensures result >= 10
 {
     var acc = x
@@ -5012,5 +5014,217 @@ pub fn has_call(x Int) Int
                 ),
             }
         }
+    }
+
+    #[test]
+    fn mir_verifier_review_round12_p1_and_p2_soundness_regressions() {
+        // P1-1: Compound assignment evaluates RHS BEFORE reading LHS (`x += { x = 10; 2 }` => 12, NOT 3)
+        let p1_1_src = r#"
+pub fn compound_ok() Int
+    ensures result == 12
+{
+    var x = 1
+    x += {
+        x = 10
+        2
+    }
+    x
+}
+
+pub fn compound_bad() Int
+    ensures result == 3
+{
+    var x = 1
+    x += {
+        x = 10
+        2
+    }
+    x
+}
+"#;
+        let p1_1_prog = parse(p1_1_src).unwrap();
+        let p1_1_mir = tenon_mir::lower_program_to_mir(&p1_1_prog);
+        assert_eq!(
+            tenon_mir::eval_mir_fn(&p1_1_mir, "compound_ok", &[]).unwrap().as_i64().unwrap(),
+            12
+        );
+        let p1_1_rep = verify_program_via_mir(&p1_1_prog);
+        assert_eq!(p1_1_rep.outcome_of("compound_ok"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(p1_1_rep.outcome_of("compound_bad"), Some(MirVerifyOutcome::Refuted { .. })),
+            "compound_bad (ensures result == 3) MUST be Refuted, got {:?}",
+            p1_1_rep.outcome_of("compound_bad")
+        );
+
+        // P1-2: Unsupported expressions (`match`, narrowing `as` cast) MUST return Unsupported
+        // in `verify_program_via_mir` and Err in `eval_mir_fn`, NEVER fabricate bogus values!
+        let p1_2_src = r#"
+pub fn match_pattern_outside_subset(x Int) Int
+    ensures result == 11
+{
+    match x {
+        7 => 11
+        _ => 22
+    }
+}
+
+pub fn narrowing_cast_outside_subset() Int
+    ensures result == 256
+{
+    (256 as UInt8) as Int
+}
+"#;
+        let p1_2_prog = parse(p1_2_src).unwrap();
+        let p1_2_mir = tenon_mir::lower_program_to_mir(&p1_2_prog);
+        assert!(
+            tenon_mir::eval_mir_fn(&p1_2_mir, "match_pattern_outside_subset", &[tenon_mir::MirValue::Int(0)]).is_err(),
+            "eval_mir_fn must reject unmodeled match instead of returning 11"
+        );
+        assert!(
+            tenon_mir::eval_mir_fn(&p1_2_mir, "narrowing_cast_outside_subset", &[]).is_err(),
+            "eval_mir_fn must reject unmodeled cast instead of returning 256"
+        );
+        let p1_2_rep = verify_program_via_mir(&p1_2_prog);
+        assert!(
+            matches!(p1_2_rep.outcome_of("match_pattern_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
+            "match outside subset MUST be Unsupported, got {:?}",
+            p1_2_rep.outcome_of("match_pattern_outside_subset")
+        );
+        assert!(
+            matches!(p1_2_rep.outcome_of("narrowing_cast_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
+            "cast outside subset MUST be Unsupported, got {:?}",
+            p1_2_rep.outcome_of("narrowing_cast_outside_subset")
+        );
+
+        // P1-3: Signed 64-bit integer overflow consistency (`x + 1` at i64::MAX, `-x` at i64::MIN,
+        // `x * x` overflow, `i64::MIN / -1`) MUST NOT be proved unsoundly!
+        let p1_3_src = r#"
+pub fn inc_unbounded(x Int) Int
+    ensures result > x
+{
+    x + 1
+}
+
+pub fn inc_guarded(x Int) Int
+    requires x < 9223372036854775807
+    ensures result > x
+{
+    x + 1
+}
+
+pub fn abs_unbounded(x Int) Int
+    ensures result >= 0
+{
+    if x < 0 { return -x }
+    x
+}
+
+pub fn abs_guarded(x Int) Int
+    requires x > -9223372036854775807 - 1
+    ensures result >= 0 && (result == x || result == -x)
+{
+    if x < 0 { return -x }
+    x
+}
+
+pub fn sq_unbounded(x Int) Int
+    ensures result >= 0
+{
+    x * x
+}
+
+pub fn sq_guarded(x Int) Int
+    requires x >= -1000000 && x <= 1000000
+    ensures result >= 0
+{
+    x * x
+}
+
+pub fn div_min_neg1(a Int, b Int) Int
+    requires b != 0
+    ensures result == result
+{
+    a / b
+}
+"#;
+        let p1_3_prog = parse(p1_3_src).unwrap();
+        let p1_3_rep = verify_program_via_mir(&p1_3_prog);
+        match p1_3_rep.outcome_of("inc_unbounded") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("x").map(|s| s.as_str()), Some("9223372036854775807"));
+            }
+            other => panic!("inc_unbounded MUST be Refuted at i64::MAX, got {:?}", other),
+        }
+        assert_eq!(p1_3_rep.outcome_of("inc_guarded"), Some(&MirVerifyOutcome::Proved));
+
+        match p1_3_rep.outcome_of("abs_unbounded") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("x").map(|s| s.as_str()), Some("-9223372036854775808"));
+            }
+            other => panic!("abs_unbounded MUST be Refuted at i64::MIN, got {:?}", other),
+        }
+        assert_eq!(p1_3_rep.outcome_of("abs_guarded"), Some(&MirVerifyOutcome::Proved));
+
+        assert!(
+            matches!(p1_3_rep.outcome_of("sq_unbounded"), Some(MirVerifyOutcome::Unknown(_))),
+            "sq_unbounded (overflowing Mul) MUST fail closed (Unknown), got {:?}",
+            p1_3_rep.outcome_of("sq_unbounded")
+        );
+        assert_eq!(p1_3_rep.outcome_of("sq_guarded"), Some(&MirVerifyOutcome::Proved));
+
+        assert!(
+            matches!(p1_3_rep.outcome_of("div_min_neg1"), Some(MirVerifyOutcome::Refuted { .. })),
+            "div_min_neg1 MUST refute i64::MIN / -1, got {:?}",
+            p1_3_rep.outcome_of("div_min_neg1")
+        );
+
+        // P1-4: Short-circuit `=>` exact path sensitivity
+        let p1_4_src = r#"
+pub fn implies_exact(flag Bool, x Int) Int
+    ensures !flag => result == 10
+    ensures flag => result == 11
+{
+    var side = 0
+    let _ = flag => {
+        side = 1
+        x > 0
+    }
+    10 + side
+}
+"#;
+        let p1_4_rep = verify_program_via_mir(&parse(p1_4_src).unwrap());
+        assert_eq!(p1_4_rep.outcome_of("implies_exact"), Some(&MirVerifyOutcome::Proved));
+
+        // P2-1: Refined type aliases on parameters AND return types (Positive = Int where self > 0)
+        let p2_1_src = r#"
+pub type Positive = Int where self > 0
+
+pub fn id_pos_ensures(x Positive) Int
+    ensures result > 0
+{
+    x
+}
+
+pub fn ok_ret_pos(x Positive) Positive {
+    x
+}
+
+pub fn bad_ret_pos(x Int) Positive {
+    x
+}
+"#;
+        let p2_1_rep = verify_program_via_mir(&parse(p2_1_src).unwrap());
+        assert_eq!(
+            p2_1_rep.outcome_of("id_pos_ensures"),
+            Some(&MirVerifyOutcome::Proved),
+            "refined type alias Positive must inject entry assumption x > 0: {:?}",
+            p2_1_rep.outcome_of("id_pos_ensures")
+        );
+        assert_eq!(p2_1_rep.outcome_of("ok_ret_pos"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(p2_1_rep.outcome_of("bad_ret_pos"), Some(MirVerifyOutcome::Refuted { .. })),
+            "bad_ret_pos returning unrefined Int as Positive MUST be Refuted, got {:?}",
+            p2_1_rep.outcome_of("bad_ret_pos")
+        );
     }
 }
