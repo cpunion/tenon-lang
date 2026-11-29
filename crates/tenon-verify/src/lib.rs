@@ -6375,6 +6375,77 @@ pub fn unreachable_widened_inv_div_zero_stays_unknown() Int {
     }
     i
 }
+
+// P2-2j: Three-loop cross-site regression:
+// Loop 1 widens `i` (concrete `i == 1`), Loop 2 checks `invariant 1 / i >= 0` (unreachable widened 0),
+// Loop 3 has a REAL `invariant 1 / z >= 0` with `z == 0`.
+// Concrete confirmation MUST NOT confirm Loop 2's obligation using Loop 3's div-by-zero!
+pub fn three_loop_later_div_zero_must_not_refute_earlier_loop() Int {
+    var i = 1
+    var k = 0
+    var z = 0
+    while k < 5
+        invariant k >= 0 && k <= 5
+        decreases 5 - k
+    {
+        if k < 0 {
+            i = 0
+        }
+        k = k + 1
+    }
+    while k < 6
+        invariant 1 / i >= 0
+        decreases 6 - k
+    {
+        k = k + 1
+    }
+    while k < 7
+        invariant 1 / z >= 0
+        decreases 7 - k
+    {
+        k = k + 1
+    }
+    i
+}
+
+// P2-2k: Two divisions in the SAME invariant: `1 / i >= 0 && 1 / z >= 0` where `1 / i` is only
+// widened to 0 (concrete `i == 1`) while `1 / z` genuinely faults (`z == 0`).
+// Checking `1 / i` MUST NOT be falsely confirmed as Refuted using the span of `1 / z`!
+pub fn same_inv_two_divs_must_match_exact_span() Int {
+    var i = 1
+    var k = 0
+    var z = 0
+    while k < 5
+        invariant k >= 0 && k <= 5
+        decreases 5 - k
+    {
+        if k < 0 {
+            i = 0
+        }
+        k = k + 1
+    }
+    while k < 6
+        invariant 1 / i >= 0 && 1 / z >= 0
+        decreases 6 - k
+    {
+        k = k + 1
+    }
+    i
+}
+
+// P2-2l: Real MIR body division-by-zero after a loop MUST still be confirmed (same MirInst site)!
+pub fn body_div_zero_after_loop_confirmed() Int
+    ensures result >= 0
+{
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 1
+    }
+    1 / i
+}
 "#;
         let prog = parse(src).expect("parse round15 mir_verify suite");
         let rep = verify_program_via_mir(&prog);
@@ -6403,10 +6474,11 @@ pub fn unreachable_widened_inv_div_zero_stays_unknown() Int {
             "inv_step_div_zero_after_loop",
             "dec_pre_div_zero_after_loop",
             "dec_post_div_zero_after_loop",
+            "body_div_zero_after_loop_confirmed",
         ] {
             assert!(
                 matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Refuted { .. })),
-                "P2-2 regression: `{}` reachable spec div-by-zero must return Refuted, got {:?}",
+                "P2-2 regression: `{}` reachable div-by-zero must return Refuted, got {:?}",
                 fname,
                 rep.outcome_of(fname)
             );
@@ -6433,13 +6505,17 @@ pub fn unreachable_widened_inv_div_zero_stays_unknown() Int {
             Some(&MirVerifyOutcome::Proved),
             "0-iter loop with `decreases 1 / i` must stay Proved"
         );
-        assert!(
-            matches!(
-                rep.outcome_of("unreachable_widened_inv_div_zero_stays_unknown"),
-                Some(MirVerifyOutcome::Unknown(_))
-            ),
-            "unreachable widened invariant div-by-zero must stay Unknown (not false Refuted), got {:?}",
-            rep.outcome_of("unreachable_widened_inv_div_zero_stays_unknown")
-        );
+        for fname in [
+            "unreachable_widened_inv_div_zero_stays_unknown",
+            "three_loop_later_div_zero_must_not_refute_earlier_loop",
+            "same_inv_two_divs_must_match_exact_span",
+        ] {
+            assert!(
+                matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Unknown(_))),
+                "cross-site / unreachable widened div-by-zero `{}` must stay Unknown (never blame earlier site), got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
     }
 }

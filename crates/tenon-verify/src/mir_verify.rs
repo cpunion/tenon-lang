@@ -671,11 +671,84 @@ enum ContractScope<'a> {
     },
 }
 
+/// Identifies the exact obligation and expression/instruction site of a division/modulo check
+/// so concrete-trace confirmation ONLY confirms a `Refuted` counterexample when the concrete
+/// execution faults at the SAME source division site (never at a different loop/expression!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DivOrigin {
+    EntryAliasPred(usize),
+    EntryInlinePred(usize),
+    EntryRequires(usize),
+    LoopInvBase { loop_idx: usize, inv_idx: usize },
+    LoopInvIter { loop_idx: usize, inv_idx: usize },
+    LoopInvStep { loop_idx: usize, inv_idx: usize },
+    LoopDecPre { loop_idx: usize },
+    LoopDecPost { loop_idx: usize },
+    MirInst { bb: usize, inst_idx: usize },
+    Ensures,
+    ReturnAliasPred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DivCheckSite {
+    origin: DivOrigin,
+    span_start: usize,
+    span_end: usize,
+}
+
+struct TaggedDivCheck {
+    guard: String,
+    lhs: String,
+    denom: String,
+    site: DivCheckSite,
+}
+
+fn tag_contract_divs(
+    raw: &[(String, String, String, usize, usize)],
+    origin: DivOrigin,
+) -> Vec<TaggedDivCheck> {
+    raw.iter()
+        .map(|(guard, lhs, denom, span_start, span_end)| TaggedDivCheck {
+            guard: guard.clone(),
+            lhs: lhs.clone(),
+            denom: denom.clone(),
+            site: DivCheckSite {
+                origin,
+                span_start: *span_start,
+                span_end: *span_end,
+            },
+        })
+        .collect()
+}
+
+fn div_site_matches(expected: DivCheckSite, actual: DivCheckSite) -> bool {
+    if expected.span_start != actual.span_start || expected.span_end != actual.span_end {
+        return false;
+    }
+    match (expected.origin, actual.origin) {
+        (
+            DivOrigin::LoopInvIter {
+                loop_idx: el,
+                inv_idx: ei,
+            },
+            DivOrigin::LoopInvBase {
+                loop_idx: al,
+                inv_idx: ai,
+            }
+            | DivOrigin::LoopInvStep {
+                loop_idx: al,
+                inv_idx: ai,
+            },
+        ) => el == al && ei == ai,
+        (a, b) => a == b,
+    }
+}
+
 /// Auxiliary arithmetic safety obligations collected while encoding contract/predicate expressions.
 #[derive(Default)]
 struct ContractEncodeAcc {
     mul_overflow_checks: Vec<(String, String, String)>,
-    div_checks: Vec<(String, String, String)>,
+    div_checks: Vec<(String, String, String, usize, usize)>,
     has_nonlinear: bool,
     visiting_consts: BTreeSet<String>,
 }
@@ -824,12 +897,24 @@ fn encode_contract_expr(
                     }
                     BinOp::Div => {
                         acc.has_nonlinear = true;
-                        acc.div_checks.push((guard_cond.to_string(), l.clone(), r.clone()));
+                        acc.div_checks.push((
+                            guard_cond.to_string(),
+                            l.clone(),
+                            r.clone(),
+                            e.span.start,
+                            e.span.end,
+                        ));
                         Ok(encode_smt_tdiv(&l, &r))
                     }
                     BinOp::Mod => {
                         acc.has_nonlinear = true;
-                        acc.div_checks.push((guard_cond.to_string(), l.clone(), r.clone()));
+                        acc.div_checks.push((
+                            guard_cond.to_string(),
+                            l.clone(),
+                            r.clone(),
+                            e.span.start,
+                            e.span.end,
+                        ));
                         Ok(encode_smt_tmod(&l, &r))
                     }
                     BinOp::Eq => Ok(format!("(= {} {})", l, r)),
@@ -1012,7 +1097,7 @@ enum ConcreteScope<'a> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConcreteEvalErr {
-    DivFault,
+    DivFault { span_start: usize, span_end: usize },
     Unsupported,
 }
 
@@ -1159,14 +1244,20 @@ fn eval_contract_expr_concrete(
                     }
                     (BinOp::Div, MirValue::Int(a), MirValue::Int(b)) => {
                         if b == 0 || (a == i64::MIN && b == -1) {
-                            Err(ConcreteEvalErr::DivFault)
+                            Err(ConcreteEvalErr::DivFault {
+                                span_start: expr.span.start,
+                                span_end: expr.span.end,
+                            })
                         } else {
                             Ok(MirValue::Int(a / b))
                         }
                     }
                     (BinOp::Mod, MirValue::Int(a), MirValue::Int(b)) => {
                         if b == 0 || (a == i64::MIN && b == -1) {
-                            Err(ConcreteEvalErr::DivFault)
+                            Err(ConcreteEvalErr::DivFault {
+                                span_start: expr.span.start,
+                                span_end: expr.span.end,
+                            })
                         } else {
                             Ok(MirValue::Int(a % b))
                         }
@@ -1210,7 +1301,7 @@ fn eval_contract_expr_concrete(
 #[derive(Debug)]
 enum ConcreteTraceOutcome {
     Returned(MirValue),
-    DivFault,
+    DivFault(DivCheckSite),
     LoopBaseFailed { loop_idx: usize, inv_idx: usize },
     DecreasesNonNegFailed { loop_idx: usize },
     DecreasesStrictFailed { loop_idx: usize },
@@ -1264,8 +1355,12 @@ fn run_concrete_mir_trace(
                         Ok(MirValue::Bool(false)) => {
                             return ConcreteTraceOutcome::LoopBaseFailed { loop_idx, inv_idx };
                         }
-                        Err(ConcreteEvalErr::DivFault) => {
-                            return ConcreteTraceOutcome::DivFault;
+                        Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                            return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                origin: DivOrigin::LoopInvBase { loop_idx, inv_idx },
+                                span_start,
+                                span_end,
+                            });
                         }
                         _ => return ConcreteTraceOutcome::Aborted,
                     }
@@ -1275,8 +1370,12 @@ fn run_concrete_mir_trace(
                     if al == loop_idx {
                         let prev_dec = match prev_dec_res {
                             Ok(d) => d,
-                            Err(ConcreteEvalErr::DivFault) => {
-                                return ConcreteTraceOutcome::DivFault;
+                            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                    origin: DivOrigin::LoopDecPre { loop_idx },
+                                    span_start,
+                                    span_end,
+                                });
                             }
                             Err(ConcreteEvalErr::Unsupported) => {
                                 return ConcreteTraceOutcome::Aborted;
@@ -1290,8 +1389,12 @@ fn run_concrete_mir_trace(
                         };
                         let post_dec = match eval_contract_expr_concrete(dec_expr, lscope) {
                             Ok(MirValue::Int(d)) => d,
-                            Err(ConcreteEvalErr::DivFault) => {
-                                return ConcreteTraceOutcome::DivFault;
+                            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                    origin: DivOrigin::LoopDecPost { loop_idx },
+                                    span_start,
+                                    span_end,
+                                });
                             }
                             _ => return ConcreteTraceOutcome::Aborted,
                         };
@@ -1306,8 +1409,12 @@ fn run_concrete_mir_trace(
                         Ok(MirValue::Bool(false)) => {
                             return ConcreteTraceOutcome::LoopStepFailed { loop_idx, inv_idx };
                         }
-                        Err(ConcreteEvalErr::DivFault) => {
-                            return ConcreteTraceOutcome::DivFault;
+                        Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                            return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                origin: DivOrigin::LoopInvStep { loop_idx, inv_idx },
+                                span_start,
+                                span_end,
+                            });
                         }
                         _ => return ConcreteTraceOutcome::Aborted,
                     }
@@ -1316,7 +1423,7 @@ fn run_concrete_mir_trace(
             if let Some(dec_expr) = &lp.decreases {
                 let dec_res = match eval_contract_expr_concrete(dec_expr, lscope) {
                     Ok(MirValue::Int(d)) => Ok(d),
-                    Err(ConcreteEvalErr::DivFault) => Err(ConcreteEvalErr::DivFault),
+                    Err(e @ ConcreteEvalErr::DivFault { .. }) => Err(e),
                     _ => Err(ConcreteEvalErr::Unsupported),
                 };
                 active_loop_dec = Some((loop_idx, dec_res));
@@ -1328,7 +1435,7 @@ fn run_concrete_mir_trace(
         let Some(bb) = mf.blocks.get(cur_bb) else {
             return ConcreteTraceOutcome::Aborted;
         };
-        for inst in &bb.insts {
+        for (inst_idx, inst) in bb.insts.iter().enumerate() {
             match inst {
                 MirInst::ConstInt { dst, val } => {
                     vals.insert(*dst, MirValue::Int(*val));
@@ -1373,13 +1480,21 @@ fn run_concrete_mir_trace(
                         ("Mul", MirValue::Int(a), MirValue::Int(b)) => MirValue::Int(a.wrapping_mul(b)),
                         ("Div", MirValue::Int(a), MirValue::Int(b)) => {
                             if b == 0 || (a == i64::MIN && b == -1) {
-                                return ConcreteTraceOutcome::DivFault;
+                                return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                    origin: DivOrigin::MirInst { bb: cur_bb, inst_idx },
+                                    span_start: 0,
+                                    span_end: 0,
+                                });
                             }
                             MirValue::Int(a / b)
                         }
                         ("Mod", MirValue::Int(a), MirValue::Int(b)) => {
                             if b == 0 || (a == i64::MIN && b == -1) {
-                                return ConcreteTraceOutcome::DivFault;
+                                return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                    origin: DivOrigin::MirInst { bb: cur_bb, inst_idx },
+                                    span_start: 0,
+                                    span_end: 0,
+                                });
                             }
                             MirValue::Int(a % b)
                         }
@@ -1453,10 +1568,10 @@ fn run_concrete_mir_trace(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ConcretePrecondStatus {
     Satisfied,
-    DivFault,
+    DivFaults(Vec<DivCheckSite>),
     Violated,
 }
 
@@ -1474,8 +1589,8 @@ fn concrete_entry_preconditions_status(
             param_by_sym.insert(sym, v);
         }
     }
-    let mut saw_div_fault = false;
-    for (psym, pred) in alias_param_preds {
+    let mut faults: Vec<DivCheckSite> = Vec::new();
+    for (idx, (psym, pred)) in alias_param_preds.iter().enumerate() {
         let Some(sv) = param_by_sym.get(psym) else {
             return ConcretePrecondStatus::Violated;
         };
@@ -1487,11 +1602,17 @@ fn concrete_entry_preconditions_status(
             },
         ) {
             Ok(MirValue::Bool(true)) => {}
-            Err(ConcreteEvalErr::DivFault) => saw_div_fault = true,
+            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                faults.push(DivCheckSite {
+                    origin: DivOrigin::EntryAliasPred(idx),
+                    span_start,
+                    span_end,
+                });
+            }
             _ => return ConcretePrecondStatus::Violated,
         }
     }
-    for (psym, pred) in inline_param_preds {
+    for (idx, (psym, pred)) in inline_param_preds.iter().enumerate() {
         let Some(sv) = param_by_sym.get(psym) else {
             return ConcretePrecondStatus::Violated;
         };
@@ -1505,11 +1626,17 @@ fn concrete_entry_preconditions_status(
             },
         ) {
             Ok(MirValue::Bool(true)) => {}
-            Err(ConcreteEvalErr::DivFault) => saw_div_fault = true,
+            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                faults.push(DivCheckSite {
+                    origin: DivOrigin::EntryInlinePred(idx),
+                    span_start,
+                    span_end,
+                });
+            }
             _ => return ConcretePrecondStatus::Violated,
         }
     }
-    for req in &fdecl.requires {
+    for (idx, req) in fdecl.requires.iter().enumerate() {
         match eval_contract_expr_concrete(
             req,
             ConcreteScope::FnContract {
@@ -1520,12 +1647,18 @@ fn concrete_entry_preconditions_status(
             },
         ) {
             Ok(MirValue::Bool(true)) => {}
-            Err(ConcreteEvalErr::DivFault) => saw_div_fault = true,
+            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                faults.push(DivCheckSite {
+                    origin: DivOrigin::EntryRequires(idx),
+                    span_start,
+                    span_end,
+                });
+            }
             _ => return ConcretePrecondStatus::Violated,
         }
     }
-    if saw_div_fault {
-        ConcretePrecondStatus::DivFault
+    if !faults.is_empty() {
+        ConcretePrecondStatus::DivFaults(faults)
     } else {
         ConcretePrecondStatus::Satisfied
     }
@@ -1547,9 +1680,9 @@ fn concrete_param_counterexample(
 
 #[derive(Clone, Copy)]
 enum ConcreteGoalCheck<'a> {
-    DivSafety,
-    EnsuresDivSafety(&'a Expr),
-    ReturnAliasDivSafety(&'a Expr),
+    DivSafety(DivCheckSite),
+    EnsuresDivSafety { expr: &'a Expr, site: DivCheckSite },
+    ReturnAliasDivSafety { pred: &'a Expr, site: DivCheckSite },
     LoopBase { loop_idx: usize, inv_idx: usize },
     DecreasesNonNeg { loop_idx: usize },
     DecreasesStrict { loop_idx: usize },
@@ -1585,15 +1718,17 @@ fn confirm_or_unknown_with_loops(
         global_consts,
     ) {
         ConcretePrecondStatus::Satisfied => {}
-        ConcretePrecondStatus::DivFault => {
-            if matches!(check, ConcreteGoalCheck::DivSafety) {
-                return MirVerifyOutcome::Refuted {
-                    clause,
-                    counterexample: concrete_param_counterexample(&param_map, None),
-                };
+        ConcretePrecondStatus::DivFaults(faults) => {
+            if let ConcreteGoalCheck::DivSafety(expected_site) = check {
+                if faults.iter().any(|&actual| div_site_matches(expected_site, actual)) {
+                    return MirVerifyOutcome::Refuted {
+                        clause,
+                        counterexample: concrete_param_counterexample(&param_map, None),
+                    };
+                }
             }
             return MirVerifyOutcome::Unknown(format!(
-                "{} could not be proved from loop invariant (entry precondition division fault)",
+                "{} could not be proved from loop invariant (entry precondition division fault at different site)",
                 clause
             ));
         }
@@ -1606,14 +1741,16 @@ fn confirm_or_unknown_with_loops(
     }
     let trace = run_concrete_mir_trace(mf, loop_by_hdr, &args, global_consts, 200_000);
     match (check, trace) {
-        (ConcreteGoalCheck::DivSafety, ConcreteTraceOutcome::DivFault) => {
+        (ConcreteGoalCheck::DivSafety(expected_site), ConcreteTraceOutcome::DivFault(actual_site))
+            if div_site_matches(expected_site, actual_site) =>
+        {
             MirVerifyOutcome::Refuted {
                 clause,
                 counterexample: concrete_param_counterexample(&param_map, None),
             }
         }
         (
-            ConcreteGoalCheck::EnsuresDivSafety(expr),
+            ConcreteGoalCheck::EnsuresDivSafety { expr, site },
             ConcreteTraceOutcome::Returned(actual_ret),
         ) => {
             let scope = ConcreteScope::FnContract {
@@ -1622,34 +1759,44 @@ fn confirm_or_unknown_with_loops(
                 result_val: Some(&actual_ret),
                 self_val: None,
             };
-            if eval_contract_expr_concrete(expr, scope) == Err(ConcreteEvalErr::DivFault) {
+            if eval_contract_expr_concrete(expr, scope)
+                == Err(ConcreteEvalErr::DivFault {
+                    span_start: site.span_start,
+                    span_end: site.span_end,
+                })
+            {
                 MirVerifyOutcome::Refuted {
                     clause,
                     counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
                 }
             } else {
                 MirVerifyOutcome::Unknown(format!(
-                    "{} could not be proved from loop invariant (concrete execution did not fault)",
+                    "{} could not be proved from loop invariant (concrete execution did not fault at same site)",
                     clause
                 ))
             }
         }
         (
-            ConcreteGoalCheck::ReturnAliasDivSafety(pred),
+            ConcreteGoalCheck::ReturnAliasDivSafety { pred, site },
             ConcreteTraceOutcome::Returned(actual_ret),
         ) => {
             let scope = ConcreteScope::AliasDecl {
                 global_consts,
                 self_val: &actual_ret,
             };
-            if eval_contract_expr_concrete(pred, scope) == Err(ConcreteEvalErr::DivFault) {
+            if eval_contract_expr_concrete(pred, scope)
+                == Err(ConcreteEvalErr::DivFault {
+                    span_start: site.span_start,
+                    span_end: site.span_end,
+                })
+            {
                 MirVerifyOutcome::Refuted {
                     clause,
                     counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
                 }
             } else {
                 MirVerifyOutcome::Unknown(format!(
-                    "{} could not be proved from loop invariant (concrete execution did not fault)",
+                    "{} could not be proved from loop invariant (concrete execution did not fault at same site)",
                     clause
                 ))
             }
@@ -1749,7 +1896,7 @@ fn eval_loop_entry_cond_smt(
     local_sorts: &BTreeMap<String, (&'static str, SmtSort)>,
     decls: &mut Vec<String>,
     assertions: &mut Vec<String>,
-    div_checks: &mut Vec<(String, String, String)>,
+    div_checks: &mut Vec<TaggedDivCheck>,
     mul_overflow_checks: &mut Vec<(String, String, String)>,
     has_nonlinear: &mut bool,
 ) -> Result<(String, String), String> {
@@ -1841,7 +1988,7 @@ fn eval_loop_entry_cond_smt(
             (rc_sym, merged_locals)
         };
 
-        for inst in &bb.insts {
+        for (inst_idx, inst) in bb.insts.iter().enumerate() {
             match inst {
                 MirInst::ConstInt { dst, val } => {
                     let lit = if *val < 0 {
@@ -1906,12 +2053,30 @@ fn eval_loop_entry_cond_smt(
                         }
                         "Div" => {
                             *has_nonlinear = true;
-                            div_checks.push((rc.clone(), lv.clone(), rv.clone()));
+                            div_checks.push(TaggedDivCheck {
+                                guard: rc.clone(),
+                                lhs: lv.clone(),
+                                denom: rv.clone(),
+                                site: DivCheckSite {
+                                    origin: DivOrigin::MirInst { bb: bi, inst_idx },
+                                    span_start: 0,
+                                    span_end: 0,
+                                },
+                            });
                             encode_smt_tdiv(lv, rv)
                         }
                         "Mod" => {
                             *has_nonlinear = true;
-                            div_checks.push((rc.clone(), lv.clone(), rv.clone()));
+                            div_checks.push(TaggedDivCheck {
+                                guard: rc.clone(),
+                                lhs: lv.clone(),
+                                denom: rv.clone(),
+                                site: DivCheckSite {
+                                    origin: DivOrigin::MirInst { bb: bi, inst_idx },
+                                    span_start: 0,
+                                    span_end: 0,
+                                },
+                            });
                             encode_smt_tmod(lv, rv)
                         }
                         "Eq" => format!("(= {} {})", lv, rv),
@@ -2014,15 +2179,15 @@ fn eval_loop_entry_cond_smt(
 
 fn discharge_div_checks(
     prefix: &str,
-    checks: &[(String, String, String)],
+    checks: &[TaggedDivCheck],
     extra_guard: Option<&str>,
     ctx_label: &str,
     vars: &BTreeMap<String, SmtSort>,
-) -> Option<MirVerifyOutcome> {
-    for (gc, lhs, denom) in checks {
+) -> Option<(MirVerifyOutcome, DivCheckSite)> {
+    for chk in checks {
         let cond = match extra_guard {
-            Some(eg) => conjoin_cond(eg, gc),
-            None => gc.clone(),
+            Some(eg) => conjoin_cond(eg, &chk.guard),
+            None => chk.guard.clone(),
         };
         let mut script = prefix.to_string();
         if cond != "true" {
@@ -2030,20 +2195,23 @@ fn discharge_div_checks(
         }
         script.push_str(&format!(
             "(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
-            denom, lhs, I64_MIN_SMT, denom
+            chk.denom, chk.lhs, I64_MIN_SMT, chk.denom
         ));
         match solve_mir_smt(&script, vars, true) {
             SmtOutcome::Proved => {}
             SmtOutcome::Counterexample(m) => {
-                return Some(MirVerifyOutcome::Refuted {
-                    clause: format!(
-                        "division safety in {} ({} != 0 && !({} == i64::MIN && {} == -1))",
-                        ctx_label, denom, lhs, denom
-                    ),
-                    counterexample: clean_mir_model(m),
-                });
+                return Some((
+                    MirVerifyOutcome::Refuted {
+                        clause: format!(
+                            "division safety in {} ({} != 0 && !({} == i64::MIN && {} == -1))",
+                            ctx_label, chk.denom, chk.lhs, chk.denom
+                        ),
+                        counterexample: clean_mir_model(m),
+                    },
+                    chk.site,
+                ));
             }
-            SmtOutcome::Unknown(msg) => return Some(MirVerifyOutcome::Unknown(msg)),
+            SmtOutcome::Unknown(msg) => return Some((MirVerifyOutcome::Unknown(msg), chk.site)),
         }
     }
     None
@@ -2158,50 +2326,60 @@ fn verify_single_fn_via_mir(
         }
     }
 
-    let mut entry_acc = ContractEncodeAcc::default();
+    let mut entry_div_checks: Vec<TaggedDivCheck> = Vec::new();
+    let mut entry_mul_checks: Vec<(String, String, String)> = Vec::new();
     let mut has_nonlinear = false;
 
     // 3a. Encode type-alias parameter predicates strictly at declaration scope (`AliasDecl`)!
-    for (psym, pred) in &alias_param_preds {
+    for (idx, (psym, pred)) in alias_param_preds.iter().enumerate() {
+        let mut pacc = ContractEncodeAcc::default();
         let scope = ContractScope::AliasDecl {
             self_sym: Some(psym.as_str()),
             global_consts,
         };
-        match encode_contract_expr(pred, scope, type_aliases, "true", &mut entry_acc) {
+        match encode_contract_expr(pred, scope, type_aliases, "true", &mut pacc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
+        has_nonlinear |= pacc.has_nonlinear;
+        entry_div_checks.extend(tag_contract_divs(&pacc.div_checks, DivOrigin::EntryAliasPred(idx)));
+        entry_mul_checks.extend(pacc.mul_overflow_checks);
     }
 
     // 3b. Encode inline parameter predicates (`x Int where self > y`) at function scope.
-    for (psym, pred) in &inline_param_preds {
+    for (idx, (psym, pred)) in inline_param_preds.iter().enumerate() {
+        let mut pacc = ContractEncodeAcc::default();
         let scope = ContractScope::FnContract {
             param_sorts: &param_sorts,
             global_consts,
             allow_result: false,
             self_sym: Some(psym.as_str()),
         };
-        match encode_contract_expr(pred, scope, type_aliases, "true", &mut entry_acc) {
+        match encode_contract_expr(pred, scope, type_aliases, "true", &mut pacc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
+        has_nonlinear |= pacc.has_nonlinear;
+        entry_div_checks.extend(tag_contract_divs(&pacc.div_checks, DivOrigin::EntryInlinePred(idx)));
+        entry_mul_checks.extend(pacc.mul_overflow_checks);
     }
 
     // 3c. Encode `requires` clauses at function scope.
-    for req in &fdecl.requires {
+    for (idx, req) in fdecl.requires.iter().enumerate() {
+        let mut racc = ContractEncodeAcc::default();
         let scope = ContractScope::FnContract {
             param_sorts: &param_sorts,
             global_consts,
             allow_result: false,
             self_sym: None,
         };
-        match encode_contract_expr(req, scope, type_aliases, "true", &mut entry_acc) {
+        match encode_contract_expr(req, scope, type_aliases, "true", &mut racc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
-    }
-    if entry_acc.has_nonlinear {
-        has_nonlinear = true;
+        has_nonlinear |= racc.has_nonlinear;
+        entry_div_checks.extend(tag_contract_divs(&racc.div_checks, DivOrigin::EntryRequires(idx)));
+        entry_mul_checks.extend(racc.mul_overflow_checks);
     }
 
     // 4. Symbolic execution in DAG topological order (with declared `while` backedges split).
@@ -2210,8 +2388,8 @@ fn verify_single_fn_via_mir(
     let mut val_smt: BTreeMap<MirVal, String> = BTreeMap::new();
     let mut val_sort_map: BTreeMap<MirVal, (&'static str, SmtSort)> = BTreeMap::new();
     let mut return_sites: Vec<(String, Option<String>)> = Vec::new();
-    let mut div_checks: Vec<(String, String, String)> = entry_acc.div_checks;
-    let mut mul_overflow_checks: Vec<(String, String, String)> = entry_acc.mul_overflow_checks;
+    let mut div_checks: Vec<TaggedDivCheck> = entry_div_checks;
+    let mut mul_overflow_checks: Vec<(String, String, String)> = entry_mul_checks;
     let mut loop_states: Vec<Option<LoopIterState>> = (0..mf.loops.len()).map(|_| None).collect();
     let mut loop_backedges: Vec<LoopBackedge> = Vec::new();
     let mut merge_sym_counter = 0usize;
@@ -2330,9 +2508,13 @@ fn verify_single_fn_via_mir(
                     inv_expr.span.start,
                     inv_expr.span.end
                 );
-                if let Some(fail) = discharge_div_checks(
-                    &pre_loop_prefix,
+                let inv_base_divs = tag_contract_divs(
                     &inv_acc.div_checks,
+                    DivOrigin::LoopInvBase { loop_idx, inv_idx },
+                );
+                if let Some((fail, div_site)) = discharge_div_checks(
+                    &pre_loop_prefix,
+                    &inv_base_divs,
                     None,
                     &label,
                     &model_vars,
@@ -2342,7 +2524,7 @@ fn verify_single_fn_via_mir(
                             return confirm_or_unknown_with_loops(
                                 clause,
                                 counterexample,
-                                ConcreteGoalCheck::DivSafety,
+                                ConcreteGoalCheck::DivSafety(div_site),
                                 fdecl,
                                 mf,
                                 &loop_by_hdr,
@@ -2488,9 +2670,13 @@ fn verify_single_fn_via_mir(
                 );
                 if !inv_iter_acc.div_checks.is_empty() || !inv_iter_acc.mul_overflow_checks.is_empty() {
                     let cur_prefix = build_smt_prefix(&decls, &assertions, None);
-                    if let Some(fail) = discharge_div_checks(
-                        &cur_prefix,
+                    let inv_iter_divs = tag_contract_divs(
                         &inv_iter_acc.div_checks,
+                        DivOrigin::LoopInvIter { loop_idx, inv_idx },
+                    );
+                    if let Some((fail, div_site)) = discharge_div_checks(
+                        &cur_prefix,
+                        &inv_iter_divs,
                         None,
                         &label,
                         &model_vars,
@@ -2499,7 +2685,7 @@ fn verify_single_fn_via_mir(
                             return confirm_or_unknown_with_loops(
                                 clause,
                                 counterexample,
-                                ConcreteGoalCheck::DivSafety,
+                                ConcreteGoalCheck::DivSafety(div_site),
                                 fdecl,
                                 mf,
                                 &loop_by_hdr,
@@ -2558,7 +2744,7 @@ fn verify_single_fn_via_mir(
             saw_any_loop = true;
         }
 
-        for inst in &bb.insts {
+        for (inst_idx, inst) in bb.insts.iter().enumerate() {
             match inst {
                 MirInst::ConstInt { dst, val } => {
                     let lit = if *val < 0 {
@@ -2645,12 +2831,30 @@ fn verify_single_fn_via_mir(
                         }
                         "Div" => {
                             has_nonlinear = true;
-                            div_checks.push((reach_cond.clone(), lv.clone(), rv.clone()));
+                            div_checks.push(TaggedDivCheck {
+                                guard: reach_cond.clone(),
+                                lhs: lv.clone(),
+                                denom: rv.clone(),
+                                site: DivCheckSite {
+                                    origin: DivOrigin::MirInst { bb: bi, inst_idx },
+                                    span_start: 0,
+                                    span_end: 0,
+                                },
+                            });
                             encode_smt_tdiv(lv, rv)
                         }
                         "Mod" => {
                             has_nonlinear = true;
-                            div_checks.push((reach_cond.clone(), lv.clone(), rv.clone()));
+                            div_checks.push(TaggedDivCheck {
+                                guard: reach_cond.clone(),
+                                lhs: lv.clone(),
+                                denom: rv.clone(),
+                                site: DivCheckSite {
+                                    origin: DivOrigin::MirInst { bb: bi, inst_idx },
+                                    span_start: 0,
+                                    span_end: 0,
+                                },
+                            });
                             encode_smt_tmod(lv, rv)
                         }
                         "Eq" => format!("(= {} {})", lv, rv),
@@ -2790,13 +2994,15 @@ fn verify_single_fn_via_mir(
     let has_loops = !mf.loops.is_empty();
     let base_prefix = build_smt_prefix(&decls, &assertions, Some(ret_smt_ty));
 
-    if let Some(fail) = discharge_div_checks(&base_prefix, &div_checks, None, "body", &model_vars) {
+    if let Some((fail, div_site)) =
+        discharge_div_checks(&base_prefix, &div_checks, None, "body", &model_vars)
+    {
         if has_loops {
             if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
                 return confirm_or_unknown_with_loops(
                     clause,
                     counterexample,
-                    ConcreteGoalCheck::DivSafety,
+                    ConcreteGoalCheck::DivSafety(div_site),
                     fdecl,
                     mf,
                     &loop_by_hdr,
@@ -2829,9 +3035,15 @@ fn verify_single_fn_via_mir(
             "loop decreases (span {}..{})",
             dec_expr.span.start, dec_expr.span.end
         );
-        if let Some(fail) = discharge_div_checks(
-            &base_prefix,
+        let dec_pre_divs = tag_contract_divs(
             &st.dec_pre_acc.div_checks,
+            DivOrigin::LoopDecPre {
+                loop_idx: be.loop_idx,
+            },
+        );
+        if let Some((fail, div_site)) = discharge_div_checks(
+            &base_prefix,
+            &dec_pre_divs,
             Some(&be.back_rc),
             &dec_label,
             &model_vars,
@@ -2840,7 +3052,7 @@ fn verify_single_fn_via_mir(
                 return confirm_or_unknown_with_loops(
                     clause,
                     counterexample,
-                    ConcreteGoalCheck::DivSafety,
+                    ConcreteGoalCheck::DivSafety(div_site),
                     fdecl,
                     mf,
                     &loop_by_hdr,
@@ -2908,9 +3120,15 @@ fn verify_single_fn_via_mir(
             Ok(s) => s,
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         };
-        if let Some(fail) = discharge_div_checks(
-            &base_prefix,
+        let dec_post_divs = tag_contract_divs(
             &dec_post_acc.div_checks,
+            DivOrigin::LoopDecPost {
+                loop_idx: be.loop_idx,
+            },
+        );
+        if let Some((fail, div_site)) = discharge_div_checks(
+            &base_prefix,
+            &dec_post_divs,
             None,
             &dec_label,
             &model_vars,
@@ -2919,7 +3137,7 @@ fn verify_single_fn_via_mir(
                 return confirm_or_unknown_with_loops(
                     clause,
                     counterexample,
-                    ConcreteGoalCheck::DivSafety,
+                    ConcreteGoalCheck::DivSafety(div_site),
                     fdecl,
                     mf,
                     &loop_by_hdr,
@@ -2994,9 +3212,16 @@ fn verify_single_fn_via_mir(
                 inv_expr.span.start,
                 inv_expr.span.end
             );
-            if let Some(fail) = discharge_div_checks(
-                &base_prefix,
+            let inv_post_divs = tag_contract_divs(
                 &inv_post_acc.div_checks,
+                DivOrigin::LoopInvStep {
+                    loop_idx: be.loop_idx,
+                    inv_idx,
+                },
+            );
+            if let Some((fail, div_site)) = discharge_div_checks(
+                &base_prefix,
+                &inv_post_divs,
                 None,
                 &inv_label,
                 &model_vars,
@@ -3005,7 +3230,7 @@ fn verify_single_fn_via_mir(
                     return confirm_or_unknown_with_loops(
                         clause,
                         counterexample,
-                        ConcreteGoalCheck::DivSafety,
+                        ConcreteGoalCheck::DivSafety(div_site),
                         fdecl,
                         mf,
                         &loop_by_hdr,
@@ -3064,7 +3289,7 @@ fn verify_single_fn_via_mir(
         label: String,
         smt: String,
         mul_checks: Vec<(String, String, String)>,
-        div_checks: Vec<(String, String, String)>,
+        div_checks: Vec<TaggedDivCheck>,
         nonlinear: bool,
         concrete_check: ConcreteGoalCheck<'a>,
     }
@@ -3083,7 +3308,7 @@ fn verify_single_fn_via_mir(
                 label: format!("ensures (span {}..{})", ens.span.start, ens.span.end),
                 smt: s,
                 mul_checks: gacc.mul_overflow_checks,
-                div_checks: gacc.div_checks,
+                div_checks: tag_contract_divs(&gacc.div_checks, DivOrigin::Ensures),
                 nonlinear: has_nonlinear || gacc.has_nonlinear,
                 concrete_check: ConcreteGoalCheck::Ensures(ens),
             }),
@@ -3102,7 +3327,7 @@ fn verify_single_fn_via_mir(
                 label: format!("return type refinement `{}`", ret_ty_ast.display_name()),
                 smt: s,
                 mul_checks: gacc.mul_overflow_checks,
-                div_checks: gacc.div_checks,
+                div_checks: tag_contract_divs(&gacc.div_checks, DivOrigin::ReturnAliasPred),
                 nonlinear: has_nonlinear || gacc.has_nonlinear,
                 concrete_check: ConcreteGoalCheck::ReturnAliasPred(rpred),
             }),
@@ -3120,7 +3345,7 @@ fn verify_single_fn_via_mir(
                 site_prefix.push_str(&format!("(assert (= __mir_result {}))\n", rv));
             }
             // Check any `Mul` overflow or `Div`/`Mod` safety inside the contract/refinement itself!
-            if let Some(fail) = discharge_div_checks(
+            if let Some((fail, div_site)) = discharge_div_checks(
                 &site_prefix,
                 &goal.div_checks,
                 None,
@@ -3130,11 +3355,17 @@ fn verify_single_fn_via_mir(
                 if has_loops {
                     if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
                         let div_check = match goal.concrete_check {
-                            ConcreteGoalCheck::Ensures(e) => ConcreteGoalCheck::EnsuresDivSafety(e),
+                            ConcreteGoalCheck::Ensures(e) => ConcreteGoalCheck::EnsuresDivSafety {
+                                expr: e,
+                                site: div_site,
+                            },
                             ConcreteGoalCheck::ReturnAliasPred(p) => {
-                                ConcreteGoalCheck::ReturnAliasDivSafety(p)
+                                ConcreteGoalCheck::ReturnAliasDivSafety {
+                                    pred: p,
+                                    site: div_site,
+                                }
                             }
-                            _ => ConcreteGoalCheck::DivSafety,
+                            _ => ConcreteGoalCheck::DivSafety(div_site),
                         };
                         return confirm_or_unknown_with_loops(
                             clause,
