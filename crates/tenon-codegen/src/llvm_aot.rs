@@ -178,6 +178,7 @@ fn ir_uses_net_runtime(ir: &str) -> bool {
 
 fn ir_uses_systems_core(ir: &str) -> bool {
     ir.contains("call i64 @tenon_bytes_")
+        || ir.contains("call i64 @tenon_list_data_ptr")
         || ir.contains("call i64 @tenon_slice_")
         || ir.contains("call i64 @tenon_cstruct_")
         || ir.contains("call i64 @tenon_raw_")
@@ -354,6 +355,8 @@ pub fn compile_with_options(
         }
     }
 
+    let apple_target = opts.resolved_target.as_ref().map(|t| t.is_apple()).unwrap_or_else(||
+        opts.target_triple.as_deref().map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")));
     let has_objc_sources = all_c_sources.iter().any(|p| {
         p.extension()
             .and_then(|e| e.to_str())
@@ -690,7 +693,7 @@ pub fn compile_with_options(
                         cmd.arg("-fuse-ld=lld");
                     }
                 }
-                if has_objc_sources {
+                if has_objc_sources && apple_target {
                     cmd.arg("-fobjc-arc");
                 }
                 if is_target_gpu_bundle && !is_target_win_bundle && opts.output_kind == OutputKind::Executable && !opts.debug_info {
@@ -722,8 +725,8 @@ pub fn compile_with_options(
                 for lib in &all_link_libs {
                     cmd.arg(format!("-l{}", lib));
                 }
-                for fw in &all_link_frameworks {
-                    cmd.args(["-framework", fw]);
+                if apple_target {
+                    for fw in &all_link_frameworks { cmd.args(["-framework", fw]); }
                 }
                 if let Some(rt) = &opts.resolved_target {
                     for ldf in &rt.ldflags {

@@ -1713,15 +1713,12 @@ impl LspServer {
                                 && p.span.start <= fn_end
                                 && p.obligation.contains("barrier-uniformity")
                         });
-                        let has_write_err = rep.diagnostics.iter().any(|d| {
-                            d.code == "E0843"
-                                && d.span.start >= fn_start
-                                && d.span.start <= fn_end
+                        let write_error = rep.diagnostics.iter().find(|d| {
+                            d.code == "E0843" && d.span.file_id == f.span.file_id
+                                && (fn_start..=fn_end).contains(&d.span.start)
                         });
-                        let has_write_proof = rep.proofs.iter().any(|p| {
-                            p.span.start >= fn_start
-                                && p.span.start <= fn_end
-                                && p.obligation.contains("disjoint-write")
+                        let write_proof = rep.proofs.iter().find(|p| {
+                            p.span == f.span && p.obligation.starts_with("E0843 disjoint-write")
                         });
                         let barrier_lbl = if has_barrier_err {
                             "E0842 barrier-divergent"
@@ -1730,10 +1727,10 @@ impl LspServer {
                         } else {
                             "E0842 barrier-unproved"
                         };
-                        let write_lbl = if has_write_err {
+                        let write_lbl = if let Some(p) = write_proof {
+                            &p.obligation
+                        } else if write_error.is_some_and(|d| !d.message.contains("unproved")) {
                             "E0843 write-conflict"
-                        } else if has_write_proof {
-                            "E0843 write-disjoint proved"
                         } else {
                             "E0843 write-disjoint unproved"
                         };

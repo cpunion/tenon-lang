@@ -1,0 +1,172 @@
+{
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "arch": "arm64",
+  "levels": 4096,
+  "updates_per_trial": 32768,
+  "checksum": 262144,
+  "opt": "O3",
+  "trials": [
+    {
+      "round": 1,
+      "mode": "unique",
+      "cow_clones": 0,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 42,
+      "p999_ns": 42
+    },
+    {
+      "round": 1,
+      "mode": "mixed",
+      "cow_clones": 2048,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 458,
+      "p999_ns": 541
+    },
+    {
+      "round": 1,
+      "mode": "shared",
+      "cow_clones": 32768,
+      "live_objects": 0,
+      "p50_ns": 417,
+      "p99_ns": 541,
+      "p999_ns": 584
+    },
+    {
+      "round": 2,
+      "mode": "mixed",
+      "cow_clones": 2048,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 417,
+      "p999_ns": 500
+    },
+    {
+      "round": 2,
+      "mode": "shared",
+      "cow_clones": 32768,
+      "live_objects": 0,
+      "p50_ns": 417,
+      "p99_ns": 541,
+      "p999_ns": 667
+    },
+    {
+      "round": 2,
+      "mode": "unique",
+      "cow_clones": 0,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 42,
+      "p999_ns": 42
+    },
+    {
+      "round": 3,
+      "mode": "shared",
+      "cow_clones": 32768,
+      "live_objects": 0,
+      "p50_ns": 417,
+      "p99_ns": 542,
+      "p999_ns": 667
+    },
+    {
+      "round": 3,
+      "mode": "unique",
+      "cow_clones": 0,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 42,
+      "p999_ns": 42
+    },
+    {
+      "round": 3,
+      "mode": "mixed",
+      "cow_clones": 2048,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 417,
+      "p999_ns": 500
+    },
+    {
+      "round": 4,
+      "mode": "unique",
+      "cow_clones": 0,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 42,
+      "p999_ns": 42
+    },
+    {
+      "round": 4,
+      "mode": "mixed",
+      "cow_clones": 2048,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 458,
+      "p999_ns": 500
+    },
+    {
+      "round": 4,
+      "mode": "shared",
+      "cow_clones": 32768,
+      "live_objects": 0,
+      "p50_ns": 417,
+      "p99_ns": 542,
+      "p999_ns": 667
+    },
+    {
+      "round": 5,
+      "mode": "mixed",
+      "cow_clones": 2048,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 458,
+      "p999_ns": 541
+    },
+    {
+      "round": 5,
+      "mode": "shared",
+      "cow_clones": 32768,
+      "live_objects": 0,
+      "p50_ns": 417,
+      "p99_ns": 542,
+      "p999_ns": 791
+    },
+    {
+      "round": 5,
+      "mode": "unique",
+      "cow_clones": 0,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 42,
+      "p999_ns": 42
+    },
+    {
+      "round": 6,
+      "mode": "shared",
+      "cow_clones": 32768,
+      "live_objects": 0,
+      "p50_ns": 417,
+      "p99_ns": 542,
+      "p999_ns": 625
+    },
+    {
+      "round": 6,
+      "mode": "unique",
+      "cow_clones": 0,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 42,
+      "p999_ns": 42
+    },
+    {
+      "round": 6,
+      "mode": "mixed",
+      "cow_clones": 2048,
+      "live_objects": 0,
+      "p50_ns": 0,
+      "p99_ns": 417,
+      "p999_ns": 500
+    }
+  ]
+}

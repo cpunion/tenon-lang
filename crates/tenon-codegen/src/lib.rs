@@ -1,5 +1,6 @@
 pub mod bindings;
 pub mod gpu_shader;
+mod linear_graph;
 pub mod tensor_graph;
 pub mod tile_ir;
 pub mod llvm_aot;
@@ -1091,8 +1092,13 @@ impl JitProgram {
         for item in &program.items {
             if let Item::ExternFn(ef) = item {
                 extern_fns.insert(ef.name.clone(), ef.clone());
-                let mut resolved_addr =
-                    systems::lookup_c_symbol_with_lib(&ef.name, ef.link_lib.as_deref());
+                let mut resolved_addr = match ef.name.as_str() {
+                    "tn_linear_relu_last" => Some(systems::tn_linear_relu_last as *const u8),
+                    "tn_linear_relu_record" => Some(systems::tn_linear_relu_record as *const u8),
+                    "tn_linear_relu_metal_status" => Some(systems::tn_linear_relu_metal_status as *const u8),
+                    "tn_linear_relu_metal_run" => Some(systems::tn_linear_relu_metal_run as *const u8),
+                    _ => systems::lookup_c_symbol_with_lib(&ef.name, ef.link_lib.as_deref()),
+                };
                 if resolved_addr.is_none() {
                     for lib in tenon_syntax::layout::extract_link_libs(&ef.attrs) {
                         if let Some(addr) =

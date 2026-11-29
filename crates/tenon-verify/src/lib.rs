@@ -3,6 +3,7 @@ pub(crate) mod checker_builtins;
 pub mod db;
 pub mod evolve;
 pub mod gpu_graph;
+mod gpu_writes;
 pub mod l0;
 pub mod mir;
 pub mod mir_verify;

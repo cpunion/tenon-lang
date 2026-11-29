@@ -91,3 +91,17 @@ All 6 Tenon container benchmarks directly import and execute Tenon's pure-Tenon 
    - For pure-condition loops mutating `xs[i]` or `self.field[i]` without aliasing, hoists a single `@__tn_rc_ensure_unique` into a guarded preheader (0 COW clones on 0-iteration loops), eliminating per-iteration uniqueness checks in `MinHeap`, `algo.sort`, `OrderedMap`, `Map`, and `Deque`.
 5. **Compact 4-Byte `List[Int32]` Backing & Algorithm Upgrades** (`ordered_map.tn`, `map.tn`, `deque.tn`, `algo.tn`):
    - Upgraded `OrderedMap` child/height/path arrays and `Map.buckets` to flat 4-byte `List[Int32]`, added early-exit AVL rebalancing, `@cold`/`@inline` annotations on `Deque`/`Map`/`OrderedMap`, and upgraded `algo.sort` / `algo.sort_by` to branchless 64-element BlockQuicksort / pdqsort with Z3-verified unchecked inner scan loops.
+
+## Shared snapshot update latency
+
+A separate LLVM AOT `-O3` benchmark updates 4,096 integer price levels (32 KiB) using the same index sequence in every mode. Each fresh process times 32,768 updates and checks both the prior snapshot value and the new live value. Six rounds rotate process order. The table gives the median of the six per-process nearest-rank quantiles, including timer and update overhead, on the Apple M4 Max running macOS 27.0.1.
+
+| Snapshot during write | COW clones per process | p99 (ns) | p99.9 (ns) |
+|---|---:|---:|---:|
+| None | 0 | 42 | 42 |
+| Every 16th update | 2,048 | 437.5 | 500 |
+| Every update | 32,768 | 542 | 667 |
+
+All 18 processes returned checksum 262,144 with zero live objects at exit. Some unique writes fit within one clock tick and record zero elapsed nanoseconds. These measurements cover single-threaded snapshot retention on this host. The mixed-mode quantiles include all updates. The timing window ends before recording the sample or writing it to stdout.
+
+Reproduce with `python3 benchmarks/snapshots/run.py`. [Benchmark source](snapshots/update.tn) · [Per-trial results](snapshots/results_m4_max.json)

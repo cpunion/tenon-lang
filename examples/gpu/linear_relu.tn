@@ -1,0 +1,45 @@
+import "std/gpu/runtime.tn"
+
+@gpu_graph
+pub fn layer(a Tensor2D, b Tensor2D, bias Tensor2D) Tensor2D
+    requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
+    requires a.cols == b.rows && bias.rows == a.rows && bias.cols == b.cols
+    requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+    requires len(bias.data) == bias.rows * bias.cols
+{
+    let product = tensor2d_matmul(a, b)
+    tensor2d_add_relu(product, bias)
+}
+
+pub fn main() Int {
+    let a = tensor2d_from_data(2, 3, [1.0 as Float32, -2.0 as Float32, 0.5 as Float32, 4.0 as Float32, 1.0 as Float32, -1.0 as Float32])
+    let b = tensor2d_from_data(3, 2, [2.0 as Float32, -1.0 as Float32, 3.0 as Float32, 0.5 as Float32, 4.0 as Float32, 2.0 as Float32])
+    let bias = tensor2d_from_data(2, 2, [1.0 as Float32, 2.0 as Float32, 0.25 as Float32, 1.0 as Float32])
+    let output = layer(a, b, bias)
+    let backend = match gpu_last_linear_relu_trace() {
+        Some(trace) => match trace.actual_backend {
+            MetalBackend => if trace.fused_passes == 1 && trace.fallback_reason == "" { 1 } else { -1 }
+            CpuBackend => if trace.fused_passes == 0 && len(trace.fallback_reason) > 0 { 0 } else { -1 }
+        }
+        None => -1
+    }
+    let correct = match gpu_run_linear_relu(a,b,bias,CpuOnly) {
+        Err(_) => false
+        Ok(cpu) => {
+            var i = 0
+            var ok = true
+            let expected List[Float32] = [0.0 as Float32, 1.0 as Float32, 7.25 as Float32, 0.0 as Float32]
+            while i < 4 {
+                if output.data[i] != expected[i] || cpu.output.data[i] != expected[i] { ok = false }
+                i += 1
+            }
+            ok
+        }
+    }
+    let strict = match gpu_run_linear_relu(a,b,bias,RequireGpu) {
+        Ok(run) => (match run.trace.actual_backend { MetalBackend => true _ => false }) && run.trace.fused_passes == 1 && backend == 1
+        Err(reason) => len(reason) > 0 && backend == 0 && (match gpu_last_linear_relu_trace() { None => true _ => false })
+    }
+    let _ = print_int(backend)
+    if correct && strict && backend >= 0 { 0 } else { 1 }
+}

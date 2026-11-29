@@ -376,6 +376,16 @@ fn cmd_check(args: &[String]) -> ExitCode {
             elapsed_ms,
             if disk_cache_hit { "HIT" } else { "MISS" }
         );
+        for item in &prog.items {
+            if let Item::Fn(f) = item {
+                if f.attrs.iter().any(|a| a.name == "kernel") {
+                    match report.proofs.iter().find(|p| p.span == f.span && p.obligation.starts_with("E0843 disjoint-write")) {
+                        Some(p) => println!("  {}", p.obligation),
+                        None => println!("  E0843 write-disjoint unproved for {} (no bounded dispatch proof)", f.name),
+                    }
+                }
+            }
+        }
         if profile_proofs {
             println!("=== Proof Profile (Top Functions by Verification Load) ===");
             println!(

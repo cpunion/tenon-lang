@@ -2061,7 +2061,7 @@ impl<'a> KernelCheckState<'a> {
 ///    writes (thread-invariant indices, constant reassignment, workgroup-local-only indices,
 ///    collapsing `%`/`/`/`&`/`>>` projections, and overlapping unit-stride multi-site writes).
 ///    NOTE: Passing `E0843` pre-checks does NOT emit a formal disjoint-write race-freedom proof;
-///    verified pairwise SMT disjoint-write proofs will be emitted separately once implemented.
+///    kernels with explicit grid dimensions additionally use pairwise SMT checks.
 pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord>) {
     let mut env = BTreeMap::new();
     let mut sym_store = BTreeMap::new();
@@ -2115,5 +2115,13 @@ pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord
 
     let mut diags = st.barrier_diags;
     diags.extend(st.kernel_diags);
+    if let Some(result) = crate::gpu_writes::verify(f) {
+        diags.retain(|d| d.code != "E0843");
+        match result {
+            Ok(record) if diags.is_empty() => proofs.push(record),
+            Ok(_) => {}
+            Err(diag) => diags.push(diag),
+        }
+    }
     (diags, proofs)
 }

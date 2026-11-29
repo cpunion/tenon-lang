@@ -46,6 +46,43 @@ jobs:
       - name: Build release tenon binary
         run: cargo build --release --bin tenon
 
+      - name: Install software Vulkan for differential shader execution
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y mesa-vulkan-drivers
+
+      - uses: denoland/setup-deno@v2
+        if: runner.os == 'Linux'
+        with:
+          deno-version: v2.x
+
+      - name: Execute generated shader cases against independent scalar results
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+            test -f "${drivers[0]}"
+            export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
+            python3 tests/gpu/differential.py --webgpu
+          else
+            python3 tests/gpu/differential.py
+          fi
+
+      - name: Check automatic linear graph numerical output, backend trace and RequireGpu
+        shell: bash
+        run: |
+          ./target/release/tenon run examples/gpu/linear_relu.tn > "$RUNNER_TEMP/graph-jit"
+          ./target/release/tenon build examples/gpu/linear_relu.tn --opt O2 -o "$RUNNER_TEMP/linear-relu"
+          TENON_PRINT_STATS=1 "$RUNNER_TEMP/linear-relu" > "$RUNNER_TEMP/graph-aot"
+          for log in "$RUNNER_TEMP/graph-jit" "$RUNNER_TEMP/graph-aot"; do
+            cat "$log"
+            grep -q 'main() => 0' "$log"
+            grep -q 'live_objects=0' "$log"
+            if [[ "$RUNNER_OS" == Linux ]]; then grep -qx '0' "$log"; fi
+          done
+
+      - name: Check unique and shared snapshot clone counts
+        run: python3 benchmarks/snapshots/run.py --rounds 1
+
       - name: Verify Tenon stdlib suites (collections, r3, nn, ui, gpu, sync, net, db, web_app)
         run: |
           ./target/release/tenon test std/stdlib_r3_test.tn
