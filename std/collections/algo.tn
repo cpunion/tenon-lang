@@ -1,0 +1,465 @@
+// Tenon Standard Library — Layer 1: std/collections/algo.tn
+// Production Generic Sorting, Searching & Sequence Algorithms:
+//   - Iterative Introsort (`sort[T Ord]`, `sort_by[T]`): median-of-3 Hoare Quicksort +
+//     Heapsort depth fallback (guaranteed O(n log n) worst-case, O(log n) bounded stack) +
+//     Insertion Sort for small partitions (`<= 24`)
+//   - Binary search (`binary_search`, `lower_bound`, `upper_bound`), `is_sorted`, `dedup`,
+//     `contains_item`, `index_of_item`, `min_item`, `max_item`.
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+
+@no_heap_alloc
+pure fn algo_max_depth(n Int) Int {
+    var d = 0
+    var x = n
+    while x > 1 {
+        x = x >> 1
+        d += 1
+    }
+    d * 2
+}
+
+pure fn insertion_sort_range[T Ord](inout xs List[T], lo Int, hi Int) {
+    var i = lo + 1
+    while i <= hi {
+        let key = xs[i]
+        var j = i - 1
+        while j >= lo && xs[j].cmp(key) > 0 {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+        i += 1
+    }
+}
+
+pure fn heapsort_sift_down[T Ord](inout xs List[T], base Int, start Int, count Int) {
+    var root = start
+    let val = xs[base + root]
+    let half = count / 2
+    while root < half {
+        var child = root * 2 + 1
+        let right = child + 1
+        if right < count && xs[base + right].cmp(xs[base + child]) > 0 {
+            child = right
+        }
+        if val.cmp(xs[base + child]) >= 0 {
+            break
+        }
+        xs[base + root] = xs[base + child]
+        root = child
+    }
+    xs[base + root] = val
+}
+
+pure fn heapsort_range[T Ord](inout xs List[T], lo Int, hi Int) {
+    let count = hi - lo + 1
+    if count <= 1 {
+        return
+    }
+    var start = (count - 2) / 2
+    while start >= 0 {
+        heapsort_sift_down(xs, lo, start, count)
+        start -= 1
+    }
+    var end = count - 1
+    while end > 0 {
+        let tmp = xs[lo]
+        xs[lo] = xs[lo + end]
+        xs[lo + end] = tmp
+        heapsort_sift_down(xs, lo, 0, end)
+        end -= 1
+    }
+}
+
+/// In-place Introsort for any `Ord` type: guaranteed O(n log n) worst-case time, O(log n) stack.
+pub pure fn sort[T Ord](inout xs List[T]) {
+    let n = len(xs)
+    if n <= 1 {
+        return
+    }
+    if n <= 24 {
+        insertion_sort_range(xs, 0, n - 1)
+        return
+    }
+    var stk_lo = list_filled(64, 0)
+    var stk_hi = list_filled(64, 0)
+    var stk_dp = list_filled(64, 0)
+    var sp = 0
+    var lo = 0
+    var hi = n - 1
+    var depth = algo_max_depth(n)
+
+    while true {
+        while hi - lo > 24 {
+            if depth <= 0 {
+                heapsort_range(xs, lo, hi)
+                lo = hi
+                break
+            }
+            depth -= 1
+            // Median-of-3 pivot selection (sorts lo, mid, hi and places pivot at mid)
+            let mid = lo + ((hi - lo) >> 1)
+            if xs[mid].cmp(xs[lo]) < 0 {
+                let t = xs[lo]
+                xs[lo] = xs[mid]
+                xs[mid] = t
+            }
+            if xs[hi].cmp(xs[lo]) < 0 {
+                let t = xs[lo]
+                xs[lo] = xs[hi]
+                xs[hi] = t
+            }
+            if xs[hi].cmp(xs[mid]) < 0 {
+                let t = xs[mid]
+                xs[mid] = xs[hi]
+                xs[hi] = t
+            }
+            let pivot = xs[mid]
+            // Hoare partition
+            var i = lo
+            var j = hi
+            while true {
+                while xs[i].cmp(pivot) < 0 {
+                    i += 1
+                }
+                while xs[j].cmp(pivot) > 0 {
+                    j -= 1
+                }
+                if i >= j {
+                    break
+                }
+                let t = xs[i]
+                xs[i] = xs[j]
+                xs[j] = t
+                i += 1
+                j -= 1
+            }
+            // Push larger partition, iterate directly on smaller to bound stack <= log2(n)
+            let left_len = j - lo
+            let right_len = hi - (j + 1)
+            if left_len < right_len {
+                if j + 1 < hi {
+                    stk_lo[sp] = j + 1
+                    stk_hi[sp] = hi
+                    stk_dp[sp] = depth
+                    sp += 1
+                }
+                hi = j
+            } else {
+                if lo < j {
+                    stk_lo[sp] = lo
+                    stk_hi[sp] = j
+                    stk_dp[sp] = depth
+                    sp += 1
+                }
+                lo = j + 1
+            }
+        }
+        if hi > lo {
+            insertion_sort_range(xs, lo, hi)
+        }
+        if sp == 0 {
+            break
+        }
+        sp -= 1
+        lo = stk_lo[sp]
+        hi = stk_hi[sp]
+        depth = stk_dp[sp]
+    }
+}
+
+pure fn insertion_sort_by_range[T](inout xs List[T], lo Int, hi Int, cmp fn(T, T) Int) {
+    var i = lo + 1
+    while i <= hi {
+        let key = xs[i]
+        var j = i - 1
+        while j >= lo && cmp(xs[j], key) > 0 {
+            xs[j + 1] = xs[j]
+            j -= 1
+        }
+        xs[j + 1] = key
+        i += 1
+    }
+}
+
+pure fn heapsort_by_sift_down[T](inout xs List[T], base Int, start Int, count Int, cmp fn(T, T) Int) {
+    var root = start
+    let val = xs[base + root]
+    let half = count / 2
+    while root < half {
+        var child = root * 2 + 1
+        let right = child + 1
+        if right < count && cmp(xs[base + right], xs[base + child]) > 0 {
+            child = right
+        }
+        if cmp(val, xs[base + child]) >= 0 {
+            break
+        }
+        xs[base + root] = xs[base + child]
+        root = child
+    }
+    xs[base + root] = val
+}
+
+pure fn heapsort_by_range[T](inout xs List[T], lo Int, hi Int, cmp fn(T, T) Int) {
+    let count = hi - lo + 1
+    if count <= 1 {
+        return
+    }
+    var start = (count - 2) / 2
+    while start >= 0 {
+        heapsort_by_sift_down(xs, lo, start, count, cmp)
+        start -= 1
+    }
+    var end = count - 1
+    while end > 0 {
+        let tmp = xs[lo]
+        xs[lo] = xs[lo + end]
+        xs[lo + end] = tmp
+        heapsort_by_sift_down(xs, lo, 0, end, cmp)
+        end -= 1
+    }
+}
+
+/// In-place Introsort using a custom comparator `cmp(a, b) -> <0 | 0 | >0`.
+pub pure fn sort_by[T](inout xs List[T], cmp fn(T, T) Int) {
+    let n = len(xs)
+    if n <= 1 {
+        return
+    }
+    if n <= 24 {
+        insertion_sort_by_range(xs, 0, n - 1, cmp)
+        return
+    }
+    var stk_lo = list_filled(64, 0)
+    var stk_hi = list_filled(64, 0)
+    var stk_dp = list_filled(64, 0)
+    var sp = 0
+    var lo = 0
+    var hi = n - 1
+    var depth = algo_max_depth(n)
+
+    while true {
+        while hi - lo > 24 {
+            if depth <= 0 {
+                heapsort_by_range(xs, lo, hi, cmp)
+                lo = hi
+                break
+            }
+            depth -= 1
+            let mid = lo + ((hi - lo) >> 1)
+            if cmp(xs[mid], xs[lo]) < 0 {
+                let t = xs[lo]
+                xs[lo] = xs[mid]
+                xs[mid] = t
+            }
+            if cmp(xs[hi], xs[lo]) < 0 {
+                let t = xs[lo]
+                xs[lo] = xs[hi]
+                xs[hi] = t
+            }
+            if cmp(xs[hi], xs[mid]) < 0 {
+                let t = xs[mid]
+                xs[mid] = xs[hi]
+                xs[hi] = t
+            }
+            let pivot = xs[mid]
+            var i = lo
+            var j = hi
+            while true {
+                while cmp(xs[i], pivot) < 0 {
+                    i += 1
+                }
+                while cmp(xs[j], pivot) > 0 {
+                    j -= 1
+                }
+                if i >= j {
+                    break
+                }
+                let t = xs[i]
+                xs[i] = xs[j]
+                xs[j] = t
+                i += 1
+                j -= 1
+            }
+            let left_len = j - lo
+            let right_len = hi - (j + 1)
+            if left_len < right_len {
+                if j + 1 < hi {
+                    stk_lo[sp] = j + 1
+                    stk_hi[sp] = hi
+                    stk_dp[sp] = depth
+                    sp += 1
+                }
+                hi = j
+            } else {
+                if lo < j {
+                    stk_lo[sp] = lo
+                    stk_hi[sp] = j
+                    stk_dp[sp] = depth
+                    sp += 1
+                }
+                lo = j + 1
+            }
+        }
+        if hi > lo {
+            insertion_sort_by_range(xs, lo, hi, cmp)
+        }
+        if sp == 0 {
+            break
+        }
+        sp -= 1
+        lo = stk_lo[sp]
+        hi = stk_hi[sp]
+        depth = stk_dp[sp]
+    }
+}
+
+pub pure fn is_sorted[T Ord](xs List[T]) Bool {
+    let n = len(xs)
+    var i = 1
+    while i < n {
+        if xs[i - 1].cmp(xs[i]) > 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub pure fn is_sorted_by[T](xs List[T], cmp fn(T, T) Int) Bool {
+    let n = len(xs)
+    var i = 1
+    while i < n {
+        if cmp(xs[i - 1], xs[i]) > 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// First index `i` in sorted `xs` where `xs[i] >= target`, or `len(xs)` if all elements are `< target`.
+pub pure fn lower_bound[T Ord](xs List[T], target T) NonNegative {
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid].cmp(target) < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    clamp_non_neg(lo)
+}
+
+/// First index `i` in sorted `xs` where `xs[i] > target`, or `len(xs)` if all elements are `<= target`.
+pub pure fn upper_bound[T Ord](xs List[T], target T) NonNegative {
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if xs[mid].cmp(target) <= 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    clamp_non_neg(lo)
+}
+
+/// Exact O(log n) binary search on ascending sorted `xs`.
+pub pure fn binary_search[T Ord](xs List[T], target T) Option[NonNegative] {
+    var lo = 0
+    var hi = len(xs)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let c = xs[mid].cmp(target)
+        if c == 0 {
+            return Some(clamp_non_neg(mid))
+        }
+        if c < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    None
+}
+
+/// Removes consecutive duplicate elements from `xs` (combine with `sort` for full deduplication).
+pub pure fn dedup[T Eq](xs List[T]) List[T] {
+    let n = len(xs)
+    var out List[T] = []
+    if n == 0 {
+        return out
+    }
+    var prev = xs[0]
+    out = push(out, prev)
+    var i = 1
+    while i < n {
+        let cur = xs[i]
+        if !(cur == prev) {
+            out = push(out, cur)
+            prev = cur
+        }
+        i += 1
+    }
+    out
+}
+
+pub pure fn contains_item[T Eq](xs List[T], target T) Bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+pub pure fn index_of_item[T Eq](xs List[T], target T) Option[NonNegative] {
+    let n = len(xs)
+    var i = 0
+    while i < n {
+        if xs[i] == target {
+            return Some(clamp_non_neg(i))
+        }
+        i += 1
+    }
+    None
+}
+
+pub pure fn min_item[T Ord](xs List[T]) Option[T] {
+    let n = len(xs)
+    if n == 0 {
+        return None
+    }
+    var best = xs[0]
+    var i = 1
+    while i < n {
+        if xs[i].cmp(best) < 0 {
+            best = xs[i]
+        }
+        i += 1
+    }
+    Some(best)
+}
+
+pub pure fn max_item[T Ord](xs List[T]) Option[T] {
+    let n = len(xs)
+    if n == 0 {
+        return None
+    }
+    var best = xs[0]
+    var i = 1
+    while i < n {
+        if xs[i].cmp(best) > 0 {
+            best = xs[i]
+        }
+        i += 1
+    }
+    Some(best)
+}

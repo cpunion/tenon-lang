@@ -162,3 +162,139 @@ pub fn monotonic_ms() Int {
 pub fn monotonic_ns() Int {
     time_now_ns()
 }
+
+// ---------------------------------------------------------------------------
+// Idiomatic Value-Type `Duration`, `Instant` & `DateTime` Methods
+// ---------------------------------------------------------------------------
+
+pub record Duration {
+    nanos NonNegative
+}
+
+impl Duration {
+    pub pure fn zero() Duration {
+        Duration { nanos = 0 }
+    }
+
+    pub pure fn from_nanos(ns NonNegative) Duration {
+        Duration { nanos = ns }
+    }
+
+    pub pure fn from_micros(us NonNegative) Duration {
+        Duration { nanos = clamp_non_neg(us * 1000) }
+    }
+
+    pub pure fn from_millis(ms NonNegative) Duration {
+        Duration { nanos = clamp_non_neg(ms * 1000000) }
+    }
+
+    pub pure fn from_secs(secs NonNegative) Duration {
+        Duration { nanos = clamp_non_neg(secs * 1000000000) }
+    }
+
+    @no_heap_alloc
+    pub pure fn as_nanos(self) NonNegative {
+        self.nanos
+    }
+
+    @no_heap_alloc
+    pub pure fn as_micros(self) NonNegative {
+        clamp_non_neg(self.nanos / 1000)
+    }
+
+    @no_heap_alloc
+    pub pure fn as_millis(self) NonNegative {
+        clamp_non_neg(self.nanos / 1000000)
+    }
+
+    @no_heap_alloc
+    pub pure fn as_secs(self) NonNegative {
+        clamp_non_neg(self.nanos / 1000000000)
+    }
+
+    @no_heap_alloc
+    pub pure fn is_zero(self) Bool {
+        self.nanos == 0
+    }
+
+    pub pure fn add(self, other Duration) Duration {
+        Duration { nanos = clamp_non_neg(self.nanos + other.nanos) }
+    }
+
+    pub pure fn sub_sat(self, other Duration) Duration {
+        if self.nanos <= other.nanos {
+            Duration { nanos = 0 }
+        } else {
+            Duration { nanos = clamp_non_neg(self.nanos - other.nanos) }
+        }
+    }
+}
+
+impl Eq for Duration {
+    pub pure fn eq(self, other Duration) Bool {
+        self.nanos == other.nanos
+    }
+}
+
+impl Ord for Duration {
+    pub pure fn cmp(self, other Duration) Int {
+        if self.nanos < other.nanos { -1 } else if self.nanos > other.nanos { 1 } else { 0 }
+    }
+}
+
+pub record Instant {
+    nanos Int
+}
+
+impl Instant {
+    pub fn now() Instant {
+        Instant { nanos = time_now_ns() }
+    }
+
+    pub fn elapsed_ns(self) NonNegative {
+        let now = time_now_ns()
+        if now >= self.nanos { clamp_non_neg(now - self.nanos) } else { 0 }
+    }
+
+    pub fn elapsed_ms(self) NonNegative {
+        clamp_non_neg(self.elapsed_ns() / 1000000)
+    }
+
+    pub fn elapsed(self) Duration {
+        let ns = self.elapsed_ns()
+        Duration { nanos = clamp_non_neg(ns) }
+    }
+}
+
+impl DateTime {
+    pub pure fn to_unix_secs(self) Int {
+        datetime_to_unix_secs(self)
+    }
+
+    pub pure fn from_unix_secs(ts Int) DateTime {
+        unix_secs_to_datetime(ts)
+    }
+
+    pub pure fn add_secs(self, delta Int) DateTime {
+        unix_secs_to_datetime(datetime_to_unix_secs(self) + delta)
+    }
+
+    pub pure fn diff_secs(self, other DateTime) Int {
+        datetime_to_unix_secs(self) - datetime_to_unix_secs(other)
+    }
+
+    /// Day of week in `[0, 6]` where `0 = Sunday, 1 = Monday, ..., 6 = Saturday` (1970-01-01 was Thursday = 4).
+    pub pure fn weekday(self) NonNegative {
+        let d = days_from_civil(self.year, self.month, self.day)
+        let r = (d + 4) % 7
+        if r >= 0 { clamp_non_neg(r) } else { clamp_non_neg(r + 7) }
+    }
+
+    pub pure fn to_rfc3339(self) Text {
+        format_rfc3339(self)
+    }
+
+    pub pure fn parse_rfc3339(s Text) Result[DateTime, Text] {
+        parse_rfc3339(s)
+    }
+}

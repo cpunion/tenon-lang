@@ -2,6 +2,9 @@
 // Enables safe, cyclic graphs, doubly-linked lists, and order books in value semantics
 // with zero dangling handles and O(1) lookup/insert/remove.
 
+import "std/core/types.tn"
+import "std/core/ops.tn"
+
 @derive(Eq, Hash)
 pub record Handle {
     index Int
@@ -27,6 +30,20 @@ pub fn store_new[T]() Store[T] {
 }
 
 impl[T] Store[T] {
+    pub pure fn new() Store[T] {
+        let ei List[T] = []
+        let eg List[Int] = []
+        let ea List[Bool] = []
+        let ef List[Int] = []
+        Store {
+            items = ei,
+            gens = eg,
+            alive = ea,
+            free_list = ef,
+            count = 0
+        }
+    }
+
     pub pure fn len(self) Int {
         self.count
     }
@@ -40,6 +57,10 @@ impl[T] Store[T] {
             return false
         }
         self.alive[h.index] && self.gens[h.index] == h.gen
+    }
+
+    pub pure fn contains(self, h Handle) Bool {
+        self.is_valid(h)
     }
 
     pub fn insert(inout self, val T) Handle {
@@ -84,5 +105,30 @@ impl[T] Store[T] {
         self.free_list = push(self.free_list, h.index)
         self.count -= 1
         true
+    }
+
+    pub pure fn values(self) List[T] {
+        var out List[T] = []
+        let n = len(self.alive)
+        var i = 0
+        while i < n {
+            if self.alive[i] {
+                out = push(out, self.items[i])
+            }
+            i += 1
+        }
+        out
+    }
+
+    pub fn clear(inout self) {
+        let ei List[T] = []
+        let eg List[Int] = []
+        let ea List[Bool] = []
+        let ef List[Int] = []
+        self.items = ei
+        self.gens = eg
+        self.alive = ea
+        self.free_list = ef
+        self.count = 0
     }
 }

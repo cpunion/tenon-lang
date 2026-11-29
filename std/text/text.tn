@@ -113,38 +113,6 @@ impl Display for Text {
     }
 }
 
-impl Hash for Text {
-    /// 63-bit FNV-1a + SplitMix avalanche finalizer (pure Tenon, zero heap allocation).
-    pub pure fn hash(self) NonNegative {
-        let n = len(self)
-        var h = 2166136261
-        var i = 0
-        while i < n {
-            h = (h ^ byte_at(self, i)) * 16777619
-            i += 1
-        }
-        h = (h ^ (h >> 33)) * 490278349
-        h = h ^ (h >> 29)
-        h & 9223372036854775807
-    }
-}
-
-impl Hash for Int {
-    pub pure fn hash(self) NonNegative {
-        var h = self
-        h = (h ^ (h >> 30)) * 490278349
-        h = (h ^ (h >> 27)) * 16777619
-        h = h ^ (h >> 31)
-        h & 9223372036854775807
-    }
-}
-
-impl Hash for Bool {
-    pub pure fn hash(self) NonNegative {
-        if self { 1 } else { 0 }
-    }
-}
-
 impl Text {
     pub pure fn len(self) NonNegative {
         len(self)
@@ -349,4 +317,211 @@ impl Text {
     pub pure fn parse_float(self) Result[Float, Text] {
         Float.parse(self)
     }
+
+    pub pure fn strip_suffix(self, suffix Text) Option[Text] {
+        if !self.ends_with(suffix) {
+            return None
+        }
+        let slen = len(self)
+        let xlen = len(suffix)
+        if xlen > slen {
+            return None
+        }
+        Some(str_slice_checked(self, 0, clamp_non_neg(slen - xlen)))
+    }
+
+    pub pure fn trim_start(self) Text {
+        let n = len(self)
+        var start = 0
+        while start < n && is_space_byte(byte_at(self, start)) {
+            start += 1
+        }
+        let s_ok = clamp_non_neg(start)
+        let e_ok = clamp_non_neg(n)
+        if s_ok > e_ok {
+            return ""
+        }
+        str_slice_checked(self, s_ok, e_ok)
+    }
+
+    pub pure fn trim_end(self) Text {
+        let n = len(self)
+        var end = n
+        while end > 0 && is_space_byte(byte_at(self, end - 1)) {
+            end -= 1
+        }
+        str_slice_checked(self, 0, clamp_non_neg(end))
+    }
+
+    /// Finds the last occurrence of `needle` in `self`.
+    pub pure fn rfind(self, needle Text) Option[NonNegative] {
+        let slen = len(self)
+        let nlen = len(needle)
+        if nlen == 0 {
+            return Some(clamp_non_neg(slen))
+        }
+        if nlen > slen {
+            return None
+        }
+        let first = byte_at(needle, 0)
+        var i = slen - nlen
+        while i >= 0 {
+            if byte_at(self, i) == first {
+                var matched = true
+                var j = 1
+                while j < nlen {
+                    if byte_at(self, i + j) != byte_at(needle, j) {
+                        matched = false
+                        break
+                    }
+                    j += 1
+                }
+                if matched {
+                    return Some(clamp_non_neg(i))
+                }
+            }
+            i -= 1
+        }
+        None
+    }
+
+    /// Splits `self` by delimiter `sep` into a `List[Text]`.
+    pub pure fn split(self, sep Text) List[Text] {
+        var out List[Text] = []
+        let slen = len(self)
+        let dlen = len(sep)
+        if dlen == 0 {
+            out = push(out, self)
+            return out
+        }
+        var pos = 0
+        while pos <= slen {
+            let p_ok = clamp_non_neg(pos)
+            match self.find_from(sep, p_ok) {
+                None => {
+                    out = push(out, str_slice(self, p_ok, slen))
+                    break
+                }
+                Some(idx) => {
+                    out = push(out, str_slice(self, p_ok, idx))
+                    pos = idx + dlen
+                }
+            }
+        }
+        out
+    }
+
+    /// Splits `self` into lines (handling both `\n` and `\r\n`, omitting a single trailing empty line).
+    pub pure fn lines(self) List[Text] {
+        var out List[Text] = []
+        let n = len(self)
+        if n == 0 {
+            return out
+        }
+        var start = 0
+        var i = 0
+        while i < n {
+            if byte_at(self, i) == 10 {
+                let end = if i > start && byte_at(self, i - 1) == 13 { i - 1 } else { i }
+                out = push(out, str_slice(self, start, end))
+                start = i + 1
+            }
+            i += 1
+        }
+        if start < n {
+            out = push(out, str_slice(self, start, n))
+        }
+        out
+    }
+
+    pub pure fn to_ascii_lower(self) Text {
+        let n = len(self)
+        let b = buf_new()
+        var i = 0
+        while i < n {
+            let ch = byte_at(self, i)
+            let mapped = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            let _ = buf_push_byte(b, mapped)
+            i += 1
+        }
+        buf_finish(b)
+    }
+
+    pub pure fn to_ascii_upper(self) Text {
+        let n = len(self)
+        let b = buf_new()
+        var i = 0
+        while i < n {
+            let ch = byte_at(self, i)
+            let mapped = if ch >= 97 && ch <= 122 { ch - 32 } else { ch }
+            let _ = buf_push_byte(b, mapped)
+            i += 1
+        }
+        buf_finish(b)
+    }
+
+    pub pure fn repeat(self, count NonNegative) Text {
+        if count == 0 || len(self) == 0 {
+            return ""
+        }
+        let b = buf_new()
+        var i = 0
+        while i < count {
+            let _ = buf_push_str(b, self)
+            i += 1
+        }
+        buf_finish(b)
+    }
+
+    pub pure fn pad_left(self, width NonNegative, ch ByteVal) Text {
+        let n = len(self)
+        if n >= width {
+            return self
+        }
+        let b = buf_new()
+        var i = 0
+        let pad = width - n
+        while i < pad {
+            let _ = buf_push_byte(b, ch)
+            i += 1
+        }
+        let _ = buf_push_str(b, self)
+        buf_finish(b)
+    }
+
+    pub pure fn pad_right(self, width NonNegative, ch ByteVal) Text {
+        let n = len(self)
+        if n >= width {
+            return self
+        }
+        let b = buf_new()
+        let _ = buf_push_str(b, self)
+        var i = 0
+        let pad = width - n
+        while i < pad {
+            let _ = buf_push_byte(b, ch)
+            i += 1
+        }
+        buf_finish(b)
+    }
+}
+
+/// Joins a `List[Text]` with delimiter `sep` in O(total bytes) using a single `buf_new()`.
+pub pure fn join_text(parts List[Text], sep Text) Text {
+    let n = len(parts)
+    if n == 0 {
+        return ""
+    }
+    if n == 1 {
+        return parts[0]
+    }
+    let b = buf_new()
+    let _ = buf_push_str(b, parts[0])
+    var i = 1
+    while i < n {
+        let _ = buf_push_str(b, sep)
+        let _ = buf_push_str(b, parts[i])
+        i += 1
+    }
+    buf_finish(b)
 }

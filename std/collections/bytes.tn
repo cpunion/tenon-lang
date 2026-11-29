@@ -1,5 +1,7 @@
 // Tenon Standard Library — Compact 1-Byte `Bytes` & Zero-Copy RC `BytesSlice`
 
+import "std/core/types.tn"
+
 pub fn bytes_with_capacity(cap Int) Bytes {
     bytes_new(cap)
 }
@@ -9,6 +11,18 @@ pub fn bytes_zeroed(n Int) Bytes {
 }
 
 impl Bytes {
+    pub fn new(cap NonNegative) Bytes {
+        bytes_new(cap)
+    }
+
+    pub fn zeroed(n NonNegative) Bytes {
+        bytes_filled(n, 0)
+    }
+
+    pub pure fn from_text(s Text) Bytes {
+        text_to_bytes(s)
+    }
+
     pub pure fn len(self) Int {
         bytes_len(self)
     }
@@ -27,6 +41,85 @@ impl Bytes {
 
     pub fn push(inout self, val UInt8) {
         self = bytes_push(self, val)
+    }
+
+    pub fn append(inout self, other Bytes) {
+        let n = bytes_len(other)
+        var i = 0
+        while i < n {
+            self = bytes_push(self, bytes_get(other, i))
+            i += 1
+        }
+    }
+
+    pub fn append_text(inout self, s Text) {
+        let n = len(s)
+        var i = 0
+        while i < n {
+            self = bytes_push(self, byte_at(s, i) as UInt8)
+            i += 1
+        }
+    }
+
+    pub pure fn equals(self, other Bytes) Bool {
+        let n = bytes_len(self)
+        if n != bytes_len(other) {
+            return false
+        }
+        var i = 0
+        while i < n {
+            if bytes_get(self, i) != bytes_get(other, i) {
+                return false
+            }
+            i += 1
+        }
+        true
+    }
+
+    pub pure fn find_byte(self, target UInt8) Option[NonNegative] {
+        let n = bytes_len(self)
+        var i = 0
+        while i < n {
+            if bytes_get(self, i) == target {
+                return Some(clamp_non_neg(i))
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn to_hex(self) Text {
+        let n = bytes_len(self)
+        let b = buf_new()
+        var i = 0
+        while i < n {
+            let v = bytes_get(self, i) as Int
+            let hi = (v >> 4) & 15
+            let lo = v & 15
+            let _ = buf_push_byte(b, if hi < 10 { 48 + hi } else { 87 + hi })
+            let _ = buf_push_byte(b, if lo < 10 { 48 + lo } else { 87 + lo })
+            i += 1
+        }
+        buf_finish(b)
+    }
+
+    pub fn from_hex(s Text) Result[Bytes, Text] {
+        let n = len(s)
+        if (n & 1) != 0 {
+            return Err("hex string length must be even")
+        }
+        var out = bytes_new(n >> 1)
+        var i = 0
+        while i < n {
+            let hi = parse_hex_digit_raw(byte_at(s, i))
+            let lo = parse_hex_digit_raw(byte_at(s, i + 1))
+            if hi < 0 || lo < 0 {
+                return Err("invalid hex digit")
+            }
+            out = bytes_push(out, ((hi << 4) | lo) as UInt8)
+            i += 2
+        }
+        Ok(out)
     }
 
     pub pure fn read_u16_le(self, off Int) UInt16 {

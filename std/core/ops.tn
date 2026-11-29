@@ -15,6 +15,74 @@ pub interface Hash {
     pure fn hash(self) NonNegative
 }
 
+/// Total ordering interface: returns `< 0` if `self < other`, `0` if equal, `> 0` if `self > other`.
+pub interface Ord {
+    pure fn cmp(self, other Self) Int
+}
+
+impl Ord for Int {
+    pub pure fn cmp(self, other Int) Int {
+        if self < other {
+            return -1
+        }
+        if self > other {
+            return 1
+        }
+        0
+    }
+}
+
+impl Ord for Bool {
+    pub pure fn cmp(self, other Bool) Int {
+        if !self && other {
+            return -1
+        }
+        if self && !other {
+            return 1
+        }
+        0
+    }
+}
+
+impl Ord for Float {
+    pub pure fn cmp(self, other Float) Int {
+        if self < other {
+            return -1
+        }
+        if self > other {
+            return 1
+        }
+        0
+    }
+}
+
+impl Ord for Text {
+    pub pure fn cmp(self, other Text) Int {
+        let la = len(self)
+        let lb = len(other)
+        let lim = if la < lb { la } else { lb }
+        var i = 0
+        while i < lim {
+            let a = byte_at(self, i)
+            let b = byte_at(other, i)
+            if a < b {
+                return -1
+            }
+            if a > b {
+                return 1
+            }
+            i += 1
+        }
+        if la < lb {
+            return -1
+        }
+        if la > lb {
+            return 1
+        }
+        0
+    }
+}
+
 impl Eq for Int {
     pub pure fn eq(self, other Int) Bool {
         self == other
@@ -36,6 +104,38 @@ impl Eq for Text {
 impl Eq for Float {
     pub pure fn eq(self, other Float) Bool {
         self == other
+    }
+}
+
+impl Hash for Int {
+    pub pure fn hash(self) NonNegative {
+        var h = self
+        h = (h ^ (h >> 30)) * 490278349
+        h = (h ^ (h >> 27)) * 16777619
+        h = h ^ (h >> 31)
+        h & 9223372036854775807
+    }
+}
+
+impl Hash for Bool {
+    pub pure fn hash(self) NonNegative {
+        if self { 1 } else { 0 }
+    }
+}
+
+impl Hash for Text {
+    /// 63-bit FNV-1a + SplitMix avalanche finalizer (pure Tenon, zero heap allocation).
+    pub pure fn hash(self) NonNegative {
+        let n = len(self)
+        var h = 2166136261
+        var i = 0
+        while i < n {
+            h = (h ^ byte_at(self, i)) * 16777619
+            i += 1
+        }
+        h = (h ^ (h >> 33)) * 490278349
+        h = h ^ (h >> 29)
+        h & 9223372036854775807
     }
 }
 
@@ -208,6 +308,111 @@ impl[T] List[T] {
         None
     }
 
+    pub pure fn find_index(self, pred fn(T) Bool) Option[NonNegative] {
+        let n = len(self)
+        var i = 0
+        while i < n {
+            if pred(self[i]) {
+                return Some(clamp_non_neg(i))
+            }
+            i += 1
+        }
+        None
+    }
+
+    pub pure fn count_by(self, pred fn(T) Bool) NonNegative {
+        var c = 0
+        for x in self {
+            if pred(x) {
+                c += 1
+            }
+        }
+        clamp_non_neg(c)
+    }
+
+    pub pure fn swap(inout self, i NonNegative, j NonNegative) Bool {
+        let n = len(self)
+        if i >= n || j >= n {
+            return false
+        }
+        if i != j {
+            let tmp = self[i]
+            self[i] = self[j]
+            self[j] = tmp
+        }
+        true
+    }
+
+    pub pure fn reverse(inout self) {
+        let n = len(self)
+        if n <= 1 {
+            return
+        }
+        var lo = 0
+        var hi = n - 1
+        while lo < hi {
+            let tmp = self[lo]
+            self[lo] = self[hi]
+            self[hi] = tmp
+            lo += 1
+            hi -= 1
+        }
+    }
+
+    pub pure fn reversed(self) List[T] {
+        var out List[T] = []
+        var i = len(self) - 1
+        while i >= 0 {
+            out = push(out, self[i])
+            i -= 1
+        }
+        out
+    }
+
+    pub pure fn slice(self, start NonNegative, end NonNegative) List[T] {
+        let n = len(self)
+        let s = if start > n { n } else { start }
+        let e = if end > n { n } else { end }
+        var out List[T] = []
+        var i = s
+        while i < e {
+            out = push(out, self[i])
+            i += 1
+        }
+        out
+    }
+
+    pub pure fn take(self, count NonNegative) List[T] {
+        self.slice(0, count)
+    }
+
+    pub pure fn skip(self, count NonNegative) List[T] {
+        self.slice(count, len(self))
+    }
+
+    pub pure fn extend(inout self, other List[T]) {
+        for x in other {
+            self = push(self, x)
+        }
+    }
+
+    pub pure fn concat(self, other List[T]) List[T] {
+        var out = self
+        out.extend(other)
+        out
+    }
+
+    pub pure fn flat_map[U](self, f fn(T) List[U]) List[U] {
+        var out List[U] = []
+        for x in self {
+            let chunk = f(x)
+            for y in chunk {
+                out = push(out, y)
+            }
+        }
+        out
+    }
+
     pub fn each(self, f fn(T)) {
         for x in self {
             f(x)
@@ -237,6 +442,13 @@ impl[T] Option[T] {
         }
     }
 
+    pub pure fn unwrap_or_else(self, f fn() T) T {
+        match self {
+            Some(v) => v
+            None => f()
+        }
+    }
+
     pub pure fn map[U](self, f fn(T) U) Option[U] {
         match self {
             Some(v) => Some(f(v))
@@ -248,6 +460,27 @@ impl[T] Option[T] {
         match self {
             Some(v) => f(v)
             None => None
+        }
+    }
+
+    pub pure fn filter(self, pred fn(T) Bool) Option[T] {
+        match self {
+            Some(v) => if pred(v) { Some(v) } else { None }
+            None => None
+        }
+    }
+
+    pub pure fn or_else(self, f fn() Option[T]) Option[T] {
+        match self {
+            Some(v) => Some(v)
+            None => f()
+        }
+    }
+
+    pub pure fn ok_or[E](self, err E) Result[T, E] {
+        match self {
+            Some(v) => Ok(v)
+            None => Err(err)
         }
     }
 }
@@ -267,10 +500,31 @@ impl[T, E] Result[T, E] {
         }
     }
 
+    pub pure fn ok(self) Option[T] {
+        match self {
+            Ok(v) => Some(v)
+            Err(_) => None
+        }
+    }
+
+    pub pure fn err(self) Option[E] {
+        match self {
+            Ok(_) => None
+            Err(e) => Some(e)
+        }
+    }
+
     pub pure fn unwrap_or(self, fallback T) T {
         match self {
             Ok(v) => v
             Err(_) => fallback
+        }
+    }
+
+    pub pure fn unwrap_or_else(self, f fn(E) T) T {
+        match self {
+            Ok(v) => v
+            Err(e) => f(e)
         }
     }
 
@@ -292,6 +546,13 @@ impl[T, E] Result[T, E] {
         match self {
             Ok(v) => f(v)
             Err(e) => Err(e)
+        }
+    }
+
+    pub pure fn or_else[E2](self, f fn(E) Result[T, E2]) Result[T, E2] {
+        match self {
+            Ok(v) => Ok(v)
+            Err(e) => f(e)
         }
     }
 }

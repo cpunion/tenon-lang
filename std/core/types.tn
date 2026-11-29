@@ -7,8 +7,10 @@ pub type NonZero     = Int where self != 0
 pub type ByteVal     = Int where 0 <= self && self <= 255
 pub type HexNibble   = Int where 0 <= self && self <= 15
 pub type MaxBytes    = Int where self >= 64
-pub type FiniteFloat = Float where is_finite(self)
-pub type NonNegFloat = Float where is_finite(self) && self >= 0.0
+pub type FiniteFloat   = Float where is_finite(self)
+pub type NonNegFloat   = Float where is_finite(self) && self >= 0.0
+pub type PositiveFloat = Float where is_finite(self) && self > 0.0
+pub type UnitFloat     = Float where is_finite(self) && self >= 0.0 && self <= 1.0
 
 pub record SliceRange {
     start NonNegative
@@ -24,6 +26,66 @@ pub pure fn is_space_byte(b Int) Bool {
 @no_heap_alloc
 pub pure fn is_digit_byte(b Int) Bool {
     b >= 48 && b <= 57
+}
+
+@no_heap_alloc
+pub pure fn is_upper_byte(b Int) Bool {
+    b >= 65 && b <= 90
+}
+
+@no_heap_alloc
+pub pure fn is_lower_byte(b Int) Bool {
+    b >= 97 && b <= 122
+}
+
+@no_heap_alloc
+pub pure fn is_alpha_byte(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+@no_heap_alloc
+pub pure fn is_alnum_byte(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+@no_heap_alloc
+pub pure fn is_hex_byte(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+@no_heap_alloc
+pub pure fn abs_int(n Int) Int {
+    if n < 0 {
+        return -n
+    }
+    n
+}
+
+@no_heap_alloc
+pub pure fn signum_int(n Int) Int
+    ensures -1 <= result && result <= 1
+{
+    if n < 0 {
+        return -1
+    }
+    if n > 0 {
+        return 1
+    }
+    0
+}
+
+@no_heap_alloc
+pub pure fn clamp_int(x Int, lo Int, hi Int) Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
 }
 
 @no_heap_alloc

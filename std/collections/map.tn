@@ -3,7 +3,8 @@
 //   - Monomorphized per concrete `(K, V)` pair with exact Perceus `rc_mask` (zero boxing, zero dispatch overhead)
 //   - Power-of-2 bucket index table (`& mask`, zero modulo), max 70% load factor
 //   - Dense SoA storage (`keys: List[K]`, `vals: List[V]`, `hashes: List[Int]`) with O(1) swap-remove
-//   - Zero entry copying on `rehash`, O(1) COW `keys()` / `values()`, O(1) in-place `set` / `remove` via Perceus `rc == 1`
+//   - Zero `Option` boxing in `has`/`contains_key`/`get_or` and zero discarded `Some` boxes in `remove`
+//   - Zero entry copying on `rehash`, O(1) COW `keys()` / `values()`, O(1) in-place `set`/`insert`/`remove` via Perceus `rc == 1`
 //   - Z3-verified `NonNegative` `count` / `used` invariants!
 
 import "std/core/types.tn"
@@ -63,7 +64,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         let empty_vals List[V] = []
         let empty_hashes List[Int] = []
         Map {
-            buckets = List.filled(cap, -1),
+            buckets = list_filled(cap, -1),
             keys = empty_keys,
             vals = empty_vals,
             hashes = empty_hashes,
@@ -81,17 +82,17 @@ impl[K Hash + Eq, V] Map[K, V] {
     }
 
     pub pure fn capacity(self) NonNegative {
-        self.buckets.len()
+        len(self.buckets)
     }
 
     pub pure fn get(self, key K) Option[V] {
-        let cap = self.buckets.len()
+        let cap = len(self.buckets)
         if self.count == 0 || cap == 0 {
             return None
         }
         let mask = cap - 1
         let h = key.hash()
-        var slot = h & mask
+        var slot Int = h & mask
         var probes = 0
         while probes < cap {
             let idx = self.buckets[slot]
@@ -107,15 +108,64 @@ impl[K Hash + Eq, V] Map[K, V] {
         None
     }
 
+    /// Zero-boxing lookup returning `default` when `key` is absent.
+    pub pure fn get_or(self, key K, default V) V {
+        let cap = len(self.buckets)
+        if self.count == 0 || cap == 0 {
+            return default
+        }
+        let mask = cap - 1
+        let h = key.hash()
+        var slot Int = h & mask
+        var probes = 0
+        while probes < cap {
+            let idx = self.buckets[slot]
+            if idx == -1 {
+                return default
+            }
+            if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
+                return self.vals[idx]
+            }
+            slot = (slot + 1) & mask
+            probes += 1
+        }
+        default
+    }
+
+    /// Zero-allocation membership test (avoids boxing `Option[V]` or retaining `V`).
     pub pure fn has(self, key K) Bool {
-        self.get(key).is_some()
+        let cap = len(self.buckets)
+        if self.count == 0 || cap == 0 {
+            return false
+        }
+        let mask = cap - 1
+        let h = key.hash()
+        var slot Int = h & mask
+        var probes = 0
+        while probes < cap {
+            let idx = self.buckets[slot]
+            if idx == -1 {
+                return false
+            }
+            if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
+                return true
+            }
+            slot = (slot + 1) & mask
+            probes += 1
+        }
+        false
+    }
+
+    /// Canonical alias for `has` (consistent with `Set.contains` / `OrderedMap.contains_key`).
+    pub pure fn contains_key(self, key K) Bool {
+        self.has(key)
     }
 
     pub pure fn rehash(inout self, target_cap NonNegative) {
         let cap = map_next_pow2_cap(target_cap)
         let mask = cap - 1
-        var new_buckets = List.filled(cap, -1)
-        let total = self.hashes.len()
+        var new_buckets = list_filled(cap, -1)
+        let total = len(self.hashes)
         var i = 0
         while i < total {
             var slot = self.hashes[i] & mask
@@ -133,8 +183,16 @@ impl[K Hash + Eq, V] Map[K, V] {
         }
     }
 
+    /// Reserves bucket capacity for at least `additional` more entries without rehashing.
+    pub pure fn reserve(inout self, additional NonNegative) {
+        let needed = clamp_non_neg(((self.count + additional) * 10) / 7 + 1)
+        if needed > len(self.buckets) {
+            self.rehash(needed)
+        }
+    }
+
     pub pure fn set(inout self, key K, val V) {
-        let cur_cap = self.buckets.len()
+        let cur_cap = len(self.buckets)
         if cur_cap == 0 {
             self.rehash(8)
         } else if (self.used + 1) * 10 >= cur_cap * 7 {
@@ -144,31 +202,34 @@ impl[K Hash + Eq, V] Map[K, V] {
                 self.rehash(cur_cap)
             }
         }
-        let cap = self.buckets.len()
+        let cap = len(self.buckets)
         let mask = cap - 1
         let h = key.hash()
-        var slot = h & mask
+        var slot Int = h & mask
         var first_tombstone = -1
         var probes = 0
         while probes < cap {
             let idx = self.buckets[slot]
             if idx == -1 {
                 let target = if first_tombstone >= 0 { first_tombstone } else { slot }
-                let new_idx = self.keys.len()
-                self.keys.push(key)
-                self.vals.push(val)
-                self.hashes.push(h)
-                self.buckets[target] = new_idx
+                let new_idx = len(self.keys)
                 if first_tombstone >= 0 {
                     mutate self {
+                        self.keys = push(self.keys, key)
+                        self.vals = push(self.vals, val)
+                        self.hashes = push(self.hashes, h)
                         self.count += 1
                     }
                 } else {
                     mutate self {
+                        self.keys = push(self.keys, key)
+                        self.vals = push(self.vals, val)
+                        self.hashes = push(self.hashes, h)
                         self.count += 1
                         self.used += 1
                     }
                 }
+                self.buckets[target] = new_idx
                 return
             }
             if idx == -2 {
@@ -184,21 +245,78 @@ impl[K Hash + Eq, V] Map[K, V] {
         }
     }
 
+    /// Inserts `(key, val)` and returns the previous value if `key` was already present.
+    pub pure fn insert(inout self, key K, val V) Option[V] {
+        let cur_cap = len(self.buckets)
+        if cur_cap == 0 {
+            self.rehash(8)
+        } else if (self.used + 1) * 10 >= cur_cap * 7 {
+            if (self.count + 1) * 2 >= cur_cap {
+                self.rehash(clamp_non_neg(cur_cap * 2))
+            } else {
+                self.rehash(cur_cap)
+            }
+        }
+        let cap = len(self.buckets)
+        let mask = cap - 1
+        let h = key.hash()
+        var slot Int = h & mask
+        var first_tombstone = -1
+        var probes = 0
+        while probes < cap {
+            let idx = self.buckets[slot]
+            if idx == -1 {
+                let target = if first_tombstone >= 0 { first_tombstone } else { slot }
+                let new_idx = len(self.keys)
+                if first_tombstone >= 0 {
+                    mutate self {
+                        self.keys = push(self.keys, key)
+                        self.vals = push(self.vals, val)
+                        self.hashes = push(self.hashes, h)
+                        self.count += 1
+                    }
+                } else {
+                    mutate self {
+                        self.keys = push(self.keys, key)
+                        self.vals = push(self.vals, val)
+                        self.hashes = push(self.hashes, h)
+                        self.count += 1
+                        self.used += 1
+                    }
+                }
+                self.buckets[target] = new_idx
+                return None
+            }
+            if idx == -2 {
+                if first_tombstone < 0 {
+                    first_tombstone = slot
+                }
+            } else if self.hashes[idx] == h && self.keys[idx] == key {
+                let prev = self.vals[idx]
+                self.vals[idx] = val
+                return Some(prev)
+            }
+            slot = (slot + 1) & mask
+            probes += 1
+        }
+        None
+    }
+
     pub pure fn with(self, key K, val V) Map[K, V] {
         var next = self
         next.set(key, val)
         next
     }
 
-    /// O(1) swap-remove: moves the last dense entry into the freed slot, updates its bucket, and pops the tail.
+    /// O(1) swap-remove: moves the last dense entry into the freed slot, updates its bucket, and shrinks tails directly.
     pub pure fn remove(inout self, key K) Option[V] {
-        let cap = self.buckets.len()
+        let cap = len(self.buckets)
         if self.count == 0 || cap == 0 {
             return None
         }
         let mask = cap - 1
         let h = key.hash()
-        var slot = h & mask
+        var slot Int = h & mask
         var probes = 0
         while probes < cap {
             let idx = self.buckets[slot]
@@ -207,7 +325,7 @@ impl[K Hash + Eq, V] Map[K, V] {
             }
             if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
                 let old_val = self.vals[idx]
-                let last_idx = self.keys.len() - 1
+                let last_idx = len(self.keys) - 1
                 self.buckets[slot] = -2
                 if idx != last_idx {
                     let last_h = self.hashes[last_idx]
@@ -225,12 +343,18 @@ impl[K Hash + Eq, V] Map[K, V] {
                         bp += 1
                     }
                 }
-                let _ = self.keys.pop()
-                let _ = self.vals.pop()
-                let _ = self.hashes.pop()
                 if self.count > 0 {
                     mutate self {
+                        self.keys = list_pop_shrink(self.keys)
+                        self.vals = list_pop_shrink(self.vals)
+                        self.hashes = list_pop_shrink(self.hashes)
                         self.count -= 1
+                    }
+                } else {
+                    mutate self {
+                        self.keys = list_pop_shrink(self.keys)
+                        self.vals = list_pop_shrink(self.vals)
+                        self.hashes = list_pop_shrink(self.hashes)
                     }
                 }
                 return Some(old_val)
@@ -239,6 +363,60 @@ impl[K Hash + Eq, V] Map[K, V] {
             probes += 1
         }
         None
+    }
+
+    pub pure fn extend(inout self, other Map[K, V]) {
+        let n = len(other.keys)
+        var i = 0
+        while i < n {
+            self.set(other.keys[i], other.vals[i])
+            i += 1
+        }
+    }
+
+    pub fn for_each(self, f fn(K, V)) {
+        let n = len(self.keys)
+        var i = 0
+        while i < n {
+            f(self.keys[i], self.vals[i])
+            i += 1
+        }
+    }
+
+    /// Retains only entries satisfying `pred(key, val)`, rebuilding the bucket table in O(n).
+    pub pure fn retain(inout self, pred fn(K, V) Bool) {
+        let n = len(self.keys)
+        var new_keys List[K] = []
+        var new_vals List[V] = []
+        var new_hashes List[Int] = []
+        var i = 0
+        while i < n {
+            let k = self.keys[i]
+            let v = self.vals[i]
+            if pred(k, v) {
+                new_keys = push(new_keys, k)
+                new_vals = push(new_vals, v)
+                new_hashes = push(new_hashes, self.hashes[i])
+            }
+            i += 1
+        }
+        let keep = clamp_non_neg(len(new_keys))
+        mutate self {
+            self.keys = new_keys
+            self.vals = new_vals
+            self.hashes = new_hashes
+            self.count = keep
+            self.used = keep
+        }
+        if keep == 0 {
+            let empty_buckets List[Int] = []
+            mutate self {
+                self.buckets = empty_buckets
+            }
+        } else {
+            let needed = clamp_non_neg((keep * 10) / 7 + 1)
+            self.rehash(needed)
+        }
     }
 
     pub pure fn keys(self) List[K] {
