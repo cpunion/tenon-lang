@@ -2497,6 +2497,12 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> String
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || offset < 0 ||
             size < contract.bindings[i].bytes || offset + size > buffer.size)
           throw new Error("insufficient verified binding extent at binding " + i);
+        const storage = contract.bindings[i].storage;
+        const required = storage ? GPUBufferUsage.STORAGE : GPUBufferUsage.UNIFORM;
+        const alignment = storage ? limits.minStorageBufferOffsetAlignment : limits.minUniformBufferOffsetAlignment;
+        const maximum = storage ? limits.maxStorageBufferBindingSize : limits.maxUniformBufferBindingSize;
+        if (!(buffer.usage & required) || offset % alignment || size > maximum || (storage && size % 4))
+          throw new Error("incompatible buffer usage, alignment or size at binding " + i);
         for (let j = 0; j < i; ++j) {
           const other = views[j];
           if ((contract.bindings[i].writable || contract.bindings[j].writable) && buffer === other.buffer &&
@@ -2505,18 +2511,27 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> String
         }
       }
     }
-    const pipeline = getPipeline(entryPoint);
-    const bindGroup = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: views.map((resource, binding) => ({ binding, resource })),
-    });
-    const enc = device.createCommandEncoder();
-    const pass = enc.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(wgX, wgY, wgZ);
-    pass.end();
-    device.queue.submit([enc.finish()]);
+    if (contract) device.pushErrorScope("validation");
+    try {
+      const pipeline = getPipeline(entryPoint);
+      const bindGroup = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: views.map((resource, binding) => ({ binding, resource })),
+      });
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(wgX, wgY, wgZ);
+      pass.end();
+      device.queue.submit([enc.finish()]);
+    } finally {
+      if (contract) {
+        // Pop synchronously before yielding so concurrent dispatches retain their own scope.
+        const error = await device.popErrorScope();
+        if (error) throw new Error("WebGPU validation failed: " + error.message);
+      }
+    }
     await device.queue.onSubmittedWorkDone();
   }
   async function readFloat32(gpuBuf, byteLen) {

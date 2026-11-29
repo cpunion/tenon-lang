@@ -19,6 +19,13 @@ async function rejects(buffers, groups, expected) {
 await rejects([a, b], 1, "grid");
 await rejects([b, a], 2, "extent");
 await rejects([a, { buffer: a, size: 32 }], 2, "overlapping");
+const copyOnly = host.makeBuffer(new Float32Array(16), GPUBufferUsage.COPY_SRC);
+await rejects([copyOnly, b], 2, "usage");
+const padded = host.makeBuffer(new Float32Array(32), usage);
+await rejects([{ buffer: padded, offset: 4, size: 64 }, b], 2, "alignment");
+const destroyed = host.makeBuffer(new Float32Array(16), usage);
+destroyed.destroy();
+await rejects([destroyed, b], 2, "validation");
 await host.dispatch("bounded", [a, b], 2);
 const result = await host.readFloat32(b, 32);
 if (!result.every((v, i) => v === 2 * i + 1)) {

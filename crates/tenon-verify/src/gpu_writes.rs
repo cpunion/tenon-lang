@@ -570,6 +570,7 @@ pub fn wgsl_geometry(attr: &Attr) -> Result<([i64; 3], [i64; 3])> {
 #[derive(serde::Serialize)]
 pub struct DispatchBinding {
     bytes: u64,
+    storage: bool,
     writable: bool,
 }
 #[derive(serde::Serialize)]
@@ -592,7 +593,8 @@ pub fn dispatch_contract(f: &FnDecl, attr: &Attr) -> Result<DispatchContract> {
     for p in &f.params {
         let mut bytes = 4;
         let t = p.ty.display_name();
-        if ["List[Float32]", "List[Int]", "List[Int32]", "List[UInt32]"].contains(&t.as_str()) {
+        let storage = ["List[Float32]", "List[Int]", "List[Int32]", "List[UInt32]"].contains(&t.as_str());
+        if storage {
             let sites: Vec<_> = lane
                 .reads
                 .iter()
@@ -636,6 +638,7 @@ pub fn dispatch_contract(f: &FnDecl, attr: &Attr) -> Result<DispatchContract> {
         }
         bindings.push(DispatchBinding {
             bytes,
+            storage,
             writable: p.is_inout,
         });
     }
