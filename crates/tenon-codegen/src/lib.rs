@@ -57,6 +57,361 @@ pub(crate) fn is_consuming_cow_builtin(name: &str) -> bool {
     )
 }
 
+/// Returns `true` iff evaluating `expr` cannot mutate `var` and cannot exit early
+/// via control flow (`return`/`break`/`continue`/`?`/`await`/`defer`/`unsafe`).
+///
+/// Consuming in-place optimizations (`x = push(x, arg)` / `b.xs = push(b.xs, arg)`)
+/// either transfer ownership of `x` without an extra `rc_inc` or read `b.xs` after
+/// evaluating `arg`. Because Tenon enforces pure value semantics and the Law of
+/// Exclusivity for `inout` parameters (with no mutable globals or mutable closure
+/// captures), `expr` cannot mutate `var` if:
+/// 1. It contains no `unsafe`, comptime/macro, or control-flow exit constructs; AND
+/// 2. Either it never mentions `var`, OR it is strictly read-only (no calls, assignments,
+///    `mutate` blocks, loops, or closures).
+pub(crate) fn expr_safe_for_consuming_in_place(expr: &Expr, var: &str) -> bool {
+    if expr_has_unsafe_or_control_exit(expr) {
+        return false;
+    }
+    !expr_mentions_ident(expr, var) || expr_is_pure_read_only(expr)
+}
+
+fn block_has_unsafe_or_control_exit(blk: &Block) -> bool {
+    blk.stmts.iter().any(stmt_has_unsafe_or_control_exit)
+        || blk
+            .tail
+            .as_ref()
+            .is_some_and(|e| expr_has_unsafe_or_control_exit(e))
+}
+
+fn stmt_has_unsafe_or_control_exit(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Expr { expr: value, .. }
+        | Stmt::Assert { cond: value, .. } => expr_has_unsafe_or_control_exit(value),
+        Stmt::Assign { target, value, .. } => {
+            expr_has_unsafe_or_control_exit(target) || expr_has_unsafe_or_control_exit(value)
+        }
+        Stmt::Mutate { body, .. } => block_has_unsafe_or_control_exit(body),
+        Stmt::Return { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Defer { .. } => true,
+        Stmt::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+            ..
+        } => {
+            expr_has_unsafe_or_control_exit(cond)
+                || invariants.iter().any(expr_has_unsafe_or_control_exit)
+                || decreases
+                    .as_ref()
+                    .is_some_and(expr_has_unsafe_or_control_exit)
+                || block_has_unsafe_or_control_exit(body)
+        }
+        Stmt::For { iter, body, .. } => {
+            expr_has_unsafe_or_control_exit(iter) || block_has_unsafe_or_control_exit(body)
+        }
+        Stmt::Ghost { .. } => false,
+    }
+}
+
+fn expr_has_unsafe_or_control_exit(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Ident(_)
+        | ExprKind::UnitValue { .. }
+        | ExprKind::TypeImplements { .. } => false,
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        } => expr_has_unsafe_or_control_exit(left) || expr_has_unsafe_or_control_exit(right),
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Old(e) => expr_has_unsafe_or_control_exit(e),
+        ExprKind::Call { callee, args } => {
+            expr_has_unsafe_or_control_exit(callee)
+                || args
+                    .iter()
+                    .any(|a| expr_has_unsafe_or_control_exit(&a.value))
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => {
+            es.iter().any(expr_has_unsafe_or_control_exit)
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_has_unsafe_or_control_exit(e))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_has_unsafe_or_control_exit(cond)
+                || block_has_unsafe_or_control_exit(then_block)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_has_unsafe_or_control_exit)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_unsafe_or_control_exit(scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(expr_has_unsafe_or_control_exit)
+                        || expr_has_unsafe_or_control_exit(&arm.body)
+                })
+        }
+        ExprKind::Block(blk) => block_has_unsafe_or_control_exit(blk),
+        // Constructing a lambda value does not execute its body immediately.
+        ExprKind::Lambda { .. } => false,
+        ExprKind::Try(_)
+        | ExprKind::Await(_)
+        | ExprKind::Unsafe(_)
+        | ExprKind::Comptime(_)
+        | ExprKind::ComptimeIf { .. }
+        | ExprKind::ComptimeFor { .. }
+        | ExprKind::MacroCall { .. } => true,
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            expr_has_unsafe_or_control_exit(lo)
+                || expr_has_unsafe_or_control_exit(hi)
+                || expr_has_unsafe_or_control_exit(body)
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            guard
+                .as_deref()
+                .is_some_and(expr_has_unsafe_or_control_exit)
+                || expr_has_unsafe_or_control_exit(body)
+        }
+    }
+}
+
+fn block_mentions_ident(blk: &Block, var: &str) -> bool {
+    blk.stmts.iter().any(|s| stmt_mentions_ident(s, var))
+        || blk
+            .tail
+            .as_ref()
+            .is_some_and(|e| expr_mentions_ident(e, var))
+}
+
+fn stmt_mentions_ident(stmt: &Stmt, var: &str) -> bool {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Expr { expr: value, .. }
+        | Stmt::Assert { cond: value, .. } => expr_mentions_ident(value, var),
+        Stmt::Assign { target, value, .. } => {
+            expr_mentions_ident(target, var) || expr_mentions_ident(value, var)
+        }
+        Stmt::Return { value, .. } => value
+            .as_ref()
+            .is_some_and(|e| expr_mentions_ident(e, var)),
+        Stmt::Mutate { target, body, .. } => target == var || block_mentions_ident(body, var),
+        Stmt::While {
+            cond,
+            invariants,
+            decreases,
+            body,
+            ..
+        } => {
+            expr_mentions_ident(cond, var)
+                || invariants.iter().any(|e| expr_mentions_ident(e, var))
+                || decreases
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_ident(e, var))
+                || block_mentions_ident(body, var)
+        }
+        Stmt::For { iter, body, .. } => {
+            expr_mentions_ident(iter, var) || block_mentions_ident(body, var)
+        }
+        Stmt::Defer { body, .. } => block_mentions_ident(body, var),
+        Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Ghost { .. } => false,
+    }
+}
+
+fn expr_mentions_ident(expr: &Expr, var: &str) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::UnitValue { .. }
+        | ExprKind::TypeImplements { .. } => false,
+        ExprKind::Ident(s) => s == var,
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        } => expr_mentions_ident(left, var) || expr_mentions_ident(right, var),
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::Old(e) => expr_mentions_ident(e, var),
+        ExprKind::Call { callee, args } => {
+            expr_mentions_ident(callee, var)
+                || args.iter().any(|a| expr_mentions_ident(&a.value, var))
+        }
+        ExprKind::Lambda { body, .. } => expr_mentions_ident(body, var),
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().any(|(_, e)| expr_mentions_ident(e, var))
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => {
+            es.iter().any(|e| expr_mentions_ident(e, var))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_mentions_ident(cond, var)
+                || block_mentions_ident(then_block, var)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|e| expr_mentions_ident(e, var))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_mentions_ident(scrutinee, var)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_mentions_ident(g, var))
+                        || expr_mentions_ident(&arm.body, var)
+                })
+        }
+        ExprKind::Block(blk) => block_mentions_ident(blk, var),
+        ExprKind::Unsafe(_)
+        | ExprKind::Comptime(_)
+        | ExprKind::ComptimeIf { .. }
+        | ExprKind::ComptimeFor { .. }
+        | ExprKind::MacroCall { .. } => true,
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            expr_mentions_ident(lo, var)
+                || expr_mentions_ident(hi, var)
+                || expr_mentions_ident(body, var)
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            guard
+                .as_deref()
+                .is_some_and(|g| expr_mentions_ident(g, var))
+                || expr_mentions_ident(body, var)
+        }
+    }
+}
+
+fn block_is_pure_read_only(blk: &Block) -> bool {
+    blk.stmts.iter().all(stmt_is_pure_read_only)
+        && blk.tail.as_ref().is_none_or(|e| expr_is_pure_read_only(e))
+}
+
+fn stmt_is_pure_read_only(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let { value, .. }
+        | Stmt::LetTuple { value, .. }
+        | Stmt::Expr { expr: value, .. }
+        | Stmt::Assert { cond: value, .. } => expr_is_pure_read_only(value),
+        Stmt::Ghost { .. } => true,
+        Stmt::Assign { .. }
+        | Stmt::Return { .. }
+        | Stmt::Mutate { .. }
+        | Stmt::While { .. }
+        | Stmt::For { .. }
+        | Stmt::Break { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Defer { .. } => false,
+    }
+}
+
+fn expr_is_pure_read_only(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Ident(_)
+        | ExprKind::UnitValue { .. }
+        | ExprKind::TypeImplements { .. } => true,
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        } => expr_is_pure_read_only(left) && expr_is_pure_read_only(right),
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Old(e) => expr_is_pure_read_only(e),
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().all(|(_, e)| expr_is_pure_read_only(e))
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => es.iter().all(expr_is_pure_read_only),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_is_pure_read_only(cond)
+                && block_is_pure_read_only(then_block)
+                && else_branch.as_deref().is_none_or(expr_is_pure_read_only)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_is_pure_read_only(scrutinee)
+                && arms.iter().all(|arm| {
+                    arm.guard.as_ref().is_none_or(expr_is_pure_read_only)
+                        && expr_is_pure_read_only(&arm.body)
+                })
+        }
+        ExprKind::Block(blk) => block_is_pure_read_only(blk),
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            expr_is_pure_read_only(lo)
+                && expr_is_pure_read_only(hi)
+                && expr_is_pure_read_only(body)
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            guard.as_deref().is_none_or(expr_is_pure_read_only) && expr_is_pure_read_only(body)
+        }
+        ExprKind::Call { .. }
+        | ExprKind::Lambda { .. }
+        | ExprKind::Try(_)
+        | ExprKind::Await(_)
+        | ExprKind::Unsafe(_)
+        | ExprKind::Comptime(_)
+        | ExprKind::ComptimeIf { .. }
+        | ExprKind::ComptimeFor { .. }
+        | ExprKind::MacroCall { .. } => false,
+    }
+}
+
 pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     // 1. Core byte / text primitives (4)
     CoreSyscallSpec { tenon_name: "byte_at", c_symbol: "tenon_byte_at", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
@@ -2999,27 +3354,32 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     target, op, value, ..
                 } => match &target.kind {
                     ExprKind::Ident(name) => {
-                        let consuming_push = matches!(
-                            &value.kind,
-                            ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
-                                && args.len() == 2
-                                && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
-                        );
-                        let consuming_pop = matches!(
-                            &value.kind,
-                            ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
-                                && args.len() == 1
-                                && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
-                        );
-                        let consuming_cow = matches!(
-                            &value.kind,
-                            ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f))
-                                && !args.is_empty()
-                                && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
-                        );
+                        let consuming_push = *op == AssignOp::Set
+                            && matches!(
+                                &value.kind,
+                                ExprKind::Call { callee, args }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                                    && args.len() == 2
+                                    && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
+                                    && expr_safe_for_consuming_in_place(&args[1].value, name)
+                            );
+                        let consuming_pop = *op == AssignOp::Set
+                            && matches!(
+                                &value.kind,
+                                ExprKind::Call { callee, args }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
+                                    && args.len() == 1
+                                    && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
+                            );
+                        let consuming_cow = *op == AssignOp::Set
+                            && matches!(
+                                &value.kind,
+                                ExprKind::Call { callee, args }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f))
+                                    && !args.is_empty()
+                                    && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
+                                    && args[1..].iter().all(|a| expr_safe_for_consuming_in_place(&a.value, name))
+                            );
                         let consuming_in_place = consuming_push || consuming_pop || consuming_cow;
                         let target_ty = self.var_types.get(name).cloned();
                         let is_inout = self.inout_vars.contains(name);
@@ -3196,6 +3556,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                                         if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
                                             && args.len() == 2
                                             && is_same_field(&args[0].value)
+                                            && expr_safe_for_consuming_in_place(&args[1].value, vname)
                                     );
                                 let consuming_field_pop = *op == AssignOp::Set
                                     && matches!(
@@ -3212,6 +3573,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                                         if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f) && self.func_ids.contains_key(f))
                                             && !args.is_empty()
                                             && is_same_field(&args[0].value)
+                                            && args[1..].iter().all(|a| expr_safe_for_consuming_in_place(&a.value, vname))
                                     );
 
                                 let ensure_unique_owner = |this: &mut Self| -> Result<Value, String> {

@@ -46,6 +46,17 @@ impl Ord for Bool {
 
 impl Ord for Float {
     pub pure fn cmp(self, other Float) Int {
+        let a_nan = float_is_nan(self)
+        let b_nan = float_is_nan(other)
+        if a_nan && b_nan {
+            return 0
+        }
+        if a_nan {
+            return 1
+        }
+        if b_nan {
+            return -1
+        }
         if self < other {
             return -1
         }

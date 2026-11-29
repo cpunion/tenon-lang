@@ -221,7 +221,7 @@ pub pure fn sqrt_float(x Float) Float {
 
 @no_heap_alloc
 pub pure fn floor_float(x Float) Float {
-    if !is_finite(x) {
+    if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
     }
     let t = float_to_int(x)
@@ -231,7 +231,7 @@ pub pure fn floor_float(x Float) Float {
 
 @no_heap_alloc
 pub pure fn ceil_float(x Float) Float {
-    if !is_finite(x) {
+    if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
     }
     let t = float_to_int(x)
@@ -241,13 +241,16 @@ pub pure fn ceil_float(x Float) Float {
 
 @no_heap_alloc
 pub pure fn round_float(x Float) Float {
-    if !is_finite(x) {
+    if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
     }
+    let t = float_to_int(x)
+    let tf = int_to_float(t)
+    let frac = x - tf
     if x >= 0.0 {
-        floor_float(x + 0.5)
+        if frac >= 0.5 { tf + 1.0 } else { tf }
     } else {
-        ceil_float(x - 0.5)
+        if frac <= -0.5 { tf - 1.0 } else { tf }
     }
 }
 

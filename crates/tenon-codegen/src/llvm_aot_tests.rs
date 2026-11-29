@@ -2259,6 +2259,159 @@ pub fn main() Int {
     );
 }
 
+#[test]
+fn jit_and_aot_consuming_push_preserves_arg_eval_order_with_inout_mutation() {
+    let src = r#"
+pub record Buf {
+    xs List[Int]
+    raw Bytes
+}
+
+pub fn replace_buf(inout b Buf) Int {
+    b.xs = [10, 20]
+    7
+}
+
+pub fn replace_list(inout xs List[Int]) Int {
+    xs = [10, 20]
+    7
+}
+
+pub fn replace_bytes(inout b Buf) Int {
+    var alt = bytes_new(2)
+    alt = bytes_push(alt, 88)
+    alt = bytes_push(alt, 89)
+    b.raw = alt
+    67
+}
+
+pub fn main() Int {
+    // 1. Field consuming push with inout mutation in second arg:
+    //    MUST preserve left-to-right arg eval -> [1, 2, 7] (NOT [10, 20, 7]!).
+    var b1 = Buf { xs = [1, 2], raw = bytes_new(0) }
+    b1.xs = push(b1.xs, replace_buf(b1))
+    assert len(b1.xs) == 3 && b1.xs[0] == 1 && b1.xs[1] == 2 && b1.xs[2] == 7
+
+    // 2. Field consuming push with direct block mutation in second arg:
+    var b2 = Buf { xs = [1, 2], raw = bytes_new(0) }
+    b2.xs = push(b2.xs, {
+        b2.xs = [10, 20]
+        7
+    })
+    assert len(b2.xs) == 3 && b2.xs[0] == 1 && b2.xs[1] == 2 && b2.xs[2] == 7
+
+    // 3. Local ident consuming push with inout mutation in second arg:
+    var xs = [1, 2]
+    xs = push(xs, replace_list(xs))
+    assert len(xs) == 3 && xs[0] == 1 && xs[1] == 2 && xs[2] == 7
+
+    // 4. Field consuming COW builtin (`bytes_push`) with inout mutation in second arg:
+    var b3 = Buf { xs = [], raw = bytes_new(0) }
+    b3.raw = bytes_push(b3.raw, 65)
+    b3.raw = bytes_push(b3.raw, 66)
+    b3.raw = bytes_push(b3.raw, replace_bytes(b3))
+    assert bytes_len(b3.raw) == 3 && (bytes_get(b3.raw, 0) as Int) == 65 && (bytes_get(b3.raw, 1) as Int) == 66 && (bytes_get(b3.raw, 2) as Int) == 67
+
+    // 5. Pure read-only self-reference still works identically on both backends:
+    var b4 = Buf { xs = [1, 2], raw = bytes_new(0) }
+    b4.xs = push(b4.xs, b4.xs[0] + 100)
+    assert len(b4.xs) == 3 && b4.xs[0] == 1 && b4.xs[1] == 2 && b4.xs[2] == 101
+
+    b1.xs[0] * 1000 + b2.xs[1] * 100 + xs[2] * 10 + ((bytes_get(b3.raw, 0) as Int) - 60)
+}
+"#;
+    let prog = parse(src).expect("parse consuming push eval-order test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT: 1*1000 + 2*100 + 7*10 + 5 = 1275
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 1275);
+
+    // 2. LLVM AOT: exact parity + zero memory leaks
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_consuming_eval_order_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && out.contains("main() => 1275")
+            && out.contains("live_objects=0"),
+        "consuming push eval-order regression failed:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn jit_and_aot_option_fusion_respects_user_overridden_option_methods() {
+    let src = r#"
+impl[T] Option[T] {
+    pub pure fn is_some(self) Bool {
+        false
+    }
+
+    pub pure fn is_none(self) Bool {
+        true
+    }
+
+    pub pure fn unwrap_or(self, fallback T) T {
+        fallback
+    }
+}
+
+pub pure fn make_some(x Int) Option[Int] {
+    if x >= 0 { Some(x) } else { None }
+}
+
+pub fn main() Int {
+    let a = if make_some(42).is_some() { 1000 } else { 1 }
+    let b = if make_some(42).is_none() { 20 } else { 2000 }
+    let c = make_some(42).unwrap_or(99)
+    a + b + c
+}
+"#;
+    let prog = parse(src).expect("parse custom Option impl test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // Expected: a=1 (custom is_some -> false), b=20 (custom is_none -> true), c=99 (custom unwrap_or -> fallback) => 120.
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 120);
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_custom_opt_methods_{}", pid));
+    let ir_path = std::env::temp_dir().join(format!("tenon_custom_opt_methods_{}.ll", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        emit_ll_path: Some(ir_path.clone()),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let ir = fs::read_to_string(&ir_path).expect("read LLVM IR");
+    let _ = fs::remove_file(&ir_path);
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        !ir.contains("call { i1, i64 } @tenon_fn.make_some.opt_unboxed("),
+        "AOT Option fusion MUST NOT bypass user-overridden Option[T] methods:\n{}",
+        ir
+    );
+    assert!(
+        run.status.success()
+            && out.contains("main() => 120")
+            && out.contains("live_objects=0"),
+        "user-overridden Option[T] methods failed in LLVM AOT:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 
 
 

@@ -14,9 +14,9 @@ use crate::perceus::{
 };
 use crate::targets::{ResolvedTarget, TENON_AOT_FREESTANDING_RT_C};
 use crate::{
-    CORE_SYSCALLS, generic_ty, is_consuming_cow_builtin, is_f32_type_expr, is_float_type_expr,
-    is_rc_type_expr, is_text_type_expr, named_ty, parse_syscall_ret_ty, resolve_alias_ty,
-    scalar_kind_of_ty, split_async_segments,
+    CORE_SYSCALLS, expr_safe_for_consuming_in_place, generic_ty, is_consuming_cow_builtin,
+    is_f32_type_expr, is_float_type_expr, is_rc_type_expr, is_text_type_expr, named_ty,
+    parse_syscall_ret_ty, resolve_alias_ty, scalar_kind_of_ty, split_async_segments,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -1440,9 +1440,12 @@ pub fn emit_llvm_ir_with_build_options(
     // 1. `non_escaping_pod_params`: `(fn_name, param_idx)` where a POD record param is ONLY read via `.field`.
     // 2. `sret_pod_fns`: functions returning a small POD record (1..=8 scalar fields) eligible for zero-alloc `__sret`.
     // 3. `opt_unboxed_fns`: functions returning `Option[Scalar]` eligible for zero-alloc `{ i1, i64 }` `__opt_unboxed`.
+    // 4. `opt_unboxed_methods`: resolved `Option[Scalar]` functions whose AST body is proven equivalent to
+    //    `is_some`, `is_none`, or `unwrap_or` (never matched by symbol name alone).
     let mut non_escaping_pod_params: BTreeSet<(String, usize)> = BTreeSet::new();
     let mut sret_pod_fns: BTreeMap<String, LlvmRecordLayout> = BTreeMap::new();
     let mut opt_unboxed_fns: BTreeSet<String> = BTreeSet::new();
+    let mut opt_unboxed_methods: BTreeMap<String, OptUnboxedMethodKind> = BTreeMap::new();
     for f in &sync_fns {
         for (pidx, p) in f.params.iter().enumerate() {
             if !p.is_inout
@@ -1465,6 +1468,11 @@ pub fn emit_llvm_ir_with_build_options(
                     opt_unboxed_fns.insert(f.name.clone());
                 }
             }
+        }
+        if let Some(kind) =
+            classify_opt_unboxed_method(f, &alias_bases, &record_names, &enum_names)
+        {
+            opt_unboxed_methods.insert(f.name.clone(), kind);
         }
     }
 
@@ -1511,6 +1519,7 @@ pub fn emit_llvm_ir_with_build_options(
             &non_escaping_pod_params,
             &sret_pod_fns,
             &opt_unboxed_fns,
+            &opt_unboxed_methods,
             checked_overflow,
             &mut string_globals,
             &mut string_intern,
@@ -1552,6 +1561,7 @@ pub fn emit_llvm_ir_with_build_options(
                 &non_escaping_pod_params,
                 &sret_pod_fns,
                 &opt_unboxed_fns,
+                &opt_unboxed_methods,
                 checked_overflow,
                 &mut string_globals,
                 &mut string_intern,
@@ -1586,6 +1596,7 @@ pub fn emit_llvm_ir_with_build_options(
                 &non_escaping_pod_params,
                 &sret_pod_fns,
                 &opt_unboxed_fns,
+                &opt_unboxed_methods,
                 checked_overflow,
                 &mut string_globals,
                 &mut string_intern,
@@ -1629,6 +1640,7 @@ pub fn emit_llvm_ir_with_build_options(
             &non_escaping_pod_params,
             &sret_pod_fns,
             &opt_unboxed_fns,
+            &opt_unboxed_methods,
             checked_overflow,
             &mut string_globals,
             &mut string_intern,
@@ -1664,6 +1676,7 @@ pub fn emit_llvm_ir_with_build_options(
             &non_escaping_pod_params,
             &sret_pod_fns,
             &opt_unboxed_fns,
+            &opt_unboxed_methods,
             checked_overflow,
             &mut string_globals,
             &mut string_intern,
@@ -1943,6 +1956,7 @@ struct LlvmFnGen<'a> {
     non_escaping_pod_params: &'a BTreeSet<(String, usize)>,
     sret_pod_fns: &'a BTreeMap<String, LlvmRecordLayout>,
     opt_unboxed_fns: &'a BTreeSet<String>,
+    opt_unboxed_methods: &'a BTreeMap<String, OptUnboxedMethodKind>,
     checked_overflow: bool,
     string_globals: &'a mut Vec<(String, String)>,
     string_intern: &'a mut BTreeMap<String, String>,
@@ -2006,6 +2020,7 @@ impl<'a> LlvmFnGen<'a> {
         non_escaping_pod_params: &'a BTreeSet<(String, usize)>,
         sret_pod_fns: &'a BTreeMap<String, LlvmRecordLayout>,
         opt_unboxed_fns: &'a BTreeSet<String>,
+        opt_unboxed_methods: &'a BTreeMap<String, OptUnboxedMethodKind>,
         checked_overflow: bool,
         string_globals: &'a mut Vec<(String, String)>,
         string_intern: &'a mut BTreeMap<String, String>,
@@ -2036,6 +2051,7 @@ impl<'a> LlvmFnGen<'a> {
             non_escaping_pod_params,
             sret_pod_fns,
             opt_unboxed_fns,
+            opt_unboxed_methods,
             checked_overflow,
             string_globals,
             string_intern,
@@ -5753,27 +5769,32 @@ impl<'a> LlvmFnGen<'a> {
                     target, op, value, ..
                 } => match &target.kind {
                     ExprKind::Ident(name) => {
-                        let consuming_push = matches!(
-                            &value.kind,
-                            ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
-                                && args.len() == 2
-                                && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
-                        );
-                        let consuming_pop = matches!(
-                            &value.kind,
-                            ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
-                                && args.len() == 1
-                                && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
-                        );
-                        let consuming_cow = matches!(
-                            &value.kind,
-                            ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f))
-                                && !args.is_empty()
-                                && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
-                        );
+                        let consuming_push = *op == AssignOp::Set
+                            && matches!(
+                                &value.kind,
+                                ExprKind::Call { callee, args }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                                    && args.len() == 2
+                                    && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
+                                    && expr_safe_for_consuming_in_place(&args[1].value, name)
+                            );
+                        let consuming_pop = *op == AssignOp::Set
+                            && matches!(
+                                &value.kind,
+                                ExprKind::Call { callee, args }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
+                                    && args.len() == 1
+                                    && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
+                            );
+                        let consuming_cow = *op == AssignOp::Set
+                            && matches!(
+                                &value.kind,
+                                ExprKind::Call { callee, args }
+                                if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f))
+                                    && !args.is_empty()
+                                    && args.first().is_some_and(|a| matches!(&a.value.kind, ExprKind::Ident(s) if s == name))
+                                    && args[1..].iter().all(|a| expr_safe_for_consuming_in_place(&a.value, name))
+                            );
                         let consuming_in_place = consuming_push || consuming_pop || consuming_cow;
                         let target_ty = self.var_types.get(name).cloned();
                         let is_inout = self.inout_vars.contains(name);
@@ -6093,6 +6114,7 @@ impl<'a> LlvmFnGen<'a> {
                                         if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
                                             && args.len() == 2
                                             && is_same_field(&args[0].value)
+                                            && expr_safe_for_consuming_in_place(&args[1].value, vname)
                                     );
                                 let consuming_field_pop = *op == AssignOp::Set
                                     && matches!(
@@ -6109,6 +6131,7 @@ impl<'a> LlvmFnGen<'a> {
                                         if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f) && self.syscall_map.contains_key(f))
                                             && !args.is_empty()
                                             && is_same_field(&args[0].value)
+                                            && args[1..].iter().all(|a| expr_safe_for_consuming_in_place(&a.value, vname))
                                     );
 
                                 let ensure_unique_field_owner = |this: &mut Self| -> String {
@@ -9807,74 +9830,78 @@ impl<'a> LlvmFnGen<'a> {
                     }
 
                     // Unboxed `Option[Scalar]` method fusion:
-                    // `f(...).unwrap_or(def)`, `f(...).is_some()`, `f(...).is_none()` where `f` is in
-                    // `opt_unboxed_fns` -> call `@tenon_fn.<f>.opt_unboxed -> { i1, i64 }` directly
-                    // with ZERO heap allocation and ZERO RC traffic!
-                    let is_opt_unwrap_or = (fname == "__m__Option__unwrap_or"
-                        || fname.starts_with("__m__Option__unwrap_or__mono__"))
-                        && args.len() == 2;
-                    let is_opt_is_some = (fname == "__m__Option__is_some"
-                        || fname.starts_with("__m__Option__is_some__mono__"))
-                        && args.len() == 1;
-                    let is_opt_is_none = (fname == "__m__Option__is_none"
-                        || fname.starts_with("__m__Option__is_none__mono__"))
-                        && args.len() == 1;
-                    if is_opt_unwrap_or || is_opt_is_some || is_opt_is_none {
-                        if let ExprKind::Call {
-                            callee: inner_callee,
-                            args: inner_args,
-                        } = &args[0].value.kind
-                        {
-                            if let ExprKind::Ident(inner_fn) = &inner_callee.kind {
-                                if self.opt_unboxed_fns.contains(inner_fn) {
-                                    let opt = self.emit_direct_call_common(
-                                        inner_fn,
-                                        inner_args,
-                                        DirectCallMode::OptUnboxed,
-                                    )?;
-                                    if self.terminated {
-                                        return Ok("0".into());
-                                    }
-                                    let is_some = self.fresh_tmp();
-                                    self.code.push_str(&format!(
-                                        "  {} = extractvalue {{ i1, i64 }} {}, 0\n",
-                                        is_some, opt
-                                    ));
-                                    if is_opt_unwrap_or {
-                                        let payload = self.fresh_tmp();
-                                        self.code.push_str(&format!(
-                                            "  {} = extractvalue {{ i1, i64 }} {}, 1\n",
-                                            payload, opt
-                                        ));
-                                        let mut dtemps = Vec::new();
-                                        let def_v = self.lower_expr_borrowed(&args[1].value, &mut dtemps)?;
-                                        if !self.terminated {
-                                            self.flush_temps(&dtemps);
-                                        }
+                    // `f(...).unwrap_or(def)`, `f(...).is_some()`, `f(...).is_none()` where:
+                    //   1. `fname` is proven from its resolved `FnDecl` AST body in `opt_unboxed_methods`
+                    //      (never matched by symbol name alone, so user-defined overrides are respected), and
+                    //   2. `f` is in `opt_unboxed_fns` -> call `@tenon_fn.<f>.opt_unboxed -> { i1, i64 }`
+                    //      directly with ZERO heap allocation and ZERO RC traffic!
+                    if let Some(opt_kind) = self.opt_unboxed_methods.get(fname).copied() {
+                        let expected_arity = match opt_kind {
+                            OptUnboxedMethodKind::IsSome | OptUnboxedMethodKind::IsNone => 1,
+                            OptUnboxedMethodKind::UnwrapOr => 2,
+                        };
+                        if args.len() == expected_arity {
+                            if let ExprKind::Call {
+                                callee: inner_callee,
+                                args: inner_args,
+                            } = &args[0].value.kind
+                            {
+                                if let ExprKind::Ident(inner_fn) = &inner_callee.kind {
+                                    if self.opt_unboxed_fns.contains(inner_fn) {
+                                        let opt = self.emit_direct_call_common(
+                                            inner_fn,
+                                            inner_args,
+                                            DirectCallMode::OptUnboxed,
+                                        )?;
                                         if self.terminated {
                                             return Ok("0".into());
                                         }
-                                        let res = self.fresh_tmp();
+                                        let is_some = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = select i1 {}, i64 {}, i64 {}\n",
-                                            res, is_some, payload, def_v
+                                            "  {} = extractvalue {{ i1, i64 }} {}, 0\n",
+                                            is_some, opt
                                         ));
-                                        return Ok(res);
-                                    } else if is_opt_is_some {
-                                        let res = self.fresh_tmp();
-                                        self.code.push_str(&format!(
-                                            "  {} = zext i1 {} to i64\n",
-                                            res, is_some
-                                        ));
-                                        return Ok(res);
-                                    } else {
-                                        let not_some = self.fresh_tmp();
-                                        let res = self.fresh_tmp();
-                                        self.code.push_str(&format!(
-                                            "  {} = xor i1 {}, true\n  {} = zext i1 {} to i64\n",
-                                            not_some, is_some, res, not_some
-                                        ));
-                                        return Ok(res);
+                                        match opt_kind {
+                                            OptUnboxedMethodKind::UnwrapOr => {
+                                                let payload = self.fresh_tmp();
+                                                self.code.push_str(&format!(
+                                                    "  {} = extractvalue {{ i1, i64 }} {}, 1\n",
+                                                    payload, opt
+                                                ));
+                                                let mut dtemps = Vec::new();
+                                                let def_v = self
+                                                    .lower_expr_borrowed(&args[1].value, &mut dtemps)?;
+                                                if !self.terminated {
+                                                    self.flush_temps(&dtemps);
+                                                }
+                                                if self.terminated {
+                                                    return Ok("0".into());
+                                                }
+                                                let res = self.fresh_tmp();
+                                                self.code.push_str(&format!(
+                                                    "  {} = select i1 {}, i64 {}, i64 {}\n",
+                                                    res, is_some, payload, def_v
+                                                ));
+                                                return Ok(res);
+                                            }
+                                            OptUnboxedMethodKind::IsSome => {
+                                                let res = self.fresh_tmp();
+                                                self.code.push_str(&format!(
+                                                    "  {} = zext i1 {} to i64\n",
+                                                    res, is_some
+                                                ));
+                                                return Ok(res);
+                                            }
+                                            OptUnboxedMethodKind::IsNone => {
+                                                let not_some = self.fresh_tmp();
+                                                let res = self.fresh_tmp();
+                                                self.code.push_str(&format!(
+                                                    "  {} = xor i1 {}, true\n  {} = zext i1 {} to i64\n",
+                                                    not_some, is_some, res, not_some
+                                                ));
+                                                return Ok(res);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -10838,6 +10865,141 @@ fn fn_is_small_non_recursive_leaf(f: &FnDecl) -> bool {
     }
     let mut c = 0usize;
     count_block(&f.body, &f.name, &mut c)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptUnboxedMethodKind {
+    IsSome,
+    IsNone,
+    UnwrapOr,
+}
+
+fn unwrap_trivial_expr(mut expr: &Expr) -> &Expr {
+    loop {
+        match &expr.kind {
+            ExprKind::Block(b) if b.stmts.is_empty() => {
+                if let Some(tail) = &b.tail {
+                    expr = tail;
+                } else {
+                    return expr;
+                }
+            }
+            _ => return expr,
+        }
+    }
+}
+
+/// Inspects a resolved `FnDecl`'s signature and AST body to prove whether calling `f`
+/// is semantically identical to an unboxed `Option[Scalar]` `is_some`, `is_none`, or
+/// `unwrap_or` operation. Never relies on method symbol names.
+fn classify_opt_unboxed_method(
+    f: &FnDecl,
+    alias_bases: &BTreeMap<String, TypeExpr>,
+    record_names: &BTreeSet<String>,
+    enum_names: &BTreeSet<String>,
+) -> Option<OptUnboxedMethodKind> {
+    if f.is_async
+        || !f.type_params.is_empty()
+        || !f.requires.is_empty()
+        || !f.ensures.is_empty()
+        || f.attrs
+            .iter()
+            .any(|a| a.name == "preemptible" || a.name == "arena")
+        || f.params.is_empty()
+        || f.params.iter().any(|p| p.is_inout)
+        || !f.body.stmts.is_empty()
+    {
+        return None;
+    }
+    let elem_ty = option_scalar_elem_ty(&f.params[0].ty, alias_bases, record_names, enum_names)?;
+    let tail = unwrap_trivial_expr(f.body.tail.as_ref()?);
+    let ExprKind::Match { scrutinee, arms } = &tail.kind else {
+        return None;
+    };
+    if !matches!(&unwrap_trivial_expr(scrutinee).kind, ExprKind::Ident(s) if s == &f.params[0].name)
+    {
+        return None;
+    }
+    if arms.len() != 2 || !arms.iter().all(|a| a.guard.is_none() && a.patterns.len() == 1) {
+        return None;
+    }
+    enum OptPat<'a> {
+        Some(Option<&'a str>),
+        None,
+        Wildcard,
+    }
+    fn classify_pat(p: &Pattern) -> Option<OptPat<'_>> {
+        match p {
+            Pattern::Variant { name, binding, .. }
+                if name == "Some" || name == "Option.Some" =>
+            {
+                Some(OptPat::Some(binding.as_deref()))
+            }
+            Pattern::Variant {
+                name,
+                binding: None,
+                ..
+            } if name == "None" || name == "Option.None" => Some(OptPat::None),
+            Pattern::Wildcard(_) => Some(OptPat::Wildcard),
+            _ => None,
+        }
+    }
+    let p0 = classify_pat(&arms[0].patterns[0])?;
+    let p1 = classify_pat(&arms[1].patterns[0])?;
+    let (some_binding, some_body, none_body) = match (p0, p1) {
+        (OptPat::Some(b), OptPat::None | OptPat::Wildcard) => (
+            b,
+            unwrap_trivial_expr(&arms[0].body),
+            unwrap_trivial_expr(&arms[1].body),
+        ),
+        (OptPat::None, OptPat::Some(b)) => (
+            b,
+            unwrap_trivial_expr(&arms[1].body),
+            unwrap_trivial_expr(&arms[0].body),
+        ),
+        (OptPat::None, OptPat::Wildcard) => (
+            None,
+            unwrap_trivial_expr(&arms[1].body),
+            unwrap_trivial_expr(&arms[0].body),
+        ),
+        _ => return None,
+    };
+
+    let ret_ty = f.ret_ty.as_ref()?;
+    let resolved_ret = resolve_alias_ty(ret_ty, alias_bases);
+    match f.params.len() {
+        1 => {
+            if !matches!(&resolved_ret, TypeExpr::Named { name, args, .. } if name == "Bool" && args.is_empty())
+            {
+                return None;
+            }
+            match (&some_body.kind, &none_body.kind) {
+                (ExprKind::Bool(true), ExprKind::Bool(false)) => {
+                    Some(OptUnboxedMethodKind::IsSome)
+                }
+                (ExprKind::Bool(false), ExprKind::Bool(true)) => {
+                    Some(OptUnboxedMethodKind::IsNone)
+                }
+                _ => None,
+            }
+        }
+        2 => {
+            let elem_name = resolve_alias_ty(&elem_ty, alias_bases).display_name();
+            let fallback_name = resolve_alias_ty(&f.params[1].ty, alias_bases).display_name();
+            if fallback_name != elem_name || resolved_ret.display_name() != elem_name {
+                return None;
+            }
+            let bind_name = some_binding.filter(|b| *b != "_")?;
+            if matches!(&some_body.kind, ExprKind::Ident(s) if s == bind_name)
+                && matches!(&none_body.kind, ExprKind::Ident(s) if s == &f.params[1].name)
+            {
+                Some(OptUnboxedMethodKind::UnwrapOr)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 fn can_lower_unboxed_opt_match(arms: &[MatchArm]) -> bool {

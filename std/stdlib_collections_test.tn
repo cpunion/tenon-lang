@@ -188,6 +188,52 @@ pub fn test_algo_and_rng() Int {
     assert deck_sum == 55
     let f = rng.next_float01()
     assert f >= 0.0 && f < 1.0
+
+    // Wide-interval range_int (hi - lo > i64::MAX) MUST NOT overflow or collapse near `lo`
+    let wide_lo = -9223372036854775807
+    let wide_hi = 9223372036854775807
+    var wide_samples List[Int] = []
+    var neg_large = 0
+    var pos_large = 0
+    var w = 0
+    while w < 64 {
+        let v = rng.range_int(wide_lo, wide_hi)
+        assert v >= wide_lo && v < wide_hi
+        if v < -1000000000000 {
+            neg_large += 1
+        }
+        if v > 1000000000000 {
+            pos_large += 1
+        }
+        wide_samples = push(wide_samples, v)
+        w += 1
+    }
+    assert neg_large > 0 && pos_large > 0
+    sort(wide_samples)
+    var distinct_wide = 1
+    var wi = 1
+    while wi < len(wide_samples) {
+        if wide_samples[wi] != wide_samples[wi - 1] {
+            distinct_wide += 1
+        }
+        wi += 1
+    }
+    assert distinct_wide >= 50
+
+    // Boundary intervals at exact signed 64-bit extremes (`i64::MIN`, `2^63`, `i64::MAX`)
+    let i64_min = -9223372036854775807 - 1
+    var b_idx = 0
+    while b_idx < 16 {
+        let v_full = rng.range_int(i64_min, 9223372036854775807)
+        assert v_full >= i64_min && v_full < 9223372036854775807
+        let v_neg_half = rng.range_int(i64_min, 0)
+        assert v_neg_half >= i64_min && v_neg_half < 0
+        let v_max_neg = rng.range_int(i64_min, -1)
+        assert v_max_neg >= i64_min && v_max_neg < -1
+        let v_max_span = rng.range_int(-1, 9223372036854775806)
+        assert v_max_span >= -1 && v_max_span < 9223372036854775806
+        b_idx += 1
+    }
     1
 }
 
@@ -224,6 +270,29 @@ pub fn test_ordered_map_lru_store_bytes() Int {
     assert om2.len() == 5
     assert !om2.contains_key(50)
     assert is_sorted(om2.keys())
+
+    // OrderedMap[Float, Int] with NaN keys: Float.cmp defines a total order (NaN > all non-NaN,
+    // NaN == NaN), so inserting NaN MUST NOT overwrite existing finite keys!
+    let nan_val = 0.0 / 0.0
+    var omf = OrderedMap[Float, Int].new()
+    omf.set(1.0, 10)
+    omf.set(nan_val, 20)
+    omf.set(-5.0, 30)
+    assert omf.len() == 3
+    assert omf.get(1.0).unwrap_or(-1) == 10
+    assert omf.get(nan_val).unwrap_or(-1) == 20
+    assert omf.get(-5.0).unwrap_or(-1) == 30
+    omf.set(nan_val, 25)
+    assert omf.len() == 3
+    assert omf.get(1.0).unwrap_or(-1) == 10
+    assert omf.get(nan_val).unwrap_or(-1) == 25
+    assert omf.remove(nan_val).unwrap_or(-1) == 25
+    assert omf.len() == 2 && omf.get(1.0).unwrap_or(-1) == 10
+
+    var flts = [3.0, nan_val, -1.5, 0.0, nan_val, 2.5]
+    sort(flts)
+    assert is_sorted(flts)
+    assert flts[0] == -1.5 && flts[3] == 3.0 && float_is_nan(flts[4]) && float_is_nan(flts[5])
 
     // LruCache
     var lru = LruCache[Text, Int].new(2)
@@ -283,6 +352,14 @@ pub fn test_math_text_path_time() Int {
     assert approx_eq(sqrt_float(1000000.0), 1000.0, 0.000000001)
     assert floor_float(-2.3) == -3.0 && ceil_float(-2.3) == -2.0
     assert round_float(2.6) == 3.0 && round_float(-2.6) == -3.0
+    assert floor_float(1.0e20) == 1.0e20 && floor_float(-1.0e20) == -1.0e20
+    assert ceil_float(1.0e20) == 1.0e20 && ceil_float(-1.0e20) == -1.0e20
+    assert round_float(1.0e20) == 1.0e20 && round_float(-1.0e20) == -1.0e20
+    assert floor_float(4503599627370496.0) == 4503599627370496.0
+    assert round_float(4503599627370495.5) == 4503599627370496.0
+    assert round_float(0.49999999999999994) == 0.0
+    assert round_float(-0.49999999999999994) == 0.0
+    assert round_float(0.5) == 1.0 && round_float(-0.5) == -1.0
     assert approx_eq(mean_float([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
     assert approx_eq(variance_float([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
 

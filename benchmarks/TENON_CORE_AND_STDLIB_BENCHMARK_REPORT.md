@@ -29,7 +29,7 @@
 | `08_packet_codec` | 20M `@packed` + bitfield binary codec | 37.45 ms | 37.63 ms | 28.13 ms | **37.80 ms** | `1.01×` | `1.00×` | `1.34×` | 33.7 KB |
 | `09_mpmc_threads` | 4-thread parallel compute + MPMC channel | 66.66 ms | 66.73 ms | 92.36 ms | **65.90 ms** | `0.99×` | `0.99×` | `0.71×` | 51.8 KB |
 
-**Core Language Takeaway**: Across all 9 core language benchmarks, Tenon LLVM AOT (`-O3`) matches C (`-O3`) and Rust (`-O3`) within **`0.94×–1.08×`** (geometric mean **`1.00×` C**, **`1.01×` Rust**, and **`0.76×` Go** / ~1.32× faster than Go), while producing ~33–52 KB standalone native binaries with static formal verification.
+**Core Language Takeaway**: Across all 9 core language benchmarks, Tenon LLVM AOT (`-O3`) matches C (`-O3`) and Rust (`-O3`) within **`0.94×–1.08×`** (geometric mean **`1.00×` C**, **`1.01×` Rust**, and **`0.77×` Go** / ~1.30× faster than Go), while producing ~33–52 KB standalone native binaries with static formal verification.
 
 ---
 
