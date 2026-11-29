@@ -5056,8 +5056,9 @@ pub fn compound_bad() Int
             p1_1_rep.outcome_of("compound_bad")
         );
 
-        // P1-2: Scalar `match` is now faithfully lowered in Milestone 2 (x=0 -> 22, Refuted for `result == 11`),
-        // while non-scalar enum `match` and narrowing `as` cast MUST still return Unsupported in
+        // P1-2: Scalar `match` (Milestone 2) and exact narrow scalar integer casts (Milestone 3)
+        // are faithfully lowered (`(256 as UInt8) as Int` -> 0, Refuted for `result == 256`),
+        // while non-scalar enum `match` and unmodeled `UInt64` casts MUST still return Unsupported in
         // `verify_program_via_mir` and Err in `eval_mir_fn`, NEVER fabricate bogus values!
         let p1_2_src = r#"
 pub enum Color {
@@ -5083,10 +5084,16 @@ pub fn match_enum_outside_subset(c Color) Int
     }
 }
 
-pub fn narrowing_cast_outside_subset() Int
+pub fn narrowing_cast_refuted() Int
     ensures result == 256
 {
     (256 as UInt8) as Int
+}
+
+pub fn uint64_cast_outside_subset() Int
+    ensures result == 1
+{
+    (1 as UInt64) as Int
 }
 "#;
         let p1_2_prog = parse(p1_2_src).unwrap();
@@ -5109,9 +5116,17 @@ pub fn narrowing_cast_outside_subset() Int
             tenon_mir::eval_mir_fn(&p1_2_mir, "match_enum_outside_subset", &[tenon_mir::MirValue::Int(0)]).is_err(),
             "eval_mir_fn must reject unmodeled enum match"
         );
+        assert_eq!(
+            tenon_mir::eval_mir_fn(&p1_2_mir, "narrowing_cast_refuted", &[])
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            0,
+            "eval_mir_fn must evaluate (256 as UInt8) as Int to 0"
+        );
         assert!(
-            tenon_mir::eval_mir_fn(&p1_2_mir, "narrowing_cast_outside_subset", &[]).is_err(),
-            "eval_mir_fn must reject unmodeled cast instead of returning 256"
+            tenon_mir::eval_mir_fn(&p1_2_mir, "uint64_cast_outside_subset", &[]).is_err(),
+            "eval_mir_fn must reject unmodeled UInt64 cast"
         );
         let p1_2_rep = verify_program_via_mir(&p1_2_prog);
         assert!(
@@ -5125,9 +5140,14 @@ pub fn narrowing_cast_outside_subset() Int
             p1_2_rep.outcome_of("match_enum_outside_subset")
         );
         assert!(
-            matches!(p1_2_rep.outcome_of("narrowing_cast_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
-            "cast outside subset MUST be Unsupported, got {:?}",
-            p1_2_rep.outcome_of("narrowing_cast_outside_subset")
+            matches!(p1_2_rep.outcome_of("narrowing_cast_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "(256 as UInt8) as Int with false `result == 256` MUST be Refuted, got {:?}",
+            p1_2_rep.outcome_of("narrowing_cast_refuted")
+        );
+        assert!(
+            matches!(p1_2_rep.outcome_of("uint64_cast_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
+            "UInt64 cast outside subset MUST be Unsupported, got {:?}",
+            p1_2_rep.outcome_of("uint64_cast_outside_subset")
         );
 
         // P1-3: Signed 64-bit integer overflow consistency (`x + 1` at i64::MAX, `-x` at i64::MIN,
@@ -6173,7 +6193,8 @@ pub fn plain_helper(x Int) Int {
     x + 1
 }
 
-// P2-1a: Standalone loop spec wrapped inside `(...) as Int` MUST enter report as Unsupported, NOT None!
+// P2-1a: Standalone loop spec wrapped inside `(...) as Int` is now verified in Milestone 3 (Refuted!),
+// while wrapping inside an unsupported cast `(...) as UInt64` MUST enter report as Unsupported, NOT None!
 pub fn loop_spec_in_cast() Int {
     ({
         var i = 0
@@ -6185,6 +6206,19 @@ pub fn loop_spec_in_cast() Int {
         }
         i
     }) as Int
+}
+
+pub fn loop_spec_in_unsupported_cast() Int {
+    (({
+        var i = 0
+        while i < 5
+            invariant false
+            decreases 5 - i
+        {
+            i = i + 1
+        }
+        i
+    }) as UInt64) as Int
 }
 
 // P2-1b: Standalone loop spec wrapped inside Tuple / Call / Assert MUST enter report as Unsupported!
@@ -6452,9 +6486,15 @@ pub fn body_div_zero_after_loop_confirmed() Int
 
         assert_eq!(rep.outcome_of("plain_helper"), None);
 
-        // P2-1: All wrapped standalone loop specs MUST enter the report as Unsupported (never None)
+        // P2-1: `(...) as Int` now enters and verifies `invariant false` -> Refuted!
+        // All remaining unsupported wrappers MUST enter the report as Unsupported (never None).
+        assert!(
+            matches!(rep.outcome_of("loop_spec_in_cast"), Some(MirVerifyOutcome::Refuted { .. })),
+            "P2-1 Milestone 3: `loop_spec_in_cast` with `invariant false` should now be Refuted, got {:?}",
+            rep.outcome_of("loop_spec_in_cast")
+        );
         for fname in [
-            "loop_spec_in_cast",
+            "loop_spec_in_unsupported_cast",
             "loop_spec_in_tuple",
             "loop_spec_in_call",
             "loop_spec_in_assert",
@@ -6513,6 +6553,388 @@ pub fn body_div_zero_after_loop_confirmed() Int
             assert!(
                 matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Unknown(_))),
                 "cross-site / unreachable widened div-by-zero `{}` must stay Unknown (never blame earlier site), got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+    }
+
+    #[test]
+    fn mir_verify_milestone3_casts_records_and_pure_calls_suite() {
+        let src = r#"
+pub type Pos = Int where self > 0
+
+pub record Point {
+    x Int
+    y Int
+}
+
+pub record BytePair {
+    lo UInt8
+    hi UInt8
+}
+
+pub record BadInvRec {
+    x Int
+    invariant nonneg: x >= 0
+}
+
+// --- 1. Exact two's-complement scalar integer casts & narrow widths ---
+pub fn cast_u8_wrap_proved() Int
+    ensures result == 0
+{
+    (256 as UInt8) as Int
+}
+
+pub fn cast_neg1_u8_proved() Int
+    ensures result == 255
+{
+    (-1 as UInt8) as Int
+}
+
+pub fn cast_128_i8_proved() Int
+    ensures result == -128
+{
+    (128 as Int8) as Int
+}
+
+pub fn cast_u8_range_proved(x Int) Int
+    ensures result >= 0 && result <= 255
+{
+    (x as UInt8) as Int
+}
+
+pub fn cast_i16_range_proved(x Int) Int
+    ensures result >= -32768 && result <= 32767
+{
+    (x as Int16) as Int
+}
+
+pub fn narrow_u8_add_proved(a UInt8, b UInt8) Int
+    ensures result >= 0 && result <= 255
+{
+    (a + b) as Int
+}
+
+pub fn narrow_u8_inc_wraps_refuted(a UInt8) Int
+    ensures result > (a as Int)
+{
+    (a + (1 as UInt8)) as Int
+}
+
+pub fn narrow_i8_after_loop_refuted(a Int8) Int
+    ensures a + 1 == (a as Int) + 1
+{
+    var k = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        k = 1
+    }
+    a as Int
+}
+
+pub fn refined_alias_cast_unsupported(x Int) Int
+    ensures result > 0
+{
+    (x as Pos) as Int
+}
+
+// --- 2. Flat scalar records, value semantics, branch merges & loop mutation ---
+pub fn record_value_copy_proved(x Int, y Int) Int
+    requires x >= -1000 && x <= 1000 && y >= -1000 && y <= 1000
+    ensures result == x + 100 + y + 5
+{
+    let a = Point { x = x, y = y }
+    var b = a
+    b.x = 100
+    b.y += 5
+    a.x + b.x + b.y
+}
+
+pub fn record_swap_proved(p Point) Point
+    ensures result.x == p.y && result.y == p.x
+{
+    Point { x = p.y, y = p.x }
+}
+
+pub fn record_swap_bug_refuted(p Point) Point
+    ensures result.x == p.x
+{
+    Point { x = p.y, y = p.x }
+}
+
+pub fn record_branch_merge_proved(flag Bool) Int
+    ensures result == 10 || result == 20
+{
+    let p = if flag { Point { x = 4, y = 6 } } else { Point { x = 9, y = 11 } }
+    p.x + p.y
+}
+
+pub fn record_while_loop_proved(n Int) Int
+    requires n >= 0 && n <= 1000
+    ensures result == n + n
+{
+    var p = Point { x = 0, y = 0 }
+    while p.x < n
+        invariant p.x >= 0 && p.x <= n && p.y == p.x + p.x
+        decreases n - p.x
+    {
+        p.x += 1
+        p.y += 2
+    }
+    p.y
+}
+
+pub fn record_narrow_field_proved(x Int) Int
+    ensures result >= 0 && result <= 255
+{
+    let bp = BytePair { lo = x as UInt8, hi = 0 as UInt8 }
+    bp.lo as Int
+}
+
+pub fn record_with_invariant_unsupported(r BadInvRec) Int
+    ensures result >= 0
+{
+    r.x
+}
+
+// --- 3. Interprocedural pure fn calls with contract summaries & concrete confirmation ---
+pub pure fn double_nonneg(x Int) Int
+    requires x >= 0 && x <= 1000
+    ensures result == x + x
+{
+    x + x
+}
+
+pub pure fn shift_point(p Point, dx Int) Point
+    requires p.x >= -1000 && p.x <= 1000 && dx >= -1000 && dx <= 1000
+    ensures result.x == p.x + dx && result.y == p.y
+{
+    Point { x = p.x + dx, y = p.y }
+}
+
+pub pure fn need_pos(x Pos) Int
+    ensures result == x
+{
+    x
+}
+
+pub pure fn weak_five() Int
+    ensures result >= 0
+{
+    5
+}
+
+pub pure fn absurd_callee(x Int) Int
+    requires x > 0
+    ensures false
+{
+    0
+}
+
+pub fn impure_helper(x Int) Int {
+    x + 1
+}
+
+pub pure fn rec_self(n Int) Int
+    ensures result == 0
+{
+    if n <= 0 { 0 } else { rec_self(n - 1) }
+}
+
+pub pure fn mut_ping(n Int) Int
+    ensures result == 0
+{
+    if n <= 0 { 0 } else { mut_pong(n - 1) }
+}
+
+pub pure fn mut_pong(n Int) Int
+    ensures result == 0
+{
+    if n <= 0 { 0 } else { mut_ping(n - 1) }
+}
+
+pub fn caller_double_proved(a Int) Int
+    requires a >= 0 && a <= 500
+    ensures result == a + a + 1
+{
+    double_nonneg(a) + 1
+}
+
+pub fn caller_shift_record_proved(p Point) Int
+    requires p.x >= 0 && p.x <= 100 && p.y >= 0 && p.y <= 100
+    ensures result == p.x + 10 + p.y
+{
+    let q = shift_point(p, 10)
+    q.x + q.y
+}
+
+pub fn caller_violates_requires_refuted(a Int) Int
+    ensures result >= 0
+{
+    double_nonneg(a)
+}
+
+pub fn caller_violates_alias_param_refuted(a Int) Int
+    ensures result >= 0
+{
+    need_pos(a)
+}
+
+// Weak callee contract `result >= 0` cannot prove `result == 5`,
+// MUST return Unknown (NEVER spurious Refuted) because concrete execution returns 5!
+pub fn caller_weak_summary_stays_unknown() Int
+    ensures result == 5
+{
+    weak_five()
+}
+
+// Real bug after weak callee contract MUST be confirmed Refuted with concrete result=5!
+pub fn caller_weak_summary_real_bug_refuted() Int
+    ensures result == 99
+{
+    weak_five()
+}
+
+// Conservative extension: callee's `ensures false` MUST NOT vacuously prove callee's `requires x > 0`!
+pub fn caller_absurd_callee_still_refutes_precond() Int
+    ensures result == 0
+{
+    absurd_callee(-1)
+}
+
+pub fn caller_impure_unsupported(x Int) Int
+    ensures result == x + 1
+{
+    impure_helper(x)
+}
+"#;
+        let prog = parse(src).expect("parse Milestone 3 mir_verify suite");
+        let rep = verify_program_via_mir(&prog);
+
+        // 1. Casts & narrow ints
+        for fname in [
+            "cast_u8_wrap_proved",
+            "cast_neg1_u8_proved",
+            "cast_128_i8_proved",
+            "cast_u8_range_proved",
+            "cast_i16_range_proved",
+            "narrow_u8_add_proved",
+        ] {
+            assert_eq!(
+                rep.outcome_of(fname),
+                Some(&MirVerifyOutcome::Proved),
+                "`{}` must be Proved, got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+        match rep.outcome_of("narrow_u8_inc_wraps_refuted") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("a").map(|s| s.as_str()), Some("255"));
+            }
+            other => panic!("narrow_u8_inc_wraps_refuted must be Refuted at a=255, got {:?}", other),
+        }
+        match rep.outcome_of("narrow_i8_after_loop_refuted") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("a").map(|s| s.as_str()), Some("127"));
+            }
+            other => panic!("narrow_i8_after_loop_refuted must be Refuted at a=127, got {:?}", other),
+        }
+        assert!(
+            matches!(
+                rep.outcome_of("refined_alias_cast_unsupported"),
+                Some(MirVerifyOutcome::Unsupported(_))
+            ),
+            "refined alias cast must stay Unsupported, got {:?}",
+            rep.outcome_of("refined_alias_cast_unsupported")
+        );
+
+        // 2. Records
+        for fname in [
+            "record_value_copy_proved",
+            "record_swap_proved",
+            "record_branch_merge_proved",
+            "record_while_loop_proved",
+            "record_narrow_field_proved",
+        ] {
+            assert_eq!(
+                rep.outcome_of(fname),
+                Some(&MirVerifyOutcome::Proved),
+                "`{}` must be Proved, got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+        assert!(
+            matches!(
+                rep.outcome_of("record_swap_bug_refuted"),
+                Some(MirVerifyOutcome::Refuted { .. })
+            ),
+            "record_swap_bug_refuted must be Refuted, got {:?}",
+            rep.outcome_of("record_swap_bug_refuted")
+        );
+        assert!(
+            matches!(
+                rep.outcome_of("record_with_invariant_unsupported"),
+                Some(MirVerifyOutcome::Unsupported(_))
+            ),
+            "record with invariant must stay Unsupported, got {:?}",
+            rep.outcome_of("record_with_invariant_unsupported")
+        );
+
+        // 3. Interprocedural pure calls
+        for fname in [
+            "double_nonneg",
+            "shift_point",
+            "need_pos",
+            "weak_five",
+            "caller_double_proved",
+            "caller_shift_record_proved",
+        ] {
+            assert_eq!(
+                rep.outcome_of(fname),
+                Some(&MirVerifyOutcome::Proved),
+                "`{}` must be Proved, got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+        for fname in [
+            "caller_violates_requires_refuted",
+            "caller_violates_alias_param_refuted",
+            "caller_absurd_callee_still_refutes_precond",
+        ] {
+            assert!(
+                matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Refuted { .. })),
+                "`{}` must be Refuted, got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+        assert!(
+            matches!(
+                rep.outcome_of("caller_weak_summary_stays_unknown"),
+                Some(MirVerifyOutcome::Unknown(_))
+            ),
+            "weak callee contract on true caller ensures MUST be Unknown (never spurious Refuted), got {:?}",
+            rep.outcome_of("caller_weak_summary_stays_unknown")
+        );
+        match rep.outcome_of("caller_weak_summary_real_bug_refuted") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("result").map(|s| s.as_str()), Some("5"));
+            }
+            other => panic!(
+                "caller_weak_summary_real_bug_refuted must be Refuted with result=5, got {:?}",
+                other
+            ),
+        }
+        for fname in ["rec_self", "mut_ping", "mut_pong", "caller_impure_unsupported"] {
+            assert!(
+                matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Unsupported(_))),
+                "`{}` must stay Unsupported, got {:?}",
                 fname,
                 rep.outcome_of(fname)
             );

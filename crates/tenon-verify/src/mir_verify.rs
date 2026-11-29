@@ -1,4 +1,4 @@
-//! Parallel MIR-Based Control-Flow Verifier (Milestone 2).
+//! Parallel MIR-Based Control-Flow Verifier (Milestone 3).
 //!
 //! Consumes pure base MIR (`tenon_mir::lower_program_to_mir`) — with zero dependency on the
 //! legacy AST verifier — enforces a strict pre-lowering AST subset check, validates IR
@@ -6,18 +6,24 @@
 //! plus declaration-scoped parameter & return-type refinement aliases) over CFGs with
 //! MLIR-style block arguments, `if/else`, scalar `match` (literals, `|`, single `Ident`
 //! bindings, and fallthrough `guard`s), short-circuit `&&`/`||`/`=>`, local `var` mutations,
-//! compound assignments, early `return`, and structured non-nested `while` loops (including
+//! compound assignments, early `return`, structured non-nested `while` loops (including
 //! `continue` and `break`) with explicit `decreases` termination measures and inductive
-//! `invariant`s.
+//! `invariant`s, exact two's-complement scalar integer casts (`Int8`/`UInt8`/`Int16`/`UInt16`/
+//! `Int32`/`UInt32`/`Int`/`Int64`), flat scalar records (`RecordLit`, `FieldLoad`, value-semantic
+//! `FieldStore`, record parameters/returns/branch merges/loop modifications), and non-recursive
+//! `pure fn` interprocedural calls via modular contract summaries (`requires` checked at call site
+//! before assuming `ensures`, with concrete execution confirmation preventing spurious abstract
+//! counterexamples).
 //!
 //! **Unified Integer Semantics (Body, `requires`, `ensures`, `invariant`, `decreases`, and Refinement Predicates)**:
-//! Every `Int` (`Int64`) value and every `Int` arithmetic expression across ALL positions
-//! obeys identical 64-bit signed two's-complement semantics matching `eval_mir_fn`, Cranelift JIT,
-//! and LLVM AOT:
-//! - All `Int` parameters, havoc'd loop-modified `Int` locals, and literals are constrained to
-//!   `[i64::MIN, i64::MAX]`.
+//! Every scalar integer value and arithmetic expression across ALL positions obeys exact
+//! two's-complement semantics matching `eval_mir_fn`, Cranelift JIT, and LLVM AOT:
+//! - All integer parameters, havoc'd loop-modified locals, call results, and literals are
+//!   constrained to their exact width range (e.g. `[i64::MIN, i64::MAX]` for `Int`, `[0, 255]`
+//!   for `UInt8`, `[-128, 127]` for `Int8`, etc.).
 //! - `Add`, `Sub`, and unary `Neg` use exact 64-bit two's-complement wrapping in linear integer
-//!   arithmetic (QF_LIA), so `x + 1` means the exact same wrapping operation everywhere.
+//!   arithmetic (QF_LIA), plus exact narrow modular wrapping (`mod 2^W`) for narrow integer ops
+//!   and `CastInt`.
 //! - `Mul` must be proved overflow-free (`[i64::MIN, i64::MAX]`) under its exact guard condition;
 //!   if overflow is reachable or the solver returns `unknown`, verification fails closed (`Unknown`).
 //! - `Div` and `Mod` must prove BOTH `rhs != 0` AND `!(lhs == i64::MIN && rhs == -1)` under
@@ -29,21 +35,21 @@
 //!   can NEVER be captured by a function parameter that happens to share a constant's name.
 //! - Loop `invariant` and `decreases` clauses are resolved through the loop header's exact
 //!   `entry_var_map` (`source name -> LocalSlot`), never by raw source spelling.
-//! - Loop base-case invariants are verified BEFORE assuming `entry_rc => inv(iter_locals)`,
-//!   guaranteeing conservative extension and preventing vacuous proofs from `invariant false`.
+//! - Loop base-case invariants and call-site preconditions are verified BEFORE assuming loop
+//!   invariants or callee `ensures` (conservative extension).
 //!
 //! Outcomes are strictly Fail-Closed:
-//! - `Proved`: all safety obligations, loop induction/termination checks, and contract clauses proved `unsat` by Z3.
-//! - `Refuted`: Z3 found a concrete counterexample violating a contract, loop obligation, or division safety check.
-//! - `Unsupported(reason)`: function uses constructs outside Milestone 2's exact subset.
-//! - `Unknown(reason)`: Z3 returned `unknown` / timeout / overflow-unguarded `Mul`.
+//! - `Proved`: all safety obligations, call preconditions, loop induction/termination checks, and contract clauses proved `unsat` by Z3.
+//! - `Refuted`: Z3 found a concrete counterexample (confirmed on concrete execution whenever loop/call abstractions are present) violating a contract, call precondition, loop obligation, or division safety check.
+//! - `Unsupported(reason)`: function uses constructs outside Milestone 3's exact subset.
+//! - `Unknown(reason)`: Z3 returned `unknown` / timeout / overflow-unguarded `Mul` / unconfirmed abstract model.
 //! - `IrInvalid(errors)`: static MIR IR Verifier rejected the CFG.
 
 use crate::smt::{SmtOutcome, SmtSort, encode_smt_tdiv, encode_smt_tmod, smt_ident, solve_raw_smtlib};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tenon_mir::{
     BlockId, MirFunction, MirInst, MirLoopInfo, MirProgram, MirTerminator, MirType, MirVal,
-    eval::MirValue, lower_program_to_mir, verify::terminator_edges, verify_mir_fn,
+    eval::MirValue, eval_cast_int, lower_program_to_mir, verify::terminator_edges, verify_mir_fn,
 };
 use tenon_syntax::*;
 
@@ -83,20 +89,223 @@ impl MirVerifyReport {
     }
 }
 
-/// Resolved scalar base type and collected declaration-scoped refinement predicates (`self`-based).
-struct ResolvedScalarType {
-    smt_ty: &'static str,
-    sort: SmtSort,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarSpec {
+    Int { bits: u8, signed: bool },
+    Bool,
+}
+
+impl ScalarSpec {
+    fn smt_ty(self) -> &'static str {
+        match self {
+            ScalarSpec::Int { .. } => "Int",
+            ScalarSpec::Bool => "Bool",
+        }
+    }
+
+    fn smt_sort(self) -> SmtSort {
+        match self {
+            ScalarSpec::Int { .. } => SmtSort::Int,
+            ScalarSpec::Bool => SmtSort::Bool,
+        }
+    }
+
+    fn int_bounds_smt(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            ScalarSpec::Int { bits: 64, signed: true } => Some((I64_MIN_SMT, I64_MAX_SMT)),
+            ScalarSpec::Int { bits: 32, signed: true } => Some(("(- 2147483648)", "2147483647")),
+            ScalarSpec::Int { bits: 32, signed: false } => Some(("0", "4294967295")),
+            ScalarSpec::Int { bits: 16, signed: true } => Some(("(- 32768)", "32767")),
+            ScalarSpec::Int { bits: 16, signed: false } => Some(("0", "65535")),
+            ScalarSpec::Int { bits: 8, signed: true } => Some(("(- 128)", "127")),
+            ScalarSpec::Int { bits: 8, signed: false } => Some(("0", "255")),
+            _ => None,
+        }
+    }
+
+    fn int_spec(self) -> Option<(u8, bool)> {
+        match self {
+            ScalarSpec::Int { bits, signed } => Some((bits, signed)),
+            ScalarSpec::Bool => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MirValShape {
+    Scalar(ScalarSpec),
+    Record {
+        name: String,
+        fields: BTreeMap<String, ScalarSpec>,
+    },
+}
+
+impl MirValShape {
+    fn as_scalar(&self) -> Option<ScalarSpec> {
+        match self {
+            MirValShape::Scalar(s) => Some(*s),
+            MirValShape::Record { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SymVal {
+    Scalar(String),
+    Record {
+        name: String,
+        fields: BTreeMap<String, String>,
+    },
+}
+
+impl SymVal {
+    fn as_scalar(&self) -> Option<&str> {
+        match self {
+            SymVal::Scalar(s) => Some(s.as_str()),
+            SymVal::Record { .. } => None,
+        }
+    }
+}
+
+struct MirVerifyCtx<'a> {
+    decl_map: &'a BTreeMap<String, &'a FnDecl>,
+    mir_fn_map: &'a BTreeMap<String, &'a MirFunction>,
+    type_aliases: &'a BTreeMap<String, &'a TypeAliasDecl>,
+    global_consts: &'a BTreeMap<String, &'a ConstDecl>,
+    records: &'a BTreeMap<String, &'a RecordDecl>,
+    call_graph: &'a BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Resolved Milestone-3 type shape (scalar integer/bool or flat scalar record) and collected
+/// declaration-scoped refinement predicates (`self`-based).
+struct ResolvedMirType {
+    shape: MirValShape,
     predicates: Vec<Expr>,
 }
 
-/// Resolves `ty` through `type_aliases`, returning its base `Int`/`Int64`/`Bool` sort and all
-/// alias refinement predicates along the chain. Rejects narrower int widths (`Int8`, `UInt8`,
-/// `Int32`, etc.), floats, generic/const-parameterized aliases, and non-scalar types.
-fn resolve_milestone1_scalar_type(
+/// Resolves an unrefined scalar integer cast target (`Int8`/`UInt8`/`Byte`/`Int16`/`UInt16`/
+/// `Int32`/`UInt32`/`Int`/`Int64`/`ISize`). Rejects refined aliases, `UInt64`, `Bool`, floats,
+/// records, and parameterized types.
+fn resolve_unrefined_int_cast(
     ty: &TypeExpr,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
-) -> Result<ResolvedScalarType, String> {
+) -> Result<(u8, bool), String> {
+    let mut cur = ty;
+    let mut seen = BTreeSet::new();
+    for _ in 0..16 {
+        match cur {
+            TypeExpr::Named { name, args, .. } => {
+                if !args.is_empty() {
+                    return Err(format!(
+                        "parameterized cast target `{}` not supported in Milestone-3 MIR verifier",
+                        ty.display_name()
+                    ));
+                }
+                match name.as_str() {
+                    "Int" | "Int64" | "ISize" => return Ok((64, true)),
+                    "Int32" | "CInt" => return Ok((32, true)),
+                    "UInt32" | "CUInt" => return Ok((32, false)),
+                    "Int16" => return Ok((16, true)),
+                    "UInt16" => return Ok((16, false)),
+                    "Int8" => return Ok((8, true)),
+                    "UInt8" | "Byte" => return Ok((8, false)),
+                    other => {
+                        if !seen.insert(other.to_string()) {
+                            return Err(format!("cyclic type alias `{}`", other));
+                        }
+                        if let Some(ta) = type_aliases.get(other) {
+                            if !ta.type_params.is_empty() || ta.variadic_param.is_some() {
+                                return Err(format!(
+                                    "generic/const-parameterized cast target `{}` not supported in Milestone-3 MIR verifier",
+                                    other
+                                ));
+                            }
+                            if ta.predicate.is_some() {
+                                return Err(format!(
+                                    "refined alias cast target `{}` not supported in Milestone-3 MIR verifier",
+                                    other
+                                ));
+                            }
+                            cur = &ta.base;
+                        } else {
+                            return Err(format!(
+                                "cast target `{}` not supported in Milestone-3 MIR verifier",
+                                other
+                            ));
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(format!(
+                    "cast target `{}` not supported in Milestone-3 MIR verifier",
+                    other.display_name()
+                ));
+            }
+        }
+    }
+    Err(format!("type alias chain too deep for `{}`", ty.display_name()))
+}
+
+fn resolve_flat_scalar_record(
+    rdecl: &RecordDecl,
+    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+) -> Result<MirValShape, String> {
+    if !rdecl.type_params.is_empty() {
+        return Err(format!(
+            "generic record `{}` not supported in Milestone-3 MIR verifier",
+            rdecl.name
+        ));
+    }
+    if !rdecl.where_clauses.is_empty() || !rdecl.invariants.is_empty() {
+        return Err(format!(
+            "record `{}` with where-clauses or invariants not supported in Milestone-3 MIR verifier",
+            rdecl.name
+        ));
+    }
+    if rdecl.fields.is_empty() {
+        return Err(format!(
+            "empty record `{}` not supported in Milestone-3 MIR verifier",
+            rdecl.name
+        ));
+    }
+    let empty_records: BTreeMap<String, &RecordDecl> = BTreeMap::new();
+    let mut fields = BTreeMap::new();
+    for fl in &rdecl.fields {
+        if fl.predicate.is_some() {
+            return Err(format!(
+                "record `{}` field `{}` refinement predicate not supported in Milestone-3 MIR verifier",
+                rdecl.name, fl.name
+            ));
+        }
+        let resolved_f = resolve_milestone3_type(&fl.ty, type_aliases, &empty_records)?;
+        if !resolved_f.predicates.is_empty() {
+            return Err(format!(
+                "record `{}` field `{}` refined alias type not supported in Milestone-3 MIR verifier",
+                rdecl.name, fl.name
+            ));
+        }
+        let Some(spec) = resolved_f.shape.as_scalar() else {
+            return Err(format!(
+                "record `{}` field `{}` must be scalar in Milestone-3 MIR verifier",
+                rdecl.name, fl.name
+            ));
+        };
+        fields.insert(fl.name.clone(), spec);
+    }
+    Ok(MirValShape::Record {
+        name: rdecl.name.clone(),
+        fields,
+    })
+}
+
+/// Resolves `ty` through `type_aliases` and `records`, returning its Milestone-3 shape
+/// (scalar integer/bool or flat scalar record) and all alias refinement predicates along the chain.
+fn resolve_milestone3_type(
+    ty: &TypeExpr,
+    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    records: &BTreeMap<String, &RecordDecl>,
+) -> Result<ResolvedMirType, String> {
     let mut cur = ty;
     let mut predicates = Vec::new();
     let mut seen = BTreeSet::new();
@@ -105,22 +314,56 @@ fn resolve_milestone1_scalar_type(
             TypeExpr::Named { name, args, .. } => {
                 if !args.is_empty() {
                     return Err(format!(
-                        "parameterized/const-generic type `{}` not supported in Milestone-1 MIR verifier",
+                        "parameterized/const-generic type `{}` not supported in Milestone-3 MIR verifier",
                         ty.display_name()
                     ));
                 }
                 match name.as_str() {
-                    "Int" | "Int64" => {
-                        return Ok(ResolvedScalarType {
-                            smt_ty: "Int",
-                            sort: SmtSort::Int,
+                    "Int" | "Int64" | "ISize" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 64, signed: true }),
+                            predicates,
+                        });
+                    }
+                    "Int32" | "CInt" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 32, signed: true }),
+                            predicates,
+                        });
+                    }
+                    "UInt32" | "CUInt" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 32, signed: false }),
+                            predicates,
+                        });
+                    }
+                    "Int16" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 16, signed: true }),
+                            predicates,
+                        });
+                    }
+                    "UInt16" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 16, signed: false }),
+                            predicates,
+                        });
+                    }
+                    "Int8" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 8, signed: true }),
+                            predicates,
+                        });
+                    }
+                    "UInt8" | "Byte" => {
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Int { bits: 8, signed: false }),
                             predicates,
                         });
                     }
                     "Bool" => {
-                        return Ok(ResolvedScalarType {
-                            smt_ty: "Bool",
-                            sort: SmtSort::Bool,
+                        return Ok(ResolvedMirType {
+                            shape: MirValShape::Scalar(ScalarSpec::Bool),
                             predicates,
                         });
                     }
@@ -131,7 +374,7 @@ fn resolve_milestone1_scalar_type(
                         if let Some(ta) = type_aliases.get(other) {
                             if !ta.type_params.is_empty() || ta.variadic_param.is_some() {
                                 return Err(format!(
-                                    "generic/const-parameterized type alias `{}` not supported in Milestone-1 MIR verifier",
+                                    "generic/const-parameterized type alias `{}` not supported in Milestone-3 MIR verifier",
                                     other
                                 ));
                             }
@@ -139,9 +382,12 @@ fn resolve_milestone1_scalar_type(
                                 predicates.push(pred.clone());
                             }
                             cur = &ta.base;
+                        } else if let Some(rdecl) = records.get(other).copied() {
+                            let shape = resolve_flat_scalar_record(rdecl, type_aliases)?;
+                            return Ok(ResolvedMirType { shape, predicates });
                         } else {
                             return Err(format!(
-                                "type `{}` is outside Milestone-1 Int/Int64/Bool subset",
+                                "type `{}` is outside Milestone-3 scalar/flat-record subset",
                                 other
                             ));
                         }
@@ -150,7 +396,7 @@ fn resolve_milestone1_scalar_type(
             }
             other => {
                 return Err(format!(
-                    "type `{}` is outside Milestone-1 Int/Int64/Bool subset",
+                    "type `{}` is outside Milestone-3 scalar/flat-record subset",
                     other.display_name()
                 ));
             }
@@ -162,135 +408,289 @@ fn resolve_milestone1_scalar_type(
 fn has_return_refinement(
     fdecl: &FnDecl,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    records: &BTreeMap<String, &RecordDecl>,
 ) -> bool {
     let Some(rt) = &fdecl.ret_ty else {
         return false;
     };
-    if let Ok(resolved) = resolve_milestone1_scalar_type(rt, type_aliases) {
+    if let Ok(resolved) = resolve_milestone3_type(rt, type_aliases, records) {
         return !resolved.predicates.is_empty();
     }
     false
 }
 
+fn collect_direct_calls_in_block(blk: &Block, out: &mut BTreeSet<String>) {
+    for st in &blk.stmts {
+        match st {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Expr { expr: value, .. }
+            | Stmt::Assert { cond: value, .. } => collect_direct_calls_in_expr(value, out),
+            Stmt::Assign { target, value, .. } => {
+                collect_direct_calls_in_expr(target, out);
+                collect_direct_calls_in_expr(value, out);
+            }
+            Stmt::Return { value: Some(v), .. } => collect_direct_calls_in_expr(v, out),
+            Stmt::While { cond, body, .. } => {
+                collect_direct_calls_in_expr(cond, out);
+                collect_direct_calls_in_block(body, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_direct_calls_in_expr(iter, out);
+                collect_direct_calls_in_block(body, out);
+            }
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_direct_calls_in_block(body, out);
+            }
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_direct_calls_in_expr(t, out);
+    }
+}
+
+fn collect_direct_calls_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Ident(name) = &callee.kind {
+                out.insert(name.clone());
+            } else {
+                collect_direct_calls_in_expr(callee, out);
+            }
+            for a in args {
+                collect_direct_calls_in_expr(&a.value, out);
+            }
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
+            collect_direct_calls_in_expr(left, out);
+            collect_direct_calls_in_expr(right, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::Old(e)
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Lambda { body: e, .. } => collect_direct_calls_in_expr(e, out),
+        ExprKind::Index { target, index } => {
+            collect_direct_calls_in_expr(target, out);
+            collect_direct_calls_in_expr(index, out);
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_direct_calls_in_expr(v, out);
+            }
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) | ExprKind::MacroCall { args: es, .. } => {
+            for e in es {
+                collect_direct_calls_in_expr(e, out);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch }
+        | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
+            collect_direct_calls_in_expr(cond, out);
+            collect_direct_calls_in_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_direct_calls_in_expr(eb, out);
+            }
+        }
+        ExprKind::ComptimeFor { iter, body, .. } => {
+            collect_direct_calls_in_expr(iter, out);
+            collect_direct_calls_in_block(body, out);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_direct_calls_in_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_direct_calls_in_expr(g, out);
+                }
+                collect_direct_calls_in_expr(&a.body, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_direct_calls_in_block(b, out);
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            if let Some(g) = guard {
+                collect_direct_calls_in_expr(g, out);
+            }
+            collect_direct_calls_in_expr(body, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_direct_calls_in_expr(lo, out);
+            collect_direct_calls_in_expr(hi, out);
+            collect_direct_calls_in_expr(body, out);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Ident(_)
+        | ExprKind::TypeImplements { .. }
+        | ExprKind::UnitValue { .. } => {}
+    }
+}
+
+fn can_reach_in_call_graph(
+    graph: &BTreeMap<String, BTreeSet<String>>,
+    start: &str,
+    target: &str,
+) -> bool {
+    if start == target {
+        return true;
+    }
+    let mut visited = BTreeSet::new();
+    let mut q = VecDeque::new();
+    visited.insert(start);
+    q.push_back(start);
+    while let Some(u) = q.pop_front() {
+        if let Some(nexts) = graph.get(u) {
+            for v in nexts {
+                if v == target {
+                    return true;
+                }
+                if visited.insert(v.as_str()) {
+                    q.push_back(v.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Pre-lowering AST guard ensuring no semantic information can be lost during MIR lowering.
-fn check_ast_milestone2_subset(
+fn check_ast_milestone3_subset(
     fdecl: &FnDecl,
-    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    ctx: &MirVerifyCtx<'_>,
 ) -> Result<(), String> {
     if !fdecl.type_params.is_empty() {
         return Err(format!(
-            "generic function `{}` not supported in Milestone-2 MIR verifier",
+            "generic function `{}` not supported in Milestone-3 MIR verifier",
             fdecl.name
         ));
     }
     for p in &fdecl.params {
         if p.is_inout {
             return Err(format!(
-                "`inout` parameter `{}` not supported in Milestone-2 MIR verifier",
+                "`inout` parameter `{}` not supported in Milestone-3 MIR verifier",
                 p.name
             ));
         }
-        let _ = resolve_milestone1_scalar_type(&p.ty, type_aliases)?;
+        let _ = resolve_milestone3_type(&p.ty, ctx.type_aliases, ctx.records)?;
     }
     let Some(ret_ty) = &fdecl.ret_ty else {
-        return Err("unit-returning function not supported in Milestone-2 MIR verifier".into());
+        return Err("unit-returning function not supported in Milestone-3 MIR verifier".into());
     };
-    let _ = resolve_milestone1_scalar_type(ret_ty, type_aliases)?;
-    check_block_milestone2_subset(&fdecl.body, type_aliases, false)
+    let _ = resolve_milestone3_type(ret_ty, ctx.type_aliases, ctx.records)?;
+    check_block_milestone3_subset(&fdecl.body, &fdecl.name, ctx, false, false)
 }
 
-fn check_block_milestone2_subset(
+fn check_block_milestone3_subset(
     blk: &Block,
-    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    cur_fn_name: &str,
+    ctx: &MirVerifyCtx<'_>,
     in_loop: bool,
+    in_loop_cond: bool,
 ) -> Result<(), String> {
     for st in &blk.stmts {
         match st {
             Stmt::Let { ty, value, .. } => {
                 if let Some(t) = ty {
-                    let resolved = resolve_milestone1_scalar_type(t, type_aliases)?;
+                    let resolved = resolve_milestone3_type(t, ctx.type_aliases, ctx.records)?;
                     if !resolved.predicates.is_empty() {
                         return Err(format!(
-                            "refined local type annotation `{}` not yet checked in Milestone-2 MIR verifier",
+                            "refined local type annotation `{}` not yet checked in Milestone-3 MIR verifier",
                             t.display_name()
                         ));
                     }
                 }
-                check_expr_milestone2_subset(value, type_aliases, in_loop)?;
+                check_expr_milestone3_subset(value, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             }
             Stmt::Assign { target, op, value, .. } => {
-                if !matches!(&target.kind, ExprKind::Ident(_)) {
-                    return Err("non-local assignment target not supported in Milestone-2 MIR verifier".into());
+                let target_ok = match &target.kind {
+                    ExprKind::Ident(_) => true,
+                    ExprKind::Field { target: obj, .. } => matches!(&obj.kind, ExprKind::Ident(_)),
+                    _ => false,
+                };
+                if !target_ok {
+                    return Err("assignment target outside local / flat record field not supported in Milestone-3 MIR verifier".into());
                 }
                 if !matches!(
                     op,
                     AssignOp::Set | AssignOp::AddSet | AssignOp::SubSet | AssignOp::MulSet | AssignOp::DivSet
                 ) {
                     return Err(format!(
-                        "assignment op `{:?}` not supported in Milestone-2 MIR verifier",
+                        "assignment op `{:?}` not supported in Milestone-3 MIR verifier",
                         op
                     ));
                 }
-                check_expr_milestone2_subset(value, type_aliases, in_loop)?;
+                check_expr_milestone3_subset(value, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             }
             Stmt::Return { value, .. } => {
                 let Some(v) = value else {
-                    return Err("bare `return` without value not supported in Milestone-2 MIR verifier".into());
+                    return Err("bare `return` without value not supported in Milestone-3 MIR verifier".into());
                 };
-                check_expr_milestone2_subset(v, type_aliases, in_loop)?;
+                check_expr_milestone3_subset(v, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             }
             Stmt::Expr { expr, .. } => {
-                check_expr_milestone2_subset(expr, type_aliases, in_loop)?;
+                check_expr_milestone3_subset(expr, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             }
             Stmt::While { cond, decreases, body, .. } => {
-                if in_loop {
-                    return Err("nested `while` loop not supported in Milestone-2 MIR verifier".into());
+                if in_loop || in_loop_cond {
+                    return Err("nested `while` loop not supported in Milestone-3 MIR verifier".into());
                 }
                 if decreases.is_none() {
-                    return Err("`while` loop without explicit `decreases` clause not supported in Milestone-2 MIR verifier".into());
+                    return Err("`while` loop without explicit `decreases` clause not supported in Milestone-3 MIR verifier".into());
                 }
-                check_expr_milestone2_subset(cond, type_aliases, false)?;
-                check_block_milestone2_subset(body, type_aliases, true)?;
+                check_expr_milestone3_subset(cond, cur_fn_name, ctx, false, true)?;
+                check_block_milestone3_subset(body, cur_fn_name, ctx, true, false)?;
             }
             Stmt::Continue { .. } => {
                 if !in_loop {
-                    return Err("`continue` outside loop not supported in Milestone-2 MIR verifier".into());
+                    return Err("`continue` outside loop not supported in Milestone-3 MIR verifier".into());
                 }
             }
             Stmt::Break { .. } => {
                 if !in_loop {
-                    return Err("`break` outside loop not supported in Milestone-2 MIR verifier".into());
+                    return Err("`break` outside loop not supported in Milestone-3 MIR verifier".into());
                 }
             }
             other => {
                 return Err(format!(
-                    "statement `{:?}` not supported in Milestone-2 MIR verifier",
+                    "statement `{:?}` not supported in Milestone-3 MIR verifier",
                     std::mem::discriminant(other)
                 ));
             }
         }
     }
     if let Some(t) = &blk.tail {
-        check_expr_milestone2_subset(t, type_aliases, in_loop)?;
+        check_expr_milestone3_subset(t, cur_fn_name, ctx, in_loop, in_loop_cond)?;
     }
     Ok(())
 }
 
-fn check_expr_milestone2_subset(
+fn check_expr_milestone3_subset(
     expr: &Expr,
-    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    cur_fn_name: &str,
+    ctx: &MirVerifyCtx<'_>,
     in_loop: bool,
+    in_loop_cond: bool,
 ) -> Result<(), String> {
     match &expr.kind {
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => Ok(()),
         ExprKind::Unary { op, expr: inner } => {
             if !matches!(op, UnOp::Neg | UnOp::Not) {
                 return Err(format!(
-                    "unary op `{:?}` not supported in Milestone-2 MIR verifier",
+                    "unary op `{:?}` not supported in Milestone-3 MIR verifier",
                     op
                 ));
             }
-            check_expr_milestone2_subset(inner, type_aliases, in_loop)
+            check_expr_milestone3_subset(inner, cur_fn_name, ctx, in_loop, in_loop_cond)
         }
         ExprKind::Binary { op, left, right } => {
             if !matches!(
@@ -311,30 +711,32 @@ fn check_expr_milestone2_subset(
                     | BinOp::Implies
             ) {
                 return Err(format!(
-                    "binary op `{:?}` not supported in Milestone-2 MIR verifier",
+                    "binary op `{:?}` not supported in Milestone-3 MIR verifier",
                     op
                 ));
             }
-            check_expr_milestone2_subset(left, type_aliases, in_loop)?;
-            check_expr_milestone2_subset(right, type_aliases, in_loop)
+            check_expr_milestone3_subset(left, cur_fn_name, ctx, in_loop, in_loop_cond)?;
+            check_expr_milestone3_subset(right, cur_fn_name, ctx, in_loop, in_loop_cond)
         }
         ExprKind::If { cond, then_block, else_branch } => {
-            check_expr_milestone2_subset(cond, type_aliases, in_loop)?;
-            check_block_milestone2_subset(then_block, type_aliases, in_loop)?;
+            check_expr_milestone3_subset(cond, cur_fn_name, ctx, in_loop, in_loop_cond)?;
+            check_block_milestone3_subset(then_block, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             if let Some(eb) = else_branch {
-                check_expr_milestone2_subset(eb, type_aliases, in_loop)?;
+                check_expr_milestone3_subset(eb, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             }
             Ok(())
         }
-        ExprKind::Block(b) => check_block_milestone2_subset(b, type_aliases, in_loop),
+        ExprKind::Block(b) => {
+            check_block_milestone3_subset(b, cur_fn_name, ctx, in_loop, in_loop_cond)
+        }
         ExprKind::Match { scrutinee, arms } => {
             if arms.is_empty() {
-                return Err("empty `match` expression not supported in Milestone-2 MIR verifier".into());
+                return Err("empty `match` expression not supported in Milestone-3 MIR verifier".into());
             }
-            check_expr_milestone2_subset(scrutinee, type_aliases, in_loop)?;
+            check_expr_milestone3_subset(scrutinee, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             for arm in arms {
                 if arm.patterns.is_empty() {
-                    return Err("empty `match` arm pattern list not supported in Milestone-2 MIR verifier".into());
+                    return Err("empty `match` arm pattern list not supported in Milestone-3 MIR verifier".into());
                 }
                 if arm.patterns.len() == 1 {
                     if !matches!(
@@ -344,33 +746,128 @@ fn check_expr_milestone2_subset(
                             | Pattern::Bool(_, _)
                             | Pattern::Ident(_, _)
                     ) {
-                        return Err("non-scalar `match` pattern not supported in Milestone-2 MIR verifier".into());
+                        return Err("non-scalar `match` pattern not supported in Milestone-3 MIR verifier".into());
                     }
                 } else {
                     for p in &arm.patterns {
                         if !matches!(p, Pattern::Wildcard(_) | Pattern::Int(_, _) | Pattern::Bool(_, _)) {
-                            return Err("multi-pattern with binding or non-scalar pattern not supported in Milestone-2 MIR verifier".into());
+                            return Err("multi-pattern with binding or non-scalar pattern not supported in Milestone-3 MIR verifier".into());
                         }
                     }
                 }
                 if let Some(g) = &arm.guard {
-                    check_expr_milestone2_subset(g, type_aliases, in_loop)?;
+                    check_expr_milestone3_subset(g, cur_fn_name, ctx, in_loop, in_loop_cond)?;
                 }
-                check_expr_milestone2_subset(&arm.body, type_aliases, in_loop)?;
+                check_expr_milestone3_subset(&arm.body, cur_fn_name, ctx, in_loop, in_loop_cond)?;
             }
             Ok(())
         }
-        ExprKind::Cast { ty, .. } | ExprKind::TryCast { ty, .. } => Err(format!(
-            "cast to `{}` not supported in Milestone-2 MIR verifier",
+        ExprKind::Cast { expr: inner, ty } => {
+            let _ = resolve_unrefined_int_cast(ty, ctx.type_aliases)?;
+            check_expr_milestone3_subset(inner, cur_fn_name, ctx, in_loop, in_loop_cond)
+        }
+        ExprKind::TryCast { ty, .. } => Err(format!(
+            "try-cast to `{}` not supported in Milestone-3 MIR verifier",
             ty.display_name()
         )),
-        ExprKind::Call { .. } => {
-            Err("function call not supported in Milestone-2 MIR verifier".into())
+        ExprKind::RecordLit { name, fields, .. } => {
+            let Some(rdecl) = ctx.records.get(name).copied() else {
+                return Err(format!(
+                    "unknown record `{}` not supported in Milestone-3 MIR verifier",
+                    name
+                ));
+            };
+            let MirValShape::Record { fields: expected_fields, .. } =
+                resolve_flat_scalar_record(rdecl, ctx.type_aliases)?
+            else {
+                return Err(format!("record `{}` is not a flat scalar record", name));
+            };
+            if fields.len() != expected_fields.len() {
+                return Err(format!(
+                    "record literal `{}` must explicitly supply all {} field(s) in Milestone-3 MIR verifier",
+                    name,
+                    expected_fields.len()
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for (fnm, fex) in fields {
+                if !expected_fields.contains_key(fnm) || !seen.insert(fnm.as_str()) {
+                    return Err(format!(
+                        "record literal `{}` has unknown or duplicate field `{}`",
+                        name, fnm
+                    ));
+                }
+                check_expr_milestone3_subset(fex, cur_fn_name, ctx, in_loop, in_loop_cond)?;
+            }
+            Ok(())
+        }
+        ExprKind::Field { target, .. } => {
+            check_expr_milestone3_subset(target, cur_fn_name, ctx, in_loop, in_loop_cond)
+        }
+        ExprKind::Call { callee, args } => {
+            if in_loop_cond {
+                return Err("function call inside `while` condition not supported in Milestone-3 MIR verifier".into());
+            }
+            let ExprKind::Ident(cname) = &callee.kind else {
+                return Err("method or indirect call not supported in Milestone-3 MIR verifier".into());
+            };
+            let Some(callee_decl) = ctx.decl_map.get(cname).copied() else {
+                return Err(format!(
+                    "call to external/builtin function `{}` not supported in Milestone-3 MIR verifier",
+                    cname
+                ));
+            };
+            if !callee_decl.is_pure {
+                return Err(format!(
+                    "call to non-pure function `{}` not supported in Milestone-3 MIR verifier",
+                    cname
+                ));
+            }
+            if !callee_decl.type_params.is_empty() || callee_decl.is_ghost {
+                return Err(format!(
+                    "call to generic/ghost function `{}` not supported in Milestone-3 MIR verifier",
+                    cname
+                ));
+            }
+            if callee_decl.params.len() != args.len() {
+                return Err(format!(
+                    "call to `{}` arity mismatch ({} vs {})",
+                    cname,
+                    args.len(),
+                    callee_decl.params.len()
+                ));
+            }
+            if can_reach_in_call_graph(ctx.call_graph, cname, cur_fn_name) {
+                return Err(format!(
+                    "recursive call cycle involving `{}` and `{}` not supported in Milestone-3 MIR verifier",
+                    cur_fn_name, cname
+                ));
+            }
+            for p in &callee_decl.params {
+                if p.is_inout {
+                    return Err(format!(
+                        "call to `{}` with `inout` parameter `{}` not supported in Milestone-3 MIR verifier",
+                        cname, p.name
+                    ));
+                }
+                let _ = resolve_milestone3_type(&p.ty, ctx.type_aliases, ctx.records)?;
+            }
+            let Some(crt) = &callee_decl.ret_ty else {
+                return Err(format!(
+                    "call to unit-returning function `{}` not supported in Milestone-3 MIR verifier",
+                    cname
+                ));
+            };
+            let _ = resolve_milestone3_type(crt, ctx.type_aliases, ctx.records)?;
+            for a in args {
+                check_expr_milestone3_subset(&a.value, cur_fn_name, ctx, in_loop, in_loop_cond)?;
+            }
+            Ok(())
         }
         ExprKind::Float(_) => {
-            Err("floating-point expression not supported in Milestone-2 MIR verifier".into())
+            Err("floating-point expression not supported in Milestone-3 MIR verifier".into())
         }
-        _ => Err("expression outside Milestone-2 Int/Bool control-flow subset".into()),
+        _ => Err("expression outside Milestone-3 control-flow/cast/record/pure-call subset".into()),
     }
 }
 
@@ -467,10 +964,15 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
     let mut decl_map: BTreeMap<String, &FnDecl> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, &TypeAliasDecl> = BTreeMap::new();
     let mut global_consts: BTreeMap<String, &ConstDecl> = BTreeMap::new();
+    let mut records: BTreeMap<String, &RecordDecl> = BTreeMap::new();
+    let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for item in &program.items {
         match item {
             Item::Fn(f) => {
                 decl_map.insert(f.name.clone(), f);
+                let mut callees = BTreeSet::new();
+                collect_direct_calls_in_block(&f.body, &mut callees);
+                call_graph.insert(f.name.clone(), callees);
             }
             Item::TypeAlias(ta) => {
                 type_aliases.insert(ta.name.clone(), ta);
@@ -478,16 +980,31 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
             Item::Const(c) => {
                 global_consts.insert(c.name.clone(), c);
             }
+            Item::Record(r) => {
+                records.insert(r.name.clone(), r);
+            }
             _ => {}
         }
     }
+    let mut mir_fn_map: BTreeMap<String, &MirFunction> = BTreeMap::new();
+    for mf in &mir.functions {
+        mir_fn_map.insert(mf.name.clone(), mf);
+    }
+    let ctx = MirVerifyCtx {
+        decl_map: &decl_map,
+        mir_fn_map: &mir_fn_map,
+        type_aliases: &type_aliases,
+        global_consts: &global_consts,
+        records: &records,
+        call_graph: &call_graph,
+    };
     let mut results = Vec::new();
     for mf in &mir.functions {
         let Some(fdecl) = decl_map.get(&mf.name).copied() else {
             continue;
         };
         if fdecl.ensures.is_empty()
-            && !has_return_refinement(fdecl, &type_aliases)
+            && !has_return_refinement(fdecl, &type_aliases, &records)
             && !block_has_loop_spec(&fdecl.body)
             && !fdecl.requires.iter().any(expr_has_loop_spec)
             && !fdecl
@@ -497,7 +1014,7 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
         {
             continue;
         }
-        let outcome = verify_single_fn_via_mir(fdecl, mf, &type_aliases, &global_consts);
+        let outcome = verify_single_fn_via_mir(fdecl, mf, &ctx);
         results.push(MirFnVerifyResult {
             fn_name: mf.name.clone(),
             outcome,
@@ -506,15 +1023,174 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
     MirVerifyReport { results }
 }
 
-fn mir_ty_to_smt_sort(ty: MirType) -> Result<(&'static str, SmtSort), String> {
+fn mir_ty_to_scalar_spec(ty: MirType) -> Result<ScalarSpec, String> {
     match ty {
-        MirType::Int => Ok(("Int", SmtSort::Int)),
-        MirType::Bool => Ok(("Bool", SmtSort::Bool)),
+        MirType::Int => Ok(ScalarSpec::Int { bits: 64, signed: true }),
+        MirType::Bool => Ok(ScalarSpec::Bool),
         other => Err(format!(
-            "MIR type `{:?}` is outside Milestone-1 Int/Bool control-flow subset",
+            "MIR type `{:?}` is outside Milestone-3 scalar subset",
             other
         )),
     }
+}
+
+fn encode_cast_int_smt(ov: &str, bits: u8, signed: bool) -> Result<String, String> {
+    match (bits, signed) {
+        (64, true) => Ok(ov.to_string()),
+        (8, false) => Ok(format!("(mod {} 256)", ov)),
+        (16, false) => Ok(format!("(mod {} 65536)", ov)),
+        (32, false) => Ok(format!("(mod {} 4294967296)", ov)),
+        (8, true) => Ok(format!(
+            "(let ((__cm (mod {} 256))) (ite (>= __cm 128) (- __cm 256) __cm))",
+            ov
+        )),
+        (16, true) => Ok(format!(
+            "(let ((__cm (mod {} 65536))) (ite (>= __cm 32768) (- __cm 65536) __cm))",
+            ov
+        )),
+        (32, true) => Ok(format!(
+            "(let ((__cm (mod {} 4294967296))) (ite (>= __cm 2147483648) (- __cm 4294967296) __cm))",
+            ov
+        )),
+        _ => Err(format!(
+            "unsupported CastInt({}, signed={}) in Milestone-3 MIR verifier",
+            bits, signed
+        )),
+    }
+}
+
+/// Declares fresh SMT constant(s) for `shape` with prefix `sym_prefix`, asserting exact integer
+/// range bounds and registering every scalar variable in `model_vars`.
+fn declare_shape_symbols(
+    sym_prefix: &str,
+    shape: &MirValShape,
+    decls: &mut Vec<String>,
+    assertions: &mut Vec<String>,
+    model_vars: &mut BTreeMap<String, SmtSort>,
+    assert_bounds: bool,
+) -> SymVal {
+    match shape {
+        MirValShape::Scalar(spec) => {
+            let sym = sym_prefix.to_string();
+            decls.push(format!("(declare-const {} {})", sym, spec.smt_ty()));
+            if assert_bounds {
+                if let Some((lo, hi)) = spec.int_bounds_smt() {
+                    assertions.push(format!(
+                        "(assert (and (>= {} {}) (<= {} {})))",
+                        sym, lo, sym, hi
+                    ));
+                }
+            }
+            model_vars.insert(sym.clone(), spec.smt_sort());
+            SymVal::Scalar(sym)
+        }
+        MirValShape::Record { name, fields } => {
+            let mut fsyms = BTreeMap::new();
+            for (fname, &spec) in fields {
+                let fsym = format!("{}__fld__{}", sym_prefix, smt_ident(fname));
+                decls.push(format!("(declare-const {} {})", fsym, spec.smt_ty()));
+                if assert_bounds {
+                    if let Some((lo, hi)) = spec.int_bounds_smt() {
+                        assertions.push(format!(
+                            "(assert (and (>= {} {}) (<= {} {})))",
+                            fsym, lo, fsym, hi
+                        ));
+                    }
+                }
+                model_vars.insert(fsym.clone(), spec.smt_sort());
+                fsyms.insert(fname.clone(), fsym);
+            }
+            SymVal::Record {
+                name: name.clone(),
+                fields: fsyms,
+            }
+        }
+    }
+}
+
+/// Merges a slice of `(edge_cond, SymVal)` pairs under `rc_sym` for a given `MirValShape`.
+/// Reuses identical SMT terms directly and declares per-field scalar merges for differing records.
+#[allow(clippy::too_many_arguments)]
+fn merge_sym_vals(
+    sym_prefix: &str,
+    rc_sym: &str,
+    shape: &MirValShape,
+    edges: &[(&str, &SymVal)],
+    decls: &mut Vec<String>,
+    assertions: &mut Vec<String>,
+) -> Result<SymVal, String> {
+    if edges.is_empty() {
+        return Err("cannot merge empty edge list".into());
+    }
+    let first = edges[0].1;
+    if edges.iter().all(|(_, v)| *v == first) {
+        return Ok(first.clone());
+    }
+    match shape {
+        MirValShape::Scalar(spec) => {
+            let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(edges.len());
+            for &(ec, sv) in edges {
+                let Some(s) = sv.as_scalar() else {
+                    return Err("incompatible record/scalar merge".into());
+                };
+                pairs.push((ec, s));
+            }
+            let msym = sym_prefix.to_string();
+            decls.push(format!("(declare-const {} {})", msym, spec.smt_ty()));
+            let merged = build_ite_chain(&pairs);
+            assertions.push(assert_under_cond(rc_sym, &format!("(= {} {})", msym, merged)));
+            Ok(SymVal::Scalar(msym))
+        }
+        MirValShape::Record { name, fields } => {
+            let mut merged_fields = BTreeMap::new();
+            for (fname, &spec) in fields {
+                let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(edges.len());
+                for &(ec, sv) in edges {
+                    let SymVal::Record { name: rname, fields: rfs } = sv else {
+                        return Err(format!("expected record `{}` in CFG merge", name));
+                    };
+                    if rname != name {
+                        return Err(format!("mismatched record types `{}` vs `{}` in CFG merge", name, rname));
+                    }
+                    let Some(fval) = rfs.get(fname) else {
+                        return Err(format!("missing field `{}` on record `{}` in CFG merge", fname, name));
+                    };
+                    pairs.push((ec, fval.as_str()));
+                }
+                let first_f = pairs[0].1;
+                if pairs.iter().all(|&(_, fv)| fv == first_f) {
+                    merged_fields.insert(fname.clone(), first_f.to_string());
+                } else {
+                    let fsym = format!("{}__fld__{}", sym_prefix, smt_ident(fname));
+                    decls.push(format!("(declare-const {} {})", fsym, spec.smt_ty()));
+                    let merged = build_ite_chain(&pairs);
+                    assertions.push(assert_under_cond(rc_sym, &format!("(= {} {})", fsym, merged)));
+                    merged_fields.insert(fname.clone(), fsym);
+                }
+            }
+            Ok(SymVal::Record {
+                name: name.clone(),
+                fields: merged_fields,
+            })
+        }
+    }
+}
+
+fn unify_mir_val_shapes(shapes: &[&MirValShape]) -> Result<MirValShape, String> {
+    let Some(first) = shapes.first() else {
+        return Err("empty shape list in CFG merge".into());
+    };
+    if shapes.iter().all(|s| *s == *first) {
+        return Ok((*first).clone());
+    }
+    // If all are Int scalars (possibly differing widths), widen to signed 64-bit Int.
+    if shapes
+        .iter()
+        .all(|s| matches!(s, MirValShape::Scalar(ScalarSpec::Int { .. })))
+    {
+        return Ok(MirValShape::Scalar(ScalarSpec::Int { bits: 64, signed: true }));
+    }
+    Err(format!("incompatible shapes in CFG merge: {:?}", shapes))
 }
 
 fn is_declared_loop_backedge(
@@ -650,25 +1326,34 @@ fn assert_under_cond(rc: &str, formula: &str) -> String {
 
 /// Lexical scope for contract/predicate encoding.
 /// - `AliasDecl` NEVER sees function parameters, preventing capture of global constants in type aliases.
-/// - `FnContract` resolves `requires`/`ensures` and inline parameter predicates against entry parameters.
+/// - `FnContract` resolves `requires`/`ensures`, call-site contracts, and inline parameter predicates.
 /// - `LoopSpec` resolves `invariant`/`decreases` strictly by lexical `LocalSlot` identity via `entry_var_map`.
 #[derive(Clone, Copy)]
 enum ContractScope<'a> {
     AliasDecl {
-        self_sym: Option<&'a str>,
+        self_val: Option<(&'a SymVal, &'a MirValShape)>,
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
     },
     FnContract {
-        param_sorts: &'a BTreeMap<String, SmtSort>,
+        params: &'a BTreeMap<String, (SymVal, MirValShape)>,
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
-        allow_result: bool,
-        self_sym: Option<&'a str>,
+        result_val: Option<(&'a SymVal, &'a MirValShape)>,
+        self_val: Option<(&'a SymVal, &'a MirValShape)>,
     },
     LoopSpec {
         entry_var_map: &'a BTreeMap<String, String>,
-        locals: &'a BTreeMap<String, String>,
+        locals: &'a BTreeMap<String, SymVal>,
+        local_shapes: &'a BTreeMap<String, MirValShape>,
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallPrecondKind {
+    AliasParamPred,
+    InlineParamPred,
+    Requires,
+    NarrowArgRange,
 }
 
 /// Identifies the exact obligation and expression/instruction site of a division/modulo check
@@ -685,6 +1370,16 @@ enum DivOrigin {
     LoopDecPre { loop_idx: usize },
     LoopDecPost { loop_idx: usize },
     MirInst { bb: usize, inst_idx: usize },
+    CallPrecond {
+        bb: usize,
+        inst_idx: usize,
+        kind: CallPrecondKind,
+        idx: usize,
+    },
+    CallPostcond {
+        bb: usize,
+        inst_idx: usize,
+    },
     Ensures,
     ReturnAliasPred,
 }
@@ -753,55 +1448,122 @@ struct ContractEncodeAcc {
     visiting_consts: BTreeSet<String>,
 }
 
+struct EncodedContractVal {
+    val: SymVal,
+    shape: MirValShape,
+    is_int_lit: bool,
+}
+
 fn encode_const_decl(
     c: &ConstDecl,
     global_consts: &BTreeMap<String, &ConstDecl>,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    records: &BTreeMap<String, &RecordDecl>,
     guard_cond: &str,
     acc: &mut ContractEncodeAcc,
-) -> Result<String, String> {
-    let _ = resolve_milestone1_scalar_type(&c.ty, type_aliases)?;
+) -> Result<EncodedContractVal, String> {
+    let resolved = resolve_milestone3_type(&c.ty, type_aliases, records)?;
     if !acc.visiting_consts.insert(c.name.clone()) {
-        return Err(format!("cyclic constant `{}` in Milestone-1 MIR verifier", c.name));
+        return Err(format!("cyclic constant `{}` in Milestone-3 MIR verifier", c.name));
     }
     let scope = ContractScope::AliasDecl {
-        self_sym: None,
+        self_val: None,
         global_consts,
     };
-    let res = encode_contract_expr(&c.value, scope, type_aliases, guard_cond, acc);
+    let res = encode_contract_val(&c.value, scope, type_aliases, records, guard_cond, acc);
     acc.visiting_consts.remove(&c.name);
-    res
+    let mut ev = res?;
+    if let (MirValShape::Scalar(ScalarSpec::Int { bits, signed }), SymVal::Scalar(s)) =
+        (&resolved.shape, &ev.val)
+    {
+        if *bits < 64 {
+            let wrapped = encode_cast_int_smt(s, *bits, *signed)?;
+            ev.val = SymVal::Scalar(wrapped);
+        }
+        ev.shape = resolved.shape;
+    }
+    Ok(ev)
 }
 
-/// Encodes a contract or refinement predicate using the EXACT SAME 64-bit signed two's-complement
-/// arithmetic semantics as the MIR body (`wrap64_add`, `wrap64_sub`, `wrap64_neg`, guarded `Mul`
-/// no-overflow checks, and guarded `Div`/`Mod` safety checks).
-fn encode_contract_expr(
+fn encode_contract_bool(
     e: &Expr,
     scope: ContractScope<'_>,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    records: &BTreeMap<String, &RecordDecl>,
     guard_cond: &str,
     acc: &mut ContractEncodeAcc,
 ) -> Result<String, String> {
+    let ev = encode_contract_val(e, scope, type_aliases, records, guard_cond, acc)?;
+    match (ev.shape, ev.val) {
+        (MirValShape::Scalar(ScalarSpec::Bool), SymVal::Scalar(s)) => Ok(s),
+        (other, _) => Err(format!(
+            "boolean contract expression expected Bool, found {:?}",
+            other
+        )),
+    }
+}
+
+fn encode_contract_int(
+    e: &Expr,
+    scope: ContractScope<'_>,
+    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    records: &BTreeMap<String, &RecordDecl>,
+    guard_cond: &str,
+    acc: &mut ContractEncodeAcc,
+) -> Result<String, String> {
+    let ev = encode_contract_val(e, scope, type_aliases, records, guard_cond, acc)?;
+    match (ev.shape, ev.val) {
+        (MirValShape::Scalar(ScalarSpec::Int { .. }), SymVal::Scalar(s)) => Ok(s),
+        (other, _) => Err(format!(
+            "integer contract expression expected Int, found {:?}",
+            other
+        )),
+    }
+}
+
+/// Encodes a contract or refinement predicate using the EXACT SAME two's-complement integer and
+/// flat-record semantics as the MIR body (`wrap64_*`, narrow `CastInt`, guarded `Mul` no-overflow
+/// checks, and guarded `Div`/`Mod` safety checks).
+fn encode_contract_val(
+    e: &Expr,
+    scope: ContractScope<'_>,
+    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    records: &BTreeMap<String, &RecordDecl>,
+    guard_cond: &str,
+    acc: &mut ContractEncodeAcc,
+) -> Result<EncodedContractVal, String> {
     match &e.kind {
         ExprKind::Int(n) => {
-            if *n < 0 {
-                Ok(format!("(- {})", -(*n as i128)))
+            let s = if *n < 0 {
+                format!("(- {})", -(*n as i128))
             } else {
-                Ok(n.to_string())
-            }
+                n.to_string()
+            };
+            Ok(EncodedContractVal {
+                val: SymVal::Scalar(s),
+                shape: MirValShape::Scalar(ScalarSpec::Int { bits: 64, signed: true }),
+                is_int_lit: true,
+            })
         }
-        ExprKind::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
+        ExprKind::Bool(b) => Ok(EncodedContractVal {
+            val: SymVal::Scalar(if *b { "true".into() } else { "false".into() }),
+            shape: MirValShape::Scalar(ScalarSpec::Bool),
+            is_int_lit: false,
+        }),
         ExprKind::Ident(s) => match scope {
-            ContractScope::AliasDecl { self_sym, global_consts } => {
+            ContractScope::AliasDecl { self_val, global_consts } => {
                 if s == "self" {
-                    if let Some(ss) = self_sym {
-                        return Ok(ss.to_string());
+                    if let Some((sv, sh)) = self_val {
+                        return Ok(EncodedContractVal {
+                            val: sv.clone(),
+                            shape: sh.clone(),
+                            is_int_lit: false,
+                        });
                     }
                     return Err("`self` not bound in this declaration context".into());
                 }
                 if let Some(cdecl) = global_consts.get(s).copied() {
-                    return encode_const_decl(cdecl, global_consts, type_aliases, guard_cond, acc);
+                    return encode_const_decl(cdecl, global_consts, type_aliases, records, guard_cond, acc);
                 }
                 Err(format!(
                     "type-alias predicate references non-constant identifier `{}` outside declaration scope",
@@ -809,25 +1571,39 @@ fn encode_contract_expr(
                 ))
             }
             ContractScope::FnContract {
-                param_sorts,
+                params,
                 global_consts,
-                allow_result,
-                self_sym,
+                result_val,
+                self_val,
             } => {
                 if s == "self" {
-                    if let Some(ss) = self_sym {
-                        return Ok(ss.to_string());
+                    if let Some((sv, sh)) = self_val {
+                        return Ok(EncodedContractVal {
+                            val: sv.clone(),
+                            shape: sh.clone(),
+                            is_int_lit: false,
+                        });
                     }
                     return Err("`self` not bound in this contract context".into());
                 }
-                if s == "result" && allow_result {
-                    return Ok("__mir_result".into());
+                if s == "result" {
+                    if let Some((rv, rsh)) = result_val {
+                        return Ok(EncodedContractVal {
+                            val: rv.clone(),
+                            shape: rsh.clone(),
+                            is_int_lit: false,
+                        });
+                    }
                 }
-                if param_sorts.contains_key(s) {
-                    return Ok(format!("__mir_param_{}", smt_ident(s)));
+                if let Some((pv, psh)) = params.get(s) {
+                    return Ok(EncodedContractVal {
+                        val: pv.clone(),
+                        shape: psh.clone(),
+                        is_int_lit: false,
+                    });
                 }
                 if let Some(cdecl) = global_consts.get(s).copied() {
-                    return encode_const_decl(cdecl, global_consts, type_aliases, guard_cond, acc);
+                    return encode_const_decl(cdecl, global_consts, type_aliases, records, guard_cond, acc);
                 }
                 Err(format!(
                     "contract references unsupported/unknown identifier `{}`",
@@ -837,11 +1613,16 @@ fn encode_contract_expr(
             ContractScope::LoopSpec {
                 entry_var_map,
                 locals,
+                local_shapes,
                 global_consts,
             } => {
                 if let Some(slot) = entry_var_map.get(s) {
-                    if let Some(sym) = locals.get(slot) {
-                        return Ok(sym.clone());
+                    if let (Some(sym), Some(sh)) = (locals.get(slot), local_shapes.get(slot)) {
+                        return Ok(EncodedContractVal {
+                            val: sym.clone(),
+                            shape: sh.clone(),
+                            is_int_lit: false,
+                        });
                     }
                     return Err(format!(
                         "loop specification references local `{}` (slot `{}`) with uninitialized/unsupported value",
@@ -849,7 +1630,7 @@ fn encode_contract_expr(
                     ));
                 }
                 if let Some(cdecl) = global_consts.get(s).copied() {
-                    return encode_const_decl(cdecl, global_consts, type_aliases, guard_cond, acc);
+                    return encode_const_decl(cdecl, global_consts, type_aliases, records, guard_cond, acc);
                 }
                 Err(format!(
                     "loop specification references unknown/out-of-scope identifier `{}`",
@@ -857,81 +1638,325 @@ fn encode_contract_expr(
                 ))
             }
         },
+        ExprKind::Field { target, field } => {
+            let tv = encode_contract_val(target, scope, type_aliases, records, guard_cond, acc)?;
+            match (tv.val, tv.shape) {
+                (
+                    SymVal::Record { name, fields },
+                    MirValShape::Record { fields: fshapes, .. },
+                ) => {
+                    let Some(fval) = fields.get(field) else {
+                        return Err(format!("record `{}` has no field `{}` in contract", name, field));
+                    };
+                    let Some(&fspec) = fshapes.get(field) else {
+                        return Err(format!("record `{}` field `{}` shape missing in contract", name, field));
+                    };
+                    Ok(EncodedContractVal {
+                        val: SymVal::Scalar(fval.clone()),
+                        shape: MirValShape::Scalar(fspec),
+                        is_int_lit: false,
+                    })
+                }
+                _ => Err(format!(
+                    "field access `.{}` on non-record value in contract",
+                    field
+                )),
+            }
+        }
+        ExprKind::RecordLit { name, fields, .. } => {
+            let Some(rdecl) = records.get(name).copied() else {
+                return Err(format!("unknown record `{}` in contract", name));
+            };
+            let MirValShape::Record { fields: expected_fields, .. } =
+                resolve_flat_scalar_record(rdecl, type_aliases)?
+            else {
+                return Err(format!("record `{}` is not flat scalar", name));
+            };
+            if fields.len() != expected_fields.len() {
+                return Err(format!(
+                    "record literal `{}` in contract must supply all fields",
+                    name
+                ));
+            }
+            let mut fvals = BTreeMap::new();
+            for (fnm, fex) in fields {
+                let Some(&fspec) = expected_fields.get(fnm) else {
+                    return Err(format!("unknown field `{}` on record `{}`", fnm, name));
+                };
+                let fv = encode_contract_val(fex, scope, type_aliases, records, guard_cond, acc)?;
+                let Some(fs) = fv.val.as_scalar() else {
+                    return Err(format!("non-scalar field `{}` in record literal `{}`", fnm, name));
+                };
+                let wrapped = match (fspec, fv.shape) {
+                    (ScalarSpec::Int { bits, signed }, MirValShape::Scalar(ScalarSpec::Int { .. })) => {
+                        if bits < 64 {
+                            encode_cast_int_smt(fs, bits, signed)?
+                        } else {
+                            fs.to_string()
+                        }
+                    }
+                    (ScalarSpec::Bool, MirValShape::Scalar(ScalarSpec::Bool)) => fs.to_string(),
+                    _ => return Err(format!("type mismatch for field `{}` of `{}`", fnm, name)),
+                };
+                fvals.insert(fnm.clone(), wrapped);
+            }
+            Ok(EncodedContractVal {
+                val: SymVal::Record {
+                    name: name.clone(),
+                    fields: fvals,
+                },
+                shape: MirValShape::Record {
+                    name: name.clone(),
+                    fields: expected_fields,
+                },
+                is_int_lit: false,
+            })
+        }
+        ExprKind::Cast { expr: inner, ty } => {
+            let (bits, signed) = resolve_unrefined_int_cast(ty, type_aliases)?;
+            let iv = encode_contract_val(inner, scope, type_aliases, records, guard_cond, acc)?;
+            match (iv.shape, iv.val) {
+                (MirValShape::Scalar(ScalarSpec::Int { .. }), SymVal::Scalar(s)) => {
+                    let cast_s = encode_cast_int_smt(&s, bits, signed)?;
+                    Ok(EncodedContractVal {
+                        val: SymVal::Scalar(cast_s),
+                        shape: MirValShape::Scalar(ScalarSpec::Int { bits, signed }),
+                        is_int_lit: false,
+                    })
+                }
+                _ => Err("cast in contract requires integer operand".into()),
+            }
+        }
         ExprKind::Unary { op, expr: inner } => {
-            let s = encode_contract_expr(inner, scope, type_aliases, guard_cond, acc)?;
-            match op {
-                UnOp::Neg => Ok(encode_wrap64_neg(&s)),
-                UnOp::Not => Ok(format!("(not {})", s)),
-                UnOp::BitNot => Err("bitwise not not supported in Milestone-1 MIR verifier".into()),
+            let iv = encode_contract_val(inner, scope, type_aliases, records, guard_cond, acc)?;
+            match (op, iv.shape, iv.val) {
+                (UnOp::Neg, MirValShape::Scalar(ScalarSpec::Int { bits, signed }), SymVal::Scalar(s)) => {
+                    let raw = encode_wrap64_neg(&s);
+                    let fin = if bits < 64 {
+                        encode_cast_int_smt(&raw, bits, signed)?
+                    } else {
+                        raw
+                    };
+                    Ok(EncodedContractVal {
+                        val: SymVal::Scalar(fin),
+                        shape: MirValShape::Scalar(ScalarSpec::Int { bits, signed }),
+                        is_int_lit: false,
+                    })
+                }
+                (UnOp::Not, MirValShape::Scalar(ScalarSpec::Bool), SymVal::Scalar(s)) => {
+                    Ok(EncodedContractVal {
+                        val: SymVal::Scalar(format!("(not {})", s)),
+                        shape: MirValShape::Scalar(ScalarSpec::Bool),
+                        is_int_lit: false,
+                    })
+                }
+                (UnOp::BitNot, _, _) => Err("bitwise not not supported in Milestone-3 MIR verifier".into()),
+                _ => Err(format!("unary op `{:?}` type mismatch in contract", op)),
             }
         }
         ExprKind::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let l = encode_contract_bool(left, scope, type_aliases, records, guard_cond, acc)?;
                 let rhs_guard = conjoin_cond(guard_cond, &l);
-                let r = encode_contract_expr(right, scope, type_aliases, &rhs_guard, acc)?;
-                Ok(format!("(and {} {})", l, r))
+                let r = encode_contract_bool(right, scope, type_aliases, records, &rhs_guard, acc)?;
+                Ok(EncodedContractVal {
+                    val: SymVal::Scalar(format!("(and {} {})", l, r)),
+                    shape: MirValShape::Scalar(ScalarSpec::Bool),
+                    is_int_lit: false,
+                })
             }
             BinOp::Or => {
-                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let l = encode_contract_bool(left, scope, type_aliases, records, guard_cond, acc)?;
                 let rhs_guard = conjoin_cond(guard_cond, &format!("(not {})", l));
-                let r = encode_contract_expr(right, scope, type_aliases, &rhs_guard, acc)?;
-                Ok(format!("(or {} {})", l, r))
+                let r = encode_contract_bool(right, scope, type_aliases, records, &rhs_guard, acc)?;
+                Ok(EncodedContractVal {
+                    val: SymVal::Scalar(format!("(or {} {})", l, r)),
+                    shape: MirValShape::Scalar(ScalarSpec::Bool),
+                    is_int_lit: false,
+                })
             }
             BinOp::Implies => {
-                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let l = encode_contract_bool(left, scope, type_aliases, records, guard_cond, acc)?;
                 let rhs_guard = conjoin_cond(guard_cond, &l);
-                let r = encode_contract_expr(right, scope, type_aliases, &rhs_guard, acc)?;
-                Ok(format!("(=> {} {})", l, r))
+                let r = encode_contract_bool(right, scope, type_aliases, records, &rhs_guard, acc)?;
+                Ok(EncodedContractVal {
+                    val: SymVal::Scalar(format!("(=> {} {})", l, r)),
+                    shape: MirValShape::Scalar(ScalarSpec::Bool),
+                    is_int_lit: false,
+                })
             }
             _ => {
-                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
-                let r = encode_contract_expr(right, scope, type_aliases, guard_cond, acc)?;
+                let lv = encode_contract_val(left, scope, type_aliases, records, guard_cond, acc)?;
+                let rv = encode_contract_val(right, scope, type_aliases, records, guard_cond, acc)?;
+                let (Some(l), Some(r)) = (lv.val.as_scalar(), rv.val.as_scalar()) else {
+                    return Err(format!("binary op `{:?}` requires scalar operands in contract", op));
+                };
                 match op {
-                    BinOp::Add => Ok(encode_wrap64_add(&l, &r)),
-                    BinOp::Sub => Ok(encode_wrap64_sub(&l, &r)),
-                    BinOp::Mul => {
-                        acc.has_nonlinear = true;
-                        acc.mul_overflow_checks.push((guard_cond.to_string(), l.clone(), r.clone()));
-                        Ok(format!("(* {} {})", l, r))
+                    BinOp::Eq | BinOp::Ne => {
+                        let compat = matches!(
+                            (&lv.shape, &rv.shape),
+                            (MirValShape::Scalar(ScalarSpec::Int { .. }), MirValShape::Scalar(ScalarSpec::Int { .. }))
+                                | (MirValShape::Scalar(ScalarSpec::Bool), MirValShape::Scalar(ScalarSpec::Bool))
+                        );
+                        if !compat {
+                            return Err("equality comparison sort mismatch in contract".into());
+                        }
+                        let s = if *op == BinOp::Eq {
+                            format!("(= {} {})", l, r)
+                        } else {
+                            format!("(not (= {} {}))", l, r)
+                        };
+                        Ok(EncodedContractVal {
+                            val: SymVal::Scalar(s),
+                            shape: MirValShape::Scalar(ScalarSpec::Bool),
+                            is_int_lit: false,
+                        })
                     }
-                    BinOp::Div => {
-                        acc.has_nonlinear = true;
-                        acc.div_checks.push((
-                            guard_cond.to_string(),
-                            l.clone(),
-                            r.clone(),
-                            e.span.start,
-                            e.span.end,
-                        ));
-                        Ok(encode_smt_tdiv(&l, &r))
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if !matches!(
+                            (&lv.shape, &rv.shape),
+                            (MirValShape::Scalar(ScalarSpec::Int { .. }), MirValShape::Scalar(ScalarSpec::Int { .. }))
+                        ) {
+                            return Err("ordered comparison requires integer operands in contract".into());
+                        }
+                        let op_s = match op {
+                            BinOp::Lt => "<",
+                            BinOp::Le => "<=",
+                            BinOp::Gt => ">",
+                            BinOp::Ge => ">=",
+                            _ => unreachable!(),
+                        };
+                        Ok(EncodedContractVal {
+                            val: SymVal::Scalar(format!("({} {} {})", op_s, l, r)),
+                            shape: MirValShape::Scalar(ScalarSpec::Bool),
+                            is_int_lit: false,
+                        })
                     }
-                    BinOp::Mod => {
-                        acc.has_nonlinear = true;
-                        acc.div_checks.push((
-                            guard_cond.to_string(),
-                            l.clone(),
-                            r.clone(),
-                            e.span.start,
-                            e.span.end,
-                        ));
-                        Ok(encode_smt_tmod(&l, &r))
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
+                        let (
+                            MirValShape::Scalar(ScalarSpec::Int { bits: lb, signed: ls }),
+                            MirValShape::Scalar(ScalarSpec::Int { bits: rb, signed: rs }),
+                        ) = (lv.shape, rv.shape)
+                        else {
+                            return Err(format!("arithmetic op `{:?}` requires integer operands in contract", op));
+                        };
+                        let eff = if lv.is_int_lit && rb < 64 {
+                            (rb, rs)
+                        } else if lb < 64 {
+                            (lb, ls)
+                        } else if rb < 64 {
+                            (rb, rs)
+                        } else {
+                            (64, true)
+                        };
+                        let raw = match op {
+                            BinOp::Add => encode_wrap64_add(l, r),
+                            BinOp::Sub => encode_wrap64_sub(l, r),
+                            BinOp::Mul => {
+                                acc.has_nonlinear = true;
+                                acc.mul_overflow_checks.push((
+                                    guard_cond.to_string(),
+                                    l.to_string(),
+                                    r.to_string(),
+                                ));
+                                format!("(* {} {})", l, r)
+                            }
+                            BinOp::Div => {
+                                acc.has_nonlinear = true;
+                                acc.div_checks.push((
+                                    guard_cond.to_string(),
+                                    l.to_string(),
+                                    r.to_string(),
+                                    e.span.start,
+                                    e.span.end,
+                                ));
+                                encode_smt_tdiv(l, r)
+                            }
+                            BinOp::Mod => {
+                                acc.has_nonlinear = true;
+                                acc.div_checks.push((
+                                    guard_cond.to_string(),
+                                    l.to_string(),
+                                    r.to_string(),
+                                    e.span.start,
+                                    e.span.end,
+                                ));
+                                encode_smt_tmod(l, r)
+                            }
+                            _ => unreachable!(),
+                        };
+                        let fin = if eff.0 < 64 {
+                            encode_cast_int_smt(&raw, eff.0, eff.1)?
+                        } else {
+                            raw
+                        };
+                        Ok(EncodedContractVal {
+                            val: SymVal::Scalar(fin),
+                            shape: MirValShape::Scalar(ScalarSpec::Int {
+                                bits: eff.0,
+                                signed: eff.1,
+                            }),
+                            is_int_lit: false,
+                        })
                     }
-                    BinOp::Eq => Ok(format!("(= {} {})", l, r)),
-                    BinOp::Ne => Ok(format!("(not (= {} {}))", l, r)),
-                    BinOp::Lt => Ok(format!("(< {} {})", l, r)),
-                    BinOp::Le => Ok(format!("(<= {} {})", l, r)),
-                    BinOp::Gt => Ok(format!("(> {} {})", l, r)),
-                    BinOp::Ge => Ok(format!("(>= {} {})", l, r)),
                     other => Err(format!(
-                        "binary op `{:?}` not supported in Milestone-1 MIR verifier",
+                        "binary op `{:?}` not supported in Milestone-3 MIR verifier",
                         other
                     )),
                 }
             }
         },
+        ExprKind::If { cond, then_block, else_branch } => {
+            if !then_block.stmts.is_empty() {
+                return Err("non-pure `if` block in contract not supported in Milestone-3 MIR verifier".into());
+            }
+            let c = encode_contract_bool(cond, scope, type_aliases, records, guard_cond, acc)?;
+            let then_tail = then_block
+                .tail
+                .as_deref()
+                .ok_or_else(|| "`if` without tail expression in contract".to_string())?;
+            let eb = else_branch
+                .as_deref()
+                .ok_or_else(|| "`if` without `else` in contract".to_string())?;
+            let then_guard = conjoin_cond(guard_cond, &c);
+            let else_guard = conjoin_cond(guard_cond, &format!("(not {})", c));
+            let tv = encode_contract_val(then_tail, scope, type_aliases, records, &then_guard, acc)?;
+            let ev = encode_contract_val(eb, scope, type_aliases, records, &else_guard, acc)?;
+            let unified = unify_mir_val_shapes(&[&tv.shape, &ev.shape])?;
+            let val = match (tv.val, ev.val) {
+                (SymVal::Scalar(ts), SymVal::Scalar(es)) => {
+                    SymVal::Scalar(format!("(ite {} {} {})", c, ts, es))
+                }
+                (
+                    SymVal::Record { name, fields: tfs },
+                    SymVal::Record { name: ename, fields: efs },
+                ) if name == ename => {
+                    let mut mfs = BTreeMap::new();
+                    for (k, tf) in tfs {
+                        let Some(ef) = efs.get(&k) else {
+                            return Err("record field mismatch in contract `if`".into());
+                        };
+                        mfs.insert(k, format!("(ite {} {} {})", c, tf, ef));
+                    }
+                    SymVal::Record { name, fields: mfs }
+                }
+                _ => return Err("mismatched `if` branch shapes in contract".into()),
+            };
+            Ok(EncodedContractVal {
+                val,
+                shape: unified,
+                is_int_lit: false,
+            })
+        }
+        ExprKind::Block(b) if b.stmts.is_empty() => {
+            let tail = b
+                .tail
+                .as_deref()
+                .ok_or_else(|| "empty block in contract".to_string())?;
+            encode_contract_val(tail, scope, type_aliases, records, guard_cond, acc)
+        }
         other => Err(format!(
-            "contract expr `{:?}` not supported in Milestone-1 MIR verifier",
+            "contract expr `{:?}` not supported in Milestone-3 MIR verifier",
             other
         )),
     }
@@ -957,8 +1982,9 @@ fn solve_mir_smt(script: &str, vars: &BTreeMap<String, SmtSort>, has_nonlinear: 
 
 struct IncomingEdge {
     edge_cond: String,
-    args: Vec<String>,
-    locals: BTreeMap<String, String>,
+    args: Vec<SymVal>,
+    arg_shapes: Vec<MirValShape>,
+    locals: BTreeMap<String, SymVal>,
 }
 
 fn build_ite_chain(edges: &[(&str, &str)]) -> String {
@@ -981,10 +2007,14 @@ struct LoopIterState {
 struct LoopBackedge {
     loop_idx: usize,
     back_rc: String,
-    post_locals: BTreeMap<String, String>,
+    post_locals: BTreeMap<String, SymVal>,
 }
 
-fn build_smt_prefix(decls: &[String], assertions: &[String], ret_smt_ty: Option<&str>) -> String {
+fn build_smt_prefix(
+    decls: &[String],
+    assertions: &[String],
+    ret_shape: Option<&MirValShape>,
+) -> String {
     let mut s = String::from(
         "(set-logic ALL)\n(set-option :rlimit 500000)\n(set-option :smt.random_seed 42)\n",
     );
@@ -992,8 +2022,21 @@ fn build_smt_prefix(decls: &[String], assertions: &[String], ret_smt_ty: Option<
         s.push_str(d);
         s.push('\n');
     }
-    if let Some(rty) = ret_smt_ty {
-        s.push_str(&format!("(declare-const __mir_result {})\n", rty));
+    if let Some(rsh) = ret_shape {
+        match rsh {
+            MirValShape::Scalar(spec) => {
+                s.push_str(&format!("(declare-const __mir_result {})\n", spec.smt_ty()));
+            }
+            MirValShape::Record { fields, .. } => {
+                for (fname, &spec) in fields {
+                    s.push_str(&format!(
+                        "(declare-const __mir_result__fld__{} {})\n",
+                        smt_ident(fname),
+                        spec.smt_ty()
+                    ));
+                }
+            }
+        }
     }
     for a in assertions {
         s.push_str(a);
@@ -1006,11 +2049,15 @@ fn clean_mir_model(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if let Some(pname) = k.strip_prefix("__mir_param_") {
-            out.insert(pname.to_string(), v);
+            out.insert(pname.replace("__fld__", "."), v);
         } else if k == "__mir_result" {
             out.insert("result".to_string(), v);
+        } else if let Some(rf) = k.strip_prefix("__mir_result__fld__") {
+            out.insert(format!("result.{}", rf), v);
         } else if let Some(lvar) = k.strip_prefix("__mir_loop_") {
-            out.insert(format!("loop_{}", lvar), v);
+            out.insert(format!("loop_{}", lvar.replace("__fld__", ".")), v);
+        } else if let Some(cvar) = k.strip_prefix("__mir_call_") {
+            out.insert(format!("call_{}", cvar.replace("__fld__", ".")), v);
         }
     }
     out
@@ -1047,27 +2094,59 @@ fn format_mir_value(v: &MirValue) -> String {
         MirValue::Bool(b) => b.to_string(),
         MirValue::Float(f) => f.to_string(),
         MirValue::Text(s) => s.clone(),
+        MirValue::Record { name, fields } => {
+            let fs: Vec<String> = fields
+                .iter()
+                .map(|(k, fv)| format!("{} = {}", k, format_mir_value(fv)))
+                .collect();
+            format!("{} {{ {} }}", name, fs.join(", "))
+        }
         MirValue::Unit => "()".to_string(),
+    }
+}
+
+fn extract_concrete_scalar(
+    sym: &str,
+    fallback_key: &str,
+    spec: ScalarSpec,
+    raw_model: &BTreeMap<String, String>,
+) -> Option<MirValue> {
+    if let Some(raw) = raw_model.get(sym).or_else(|| raw_model.get(fallback_key)) {
+        parse_smt_model_val(raw, spec.smt_sort())
+    } else {
+        match spec {
+            ScalarSpec::Int { .. } => Some(MirValue::Int(0)),
+            ScalarSpec::Bool => Some(MirValue::Bool(false)),
+        }
     }
 }
 
 fn extract_concrete_params(
     fdecl: &FnDecl,
-    param_sorts: &BTreeMap<String, SmtSort>,
+    param_shapes: &BTreeMap<String, MirValShape>,
     raw_model: &BTreeMap<String, String>,
 ) -> Option<(Vec<MirValue>, BTreeMap<String, MirValue>)> {
     let mut args = Vec::with_capacity(fdecl.params.len());
     let mut by_name = BTreeMap::new();
     for p in &fdecl.params {
-        let sort = *param_sorts.get(&p.name)?;
-        let sym = format!("__mir_param_{}", smt_ident(&p.name));
-        let val = if let Some(raw) = raw_model.get(&sym).or_else(|| raw_model.get(&p.name)) {
-            parse_smt_model_val(raw, sort)?
-        } else {
-            match sort {
-                SmtSort::Int => MirValue::Int(0),
-                SmtSort::Bool => MirValue::Bool(false),
-                _ => return None,
+        let shape = param_shapes.get(&p.name)?;
+        let val = match shape {
+            MirValShape::Scalar(spec) => {
+                let sym = format!("__mir_param_{}", smt_ident(&p.name));
+                extract_concrete_scalar(&sym, &p.name, *spec, raw_model)?
+            }
+            MirValShape::Record { name, fields } => {
+                let mut fvals = BTreeMap::new();
+                for (fname, &fspec) in fields {
+                    let sym = format!("__mir_param_{}__fld__{}", smt_ident(&p.name), smt_ident(fname));
+                    let fkey = format!("{}.{}", p.name, fname);
+                    let fv = extract_concrete_scalar(&sym, &fkey, fspec, raw_model)?;
+                    fvals.insert(fname.clone(), fv);
+                }
+                MirValue::Record {
+                    name: name.clone(),
+                    fields: fvals,
+                }
             }
         };
         by_name.insert(p.name.clone(), val.clone());
@@ -1080,17 +2159,20 @@ fn extract_concrete_params(
 enum ConcreteScope<'a> {
     FnContract {
         params: &'a BTreeMap<String, MirValue>,
+        param_shapes: &'a BTreeMap<String, MirValShape>,
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
-        result_val: Option<&'a MirValue>,
-        self_val: Option<&'a MirValue>,
+        result_val: Option<(&'a MirValue, &'a MirValShape)>,
+        self_val: Option<(&'a MirValue, &'a MirValShape)>,
     },
     AliasDecl {
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
         self_val: &'a MirValue,
+        self_shape: &'a MirValShape,
     },
     LoopSpec {
         entry_var_map: &'a BTreeMap<String, String>,
         locals: &'a BTreeMap<String, MirValue>,
+        local_shapes: &'a BTreeMap<String, MirValShape>,
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
     },
 }
@@ -1101,57 +2183,82 @@ enum ConcreteEvalErr {
     Unsupported,
 }
 
-fn eval_contract_expr_concrete(
+fn eval_contract_expr_concrete_typed(
     expr: &Expr,
     scope: ConcreteScope<'_>,
-) -> Result<MirValue, ConcreteEvalErr> {
+    ctx: &MirVerifyCtx<'_>,
+) -> Result<(MirValue, Option<(u8, bool)>, bool), ConcreteEvalErr> {
     match &expr.kind {
-        ExprKind::Int(n) => Ok(MirValue::Int(*n)),
-        ExprKind::Bool(b) => Ok(MirValue::Bool(*b)),
+        ExprKind::Int(n) => Ok((MirValue::Int(*n), Some((64, true)), true)),
+        ExprKind::Bool(b) => Ok((MirValue::Bool(*b), None, false)),
         ExprKind::Ident(name) => match scope {
             ConcreteScope::FnContract {
                 params,
+                param_shapes,
                 global_consts,
                 result_val,
                 self_val,
             } => {
                 if name == "result" {
-                    if let Some(rv) = result_val {
-                        return Ok((*rv).clone());
+                    if let Some((rv, rsh)) = result_val {
+                        return Ok(((*rv).clone(), rsh.as_scalar().and_then(ScalarSpec::int_spec), false));
                     }
                 }
                 if name == "self" {
-                    if let Some(sv) = self_val {
-                        return Ok((*sv).clone());
+                    if let Some((sv, ssh)) = self_val {
+                        return Ok(((*sv).clone(), ssh.as_scalar().and_then(ScalarSpec::int_spec), false));
                     }
                 }
                 if let Some(v) = params.get(name) {
-                    return Ok(v.clone());
+                    let sp = param_shapes
+                        .get(name)
+                        .and_then(MirValShape::as_scalar)
+                        .and_then(ScalarSpec::int_spec);
+                    return Ok((v.clone(), sp, false));
                 }
                 if let Some(c) = global_consts.get(name) {
-                    return eval_contract_expr_concrete(
+                    let empty_p = BTreeMap::new();
+                    let empty_sh = BTreeMap::new();
+                    let (mut cv, _, _) = eval_contract_expr_concrete_typed(
                         &c.value,
                         ConcreteScope::FnContract {
-                            params: &BTreeMap::new(),
+                            params: &empty_p,
+                            param_shapes: &empty_sh,
                             global_consts,
                             result_val: None,
                             self_val: None,
                         },
-                    );
+                        ctx,
+                    )?;
+                    let cspec = resolve_unrefined_int_cast(&c.ty, ctx.type_aliases).ok();
+                    if let (Some((bits, signed)), MirValue::Int(n)) = (cspec, &cv) {
+                        if bits < 64 {
+                            let w = eval_cast_int(*n, bits, signed)
+                                .map_err(|_| ConcreteEvalErr::Unsupported)?;
+                            cv = MirValue::Int(w);
+                        }
+                    }
+                    return Ok((cv, cspec, false));
                 }
                 Err(ConcreteEvalErr::Unsupported)
             }
-            ConcreteScope::AliasDecl { global_consts, self_val } => {
+            ConcreteScope::AliasDecl { global_consts, self_val, self_shape } => {
                 if name == "self" {
-                    return Ok(self_val.clone());
+                    return Ok((
+                        self_val.clone(),
+                        self_shape.as_scalar().and_then(ScalarSpec::int_spec),
+                        false,
+                    ));
                 }
                 if let Some(c) = global_consts.get(name) {
-                    return eval_contract_expr_concrete(
+                    return eval_contract_expr_concrete_typed(
                         &c.value,
                         ConcreteScope::AliasDecl {
                             global_consts,
                             self_val,
+                            self_shape,
                         },
+                        ctx,
                     );
                 }
                 Err(ConcreteEvalErr::Unsupported)
@@ -1159,89 +2266,174 @@ fn eval_contract_expr_concrete(
             ConcreteScope::LoopSpec {
                 entry_var_map,
                 locals,
+                local_shapes,
                 global_consts,
             } => {
                 if let Some(slot) = entry_var_map.get(name) {
-                    return locals.get(slot).cloned().ok_or(ConcreteEvalErr::Unsupported);
+                    let v = locals.get(slot).cloned().ok_or(ConcreteEvalErr::Unsupported)?;
+                    let sp = local_shapes
+                        .get(slot)
+                        .and_then(MirValShape::as_scalar)
+                        .and_then(ScalarSpec::int_spec);
+                    return Ok((v, sp, false));
                 }
                 if let Some(c) = global_consts.get(name) {
-                    return eval_contract_expr_concrete(
+                    let empty_p = BTreeMap::new();
+                    let empty_sh = BTreeMap::new();
+                    return eval_contract_expr_concrete_typed(
                         &c.value,
                         ConcreteScope::FnContract {
-                            params: &BTreeMap::new(),
+                            params: &empty_p,
+                            param_shapes: &empty_sh,
                             global_consts,
                             result_val: None,
                             self_val: None,
                         },
+                        ctx,
                     );
                 }
                 Err(ConcreteEvalErr::Unsupported)
             }
         },
+        ExprKind::Field { target, field } => {
+            let (tv, _, _) = eval_contract_expr_concrete_typed(target, scope, ctx)?;
+            match tv {
+                MirValue::Record { name, fields } => {
+                    let fv = fields.get(field).cloned().ok_or(ConcreteEvalErr::Unsupported)?;
+                    let fspec = ctx
+                        .records
+                        .get(&name)
+                        .and_then(|r| r.fields.iter().find(|f| f.name == *field))
+                        .and_then(|f| resolve_unrefined_int_cast(&f.ty, ctx.type_aliases).ok());
+                    Ok((fv, fspec, false))
+                }
+                _ => Err(ConcreteEvalErr::Unsupported),
+            }
+        }
+        ExprKind::RecordLit { name, fields, .. } => {
+            let rdecl = ctx.records.get(name).copied().ok_or(ConcreteEvalErr::Unsupported)?;
+            let MirValShape::Record { fields: expected, .. } =
+                resolve_flat_scalar_record(rdecl, ctx.type_aliases)
+                    .map_err(|_| ConcreteEvalErr::Unsupported)?
+            else {
+                return Err(ConcreteEvalErr::Unsupported);
+            };
+            let mut map = BTreeMap::new();
+            for (fnm, fex) in fields {
+                let Some(&fspec) = expected.get(fnm) else {
+                    return Err(ConcreteEvalErr::Unsupported);
+                };
+                let (mut fv, _, _) = eval_contract_expr_concrete_typed(fex, scope, ctx)?;
+                if let (ScalarSpec::Int { bits, signed }, MirValue::Int(n)) = (fspec, &fv) {
+                    if bits < 64 {
+                        let w = eval_cast_int(*n, bits, signed)
+                            .map_err(|_| ConcreteEvalErr::Unsupported)?;
+                        fv = MirValue::Int(w);
+                    }
+                }
+                map.insert(fnm.clone(), fv);
+            }
+            Ok((
+                MirValue::Record {
+                    name: name.clone(),
+                    fields: map,
+                },
+                None,
+                false,
+            ))
+        }
+        ExprKind::Cast { expr: inner, ty } => {
+            let (bits, signed) = resolve_unrefined_int_cast(ty, ctx.type_aliases)
+                .map_err(|_| ConcreteEvalErr::Unsupported)?;
+            let (iv, _, _) = eval_contract_expr_concrete_typed(inner, scope, ctx)?;
+            let MirValue::Int(n) = iv else {
+                return Err(ConcreteEvalErr::Unsupported);
+            };
+            let res = eval_cast_int(n, bits, signed).map_err(|_| ConcreteEvalErr::Unsupported)?;
+            Ok((MirValue::Int(res), Some((bits, signed)), false))
+        }
         ExprKind::Unary { op, expr: operand } => {
-            let v = eval_contract_expr_concrete(operand, scope)?;
+            let (v, ospec, _) = eval_contract_expr_concrete_typed(operand, scope, ctx)?;
             match (op, v) {
-                (UnOp::Neg, MirValue::Int(n)) => Ok(MirValue::Int(n.wrapping_neg())),
-                (UnOp::Not, MirValue::Bool(b)) => Ok(MirValue::Bool(!b)),
+                (UnOp::Neg, MirValue::Int(n)) => {
+                    let mut r = n.wrapping_neg();
+                    if let Some((bits, signed)) = ospec {
+                        if bits < 64 {
+                            r = eval_cast_int(r, bits, signed)
+                                .map_err(|_| ConcreteEvalErr::Unsupported)?;
+                        }
+                    }
+                    Ok((MirValue::Int(r), ospec, false))
+                }
+                (UnOp::Not, MirValue::Bool(b)) => Ok((MirValue::Bool(!b), None, false)),
                 _ => Err(ConcreteEvalErr::Unsupported),
             }
         }
         ExprKind::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = match eval_contract_expr_concrete(left, scope)? {
+                let l = match eval_contract_expr_concrete(left, scope, ctx)? {
                     MirValue::Bool(b) => b,
                     _ => return Err(ConcreteEvalErr::Unsupported),
                 };
                 if !l {
-                    return Ok(MirValue::Bool(false));
+                    return Ok((MirValue::Bool(false), None, false));
                 }
-                let r = match eval_contract_expr_concrete(right, scope)? {
+                let r = match eval_contract_expr_concrete(right, scope, ctx)? {
                     MirValue::Bool(b) => b,
                     _ => return Err(ConcreteEvalErr::Unsupported),
                 };
-                Ok(MirValue::Bool(r))
+                Ok((MirValue::Bool(r), None, false))
             }
             BinOp::Or => {
-                let l = match eval_contract_expr_concrete(left, scope)? {
+                let l = match eval_contract_expr_concrete(left, scope, ctx)? {
                     MirValue::Bool(b) => b,
                     _ => return Err(ConcreteEvalErr::Unsupported),
                 };
                 if l {
-                    return Ok(MirValue::Bool(true));
+                    return Ok((MirValue::Bool(true), None, false));
                 }
-                let r = match eval_contract_expr_concrete(right, scope)? {
+                let r = match eval_contract_expr_concrete(right, scope, ctx)? {
                     MirValue::Bool(b) => b,
                     _ => return Err(ConcreteEvalErr::Unsupported),
                 };
-                Ok(MirValue::Bool(r))
+                Ok((MirValue::Bool(r), None, false))
             }
             BinOp::Implies => {
-                let l = match eval_contract_expr_concrete(left, scope)? {
+                let l = match eval_contract_expr_concrete(left, scope, ctx)? {
                     MirValue::Bool(b) => b,
                     _ => return Err(ConcreteEvalErr::Unsupported),
                 };
                 if !l {
-                    return Ok(MirValue::Bool(true));
+                    return Ok((MirValue::Bool(true), None, false));
                 }
-                let r = match eval_contract_expr_concrete(right, scope)? {
+                let r = match eval_contract_expr_concrete(right, scope, ctx)? {
                     MirValue::Bool(b) => b,
                     _ => return Err(ConcreteEvalErr::Unsupported),
                 };
-                Ok(MirValue::Bool(r))
+                Ok((MirValue::Bool(r), None, false))
             }
             _ => {
-                let lv = eval_contract_expr_concrete(left, scope)?;
-                let rv = eval_contract_expr_concrete(right, scope)?;
+                let (lv, lspec, llit) = eval_contract_expr_concrete_typed(left, scope, ctx)?;
+                let (rv, rspec, _) = eval_contract_expr_concrete_typed(right, scope, ctx)?;
+                let eff_spec = match (lspec, rspec) {
+                    (None, Some(k)) if k.0 < 64 && llit => Some(k),
+                    (Some((64, true)), Some(k)) if k.0 < 64 && llit => Some(k),
+                    (Some(k), _) if k.0 < 64 => Some(k),
+                    (_, Some(k)) if k.0 < 64 => Some(k),
+                    _ => Some((64, true)),
+                };
+                let wrap_arith = |raw: i64| -> Result<(MirValue, Option<(u8, bool)>, bool), ConcreteEvalErr> {
+                    let fin = match eff_spec {
+                        Some((bits, signed)) if bits < 64 => eval_cast_int(raw, bits, signed)
+                            .map_err(|_| ConcreteEvalErr::Unsupported)?,
+                        _ => raw,
+                    };
+                    Ok((MirValue::Int(fin), eff_spec, false))
+                };
                 match (op, lv, rv) {
-                    (BinOp::Add, MirValue::Int(a), MirValue::Int(b)) => {
-                        Ok(MirValue::Int(a.wrapping_add(b)))
-                    }
-                    (BinOp::Sub, MirValue::Int(a), MirValue::Int(b)) => {
-                        Ok(MirValue::Int(a.wrapping_sub(b)))
-                    }
-                    (BinOp::Mul, MirValue::Int(a), MirValue::Int(b)) => {
-                        Ok(MirValue::Int(a.wrapping_mul(b)))
-                    }
+                    (BinOp::Add, MirValue::Int(a), MirValue::Int(b)) => wrap_arith(a.wrapping_add(b)),
+                    (BinOp::Sub, MirValue::Int(a), MirValue::Int(b)) => wrap_arith(a.wrapping_sub(b)),
+                    (BinOp::Mul, MirValue::Int(a), MirValue::Int(b)) => wrap_arith(a.wrapping_mul(b)),
                     (BinOp::Div, MirValue::Int(a), MirValue::Int(b)) => {
                         if b == 0 || (a == i64::MIN && b == -1) {
                             Err(ConcreteEvalErr::DivFault {
@@ -1249,7 +2441,7 @@ fn eval_contract_expr_concrete(
                                 span_end: expr.span.end,
                             })
                         } else {
-                            Ok(MirValue::Int(a / b))
+                            wrap_arith(a / b)
                         }
                     }
                     (BinOp::Mod, MirValue::Int(a), MirValue::Int(b)) => {
@@ -1259,17 +2451,17 @@ fn eval_contract_expr_concrete(
                                 span_end: expr.span.end,
                             })
                         } else {
-                            Ok(MirValue::Int(a % b))
+                            wrap_arith(a % b)
                         }
                     }
-                    (BinOp::Eq, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a == b)),
-                    (BinOp::Eq, MirValue::Bool(a), MirValue::Bool(b)) => Ok(MirValue::Bool(a == b)),
-                    (BinOp::Ne, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a != b)),
-                    (BinOp::Ne, MirValue::Bool(a), MirValue::Bool(b)) => Ok(MirValue::Bool(a != b)),
-                    (BinOp::Lt, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a < b)),
-                    (BinOp::Le, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a <= b)),
-                    (BinOp::Gt, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a > b)),
-                    (BinOp::Ge, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a >= b)),
+                    (BinOp::Eq, MirValue::Int(a), MirValue::Int(b)) => Ok((MirValue::Bool(a == b), None, false)),
+                    (BinOp::Eq, MirValue::Bool(a), MirValue::Bool(b)) => Ok((MirValue::Bool(a == b), None, false)),
+                    (BinOp::Ne, MirValue::Int(a), MirValue::Int(b)) => Ok((MirValue::Bool(a != b), None, false)),
+                    (BinOp::Ne, MirValue::Bool(a), MirValue::Bool(b)) => Ok((MirValue::Bool(a != b), None, false)),
+                    (BinOp::Lt, MirValue::Int(a), MirValue::Int(b)) => Ok((MirValue::Bool(a < b), None, false)),
+                    (BinOp::Le, MirValue::Int(a), MirValue::Int(b)) => Ok((MirValue::Bool(a <= b), None, false)),
+                    (BinOp::Gt, MirValue::Int(a), MirValue::Int(b)) => Ok((MirValue::Bool(a > b), None, false)),
+                    (BinOp::Ge, MirValue::Int(a), MirValue::Int(b)) => Ok((MirValue::Bool(a >= b), None, false)),
                     _ => Err(ConcreteEvalErr::Unsupported),
                 }
             }
@@ -1278,24 +2470,32 @@ fn eval_contract_expr_concrete(
             if !then_block.stmts.is_empty() {
                 return Err(ConcreteEvalErr::Unsupported);
             }
-            let c = match eval_contract_expr_concrete(cond, scope)? {
+            let c = match eval_contract_expr_concrete(cond, scope, ctx)? {
                 MirValue::Bool(b) => b,
                 _ => return Err(ConcreteEvalErr::Unsupported),
             };
             if c {
                 let tail = then_block.tail.as_deref().ok_or(ConcreteEvalErr::Unsupported)?;
-                eval_contract_expr_concrete(tail, scope)
+                eval_contract_expr_concrete_typed(tail, scope, ctx)
             } else {
                 let eb = else_branch.as_deref().ok_or(ConcreteEvalErr::Unsupported)?;
-                eval_contract_expr_concrete(eb, scope)
+                eval_contract_expr_concrete_typed(eb, scope, ctx)
             }
         }
         ExprKind::Block(b) if b.stmts.is_empty() => {
             let tail = b.tail.as_deref().ok_or(ConcreteEvalErr::Unsupported)?;
-            eval_contract_expr_concrete(tail, scope)
+            eval_contract_expr_concrete_typed(tail, scope, ctx)
         }
         _ => Err(ConcreteEvalErr::Unsupported),
     }
+}
+
+fn eval_contract_expr_concrete(
+    expr: &Expr,
+    scope: ConcreteScope<'_>,
+    ctx: &MirVerifyCtx<'_>,
+) -> Result<MirValue, ConcreteEvalErr> {
+    eval_contract_expr_concrete_typed(expr, scope, ctx).map(|(v, _, _)| v)
 }
 
 #[derive(Debug)]
@@ -1306,18 +2506,36 @@ enum ConcreteTraceOutcome {
     DecreasesNonNegFailed { loop_idx: usize },
     DecreasesStrictFailed { loop_idx: usize },
     LoopStepFailed { loop_idx: usize, inv_idx: usize },
+    CallPrecondFailed {
+        bb: usize,
+        inst_idx: usize,
+        kind: CallPrecondKind,
+        idx: usize,
+    },
     Aborted,
 }
 
-/// Executes a Milestone-2 MIR function concretely with loop-specification monitoring so any
-/// reported `MirVerifyOutcome::Refuted` counterexample on a loop-bearing function is confirmed
-/// to correspond to an actual reachable execution (never an unreachable widened loop state).
+fn scalar_val_in_spec_range(val: &MirValue, spec: ScalarSpec) -> bool {
+    match (val, spec) {
+        (MirValue::Bool(_), ScalarSpec::Bool) => true,
+        (MirValue::Int(n), ScalarSpec::Int { bits, signed }) => {
+            eval_cast_int(*n, bits, signed).ok() == Some(*n)
+        }
+        _ => false,
+    }
+}
+
+/// Executes a Milestone-3 MIR function concretely with loop-specification and call-precondition
+/// monitoring so any reported `MirVerifyOutcome::Refuted` counterexample on a function with loop
+/// or interprocedural call abstractions is confirmed to correspond to an actual reachable execution.
 fn run_concrete_mir_trace(
     mf: &MirFunction,
     loop_by_hdr: &BTreeMap<usize, usize>,
     args: &[MirValue],
-    global_consts: &BTreeMap<String, &ConstDecl>,
-    max_steps: usize,
+    local_shapes: &BTreeMap<String, MirValShape>,
+    ctx: &MirVerifyCtx<'_>,
+    steps_left: &mut usize,
+    monitor_specs: bool,
 ) -> ConcreteTraceOutcome {
     if mf.params.len() != args.len() {
         return ConcreteTraceOutcome::Aborted;
@@ -1330,105 +2548,107 @@ fn run_concrete_mir_trace(
     let mut cur_bb = 0usize;
     let mut prev_bb: Option<usize> = None;
     let mut active_loop_dec: Option<(usize, Result<i64, ConcreteEvalErr>)> = None;
-    let mut steps = 0usize;
 
     loop {
-        if steps >= max_steps {
+        if *steps_left == 0 {
             return ConcreteTraceOutcome::Aborted;
         }
-        steps += 1;
+        *steps_left -= 1;
 
-        if let Some(&loop_idx) = loop_by_hdr.get(&cur_bb) {
-            let lp = &mf.loops[loop_idx];
-            let is_backedge = prev_bb.is_some_and(|p| {
-                lp.loop_blocks.contains(&BlockId(p as u32))
-            });
-            let lscope = ConcreteScope::LoopSpec {
-                entry_var_map: &lp.entry_var_map,
-                locals: &locals,
-                global_consts,
-            };
-            if !is_backedge {
-                for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
-                    match eval_contract_expr_concrete(inv_expr, lscope) {
-                        Ok(MirValue::Bool(true)) => {}
-                        Ok(MirValue::Bool(false)) => {
-                            return ConcreteTraceOutcome::LoopBaseFailed { loop_idx, inv_idx };
-                        }
-                        Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
-                            return ConcreteTraceOutcome::DivFault(DivCheckSite {
-                                origin: DivOrigin::LoopInvBase { loop_idx, inv_idx },
-                                span_start,
-                                span_end,
-                            });
-                        }
-                        _ => return ConcreteTraceOutcome::Aborted,
-                    }
-                }
-            } else {
-                if let Some((al, prev_dec_res)) = active_loop_dec {
-                    if al == loop_idx {
-                        let prev_dec = match prev_dec_res {
-                            Ok(d) => d,
+        if monitor_specs {
+            if let Some(&loop_idx) = loop_by_hdr.get(&cur_bb) {
+                let lp = &mf.loops[loop_idx];
+                let is_backedge = prev_bb.is_some_and(|p| {
+                    lp.loop_blocks.contains(&BlockId(p as u32))
+                });
+                let lscope = ConcreteScope::LoopSpec {
+                    entry_var_map: &lp.entry_var_map,
+                    locals: &locals,
+                    local_shapes,
+                    global_consts: ctx.global_consts,
+                };
+                if !is_backedge {
+                    for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+                        match eval_contract_expr_concrete(inv_expr, lscope, ctx) {
+                            Ok(MirValue::Bool(true)) => {}
+                            Ok(MirValue::Bool(false)) => {
+                                return ConcreteTraceOutcome::LoopBaseFailed { loop_idx, inv_idx };
+                            }
                             Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
                                 return ConcreteTraceOutcome::DivFault(DivCheckSite {
-                                    origin: DivOrigin::LoopDecPre { loop_idx },
-                                    span_start,
-                                    span_end,
-                                });
-                            }
-                            Err(ConcreteEvalErr::Unsupported) => {
-                                return ConcreteTraceOutcome::Aborted;
-                            }
-                        };
-                        if prev_dec < 0 {
-                            return ConcreteTraceOutcome::DecreasesNonNegFailed { loop_idx };
-                        }
-                        let Some(dec_expr) = &lp.decreases else {
-                            return ConcreteTraceOutcome::Aborted;
-                        };
-                        let post_dec = match eval_contract_expr_concrete(dec_expr, lscope) {
-                            Ok(MirValue::Int(d)) => d,
-                            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
-                                return ConcreteTraceOutcome::DivFault(DivCheckSite {
-                                    origin: DivOrigin::LoopDecPost { loop_idx },
+                                    origin: DivOrigin::LoopInvBase { loop_idx, inv_idx },
                                     span_start,
                                     span_end,
                                 });
                             }
                             _ => return ConcreteTraceOutcome::Aborted,
-                        };
-                        if !(post_dec < prev_dec) {
-                            return ConcreteTraceOutcome::DecreasesStrictFailed { loop_idx };
+                        }
+                    }
+                } else {
+                    if let Some((al, prev_dec_res)) = active_loop_dec {
+                        if al == loop_idx {
+                            let prev_dec = match prev_dec_res {
+                                Ok(d) => d,
+                                Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                    return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                        origin: DivOrigin::LoopDecPre { loop_idx },
+                                        span_start,
+                                        span_end,
+                                    });
+                                }
+                                Err(ConcreteEvalErr::Unsupported) => {
+                                    return ConcreteTraceOutcome::Aborted;
+                                }
+                            };
+                            if prev_dec < 0 {
+                                return ConcreteTraceOutcome::DecreasesNonNegFailed { loop_idx };
+                            }
+                            let Some(dec_expr) = &lp.decreases else {
+                                return ConcreteTraceOutcome::Aborted;
+                            };
+                            let post_dec = match eval_contract_expr_concrete(dec_expr, lscope, ctx) {
+                                Ok(MirValue::Int(d)) => d,
+                                Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                    return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                        origin: DivOrigin::LoopDecPost { loop_idx },
+                                        span_start,
+                                        span_end,
+                                    });
+                                }
+                                _ => return ConcreteTraceOutcome::Aborted,
+                            };
+                            if !(post_dec < prev_dec) {
+                                return ConcreteTraceOutcome::DecreasesStrictFailed { loop_idx };
+                            }
+                        }
+                    }
+                    for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+                        match eval_contract_expr_concrete(inv_expr, lscope, ctx) {
+                            Ok(MirValue::Bool(true)) => {}
+                            Ok(MirValue::Bool(false)) => {
+                                return ConcreteTraceOutcome::LoopStepFailed { loop_idx, inv_idx };
+                            }
+                            Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                    origin: DivOrigin::LoopInvStep { loop_idx, inv_idx },
+                                    span_start,
+                                    span_end,
+                                });
+                            }
+                            _ => return ConcreteTraceOutcome::Aborted,
                         }
                     }
                 }
-                for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
-                    match eval_contract_expr_concrete(inv_expr, lscope) {
-                        Ok(MirValue::Bool(true)) => {}
-                        Ok(MirValue::Bool(false)) => {
-                            return ConcreteTraceOutcome::LoopStepFailed { loop_idx, inv_idx };
-                        }
-                        Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
-                            return ConcreteTraceOutcome::DivFault(DivCheckSite {
-                                origin: DivOrigin::LoopInvStep { loop_idx, inv_idx },
-                                span_start,
-                                span_end,
-                            });
-                        }
-                        _ => return ConcreteTraceOutcome::Aborted,
-                    }
+                if let Some(dec_expr) = &lp.decreases {
+                    let dec_res = match eval_contract_expr_concrete(dec_expr, lscope, ctx) {
+                        Ok(MirValue::Int(d)) => Ok(d),
+                        Err(e @ ConcreteEvalErr::DivFault { .. }) => Err(e),
+                        _ => Err(ConcreteEvalErr::Unsupported),
+                    };
+                    active_loop_dec = Some((loop_idx, dec_res));
+                } else {
+                    active_loop_dec = None;
                 }
-            }
-            if let Some(dec_expr) = &lp.decreases {
-                let dec_res = match eval_contract_expr_concrete(dec_expr, lscope) {
-                    Ok(MirValue::Int(d)) => Ok(d),
-                    Err(e @ ConcreteEvalErr::DivFault { .. }) => Err(e),
-                    _ => Err(ConcreteEvalErr::Unsupported),
-                };
-                active_loop_dec = Some((loop_idx, dec_res));
-            } else {
-                active_loop_dec = None;
             }
         }
 
@@ -1458,6 +2678,221 @@ fn run_concrete_mir_trace(
                         return ConcreteTraceOutcome::Aborted;
                     };
                     locals.insert(name.clone(), v);
+                }
+                MirInst::CastInt { dst, operand, bits, signed } => {
+                    let Some(MirValue::Int(n)) = vals.get(operand) else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    let Ok(res) = eval_cast_int(*n, *bits, *signed) else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    vals.insert(*dst, MirValue::Int(res));
+                }
+                MirInst::AllocRecord { dst, record, fields, .. } => {
+                    let mut map = BTreeMap::new();
+                    for (fname, fval) in fields {
+                        let Some(v) = vals.get(fval).cloned() else {
+                            return ConcreteTraceOutcome::Aborted;
+                        };
+                        map.insert(fname.clone(), v);
+                    }
+                    vals.insert(
+                        *dst,
+                        MirValue::Record {
+                            name: record.clone(),
+                            fields: map,
+                        },
+                    );
+                }
+                MirInst::FieldLoad { dst, target, field, .. } => {
+                    let Some(MirValue::Record { fields, .. }) = vals.get(target) else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    let Some(fv) = fields.get(field).cloned() else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    vals.insert(*dst, fv);
+                }
+                MirInst::FieldStore { dst, target, field, val } => {
+                    let Some(MirValue::Record { name, fields }) = vals.get(target).cloned() else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    let Some(nv) = vals.get(val).cloned() else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    let mut fields = fields;
+                    if !fields.contains_key(field) {
+                        return ConcreteTraceOutcome::Aborted;
+                    }
+                    fields.insert(field.clone(), nv);
+                    vals.insert(*dst, MirValue::Record { name, fields });
+                }
+                MirInst::Call { dst, callee, args: cargs, .. } => {
+                    let mut eval_args = Vec::with_capacity(cargs.len());
+                    for a in cargs {
+                        let Some(v) = vals.get(a).cloned() else {
+                            return ConcreteTraceOutcome::Aborted;
+                        };
+                        eval_args.push(v);
+                    }
+                    let (Some(callee_decl), Some(callee_mf)) = (
+                        ctx.decl_map.get(callee).copied(),
+                        ctx.mir_fn_map.get(callee).copied(),
+                    ) else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    if callee_decl.params.len() != eval_args.len() {
+                        return ConcreteTraceOutcome::Aborted;
+                    }
+                    if monitor_specs {
+                        let mut callee_param_map = BTreeMap::new();
+                        let mut callee_param_shapes = BTreeMap::new();
+                        for (pidx, (p, av)) in callee_decl.params.iter().zip(eval_args.iter()).enumerate() {
+                            callee_param_map.insert(p.name.clone(), av.clone());
+                            let Ok(resolved_p) = resolve_milestone3_type(&p.ty, ctx.type_aliases, ctx.records) else {
+                                return ConcreteTraceOutcome::Aborted;
+                            };
+                            if let MirValShape::Scalar(spec) = resolved_p.shape {
+                                if !scalar_val_in_spec_range(av, spec) {
+                                    return ConcreteTraceOutcome::CallPrecondFailed {
+                                        bb: cur_bb,
+                                        inst_idx,
+                                        kind: CallPrecondKind::NarrowArgRange,
+                                        idx: pidx,
+                                    };
+                                }
+                            }
+                            callee_param_shapes.insert(p.name.clone(), resolved_p.shape);
+                        }
+                        let mut alias_idx = 0usize;
+                        for (p, av) in callee_decl.params.iter().zip(eval_args.iter()) {
+                            let Ok(resolved_p) = resolve_milestone3_type(&p.ty, ctx.type_aliases, ctx.records) else {
+                                return ConcreteTraceOutcome::Aborted;
+                            };
+                            for pred in &resolved_p.predicates {
+                                match eval_contract_expr_concrete(
+                                    pred,
+                                    ConcreteScope::AliasDecl {
+                                        global_consts: ctx.global_consts,
+                                        self_val: av,
+                                        self_shape: &resolved_p.shape,
+                                    },
+                                    ctx,
+                                ) {
+                                    Ok(MirValue::Bool(true)) => {}
+                                    Ok(MirValue::Bool(false)) => {
+                                        return ConcreteTraceOutcome::CallPrecondFailed {
+                                            bb: cur_bb,
+                                            inst_idx,
+                                            kind: CallPrecondKind::AliasParamPred,
+                                            idx: alias_idx,
+                                        };
+                                    }
+                                    Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                        return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                            origin: DivOrigin::CallPrecond {
+                                                bb: cur_bb,
+                                                inst_idx,
+                                                kind: CallPrecondKind::AliasParamPred,
+                                                idx: alias_idx,
+                                            },
+                                            span_start,
+                                            span_end,
+                                        });
+                                    }
+                                    _ => return ConcreteTraceOutcome::Aborted,
+                                }
+                                alias_idx += 1;
+                            }
+                        }
+                        let mut inline_idx = 0usize;
+                        for (p, av) in callee_decl.params.iter().zip(eval_args.iter()) {
+                            if let Some(ipred) = &p.predicate {
+                                let Some(pshape) = callee_param_shapes.get(&p.name) else {
+                                    return ConcreteTraceOutcome::Aborted;
+                                };
+                                match eval_contract_expr_concrete(
+                                    ipred,
+                                    ConcreteScope::FnContract {
+                                        params: &callee_param_map,
+                                        param_shapes: &callee_param_shapes,
+                                        global_consts: ctx.global_consts,
+                                        result_val: None,
+                                        self_val: Some((av, pshape)),
+                                    },
+                                    ctx,
+                                ) {
+                                    Ok(MirValue::Bool(true)) => {}
+                                    Ok(MirValue::Bool(false)) => {
+                                        return ConcreteTraceOutcome::CallPrecondFailed {
+                                            bb: cur_bb,
+                                            inst_idx,
+                                            kind: CallPrecondKind::InlineParamPred,
+                                            idx: inline_idx,
+                                        };
+                                    }
+                                    Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                        return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                            origin: DivOrigin::CallPrecond {
+                                                bb: cur_bb,
+                                                inst_idx,
+                                                kind: CallPrecondKind::InlineParamPred,
+                                                idx: inline_idx,
+                                            },
+                                            span_start,
+                                            span_end,
+                                        });
+                                    }
+                                    _ => return ConcreteTraceOutcome::Aborted,
+                                }
+                                inline_idx += 1;
+                            }
+                        }
+                        for (ridx, req) in callee_decl.requires.iter().enumerate() {
+                            match eval_contract_expr_concrete(
+                                req,
+                                ConcreteScope::FnContract {
+                                    params: &callee_param_map,
+                                    param_shapes: &callee_param_shapes,
+                                    global_consts: ctx.global_consts,
+                                    result_val: None,
+                                    self_val: None,
+                                },
+                                ctx,
+                            ) {
+                                Ok(MirValue::Bool(true)) => {}
+                                Ok(MirValue::Bool(false)) => {
+                                    return ConcreteTraceOutcome::CallPrecondFailed {
+                                        bb: cur_bb,
+                                        inst_idx,
+                                        kind: CallPrecondKind::Requires,
+                                        idx: ridx,
+                                    };
+                                }
+                                Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
+                                    return ConcreteTraceOutcome::DivFault(DivCheckSite {
+                                        origin: DivOrigin::CallPrecond {
+                                            bb: cur_bb,
+                                            inst_idx,
+                                            kind: CallPrecondKind::Requires,
+                                            idx: ridx,
+                                        },
+                                        span_start,
+                                        span_end,
+                                    });
+                                }
+                                _ => return ConcreteTraceOutcome::Aborted,
+                            }
+                        }
+                    }
+                    let empty_loops = BTreeMap::new();
+                    let empty_lshapes = BTreeMap::new();
+                    match run_concrete_mir_trace(callee_mf, &empty_loops, &eval_args, &empty_lshapes, ctx, steps_left, false) {
+                        ConcreteTraceOutcome::Returned(rv) => {
+                            vals.insert(*dst, rv);
+                        }
+                        _ => return ConcreteTraceOutcome::Aborted,
+                    }
                 }
                 MirInst::UnaryOp { dst, op, operand, .. } => {
                     let Some(ov) = vals.get(operand).cloned() else {
@@ -1578,28 +3013,24 @@ enum ConcretePrecondStatus {
 fn concrete_entry_preconditions_status(
     fdecl: &FnDecl,
     param_map: &BTreeMap<String, MirValue>,
+    param_shapes: &BTreeMap<String, MirValShape>,
     alias_param_preds: &[(String, Expr)],
     inline_param_preds: &[(String, Expr)],
-    global_consts: &BTreeMap<String, &ConstDecl>,
+    ctx: &MirVerifyCtx<'_>,
 ) -> ConcretePrecondStatus {
-    let mut param_by_sym: BTreeMap<String, &MirValue> = BTreeMap::new();
-    for p in &fdecl.params {
-        let sym = format!("__mir_param_{}", smt_ident(&p.name));
-        if let Some(v) = param_map.get(&p.name) {
-            param_by_sym.insert(sym, v);
-        }
-    }
     let mut faults: Vec<DivCheckSite> = Vec::new();
-    for (idx, (psym, pred)) in alias_param_preds.iter().enumerate() {
-        let Some(sv) = param_by_sym.get(psym) else {
+    for (idx, (pname, pred)) in alias_param_preds.iter().enumerate() {
+        let (Some(sv), Some(ssh)) = (param_map.get(pname), param_shapes.get(pname)) else {
             return ConcretePrecondStatus::Violated;
         };
         match eval_contract_expr_concrete(
             pred,
             ConcreteScope::AliasDecl {
-                global_consts,
+                global_consts: ctx.global_consts,
                 self_val: sv,
+                self_shape: ssh,
             },
+            ctx,
         ) {
             Ok(MirValue::Bool(true)) => {}
             Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
@@ -1612,18 +3043,20 @@ fn concrete_entry_preconditions_status(
             _ => return ConcretePrecondStatus::Violated,
         }
     }
-    for (idx, (psym, pred)) in inline_param_preds.iter().enumerate() {
-        let Some(sv) = param_by_sym.get(psym) else {
+    for (idx, (pname, pred)) in inline_param_preds.iter().enumerate() {
+        let (Some(sv), Some(ssh)) = (param_map.get(pname), param_shapes.get(pname)) else {
             return ConcretePrecondStatus::Violated;
         };
         match eval_contract_expr_concrete(
             pred,
             ConcreteScope::FnContract {
                 params: param_map,
-                global_consts,
+                param_shapes,
+                global_consts: ctx.global_consts,
                 result_val: None,
-                self_val: Some(sv),
+                self_val: Some((sv, ssh)),
             },
+            ctx,
         ) {
             Ok(MirValue::Bool(true)) => {}
             Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
@@ -1641,10 +3074,12 @@ fn concrete_entry_preconditions_status(
             req,
             ConcreteScope::FnContract {
                 params: param_map,
-                global_consts,
+                param_shapes,
+                global_consts: ctx.global_consts,
                 result_val: None,
                 self_val: None,
             },
+            ctx,
         ) {
             Ok(MirValue::Bool(true)) => {}
             Err(ConcreteEvalErr::DivFault { span_start, span_end }) => {
@@ -1687,35 +3122,44 @@ enum ConcreteGoalCheck<'a> {
     DecreasesNonNeg { loop_idx: usize },
     DecreasesStrict { loop_idx: usize },
     LoopStep { loop_idx: usize, inv_idx: usize },
+    CallPrecond {
+        bb: usize,
+        inst_idx: usize,
+        kind: CallPrecondKind,
+        idx: usize,
+    },
     Ensures(&'a Expr),
     ReturnAliasPred(&'a Expr),
 }
 
 #[allow(clippy::too_many_arguments)]
-fn confirm_or_unknown_with_loops(
+fn confirm_or_unknown_with_abstraction(
     clause: String,
     raw_model: BTreeMap<String, String>,
     check: ConcreteGoalCheck<'_>,
     fdecl: &FnDecl,
     mf: &MirFunction,
     loop_by_hdr: &BTreeMap<usize, usize>,
-    param_sorts: &BTreeMap<String, SmtSort>,
+    param_shapes: &BTreeMap<String, MirValShape>,
+    local_shapes: &BTreeMap<String, MirValShape>,
+    ret_shape: &MirValShape,
     alias_param_preds: &[(String, Expr)],
     inline_param_preds: &[(String, Expr)],
-    global_consts: &BTreeMap<String, &ConstDecl>,
+    ctx: &MirVerifyCtx<'_>,
 ) -> MirVerifyOutcome {
-    let Some((args, param_map)) = extract_concrete_params(fdecl, param_sorts, &raw_model) else {
+    let Some((args, param_map)) = extract_concrete_params(fdecl, param_shapes, &raw_model) else {
         return MirVerifyOutcome::Unknown(format!(
-            "{} could not be proved from loop invariant (concrete input extraction failed)",
+            "{} could not be proved from loop/call abstraction (concrete input extraction failed)",
             clause
         ));
     };
     match concrete_entry_preconditions_status(
         fdecl,
         &param_map,
+        param_shapes,
         alias_param_preds,
         inline_param_preds,
-        global_consts,
+        ctx,
     ) {
         ConcretePrecondStatus::Satisfied => {}
         ConcretePrecondStatus::DivFaults(faults) => {
@@ -1728,18 +3172,19 @@ fn confirm_or_unknown_with_loops(
                 }
             }
             return MirVerifyOutcome::Unknown(format!(
-                "{} could not be proved from loop invariant (entry precondition division fault at different site)",
+                "{} could not be proved from loop/call abstraction (entry precondition division fault at different site)",
                 clause
             ));
         }
         ConcretePrecondStatus::Violated => {
             return MirVerifyOutcome::Unknown(format!(
-                "{} could not be proved from loop invariant (model does not satisfy entry preconditions)",
+                "{} could not be proved from loop/call abstraction (model does not satisfy entry preconditions)",
                 clause
             ));
         }
     }
-    let trace = run_concrete_mir_trace(mf, loop_by_hdr, &args, global_consts, 200_000);
+    let mut steps_left = 200_000usize;
+    let trace = run_concrete_mir_trace(mf, loop_by_hdr, &args, local_shapes, ctx, &mut steps_left, true);
     match (check, trace) {
         (ConcreteGoalCheck::DivSafety(expected_site), ConcreteTraceOutcome::DivFault(actual_site))
             if div_site_matches(expected_site, actual_site) =>
@@ -1755,11 +3200,12 @@ fn confirm_or_unknown_with_loops(
         ) => {
             let scope = ConcreteScope::FnContract {
                 params: &param_map,
-                global_consts,
-                result_val: Some(&actual_ret),
+                param_shapes,
+                global_consts: ctx.global_consts,
+                result_val: Some((&actual_ret, ret_shape)),
                 self_val: None,
             };
-            if eval_contract_expr_concrete(expr, scope)
+            if eval_contract_expr_concrete(expr, scope, ctx)
                 == Err(ConcreteEvalErr::DivFault {
                     span_start: site.span_start,
                     span_end: site.span_end,
@@ -1771,7 +3217,7 @@ fn confirm_or_unknown_with_loops(
                 }
             } else {
                 MirVerifyOutcome::Unknown(format!(
-                    "{} could not be proved from loop invariant (concrete execution did not fault at same site)",
+                    "{} could not be proved from loop/call abstraction (concrete execution did not fault at same site)",
                     clause
                 ))
             }
@@ -1781,10 +3227,11 @@ fn confirm_or_unknown_with_loops(
             ConcreteTraceOutcome::Returned(actual_ret),
         ) => {
             let scope = ConcreteScope::AliasDecl {
-                global_consts,
+                global_consts: ctx.global_consts,
                 self_val: &actual_ret,
+                self_shape: ret_shape,
             };
-            if eval_contract_expr_concrete(pred, scope)
+            if eval_contract_expr_concrete(pred, scope, ctx)
                 == Err(ConcreteEvalErr::DivFault {
                     span_start: site.span_start,
                     span_end: site.span_end,
@@ -1796,7 +3243,7 @@ fn confirm_or_unknown_with_loops(
                 }
             } else {
                 MirVerifyOutcome::Unknown(format!(
-                    "{} could not be proved from loop invariant (concrete execution did not fault at same site)",
+                    "{} could not be proved from loop/call abstraction (concrete execution did not fault at same site)",
                     clause
                 ))
             }
@@ -1835,44 +3282,58 @@ fn confirm_or_unknown_with_loops(
             clause,
             counterexample: concrete_param_counterexample(&param_map, None),
         },
+        (
+            ConcreteGoalCheck::CallPrecond { bb, inst_idx, kind, idx },
+            ConcreteTraceOutcome::CallPrecondFailed {
+                bb: fbb,
+                inst_idx: fii,
+                kind: fk,
+                idx: fi,
+            },
+        ) if fbb == bb && fii == inst_idx && fk == kind && fi == idx => MirVerifyOutcome::Refuted {
+            clause,
+            counterexample: concrete_param_counterexample(&param_map, None),
+        },
         (ConcreteGoalCheck::Ensures(expr), ConcreteTraceOutcome::Returned(actual_ret)) => {
             let scope = ConcreteScope::FnContract {
                 params: &param_map,
-                global_consts,
-                result_val: Some(&actual_ret),
+                param_shapes,
+                global_consts: ctx.global_consts,
+                result_val: Some((&actual_ret, ret_shape)),
                 self_val: None,
             };
-            if eval_contract_expr_concrete(expr, scope) == Ok(MirValue::Bool(false)) {
+            if eval_contract_expr_concrete(expr, scope, ctx) == Ok(MirValue::Bool(false)) {
                 MirVerifyOutcome::Refuted {
                     clause,
                     counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
                 }
             } else {
                 MirVerifyOutcome::Unknown(format!(
-                    "{} could not be proved from loop invariant (concrete execution satisfied contract)",
+                    "{} could not be proved from loop/call abstraction (concrete execution satisfied contract)",
                     clause
                 ))
             }
         }
         (ConcreteGoalCheck::ReturnAliasPred(pred), ConcreteTraceOutcome::Returned(actual_ret)) => {
             let scope = ConcreteScope::AliasDecl {
-                global_consts,
+                global_consts: ctx.global_consts,
                 self_val: &actual_ret,
+                self_shape: ret_shape,
             };
-            if eval_contract_expr_concrete(pred, scope) == Ok(MirValue::Bool(false)) {
+            if eval_contract_expr_concrete(pred, scope, ctx) == Ok(MirValue::Bool(false)) {
                 MirVerifyOutcome::Refuted {
                     clause,
                     counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
                 }
             } else {
                 MirVerifyOutcome::Unknown(format!(
-                    "{} could not be proved from loop invariant (concrete execution satisfied refinement)",
+                    "{} could not be proved from loop/call abstraction (concrete execution satisfied refinement)",
                     clause
                 ))
             }
         }
         _ => MirVerifyOutcome::Unknown(format!(
-            "{} could not be proved from loop invariant (solver model not confirmed on concrete execution)",
+            "{} could not be proved from loop/call abstraction (solver model not confirmed on concrete execution)",
             clause
         )),
     }
@@ -1890,10 +3351,11 @@ fn eval_loop_entry_cond_smt(
     loop_idx: usize,
     topo: &[usize],
     entry_rc: &str,
-    entry_locals: &BTreeMap<String, String>,
-    outer_val_smt: &BTreeMap<MirVal, String>,
-    outer_val_sorts: &BTreeMap<MirVal, (&'static str, SmtSort)>,
-    local_sorts: &BTreeMap<String, (&'static str, SmtSort)>,
+    entry_locals: &BTreeMap<String, SymVal>,
+    outer_val_smt: &BTreeMap<MirVal, SymVal>,
+    outer_val_shapes: &BTreeMap<MirVal, MirValShape>,
+    local_shapes: &BTreeMap<String, MirValShape>,
+    ctx: &MirVerifyCtx<'_>,
     decls: &mut Vec<String>,
     assertions: &mut Vec<String>,
     div_checks: &mut Vec<TaggedDivCheck>,
@@ -1913,9 +3375,9 @@ fn eval_loop_entry_cond_smt(
     }
 
     let mut sub_incoming: BTreeMap<usize, Vec<IncomingEdge>> = BTreeMap::new();
-    let mut sub_val_smt: BTreeMap<MirVal, String> = outer_val_smt.clone();
-    let mut sub_val_sorts: BTreeMap<MirVal, (&'static str, SmtSort)> = outer_val_sorts.clone();
-    let mut sub_local_sorts: BTreeMap<String, (&'static str, SmtSort)> = local_sorts.clone();
+    let mut sub_val_smt: BTreeMap<MirVal, SymVal> = outer_val_smt.clone();
+    let mut sub_val_shapes: BTreeMap<MirVal, MirValShape> = outer_val_shapes.clone();
+    let mut sub_local_shapes: BTreeMap<String, MirValShape> = local_shapes.clone();
     let mut enter_conds: Vec<String> = Vec::new();
     let mut zero_exit_conds: Vec<String> = Vec::new();
     let mut sub_merge_counter = 0usize;
@@ -1942,17 +3404,16 @@ fn eval_loop_entry_cond_smt(
             assertions.push(format!("(assert (= {} {}))", rc_sym, rc_expr));
 
             for (pi, bp) in bb.params.iter().enumerate() {
-                let (smt_ty, sort) = mir_ty_to_smt_sort(bp.ty)?;
-                let vsym = format!("__mir_le_{}_v_{}", loop_idx, bp.val.0);
-                decls.push(format!("(declare-const {} {})", vsym, smt_ty));
-                let pairs: Vec<(&str, &str)> = edges
+                let shapes: Vec<&MirValShape> = edges.iter().map(|e| &e.arg_shapes[pi]).collect();
+                let unified = unify_mir_val_shapes(&shapes)?;
+                let pairs: Vec<(&str, &SymVal)> = edges
                     .iter()
-                    .map(|e| (e.edge_cond.as_str(), e.args[pi].as_str()))
+                    .map(|e| (e.edge_cond.as_str(), &e.args[pi]))
                     .collect();
-                let merged = build_ite_chain(&pairs);
-                assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", vsym, merged)));
-                sub_val_smt.insert(bp.val, vsym);
-                sub_val_sorts.insert(bp.val, (smt_ty, sort));
+                let vsym = format!("__mir_le_{}_v_{}", loop_idx, bp.val.0);
+                let merged = merge_sym_vals(&vsym, &rc_sym, &unified, &pairs, decls, assertions)?;
+                sub_val_smt.insert(bp.val, merged);
+                sub_val_shapes.insert(bp.val, unified);
             }
 
             let mut common_slots: BTreeSet<String> = BTreeSet::new();
@@ -1970,19 +3431,17 @@ fn eval_loop_entry_cond_smt(
                 if edges.iter().all(|e| &e.locals[&slot] == first_val) {
                     merged_locals.insert(slot, first_val.clone());
                 } else {
-                    let Some(&(smt_ty, _)) = sub_local_sorts.get(&slot) else {
+                    let Some(shape) = sub_local_shapes.get(&slot).cloned() else {
                         return Err(format!("local slot `{}` has unsupported MIR type", slot));
                     };
                     let msym = format!("__mir_le_{}_slot_{}_{}", loop_idx, bi, sub_merge_counter);
                     sub_merge_counter += 1;
-                    decls.push(format!("(declare-const {} {})", msym, smt_ty));
-                    let pairs: Vec<(&str, &str)> = edges
+                    let pairs: Vec<(&str, &SymVal)> = edges
                         .iter()
-                        .map(|e| (e.edge_cond.as_str(), e.locals[&slot].as_str()))
+                        .map(|e| (e.edge_cond.as_str(), &e.locals[&slot]))
                         .collect();
-                    let merged = build_ite_chain(&pairs);
-                    assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", msym, merged)));
-                    merged_locals.insert(slot, msym);
+                    let merged = merge_sym_vals(&msym, &rc_sym, &shape, &pairs, decls, assertions)?;
+                    merged_locals.insert(slot, merged);
                 }
             }
             (rc_sym, merged_locals)
@@ -1996,12 +3455,12 @@ fn eval_loop_entry_cond_smt(
                     } else {
                         val.to_string()
                     };
-                    sub_val_smt.insert(*dst, lit);
-                    sub_val_sorts.insert(*dst, ("Int", SmtSort::Int));
+                    sub_val_smt.insert(*dst, SymVal::Scalar(lit));
+                    sub_val_shapes.insert(*dst, MirValShape::Scalar(ScalarSpec::Int { bits: 64, signed: true }));
                 }
                 MirInst::ConstBool { dst, val } => {
-                    sub_val_smt.insert(*dst, if *val { "true".into() } else { "false".into() });
-                    sub_val_sorts.insert(*dst, ("Bool", SmtSort::Bool));
+                    sub_val_smt.insert(*dst, SymVal::Scalar(if *val { "true".into() } else { "false".into() }));
+                    sub_val_shapes.insert(*dst, MirValShape::Scalar(ScalarSpec::Bool));
                 }
                 MirInst::ConstUnit { .. } | MirInst::RcMove { .. } => {}
                 MirInst::Unsupported { reason, .. } => return Err(reason.clone()),
@@ -2009,54 +3468,134 @@ fn eval_loop_entry_cond_smt(
                     let Some(cur) = cur_locals.get(name).cloned() else {
                         return Err(format!("load of uninitialized/external local `{}` in loop cond", name));
                     };
-                    let pair = mir_ty_to_smt_sort(*ty)?;
+                    let shape = if let Some(sh) = sub_local_shapes.get(name).cloned() {
+                        sh
+                    } else {
+                        MirValShape::Scalar(mir_ty_to_scalar_spec(*ty)?)
+                    };
                     sub_val_smt.insert(*dst, cur);
-                    sub_val_sorts.insert(*dst, pair);
+                    sub_val_shapes.insert(*dst, shape);
                 }
                 MirInst::StoreLocal { name, val } => {
-                    let Some(v) = sub_val_smt.get(val).cloned() else {
+                    let (Some(v), Some(sh)) = (sub_val_smt.get(val).cloned(), sub_val_shapes.get(val).cloned()) else {
                         return Err(format!("store of unsupported value %{} in loop cond", val.0));
                     };
-                    if let Some(&pair) = sub_val_sorts.get(val) {
-                        sub_local_sorts.entry(name.clone()).or_insert(pair);
-                    }
+                    sub_local_shapes.entry(name.clone()).or_insert(sh);
                     cur_locals.insert(name.clone(), v);
                 }
+                MirInst::CastInt { dst, operand, bits, signed } => {
+                    let Some(ov) = sub_val_smt.get(operand).and_then(SymVal::as_scalar) else {
+                        return Err("missing cast operand in loop cond".into());
+                    };
+                    if !matches!(sub_val_shapes.get(operand), Some(MirValShape::Scalar(ScalarSpec::Int { .. }))) {
+                        return Err("cast requires integer operand in loop cond".into());
+                    }
+                    let expr_s = encode_cast_int_smt(ov, *bits, *signed)?;
+                    let vsym = format!("__mir_le_{}_v_{}", loop_idx, dst.0);
+                    decls.push(format!("(declare-const {} Int)", vsym));
+                    assertions.push(assert_under_cond(&rc, &format!("(= {} {})", vsym, expr_s)));
+                    sub_val_smt.insert(*dst, SymVal::Scalar(vsym));
+                    sub_val_shapes.insert(
+                        *dst,
+                        MirValShape::Scalar(ScalarSpec::Int { bits: *bits, signed: *signed }),
+                    );
+                }
+                MirInst::AllocRecord { dst, record, fields, .. } => {
+                    let Some(rdecl) = ctx.records.get(record).copied() else {
+                        return Err(format!("unknown record `{}` in loop cond", record));
+                    };
+                    let MirValShape::Record { name, fields: expected } =
+                        resolve_flat_scalar_record(rdecl, ctx.type_aliases)?
+                    else {
+                        return Err(format!("record `{}` is not flat scalar in loop cond", record));
+                    };
+                    if fields.len() != expected.len() {
+                        return Err(format!("incomplete record `{}` in loop cond", record));
+                    }
+                    let mut fvals = BTreeMap::new();
+                    for (fnm, fv) in fields {
+                        let Some(fs) = sub_val_smt.get(fv).and_then(SymVal::as_scalar) else {
+                            return Err(format!("non-scalar field `{}` in loop cond", fnm));
+                        };
+                        if !expected.contains_key(fnm) {
+                            return Err(format!("unknown field `{}` in loop cond", fnm));
+                        }
+                        fvals.insert(fnm.clone(), fs.to_string());
+                    }
+                    sub_val_smt.insert(*dst, SymVal::Record { name: name.clone(), fields: fvals });
+                    sub_val_shapes.insert(*dst, MirValShape::Record { name, fields: expected });
+                }
+                MirInst::FieldLoad { dst, target, field, .. } => {
+                    let (
+                        Some(SymVal::Record { fields, .. }),
+                        Some(MirValShape::Record { fields: fshapes, .. }),
+                    ) = (sub_val_smt.get(target), sub_val_shapes.get(target))
+                    else {
+                        return Err("field load on non-record in loop cond".into());
+                    };
+                    let (Some(fv), Some(&fspec)) = (fields.get(field), fshapes.get(field)) else {
+                        return Err(format!("missing field `{}` in loop cond", field));
+                    };
+                    sub_val_smt.insert(*dst, SymVal::Scalar(fv.clone()));
+                    sub_val_shapes.insert(*dst, MirValShape::Scalar(fspec));
+                }
+                MirInst::FieldStore { dst, target, field, val } => {
+                    let (
+                        Some(SymVal::Record { name, fields }),
+                        Some(MirValShape::Record { fields: fshapes, .. }),
+                    ) = (sub_val_smt.get(target).cloned(), sub_val_shapes.get(target).cloned())
+                    else {
+                        return Err("field store on non-record in loop cond".into());
+                    };
+                    let Some(nv) = sub_val_smt.get(val).and_then(SymVal::as_scalar) else {
+                        return Err("non-scalar field store value in loop cond".into());
+                    };
+                    if !fshapes.contains_key(field) {
+                        return Err(format!("unknown field `{}` in loop cond", field));
+                    }
+                    let mut fields = fields;
+                    fields.insert(field.clone(), nv.to_string());
+                    sub_val_smt.insert(*dst, SymVal::Record { name: name.clone(), fields });
+                    sub_val_shapes.insert(*dst, MirValShape::Record { name, fields: fshapes });
+                }
                 MirInst::UnaryOp { dst, op, operand, ty } => {
-                    let Some(ov) = sub_val_smt.get(operand) else {
+                    let Some(ov) = sub_val_smt.get(operand).and_then(SymVal::as_scalar) else {
                         return Err("missing unary operand in loop cond".into());
                     };
-                    let (smt_ty, sort) = mir_ty_to_smt_sort(*ty)?;
+                    let spec = mir_ty_to_scalar_spec(*ty)?;
                     let expr_s = match op.as_str() {
                         "Neg" => encode_wrap64_neg(ov),
                         "Not" => format!("(not {})", ov),
                         other => return Err(format!("unary op `{}` not supported in loop cond", other)),
                     };
                     let vsym = format!("__mir_le_{}_v_{}", loop_idx, dst.0);
-                    decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                    decls.push(format!("(declare-const {} {})", vsym, spec.smt_ty()));
                     assertions.push(assert_under_cond(&rc, &format!("(= {} {})", vsym, expr_s)));
-                    sub_val_smt.insert(*dst, vsym);
-                    sub_val_sorts.insert(*dst, (smt_ty, sort));
+                    sub_val_smt.insert(*dst, SymVal::Scalar(vsym));
+                    sub_val_shapes.insert(*dst, MirValShape::Scalar(spec));
                 }
                 MirInst::BinOp { dst, op, lhs, rhs, ty, .. } => {
-                    let (Some(lv), Some(rv)) = (sub_val_smt.get(lhs), sub_val_smt.get(rhs)) else {
+                    let (Some(lv), Some(rv)) = (
+                        sub_val_smt.get(lhs).and_then(SymVal::as_scalar),
+                        sub_val_smt.get(rhs).and_then(SymVal::as_scalar),
+                    ) else {
                         return Err("missing binop operand in loop cond".into());
                     };
-                    let (smt_ty, sort) = mir_ty_to_smt_sort(*ty)?;
+                    let spec = mir_ty_to_scalar_spec(*ty)?;
                     let expr_s = match op.as_str() {
                         "Add" => encode_wrap64_add(lv, rv),
                         "Sub" => encode_wrap64_sub(lv, rv),
                         "Mul" => {
                             *has_nonlinear = true;
-                            mul_overflow_checks.push((rc.clone(), lv.clone(), rv.clone()));
+                            mul_overflow_checks.push((rc.clone(), lv.to_string(), rv.to_string()));
                             format!("(* {} {})", lv, rv)
                         }
                         "Div" => {
                             *has_nonlinear = true;
                             div_checks.push(TaggedDivCheck {
                                 guard: rc.clone(),
-                                lhs: lv.clone(),
-                                denom: rv.clone(),
+                                lhs: lv.to_string(),
+                                denom: rv.to_string(),
                                 site: DivCheckSite {
                                     origin: DivOrigin::MirInst { bb: bi, inst_idx },
                                     span_start: 0,
@@ -2069,8 +3608,8 @@ fn eval_loop_entry_cond_smt(
                             *has_nonlinear = true;
                             div_checks.push(TaggedDivCheck {
                                 guard: rc.clone(),
-                                lhs: lv.clone(),
-                                denom: rv.clone(),
+                                lhs: lv.to_string(),
+                                denom: rv.to_string(),
                                 site: DivCheckSite {
                                     origin: DivOrigin::MirInst { bb: bi, inst_idx },
                                     span_start: 0,
@@ -2091,10 +3630,10 @@ fn eval_loop_entry_cond_smt(
                         other => return Err(format!("binary op `{}` not supported in loop cond", other)),
                     };
                     let vsym = format!("__mir_le_{}_v_{}", loop_idx, dst.0);
-                    decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                    decls.push(format!("(declare-const {} {})", vsym, spec.smt_ty()));
                     assertions.push(assert_under_cond(&rc, &format!("(= {} {})", vsym, expr_s)));
-                    sub_val_smt.insert(*dst, vsym);
-                    sub_val_sorts.insert(*dst, (smt_ty, sort));
+                    sub_val_smt.insert(*dst, SymVal::Scalar(vsym));
+                    sub_val_shapes.insert(*dst, MirValShape::Scalar(spec));
                 }
                 other => {
                     return Err(format!("MIR instruction `{:?}` not supported in loop cond", other));
@@ -2102,7 +3641,7 @@ fn eval_loop_entry_cond_smt(
             }
         }
 
-        let mut dispatch_edge = |target: BlockId, edge_cond: String, args: &[MirVal], locs: BTreeMap<String, String>| -> Result<(), String> {
+        let mut dispatch_edge = |target: BlockId, edge_cond: String, args: &[MirVal], locs: BTreeMap<String, SymVal>| -> Result<(), String> {
             let ti = target.0 as usize;
             if Some(ti) == body_idx {
                 enter_conds.push(edge_cond);
@@ -2112,16 +3651,23 @@ fn eval_loop_entry_cond_smt(
                 Ok(())
             } else if lp.cond_blocks.contains(&target) {
                 let mut eargs = Vec::with_capacity(args.len());
+                let mut eshapes = Vec::with_capacity(args.len());
                 for a in args {
                     let s = sub_val_smt
                         .get(a)
                         .cloned()
                         .ok_or_else(|| format!("missing edge arg %{} in loop cond", a.0))?;
+                    let sh = sub_val_shapes
+                        .get(a)
+                        .cloned()
+                        .ok_or_else(|| format!("missing edge arg shape %{} in loop cond", a.0))?;
                     eargs.push(s);
+                    eshapes.push(sh);
                 }
                 sub_incoming.entry(ti).or_default().push(IncomingEdge {
                     edge_cond,
                     args: eargs,
+                    arg_shapes: eshapes,
                     locals: locs,
                 });
                 Ok(())
@@ -2143,8 +3689,9 @@ fn eval_loop_entry_cond_smt(
             } => {
                 let cs = sub_val_smt
                     .get(cond)
-                    .cloned()
-                    .ok_or_else(|| "missing branch cond in loop cond".to_string())?;
+                    .and_then(SymVal::as_scalar)
+                    .ok_or_else(|| "missing branch cond in loop cond".to_string())?
+                    .to_string();
                 let then_cond = conjoin_cond(&rc, &cs);
                 let else_cond = conjoin_cond(&rc, &format!("(not {})", cs));
                 dispatch_edge(*then_bb, then_cond, then_args, cur_locals.clone())?;
@@ -2254,11 +3801,10 @@ fn discharge_mul_checks(
 fn verify_single_fn_via_mir(
     fdecl: &FnDecl,
     mf: &MirFunction,
-    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
-    global_consts: &BTreeMap<String, &ConstDecl>,
+    ctx: &MirVerifyCtx<'_>,
 ) -> MirVerifyOutcome {
     // 0. Pre-lowering AST subset check (Fail-Closed BEFORE any semantic detail can be lost!).
-    if let Err(reason) = check_ast_milestone2_subset(fdecl, type_aliases) {
+    if let Err(reason) = check_ast_milestone3_subset(fdecl, ctx) {
         return MirVerifyOutcome::Unsupported(reason);
     }
 
@@ -2271,57 +3817,72 @@ fn verify_single_fn_via_mir(
     let Some(ret_ty_ast) = &fdecl.ret_ty else {
         return MirVerifyOutcome::Unsupported("missing return type".into());
     };
-    let resolved_ret = match resolve_milestone1_scalar_type(ret_ty_ast, type_aliases) {
+    let resolved_ret = match resolve_milestone3_type(ret_ty_ast, ctx.type_aliases, ctx.records) {
         Ok(r) => r,
         Err(e) => return MirVerifyOutcome::Unsupported(e),
     };
-    let (ret_smt_ty, ret_sort) = (resolved_ret.smt_ty, resolved_ret.sort);
+    let ret_shape = resolved_ret.shape.clone();
+    let ret_sym_val = match &ret_shape {
+        MirValShape::Scalar(_) => SymVal::Scalar("__mir_result".into()),
+        MirValShape::Record { name, fields } => {
+            let mut fs = BTreeMap::new();
+            for fname in fields.keys() {
+                fs.insert(fname.clone(), format!("__mir_result__fld__{}", smt_ident(fname)));
+            }
+            SymVal::Record {
+                name: name.clone(),
+                fields: fs,
+            }
+        }
+    };
 
     let (topo, loop_by_hdr) = match topological_order_without_backedges(mf) {
         Ok(o) => o,
         Err(e) => return MirVerifyOutcome::Unsupported(e),
     };
 
-    // 3. Build shared SMT header, i64 parameter bounds, declaration-scoped alias predicates,
+    // 3. Build shared SMT header, exact integer bounds, declaration-scoped alias predicates,
     //    function-scoped inline parameter predicates, and `requires`.
     let mut decls: Vec<String> = Vec::new();
     let mut assertions: Vec<String> = Vec::new();
     let mut model_vars: BTreeMap<String, SmtSort> = BTreeMap::new();
-    let mut param_sorts: BTreeMap<String, SmtSort> = BTreeMap::new();
-    let mut init_locals: BTreeMap<String, String> = BTreeMap::new();
-    let mut local_sorts: BTreeMap<String, (&'static str, SmtSort)> = BTreeMap::new();
+    let mut param_vals: BTreeMap<String, (SymVal, MirValShape)> = BTreeMap::new();
+    let mut param_shapes: BTreeMap<String, MirValShape> = BTreeMap::new();
+    let mut init_locals: BTreeMap<String, SymVal> = BTreeMap::new();
+    let mut local_shapes: BTreeMap<String, MirValShape> = BTreeMap::new();
     let mut alias_param_preds: Vec<(String, Expr)> = Vec::new();
     let mut inline_param_preds: Vec<(String, Expr)> = Vec::new();
 
     for p in &fdecl.params {
-        let resolved_p = match resolve_milestone1_scalar_type(&p.ty, type_aliases) {
+        let resolved_p = match resolve_milestone3_type(&p.ty, ctx.type_aliases, ctx.records) {
             Ok(r) => r,
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         };
-        let sym = format!("__mir_param_{}", smt_ident(&p.name));
-        decls.push(format!("(declare-const {} {})", sym, resolved_p.smt_ty));
-        if resolved_p.sort == SmtSort::Int {
-            assertions.push(format!(
-                "(assert (and (>= {} {}) (<= {} {})))",
-                sym, I64_MIN_SMT, sym, I64_MAX_SMT
-            ));
-        }
-        model_vars.insert(sym.clone(), resolved_p.sort);
-        param_sorts.insert(p.name.clone(), resolved_p.sort);
-        init_locals.insert(p.name.clone(), sym.clone());
-        local_sorts.insert(p.name.clone(), (resolved_p.smt_ty, resolved_p.sort));
+        let pfx = format!("__mir_param_{}", smt_ident(&p.name));
+        let psym = declare_shape_symbols(
+            &pfx,
+            &resolved_p.shape,
+            &mut decls,
+            &mut assertions,
+            &mut model_vars,
+            true,
+        );
+        param_vals.insert(p.name.clone(), (psym.clone(), resolved_p.shape.clone()));
+        param_shapes.insert(p.name.clone(), resolved_p.shape.clone());
+        init_locals.insert(p.name.clone(), psym);
+        local_shapes.insert(p.name.clone(), resolved_p.shape);
         for pred in resolved_p.predicates {
-            alias_param_preds.push((sym.clone(), pred));
+            alias_param_preds.push((p.name.clone(), pred));
         }
         if let Some(inline_pred) = &p.predicate {
-            inline_param_preds.push((sym, inline_pred.clone()));
+            inline_param_preds.push((p.name.clone(), inline_pred.clone()));
         }
     }
 
     for (slot, &lty) in &mf.local_types {
-        if !local_sorts.contains_key(slot) {
-            if let Ok(pair) = mir_ty_to_smt_sort(lty) {
-                local_sorts.insert(slot.clone(), pair);
+        if !local_shapes.contains_key(slot) {
+            if let Ok(spec) = mir_ty_to_scalar_spec(lty) {
+                local_shapes.insert(slot.clone(), MirValShape::Scalar(spec));
             }
         }
     }
@@ -2331,13 +3892,16 @@ fn verify_single_fn_via_mir(
     let mut has_nonlinear = false;
 
     // 3a. Encode type-alias parameter predicates strictly at declaration scope (`AliasDecl`)!
-    for (idx, (psym, pred)) in alias_param_preds.iter().enumerate() {
+    for (idx, (pname, pred)) in alias_param_preds.iter().enumerate() {
+        let Some((psym, pshape)) = param_vals.get(pname) else {
+            return MirVerifyOutcome::Unsupported(format!("missing param `{}`", pname));
+        };
         let mut pacc = ContractEncodeAcc::default();
         let scope = ContractScope::AliasDecl {
-            self_sym: Some(psym.as_str()),
-            global_consts,
+            self_val: Some((psym, pshape)),
+            global_consts: ctx.global_consts,
         };
-        match encode_contract_expr(pred, scope, type_aliases, "true", &mut pacc) {
+        match encode_contract_bool(pred, scope, ctx.type_aliases, ctx.records, "true", &mut pacc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
@@ -2347,15 +3911,18 @@ fn verify_single_fn_via_mir(
     }
 
     // 3b. Encode inline parameter predicates (`x Int where self > y`) at function scope.
-    for (idx, (psym, pred)) in inline_param_preds.iter().enumerate() {
+    for (idx, (pname, pred)) in inline_param_preds.iter().enumerate() {
+        let Some((psym, pshape)) = param_vals.get(pname) else {
+            return MirVerifyOutcome::Unsupported(format!("missing param `{}`", pname));
+        };
         let mut pacc = ContractEncodeAcc::default();
         let scope = ContractScope::FnContract {
-            param_sorts: &param_sorts,
-            global_consts,
-            allow_result: false,
-            self_sym: Some(psym.as_str()),
+            params: &param_vals,
+            global_consts: ctx.global_consts,
+            result_val: None,
+            self_val: Some((psym, pshape)),
         };
-        match encode_contract_expr(pred, scope, type_aliases, "true", &mut pacc) {
+        match encode_contract_bool(pred, scope, ctx.type_aliases, ctx.records, "true", &mut pacc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
@@ -2368,12 +3935,12 @@ fn verify_single_fn_via_mir(
     for (idx, req) in fdecl.requires.iter().enumerate() {
         let mut racc = ContractEncodeAcc::default();
         let scope = ContractScope::FnContract {
-            param_sorts: &param_sorts,
-            global_consts,
-            allow_result: false,
-            self_sym: None,
+            params: &param_vals,
+            global_consts: ctx.global_consts,
+            result_val: None,
+            self_val: None,
         };
-        match encode_contract_expr(req, scope, type_aliases, "true", &mut racc) {
+        match encode_contract_bool(req, scope, ctx.type_aliases, ctx.records, "true", &mut racc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
@@ -2385,15 +3952,17 @@ fn verify_single_fn_via_mir(
     // 4. Symbolic execution in DAG topological order (with declared `while` backedges split).
     let n = mf.blocks.len();
     let mut incoming: Vec<Vec<IncomingEdge>> = (0..n).map(|_| Vec::new()).collect();
-    let mut val_smt: BTreeMap<MirVal, String> = BTreeMap::new();
-    let mut val_sort_map: BTreeMap<MirVal, (&'static str, SmtSort)> = BTreeMap::new();
-    let mut return_sites: Vec<(String, Option<String>)> = Vec::new();
+    let mut val_smt: BTreeMap<MirVal, SymVal> = BTreeMap::new();
+    let mut val_shapes: BTreeMap<MirVal, MirValShape> = BTreeMap::new();
+    let mut return_sites: Vec<(String, Option<SymVal>)> = Vec::new();
     let mut div_checks: Vec<TaggedDivCheck> = entry_div_checks;
     let mut mul_overflow_checks: Vec<(String, String, String)> = entry_mul_checks;
     let mut loop_states: Vec<Option<LoopIterState>> = (0..mf.loops.len()).map(|_| None).collect();
     let mut loop_backedges: Vec<LoopBackedge> = Vec::new();
     let mut merge_sym_counter = 0usize;
+    let mut call_id_counter = 0usize;
     let mut saw_any_loop = false;
+    let mut saw_any_call = false;
 
     for &bi in &topo {
         let bb = &mf.blocks[bi];
@@ -2414,22 +3983,31 @@ fn verify_single_fn_via_mir(
             decls.push(format!("(declare-const {} Bool)", rc_sym));
             assertions.push(format!("(assert (= {} {}))", rc_sym, rc_expr));
 
-            // Bind each block parameter via linear `ite` over incoming edges.
+            // Bind each block parameter via linear `ite` over incoming edges (scalar or record).
             for (pi, bp) in bb.params.iter().enumerate() {
-                let (smt_ty, sort) = match mir_ty_to_smt_sort(bp.ty) {
-                    Ok(x) => x,
+                let shapes: Vec<&MirValShape> = edges.iter().map(|e| &e.arg_shapes[pi]).collect();
+                let unified = match unify_mir_val_shapes(&shapes) {
+                    Ok(u) => u,
                     Err(e) => return MirVerifyOutcome::Unsupported(e),
                 };
-                let vsym = format!("__mir_v_{}", bp.val.0);
-                decls.push(format!("(declare-const {} {})", vsym, smt_ty));
-                let pairs: Vec<(&str, &str)> = edges
+                let pairs: Vec<(&str, &SymVal)> = edges
                     .iter()
-                    .map(|e| (e.edge_cond.as_str(), e.args[pi].as_str()))
+                    .map(|e| (e.edge_cond.as_str(), &e.args[pi]))
                     .collect();
-                let merged = build_ite_chain(&pairs);
-                assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", vsym, merged)));
-                val_smt.insert(bp.val, vsym);
-                val_sort_map.insert(bp.val, (smt_ty, sort));
+                let vsym = format!("__mir_v_{}", bp.val.0);
+                let merged = match merge_sym_vals(
+                    &vsym,
+                    &rc_sym,
+                    &unified,
+                    &pairs,
+                    &mut decls,
+                    &mut assertions,
+                ) {
+                    Ok(m) => m,
+                    Err(e) => return MirVerifyOutcome::Unsupported(e),
+                };
+                val_smt.insert(bp.val, merged);
+                val_shapes.insert(bp.val, unified);
             }
 
             // Merge live `LocalSlot` state across incoming edges.
@@ -2448,7 +4026,7 @@ fn verify_single_fn_via_mir(
                 if edges.iter().all(|e| &e.locals[&slot] == first_val) {
                     merged_locals.insert(slot, first_val.clone());
                 } else {
-                    let Some(&(smt_ty, _)) = local_sorts.get(&slot) else {
+                    let Some(shape) = local_shapes.get(&slot).cloned() else {
                         return MirVerifyOutcome::Unsupported(format!(
                             "local slot `{}` has unsupported MIR type",
                             slot
@@ -2456,28 +4034,28 @@ fn verify_single_fn_via_mir(
                     };
                     let msym = format!("__mir_slot_{}_{}", bi, merge_sym_counter);
                     merge_sym_counter += 1;
-                    decls.push(format!("(declare-const {} {})", msym, smt_ty));
-                    let pairs: Vec<(&str, &str)> = edges
+                    let pairs: Vec<(&str, &SymVal)> = edges
                         .iter()
-                        .map(|e| (e.edge_cond.as_str(), e.locals[&slot].as_str()))
+                        .map(|e| (e.edge_cond.as_str(), &e.locals[&slot]))
                         .collect();
-                    let merged = build_ite_chain(&pairs);
-                    assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", msym, merged)));
-                    merged_locals.insert(slot, msym);
+                    let merged = match merge_sym_vals(
+                        &msym,
+                        &rc_sym,
+                        &shape,
+                        &pairs,
+                        &mut decls,
+                        &mut assertions,
+                    ) {
+                        Ok(m) => m,
+                        Err(e) => return MirVerifyOutcome::Unsupported(e),
+                    };
+                    merged_locals.insert(slot, merged);
                 }
             }
             (rc_sym, merged_locals)
         };
 
-        // 4a. Inductive loop header entry:
-        //     1. Verify base-case invariants BEFORE assuming `enter_rc => inv(iter_locals)`
-        //        (conservative extension guarantee: `invariant false` can NEVER prove itself!).
-        //     2. Evaluate pure `cond_blocks` on exact `entry_locals` under `entry_rc` to split:
-        //        - 0-iteration exit edge (`entry_rc && !cond(entry_locals)`) preserving exact `entry_locals`!
-        //        - >=1-iteration entry guard (`enter_rc = entry_rc && cond(entry_locals)`).
-        //     3. Havoc all modified outer lexical slots under `enter_rc` to fresh bounded
-        //        `[i64::MIN, i64::MAX]` / `Bool` symbols (`iter_locals`).
-        //     4. Assume `enter_rc => inv(iter_locals)` and pre-encode `decreases(iter_locals)`.
+        // 4a. Inductive loop header entry
         if let Some(&loop_idx) = loop_by_hdr.get(&bi) {
             let lp = &mf.loops[loop_idx];
             let entry_locals = cur_locals;
@@ -2490,12 +4068,14 @@ fn verify_single_fn_via_mir(
                 let scope = ContractScope::LoopSpec {
                     entry_var_map: &lp.entry_var_map,
                     locals: &entry_locals,
-                    global_consts,
+                    local_shapes: &local_shapes,
+                    global_consts: ctx.global_consts,
                 };
-                let inv_smt = match encode_contract_expr(
+                let inv_smt = match encode_contract_bool(
                     inv_expr,
                     scope,
-                    type_aliases,
+                    ctx.type_aliases,
+                    ctx.records,
                     &entry_rc,
                     &mut inv_acc,
                 ) {
@@ -2519,19 +4099,19 @@ fn verify_single_fn_via_mir(
                     &label,
                     &model_vars,
                 ) {
-                    if saw_any_loop {
+                    if saw_any_loop || saw_any_call {
                         if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
-                            return confirm_or_unknown_with_loops(
+                            return confirm_or_unknown_with_abstraction(
                                 clause,
                                 counterexample,
                                 ConcreteGoalCheck::DivSafety(div_site),
                                 fdecl,
                                 mf,
                                 &loop_by_hdr,
-                                &param_sorts,
+                                &param_shapes, &local_shapes, &ret_shape,
                                 &alias_param_preds,
                                 &inline_param_preds,
-                                global_consts,
+                                ctx,
                             );
                         }
                     }
@@ -2554,18 +4134,18 @@ fn verify_single_fn_via_mir(
                 match solve_mir_smt(&bscript, &model_vars, has_nonlinear || inv_acc.has_nonlinear) {
                     SmtOutcome::Proved => {}
                     SmtOutcome::Counterexample(m) => {
-                        if saw_any_loop {
-                            return confirm_or_unknown_with_loops(
+                        if saw_any_loop || saw_any_call {
+                            return confirm_or_unknown_with_abstraction(
                                 label,
                                 m,
                                 ConcreteGoalCheck::LoopBase { loop_idx, inv_idx },
                                 fdecl,
                                 mf,
                                 &loop_by_hdr,
-                                &param_sorts,
+                                &param_shapes, &local_shapes, &ret_shape,
                                 &alias_param_preds,
                                 &inline_param_preds,
-                                global_consts,
+                                ctx,
                             );
                         }
                         return MirVerifyOutcome::Refuted {
@@ -2586,8 +4166,9 @@ fn verify_single_fn_via_mir(
                 &entry_rc,
                 &entry_locals,
                 &val_smt,
-                &val_sort_map,
-                &local_sorts,
+                &val_shapes,
+                &local_shapes,
+                ctx,
                 &mut decls,
                 &mut assertions,
                 &mut div_checks,
@@ -2602,6 +4183,7 @@ fn verify_single_fn_via_mir(
                     incoming[exit_bb.0 as usize].push(IncomingEdge {
                         edge_cond: zero_exit_rc,
                         args: Vec::new(),
+                        arg_shapes: Vec::new(),
                         locals: entry_locals.clone(),
                     });
                 }
@@ -2622,37 +4204,38 @@ fn verify_single_fn_via_mir(
             }
             let mut iter_locals = entry_locals;
             for slot in &modified_slots {
-                let Some(&(smt_ty, sort)) = local_sorts.get(slot) else {
+                let Some(shape) = local_shapes.get(slot).cloned() else {
                     return MirVerifyOutcome::Unsupported(format!(
                         "loop-modified local slot `{}` has unsupported MIR type",
                         slot
                     ));
                 };
-                let isym = format!("__mir_loop_{}_{}", loop_idx, smt_ident(slot));
-                decls.push(format!("(declare-const {} {})", isym, smt_ty));
-                if sort == SmtSort::Int {
-                    assertions.push(format!(
-                        "(assert (and (>= {} {}) (<= {} {})))",
-                        isym, I64_MIN_SMT, isym, I64_MAX_SMT
-                    ));
-                }
-                model_vars.insert(isym.clone(), sort);
+                let pfx = format!("__mir_loop_{}_{}", loop_idx, smt_ident(slot));
+                let isym = declare_shape_symbols(
+                    &pfx,
+                    &shape,
+                    &mut decls,
+                    &mut assertions,
+                    &mut model_vars,
+                    true,
+                );
                 iter_locals.insert(slot.clone(), isym);
             }
 
-            // Step C: Assume `enter_rc => inv(iter_locals)` sequentially (only when the loop actually
-            //         enters iteration >= 1; 0-iteration exits already carried exact `entry_locals`!).
+            // Step C: Assume `enter_rc => inv(iter_locals)` sequentially.
             for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
                 let mut inv_iter_acc = ContractEncodeAcc::default();
                 let scope = ContractScope::LoopSpec {
                     entry_var_map: &lp.entry_var_map,
                     locals: &iter_locals,
-                    global_consts,
+                    local_shapes: &local_shapes,
+                    global_consts: ctx.global_consts,
                 };
-                let inv_iter_smt = match encode_contract_expr(
+                let inv_iter_smt = match encode_contract_bool(
                     inv_expr,
                     scope,
-                    type_aliases,
+                    ctx.type_aliases,
+                    ctx.records,
                     &enter_rc,
                     &mut inv_iter_acc,
                 ) {
@@ -2682,17 +4265,17 @@ fn verify_single_fn_via_mir(
                         &model_vars,
                     ) {
                         if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
-                            return confirm_or_unknown_with_loops(
+                            return confirm_or_unknown_with_abstraction(
                                 clause,
                                 counterexample,
                                 ConcreteGoalCheck::DivSafety(div_site),
                                 fdecl,
                                 mf,
                                 &loop_by_hdr,
-                                &param_sorts,
+                                &param_shapes, &local_shapes, &ret_shape,
                                 &alias_param_preds,
                                 &inline_param_preds,
-                                global_consts,
+                                ctx,
                             );
                         }
                         return fail;
@@ -2720,12 +4303,14 @@ fn verify_single_fn_via_mir(
             let scope = ContractScope::LoopSpec {
                 entry_var_map: &lp.entry_var_map,
                 locals: &iter_locals,
-                global_consts,
+                local_shapes: &local_shapes,
+                global_consts: ctx.global_consts,
             };
-            let dec_pre_smt = match encode_contract_expr(
+            let dec_pre_smt = match encode_contract_int(
                 dec_expr,
                 scope,
-                type_aliases,
+                ctx.type_aliases,
+                ctx.records,
                 "true",
                 &mut dec_pre_acc,
             ) {
@@ -2752,12 +4337,12 @@ fn verify_single_fn_via_mir(
                     } else {
                         val.to_string()
                     };
-                    val_smt.insert(*dst, lit);
-                    val_sort_map.insert(*dst, ("Int", SmtSort::Int));
+                    val_smt.insert(*dst, SymVal::Scalar(lit));
+                    val_shapes.insert(*dst, MirValShape::Scalar(ScalarSpec::Int { bits: 64, signed: true }));
                 }
                 MirInst::ConstBool { dst, val } => {
-                    val_smt.insert(*dst, if *val { "true".into() } else { "false".into() });
-                    val_sort_map.insert(*dst, ("Bool", SmtSort::Bool));
+                    val_smt.insert(*dst, SymVal::Scalar(if *val { "true".into() } else { "false".into() }));
+                    val_shapes.insert(*dst, MirValShape::Scalar(ScalarSpec::Bool));
                 }
                 MirInst::ConstUnit { .. } | MirInst::RcMove { .. } => {}
                 MirInst::Unsupported { reason, .. } => {
@@ -2770,30 +4355,471 @@ fn verify_single_fn_via_mir(
                             name
                         ));
                     };
-                    let pair = match mir_ty_to_smt_sort(*ty) {
-                        Ok(p) => p,
-                        Err(e) => return MirVerifyOutcome::Unsupported(e),
+                    let shape = if let Some(sh) = local_shapes.get(name).cloned() {
+                        sh
+                    } else {
+                        match mir_ty_to_scalar_spec(*ty) {
+                            Ok(sp) => MirValShape::Scalar(sp),
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        }
                     };
                     val_smt.insert(*dst, cur);
-                    val_sort_map.insert(*dst, pair);
+                    val_shapes.insert(*dst, shape);
                 }
                 MirInst::StoreLocal { name, val } => {
-                    let Some(v) = val_smt.get(val).cloned() else {
+                    let (Some(v), Some(sh)) = (val_smt.get(val).cloned(), val_shapes.get(val).cloned()) else {
                         return MirVerifyOutcome::Unsupported(format!(
                             "store of unsupported value %{}",
                             val.0
                         ));
                     };
-                    if let Some(&pair) = val_sort_map.get(val) {
-                        local_sorts.entry(name.clone()).or_insert(pair);
-                    }
+                    local_shapes.entry(name.clone()).or_insert(sh);
                     cur_locals.insert(name.clone(), v);
                 }
+                MirInst::CastInt { dst, operand, bits, signed } => {
+                    let Some(ov) = val_smt.get(operand).and_then(SymVal::as_scalar) else {
+                        return MirVerifyOutcome::Unsupported("missing cast operand".into());
+                    };
+                    if !matches!(val_shapes.get(operand), Some(MirValShape::Scalar(ScalarSpec::Int { .. }))) {
+                        return MirVerifyOutcome::Unsupported("cast requires integer operand".into());
+                    }
+                    let expr_s = match encode_cast_int_smt(ov, *bits, *signed) {
+                        Ok(s) => s,
+                        Err(e) => return MirVerifyOutcome::Unsupported(e),
+                    };
+                    let vsym = format!("__mir_v_{}", dst.0);
+                    decls.push(format!("(declare-const {} Int)", vsym));
+                    assertions.push(assert_under_cond(&reach_cond, &format!("(= {} {})", vsym, expr_s)));
+                    val_smt.insert(*dst, SymVal::Scalar(vsym));
+                    val_shapes.insert(
+                        *dst,
+                        MirValShape::Scalar(ScalarSpec::Int { bits: *bits, signed: *signed }),
+                    );
+                }
+                MirInst::AllocRecord { dst, record, fields, .. } => {
+                    let Some(rdecl) = ctx.records.get(record).copied() else {
+                        return MirVerifyOutcome::Unsupported(format!("unknown record `{}`", record));
+                    };
+                    let rec_shape = match resolve_flat_scalar_record(rdecl, ctx.type_aliases) {
+                        Ok(sh) => sh,
+                        Err(e) => return MirVerifyOutcome::Unsupported(e),
+                    };
+                    let MirValShape::Record { name, fields: expected } = rec_shape else {
+                        return MirVerifyOutcome::Unsupported(format!("record `{}` is not flat scalar", record));
+                    };
+                    if fields.len() != expected.len() {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "record `{}` missing fields in AllocRecord",
+                            record
+                        ));
+                    }
+                    let mut fvals = BTreeMap::new();
+                    for (fnm, fv) in fields {
+                        let Some(&fspec) = expected.get(fnm) else {
+                            return MirVerifyOutcome::Unsupported(format!("unknown field `{}`", fnm));
+                        };
+                        let (Some(fs), Some(fsh)) = (
+                            val_smt.get(fv).and_then(SymVal::as_scalar),
+                            val_shapes.get(fv),
+                        ) else {
+                            return MirVerifyOutcome::Unsupported(format!("non-scalar field `{}`", fnm));
+                        };
+                        let sort_ok = match (fspec, fsh) {
+                            (ScalarSpec::Int { .. }, MirValShape::Scalar(ScalarSpec::Int { .. }))
+                            | (ScalarSpec::Bool, MirValShape::Scalar(ScalarSpec::Bool)) => true,
+                            _ => false,
+                        };
+                        if !sort_ok {
+                            return MirVerifyOutcome::Unsupported(format!(
+                                "field `{}` of `{}` sort mismatch",
+                                fnm, name
+                            ));
+                        }
+                        fvals.insert(fnm.clone(), fs.to_string());
+                    }
+                    val_smt.insert(*dst, SymVal::Record { name: name.clone(), fields: fvals });
+                    val_shapes.insert(*dst, MirValShape::Record { name, fields: expected });
+                }
+                MirInst::FieldLoad { dst, target, field, .. } => {
+                    let (
+                        Some(SymVal::Record { fields, .. }),
+                        Some(MirValShape::Record { fields: fshapes, .. }),
+                    ) = (val_smt.get(target), val_shapes.get(target))
+                    else {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "field load `.{}` on non-record value",
+                            field
+                        ));
+                    };
+                    let (Some(fv), Some(&fspec)) = (fields.get(field), fshapes.get(field)) else {
+                        return MirVerifyOutcome::Unsupported(format!("unknown record field `{}`", field));
+                    };
+                    val_smt.insert(*dst, SymVal::Scalar(fv.clone()));
+                    val_shapes.insert(*dst, MirValShape::Scalar(fspec));
+                }
+                MirInst::FieldStore { dst, target, field, val } => {
+                    let (
+                        Some(SymVal::Record { name, fields }),
+                        Some(MirValShape::Record { fields: fshapes, .. }),
+                    ) = (val_smt.get(target).cloned(), val_shapes.get(target).cloned())
+                    else {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "field store `.{}` on non-record value",
+                            field
+                        ));
+                    };
+                    let Some(&fspec) = fshapes.get(field) else {
+                        return MirVerifyOutcome::Unsupported(format!("unknown record field `{}`", field));
+                    };
+                    let (Some(nv), Some(nsh)) = (
+                        val_smt.get(val).and_then(SymVal::as_scalar),
+                        val_shapes.get(val),
+                    ) else {
+                        return MirVerifyOutcome::Unsupported("non-scalar field store value".into());
+                    };
+                    let sort_ok = match (fspec, nsh) {
+                        (ScalarSpec::Int { .. }, MirValShape::Scalar(ScalarSpec::Int { .. }))
+                        | (ScalarSpec::Bool, MirValShape::Scalar(ScalarSpec::Bool)) => true,
+                        _ => false,
+                    };
+                    if !sort_ok {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "field store `.{}` type mismatch",
+                            field
+                        ));
+                    }
+                    let mut fields = fields;
+                    fields.insert(field.clone(), nv.to_string());
+                    val_smt.insert(*dst, SymVal::Record { name: name.clone(), fields });
+                    val_shapes.insert(*dst, MirValShape::Record { name, fields: fshapes });
+                }
+                MirInst::Call { dst, callee, args, .. } => {
+                    let Some(callee_decl) = ctx.decl_map.get(callee).copied() else {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "call to unknown/external function `{}`",
+                            callee
+                        ));
+                    };
+                    if !callee_decl.is_pure || callee_decl.params.len() != args.len() {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "call to `{}` outside Milestone-3 pure-call subset",
+                            callee
+                        ));
+                    }
+                    let Some(callee_ret_ast) = &callee_decl.ret_ty else {
+                        return MirVerifyOutcome::Unsupported(format!(
+                            "call to unit-returning function `{}`",
+                            callee
+                        ));
+                    };
+                    let resolved_callee_ret = match resolve_milestone3_type(
+                        callee_ret_ast,
+                        ctx.type_aliases,
+                        ctx.records,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => return MirVerifyOutcome::Unsupported(e),
+                    };
+
+                    let mut callee_param_vals: BTreeMap<String, (SymVal, MirValShape)> = BTreeMap::new();
+                    let mut callee_alias_preds: Vec<(String, Expr)> = Vec::new();
+                    let mut callee_inline_preds: Vec<(String, Expr)> = Vec::new();
+                    let mut narrow_arg_checks: Vec<(usize, String, &'static str, &'static str, String)> = Vec::new();
+
+                    for (pidx, (cp, arg_v)) in callee_decl.params.iter().zip(args.iter()).enumerate() {
+                        let resolved_cp = match resolve_milestone3_type(&cp.ty, ctx.type_aliases, ctx.records) {
+                            Ok(r) => r,
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        };
+                        let (Some(av), Some(ash)) = (val_smt.get(arg_v).cloned(), val_shapes.get(arg_v).cloned()) else {
+                            return MirVerifyOutcome::Unsupported(format!(
+                                "call `{}` arg #{} has unsupported value",
+                                callee, pidx
+                            ));
+                        };
+                        match (&resolved_cp.shape, &ash) {
+                            (MirValShape::Scalar(ScalarSpec::Bool), MirValShape::Scalar(ScalarSpec::Bool)) => {}
+                            (
+                                MirValShape::Scalar(pspec @ ScalarSpec::Int { bits: pb, signed: ps }),
+                                MirValShape::Scalar(ScalarSpec::Int { bits: ab, signed: as_ }),
+                            ) => {
+                                if (*pb, *ps) != (*ab, *as_) && !(*pb == 64 && *ps) {
+                                    if let (Some((lo, hi)), Some(asmt)) = (pspec.int_bounds_smt(), av.as_scalar()) {
+                                        narrow_arg_checks.push((pidx, asmt.to_string(), lo, hi, cp.name.clone()));
+                                    }
+                                }
+                            }
+                            (
+                                MirValShape::Record { name: pn, .. },
+                                MirValShape::Record { name: an, .. },
+                            ) if pn == an => {}
+                            _ => {
+                                return MirVerifyOutcome::Unsupported(format!(
+                                    "call `{}` arg #{} shape mismatch",
+                                    callee, pidx
+                                ));
+                            }
+                        }
+                        callee_param_vals.insert(cp.name.clone(), (av, resolved_cp.shape));
+                        for pred in resolved_cp.predicates {
+                            callee_alias_preds.push((cp.name.clone(), pred));
+                        }
+                        if let Some(ip) = &cp.predicate {
+                            callee_inline_preds.push((cp.name.clone(), ip.clone()));
+                        }
+                    }
+
+                    // Snapshot assertions BEFORE assuming callee's `ensures` (conservative extension!).
+                    let pre_call_prefix = build_smt_prefix(&decls, &assertions, None);
+
+                    // 1) Check narrow-integer argument range if caller passed a wider Int expression.
+                    for (pidx, asmt, lo, hi, pname) in narrow_arg_checks {
+                        let label = format!("call `{}` arg `{}` narrow integer range", callee, pname);
+                        let mut script = pre_call_prefix.clone();
+                        if reach_cond != "true" {
+                            script.push_str(&format!("(assert {})\n", reach_cond));
+                        }
+                        script.push_str(&format!(
+                            "(assert (not (and (>= {} {}) (<= {} {}))))\n(check-sat)\n",
+                            asmt, lo, asmt, hi
+                        ));
+                        match solve_mir_smt(&script, &model_vars, has_nonlinear) {
+                            SmtOutcome::Proved => {}
+                            SmtOutcome::Counterexample(m) => {
+                                if saw_any_loop || saw_any_call {
+                                    return confirm_or_unknown_with_abstraction(
+                                        label,
+                                        m,
+                                        ConcreteGoalCheck::CallPrecond {
+                                            bb: bi,
+                                            inst_idx,
+                                            kind: CallPrecondKind::NarrowArgRange,
+                                            idx: pidx,
+                                        },
+                                        fdecl,
+                                        mf,
+                                        &loop_by_hdr,
+                                        &param_shapes, &local_shapes, &ret_shape,
+                                        &alias_param_preds,
+                                        &inline_param_preds,
+                                        ctx,
+                                    );
+                                }
+                                return MirVerifyOutcome::Refuted {
+                                    clause: label,
+                                    counterexample: clean_mir_model(m),
+                                };
+                            }
+                            SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+                        }
+                    }
+
+                    // 2) Discharge callee's alias param preds, inline param preds, and `requires`.
+                    let mut precond_items: Vec<(CallPrecondKind, usize, String, String, ContractEncodeAcc)> = Vec::new();
+                    for (idx, (pname, pred)) in callee_alias_preds.iter().enumerate() {
+                        let Some((psym, pshape)) = callee_param_vals.get(pname) else {
+                            return MirVerifyOutcome::Unsupported("missing callee param".into());
+                        };
+                        let mut pacc = ContractEncodeAcc::default();
+                        let scope = ContractScope::AliasDecl {
+                            self_val: Some((psym, pshape)),
+                            global_consts: ctx.global_consts,
+                        };
+                        let smt = match encode_contract_bool(pred, scope, ctx.type_aliases, ctx.records, &reach_cond, &mut pacc) {
+                            Ok(s) => s,
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        };
+                        precond_items.push((
+                            CallPrecondKind::AliasParamPred,
+                            idx,
+                            format!("call `{}` parameter `{}` alias refinement", callee, pname),
+                            smt,
+                            pacc,
+                        ));
+                    }
+                    for (idx, (pname, pred)) in callee_inline_preds.iter().enumerate() {
+                        let Some((psym, pshape)) = callee_param_vals.get(pname) else {
+                            return MirVerifyOutcome::Unsupported("missing callee param".into());
+                        };
+                        let mut pacc = ContractEncodeAcc::default();
+                        let scope = ContractScope::FnContract {
+                            params: &callee_param_vals,
+                            global_consts: ctx.global_consts,
+                            result_val: None,
+                            self_val: Some((psym, pshape)),
+                        };
+                        let smt = match encode_contract_bool(pred, scope, ctx.type_aliases, ctx.records, &reach_cond, &mut pacc) {
+                            Ok(s) => s,
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        };
+                        precond_items.push((
+                            CallPrecondKind::InlineParamPred,
+                            idx,
+                            format!("call `{}` parameter `{}` refinement", callee, pname),
+                            smt,
+                            pacc,
+                        ));
+                    }
+                    for (idx, req) in callee_decl.requires.iter().enumerate() {
+                        let mut racc = ContractEncodeAcc::default();
+                        let scope = ContractScope::FnContract {
+                            params: &callee_param_vals,
+                            global_consts: ctx.global_consts,
+                            result_val: None,
+                            self_val: None,
+                        };
+                        let smt = match encode_contract_bool(req, scope, ctx.type_aliases, ctx.records, &reach_cond, &mut racc) {
+                            Ok(s) => s,
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        };
+                        precond_items.push((
+                            CallPrecondKind::Requires,
+                            idx,
+                            format!("call `{}` requires #{} (span {}..{})", callee, idx + 1, req.span.start, req.span.end),
+                            smt,
+                            racc,
+                        ));
+                    }
+
+                    for (kind, idx, label, pre_smt, pacc) in precond_items {
+                        let pre_divs = tag_contract_divs(
+                            &pacc.div_checks,
+                            DivOrigin::CallPrecond {
+                                bb: bi,
+                                inst_idx,
+                                kind,
+                                idx,
+                            },
+                        );
+                        if let Some((fail, div_site)) = discharge_div_checks(
+                            &pre_call_prefix,
+                            &pre_divs,
+                            None,
+                            &label,
+                            &model_vars,
+                        ) {
+                            if saw_any_loop || saw_any_call {
+                                if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                                    return confirm_or_unknown_with_abstraction(
+                                        clause,
+                                        counterexample,
+                                        ConcreteGoalCheck::DivSafety(div_site),
+                                        fdecl,
+                                        mf,
+                                        &loop_by_hdr,
+                                        &param_shapes, &local_shapes, &ret_shape,
+                                        &alias_param_preds,
+                                        &inline_param_preds,
+                                        ctx,
+                                    );
+                                }
+                            }
+                            return fail;
+                        }
+                        if let Some(fail) = discharge_mul_checks(
+                            &pre_call_prefix,
+                            &pacc.mul_overflow_checks,
+                            None,
+                            &label,
+                            &model_vars,
+                        ) {
+                            return fail;
+                        }
+                        let mut cscript = pre_call_prefix.clone();
+                        if reach_cond != "true" {
+                            cscript.push_str(&format!("(assert {})\n", reach_cond));
+                        }
+                        cscript.push_str(&format!("(assert (not {}))\n(check-sat)\n", pre_smt));
+                        match solve_mir_smt(&cscript, &model_vars, has_nonlinear || pacc.has_nonlinear) {
+                            SmtOutcome::Proved => {}
+                            SmtOutcome::Counterexample(m) => {
+                                if saw_any_loop || saw_any_call {
+                                    return confirm_or_unknown_with_abstraction(
+                                        label,
+                                        m,
+                                        ConcreteGoalCheck::CallPrecond {
+                                            bb: bi,
+                                            inst_idx,
+                                            kind,
+                                            idx,
+                                        },
+                                        fdecl,
+                                        mf,
+                                        &loop_by_hdr,
+                                        &param_shapes, &local_shapes, &ret_shape,
+                                        &alias_param_preds,
+                                        &inline_param_preds,
+                                        ctx,
+                                    );
+                                }
+                                return MirVerifyOutcome::Refuted {
+                                    clause: label,
+                                    counterexample: clean_mir_model(m),
+                                };
+                            }
+                            SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+                        }
+                    }
+
+                    // 3) Introduce fresh call result symbol(s) bounded by callee's return shape.
+                    let cid = call_id_counter;
+                    call_id_counter += 1;
+                    let call_ret_val = declare_shape_symbols(
+                        &format!("__mir_call_{}", cid),
+                        &resolved_callee_ret.shape,
+                        &mut decls,
+                        &mut assertions,
+                        &mut model_vars,
+                        true,
+                    );
+
+                    // 4) Assume callee return-type refinements & `ensures` under `reach_cond`.
+                    for rpred in &resolved_callee_ret.predicates {
+                        let mut eacc = ContractEncodeAcc::default();
+                        let scope = ContractScope::AliasDecl {
+                            self_val: Some((&call_ret_val, &resolved_callee_ret.shape)),
+                            global_consts: ctx.global_consts,
+                        };
+                        match encode_contract_bool(rpred, scope, ctx.type_aliases, ctx.records, &reach_cond, &mut eacc) {
+                            Ok(s) => assertions.push(assert_under_cond(&reach_cond, &s)),
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        }
+                        has_nonlinear |= eacc.has_nonlinear;
+                        div_checks.extend(tag_contract_divs(
+                            &eacc.div_checks,
+                            DivOrigin::CallPostcond { bb: bi, inst_idx },
+                        ));
+                        mul_overflow_checks.extend(eacc.mul_overflow_checks);
+                    }
+                    for ens in &callee_decl.ensures {
+                        let mut eacc = ContractEncodeAcc::default();
+                        let scope = ContractScope::FnContract {
+                            params: &callee_param_vals,
+                            global_consts: ctx.global_consts,
+                            result_val: Some((&call_ret_val, &resolved_callee_ret.shape)),
+                            self_val: None,
+                        };
+                        match encode_contract_bool(ens, scope, ctx.type_aliases, ctx.records, &reach_cond, &mut eacc) {
+                            Ok(s) => assertions.push(assert_under_cond(&reach_cond, &s)),
+                            Err(e) => return MirVerifyOutcome::Unsupported(e),
+                        }
+                        has_nonlinear |= eacc.has_nonlinear;
+                        div_checks.extend(tag_contract_divs(
+                            &eacc.div_checks,
+                            DivOrigin::CallPostcond { bb: bi, inst_idx },
+                        ));
+                        mul_overflow_checks.extend(eacc.mul_overflow_checks);
+                    }
+
+                    val_smt.insert(*dst, call_ret_val);
+                    val_shapes.insert(*dst, resolved_callee_ret.shape);
+                    saw_any_call = true;
+                }
                 MirInst::UnaryOp { dst, op, operand, ty } => {
-                    let Some(ov) = val_smt.get(operand) else {
+                    let Some(ov) = val_smt.get(operand).and_then(SymVal::as_scalar) else {
                         return MirVerifyOutcome::Unsupported("missing unary operand".into());
                     };
-                    let (smt_ty, sort) = match mir_ty_to_smt_sort(*ty) {
+                    let spec = match mir_ty_to_scalar_spec(*ty) {
                         Ok(p) => p,
                         Err(e) => return MirVerifyOutcome::Unsupported(e),
                     };
@@ -2802,22 +4828,25 @@ fn verify_single_fn_via_mir(
                         "Not" => format!("(not {})", ov),
                         other => {
                             return MirVerifyOutcome::Unsupported(format!(
-                                "unary op `{}` not supported in Milestone-2 MIR verifier",
+                                "unary op `{}` not supported in Milestone-3 MIR verifier",
                                 other
                             ));
                         }
                     };
                     let vsym = format!("__mir_v_{}", dst.0);
-                    decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                    decls.push(format!("(declare-const {} {})", vsym, spec.smt_ty()));
                     assertions.push(assert_under_cond(&reach_cond, &format!("(= {} {})", vsym, expr_s)));
-                    val_smt.insert(*dst, vsym);
-                    val_sort_map.insert(*dst, (smt_ty, sort));
+                    val_smt.insert(*dst, SymVal::Scalar(vsym));
+                    val_shapes.insert(*dst, MirValShape::Scalar(spec));
                 }
                 MirInst::BinOp { dst, op, lhs, rhs, ty, .. } => {
-                    let (Some(lv), Some(rv)) = (val_smt.get(lhs), val_smt.get(rhs)) else {
+                    let (Some(lv), Some(rv)) = (
+                        val_smt.get(lhs).and_then(SymVal::as_scalar),
+                        val_smt.get(rhs).and_then(SymVal::as_scalar),
+                    ) else {
                         return MirVerifyOutcome::Unsupported("missing binop operand".into());
                     };
-                    let (smt_ty, sort) = match mir_ty_to_smt_sort(*ty) {
+                    let spec = match mir_ty_to_scalar_spec(*ty) {
                         Ok(p) => p,
                         Err(e) => return MirVerifyOutcome::Unsupported(e),
                     };
@@ -2826,15 +4855,15 @@ fn verify_single_fn_via_mir(
                         "Sub" => encode_wrap64_sub(lv, rv),
                         "Mul" => {
                             has_nonlinear = true;
-                            mul_overflow_checks.push((reach_cond.clone(), lv.clone(), rv.clone()));
+                            mul_overflow_checks.push((reach_cond.clone(), lv.to_string(), rv.to_string()));
                             format!("(* {} {})", lv, rv)
                         }
                         "Div" => {
                             has_nonlinear = true;
                             div_checks.push(TaggedDivCheck {
                                 guard: reach_cond.clone(),
-                                lhs: lv.clone(),
-                                denom: rv.clone(),
+                                lhs: lv.to_string(),
+                                denom: rv.to_string(),
                                 site: DivCheckSite {
                                     origin: DivOrigin::MirInst { bb: bi, inst_idx },
                                     span_start: 0,
@@ -2847,8 +4876,8 @@ fn verify_single_fn_via_mir(
                             has_nonlinear = true;
                             div_checks.push(TaggedDivCheck {
                                 guard: reach_cond.clone(),
-                                lhs: lv.clone(),
-                                denom: rv.clone(),
+                                lhs: lv.to_string(),
+                                denom: rv.to_string(),
                                 site: DivCheckSite {
                                     origin: DivOrigin::MirInst { bb: bi, inst_idx },
                                     span_start: 0,
@@ -2868,20 +4897,20 @@ fn verify_single_fn_via_mir(
                         "Implies" => format!("(=> {} {})", lv, rv),
                         other => {
                             return MirVerifyOutcome::Unsupported(format!(
-                                "binary op `{}` not supported in Milestone-2 MIR verifier",
+                                "binary op `{}` not supported in Milestone-3 MIR verifier",
                                 other
                             ));
                         }
                     };
                     let vsym = format!("__mir_v_{}", dst.0);
-                    decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                    decls.push(format!("(declare-const {} {})", vsym, spec.smt_ty()));
                     assertions.push(assert_under_cond(&reach_cond, &format!("(= {} {})", vsym, expr_s)));
-                    val_smt.insert(*dst, vsym);
-                    val_sort_map.insert(*dst, (smt_ty, sort));
+                    val_smt.insert(*dst, SymVal::Scalar(vsym));
+                    val_shapes.insert(*dst, MirValShape::Scalar(spec));
                 }
                 other => {
                     return MirVerifyOutcome::Unsupported(format!(
-                        "MIR instruction `{:?}` not yet supported in Milestone-2 MIR verifier",
+                        "MIR instruction `{:?}` not yet supported in Milestone-3 MIR verifier",
                         other
                     ));
                 }
@@ -2891,14 +4920,16 @@ fn verify_single_fn_via_mir(
         match &bb.term {
             MirTerminator::Jump { target, args } => {
                 let mut eargs = Vec::with_capacity(args.len());
+                let mut eshapes = Vec::with_capacity(args.len());
                 for a in args {
-                    let Some(s) = val_smt.get(a).cloned() else {
+                    let (Some(s), Some(sh)) = (val_smt.get(a).cloned(), val_shapes.get(a).cloned()) else {
                         return MirVerifyOutcome::Unsupported(format!(
                             "jump arg %{} has unsupported value",
                             a.0
                         ));
                     };
                     eargs.push(s);
+                    eshapes.push(sh);
                 }
                 let ti = target.0 as usize;
                 if let Some(loop_idx) = is_declared_loop_backedge(mf, &loop_by_hdr, bi, ti) {
@@ -2911,6 +4942,7 @@ fn verify_single_fn_via_mir(
                     incoming[ti].push(IncomingEdge {
                         edge_cond: reach_cond,
                         args: eargs,
+                        arg_shapes: eshapes,
                         locals: cur_locals,
                     });
                 }
@@ -2922,22 +4954,26 @@ fn verify_single_fn_via_mir(
                 else_bb,
                 else_args,
             } => {
-                let Some(cs) = val_smt.get(cond).cloned() else {
+                let Some(cs) = val_smt.get(cond).and_then(SymVal::as_scalar).map(str::to_string) else {
                     return MirVerifyOutcome::Unsupported("missing branch cond".into());
                 };
                 let mut targs = Vec::with_capacity(then_args.len());
+                let mut tshapes = Vec::with_capacity(then_args.len());
                 for a in then_args {
-                    let Some(s) = val_smt.get(a).cloned() else {
+                    let (Some(s), Some(sh)) = (val_smt.get(a).cloned(), val_shapes.get(a).cloned()) else {
                         return MirVerifyOutcome::Unsupported("missing then edge arg".into());
                     };
                     targs.push(s);
+                    tshapes.push(sh);
                 }
                 let mut eargs = Vec::with_capacity(else_args.len());
+                let mut eshapes = Vec::with_capacity(else_args.len());
                 for a in else_args {
-                    let Some(s) = val_smt.get(a).cloned() else {
+                    let (Some(s), Some(sh)) = (val_smt.get(a).cloned(), val_shapes.get(a).cloned()) else {
                         return MirVerifyOutcome::Unsupported("missing else edge arg".into());
                     };
                     eargs.push(s);
+                    eshapes.push(sh);
                 }
                 let then_cond = conjoin_cond(&reach_cond, &cs);
                 let else_cond = conjoin_cond(&reach_cond, &format!("(not {})", cs));
@@ -2953,6 +4989,7 @@ fn verify_single_fn_via_mir(
                     incoming[tti].push(IncomingEdge {
                         edge_cond: then_cond,
                         args: targs,
+                        arg_shapes: tshapes,
                         locals: cur_locals.clone(),
                     });
                 }
@@ -2966,6 +5003,7 @@ fn verify_single_fn_via_mir(
                     incoming[eti].push(IncomingEdge {
                         edge_cond: else_cond,
                         args: eargs,
+                        arg_shapes: eshapes,
                         locals: cur_locals,
                     });
                 }
@@ -2991,25 +5029,25 @@ fn verify_single_fn_via_mir(
 
     // 5. Discharge division safety (`rhs != 0 && !(lhs == i64::MIN && rhs == -1)`) and
     //    64-bit signed multiplication no-overflow obligations BEFORE trusting arithmetic results.
-    let has_loops = !mf.loops.is_empty();
-    let base_prefix = build_smt_prefix(&decls, &assertions, Some(ret_smt_ty));
+    let has_abstraction = !mf.loops.is_empty() || saw_any_call;
+    let base_prefix = build_smt_prefix(&decls, &assertions, Some(&ret_shape));
 
     if let Some((fail, div_site)) =
         discharge_div_checks(&base_prefix, &div_checks, None, "body", &model_vars)
     {
-        if has_loops {
+        if has_abstraction {
             if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
-                return confirm_or_unknown_with_loops(
+                return confirm_or_unknown_with_abstraction(
                     clause,
                     counterexample,
                     ConcreteGoalCheck::DivSafety(div_site),
                     fdecl,
                     mf,
                     &loop_by_hdr,
-                    &param_sorts,
+                    &param_shapes, &local_shapes, &ret_shape,
                     &alias_param_preds,
                     &inline_param_preds,
-                    global_consts,
+                    ctx,
                 );
             }
         }
@@ -3049,17 +5087,17 @@ fn verify_single_fn_via_mir(
             &model_vars,
         ) {
             if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
-                return confirm_or_unknown_with_loops(
+                return confirm_or_unknown_with_abstraction(
                     clause,
                     counterexample,
                     ConcreteGoalCheck::DivSafety(div_site),
                     fdecl,
                     mf,
                     &loop_by_hdr,
-                    &param_sorts,
+                    &param_shapes, &local_shapes, &ret_shape,
                     &alias_param_preds,
                     &inline_param_preds,
-                    global_consts,
+                    ctx,
                 );
             }
             return fail;
@@ -3084,7 +5122,7 @@ fn verify_single_fn_via_mir(
             match solve_mir_smt(&script, &model_vars, has_nonlinear || st.dec_pre_acc.has_nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    return confirm_or_unknown_with_loops(
+                    return confirm_or_unknown_with_abstraction(
                         format!("{} non-negative check", dec_label),
                         m,
                         ConcreteGoalCheck::DecreasesNonNeg {
@@ -3093,10 +5131,10 @@ fn verify_single_fn_via_mir(
                         fdecl,
                         mf,
                         &loop_by_hdr,
-                        &param_sorts,
+                        &param_shapes, &local_shapes, &ret_shape,
                         &alias_param_preds,
                         &inline_param_preds,
-                        global_consts,
+                        ctx,
                     );
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
@@ -3108,12 +5146,14 @@ fn verify_single_fn_via_mir(
         let post_scope = ContractScope::LoopSpec {
             entry_var_map: &lp.entry_var_map,
             locals: &be.post_locals,
-            global_consts,
+            local_shapes: &local_shapes,
+            global_consts: ctx.global_consts,
         };
-        let dec_post_smt = match encode_contract_expr(
+        let dec_post_smt = match encode_contract_int(
             dec_expr,
             post_scope,
-            type_aliases,
+            ctx.type_aliases,
+            ctx.records,
             &be.back_rc,
             &mut dec_post_acc,
         ) {
@@ -3134,17 +5174,17 @@ fn verify_single_fn_via_mir(
             &model_vars,
         ) {
             if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
-                return confirm_or_unknown_with_loops(
+                return confirm_or_unknown_with_abstraction(
                     clause,
                     counterexample,
                     ConcreteGoalCheck::DivSafety(div_site),
                     fdecl,
                     mf,
                     &loop_by_hdr,
-                    &param_sorts,
+                    &param_shapes, &local_shapes, &ret_shape,
                     &alias_param_preds,
                     &inline_param_preds,
-                    global_consts,
+                    ctx,
                 );
             }
             return fail;
@@ -3174,7 +5214,7 @@ fn verify_single_fn_via_mir(
             ) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    return confirm_or_unknown_with_loops(
+                    return confirm_or_unknown_with_abstraction(
                         format!("{} strict decrease check", dec_label),
                         m,
                         ConcreteGoalCheck::DecreasesStrict {
@@ -3183,10 +5223,10 @@ fn verify_single_fn_via_mir(
                         fdecl,
                         mf,
                         &loop_by_hdr,
-                        &param_sorts,
+                        &param_shapes, &local_shapes, &ret_shape,
                         &alias_param_preds,
                         &inline_param_preds,
-                        global_consts,
+                        ctx,
                     );
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
@@ -3196,10 +5236,11 @@ fn verify_single_fn_via_mir(
         // Check inductive preservation of every `invariant`
         for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
             let mut inv_post_acc = ContractEncodeAcc::default();
-            let inv_post_smt = match encode_contract_expr(
+            let inv_post_smt = match encode_contract_bool(
                 inv_expr,
                 post_scope,
-                type_aliases,
+                ctx.type_aliases,
+                ctx.records,
                 &be.back_rc,
                 &mut inv_post_acc,
             ) {
@@ -3227,17 +5268,17 @@ fn verify_single_fn_via_mir(
                 &model_vars,
             ) {
                 if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
-                    return confirm_or_unknown_with_loops(
+                    return confirm_or_unknown_with_abstraction(
                         clause,
                         counterexample,
                         ConcreteGoalCheck::DivSafety(div_site),
                         fdecl,
                         mf,
                         &loop_by_hdr,
-                        &param_sorts,
+                        &param_shapes, &local_shapes, &ret_shape,
                         &alias_param_preds,
                         &inline_param_preds,
-                        global_consts,
+                        ctx,
                     );
                 }
                 return fail;
@@ -3259,7 +5300,7 @@ fn verify_single_fn_via_mir(
             match solve_mir_smt(&script, &model_vars, has_nonlinear || inv_post_acc.has_nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    return confirm_or_unknown_with_loops(
+                    return confirm_or_unknown_with_abstraction(
                         inv_label,
                         m,
                         ConcreteGoalCheck::LoopStep {
@@ -3269,10 +5310,10 @@ fn verify_single_fn_via_mir(
                         fdecl,
                         mf,
                         &loop_by_hdr,
-                        &param_sorts,
+                        &param_shapes, &local_shapes, &ret_shape,
                         &alias_param_preds,
                         &inline_param_preds,
-                        global_consts,
+                        ctx,
                     );
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
@@ -3283,7 +5324,19 @@ fn verify_single_fn_via_mir(
     // 6. Encode & discharge every `ensures` clause (function scope) AND every return-type alias
     //    refinement (declaration scope!) across all reachable return sites.
     let mut query_vars = model_vars.clone();
-    query_vars.insert("__mir_result".into(), ret_sort);
+    match &ret_shape {
+        MirValShape::Scalar(spec) => {
+            query_vars.insert("__mir_result".into(), spec.smt_sort());
+        }
+        MirValShape::Record { fields, .. } => {
+            for (fname, &fspec) in fields {
+                query_vars.insert(
+                    format!("__mir_result__fld__{}", smt_ident(fname)),
+                    fspec.smt_sort(),
+                );
+            }
+        }
+    }
 
     struct EncodedGoal<'a> {
         label: String,
@@ -3298,12 +5351,12 @@ fn verify_single_fn_via_mir(
     for ens in &fdecl.ensures {
         let mut gacc = ContractEncodeAcc::default();
         let scope = ContractScope::FnContract {
-            param_sorts: &param_sorts,
-            global_consts,
-            allow_result: true,
-            self_sym: None,
+            params: &param_vals,
+            global_consts: ctx.global_consts,
+            result_val: Some((&ret_sym_val, &ret_shape)),
+            self_val: None,
         };
-        match encode_contract_expr(ens, scope, type_aliases, "true", &mut gacc) {
+        match encode_contract_bool(ens, scope, ctx.type_aliases, ctx.records, "true", &mut gacc) {
             Ok(s) => goal_obligations.push(EncodedGoal {
                 label: format!("ensures (span {}..{})", ens.span.start, ens.span.end),
                 smt: s,
@@ -3319,10 +5372,10 @@ fn verify_single_fn_via_mir(
         let mut gacc = ContractEncodeAcc::default();
         // Return-type alias predicate is resolved STRICTLY at declaration scope (`AliasDecl`)!
         let scope = ContractScope::AliasDecl {
-            self_sym: Some("__mir_result"),
-            global_consts,
+            self_val: Some((&ret_sym_val, &ret_shape)),
+            global_consts: ctx.global_consts,
         };
-        match encode_contract_expr(rpred, scope, type_aliases, "true", &mut gacc) {
+        match encode_contract_bool(rpred, scope, ctx.type_aliases, ctx.records, "true", &mut gacc) {
             Ok(s) => goal_obligations.push(EncodedGoal {
                 label: format!("return type refinement `{}`", ret_ty_ast.display_name()),
                 smt: s,
@@ -3342,7 +5395,30 @@ fn verify_single_fn_via_mir(
                 site_prefix.push_str(&format!("(assert {})\n", rc));
             }
             if let Some(rv) = rv_opt {
-                site_prefix.push_str(&format!("(assert (= __mir_result {}))\n", rv));
+                match (&ret_sym_val, rv) {
+                    (SymVal::Scalar(rsym), SymVal::Scalar(vs)) => {
+                        site_prefix.push_str(&format!("(assert (= {} {}))\n", rsym, vs));
+                    }
+                    (
+                        SymVal::Record { name: rn, fields: rfs },
+                        SymVal::Record { name: vn, fields: vfs },
+                    ) if rn == vn => {
+                        for (fname, rsym) in rfs {
+                            let Some(vs) = vfs.get(fname) else {
+                                return MirVerifyOutcome::Unsupported(format!(
+                                    "returned record missing field `{}`",
+                                    fname
+                                ));
+                            };
+                            site_prefix.push_str(&format!("(assert (= {} {}))\n", rsym, vs));
+                        }
+                    }
+                    _ => {
+                        return MirVerifyOutcome::Unsupported(
+                            "return value shape mismatch with declared return type".into(),
+                        );
+                    }
+                }
             }
             // Check any `Mul` overflow or `Div`/`Mod` safety inside the contract/refinement itself!
             if let Some((fail, div_site)) = discharge_div_checks(
@@ -3352,7 +5428,7 @@ fn verify_single_fn_via_mir(
                 &goal.label,
                 &query_vars,
             ) {
-                if has_loops {
+                if has_abstraction {
                     if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
                         let div_check = match goal.concrete_check {
                             ConcreteGoalCheck::Ensures(e) => ConcreteGoalCheck::EnsuresDivSafety {
@@ -3367,17 +5443,17 @@ fn verify_single_fn_via_mir(
                             }
                             _ => ConcreteGoalCheck::DivSafety(div_site),
                         };
-                        return confirm_or_unknown_with_loops(
+                        return confirm_or_unknown_with_abstraction(
                             clause,
                             counterexample,
                             div_check,
                             fdecl,
                             mf,
                             &loop_by_hdr,
-                            &param_sorts,
+                            &param_shapes, &local_shapes, &ret_shape,
                             &alias_param_preds,
                             &inline_param_preds,
-                            global_consts,
+                            ctx,
                         );
                     }
                 }
@@ -3398,18 +5474,18 @@ fn verify_single_fn_via_mir(
             match solve_mir_smt(&script, &query_vars, goal.nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    if has_loops {
-                        return confirm_or_unknown_with_loops(
+                    if has_abstraction {
+                        return confirm_or_unknown_with_abstraction(
                             goal.label.clone(),
                             m,
                             goal.concrete_check,
                             fdecl,
                             mf,
                             &loop_by_hdr,
-                            &param_sorts,
+                            &param_shapes, &local_shapes, &ret_shape,
                             &alias_param_preds,
                             &inline_param_preds,
-                            global_consts,
+                            ctx,
                         );
                     }
                     return MirVerifyOutcome::Refuted {

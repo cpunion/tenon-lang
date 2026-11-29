@@ -114,6 +114,7 @@ pub enum MirInst {
     },
     LoadIndex { dst: MirVal, target: MirVal, index: MirVal, proved_in_bounds: bool },
     StoreIndex { target: String, index: MirVal, val: MirVal, proved_in_bounds: bool },
+    CastInt { dst: MirVal, operand: MirVal, bits: u8, signed: bool },
     AllocRecord {
         dst: MirVal,
         record: String,
@@ -121,7 +122,8 @@ pub enum MirInst {
         stack_promoted: bool,
         reuse_from: Option<String>,
     },
-    FieldLoad { dst: MirVal, target: MirVal, field: String },
+    FieldLoad { dst: MirVal, target: MirVal, field: String, ty: MirType },
+    FieldStore { dst: MirVal, target: MirVal, field: String, val: MirVal },
     Call { dst: MirVal, callee: String, args: Vec<MirVal>, ty: MirType },
     RcMove { var: String, span_start: usize },
     /// Explicit Fail-Closed placeholder emitted whenever an AST construct's exact semantics
@@ -206,6 +208,78 @@ pub struct MirProgram {
     pub functions: Vec<MirFunction>,
 }
 
+/// Exact two's-complement integer truncation + sign/zero extension matching Cranelift JIT
+/// and LLVM AOT `normalize_scalar` bit-for-bit.
+pub fn eval_cast_int(v: i64, bits: u8, signed: bool) -> Result<i64, String> {
+    match (bits, signed) {
+        (8, true) => Ok((v as i8) as i64),
+        (8, false) => Ok((v as u8) as i64),
+        (16, true) => Ok((v as i16) as i64),
+        (16, false) => Ok((v as u16) as i64),
+        (32, true) => Ok((v as i32) as i64),
+        (32, false) => Ok((v as u32) as i64),
+        (64, true) => Ok(v),
+        _ => Err(format!(
+            "unsupported MIR CastInt width={} signed={}",
+            bits, signed
+        )),
+    }
+}
+
+fn resolve_int_cast_spec(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    refined_aliases: &BTreeSet<String>,
+) -> Option<(u8, bool)> {
+    let mut cur = ty;
+    let mut seen = BTreeSet::new();
+    for _ in 0..16 {
+        match cur {
+            TypeExpr::Named { name, args, .. } if args.is_empty() => match name.as_str() {
+                "Int" | "Int64" | "ISize" => return Some((64, true)),
+                "Int32" | "CInt" => return Some((32, true)),
+                "UInt32" | "CUInt" => return Some((32, false)),
+                "Int16" => return Some((16, true)),
+                "UInt16" => return Some((16, false)),
+                "Int8" => return Some((8, true)),
+                "UInt8" | "Byte" => return Some((8, false)),
+                other => {
+                    if refined_aliases.contains(other) || !seen.insert(other.to_string()) {
+                        return None;
+                    }
+                    cur = aliases.get(other)?;
+                }
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolve_record_name_ty(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    known_records: &BTreeSet<String>,
+) -> Option<String> {
+    let mut cur = ty;
+    let mut seen = BTreeSet::new();
+    for _ in 0..16 {
+        match cur {
+            TypeExpr::Named { name, args, .. } if args.is_empty() => {
+                if known_records.contains(name) {
+                    return Some(name.clone());
+                }
+                if !seen.insert(name.clone()) {
+                    return None;
+                }
+                cur = aliases.get(name)?;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn resolve_mir_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> MirType {
     let mut cur = ty;
     for _ in 0..16 {
@@ -243,7 +317,13 @@ struct LoopFrame {
 struct FnLowerer<'a> {
     hints: &'a MirProofHints,
     aliases: &'a BTreeMap<String, TypeExpr>,
+    refined_aliases: &'a BTreeSet<String>,
+    known_records: &'a BTreeSet<String>,
+    record_field_types: &'a BTreeMap<(String, String), MirType>,
+    record_field_int_specs: &'a BTreeMap<(String, String), (u8, bool)>,
     fn_ret_types: &'a BTreeMap<String, MirType>,
+    fn_ret_int_specs: &'a BTreeMap<String, (u8, bool)>,
+    fn_ret_records: &'a BTreeMap<String, String>,
     next_val: u32,
     next_slot_id: u32,
     blocks: Vec<BasicBlock>,
@@ -252,7 +332,12 @@ struct FnLowerer<'a> {
     cur_bb: usize,
     cur_terminated: bool,
     val_types: BTreeMap<MirVal, MirType>,
+    val_int_specs: BTreeMap<MirVal, (u8, bool)>,
+    val_is_int_lit: BTreeSet<MirVal>,
+    val_records: BTreeMap<MirVal, String>,
     local_types: BTreeMap<String, MirType>,
+    local_int_specs: BTreeMap<String, (u8, bool)>,
+    local_records: BTreeMap<String, String>,
     var_map: BTreeMap<String, String>,
     used_slots: BTreeSet<String>,
     stack_promoted: BTreeSet<String>,
@@ -263,11 +348,18 @@ struct FnLowerer<'a> {
 }
 
 impl<'a> FnLowerer<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         fn_name: &str,
         hints: &'a MirProofHints,
         aliases: &'a BTreeMap<String, TypeExpr>,
+        refined_aliases: &'a BTreeSet<String>,
+        known_records: &'a BTreeSet<String>,
+        record_field_types: &'a BTreeMap<(String, String), MirType>,
+        record_field_int_specs: &'a BTreeMap<(String, String), (u8, bool)>,
         fn_ret_types: &'a BTreeMap<String, MirType>,
+        fn_ret_int_specs: &'a BTreeMap<String, (u8, bool)>,
+        fn_ret_records: &'a BTreeMap<String, String>,
     ) -> Self {
         let stack_promoted = hints
             .stack_promotable_vars
@@ -284,7 +376,13 @@ impl<'a> FnLowerer<'a> {
         Self {
             hints,
             aliases,
+            refined_aliases,
+            known_records,
+            record_field_types,
+            record_field_int_specs,
             fn_ret_types,
+            fn_ret_int_specs,
+            fn_ret_records,
             next_val: 0,
             next_slot_id: 0,
             blocks: vec![entry],
@@ -293,13 +391,34 @@ impl<'a> FnLowerer<'a> {
             cur_bb: 0,
             cur_terminated: false,
             val_types: BTreeMap::new(),
+            val_int_specs: BTreeMap::new(),
+            val_is_int_lit: BTreeSet::new(),
+            val_records: BTreeMap::new(),
             local_types: BTreeMap::new(),
+            local_int_specs: BTreeMap::new(),
+            local_records: BTreeMap::new(),
             var_map: BTreeMap::new(),
             used_slots: BTreeSet::new(),
             stack_promoted,
             non_movable: BTreeSet::new(),
             has_try_or_closure_or_loop_break: false,
             seen_spans: BTreeMap::new(),
+        }
+    }
+
+    fn maybe_normalize_int(&mut self, v: MirVal, spec: (u8, bool)) -> MirVal {
+        if spec.0 < 64 && self.val_ty(v) == MirType::Int {
+            let norm = self.fresh_val(MirType::Int);
+            self.emit(MirInst::CastInt {
+                dst: norm,
+                operand: v,
+                bits: spec.0,
+                signed: spec.1,
+            });
+            self.val_int_specs.insert(norm, spec);
+            norm
+        } else {
+            v
         }
     }
 
@@ -378,6 +497,12 @@ impl<'a> FnLowerer<'a> {
         let slot = self.resolve_slot(name);
         let ty = self.local_types.get(&slot).copied().unwrap_or(MirType::Any);
         let d = self.fresh_val(ty);
+        if let Some(&spec) = self.local_int_specs.get(&slot) {
+            self.val_int_specs.insert(d, spec);
+        }
+        if let Some(rn) = self.local_records.get(&slot).cloned() {
+            self.val_records.insert(d, rn);
+        }
         if span_start > 0 {
             *self.seen_spans.entry(span_start).or_insert(0) += 1;
         }
@@ -405,7 +530,7 @@ impl<'a> FnLowerer<'a> {
             }
             match stmt {
                 Stmt::Let { name, ty, value, .. } => {
-                    let Some(v) = self.lower_expr(value, Some(name.as_str())) else {
+                    let Some(mut v) = self.lower_expr(value, Some(name.as_str())) else {
                         // Early `return` inside `let` RHS terminated control flow!
                         break;
                     };
@@ -415,7 +540,23 @@ impl<'a> FnLowerer<'a> {
                             .map(|t| resolve_mir_type(t, self.aliases))
                             .filter(|&t| t != MirType::Any)
                             .unwrap_or_else(|| self.val_ty(v));
+                        let explicit_int_spec = ty
+                            .as_ref()
+                            .and_then(|t| resolve_int_cast_spec(t, self.aliases, self.refined_aliases));
+                        if let Some(spec) = explicit_int_spec {
+                            v = self.maybe_normalize_int(v, spec);
+                        }
                         let slot = self.alloc_local_slot(name, mty);
+                        if let Some(spec) = explicit_int_spec.or_else(|| self.val_int_specs.get(&v).copied()) {
+                            self.local_int_specs.insert(slot.clone(), spec);
+                        }
+                        let rec_name = ty
+                            .as_ref()
+                            .and_then(|t| resolve_record_name_ty(t, self.aliases, self.known_records))
+                            .or_else(|| self.val_records.get(&v).cloned());
+                        if let Some(rn) = rec_name {
+                            self.local_records.insert(slot.clone(), rn);
+                        }
                         self.emit(MirInst::StoreLocal { name: slot, val: v });
                     }
                 }
@@ -445,7 +586,8 @@ impl<'a> FnLowerer<'a> {
                                 break;
                             };
                             let slot = self.resolve_slot(n);
-                            let store_val = if *op != AssignOp::Set {
+                            let slot_int_spec = self.local_int_specs.get(&slot).copied();
+                            let mut store_val = if *op != AssignOp::Set {
                                 let lhs = self.record_load(n, target.span.start);
                                 let bop = assign_op_name(*op);
                                 let ty = self.val_ty(lhs).unify(self.val_ty(rhs));
@@ -463,23 +605,87 @@ impl<'a> FnLowerer<'a> {
                             } else {
                                 rhs
                             };
+                            if let Some(spec) = slot_int_spec {
+                                store_val = self.maybe_normalize_int(store_val, spec);
+                            }
+                            if let Some(rn) = self.val_records.get(&store_val).cloned() {
+                                self.local_records.insert(slot.clone(), rn);
+                            }
                             self.emit(MirInst::StoreLocal { name: slot, val: store_val });
                         }
-                        ExprKind::Field { target: obj, .. } => {
-                            if self.lower_expr(value, None).is_none() {
-                                break;
-                            }
-                            if self.lower_expr(obj, None).is_none() {
-                                break;
-                            }
+                        ExprKind::Field { target: obj, field } => {
                             if let ExprKind::Ident(n) = &obj.kind {
-                                self.non_movable.insert(self.resolve_slot(n));
+                                let Some(rhs) = self.lower_expr(value, None) else {
+                                    break;
+                                };
+                                let slot = self.resolve_slot(n);
+                                self.non_movable.insert(slot.clone());
+                                let rname = self.local_records.get(&slot).cloned();
+                                let field_ty = rname
+                                    .as_ref()
+                                    .and_then(|rn| {
+                                        self.record_field_types
+                                            .get(&(rn.clone(), field.clone()))
+                                            .copied()
+                                    })
+                                    .unwrap_or(MirType::Any);
+                                let field_int_spec = rname.as_ref().and_then(|rn| {
+                                    self.record_field_int_specs
+                                        .get(&(rn.clone(), field.clone()))
+                                        .copied()
+                                });
+                                let cur_obj = self.record_load(n, obj.span.start);
+                                let mut new_fv = if *op != AssignOp::Set {
+                                    let old_f = self.fresh_val(field_ty);
+                                    self.emit(MirInst::FieldLoad {
+                                        dst: old_f,
+                                        target: cur_obj,
+                                        field: field.clone(),
+                                        ty: field_ty,
+                                    });
+                                    let bop = assign_op_name(*op);
+                                    let ty = self.val_ty(old_f).unify(self.val_ty(rhs));
+                                    let d = self.fresh_val(ty);
+                                    let nsw = self.hints.proved_no_overflow.contains(&span.start);
+                                    self.emit(MirInst::BinOp {
+                                        dst: d,
+                                        op: bop.to_string(),
+                                        lhs: old_f,
+                                        rhs,
+                                        ty,
+                                        proved_no_overflow: nsw,
+                                    });
+                                    d
+                                } else {
+                                    rhs
+                                };
+                                if let Some(spec) = field_int_spec {
+                                    new_fv = self.maybe_normalize_int(new_fv, spec);
+                                }
+                                let updated = self.fresh_val(MirType::Any);
+                                if let Some(rn) = rname {
+                                    self.val_records.insert(updated, rn);
+                                }
+                                self.emit(MirInst::FieldStore {
+                                    dst: updated,
+                                    target: cur_obj,
+                                    field: field.clone(),
+                                    val: new_fv,
+                                });
+                                self.emit(MirInst::StoreLocal { name: slot, val: updated });
+                            } else {
+                                if self.lower_expr(value, None).is_none() {
+                                    break;
+                                }
+                                if self.lower_expr(obj, None).is_none() {
+                                    break;
+                                }
+                                let u = self.fresh_val(MirType::Any);
+                                self.emit(MirInst::Unsupported {
+                                    dst: u,
+                                    reason: "nested record field assignment not lowered in MIR Milestone 3".into(),
+                                });
                             }
-                            let u = self.fresh_val(MirType::Any);
-                            self.emit(MirInst::Unsupported {
-                                dst: u,
-                                reason: "record field assignment not lowered in MIR Milestone 1".into(),
-                            });
                         }
                         ExprKind::Index { target: arr, index } => {
                             let Some(v) = self.lower_expr(value, None) else {
@@ -807,6 +1013,7 @@ impl<'a> FnLowerer<'a> {
         match &expr.kind {
             ExprKind::Int(n) => {
                 let d = self.fresh_val(MirType::Int);
+                self.val_is_int_lit.insert(d);
                 self.emit(MirInst::ConstInt { dst: d, val: *n });
                 Some(d)
             }
@@ -895,6 +1102,10 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Binary { op, left, right } => {
                 let l = self.lower_expr(left, None)?;
                 let r = self.lower_expr(right, None)?;
+                let is_cmp = matches!(
+                    op,
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                );
                 let ty = match op {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         MirType::Bool
@@ -912,6 +1123,22 @@ impl<'a> FnLowerer<'a> {
                     ty,
                     proved_no_overflow: nsw,
                 });
+                if !is_cmp && ty == MirType::Int {
+                    let ls = self.val_int_specs.get(&l).copied();
+                    let rs = self.val_int_specs.get(&r).copied();
+                    let eff = match (ls, rs) {
+                        (None, Some(k)) if k.0 < 64 && self.val_is_int_lit.contains(&l) => Some(k),
+                        (Some((64, true)), Some(k)) if k.0 < 64 && self.val_is_int_lit.contains(&l) => Some(k),
+                        (Some(k), _) => Some(k),
+                        (None, k) => k,
+                    };
+                    if let Some(spec) = eff {
+                        if spec.0 < 64 {
+                            return Some(self.maybe_normalize_int(d, spec));
+                        }
+                        self.val_int_specs.insert(d, spec);
+                    }
+                }
                 Some(d)
             }
             ExprKind::Unary { op, expr: inner } => {
@@ -927,6 +1154,14 @@ impl<'a> FnLowerer<'a> {
                     operand: ov,
                     ty,
                 });
+                if matches!(op, UnOp::Neg | UnOp::BitNot) && ty == MirType::Int {
+                    if let Some(&spec) = self.val_int_specs.get(&ov) {
+                        if spec.0 < 64 {
+                            return Some(self.maybe_normalize_int(d, spec));
+                        }
+                        self.val_int_specs.insert(d, spec);
+                    }
+                }
                 Some(d)
             }
             ExprKind::Index { target, index } => {
@@ -944,23 +1179,53 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Field { target, field } => {
                 let t = self.lower_expr(target, None)?;
-                let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::FieldLoad { dst: d, target: t, field: field.clone() });
+                let rname = self.val_records.get(&t).cloned();
+                let fty = rname
+                    .as_ref()
+                    .and_then(|rn| {
+                        self.record_field_types
+                            .get(&(rn.clone(), field.clone()))
+                            .copied()
+                    })
+                    .unwrap_or(MirType::Any);
+                let d = self.fresh_val(fty);
+                if let Some(spec) = rname.as_ref().and_then(|rn| {
+                    self.record_field_int_specs
+                        .get(&(rn.clone(), field.clone()))
+                        .copied()
+                }) {
+                    self.val_int_specs.insert(d, spec);
+                }
+                self.emit(MirInst::FieldLoad {
+                    dst: d,
+                    target: t,
+                    field: field.clone(),
+                    ty: fty,
+                });
                 Some(d)
             }
             ExprKind::TupleIndex { target, index } => {
                 let t = self.lower_expr(target, None)?;
                 let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::FieldLoad { dst: d, target: t, field: index.to_string() });
+                self.emit(MirInst::FieldLoad {
+                    dst: d,
+                    target: t,
+                    field: index.to_string(),
+                    ty: MirType::Any,
+                });
                 Some(d)
             }
             ExprKind::RecordLit { name, fields, .. } => {
                 let mut fvs = Vec::with_capacity(fields.len());
                 for (fnm, fex) in fields {
-                    let fv = self.lower_expr(fex, None)?;
+                    let mut fv = self.lower_expr(fex, None)?;
+                    if let Some(&spec) = self.record_field_int_specs.get(&(name.clone(), fnm.clone())) {
+                        fv = self.maybe_normalize_int(fv, spec);
+                    }
                     fvs.push((fnm.clone(), fv));
                 }
                 let d = self.fresh_val(MirType::Any);
+                self.val_records.insert(d, name.clone());
                 let stk = bind_name.is_some_and(|bn| self.stack_promoted.contains(bn));
                 self.emit(MirInst::AllocRecord {
                     dst: d,
@@ -1016,6 +1281,14 @@ impl<'a> FnLowerer<'a> {
                     avs.push(self.lower_expr(&a.value, None)?);
                 }
                 let d = self.fresh_val(ret_ty);
+                if let ExprKind::Ident(s) = &callee.kind {
+                    if let Some(&spec) = self.fn_ret_int_specs.get(s) {
+                        self.val_int_specs.insert(d, spec);
+                    }
+                    if let Some(rn) = self.fn_ret_records.get(s).cloned() {
+                        self.val_records.insert(d, rn);
+                    }
+                }
                 self.emit(MirInst::Call {
                     dst: d,
                     callee: cname,
@@ -1085,11 +1358,13 @@ impl<'a> FnLowerer<'a> {
                     Some(self.emit_unit())
                 } else {
                     let merge_param = self.add_block_param(merge_bb, res_ty);
+                    let mut arm_vals = Vec::new();
                     if then_reaches {
                         let t_arg = tv.unwrap_or_else(|| {
                             self.switch_to(BlockId(then_end as u32));
                             self.emit_unit()
                         });
+                        arm_vals.push(t_arg);
                         self.blocks[then_end].term = MirTerminator::Jump {
                             target: merge_bb,
                             args: vec![t_arg],
@@ -1100,10 +1375,23 @@ impl<'a> FnLowerer<'a> {
                             self.switch_to(BlockId(else_end as u32));
                             self.emit_unit()
                         });
+                        arm_vals.push(e_arg);
                         self.blocks[else_end].term = MirTerminator::Jump {
                             target: merge_bb,
                             args: vec![e_arg],
                         };
+                    }
+                    if let Some(first) = arm_vals.first() {
+                        if let Some(rn) = self.val_records.get(first).cloned() {
+                            if arm_vals.iter().all(|v| self.val_records.get(v) == Some(&rn)) {
+                                self.val_records.insert(merge_param, rn);
+                            }
+                        }
+                        if let Some(&spec) = self.val_int_specs.get(first) {
+                            if arm_vals.iter().all(|v| self.val_int_specs.get(v) == Some(&spec)) {
+                                self.val_int_specs.insert(merge_param, spec);
+                            }
+                        }
                     }
                     self.switch_to(merge_bb);
                     Some(merge_param)
@@ -1308,15 +1596,29 @@ impl<'a> FnLowerer<'a> {
                     Some(self.emit_unit())
                 } else {
                     let merge_param = self.add_block_param(merge_bb, res_ty);
+                    let mut arm_vals = Vec::with_capacity(reaching_arms.len());
                     for (arm_end, opt_v) in reaching_arms {
                         let arg = opt_v.unwrap_or_else(|| {
                             self.switch_to(BlockId(arm_end as u32));
                             self.emit_unit()
                         });
+                        arm_vals.push(arg);
                         self.blocks[arm_end].term = MirTerminator::Jump {
                             target: merge_bb,
                             args: vec![arg],
                         };
+                    }
+                    if let Some(first) = arm_vals.first() {
+                        if let Some(rn) = self.val_records.get(first).cloned() {
+                            if arm_vals.iter().all(|v| self.val_records.get(v) == Some(&rn)) {
+                                self.val_records.insert(merge_param, rn);
+                            }
+                        }
+                        if let Some(&spec) = self.val_int_specs.get(first) {
+                            if arm_vals.iter().all(|v| self.val_int_specs.get(v) == Some(&spec)) {
+                                self.val_int_specs.insert(merge_param, spec);
+                            }
+                        }
                     }
                     self.switch_to(merge_bb);
                     Some(merge_param)
@@ -1362,12 +1664,36 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some(d)
             }
-            ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
+            ExprKind::Cast { expr: inner, ty } => {
+                let v = self.lower_expr(inner, None)?;
+                if self.val_ty(v) == MirType::Int {
+                    if let Some((bits, signed)) =
+                        resolve_int_cast_spec(ty, self.aliases, self.refined_aliases)
+                    {
+                        let d = self.fresh_val(MirType::Int);
+                        self.val_int_specs.insert(d, (bits, signed));
+                        self.emit(MirInst::CastInt {
+                            dst: d,
+                            operand: v,
+                            bits,
+                            signed,
+                        });
+                        return Some(d);
+                    }
+                }
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Unsupported {
+                    dst: d,
+                    reason: format!("cast to `{}` not modeled in MIR Milestone 3", ty.display_name()),
+                });
+                Some(d)
+            }
+            ExprKind::TryCast { expr: inner, ty } => {
                 let _ = self.lower_expr(inner, None)?;
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
                     dst: d,
-                    reason: format!("cast to `{}` not modeled in MIR Milestone 1", ty.display_name()),
+                    reason: format!("try-cast to `{}` not modeled in MIR Milestone 3", ty.display_name()),
                 });
                 Some(d)
             }
@@ -1776,12 +2102,37 @@ pub fn lower_program_to_ssa_mir(program: &Program, hints: &MirProofHints) -> Mir
 
 fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) -> MirProgram {
     let mut aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    let mut refined_aliases: BTreeSet<String> = BTreeSet::new();
     for item in &program.items {
         if let Item::TypeAlias(ta) = item {
-            aliases.insert(ta.name.clone(), ta.base.clone());
+            if ta.type_params.is_empty() && ta.variadic_param.is_none() {
+                aliases.insert(ta.name.clone(), ta.base.clone());
+                if ta.predicate.is_some() {
+                    refined_aliases.insert(ta.name.clone());
+                }
+            }
+        }
+    }
+    let mut known_records: BTreeSet<String> = BTreeSet::new();
+    let mut record_field_types: BTreeMap<(String, String), MirType> = BTreeMap::new();
+    let mut record_field_int_specs: BTreeMap<(String, String), (u8, bool)> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::Record(r) = item {
+            if r.type_params.is_empty() {
+                known_records.insert(r.name.clone());
+                for fl in &r.fields {
+                    let mty = resolve_mir_type(&fl.ty, &aliases);
+                    record_field_types.insert((r.name.clone(), fl.name.clone()), mty);
+                    if let Some(spec) = resolve_int_cast_spec(&fl.ty, &aliases, &refined_aliases) {
+                        record_field_int_specs.insert((r.name.clone(), fl.name.clone()), spec);
+                    }
+                }
+            }
         }
     }
     let mut fn_ret_types: BTreeMap<String, MirType> = BTreeMap::new();
+    let mut fn_ret_int_specs: BTreeMap<String, (u8, bool)> = BTreeMap::new();
+    let mut fn_ret_records: BTreeMap<String, String> = BTreeMap::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
             let rt = f
@@ -1790,6 +2141,14 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
                 .map(|t| resolve_mir_type(t, &aliases))
                 .unwrap_or(MirType::Unit);
             fn_ret_types.insert(f.name.clone(), rt);
+            if let Some(ret_ast) = &f.ret_ty {
+                if let Some(spec) = resolve_int_cast_spec(ret_ast, &aliases, &refined_aliases) {
+                    fn_ret_int_specs.insert(f.name.clone(), spec);
+                }
+                if let Some(rn) = resolve_record_name_ty(ret_ast, &aliases, &known_records) {
+                    fn_ret_records.insert(f.name.clone(), rn);
+                }
+            }
         }
     }
 
@@ -1799,12 +2158,29 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
             if f.is_ghost || !f.type_params.is_empty() {
                 continue;
             }
-            let mut lowerer = FnLowerer::new(&f.name, hints, &aliases, &fn_ret_types);
+            let mut lowerer = FnLowerer::new(
+                &f.name,
+                hints,
+                &aliases,
+                &refined_aliases,
+                &known_records,
+                &record_field_types,
+                &record_field_int_specs,
+                &fn_ret_types,
+                &fn_ret_int_specs,
+                &fn_ret_records,
+            );
             let mut param_types = Vec::with_capacity(f.params.len());
             for p in &f.params {
                 let pty = resolve_mir_type(&p.ty, &aliases);
                 param_types.push(pty);
-                lowerer.alloc_local_slot(&p.name, pty);
+                let slot = lowerer.alloc_local_slot(&p.name, pty);
+                if let Some(spec) = resolve_int_cast_spec(&p.ty, &aliases, &refined_aliases) {
+                    lowerer.local_int_specs.insert(slot.clone(), spec);
+                }
+                if let Some(rn) = resolve_record_name_ty(&p.ty, &aliases, &known_records) {
+                    lowerer.local_records.insert(slot, rn);
+                }
                 if p.is_inout {
                     lowerer.non_movable.insert(p.name.clone());
                 }
@@ -1997,6 +2373,16 @@ pub fn run_const_fold_pass(mf: &mut MirFunction) {
                         }
                     }
                 }
+                MirInst::CastInt { dst, operand, bits, signed } => {
+                    if let Some(&a) = const_ints.get(operand) {
+                        if let Ok(v) = eval_cast_int(a, *bits, *signed) {
+                            let dst_v = *dst;
+                            const_ints.insert(dst_v, v);
+                            *inst = MirInst::ConstInt { dst: dst_v, val: v };
+                            folded += 1;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2044,7 +2430,9 @@ pub fn run_dce_pass(mf: &mut MirFunction) {
                 | MirInst::ConstUnit { dst }
                 | MirInst::UnaryOp { dst, .. }
                 | MirInst::BinOp { dst, .. }
-                | MirInst::FieldLoad { dst, .. } => used.contains(dst),
+                | MirInst::CastInt { dst, .. }
+                | MirInst::FieldLoad { dst, .. }
+                | MirInst::FieldStore { dst, .. } => used.contains(dst),
                 _ => true,
             });
             pass_removed += before - bb.insts.len();
@@ -2074,6 +2462,16 @@ pub fn run_fbip_reuse_pass(mf: &mut MirFunction) {
             match inst {
                 MirInst::AllocRecord { dst, record, .. } => {
                     val_record_ty.insert(*dst, record.clone());
+                }
+                MirInst::LoadLocal { dst, name, .. } => {
+                    if let Some(rt) = local_record_ty.get(name) {
+                        val_record_ty.insert(*dst, rt.clone());
+                    }
+                }
+                MirInst::FieldStore { dst, target, .. } => {
+                    if let Some(rt) = val_record_ty.get(target).cloned() {
+                        val_record_ty.insert(*dst, rt);
+                    }
                 }
                 MirInst::StoreLocal { name, val } => {
                     if let Some(rt) = val_record_ty.get(val) {
@@ -2180,6 +2578,10 @@ pub fn format_mir(mir: &MirProgram) -> String {
                         let fl = if *proved_in_bounds { " unchecked" } else { " checked" };
                         out.push_str(&format!("    idx.store{} ${}[%{}] = %{}\n", fl, target, index.0, val.0));
                     }
+                    MirInst::CastInt { dst, operand, bits, signed } => {
+                        let pfx = if *signed { "i" } else { "u" };
+                        out.push_str(&format!("    %{} = cast.{}{} %{}\n", dst.0, pfx, bits, operand.0));
+                    }
                     MirInst::AllocRecord { dst, record, fields, stack_promoted, reuse_from } => {
                         let loc = if *stack_promoted {
                             "stack.alloca".to_string()
@@ -2191,7 +2593,8 @@ pub fn format_mir(mir: &MirProgram) -> String {
                         let fs: Vec<String> = fields.iter().map(|(k, v)| format!("{}=%{}", k, v.0)).collect();
                         out.push_str(&format!("    %{} = alloc.{} {} {{ {} }}\n", dst.0, loc, record, fs.join(", ")));
                     }
-                    MirInst::FieldLoad { dst, target, field } => out.push_str(&format!("    %{} = field %{}.{}\n", dst.0, target.0, field)),
+                    MirInst::FieldLoad { dst, target, field, .. } => out.push_str(&format!("    %{} = field %{}.{}\n", dst.0, target.0, field)),
+                    MirInst::FieldStore { dst, target, field, val } => out.push_str(&format!("    %{} = field.set %{}.{} = %{}\n", dst.0, target.0, field, val.0)),
                     MirInst::Call { dst, callee, args, .. } => {
                         let av: Vec<String> = args.iter().map(|a| format!("%{}", a.0)).collect();
                         out.push_str(&format!("    %{} = call {}({})\n", dst.0, callee, av.join(", ")));
@@ -2633,5 +3036,75 @@ pub fn while_sum_continue_break(n Int) Int {
         assert_eq!(eval_mir_fn(&mir, "while_sum_continue_break", &[MirValue::Int(10)]).unwrap(), MirValue::Int(18));
         assert_eq!(eval_mir_fn(&mir, "while_sum_continue_break", &[MirValue::Int(4)]).unwrap(), MirValue::Int(7));
         assert_eq!(eval_mir_fn(&mir, "while_sum_continue_break", &[MirValue::Int(0)]).unwrap(), MirValue::Int(0));
+    }
+
+    #[test]
+    fn mir_milestone3_casts_records_field_store_and_value_semantics_eval() {
+        let src = r#"
+pub record Point {
+    x Int
+    y Int
+}
+
+pub fn cast_wrap_cases(v Int) Int {
+    let u8v = (v as UInt8) as Int
+    let i8v = (v as Int8) as Int
+    let i16v = (v as Int16) as Int
+    u8v * 100000 + i8v * 1000 + i16v
+}
+
+pub fn narrow_u8_add(a Int, b Int) Int {
+    let x = a as UInt8
+    let y = b as UInt8
+    (x + y) as Int
+}
+
+pub fn record_value_semantics(x Int) Int {
+    let a = Point { x = x, y = 20 }
+    var b = a
+    b.x = x + 100
+    b.y += 5
+    // `a` must be completely unaffected by mutating `b`!
+    a.x * 1000 + b.x * 10 + (b.y - a.y)
+}
+
+pub fn record_branch_merge(flag Bool) Int {
+    let p = if flag { Point { x = 3, y = 4 } } else { Point { x = 7, y = 8 } }
+    p.x * 10 + p.y
+}
+"#;
+        let prog = tenon_syntax::parse(src).unwrap();
+        let mir = lower_program_to_mir(&prog);
+        verify_mir_program(&mir).expect("Milestone 3 MIR must pass static verifier");
+        for f in &mir.functions {
+            assert!(!has_unsupported_inst(f), "unexpected Unsupported in {}", f.name);
+        }
+
+        // v = 256 -> u8=0, i8=0, i16=256 => 256
+        assert_eq!(eval_mir_fn(&mir, "cast_wrap_cases", &[MirValue::Int(256)]).unwrap(), MirValue::Int(256));
+        // v = -1 -> u8=255, i8=-1, i16=-1 => 25500000 - 1000 - 1 = 25498999
+        assert_eq!(eval_mir_fn(&mir, "cast_wrap_cases", &[MirValue::Int(-1)]).unwrap(), MirValue::Int(25_498_999));
+        // v = 128 -> u8=128, i8=-128, i16=128 => 12800000 - 128000 + 128 = 12672128
+        assert_eq!(eval_mir_fn(&mir, "cast_wrap_cases", &[MirValue::Int(128)]).unwrap(), MirValue::Int(12_672_128));
+
+        // narrow UInt8 addition wraps mod 256: (200 as UInt8) + (100 as UInt8) == 44
+        assert_eq!(
+            eval_mir_fn(&mir, "narrow_u8_add", &[MirValue::Int(200), MirValue::Int(100)]).unwrap(),
+            MirValue::Int(44)
+        );
+
+        // record value semantics: a.x=2, b.x=102, b.y-a.y=5 => 2000 + 1020 + 5 = 3025
+        assert_eq!(
+            eval_mir_fn(&mir, "record_value_semantics", &[MirValue::Int(2)]).unwrap(),
+            MirValue::Int(3025)
+        );
+
+        // record branch merge
+        assert_eq!(eval_mir_fn(&mir, "record_branch_merge", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(34));
+        assert_eq!(eval_mir_fn(&mir, "record_branch_merge", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(78));
+
+        // Constant folding folds CastInt on constants cleanly too
+        let opt_mir = lower_program_to_ssa_mir(&prog, &MirProofHints::default());
+        verify_mir_program(&opt_mir).expect("optimized Milestone 3 MIR must pass static verifier");
     }
 }

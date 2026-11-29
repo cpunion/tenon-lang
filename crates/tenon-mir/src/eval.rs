@@ -13,6 +13,10 @@ pub enum MirValue {
     Bool(bool),
     Float(f64),
     Text(String),
+    Record {
+        name: String,
+        fields: BTreeMap<String, MirValue>,
+    },
     Unit,
 }
 
@@ -136,6 +140,66 @@ fn eval_mir_fn_bounded(
                         .ok_or_else(|| format!("undefined SSA value %{} in binop rhs", rhs.0))?;
                     let res = eval_binop(op, lv, rv)?;
                     vals.insert(*dst, res);
+                }
+                MirInst::CastInt { dst, operand, bits, signed } => {
+                    let ov = vals
+                        .get(operand)
+                        .cloned()
+                        .ok_or_else(|| format!("undefined SSA value %{} in cast", operand.0))?;
+                    let MirValue::Int(n) = ov else {
+                        return Err(format!("CastInt expected Int operand, got {:?}", ov));
+                    };
+                    let res = crate::eval_cast_int(n, *bits, *signed)?;
+                    vals.insert(*dst, MirValue::Int(res));
+                }
+                MirInst::AllocRecord { dst, record, fields, .. } => {
+                    let mut map = BTreeMap::new();
+                    for (fname, fval) in fields {
+                        let v = vals
+                            .get(fval)
+                            .cloned()
+                            .ok_or_else(|| format!("undefined SSA value %{} in record field `{}`", fval.0, fname))?;
+                        map.insert(fname.clone(), v);
+                    }
+                    vals.insert(
+                        *dst,
+                        MirValue::Record {
+                            name: record.clone(),
+                            fields: map,
+                        },
+                    );
+                }
+                MirInst::FieldLoad { dst, target, field, .. } => {
+                    let tv = vals
+                        .get(target)
+                        .cloned()
+                        .ok_or_else(|| format!("undefined SSA value %{} in field load", target.0))?;
+                    let MirValue::Record { name, fields } = tv else {
+                        return Err(format!("FieldLoad `{}` on non-record {:?}", field, tv));
+                    };
+                    let fv = fields
+                        .get(field)
+                        .cloned()
+                        .ok_or_else(|| format!("record `{}` has no field `{}`", name, field))?;
+                    vals.insert(*dst, fv);
+                }
+                MirInst::FieldStore { dst, target, field, val } => {
+                    let tv = vals
+                        .get(target)
+                        .cloned()
+                        .ok_or_else(|| format!("undefined SSA value %{} in field store", target.0))?;
+                    let nv = vals
+                        .get(val)
+                        .cloned()
+                        .ok_or_else(|| format!("undefined SSA value %{} in field store value", val.0))?;
+                    let MirValue::Record { name, mut fields } = tv else {
+                        return Err(format!("FieldStore `{}` on non-record {:?}", field, tv));
+                    };
+                    if !fields.contains_key(field) {
+                        return Err(format!("record `{}` has no field `{}`", name, field));
+                    }
+                    fields.insert(field.clone(), nv);
+                    vals.insert(*dst, MirValue::Record { name, fields });
                 }
                 MirInst::Call { dst, callee, args, .. } => {
                     let mut cargs = Vec::with_capacity(args.len());

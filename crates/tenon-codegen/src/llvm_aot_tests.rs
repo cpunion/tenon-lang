@@ -2874,6 +2874,294 @@ pub fn main() Int {
     );
 }
 
+#[test]
+fn mir_milestone3_casts_records_and_pure_calls_differential_parity_with_jit_and_llvm_aot() {
+    let src = r#"
+pub record Vec2 {
+    x Int
+    y Int
+}
+
+pub pure fn mix_casts(v Int, pad Int) Int
+    ensures result >= -2147483648
+{
+    let _ = pad
+    let u8v = (v as UInt8) as Int
+    let i8v = (v as Int8) as Int
+    let u16v = (v as UInt16) as Int
+    let i16v = (v as Int16) as Int
+    u8v + i8v * 3 + u16v * 5 + i16v * 7
+}
+
+pub pure fn narrow_u8_wrap_arith(a Int, b Int) Int
+    ensures result >= 0 && result <= 255
+{
+    let x = a as UInt8
+    let y = b as UInt8
+    let z = x + y
+    z as Int
+}
+
+pub pure fn narrow_i8_neg_wrap(a Int, pad Int) Int
+    ensures result >= -128 && result <= 127
+{
+    let _ = pad
+    let x = a as Int8
+    let nx = -x
+    nx as Int
+}
+
+pub pure fn shift_vec2(p Vec2, dx Int, dy Int) Vec2
+    requires p.x >= -100000 && p.x <= 100000 && p.y >= -100000 && p.y <= 100000
+    requires dx >= -100000 && dx <= 100000 && dy >= -100000 && dy <= 100000
+    ensures result.x == p.x + dx && result.y == p.y + dy
+{
+    Vec2 { x = p.x + dx, y = p.y + dy }
+}
+
+pub pure fn record_cow_and_call(a Int, b Int) Int
+    requires a >= -10000 && a <= 10000 && b >= -10000 && b <= 10000
+    ensures result == a * 100 + (a + b + 5) * 10 + (b + 12)
+{
+    let orig = Vec2 { x = a, y = b }
+    var copy = orig
+    copy.x += 5
+    copy.y += 12
+    let shifted = shift_vec2(copy, b, 0)
+    orig.x * 100 + shifted.x * 10 + shifted.y
+}
+
+pub pure fn record_branch_and_loop(a Int, b Int) Int
+    requires a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000
+    ensures result >= -1000000
+{
+    var px = a
+    var py = b
+    if a < 0 {
+        px = -a
+        py = b + 1
+    }
+    var p = Vec2 { x = px, y = py }
+    var steps = 3
+    if b >= 0 && b <= 10 {
+        steps = b
+    }
+    var i = 0
+    while i < steps
+        invariant i >= 0 && i <= steps && p.x >= 0 && p.x <= 1000 + i * 2 && p.y >= -1000 - i && p.y <= 1001
+        decreases steps - i
+    {
+        p.x += 2
+        p.y -= 1
+        i += 1
+    }
+    p.x * 31 + p.y
+}
+
+pub pure fn record_if_merge_eval(a Int, b Int) Int {
+    let m = if a >= 0 { Vec2 { x = a, y = b } } else { Vec2 { x = -a, y = b + 1 } }
+    m.x * 17 + m.y
+}
+
+pub fn main() Int {
+    let xs = [-129, -128, -1, 0, 127, 128, 255, 256]
+    var i = 0
+    while i < len(xs) {
+        let a = xs[i]
+        let b = xs[len(xs) - 1 - i]
+        if a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000 {
+            print_int(mix_casts(a, b))
+            print_int(narrow_u8_wrap_arith(a, b))
+            print_int(narrow_i8_neg_wrap(a, b))
+            print_int(record_cow_and_call(a, b))
+            print_int(record_branch_and_loop(a, b))
+            print_int(record_if_merge_eval(a, b))
+        }
+        i += 1
+    }
+    0
+}
+"#;
+    let prog = parse(src).expect("parse Milestone 3 differential test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "legacy verify failed: {:?}", rep.diagnostics);
+
+    // Parallel MIR Milestone 3 verifier must prove EVERY contracted pure fn!
+    let mir_rep = tenon_verify::verify_program_via_mir(&prog);
+    for fname in [
+        "mix_casts",
+        "narrow_u8_wrap_arith",
+        "narrow_i8_neg_wrap",
+        "shift_vec2",
+        "record_cow_and_call",
+        "record_branch_and_loop",
+    ] {
+        assert_eq!(
+            mir_rep.outcome_of(fname),
+            Some(&tenon_verify::MirVerifyOutcome::Proved),
+            "MIR verifier Milestone 3 failed to prove `{}`: {:?}",
+            fname,
+            mir_rep.outcome_of(fname)
+        );
+    }
+
+    let base_mir = tenon_mir::lower_program_to_mir(&prog);
+    tenon_mir::verify_mir_program(&base_mir).expect("base MIR invalid");
+    let opt_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
+    tenon_mir::verify_mir_program(&opt_mir).expect("opt MIR invalid");
+
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_mir_m3_diff_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    opts.apply_ssa_mir(&opt_mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.contains("main() => 0") && stdout.contains("live_objects=0"),
+        "LLVM AOT Milestone 3 differential run failed:\nstdout={}\nstderr={}",
+        stdout,
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let llvm_vals: Vec<i64> = stdout
+        .lines()
+        .filter_map(|line| line.trim().parse::<i64>().ok())
+        .collect();
+    let xs = [-129i64, -128, -1, 0, 127, 128, 255, 256];
+    assert_eq!(llvm_vals.len(), xs.len() * 6, "unexpected LLVM output:\n{}", stdout);
+
+    for (idx, &a) in xs.iter().enumerate() {
+        let b = xs[xs.len() - 1 - idx];
+        let base_off = idx * 6;
+
+        // 1. mix_casts(a, b)
+        let m1_base = tenon_mir::eval_mir_fn(
+            &base_mir,
+            "mix_casts",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let m1_opt = tenon_mir::eval_mir_fn(
+            &opt_mir,
+            "mix_casts",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let j1 = jit.call_2("mix_casts", a, b).unwrap();
+        assert_eq!((m1_base, m1_opt, j1), (llvm_vals[base_off], llvm_vals[base_off], llvm_vals[base_off]), "mix_casts({})", a);
+
+        // 2. narrow_u8_wrap_arith(a, b)
+        let m2_base = tenon_mir::eval_mir_fn(
+            &base_mir,
+            "narrow_u8_wrap_arith",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let m2_opt = tenon_mir::eval_mir_fn(
+            &opt_mir,
+            "narrow_u8_wrap_arith",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let j2 = jit.call_2("narrow_u8_wrap_arith", a, b).unwrap();
+        assert_eq!((m2_base, m2_opt, j2), (llvm_vals[base_off + 1], llvm_vals[base_off + 1], llvm_vals[base_off + 1]), "narrow_u8_wrap_arith({}, {})", a, b);
+
+        // 3. narrow_i8_neg_wrap(a, b)
+        let m3_base = tenon_mir::eval_mir_fn(
+            &base_mir,
+            "narrow_i8_neg_wrap",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let m3_opt = tenon_mir::eval_mir_fn(
+            &opt_mir,
+            "narrow_i8_neg_wrap",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let j3 = jit.call_2("narrow_i8_neg_wrap", a, b).unwrap();
+        assert_eq!((m3_base, m3_opt, j3), (llvm_vals[base_off + 2], llvm_vals[base_off + 2], llvm_vals[base_off + 2]), "narrow_i8_neg_wrap({})", a);
+
+        // 4. record_cow_and_call(a, b)
+        let m4_base = tenon_mir::eval_mir_fn(
+            &base_mir,
+            "record_cow_and_call",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let m4_opt = tenon_mir::eval_mir_fn(
+            &opt_mir,
+            "record_cow_and_call",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let j4 = jit.call_2("record_cow_and_call", a, b).unwrap();
+        assert_eq!((m4_base, m4_opt, j4), (llvm_vals[base_off + 3], llvm_vals[base_off + 3], llvm_vals[base_off + 3]), "record_cow_and_call({}, {})", a, b);
+
+        // 5. record_branch_and_loop(a, b)
+        let m5_base = tenon_mir::eval_mir_fn(
+            &base_mir,
+            "record_branch_and_loop",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let m5_opt = tenon_mir::eval_mir_fn(
+            &opt_mir,
+            "record_branch_and_loop",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let j5 = jit.call_2("record_branch_and_loop", a, b).unwrap();
+        assert_eq!((m5_base, m5_opt, j5), (llvm_vals[base_off + 4], llvm_vals[base_off + 4], llvm_vals[base_off + 4]), "record_branch_and_loop({}, {})", a, b);
+
+        // 6. record_if_merge_eval(a, b)
+        let m6_base = tenon_mir::eval_mir_fn(
+            &base_mir,
+            "record_if_merge_eval",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let m6_opt = tenon_mir::eval_mir_fn(
+            &opt_mir,
+            "record_if_merge_eval",
+            &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+        )
+        .unwrap()
+        .as_i64()
+        .unwrap();
+        let j6 = jit.call_2("record_if_merge_eval", a, b).unwrap();
+        assert_eq!((m6_base, m6_opt, j6), (llvm_vals[base_off + 5], llvm_vals[base_off + 5], llvm_vals[base_off + 5]), "record_if_merge_eval({}, {})", a, b);
+    }
+}
+
 
 
 

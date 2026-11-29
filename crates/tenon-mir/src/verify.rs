@@ -393,8 +393,10 @@ pub fn inst_def(inst: &MirInst) -> Option<(MirVal, MirType)> {
         MirInst::UnaryOp { dst, ty, .. } => Some((*dst, *ty)),
         MirInst::BinOp { dst, ty, .. } => Some((*dst, *ty)),
         MirInst::LoadIndex { dst, .. } => Some((*dst, MirType::Any)),
+        MirInst::CastInt { dst, .. } => Some((*dst, MirType::Int)),
         MirInst::AllocRecord { dst, .. } => Some((*dst, MirType::Any)),
-        MirInst::FieldLoad { dst, .. } => Some((*dst, MirType::Any)),
+        MirInst::FieldLoad { dst, ty, .. } => Some((*dst, *ty)),
+        MirInst::FieldStore { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::Call { dst, ty, .. } => Some((*dst, *ty)),
         MirInst::Unsupported { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::StoreLocal { .. } | MirInst::StoreIndex { .. } | MirInst::RcMove { .. } => None,
@@ -408,8 +410,10 @@ pub fn inst_uses(inst: &MirInst) -> Vec<MirVal> {
         MirInst::BinOp { lhs, rhs, .. } => vec![*lhs, *rhs],
         MirInst::LoadIndex { target, index, .. } => vec![*target, *index],
         MirInst::StoreIndex { index, val, .. } => vec![*index, *val],
+        MirInst::CastInt { operand, .. } => vec![*operand],
         MirInst::AllocRecord { fields, .. } => fields.iter().map(|(_, v)| *v).collect(),
         MirInst::FieldLoad { target, .. } => vec![*target],
+        MirInst::FieldStore { target, val, .. } => vec![*target, *val],
         MirInst::Call { args, .. } => args.clone(),
         MirInst::ConstInt { .. }
         | MirInst::ConstFloat { .. }
