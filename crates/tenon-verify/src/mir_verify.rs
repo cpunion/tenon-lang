@@ -3,25 +3,33 @@
 //! Consumes pure base MIR (`tenon_mir::lower_program_to_mir`) — with zero dependency on the
 //! legacy AST verifier — enforces a strict pre-lowering AST subset check, validates IR
 //! well-formedness via `verify_mir_fn`, and verifies function contracts (`requires`/`ensures`
-//! plus parameter & return-type refinement aliases) over acyclic CFGs with MLIR-style block
-//! arguments, short-circuit `&&`/`||`/`=>`, local `var` mutations, compound assignments, and
-//! early `return`.
+//! plus declaration-scoped parameter & return-type refinement aliases) over acyclic CFGs with
+//! MLIR-style block arguments, short-circuit `&&`/`||`/`=>`, local `var` mutations, compound
+//! assignments, and early `return`.
 //!
-//! Integer semantics match `eval_mir_fn` / Cranelift JIT / LLVM AOT (`Int` = signed 64-bit
-//! two's-complement):
-//! - All `Int` parameters are bounded to `[i64::MIN, i64::MAX]`.
-//! - `Add`, `Sub`, and unary `Neg` are encoded with exact 64-bit two's-complement wrapping
-//!   in linear integer arithmetic (QF_LIA), eliminating any soundness gap at `i64::MIN`/`i64::MAX`.
-//! - `Mul` must be proved overflow-free (`[i64::MIN, i64::MAX]`) on every reachable path; if
-//!   overflow is reachable or solver returns `unknown`, verification fails closed (`Unknown`).
-//! - `Div` and `Mod` must prove BOTH `rhs != 0` AND `!(lhs == i64::MIN && rhs == -1)`.
+//! **Unified Integer Semantics (Body, `requires`, `ensures`, and Refinement Predicates)**:
+//! Every `Int` (`Int64`) value and every `Int` arithmetic expression across ALL FOUR positions
+//! obeys identical 64-bit signed two's-complement semantics matching `eval_mir_fn`, Cranelift JIT,
+//! and LLVM AOT:
+//! - All `Int` parameters and literals are constrained to `[i64::MIN, i64::MAX]`.
+//! - `Add`, `Sub`, and unary `Neg` use exact 64-bit two's-complement wrapping in linear integer
+//!   arithmetic (QF_LIA), so `x + 1` means the exact same wrapping operation in body, `requires`,
+//!   `ensures`, and alias predicates.
+//! - `Mul` must be proved overflow-free (`[i64::MIN, i64::MAX]`) under its exact guard condition
+//!   (in BOTH body and contract expressions); if overflow is reachable or the solver returns
+//!   `unknown`, verification fails closed (`Unknown`).
+//! - `Div` and `Mod` must prove BOTH `rhs != 0` AND `!(lhs == i64::MIN && rhs == -1)` under
+//!   their guard condition.
+//!
+//! **Lexical Binding Discipline**:
+//! - Type-alias refinement predicates (`type A = Int where P(self)`) are resolved strictly at
+//!   their declaration site (binding only `self` and top-level `Item::Const` declarations) and
+//!   can NEVER be captured by a function parameter that happens to share a constant's name.
 //!
 //! Outcomes are strictly Fail-Closed:
 //! - `Proved`: all safety obligations and contract clauses proved `unsat` by Z3.
 //! - `Refuted`: Z3 found a concrete counterexample violating a contract or division safety check.
-//! - `Unsupported(reason)`: function uses constructs outside Milestone 1's exact subset (e.g.
-//!   `match`, casts, narrow int widths, loops, floats, lists, records, calls, `inout`) —
-//!   explicitly reported as undetermined, NEVER passed!
+//! - `Unsupported(reason)`: function uses constructs outside Milestone 1's exact subset.
 //! - `Unknown(reason)`: Z3 returned `unknown` / timeout / overflow-unguarded `Mul`.
 //! - `IrInvalid(errors)`: static MIR IR Verifier rejected the CFG.
 
@@ -69,7 +77,7 @@ impl MirVerifyReport {
     }
 }
 
-/// Resolved scalar base type and collected refinement predicates (`self`-based) for a `TypeExpr`.
+/// Resolved scalar base type and collected declaration-scoped refinement predicates (`self`-based).
 struct ResolvedScalarType {
     smt_ty: &'static str,
     sort: SmtSort,
@@ -313,6 +321,7 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
     let mir: MirProgram = lower_program_to_mir(program);
     let mut decl_map: BTreeMap<String, &FnDecl> = BTreeMap::new();
     let mut type_aliases: BTreeMap<String, &TypeAliasDecl> = BTreeMap::new();
+    let mut global_consts: BTreeMap<String, &ConstDecl> = BTreeMap::new();
     for item in &program.items {
         match item {
             Item::Fn(f) => {
@@ -320,6 +329,9 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
             }
             Item::TypeAlias(ta) => {
                 type_aliases.insert(ta.name.clone(), ta);
+            }
+            Item::Const(c) => {
+                global_consts.insert(c.name.clone(), c);
             }
             _ => {}
         }
@@ -332,7 +344,7 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
         if fdecl.ensures.is_empty() && !has_return_refinement(fdecl, &type_aliases) {
             continue;
         }
-        let outcome = verify_single_fn_via_mir(fdecl, mf, &type_aliases);
+        let outcome = verify_single_fn_via_mir(fdecl, mf, &type_aliases, &global_consts);
         results.push(MirFnVerifyResult {
             fn_name: mf.name.clone(),
             outcome,
@@ -418,12 +430,78 @@ fn encode_wrap64_neg(ov: &str) -> String {
     )
 }
 
+fn conjoin_cond(a: &str, b: &str) -> String {
+    if a == "true" {
+        b.to_string()
+    } else if b == "true" {
+        a.to_string()
+    } else {
+        format!("(and {} {})", a, b)
+    }
+}
+
+fn assert_under_cond(rc: &str, formula: &str) -> String {
+    if rc == "true" {
+        format!("(assert {})", formula)
+    } else {
+        format!("(assert (=> {} {}))", rc, formula)
+    }
+}
+
+/// Lexical scope for contract/predicate encoding.
+/// `AliasDecl` NEVER sees function parameters, preventing capture of global constants in type aliases!
+#[derive(Clone, Copy)]
+enum ContractScope<'a> {
+    AliasDecl {
+        self_sym: Option<&'a str>,
+        global_consts: &'a BTreeMap<String, &'a ConstDecl>,
+    },
+    FnContract {
+        param_sorts: &'a BTreeMap<String, SmtSort>,
+        global_consts: &'a BTreeMap<String, &'a ConstDecl>,
+        allow_result: bool,
+        self_sym: Option<&'a str>,
+    },
+}
+
+/// Auxiliary arithmetic safety obligations collected while encoding contract/predicate expressions.
+#[derive(Default)]
+struct ContractEncodeAcc {
+    mul_overflow_checks: Vec<(String, String, String)>,
+    div_checks: Vec<(String, String, String)>,
+    has_nonlinear: bool,
+    visiting_consts: BTreeSet<String>,
+}
+
+fn encode_const_decl(
+    c: &ConstDecl,
+    global_consts: &BTreeMap<String, &ConstDecl>,
+    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    guard_cond: &str,
+    acc: &mut ContractEncodeAcc,
+) -> Result<String, String> {
+    let _ = resolve_milestone1_scalar_type(&c.ty, type_aliases)?;
+    if !acc.visiting_consts.insert(c.name.clone()) {
+        return Err(format!("cyclic constant `{}` in Milestone-1 MIR verifier", c.name));
+    }
+    let scope = ContractScope::AliasDecl {
+        self_sym: None,
+        global_consts,
+    };
+    let res = encode_contract_expr(&c.value, scope, type_aliases, guard_cond, acc);
+    acc.visiting_consts.remove(&c.name);
+    res
+}
+
+/// Encodes a contract or refinement predicate using the EXACT SAME 64-bit signed two's-complement
+/// arithmetic semantics as the MIR body (`wrap64_add`, `wrap64_sub`, `wrap64_neg`, guarded `Mul`
+/// no-overflow checks, and guarded `Div`/`Mod` safety checks).
 fn encode_contract_expr(
     e: &Expr,
-    param_sorts: &BTreeMap<String, SmtSort>,
-    ret_sort: SmtSort,
-    allow_result: bool,
-    self_sym: Option<&str>,
+    scope: ContractScope<'_>,
+    type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    guard_cond: &str,
+    acc: &mut ContractEncodeAcc,
 ) -> Result<String, String> {
     match &e.kind {
         ExprKind::Int(n) => {
@@ -434,62 +512,133 @@ fn encode_contract_expr(
             }
         }
         ExprKind::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
-        ExprKind::Ident(s) => {
-            if s == "self" {
-                if let Some(ss) = self_sym {
-                    return Ok(ss.to_string());
+        ExprKind::Ident(s) => match scope {
+            ContractScope::AliasDecl { self_sym, global_consts } => {
+                if s == "self" {
+                    if let Some(ss) = self_sym {
+                        return Ok(ss.to_string());
+                    }
+                    return Err("`self` not bound in this declaration context".into());
                 }
-                return Err("`self` not bound in this contract context".into());
+                if let Some(cdecl) = global_consts.get(s).copied() {
+                    return encode_const_decl(cdecl, global_consts, type_aliases, guard_cond, acc);
+                }
+                Err(format!(
+                    "type-alias predicate references non-constant identifier `{}` outside declaration scope",
+                    s
+                ))
             }
-            if s == "result" && allow_result {
-                let _ = ret_sort;
-                Ok("__mir_result".into())
-            } else if param_sorts.contains_key(s) {
-                Ok(format!("__mir_param_{}", smt_ident(s)))
-            } else {
+            ContractScope::FnContract {
+                param_sorts,
+                global_consts,
+                allow_result,
+                self_sym,
+            } => {
+                if s == "self" {
+                    if let Some(ss) = self_sym {
+                        return Ok(ss.to_string());
+                    }
+                    return Err("`self` not bound in this contract context".into());
+                }
+                if s == "result" && allow_result {
+                    return Ok("__mir_result".into());
+                }
+                if param_sorts.contains_key(s) {
+                    return Ok(format!("__mir_param_{}", smt_ident(s)));
+                }
+                if let Some(cdecl) = global_consts.get(s).copied() {
+                    return encode_const_decl(cdecl, global_consts, type_aliases, guard_cond, acc);
+                }
                 Err(format!(
                     "contract references unsupported/unknown identifier `{}`",
                     s
                 ))
             }
-        }
+        },
         ExprKind::Unary { op, expr: inner } => {
-            let s = encode_contract_expr(inner, param_sorts, ret_sort, allow_result, self_sym)?;
+            let s = encode_contract_expr(inner, scope, type_aliases, guard_cond, acc)?;
             match op {
-                UnOp::Neg => Ok(format!("(- {})", s)),
+                UnOp::Neg => Ok(encode_wrap64_neg(&s)),
                 UnOp::Not => Ok(format!("(not {})", s)),
                 UnOp::BitNot => Err("bitwise not not supported in Milestone-1 MIR verifier".into()),
             }
         }
-        ExprKind::Binary { op, left, right } => {
-            let l = encode_contract_expr(left, param_sorts, ret_sort, allow_result, self_sym)?;
-            let r = encode_contract_expr(right, param_sorts, ret_sort, allow_result, self_sym)?;
-            match op {
-                BinOp::Add => Ok(format!("(+ {} {})", l, r)),
-                BinOp::Sub => Ok(format!("(- {} {})", l, r)),
-                BinOp::Mul => Ok(format!("(* {} {})", l, r)),
-                BinOp::Div => Ok(encode_smt_tdiv(&l, &r)),
-                BinOp::Mod => Ok(encode_smt_tmod(&l, &r)),
-                BinOp::Eq => Ok(format!("(= {} {})", l, r)),
-                BinOp::Ne => Ok(format!("(not (= {} {}))", l, r)),
-                BinOp::Lt => Ok(format!("(< {} {})", l, r)),
-                BinOp::Le => Ok(format!("(<= {} {})", l, r)),
-                BinOp::Gt => Ok(format!("(> {} {})", l, r)),
-                BinOp::Ge => Ok(format!("(>= {} {})", l, r)),
-                BinOp::And => Ok(format!("(and {} {})", l, r)),
-                BinOp::Or => Ok(format!("(or {} {})", l, r)),
-                BinOp::Implies => Ok(format!("(=> {} {})", l, r)),
-                other => Err(format!(
-                    "binary op `{:?}` not supported in Milestone-1 MIR verifier",
-                    other
-                )),
+        ExprKind::Binary { op, left, right } => match op {
+            BinOp::And => {
+                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let rhs_guard = conjoin_cond(guard_cond, &l);
+                let r = encode_contract_expr(right, scope, type_aliases, &rhs_guard, acc)?;
+                Ok(format!("(and {} {})", l, r))
             }
-        }
+            BinOp::Or => {
+                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let rhs_guard = conjoin_cond(guard_cond, &format!("(not {})", l));
+                let r = encode_contract_expr(right, scope, type_aliases, &rhs_guard, acc)?;
+                Ok(format!("(or {} {})", l, r))
+            }
+            BinOp::Implies => {
+                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let rhs_guard = conjoin_cond(guard_cond, &l);
+                let r = encode_contract_expr(right, scope, type_aliases, &rhs_guard, acc)?;
+                Ok(format!("(=> {} {})", l, r))
+            }
+            _ => {
+                let l = encode_contract_expr(left, scope, type_aliases, guard_cond, acc)?;
+                let r = encode_contract_expr(right, scope, type_aliases, guard_cond, acc)?;
+                match op {
+                    BinOp::Add => Ok(encode_wrap64_add(&l, &r)),
+                    BinOp::Sub => Ok(encode_wrap64_sub(&l, &r)),
+                    BinOp::Mul => {
+                        acc.has_nonlinear = true;
+                        acc.mul_overflow_checks.push((guard_cond.to_string(), l.clone(), r.clone()));
+                        Ok(format!("(* {} {})", l, r))
+                    }
+                    BinOp::Div => {
+                        acc.has_nonlinear = true;
+                        acc.div_checks.push((guard_cond.to_string(), l.clone(), r.clone()));
+                        Ok(encode_smt_tdiv(&l, &r))
+                    }
+                    BinOp::Mod => {
+                        acc.has_nonlinear = true;
+                        acc.div_checks.push((guard_cond.to_string(), l.clone(), r.clone()));
+                        Ok(encode_smt_tmod(&l, &r))
+                    }
+                    BinOp::Eq => Ok(format!("(= {} {})", l, r)),
+                    BinOp::Ne => Ok(format!("(not (= {} {}))", l, r)),
+                    BinOp::Lt => Ok(format!("(< {} {})", l, r)),
+                    BinOp::Le => Ok(format!("(<= {} {})", l, r)),
+                    BinOp::Gt => Ok(format!("(> {} {})", l, r)),
+                    BinOp::Ge => Ok(format!("(>= {} {})", l, r)),
+                    other => Err(format!(
+                        "binary op `{:?}` not supported in Milestone-1 MIR verifier",
+                        other
+                    )),
+                }
+            }
+        },
         other => Err(format!(
             "contract expr `{:?}` not supported in Milestone-1 MIR verifier",
             other
         )),
     }
+}
+
+/// Solves a Milestone-1 SMT query. When nonlinear integer ops (`*`, `/`, `%`) are present and
+/// Z3's default `(check-sat)` returns `Unknown` (as observed on Z3 4.13.3 for guarded squares),
+/// retries once with the exact equivalence-preserving tactic `(then simplify solve-eqs smt)`
+/// under the exact same `:rlimit` and `:smt.random_seed`.
+fn solve_mir_smt(script: &str, vars: &BTreeMap<String, SmtSort>, has_nonlinear: bool) -> SmtOutcome {
+    let first = solve_raw_smtlib(script, vars);
+    if !has_nonlinear {
+        return first;
+    }
+    if let SmtOutcome::Unknown(_) = first {
+        if let Some(prefix) = script.trim_end().strip_suffix("(check-sat)") {
+            let tactic_script = format!("{}(check-sat-using (then simplify solve-eqs smt))\n", prefix);
+            return solve_raw_smtlib(&tactic_script, vars);
+        }
+    }
+    first
 }
 
 struct IncomingEdge {
@@ -514,6 +663,7 @@ fn verify_single_fn_via_mir(
     fdecl: &FnDecl,
     mf: &MirFunction,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    global_consts: &BTreeMap<String, &ConstDecl>,
 ) -> MirVerifyOutcome {
     // 0. Pre-lowering AST subset check (Fail-Closed BEFORE any semantic detail can be lost!).
     if let Err(reason) = check_ast_milestone1_subset(fdecl, type_aliases) {
@@ -525,7 +675,7 @@ fn verify_single_fn_via_mir(
         return MirVerifyOutcome::IrInvalid(errs.into_iter().map(|e| e.to_string()).collect());
     }
 
-    // 2. Resolve parameter & return types + collect refinement predicates from type aliases.
+    // 2. Resolve parameter & return types + collect declaration-scoped refinement predicates.
     let Some(ret_ty_ast) = &fdecl.ret_ty else {
         return MirVerifyOutcome::Unsupported("missing return type".into());
     };
@@ -540,14 +690,16 @@ fn verify_single_fn_via_mir(
         Err(e) => return MirVerifyOutcome::Unsupported(e),
     };
 
-    // 3. Build shared SMT header, i64 parameter bounds, alias/inline param refinements, and `requires`.
+    // 3. Build shared SMT header, i64 parameter bounds, declaration-scoped alias predicates,
+    //    function-scoped inline parameter predicates, and `requires`.
     let mut decls: Vec<String> = Vec::new();
     let mut assertions: Vec<String> = Vec::new();
     let mut model_vars: BTreeMap<String, SmtSort> = BTreeMap::new();
     let mut param_sorts: BTreeMap<String, SmtSort> = BTreeMap::new();
     let mut init_locals: BTreeMap<String, String> = BTreeMap::new();
     let mut local_sorts: BTreeMap<String, (&'static str, SmtSort)> = BTreeMap::new();
-    let mut param_predicates: Vec<(String, Expr)> = Vec::new();
+    let mut alias_param_preds: Vec<(String, Expr)> = Vec::new();
+    let mut inline_param_preds: Vec<(String, Expr)> = Vec::new();
 
     for p in &fdecl.params {
         let resolved_p = match resolve_milestone1_scalar_type(&p.ty, type_aliases) {
@@ -567,10 +719,10 @@ fn verify_single_fn_via_mir(
         init_locals.insert(p.name.clone(), sym.clone());
         local_sorts.insert(p.name.clone(), (resolved_p.smt_ty, resolved_p.sort));
         for pred in resolved_p.predicates {
-            param_predicates.push((sym.clone(), pred));
+            alias_param_preds.push((sym.clone(), pred));
         }
         if let Some(inline_pred) = &p.predicate {
-            param_predicates.push((sym, inline_pred.clone()));
+            inline_param_preds.push((sym, inline_pred.clone()));
         }
     }
 
@@ -582,18 +734,50 @@ fn verify_single_fn_via_mir(
         }
     }
 
-    for (psym, pred) in &param_predicates {
-        match encode_contract_expr(pred, &param_sorts, ret_sort, false, Some(psym.as_str())) {
+    let mut entry_acc = ContractEncodeAcc::default();
+    let mut has_nonlinear = false;
+
+    // 3a. Encode type-alias parameter predicates strictly at declaration scope (`AliasDecl`)!
+    for (psym, pred) in &alias_param_preds {
+        let scope = ContractScope::AliasDecl {
+            self_sym: Some(psym.as_str()),
+            global_consts,
+        };
+        match encode_contract_expr(pred, scope, type_aliases, "true", &mut entry_acc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
     }
 
-    for req in &fdecl.requires {
-        match encode_contract_expr(req, &param_sorts, ret_sort, false, None) {
+    // 3b. Encode inline parameter predicates (`x Int where self > y`) at function scope.
+    for (psym, pred) in &inline_param_preds {
+        let scope = ContractScope::FnContract {
+            param_sorts: &param_sorts,
+            global_consts,
+            allow_result: false,
+            self_sym: Some(psym.as_str()),
+        };
+        match encode_contract_expr(pred, scope, type_aliases, "true", &mut entry_acc) {
             Ok(s) => assertions.push(format!("(assert {})", s)),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
+    }
+
+    // 3c. Encode `requires` clauses at function scope.
+    for req in &fdecl.requires {
+        let scope = ContractScope::FnContract {
+            param_sorts: &param_sorts,
+            global_consts,
+            allow_result: false,
+            self_sym: None,
+        };
+        match encode_contract_expr(req, scope, type_aliases, "true", &mut entry_acc) {
+            Ok(s) => assertions.push(format!("(assert {})", s)),
+            Err(e) => return MirVerifyOutcome::Unsupported(e),
+        }
+    }
+    if entry_acc.has_nonlinear {
+        has_nonlinear = true;
     }
 
     // 4. Symbolic execution in topological order across basic blocks with block arguments.
@@ -603,7 +787,7 @@ fn verify_single_fn_via_mir(
     let mut val_sort_map: BTreeMap<MirVal, (&'static str, SmtSort)> = BTreeMap::new();
     let mut return_sites: Vec<(String, Option<String>)> = Vec::new();
     let mut div_checks: Vec<(String, String, String)> = Vec::new();
-    let mut mul_overflow_checks: Vec<(String, String, String)> = Vec::new();
+    let mut mul_overflow_checks: Vec<(String, String, String)> = entry_acc.mul_overflow_checks;
     let mut merge_sym_counter = 0usize;
 
     for &bi in &topo {
@@ -638,7 +822,7 @@ fn verify_single_fn_via_mir(
                     .map(|e| (e.edge_cond.as_str(), e.args[pi].as_str()))
                     .collect();
                 let merged = build_ite_chain(&pairs);
-                assertions.push(format!("(assert (=> {} (= {} {})))", rc_sym, vsym, merged));
+                assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", vsym, merged)));
                 val_smt.insert(bp.val, vsym);
                 val_sort_map.insert(bp.val, (smt_ty, sort));
             }
@@ -673,7 +857,7 @@ fn verify_single_fn_via_mir(
                         .map(|e| (e.edge_cond.as_str(), e.locals[&slot].as_str()))
                         .collect();
                     let merged = build_ite_chain(&pairs);
-                    assertions.push(format!("(assert (=> {} (= {} {})))", rc_sym, msym, merged));
+                    assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", msym, merged)));
                     merged_locals.insert(slot, msym);
                 }
             }
@@ -745,7 +929,7 @@ fn verify_single_fn_via_mir(
                     };
                     let vsym = format!("__mir_v_{}", dst.0);
                     decls.push(format!("(declare-const {} {})", vsym, smt_ty));
-                    assertions.push(format!("(assert (=> {} (= {} {})))", reach_cond, vsym, expr_s));
+                    assertions.push(assert_under_cond(&reach_cond, &format!("(= {} {})", vsym, expr_s)));
                     val_smt.insert(*dst, vsym);
                     val_sort_map.insert(*dst, (smt_ty, sort));
                 }
@@ -761,14 +945,17 @@ fn verify_single_fn_via_mir(
                         "Add" => encode_wrap64_add(lv, rv),
                         "Sub" => encode_wrap64_sub(lv, rv),
                         "Mul" => {
+                            has_nonlinear = true;
                             mul_overflow_checks.push((reach_cond.clone(), lv.clone(), rv.clone()));
                             format!("(* {} {})", lv, rv)
                         }
                         "Div" => {
+                            has_nonlinear = true;
                             div_checks.push((reach_cond.clone(), lv.clone(), rv.clone()));
                             encode_smt_tdiv(lv, rv)
                         }
                         "Mod" => {
+                            has_nonlinear = true;
                             div_checks.push((reach_cond.clone(), lv.clone(), rv.clone()));
                             encode_smt_tmod(lv, rv)
                         }
@@ -790,7 +977,7 @@ fn verify_single_fn_via_mir(
                     };
                     let vsym = format!("__mir_v_{}", dst.0);
                     decls.push(format!("(declare-const {} {})", vsym, smt_ty));
-                    assertions.push(format!("(assert (=> {} (= {} {})))", reach_cond, vsym, expr_s));
+                    assertions.push(assert_under_cond(&reach_cond, &format!("(= {} {})", vsym, expr_s)));
                     val_smt.insert(*dst, vsym);
                     val_sort_map.insert(*dst, (smt_ty, sort));
                 }
@@ -845,16 +1032,8 @@ fn verify_single_fn_via_mir(
                     };
                     eargs.push(s);
                 }
-                let then_cond = if reach_cond == "true" {
-                    cs.clone()
-                } else {
-                    format!("(and {} {})", reach_cond, cs)
-                };
-                let else_cond = if reach_cond == "true" {
-                    format!("(not {})", cs)
-                } else {
-                    format!("(and {} (not {}))", reach_cond, cs)
-                };
+                let then_cond = conjoin_cond(&reach_cond, &cs);
+                let else_cond = conjoin_cond(&reach_cond, &format!("(not {})", cs));
                 incoming[then_bb.0 as usize].push(IncomingEdge {
                     edge_cond: then_cond,
                     args: targs,
@@ -885,7 +1064,7 @@ fn verify_single_fn_via_mir(
         }
     }
 
-    // 5. Discharge division safety (`rhs != 0` and `!(lhs == i64::MIN && rhs == -1)`) and
+    // 5. Discharge division safety (`rhs != 0 && !(lhs == i64::MIN && rhs == -1)`) and
     //    64-bit signed multiplication no-overflow obligations BEFORE trusting arithmetic results.
     let base_prefix = {
         let mut s = String::from("(set-logic ALL)\n(set-option :rlimit 500000)\n(set-option :smt.random_seed 42)\n");
@@ -915,11 +1094,14 @@ fn verify_single_fn_via_mir(
 
     for (rc, lhs, denom) in &div_checks {
         let mut script = base_prefix.clone();
+        if rc != "true" {
+            script.push_str(&format!("(assert {})\n", rc));
+        }
         script.push_str(&format!(
-            "(assert {})\n(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
-            rc, denom, lhs, I64_MIN_SMT, denom
+            "(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
+            denom, lhs, I64_MIN_SMT, denom
         ));
-        match solve_raw_smtlib(&script, &model_vars) {
+        match solve_mir_smt(&script, &model_vars, true) {
             SmtOutcome::Proved => {}
             SmtOutcome::Counterexample(m) => {
                 return MirVerifyOutcome::Refuted {
@@ -933,11 +1115,14 @@ fn verify_single_fn_via_mir(
 
     for (rc, lv, rv) in &mul_overflow_checks {
         let mut script = base_prefix.clone();
+        if rc != "true" {
+            script.push_str(&format!("(assert {})\n", rc));
+        }
         script.push_str(&format!(
-            "(assert {})\n(assert (or (< (* {} {}) {}) (> (* {} {}) {})))\n(check-sat)\n",
-            rc, lv, rv, I64_MIN_SMT, lv, rv, I64_MAX_SMT
+            "(assert (or (< (* {} {}) {}) (> (* {} {}) {})))\n(check-sat)\n",
+            lv, rv, I64_MIN_SMT, lv, rv, I64_MAX_SMT
         ));
-        match solve_raw_smtlib(&script, &model_vars) {
+        match solve_mir_smt(&script, &model_vars, true) {
             SmtOutcome::Proved => {}
             SmtOutcome::Counterexample(_) => {
                 return MirVerifyOutcome::Unknown(
@@ -948,37 +1133,116 @@ fn verify_single_fn_via_mir(
         }
     }
 
-    // 6. Discharge every `ensures` clause AND every return-type alias refinement across all reachable return sites!
+    // 6. Encode & discharge every `ensures` clause (function scope) AND every return-type alias
+    //    refinement (declaration scope!) across all reachable return sites.
     let mut query_vars = model_vars.clone();
     query_vars.insert("__mir_result".into(), ret_sort);
 
-    let mut goal_obligations: Vec<(String, String)> = Vec::new();
+    struct EncodedGoal {
+        label: String,
+        smt: String,
+        mul_checks: Vec<(String, String, String)>,
+        div_checks: Vec<(String, String, String)>,
+        nonlinear: bool,
+    }
+
+    let mut goal_obligations: Vec<EncodedGoal> = Vec::new();
     for ens in &fdecl.ensures {
-        match encode_contract_expr(ens, &param_sorts, ret_sort, true, None) {
-            Ok(s) => goal_obligations.push((format!("ensures (span {}..{})", ens.span.start, ens.span.end), s)),
+        let mut gacc = ContractEncodeAcc::default();
+        let scope = ContractScope::FnContract {
+            param_sorts: &param_sorts,
+            global_consts,
+            allow_result: true,
+            self_sym: None,
+        };
+        match encode_contract_expr(ens, scope, type_aliases, "true", &mut gacc) {
+            Ok(s) => goal_obligations.push(EncodedGoal {
+                label: format!("ensures (span {}..{})", ens.span.start, ens.span.end),
+                smt: s,
+                mul_checks: gacc.mul_overflow_checks,
+                div_checks: gacc.div_checks,
+                nonlinear: has_nonlinear || gacc.has_nonlinear,
+            }),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
     }
     for rpred in &resolved_ret.predicates {
-        match encode_contract_expr(rpred, &param_sorts, ret_sort, true, Some("__mir_result")) {
-            Ok(s) => goal_obligations.push((format!("return type refinement `{}`", ret_ty_ast.display_name()), s)),
+        let mut gacc = ContractEncodeAcc::default();
+        // Return-type alias predicate is resolved STRICTLY at declaration scope (`AliasDecl`)!
+        let scope = ContractScope::AliasDecl {
+            self_sym: Some("__mir_result"),
+            global_consts,
+        };
+        match encode_contract_expr(rpred, scope, type_aliases, "true", &mut gacc) {
+            Ok(s) => goal_obligations.push(EncodedGoal {
+                label: format!("return type refinement `{}`", ret_ty_ast.display_name()),
+                smt: s,
+                mul_checks: gacc.mul_overflow_checks,
+                div_checks: gacc.div_checks,
+                nonlinear: has_nonlinear || gacc.has_nonlinear,
+            }),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
     }
 
-    for (label, goal_smt) in &goal_obligations {
+    for goal in &goal_obligations {
         for (rc, rv_opt) in &return_sites {
-            let mut script = base_prefix.clone();
-            script.push_str(&format!("(assert {})\n", rc));
-            if let Some(rv) = rv_opt {
-                script.push_str(&format!("(assert (= __mir_result {}))\n", rv));
+            let mut site_prefix = base_prefix.clone();
+            if rc != "true" {
+                site_prefix.push_str(&format!("(assert {})\n", rc));
             }
-            script.push_str(&format!("(assert (not {}))\n(check-sat)\n", goal_smt));
-            match solve_raw_smtlib(&script, &query_vars) {
+            if let Some(rv) = rv_opt {
+                site_prefix.push_str(&format!("(assert (= __mir_result {}))\n", rv));
+            }
+            // Check any `Mul` overflow or `Div`/`Mod` safety inside the contract/refinement itself!
+            for (gc, lhs, denom) in &goal.div_checks {
+                let mut dscript = site_prefix.clone();
+                if gc != "true" {
+                    dscript.push_str(&format!("(assert {})\n", gc));
+                }
+                dscript.push_str(&format!(
+                    "(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
+                    denom, lhs, I64_MIN_SMT, denom
+                ));
+                match solve_mir_smt(&dscript, &query_vars, true) {
+                    SmtOutcome::Proved => {}
+                    SmtOutcome::Counterexample(m) => {
+                        return MirVerifyOutcome::Refuted {
+                            clause: format!("division safety in {}", goal.label),
+                            counterexample: clean_model(m),
+                        };
+                    }
+                    SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+                }
+            }
+            for (gc, lv, rv) in &goal.mul_checks {
+                let mut mscript = site_prefix.clone();
+                if gc != "true" {
+                    mscript.push_str(&format!("(assert {})\n", gc));
+                }
+                mscript.push_str(&format!(
+                    "(assert (or (< (* {} {}) {}) (> (* {} {}) {})))\n(check-sat)\n",
+                    lv, rv, I64_MIN_SMT, lv, rv, I64_MAX_SMT
+                ));
+                match solve_mir_smt(&mscript, &query_vars, true) {
+                    SmtOutcome::Proved => {}
+                    SmtOutcome::Counterexample(_) => {
+                        return MirVerifyOutcome::Unknown(format!(
+                            "signed 64-bit multiplication may overflow in {} (Fail-Closed)",
+                            goal.label
+                        ));
+                    }
+                    SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+                }
+            }
+
+            let mut script = site_prefix;
+            script.push_str(&format!("(assert (not {}))\n(check-sat)\n", goal.smt));
+            match solve_mir_smt(&script, &query_vars, goal.nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
                     return MirVerifyOutcome::Refuted {
-                        clause: label.clone(),
+                        clause: goal.label.clone(),
                         counterexample: clean_model(m),
                     };
                 }

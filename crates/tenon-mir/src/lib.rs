@@ -605,7 +605,7 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
                 Stmt::Defer { body, .. } => {
-                    collect_idents_in_block(body, &mut self.non_movable);
+                    collect_bound_slots_in_block(&self.var_map, body, &mut self.non_movable);
                     let _ = self.lower_block(body);
                     if !self.cur_terminated {
                         let u = self.fresh_val(MirType::Any);
@@ -942,14 +942,15 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                // Keep liveness conservative for last-use move pass, and emit an explicit
-                // `MirInst::Unsupported` rather than fabricating fake arm-index comparisons!
+                // Record active lexical slots (not raw source spellings) conservatively, and emit
+                // `MirInst::Unsupported` so ALL downstream consumers (eval, verifier, last-use move,
+                // FBIP reuse) fail closed instead of relying on incomplete MIR!
                 let _ = self.lower_expr(scrutinee, None)?;
                 for arm in arms {
                     if let Some(g) = &arm.guard {
-                        collect_idents_in_expr(g, &mut self.non_movable);
+                        collect_bound_slots_in_expr(&self.var_map, g, &mut self.non_movable);
                     }
-                    collect_idents_in_expr(&arm.body, &mut self.non_movable);
+                    collect_bound_slots_in_expr(&self.var_map, &arm.body, &mut self.non_movable);
                 }
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
@@ -960,7 +961,7 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Lambda { body, .. } => {
                 self.has_try_or_closure_or_loop_break = true;
-                collect_idents_in_expr(body, &mut self.non_movable);
+                collect_bound_slots_in_expr(&self.var_map, body, &mut self.non_movable);
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
                     dst: d,
@@ -1019,7 +1020,7 @@ impl<'a> FnLowerer<'a> {
                 Some(d)
             }
             ExprKind::Forall { body, .. } | ExprKind::Quantifier { body, .. } => {
-                collect_idents_in_expr(body, &mut self.non_movable);
+                collect_bound_slots_in_expr(&self.var_map, body, &mut self.non_movable);
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
                     dst: d,
@@ -1142,51 +1143,84 @@ fn prune_unreachable_blocks(blocks: Vec<BasicBlock>) -> Vec<BasicBlock> {
     out
 }
 
-fn collect_idents_in_block(blk: &Block, out: &mut BTreeSet<String>) {
+/// Collects the **resolved lexical slot IDs** (via `var_map`, never raw source spellings) of all
+/// outer variables referenced inside `blk`, respecting inner `let` shadowing.
+fn collect_bound_slots_in_block(
+    var_map: &BTreeMap<String, String>,
+    blk: &Block,
+    out: &mut BTreeSet<String>,
+) {
+    let mut scope = var_map.clone();
     for st in &blk.stmts {
         match st {
-            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-                collect_idents_in_expr(value, out)
+            Stmt::Let { name, value, .. } => {
+                collect_bound_slots_in_expr(&scope, value, out);
+                scope.remove(name);
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                collect_bound_slots_in_expr(&scope, value, out);
+                for n in names {
+                    scope.remove(n);
+                }
             }
             Stmt::Assign { target, value, .. } => {
-                collect_idents_in_expr(target, out);
-                collect_idents_in_expr(value, out);
+                collect_bound_slots_in_expr(&scope, target, out);
+                collect_bound_slots_in_expr(&scope, value, out);
             }
-            Stmt::Return { value: Some(v), .. } => collect_idents_in_expr(v, out),
+            Stmt::Return { value: Some(v), .. } => collect_bound_slots_in_expr(&scope, v, out),
             Stmt::Expr { expr, .. } | Stmt::Assert { cond: expr, .. } => {
-                collect_idents_in_expr(expr, out)
+                collect_bound_slots_in_expr(&scope, expr, out)
             }
             Stmt::While { cond, body, .. } => {
-                collect_idents_in_expr(cond, out);
-                collect_idents_in_block(body, out);
+                collect_bound_slots_in_expr(&scope, cond, out);
+                collect_bound_slots_in_block(&scope, body, out);
             }
-            Stmt::For { iter, body, .. } => {
-                collect_idents_in_expr(iter, out);
-                collect_idents_in_block(body, out);
+            Stmt::For { binding, iter, body, .. } => {
+                collect_bound_slots_in_expr(&scope, iter, out);
+                let mut inner_scope = scope.clone();
+                match binding {
+                    ForBinding::Ident(v) => {
+                        inner_scope.remove(v);
+                    }
+                    ForBinding::Tuple(vs) => {
+                        for v in vs {
+                            inner_scope.remove(v);
+                        }
+                    }
+                }
+                collect_bound_slots_in_block(&inner_scope, body, out);
             }
             Stmt::Mutate { target, body, .. } => {
-                out.insert(target.clone());
-                collect_idents_in_block(body, out);
+                if let Some(slot) = scope.get(target) {
+                    out.insert(slot.clone());
+                }
+                collect_bound_slots_in_block(&scope, body, out);
             }
             Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
-                collect_idents_in_block(body, out);
+                collect_bound_slots_in_block(&scope, body, out);
             }
             Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
     if let Some(t) = &blk.tail {
-        collect_idents_in_expr(t, out);
+        collect_bound_slots_in_expr(&scope, t, out);
     }
 }
 
-fn collect_idents_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+fn collect_bound_slots_in_expr(
+    var_map: &BTreeMap<String, String>,
+    expr: &Expr,
+    out: &mut BTreeSet<String>,
+) {
     match &expr.kind {
         ExprKind::Ident(s) => {
-            out.insert(s.clone());
+            if let Some(slot) = var_map.get(s) {
+                out.insert(slot.clone());
+            }
         }
         ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
-            collect_idents_in_expr(left, out);
-            collect_idents_in_expr(right, out);
+            collect_bound_slots_in_expr(var_map, left, out);
+            collect_bound_slots_in_expr(var_map, right, out);
         }
         ExprKind::Unary { expr: e, .. }
         | ExprKind::Try(e)
@@ -1197,54 +1231,77 @@ fn collect_idents_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         | ExprKind::Old(e)
         | ExprKind::ArrayRepeat { value: e, .. }
         | ExprKind::Field { target: e, .. }
-        | ExprKind::TupleIndex { target: e, .. } => collect_idents_in_expr(e, out),
+        | ExprKind::TupleIndex { target: e, .. } => collect_bound_slots_in_expr(var_map, e, out),
         ExprKind::Index { target, index } => {
-            collect_idents_in_expr(target, out);
-            collect_idents_in_expr(index, out);
+            collect_bound_slots_in_expr(var_map, target, out);
+            collect_bound_slots_in_expr(var_map, index, out);
         }
         ExprKind::Call { callee, args } => {
-            collect_idents_in_expr(callee, out);
+            collect_bound_slots_in_expr(var_map, callee, out);
             for a in args {
-                collect_idents_in_expr(&a.value, out);
+                collect_bound_slots_in_expr(var_map, &a.value, out);
             }
         }
         ExprKind::RecordLit { fields, .. } => {
             for (_, v) in fields {
-                collect_idents_in_expr(v, out);
+                collect_bound_slots_in_expr(var_map, v, out);
             }
         }
         ExprKind::List(es) | ExprKind::Tuple(es) | ExprKind::MacroCall { args: es, .. } => {
             for e in es {
-                collect_idents_in_expr(e, out);
+                collect_bound_slots_in_expr(var_map, e, out);
             }
         }
         ExprKind::If { cond, then_block, else_branch }
         | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
-            collect_idents_in_expr(cond, out);
-            collect_idents_in_block(then_block, out);
+            collect_bound_slots_in_expr(var_map, cond, out);
+            collect_bound_slots_in_block(var_map, then_block, out);
             if let Some(eb) = else_branch {
-                collect_idents_in_expr(eb, out);
+                collect_bound_slots_in_expr(var_map, eb, out);
             }
         }
-        ExprKind::ComptimeFor { iter, body, .. } => {
-            collect_idents_in_expr(iter, out);
-            collect_idents_in_block(body, out);
+        ExprKind::ComptimeFor { binding, iter, body } => {
+            collect_bound_slots_in_expr(var_map, iter, out);
+            let mut inner = var_map.clone();
+            inner.remove(binding);
+            collect_bound_slots_in_block(&inner, body, out);
         }
         ExprKind::Match { scrutinee, arms } => {
-            collect_idents_in_expr(scrutinee, out);
+            collect_bound_slots_in_expr(var_map, scrutinee, out);
             for a in arms {
                 if let Some(g) = &a.guard {
-                    collect_idents_in_expr(g, out);
+                    collect_bound_slots_in_expr(var_map, g, out);
                 }
-                collect_idents_in_expr(&a.body, out);
+                collect_bound_slots_in_expr(var_map, &a.body, out);
             }
         }
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
-            collect_idents_in_block(b, out)
+            collect_bound_slots_in_block(var_map, b, out)
         }
-        ExprKind::Lambda { body, .. }
-        | ExprKind::Forall { body, .. }
-        | ExprKind::Quantifier { body, .. } => collect_idents_in_expr(body, out),
+        ExprKind::Lambda { params, body, .. } => {
+            let mut inner = var_map.clone();
+            for p in params {
+                inner.remove(&p.name);
+            }
+            collect_bound_slots_in_expr(&inner, body, out);
+        }
+        ExprKind::Forall { binders, guard, body } => {
+            let mut inner = var_map.clone();
+            for (b, _) in binders {
+                inner.remove(b);
+            }
+            if let Some(g) = guard {
+                collect_bound_slots_in_expr(&inner, g, out);
+            }
+            collect_bound_slots_in_expr(&inner, body, out);
+        }
+        ExprKind::Quantifier { var, lo, hi, body, .. } => {
+            collect_bound_slots_in_expr(var_map, lo, out);
+            collect_bound_slots_in_expr(var_map, hi, out);
+            let mut inner = var_map.clone();
+            inner.remove(var);
+            collect_bound_slots_in_expr(&inner, body, out);
+        }
         ExprKind::Int(_)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
@@ -1252,6 +1309,15 @@ fn collect_idents_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         | ExprKind::TypeImplements { .. }
         | ExprKind::UnitValue { .. } => {}
     }
+}
+
+/// Returns `true` if `mf` contains any `MirInst::Unsupported` placeholder (incomplete lowering).
+/// All downstream optimization passes that eliminate RC ops or reuse heap cells MUST bail out
+/// conservatively when this returns `true`!
+pub fn has_unsupported_inst(mf: &MirFunction) -> bool {
+    mf.blocks
+        .iter()
+        .any(|bb| bb.insts.iter().any(|inst| matches!(inst, MirInst::Unsupported { .. })))
 }
 
 /// Lowers an AST `Program` directly into unoptimized base Typed SSA/CFG MIR (zero verifier dependency).
@@ -1356,13 +1422,15 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
 }
 
 /// Backward liveness & Last-Use Move pass over SSA basic blocks.
+/// Conservatively bails out if `mf` contains any `MirInst::Unsupported` (incomplete MIR).
 pub fn run_last_use_move_pass(
     mf: &mut MirFunction,
     non_movable: &BTreeSet<String>,
     dup_spans: &BTreeSet<usize>,
 ) {
     let n = mf.blocks.len();
-    if n == 0 {
+    if n == 0 || has_unsupported_inst(mf) {
+        mf.last_use_move_spans.clear();
         return;
     }
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -1546,7 +1614,12 @@ pub fn run_dce_pass(mf: &mut MirFunction) {
 }
 
 /// FBIP (Functional But In-Place) Drop-Reuse Pairing pass.
+/// Conservatively bails out if `mf` contains any `MirInst::Unsupported` (incomplete MIR).
 pub fn run_fbip_reuse_pass(mf: &mut MirFunction) {
+    if has_unsupported_inst(mf) {
+        mf.fbip_reuse_pairs.clear();
+        return;
+    }
     let mut local_record_ty: BTreeMap<String, String> = BTreeMap::new();
     for (pname, pty) in &mf.params {
         local_record_ty.insert(pname.clone(), pty.clone());
@@ -1934,5 +2007,79 @@ pub fn transform_node(n Node) Node {
         assert!(!f.fbip_reuse_pairs.is_empty(), "expected FBIP drop-reuse pairing for Node");
         let txt = format_mir(&mir);
         assert!(txt.contains("reuse.rc($n)"), "expected reuse.rc($n) in MIR:\n{}", txt);
+    }
+
+    #[test]
+    fn mir_unsupported_and_shadowed_match_arm_disable_last_use_move_and_fbip_reuse() {
+        // Paired test: adding a `match` arm that reads shadowed inner `x` (slot `x$0`) after
+        // `let y = x` MUST cancel ALL move/reuse hints (fail-closed on incomplete MIR + slot IDs),
+        // whereas the exact same shadowed block without `match` still gets `move.local $x$0`.
+        let src = r#"
+pub record Box {
+    v Int
+}
+
+pub fn shadowed_int_with_match(a Int) Int {
+    let x = a
+    {
+        let x = a + 1
+        let y = x
+        match a {
+            0 => x
+            _ => y
+        }
+    }
+}
+
+pub fn shadowed_rc_with_match(flag Int) Int {
+    let b = Box { v = 10 }
+    {
+        let b = Box { v = 20 }
+        let y = b
+        match flag {
+            0 => b.v + y.v
+            _ => y.v
+        }
+    }
+}
+
+pub fn shadowed_without_match(a Int) Int {
+    let x = a
+    {
+        let x = a + 1
+        let y = x
+        y
+    }
+}
+"#;
+        let prog = tenon_syntax::parse(src).unwrap();
+        let mir = lower_program_to_ssa_mir(&prog, &MirProofHints::default());
+        verify_mir_program(&mir).expect("MIR with match Unsupported must still pass static IR verifier");
+        let txt = format_mir(&mir);
+
+        let f_int = mir.functions.iter().find(|f| f.name == "shadowed_int_with_match").unwrap();
+        assert!(has_unsupported_inst(f_int));
+        assert!(
+            f_int.last_use_move_spans.is_empty() && f_int.fbip_reuse_pairs.is_empty(),
+            "shadowed_int_with_match must NOT mark move/reuse when MIR contains Unsupported:\n{}",
+            txt
+        );
+
+        let f_rc = mir.functions.iter().find(|f| f.name == "shadowed_rc_with_match").unwrap();
+        assert!(has_unsupported_inst(f_rc));
+        assert!(
+            f_rc.last_use_move_spans.is_empty() && f_rc.fbip_reuse_pairs.is_empty(),
+            "shadowed_rc_with_match must NOT mark move/reuse on RC object with match arm reading b$0:\n{}",
+            txt
+        );
+
+        // Positive control: identical shadowed binding WITHOUT Unsupported still marks `move.local $x$0`
+        let f_ok = mir.functions.iter().find(|f| f.name == "shadowed_without_match").unwrap();
+        assert!(!has_unsupported_inst(f_ok));
+        assert!(
+            !f_ok.last_use_move_spans.is_empty(),
+            "shadowed_without_match should still get last-use move:\n{}",
+            txt
+        );
     }
 }

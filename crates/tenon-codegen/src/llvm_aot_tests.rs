@@ -1449,5 +1449,57 @@ pub fn main() Int {
     assert_eq!(p1_jit, 12);
 }
 
+#[test]
+fn llvm_aot_shadowed_rc_record_match_does_not_prematurely_move() {
+    let src = r#"
+pub record Box {
+    v Int
+}
+
+pub fn shadowed_rc_match(flag Int) Int {
+    let b = Box { v = 10 }
+    {
+        let b = Box { v = 20 }
+        let y = b
+        match flag {
+            0 => b.v + y.v
+            _ => y.v
+        }
+    }
+}
+
+pub fn main() Int {
+    shadowed_rc_match(0) + shadowed_rc_match(1)
+}
+"#;
+    let prog = parse(src).expect("parse shadowed RC match test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
+    let f = ssa_mir.functions.iter().find(|f| f.name == "shadowed_rc_match").unwrap();
+    assert!(
+        f.last_use_move_spans.is_empty(),
+        "shadowed_rc_match must not emit last-use move spans when MIR contains Unsupported"
+    );
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_shadow_rc_match_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    opts.apply_ssa_mir(&ssa_mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && out.contains("main() => 60") && out.contains("live_objects=0"),
+        "shadowed RC record match failed (possible premature move / UAF / leak):\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+
 
 

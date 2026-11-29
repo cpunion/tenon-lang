@@ -5227,4 +5227,189 @@ pub fn bad_ret_pos(x Int) Positive {
             p2_1_rep.outcome_of("bad_ret_pos")
         );
     }
+
+    #[test]
+    fn mir_verifier_round13_alias_alpha_invariance_unified_i64_and_nonlinear_tactic() {
+        // 1. Alpha-renaming invariance for declaration-scoped alias predicates referencing global `const`:
+        //    Renaming an unrelated parameter `FLOOR` <-> `limit` MUST yield the exact same outcome!
+        let alias_alpha_src = r#"
+pub const FLOOR Int = 0
+pub type Positive = Int where self > FLOOR
+
+pub fn param_capture_shadow(x Positive, FLOOR Int) Int
+    ensures result > FLOOR
+{
+    x
+}
+
+pub fn param_capture_renamed(x Positive, limit Int) Int
+    ensures result > limit
+{
+    x
+}
+
+pub fn alias_const_ok_shadow(x Positive, FLOOR Int) Int
+    ensures result > 0
+{
+    x
+}
+
+pub fn alias_const_ok_renamed(x Positive, limit Int) Int
+    ensures result > 0
+{
+    x
+}
+
+pub fn ret_alias_shadow(x Int, FLOOR Int) Positive
+    requires x > FLOOR
+{
+    x
+}
+
+pub fn ret_alias_renamed(x Int, limit Int) Positive
+    requires x > limit
+{
+    x
+}
+
+pub fn ret_alias_ok_shadow(x Int, FLOOR Int) Positive
+    requires x > 0
+{
+    x
+}
+
+pub fn ret_alias_ok_renamed(x Int, limit Int) Positive
+    requires x > 0
+{
+    x
+}
+"#;
+        let alias_rep = verify_program_via_mir(&parse(alias_alpha_src).unwrap());
+        assert!(
+            matches!(alias_rep.outcome_of("param_capture_shadow"), Some(MirVerifyOutcome::Refuted { .. })),
+            "param FLOOR must NOT capture global const FLOOR in Positive: {:?}",
+            alias_rep.outcome_of("param_capture_shadow")
+        );
+        assert!(
+            matches!(alias_rep.outcome_of("param_capture_renamed"), Some(MirVerifyOutcome::Refuted { .. })),
+            "alpha-renamed pair must also be Refuted: {:?}",
+            alias_rep.outcome_of("param_capture_renamed")
+        );
+        assert_eq!(alias_rep.outcome_of("alias_const_ok_shadow"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(alias_rep.outcome_of("alias_const_ok_renamed"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(alias_rep.outcome_of("ret_alias_shadow"), Some(MirVerifyOutcome::Refuted { .. })),
+            "return-type alias Positive must resolve FLOOR=0, not param FLOOR: {:?}",
+            alias_rep.outcome_of("ret_alias_shadow")
+        );
+        assert!(
+            matches!(alias_rep.outcome_of("ret_alias_renamed"), Some(MirVerifyOutcome::Refuted { .. })),
+            "alpha-renamed return-type alias pair must also be Refuted: {:?}",
+            alias_rep.outcome_of("ret_alias_renamed")
+        );
+        assert_eq!(alias_rep.outcome_of("ret_alias_ok_shadow"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(alias_rep.outcome_of("ret_alias_ok_renamed"), Some(&MirVerifyOutcome::Proved));
+
+        // 2. Unified 64-bit two's-complement Int arithmetic across body, `requires`, `ensures`,
+        //    and type-alias refinement predicates (same expression `x + 1` in all 4 positions!):
+        let unified_i64_src = r#"
+pub type NotMax = Int where self + 1 > self
+
+pub fn body_and_ensures_wrap_eq(x Int) Int
+    ensures result == x + 1
+{
+    x + 1
+}
+
+pub fn ensures_plus_one_gt_refuted_at_max(x Int) Int
+    ensures result + 1 > result
+{
+    x
+}
+
+pub fn requires_plus_one_gt_excludes_max(x Int) Int
+    requires x + 1 > x
+    ensures result < 9223372036854775807
+{
+    x
+}
+
+pub fn alias_not_max_excludes_max(x NotMax) Int
+    ensures result < 9223372036854775807
+{
+    x
+}
+
+pub fn ret_not_max_refuted_at_max(x Int) NotMax {
+    x
+}
+
+pub fn contract_mul_unbounded_fail_closed(x Int) Int
+    ensures result == x * x
+{
+    0
+}
+
+pub fn contract_mul_bounded_refuted(x Int) Int
+    requires x >= -1000 && x <= 1000
+    ensures result == x * x
+{
+    0
+}
+
+pub fn sq_guarded_branched(flag Bool, x Int) Int
+    requires x >= -1000000 && x <= 1000000
+    ensures result >= 0
+{
+    if flag {
+        x * x
+    } else {
+        (x - 1) * (x - 1)
+    }
+}
+"#;
+        let i64_rep = verify_program_via_mir(&parse(unified_i64_src).unwrap());
+        assert_eq!(
+            i64_rep.outcome_of("body_and_ensures_wrap_eq"),
+            Some(&MirVerifyOutcome::Proved),
+            "x + 1 in body and x + 1 in ensures must agree at i64::MAX: {:?}",
+            i64_rep.outcome_of("body_and_ensures_wrap_eq")
+        );
+        match i64_rep.outcome_of("ensures_plus_one_gt_refuted_at_max") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("x").map(|s| s.as_str()), Some("9223372036854775807"));
+            }
+            other => panic!("ensures result + 1 > result MUST be Refuted at i64::MAX, got {:?}", other),
+        }
+        assert_eq!(
+            i64_rep.outcome_of("requires_plus_one_gt_excludes_max"),
+            Some(&MirVerifyOutcome::Proved)
+        );
+        assert_eq!(
+            i64_rep.outcome_of("alias_not_max_excludes_max"),
+            Some(&MirVerifyOutcome::Proved)
+        );
+        match i64_rep.outcome_of("ret_not_max_refuted_at_max") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(counterexample.get("x").map(|s| s.as_str()), Some("9223372036854775807"));
+            }
+            other => panic!("ret_not_max_refuted_at_max MUST be Refuted at i64::MAX, got {:?}", other),
+        }
+        assert!(
+            matches!(i64_rep.outcome_of("contract_mul_unbounded_fail_closed"), Some(MirVerifyOutcome::Unknown(_))),
+            "overflowing Mul in ensures must fail closed (Unknown), got {:?}",
+            i64_rep.outcome_of("contract_mul_unbounded_fail_closed")
+        );
+        assert!(
+            matches!(i64_rep.outcome_of("contract_mul_bounded_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "bounded Mul in ensures must refute 0 == x * x, got {:?}",
+            i64_rep.outcome_of("contract_mul_bounded_refuted")
+        );
+        assert_eq!(
+            i64_rep.outcome_of("sq_guarded_branched"),
+            Some(&MirVerifyOutcome::Proved),
+            "branched guarded square must be Proved (including Z3 4.13.3 nonlinear tactic): {:?}",
+            i64_rep.outcome_of("sq_guarded_branched")
+        );
+    }
 }
