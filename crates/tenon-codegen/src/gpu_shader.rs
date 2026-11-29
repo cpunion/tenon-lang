@@ -297,6 +297,31 @@ fn collect_gpu_struct_field_types(
     fields
 }
 
+/// Snapshots of scalar leaves, taken in source order before any match guard runs.
+enum MatchValue {
+    Scalar { name: String, ty: String },
+    Tuple(Vec<MatchValue>),
+}
+
+impl MatchValue {
+    fn pattern(&self, pat: &Pattern, conditions: &mut Vec<String>, bindings: &mut Vec<(String, String, String)>) {
+        match (self, pat) {
+            (_, Pattern::Wildcard(_)) => {}
+            (Self::Scalar { name, ty }, Pattern::Ident(binding, _)) => {
+                bindings.push((binding.clone(), ty.clone(), name.clone()));
+            }
+            (Self::Scalar { name, .. }, Pattern::Int(n, _)) => conditions.push(format!("({name} == {n})")),
+            (Self::Scalar { name, .. }, Pattern::Bool(b, _)) => conditions.push(format!("({name} == {b})")),
+            (Self::Tuple(values), Pattern::Tuple(patterns, _)) if values.len() == patterns.len() => {
+                for (value, pattern) in values.iter().zip(patterns) {
+                    value.pattern(pattern, conditions, bindings);
+                }
+            }
+            _ => unreachable!("unsupported shader patterns are rejected by E0844"),
+        }
+    }
+}
+
 /// Stateful shader statement/expression lowering context shared across MSL, WGSL, CUDA, GLSL,
 /// and AST-fused kernels. Preserves full lexical scoping, block/if/match statements, shadowing,
 /// short-circuit `&&`/`||`, and left-to-right evaluation order.
@@ -326,9 +351,8 @@ impl<'a> ShaderEmitCtx<'a> {
             var_types.insert(p.name.clone(), map_type_name(&p.ty, target));
             visible_names.insert(p.name.clone());
         }
-        for k in subst_idents.keys() {
-            visible_names.insert(k.clone());
-        }
+        visible_names.extend(subst_idents.keys().cloned());
+        visible_names.extend(subst_idents.values().cloned());
         Self {
             target,
             subst_idents,
@@ -343,9 +367,13 @@ impl<'a> ShaderEmitCtx<'a> {
     }
 
     fn fresh_tmp(&mut self, prefix: &str) -> String {
-        let id = self.next_tmp;
-        self.next_tmp += 1;
-        format!("__tn_{}_{}", prefix, id)
+        loop {
+            let candidate = format!("tn_{}_{}", prefix, self.next_tmp);
+            self.next_tmp += 1;
+            if self.visible_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
     }
 
     fn bind_local(&mut self, name: &str, cty: String) -> String {
@@ -529,9 +557,13 @@ impl<'a> ShaderEmitCtx<'a> {
                     map_gpu_scalar("Int32", self.target).into()
                 }
             }
-            ExprKind::Match { arms, .. } => {
+            ExprKind::Match { scrutinee, arms } => {
                 if let Some(arm) = arms.first() {
-                    self.infer_expr_type_with_env(&arm.body, env)
+                    let mut arm_env = env.clone();
+                    for p in &arm.patterns {
+                        self.infer_pattern_bindings(p, scrutinee, env, &mut arm_env);
+                    }
+                    self.infer_expr_type_with_env(&arm.body, &arm_env)
                 } else {
                     map_gpu_scalar("Int32", self.target).into()
                 }
@@ -544,14 +576,27 @@ impl<'a> ShaderEmitCtx<'a> {
         self.infer_expr_type_with_env(expr, &self.var_types)
     }
 
-    fn emit_pattern_cond(&self, pat: &Pattern, scrut: &str) -> Option<String> {
-        match pat {
-            Pattern::Wildcard(_) | Pattern::Ident(_, _) => None,
-            Pattern::Int(n, _) => Some(format!("({} == {})", scrut, n)),
-            Pattern::Bool(b, _) => {
-                Some(format!("({} == {})", scrut, if *b { "true" } else { "false" }))
+    fn snapshot_match_value(&mut self, expr: &Expr, indent: usize, out: &mut String) -> MatchValue {
+        if let ExprKind::Tuple(elements) = &expr.kind {
+            return MatchValue::Tuple(elements.iter().map(|e| self.snapshot_match_value(e, indent, out)).collect());
+        }
+        let ty = self.infer_expr_type(expr);
+        let value = self.emit_expr(expr, indent, Some(&ty), out);
+        let name = self.emit_snapshot_const(indent, "match", &ty, &value, out);
+        MatchValue::Scalar { name, ty }
+    }
+
+    fn infer_pattern_bindings(&self, pat: &Pattern, value: &Expr, outer: &BTreeMap<String, String>, arm: &mut BTreeMap<String, String>) {
+        match (pat, &value.kind) {
+            (Pattern::Ident(name, _), _) => {
+                arm.insert(name.clone(), self.infer_expr_type_with_env(value, outer));
             }
-            _ => None,
+            (Pattern::Tuple(ps, _), ExprKind::Tuple(xs)) => {
+                for (p, x) in ps.iter().zip(xs) {
+                    self.infer_pattern_bindings(p, x, outer, arm);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -912,138 +957,57 @@ impl<'a> ShaderEmitCtx<'a> {
             return;
         }
         let pad = " ".repeat(indent);
-        let scrut_val = self.emit_expr(scrutinee, indent, None, out);
-        let scrut_ty = self.infer_expr_type(scrutinee);
-        let stmp = self.emit_snapshot_const(indent, "match", &scrut_ty, &scrut_val, out);
-        let any_guard = arms.iter().any(|a| a.guard.is_some());
-
-        if any_guard {
-            let matched = self.fresh_tmp("matched");
-            match self.target {
-                ShaderTarget::Msl => out.push_str(&format!("{}bool {} = false;\n", pad, matched)),
-                ShaderTarget::Wgsl => {
-                    out.push_str(&format!("{}var {}: bool = false;\n", pad, matched))
-                }
-            }
-            for arm in arms {
-                let pat_conds: Vec<String> = arm
-                    .patterns
-                    .iter()
-                    .filter_map(|p| self.emit_pattern_cond(p, &stmp))
-                    .collect();
-                let is_catchall = arm
-                    .patterns
-                    .iter()
-                    .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
-                let cond_s = if is_catchall || pat_conds.is_empty() {
-                    format!("!({})", matched)
-                } else {
-                    format!("(!({}) && ({}))", matched, pat_conds.join(" || "))
-                };
-                out.push_str(&format!("{}if ({}) {{\n", pad, cond_s));
-                let saved_types = self.var_types.clone();
-                let saved_rename = self.rename_env.clone();
-                let saved_visible = self.visible_names.clone();
-                if let [Pattern::Ident(bname, _)] = arm.patterns.as_slice() {
-                    let emit_b = self.bind_local(bname, scrut_ty.clone());
-                    let inner_pad = " ".repeat(indent + 4);
-                    match self.target {
-                        ShaderTarget::Msl => {
-                            out.push_str(&format!(
-                                "{}const {} {} = {};\n",
-                                inner_pad, scrut_ty, emit_b, stmp
-                            ));
-                        }
-                        ShaderTarget::Wgsl => {
-                            out.push_str(&format!("{}let {} = {};\n", inner_pad, emit_b, stmp));
-                        }
-                    }
-                }
-                if let Some(g) = &arm.guard {
-                    let gs = self.emit_expr(g, indent + 4, Some("bool"), out);
-                    let inner_pad = " ".repeat(indent + 4);
-                    out.push_str(&format!("{}if ({}) {{\n", inner_pad, gs));
-                    out.push_str(&format!("{}    {} = true;\n", inner_pad, matched));
-                    if let Some((cty, dst)) = result_dst {
-                        self.emit_expr_value_into(&arm.body, indent + 8, cty, dst, out);
-                    } else {
-                        self.emit_expr_stmt(&arm.body, indent + 8, out);
-                    }
-                    out.push_str(&format!("{}}}\n", inner_pad));
-                } else {
-                    out.push_str(&format!("{}    {} = true;\n", pad, matched));
-                    if let Some((cty, dst)) = result_dst {
-                        self.emit_expr_value_into(&arm.body, indent + 4, cty, dst, out);
-                    } else {
-                        self.emit_expr_stmt(&arm.body, indent + 4, out);
-                    }
-                }
-                self.var_types = saved_types;
-                self.rename_env = saved_rename;
-                self.visible_names = saved_visible;
-                out.push_str(&format!("{}}}\n", pad));
-            }
-            return;
-        }
-
-        let mut emitted_any = false;
+        let value = self.snapshot_match_value(scrutinee, indent, out);
+        let matched = self.fresh_tmp("matched");
+        self.emit_temp_decl(indent, "bool", &matched, out);
         for arm in arms {
-            let is_catchall = arm
-                .patterns
-                .iter()
-                .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
-            let pat_conds: Vec<String> = arm
-                .patterns
-                .iter()
-                .filter_map(|p| self.emit_pattern_cond(p, &stmp))
-                .collect();
-            if is_catchall || pat_conds.is_empty() {
-                if emitted_any {
-                    out.push_str(&format!("{}}} else {{\n", pad));
-                } else {
-                    out.push_str(&format!("{}{{\n", pad));
+            let mut alternatives = Vec::new();
+            let mut bindings = Vec::new();
+            for pattern in &arm.patterns {
+                let mut conditions = Vec::new();
+                value.pattern(pattern, &mut conditions, &mut bindings);
+                if conditions.is_empty() {
+                    alternatives.clear();
+                    break;
                 }
-            } else {
-                let cond_s = pat_conds.join(" || ");
-                if emitted_any {
-                    out.push_str(&format!("{}}} else if ({}) {{\n", pad, cond_s));
-                } else {
-                    out.push_str(&format!("{}if ({}) {{\n", pad, cond_s));
-                }
+                alternatives.push(conditions.join(" && "));
             }
-            emitted_any = true;
+            let test = if alternatives.is_empty() {
+                format!("!{matched}")
+            } else {
+                format!("!{matched} && ({})", alternatives.join(" || "))
+            };
+            out.push_str(&format!("{pad}if ({test}) {{\n"));
             let saved_types = self.var_types.clone();
             let saved_rename = self.rename_env.clone();
             let saved_visible = self.visible_names.clone();
-            if let [Pattern::Ident(bname, _)] = arm.patterns.as_slice() {
-                let emit_b = self.bind_local(bname, scrut_ty.clone());
-                let inner_pad = " ".repeat(indent + 4);
+            for (binding, ty, value) in bindings {
+                let name = self.bind_local(&binding, ty.clone());
                 match self.target {
-                    ShaderTarget::Msl => {
-                        out.push_str(&format!(
-                            "{}const {} {} = {};\n",
-                            inner_pad, scrut_ty, emit_b, stmp
-                        ));
-                    }
-                    ShaderTarget::Wgsl => {
-                        out.push_str(&format!("{}let {} = {};\n", inner_pad, emit_b, stmp));
-                    }
+                    ShaderTarget::Msl => out.push_str(&format!("{pad}    const {ty} {name} = {value};\n")),
+                    ShaderTarget::Wgsl => out.push_str(&format!("{pad}    let {name} = {value};\n")),
                 }
             }
+            let mut body_indent = indent + 4;
+            if let Some(guard) = &arm.guard {
+                let guard = self.emit_expr(guard, body_indent, Some("bool"), out);
+                out.push_str(&format!("{pad}    if ({guard}) {{\n"));
+                body_indent += 4;
+            }
+            let body_pad = " ".repeat(body_indent);
+            out.push_str(&format!("{body_pad}{matched} = true;\n"));
             if let Some((cty, dst)) = result_dst {
-                self.emit_expr_value_into(&arm.body, indent + 4, cty, dst, out);
+                self.emit_expr_value_into(&arm.body, body_indent, cty, dst, out);
             } else {
-                self.emit_expr_stmt(&arm.body, indent + 4, out);
+                self.emit_expr_stmt(&arm.body, body_indent, out);
+            }
+            if arm.guard.is_some() {
+                out.push_str(&format!("{pad}    }}\n"));
             }
             self.var_types = saved_types;
             self.rename_env = saved_rename;
             self.visible_names = saved_visible;
-            if is_catchall || pat_conds.is_empty() {
-                break;
-            }
-        }
-        if emitted_any {
-            out.push_str(&format!("{}}}\n", pad));
+            out.push_str(&format!("{pad}}}\n"));
         }
     }
 
@@ -1278,6 +1242,11 @@ impl<'a> ShaderEmitCtx<'a> {
                 {
                     let int_ty = map_gpu_scalar("Int32", self.target).to_string();
                     let s_val = self.emit_expr(start, indent, Some(&int_ty), out);
+                    let s_val = if is_pure_literal_expr(start) {
+                        s_val
+                    } else {
+                        self.emit_snapshot_const(indent, "start", &int_ty, &s_val, out)
+                    };
                     let e_val = self.emit_expr(end, indent, Some(&int_ty), out);
                     let end_tmp = self.emit_snapshot_const(indent, "end", &int_ty, &e_val, out);
                     let saved_types = self.var_types.clone();
@@ -1389,8 +1358,16 @@ fn extract_elementwise_stage<'a>(
     (pre_stmts, out_rhs, idx_var)
 }
 
+fn fusion_temp_prefix(params: &[(String, TypeExpr, bool)]) -> String {
+    let mut prefix = String::from("tn_fused_tmp");
+    while params.iter().any(|(name, _, _)| name.starts_with(&prefix)) {
+        prefix.push('_');
+    }
+    prefix
+}
+
 /// Emits a REAL AST-fused producer-consumer compute kernel in MSL or WGSL (zero stub comments,
-/// zero intermediate VRAM traffic: producer output stays in a GPU register `__fused_tmp`).
+/// zero intermediate VRAM traffic: producer output stays in a GPU register `tn_fused_tmp`).
 fn emit_ast_fused_kernel(
     plan_fn: &str,
     fused_name: &str,
@@ -1498,8 +1475,9 @@ fn emit_ast_fused_kernel(
         k2_subst.insert(iv, "idx".into());
     }
 
+    let fused_tmp = fusion_temp_prefix(&fused_params);
     let mut k2_buf_reads = BTreeMap::new();
-    k2_buf_reads.insert(k2_in.clone(), "__fused_tmp".into());
+    k2_buf_reads.insert(k2_in.clone(), fused_tmp.clone());
 
     out.push_str(&format!(
         "// Auto-fused (AST inlined) by @gpu_graph `{}`: `{}` + `{}` (eliminates transient VRAM buffer `{}`)\n",
@@ -1526,14 +1504,14 @@ fn emit_ast_fused_kernel(
             let empty_fields = BTreeMap::new();
             let mut ctx1 = ShaderEmitCtx::new(target, &k1_subst, &empty, &empty_fields, &k1.params);
             ctx1.visible_names.insert("idx".into());
-            ctx1.visible_names.insert("__fused_tmp".into());
+            ctx1.visible_names.insert(fused_tmp.clone());
             for s in k1_pre {
                 ctx1.emit_stmt(s, 8, out);
             }
             let prod_expr = k1_rhs
                 .map(|e| ctx1.emit_expr(e, 8, Some("float"), out))
                 .unwrap_or_else(|| "0.0f".into());
-            out.push_str(&format!("        const float __fused_tmp = {};\n", prod_expr));
+            out.push_str(&format!("        const float {fused_tmp} = {};\n", prod_expr));
             let mut ctx2 = ShaderEmitCtx::new(target, &k2_subst, &k2_buf_reads, &empty_fields, &k2.params);
             ctx2.visible_names.extend(ctx1.visible_names);
             ctx2.next_tmp = ctx1.next_tmp;
@@ -1543,7 +1521,7 @@ fn emit_ast_fused_kernel(
             }
             let cons_expr = k2_rhs
                 .map(|e| ctx2.emit_expr(e, 8, Some("float"), out))
-                .unwrap_or_else(|| "__fused_tmp".into());
+                .unwrap_or_else(|| fused_tmp.clone());
             out.push_str(&format!("        {}[idx] = {};\n    }}\n}}\n\n", out_nm, cons_expr));
         }
         ShaderTarget::Wgsl => {
@@ -1591,14 +1569,14 @@ fn emit_ast_fused_kernel(
             let empty_fields = BTreeMap::new();
             let mut ctx1 = ShaderEmitCtx::new(target, &wgsl_k1_subst, &empty, &empty_fields, &k1.params);
             ctx1.visible_names.insert("idx".into());
-            ctx1.visible_names.insert("__fused_tmp".into());
+            ctx1.visible_names.insert(fused_tmp.clone());
             for s in k1_pre {
                 ctx1.emit_stmt(s, 8, out);
             }
             let prod_expr = k1_rhs
                 .map(|e| ctx1.emit_expr(e, 8, Some("f32"), out))
                 .unwrap_or_else(|| "0.0".into());
-            out.push_str(&format!("        let __fused_tmp: f32 = {};\n", prod_expr));
+            out.push_str(&format!("        let {fused_tmp}: f32 = {};\n", prod_expr));
             let mut ctx2 = ShaderEmitCtx::new(target, &wgsl_k2_subst, &k2_buf_reads, &empty_fields, &k2.params);
             ctx2.visible_names.extend(ctx1.visible_names);
             ctx2.next_tmp = ctx1.next_tmp;
@@ -1608,14 +1586,14 @@ fn emit_ast_fused_kernel(
             }
             let cons_expr = k2_rhs
                 .map(|e| ctx2.emit_expr(e, 8, Some("f32"), out))
-                .unwrap_or_else(|| "__fused_tmp".into());
+                .unwrap_or_else(|| fused_tmp.clone());
             out.push_str(&format!("        {}[idx] = {};\n    }}\n}}\n\n", wgsl_out_nm, cons_expr));
         }
     }
 }
 
 /// Emits a general N-stage (`k0 -> k1 -> ... -> km`, N >= 3) AST-inlined fused compute kernel
-/// in MSL or WGSL, keeping every intermediate value in a GPU register (`__fused_tmp_0`, `__fused_tmp_1`, ...).
+/// in MSL or WGSL, keeping every intermediate value in a GPU register (`tn_fused_tmp_0`, `tn_fused_tmp_1`, ...).
 fn emit_ast_fused_chain(
     plan_fn: &str,
     fused_name: &str,
@@ -1690,6 +1668,7 @@ fn emit_ast_fused_chain(
         false,
     ));
 
+    let fused_tmp = fusion_temp_prefix(&fused_params);
     let names_joined: Vec<&str> = stages.iter().map(|s| s.name.as_str()).collect();
     out.push_str(&format!(
         "// Auto-fused {}-stage chain by @gpu_graph `{}`: `{}` (eliminates VRAM buffers: {})\n",
@@ -1716,7 +1695,9 @@ fn emit_ast_fused_chain(
             out.push_str(&pstrs.join(",\n"));
             out.push_str("\n) {\n    const int idx = (int)(gid.x);\n    if (idx < (int)(total)) {\n");
             let empty_fields = BTreeMap::new();
-            let mut chain_visible: BTreeSet<String> = ["idx".to_string()].into_iter().collect();
+            let mut chain_visible: BTreeSet<String> = (0..stages.len() - 1)
+                .map(|i| format!("{fused_tmp}_{}", i)).collect();
+            chain_visible.insert("idx".into());
             let mut chain_next_tmp = 0usize;
             let mut chain_next_shadow = 0usize;
             for (si, k) in stages.iter().enumerate() {
@@ -1727,7 +1708,7 @@ fn emit_ast_fused_chain(
                 }
                 let mut reads = BTreeMap::new();
                 if si > 0 {
-                    reads.insert(stage_in_bufs[si].clone(), format!("__fused_tmp_{}", si - 1));
+                    reads.insert(stage_in_bufs[si].clone(), format!("{fused_tmp}_{}", si - 1));
                 }
                 let mut ctx = ShaderEmitCtx::new(target, &sub, &reads, &empty_fields, &k.params);
                 ctx.visible_names.extend(chain_visible.iter().cloned());
@@ -1743,7 +1724,7 @@ fn emit_ast_fused_chain(
                 chain_next_tmp = ctx.next_tmp;
                 chain_next_shadow = ctx.next_shadow;
                 if si + 1 < stages.len() {
-                    let tmp_nm = format!("__fused_tmp_{}", si);
+                    let tmp_nm = format!("{fused_tmp}_{}", si);
                     chain_visible.insert(tmp_nm.clone());
                     out.push_str(&format!("        const float {} = {};\n", tmp_nm, expr_s));
                 } else {
@@ -1790,7 +1771,9 @@ fn emit_ast_fused_chain(
                 fused_name, wgsl_total_nm
             ));
             let empty_fields = BTreeMap::new();
-            let mut chain_visible: BTreeSet<String> = ["idx".to_string()].into_iter().collect();
+            let mut chain_visible: BTreeSet<String> = (0..stages.len() - 1)
+                .map(|i| format!("{fused_tmp}_{}", i)).collect();
+            chain_visible.insert("idx".into());
             let mut chain_next_tmp = 0usize;
             let mut chain_next_shadow = 0usize;
             for (si, k) in stages.iter().enumerate() {
@@ -1801,7 +1784,7 @@ fn emit_ast_fused_chain(
                 }
                 let mut reads = BTreeMap::new();
                 if si > 0 {
-                    reads.insert(stage_in_bufs[si].clone(), format!("__fused_tmp_{}", si - 1));
+                    reads.insert(stage_in_bufs[si].clone(), format!("{fused_tmp}_{}", si - 1));
                 }
                 let mut ctx = ShaderEmitCtx::new(target, &sub, &reads, &empty_fields, &k.params);
                 ctx.visible_names.extend(chain_visible.iter().cloned());
@@ -1817,7 +1800,7 @@ fn emit_ast_fused_chain(
                 chain_next_tmp = ctx.next_tmp;
                 chain_next_shadow = ctx.next_shadow;
                 if si + 1 < stages.len() {
-                    let tmp_nm = format!("__fused_tmp_{}", si);
+                    let tmp_nm = format!("{fused_tmp}_{}", si);
                     chain_visible.insert(tmp_nm.clone());
                     out.push_str(&format!("        let {}: f32 = {};\n", tmp_nm, expr_s));
                 } else {
@@ -2311,17 +2294,19 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                         subst.insert(sname.clone(), mname);
                     }
                     for (idx, p) in f.params.iter().enumerate() {
+                        let global = format!("{}__{}", f.name, p.name);
+                        subst.insert(p.name.clone(), global.clone());
                         let base_t = map_type_name(&p.ty, target);
                         if is_buffer_param(&p.ty) {
                             let acc = if p.is_inout { "read_write" } else { "read" };
                             out.push_str(&format!(
                                 "@group(0) @binding({}) var<storage, {}> {}: array<{}>;\n",
-                                idx, acc, p.name, base_t
+                                idx, acc, global, base_t
                             ));
                         } else {
                             out.push_str(&format!(
                                 "@group(0) @binding({}) var<uniform> {}: {};\n",
-                                idx, p.name, base_t
+                                idx, global, base_t
                             ));
                         }
                     }
@@ -2876,6 +2861,46 @@ fn replace_expr_embedded_gpu(
 mod tests {
     use super::*;
 
+    fn validate_wgsl(source: &str) {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|err| panic!("{}", err.emit_to_string(source)));
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
+            .validate(&module).unwrap_or_else(|err| panic!("{}", err.emit_to_string(source)));
+    }
+
+    #[test]
+    fn validates_wgsl_block_temps_range_snapshots_and_tuple_match() {
+        let source = r#"
+@kernel
+pub fn bound(inout out List[Float32]) {
+    var start = 0
+    let tn_blk_0 = 7
+    let x = { let y = tn_blk_0; y + 1 }
+    for j in start..{ start = gpu_local_id_x() as Int; 4 } {
+        let _ = gpu_barrier()
+    }
+    out[gpu_global_id_x()] = x as Float32
+}
+@kernel
+pub fn pairs(inout out List[Float32]) {
+    let x = gpu_local_id_x() as Int
+    let v = match (x, (true, 3)) {
+        (0, (true, n)) if n == 3 => n
+        _ => 5
+    }
+    out[gpu_global_id_x()] = v as Float32
+}
+"#;
+        let program = tenon_syntax::parse(source).unwrap();
+        let rep = tenon_verify::check_program(&program);
+        assert!(rep.ok, "{:?}", rep.diagnostics);
+        let wgsl = emit_wgsl(&program, &rep.mir);
+        validate_wgsl(&wgsl);
+        let msl = emit_msl(&program, &rep.mir);
+        assert!(msl.find(" = start;").unwrap() < msl.find("start = ((int)").unwrap());
+        assert!(msl.contains(" == 0)") && msl.contains(" == true)"));
+    }
+
     #[test]
     fn compiles_single_source_kernel_and_gpu_graph_to_msl_and_wgsl() {
         let src = r#"
@@ -2974,13 +2999,14 @@ pub fn mlp_layer(a List[Float32], b List[Float32], bias List[Float32], dims MatM
         assert!(msl.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"), "missing MSL barrier:\n{}", msl);
         assert!(msl.contains("kernel void scale_bias__fused__relu_act("));
         // Real AST fusion must inline `* 2.0f + bias[idx]` rather than hardcoded `a[idx] + b[idx]`!
-        assert!(msl.contains("2.0f") && msl.contains("const float __fused_tmp ="), "expected AST-inlined MSL fusion:\n{}", msl);
+        assert!(msl.contains("2.0f") && msl.contains("const float tn_fused_tmp ="), "expected AST-inlined MSL fusion:\n{}", msl);
 
         let wgsl = emit_wgsl(&prog, &rep.mir);
+        validate_wgsl(&wgsl);
         assert!(wgsl.contains("var<workgroup> tiled_shared_matmul__tile_a: array<f32, 16>;"), "missing WGSL workgroup:\n{}", wgsl);
         assert!(wgsl.contains("workgroupBarrier();"), "missing WGSL barrier:\n{}", wgsl);
         assert!(wgsl.contains("fn scale_bias__fused__relu_act("));
-        assert!(wgsl.contains("let __fused_tmp: f32 =") && wgsl.contains("select("), "expected real AST-inlined WGSL fusion:\n{}", wgsl);
+        assert!(wgsl.contains("let tn_fused_tmp: f32 =") && wgsl.contains("select("), "expected real AST-inlined WGSL fusion:\n{}", wgsl);
 
         let webgpu = emit_webgpu_host_mjs(&prog, &rep.mir);
         assert!(webgpu.contains("export async function createTenonWebGpu"));
@@ -3128,8 +3154,8 @@ pub fn three_stage_chain(x List[Float32], b List[Float32], n UInt32) List[Float3
             j3_msl.contains("threadgroup half tile[16];")
                 && j3_msl.contains("rsqrt(")
                 && j3_msl.contains("kernel void st_scale__fused__st_bias__fused__st_silu(")
-                && j3_msl.contains("__fused_tmp_0")
-                && j3_msl.contains("__fused_tmp_1"),
+                && j3_msl.contains("tn_fused_tmp_0")
+                && j3_msl.contains("tn_fused_tmp_1"),
             "expected J3 MSL shared_f16 + rsqrt + 3-stage fusion:\n{}",
             j3_msl
         );
@@ -3302,8 +3328,8 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
         );
         assert!(
             msl.contains("const int lane__s1 = 0;")
-                && msl.contains("__tn_blk_0 = lane__s1;")
-                && msl.contains("const int v = __tn_blk_0;")
+                && msl.contains("tn_blk_0 = lane__s1;")
+                && msl.contains("const int v = tn_blk_0;")
                 && msl.contains("((float)((v + lane)))"),
             "expected scoped block shadow temp in MSL:\n{}",
             msl
@@ -3311,7 +3337,7 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
         // 2. block_outer_mutation MUST emit `x = 7;` AND snapshot `x` before `x = 1;`!
         assert!(
             msl.contains("x = 7;")
-                && msl.contains("const int __tn_lhs_")
+                && msl.contains("const int tn_lhs_")
                 && msl.contains("x = 1;"),
             "expected outer mutation and LHS snapshot in MSL:\n{}",
             msl
@@ -3324,7 +3350,7 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
                 && msl.contains("const int k = 4;")
                 && msl.contains("} else if (")
                 && msl.contains("for (int j = 0;")
-                && msl.contains("bool __tn_sc_")
+                && msl.contains("bool tn_sc_")
                 && msl.contains("acc += 5;"),
             "expected all statement-bearing control flow preserved in MSL:\n{}",
             msl
@@ -3338,15 +3364,15 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
         );
         assert!(
             wgsl.contains("let lane__s1 = 0;")
-                && wgsl.contains("__tn_blk_0 = lane__s1;")
-                && wgsl.contains("let v: i32 = __tn_blk_0;")
+                && wgsl.contains("tn_blk_0 = lane__s1;")
+                && wgsl.contains("let v: i32 = tn_blk_0;")
                 && wgsl.contains("f32((v + lane))"),
             "expected scoped block shadow temp in WGSL:\n{}",
             wgsl
         );
         assert!(
             wgsl.contains("x = 7;")
-                && wgsl.contains("let __tn_lhs_")
+                && wgsl.contains("let tn_lhs_")
                 && wgsl.contains("x = 1;"),
             "expected outer mutation and LHS snapshot in WGSL:\n{}",
             wgsl
@@ -3358,7 +3384,7 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
                 && wgsl.contains("let k = 4;")
                 && wgsl.contains("} else if (")
                 && wgsl.contains("for (var j: i32 = 0;")
-                && wgsl.contains("var __tn_sc_")
+                && wgsl.contains("var tn_sc_")
                 && wgsl.contains("acc += 5;"),
             "expected all statement-bearing control flow preserved in WGSL:\n{}",
             wgsl

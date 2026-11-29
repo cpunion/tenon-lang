@@ -483,6 +483,7 @@ enum SymIdx {
     Mod(Box<SymIdx>, Box<SymIdx>),
     Bit(BinOp, Box<SymIdx>, Box<SymIdx>),
     Neg(Box<SymIdx>),
+    Cast(String, Box<SymIdx>),
     /// Non-algebraic expression (e.g. function call / load) retaining coordinate provenance.
     Opaque { has_global: bool, has_local: bool },
 }
@@ -524,7 +525,7 @@ fn sym_coord_presence(idx: &SymIdx) -> (bool, bool) {
             let (gb, lb) = sym_coord_presence(b);
             (ga || gb, la || lb)
         }
-        SymIdx::Neg(a) => sym_coord_presence(a),
+        SymIdx::Neg(a) | SymIdx::Cast(_, a) => sym_coord_presence(a),
         SymIdx::Opaque { has_global, has_local } => (*has_global, *has_local),
     }
 }
@@ -532,7 +533,7 @@ fn sym_coord_presence(idx: &SymIdx) -> (bool, bool) {
 fn sym_contains_opaque_or_var(idx: &SymIdx) -> bool {
     match idx {
         SymIdx::Const(_) | SymIdx::Coord(_) => false,
-        SymIdx::Var(_, _) | SymIdx::Opaque { .. } => true,
+        SymIdx::Var(_, _) | SymIdx::Opaque { .. } | SymIdx::Cast(_, _) => true,
         SymIdx::Add(a, b)
         | SymIdx::Sub(a, b)
         | SymIdx::Mul(a, b)
@@ -650,7 +651,7 @@ fn is_collapsing_projection(idx: &SymIdx) -> bool {
                     return false;
                 }
             }
-            SymIdx::Neg(inner) => cur = inner,
+            SymIdx::Neg(inner) | SymIdx::Cast(_, inner) => cur = inner,
             SymIdx::Mod(lhs, _)
             | SymIdx::Div(lhs, _)
             | SymIdx::Bit(BinOp::BitAnd | BinOp::Shr | BinOp::BitOr, lhs, _) => {
@@ -887,6 +888,19 @@ fn collect_pattern_bindings(pat: &Pattern, out: &mut Vec<String>) {
     }
 }
 
+// Tuple literals can be lowered component by component without a shader tuple ABI.
+fn shader_pattern_supported(pattern: &Pattern, value: &Expr, alternatives: bool) -> bool {
+    match (pattern, &value.kind) {
+        (Pattern::Wildcard(_), _) => true,
+        (Pattern::Tuple(ps, _), ExprKind::Tuple(xs)) => ps.len() == xs.len()
+            && ps.iter().zip(xs).all(|(p, x)| shader_pattern_supported(p, x, alternatives)),
+        (_, ExprKind::Tuple(_)) => false,
+        (Pattern::Ident(_, _), _) => !alternatives,
+        (Pattern::Int(_, _) | Pattern::Bool(_, _), _) => true,
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct KernelWriteSite {
     buf_name: String,
@@ -912,7 +926,7 @@ struct KernelCheckState<'a> {
     break_wgs: Vec<BTreeSet<usize>>,
     barrier_unproved_reasons: Vec<String>,
     barrier_diags: Vec<Diagnostic>,
-    write_diags: Vec<Diagnostic>,
+    kernel_diags: Vec<Diagnostic>,
     write_sites: Vec<KernelWriteSite>,
     seen_diags: BTreeSet<(String, usize, usize)>,
 }
@@ -959,7 +973,7 @@ impl<'a> KernelCheckState<'a> {
         if !self.seen_diags.insert(key) {
             return;
         }
-        self.write_diags.push(Diagnostic {
+        self.kernel_diags.push(Diagnostic {
             code: "E0843".into(),
             message,
             span,
@@ -972,6 +986,33 @@ impl<'a> KernelCheckState<'a> {
         if !self.barrier_unproved_reasons.contains(&reason) {
             self.barrier_unproved_reasons.push(reason);
         }
+    }
+
+    fn unsupported_shader_value(&mut self, span: Span, message: &str) {
+        if self.emit_diags && self.seen_diags.insert(("E0844".into(), span.start, span.end)) {
+            self.kernel_diags.push(Diagnostic {
+                code: "E0844".into(),
+                message: message.into(),
+                span,
+                notes: vec!["shader tuple matching supports scalar components of tuple literals".into()],
+                counterexample: BTreeMap::new(),
+            });
+        }
+    }
+
+    fn check_match_value(&mut self, expr: &Expr, in_divergent: bool) -> (bool, SymIdx) {
+        if let ExprKind::Tuple(elements) = &expr.kind {
+            let (mut varies, mut has_global, mut has_local) = (false, false, false);
+            for element in elements {
+                let (v, sym) = self.check_match_value(element, in_divergent);
+                let (g, l) = sym_coord_presence(&sym);
+                varies |= v;
+                has_global |= g;
+                has_local |= l;
+            }
+            return (varies, SymIdx::Opaque { has_global, has_local });
+        }
+        self.check_expr(expr, in_divergent)
     }
 
     fn check_expr(&mut self, expr: &Expr, in_divergent: bool) -> (bool, SymIdx) {
@@ -1157,34 +1198,39 @@ impl<'a> KernelCheckState<'a> {
                 (res_varies, res_sym)
             }
             ExprKind::Match { scrutinee, arms } => {
-                let (scrut_varies, scrut_sym) = self.check_expr(scrutinee, in_divergent);
+                let (scrut_varies, scrut_sym) = self.check_match_value(scrutinee, in_divergent);
                 let eff_div_after_scrut =
                     in_divergent || self.divergent_return || self.divergent_loop_exit;
                 let mut arm_div = eff_div_after_scrut || scrut_varies;
                 let saved_env = self.env.clone();
-                let saved_wg = self.wg_varying.clone();
-                let saved_sym = self.sym_store.clone();
-                let saved_ret = self.divergent_return;
-                let saved_lexit = self.divergent_loop_exit;
+                let mut fall_wg = self.wg_varying.clone();
+                let mut fall_sym = self.sym_store.clone();
+                let mut fall_ret = self.divergent_return;
+                let mut fall_lexit = self.divergent_loop_exit;
                 let entry_var_id = self.next_var_id;
 
                 let mut union_wg: BTreeSet<usize> = if arms.is_empty() {
-                    saved_wg.clone()
+                    fall_wg.clone()
                 } else {
                     BTreeSet::new()
                 };
-                let mut any_ret = saved_ret;
-                let mut any_lexit = saved_lexit;
+                let mut any_ret = fall_ret;
+                let mut any_lexit = fall_lexit;
                 let mut all_mutated = BTreeSet::new();
                 let mut any_arm_varies = false;
                 let (mut hg, mut hl) = sym_coord_presence(&scrut_sym);
 
                 for arm in arms {
+                    if arm.patterns.iter().any(|p|
+                        !shader_pattern_supported(p, scrutinee, arm.patterns.len() > 1))
+                    {
+                        self.unsupported_shader_value(arm.span, "unsupported shader match pattern or scrutinee in @kernel");
+                    }
                     self.env = saved_env.clone();
-                    self.wg_varying = saved_wg.clone();
-                    self.sym_store = saved_sym.clone();
-                    self.divergent_return = saved_ret;
-                    self.divergent_loop_exit = saved_lexit;
+                    self.wg_varying = fall_wg.clone();
+                    self.sym_store = fall_sym.clone();
+                    self.divergent_return = fall_ret;
+                    self.divergent_loop_exit = fall_lexit;
 
                     let mut pat_names = Vec::new();
                     for p in &arm.patterns {
@@ -1200,7 +1246,25 @@ impl<'a> KernelCheckState<'a> {
                         }
                     }
                     if let Some(g) = &arm.guard {
-                        let (gv, _) = self.check_expr(g, arm_div);
+                        let (gv, guard_sym) = self.check_expr(g, arm_div);
+                        let (gg, gl) = sym_coord_presence(&guard_sym);
+                        hg |= gg;
+                        hl |= gl;
+                        // The next arm is reached by pattern mismatch or by a false guard.
+                        // Only the latter path executes the guard's writes and early exits.
+                        let irrefutable = arm.patterns.iter().any(|p|
+                            matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
+                        if irrefutable {
+                            fall_wg.clone_from(&self.wg_varying);
+                            fall_sym.clone_from(&self.sym_store);
+                        } else {
+                            fall_wg.extend(self.wg_varying.iter().copied());
+                            fall_sym.retain(|id, sym| self.sym_store.get(id) == Some(sym));
+                        }
+                        fall_wg.retain(|id| *id < entry_var_id);
+                        fall_sym.retain(|id, _| *id < entry_var_id);
+                        fall_ret |= self.divergent_return;
+                        fall_lexit |= self.divergent_loop_exit;
                         if gv {
                             arm_div = true;
                         }
@@ -1226,7 +1290,7 @@ impl<'a> KernelCheckState<'a> {
                         union_wg.insert(id);
                     }
                 }
-                let mut merged_sym = saved_sym;
+                let mut merged_sym = fall_sym;
                 for &id in &all_mutated {
                     merged_sym.remove(&id);
                 }
@@ -1316,9 +1380,15 @@ impl<'a> KernelCheckState<'a> {
                     )
                 }
             }
-            ExprKind::Cast { expr: inner, .. }
-            | ExprKind::TryCast { expr: inner, .. }
-            | ExprKind::Old(inner) => self.check_expr(inner, in_divergent),
+            ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
+                let (varies, sym) = self.check_expr(inner, in_divergent);
+                // Constants and arithmetic made solely from integer coordinates are
+                // already integers. Preserve their offsets for cross-site write checks.
+                let index_identity = ty.display_name() == "Int" && !sym_contains_opaque_or_var(&sym);
+                let sym = if index_identity { sym } else { SymIdx::Cast(ty.display_name(), Box::new(sym)) };
+                (varies, sym)
+            }
+            ExprKind::Old(inner) => self.check_expr(inner, in_divergent),
             ExprKind::Field { target, field } => {
                 let (tv, ts) = self.check_expr(target, in_divergent);
                 let (hg, hl) = sym_coord_presence(&ts);
@@ -1337,6 +1407,7 @@ impl<'a> KernelCheckState<'a> {
                 (tv, sym)
             }
             ExprKind::TupleIndex { target, .. } => {
+                self.unsupported_shader_value(expr.span, "tuple projection in @kernel requires a materialized tuple");
                 let (tv, ts) = self.check_expr(target, in_divergent);
                 let (hg, hl) = sym_coord_presence(&ts);
                 (
@@ -1388,7 +1459,11 @@ impl<'a> KernelCheckState<'a> {
                     },
                 )
             }
-            ExprKind::Tuple(es) | ExprKind::List(es) => {
+            ExprKind::Tuple(_) => {
+                self.unsupported_shader_value(expr.span, "materializing a tuple in @kernel is unsupported");
+                self.check_match_value(expr, in_divergent)
+            }
+            ExprKind::List(es) => {
                 let mut any_v = false;
                 let mut hg = false;
                 let mut hl = false;
@@ -1517,7 +1592,8 @@ impl<'a> KernelCheckState<'a> {
                     }
                     self.sym_store.insert(id, sym_v);
                 }
-                Stmt::LetTuple { names, value, .. } => {
+                Stmt::LetTuple { names, value, span, .. } => {
+                    self.unsupported_shader_value(*span, "tuple destructuring outside match is unsupported in @kernel");
                     let (rhs_varies, _) = self.check_expr(value, in_divergent);
                     let eff_div_after =
                         eff_div || self.divergent_return || self.divergent_loop_exit;
@@ -1533,13 +1609,6 @@ impl<'a> KernelCheckState<'a> {
                 Stmt::Assign { target, op, value, span } => {
                     if let ExprKind::Ident(lhs) = &target.kind {
                         let prev_id = self.env.get(lhs).copied();
-                        let prev_varies = prev_id.is_some_and(|id| self.wg_varying.contains(&id));
-                        let prev_sym = prev_id.map(|id| {
-                            self.sym_store
-                                .get(&id)
-                                .cloned()
-                                .unwrap_or_else(|| SymIdx::Var(id, lhs.clone()))
-                        });
                         let (rhs_varies, rhs_sym) = self.check_expr(value, in_divergent);
                         let eff_div_after =
                             eff_div || self.divergent_return || self.divergent_loop_exit;
@@ -1547,7 +1616,7 @@ impl<'a> KernelCheckState<'a> {
                             let new_sym = match op {
                                 AssignOp::Set => rhs_sym,
                                 other => {
-                                    let prev = prev_sym
+                                    let prev = self.sym_store.get(&lhs_id).cloned()
                                         .unwrap_or_else(|| SymIdx::Var(lhs_id, lhs.clone()));
                                     let bop = assign_op_to_binop(*other);
                                     simplify_sym_binop(bop, prev, rhs_sym)
@@ -1561,7 +1630,7 @@ impl<'a> KernelCheckState<'a> {
                             } else if *op == AssignOp::Set {
                                 rhs_varies
                             } else {
-                                prev_varies || self.wg_varying.contains(&lhs_id) || rhs_varies
+                                self.wg_varying.contains(&lhs_id) || rhs_varies
                             };
                             if varies {
                                 self.wg_varying.insert(lhs_id);
@@ -1652,6 +1721,7 @@ impl<'a> KernelCheckState<'a> {
                     let mut header_loop_div = eff_div;
                     let mut all_breaks: Vec<BTreeSet<usize>> = Vec::new();
                     let mut converged = false;
+                    let mut condition_exit_wg = BTreeSet::new();
 
                     self.loop_depth += 1;
                     self.emit_diags = false;
@@ -1666,6 +1736,7 @@ impl<'a> KernelCheckState<'a> {
                         self.break_wgs.clear();
 
                         let (cond_varies, _) = self.check_expr(cond, header_loop_div);
+                        condition_exit_wg.clone_from(&self.wg_varying);
                         let iter_div = header_loop_div
                             || cond_varies
                             || self.divergent_return
@@ -1731,6 +1802,7 @@ impl<'a> KernelCheckState<'a> {
 
                     self.loop_depth -= 1;
                     let mut post_wg = header_wg;
+                    post_wg.extend(condition_exit_wg.into_iter().filter(|id| *id < loop_entry_var_id));
                     post_wg.extend(
                         self.wg_varying
                             .iter()
@@ -2022,7 +2094,7 @@ pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord
         break_wgs: Vec::new(),
         barrier_unproved_reasons: Vec::new(),
         barrier_diags: Vec::new(),
-        write_diags: Vec::new(),
+        kernel_diags: Vec::new(),
         write_sites: Vec::new(),
         seen_diags: BTreeSet::new(),
     };
@@ -2042,6 +2114,6 @@ pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord
     }
 
     let mut diags = st.barrier_diags;
-    diags.extend(st.write_diags);
+    diags.extend(st.kernel_diags);
     (diags, proofs)
 }

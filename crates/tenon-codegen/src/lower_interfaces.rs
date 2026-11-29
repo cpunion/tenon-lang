@@ -1926,17 +1926,17 @@ impl LowerCtx {
                         let ls = self.lower_expr(start, var_types, ret_ty, None);
                         let le = self.lower_expr(end, var_types, ret_ty, None);
                         stmts.push(Stmt::Let {
-                            name: end_name.clone(),
-                            ty: Some(named_ty("Int")),
-                            value: le,
-                            is_mut: false,
-                            span: sp,
-                        });
-                        stmts.push(Stmt::Let {
                             name: idx_name.clone(),
                             ty: Some(named_ty("Int")),
                             value: ls,
                             is_mut: true,
+                            span: sp,
+                        });
+                        stmts.push(Stmt::Let {
+                            name: end_name.clone(),
+                            ty: Some(named_ty("Int")),
+                            value: le,
+                            is_mut: false,
                             span: sp,
                         });
                         let mut loop_stmts = Vec::new();

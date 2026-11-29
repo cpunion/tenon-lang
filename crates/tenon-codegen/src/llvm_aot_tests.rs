@@ -3527,3 +3527,25 @@ pub fn main() Int {
 
 
 
+
+#[test]
+fn range_endpoints_run_once_in_source_order_on_jit_and_aot() {
+    let program = parse(r#"
+pub fn main() Int {
+    var x = 0
+    var count = 0
+    for i in { x = x * 2 + 1; x }..{ x = x * 2 + 2; x } { count += 1 }
+    count * 10 + x
+}
+"#).unwrap();
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&program).unwrap();
+        assert_eq!(jit.call_0("main").unwrap(), 34);
+    }
+    let bin = std::env::temp_dir().join(format!("tenon_range_order_{}", std::process::id()));
+    let (_, run) = compile_and_run_for_test(&program, &bin, &BuildOptions::default()).unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "main() => 34");
+    let _ = fs::remove_file(bin);
+}

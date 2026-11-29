@@ -6942,6 +6942,28 @@ pub fn caller_impure_unsupported(x Int) Int
     }
 
     #[test]
+    fn gpu_barriers_use_conversion_and_guard_exit_semantics() {
+        let cases = [
+            ("let n = 16777216 + gpu_local_id_x(); let d = ((n as Float32) as Int) - n; if d == 0 { let _ = gpu_barrier() }", "E0842"),
+            ("var x = 0; match 0 { _ if { x = gpu_local_id_x(); false } => {} _ => { if x == 0 { let _ = gpu_barrier() } } }", "E0842"),
+            ("match 0 { _ if { if gpu_local_id_x() == 0 { return }; false } => {} _ => { let _ = gpu_barrier() } }", "E0842"),
+            ("var x = gpu_global_id_x(); match 0 { _ if { x = 0; false } => {} _ => { out[x] = 1.0 as Float32 } }", "E0843"),
+            ("var x = 0; x += { x = gpu_local_id_x(); 0 }; if x == 0 { let _ = gpu_barrier() }", "E0842"),
+            ("var x = 0; while { x = gpu_local_id_x(); false } { x = 0 }; if x == 0 { let _ = gpu_barrier() }", "E0842"),
+            ("match (1, 2) { 1 => {} _ => {} }", "E0844"),
+            ("let pair = (1, 2); let x = match pair { v => v.1 }; out[gpu_global_id_x()] = x as Float32", "E0844"),
+        ];
+        for (body, code) in cases {
+            let src = format!("@kernel\npub fn probe(inout out List[Float32]) {{ {body} }}");
+            let report = check_program(&parse(&src).unwrap());
+            assert!(report.diagnostics.iter().any(|d| d.code == code), "{body}: {:?}", report.diagnostics);
+            if code == "E0842" {
+                assert!(!report.proofs.iter().any(|p| p.obligation.contains("barrier-uniformity")));
+            }
+        }
+    }
+
+    #[test]
     fn p0_gpu_kernel_truthful_proofs_barriers_and_race_rejection() {
         // 1. Legitimate kernels pass check_program and MUST NOT emit any false disjoint-write
         //    race-freedom proof label (only separate barrier-uniformity check proof).
