@@ -13,6 +13,7 @@
 #import <Metal/Metal.h>
 #include "../common/tenon_io_hal.h"
 #include "tile_rmsnorm_generated.h"
+#include "tile_q4_0_gemv_generated.h"
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -483,6 +484,12 @@ static id<MTLComputePipelineState> g_pso_add_bias = nil;
 static id<MTLComputePipelineState> g_pso_swiglu_mul = nil;
 static id<MTLComputePipelineState> g_pso_geglu_mul = nil;
 static id<MTLComputePipelineState> g_pso_gemv_q4 = nil;
+static id<MTLComputePipelineState> g_pso_tile_gemv_q4 = nil;
+static int g_use_tile_gemv_q4 = 0;
+
+static inline id<MTLComputePipelineState> moe_active_gemv_q4_pso(void) {
+    return (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? g_pso_tile_gemv_q4 : g_pso_gemv_q4;
+}
 static id<MTLComputePipelineState> g_pso_gemv_q4_1 = nil;
 static id<MTLComputePipelineState> g_pso_gemv_q5_0 = nil;
 static id<MTLComputePipelineState> g_pso_gemv_q5_1 = nil;
@@ -12385,6 +12392,33 @@ kernel void moe_mtl4_matmul16_test(
     g_pso_swiglu_mul        = mk(@"moe_swiglu_mul");
     g_pso_geglu_mul         = mk(@"moe_geglu_mul");
     g_pso_gemv_q4           = mk(@"moe_gemv_q4");
+    const char* tile_q4_env = getenv("TENON_TILE_Q4_GEMV");
+    g_use_tile_gemv_q4 = (tile_q4_env && atoi(tile_q4_env) != 0) ? 1 : 0;
+    if (g_use_tile_gemv_q4) {
+        NSError* qerr = nil;
+        id<MTLLibrary> qlib = [g_moe_dev newLibraryWithSource:kTenonTileQ4GemvMsl options:opts error:&qerr];
+        if (!qlib) {
+            fprintf(stderr, "[tenon-stream] Tile-IR Q4_0 GEMV MSL compile error: %s\n", [[qerr localizedDescription] UTF8String]);
+            return 0;
+        }
+        id<MTLFunction> qfn = [qlib newFunctionWithName:@"tenon_tile_gemv_q4_0"];
+        if (!qfn) {
+            fprintf(stderr, "[tenon-stream] Tile-IR Q4_0 GEMV kernel `tenon_tile_gemv_q4_0` missing\n");
+            return 0;
+        }
+        MTLComputePipelineDescriptor* qdesc = [[MTLComputePipelineDescriptor alloc] init];
+        qdesc.computeFunction = qfn;
+        qdesc.supportIndirectCommandBuffers = YES;
+        g_pso_tile_gemv_q4 = [g_moe_dev newComputePipelineStateWithDescriptor:qdesc options:0 reflection:nil error:&qerr];
+        if (!g_pso_tile_gemv_q4) {
+            qerr = nil;
+            g_pso_tile_gemv_q4 = [g_moe_dev newComputePipelineStateWithFunction:qfn error:&qerr];
+        }
+        if (!g_pso_tile_gemv_q4) {
+            fprintf(stderr, "[tenon-stream] Tile-IR Q4_0 GEMV PSO error: %s\n", [[qerr localizedDescription] UTF8String]);
+            return 0;
+        }
+    }
     g_pso_gemv_q4_1         = mk(@"moe_gemv_q4_1");
     g_pso_gemv_q5_0         = mk(@"moe_gemv_q5_0");
     g_pso_gemv_q5_1         = mk(@"moe_gemv_q5_1");
@@ -13570,7 +13604,11 @@ static void encode_gemv_raw(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> buf,
     NSUInteger rows_per_tg = 4;
     NSUInteger tptg = 128;
     switch (gtype) {
-        case TN_GGML_Q4_0: pso = g_pso_gemv_q4;   rows_per_tg = 8; tptg = 64; break;
+        case TN_GGML_Q4_0:
+            pso = moe_active_gemv_q4_pso();
+            rows_per_tg = (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? kTenonTileQ4GemvRowsPerTg : 8u;
+            tptg = (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? kTenonTileQ4GemvThreadsPerTg : 64u;
+            break;
         case TN_GGML_Q4_1: pso = g_pso_gemv_q4_1; rows_per_tg = 8; tptg = 64; break;
         case TN_GGML_Q5_0: pso = g_pso_gemv_q5_0; rows_per_tg = 8; tptg = 64; break;
         case TN_GGML_Q5_1: pso = g_pso_gemv_q5_1; rows_per_tg = 4; tptg = 64; break;

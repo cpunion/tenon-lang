@@ -157,6 +157,25 @@ pub struct BasicBlock {
     pub term: MirTerminator,
 }
 
+/// Loop metadata recorded during MIR lowering for structured `while` loops.
+/// Preserves the exact lexical slot bindings (`entry_var_map`) active at the loop header so
+/// downstream verifiers resolve `invariants` and `decreases` by lexical slot identity rather
+/// than raw source spelling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MirLoopInfo {
+    pub hdr_bb: BlockId,
+    pub body_bb: Option<BlockId>,
+    pub exit_bb: Option<BlockId>,
+    pub loop_blocks: BTreeSet<BlockId>,
+    pub entry_var_map: BTreeMap<String, String>,
+    pub has_break: bool,
+    pub has_continue: bool,
+    pub has_nested_loop: bool,
+    pub cond_has_side_effect_or_exit: bool,
+    pub invariants: Vec<Expr>,
+    pub decreases: Option<Expr>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MirFunction {
     pub name: String,
@@ -169,6 +188,7 @@ pub struct MirFunction {
     pub is_no_heap_alloc: bool,
     pub is_checkfree: bool,
     pub blocks: Vec<BasicBlock>,
+    pub loops: Vec<MirLoopInfo>,
     pub val_types: BTreeMap<MirVal, MirType>,
     pub local_types: BTreeMap<String, MirType>,
     /// Span start offsets of identifier reads proved to be Last-Use Moves (zero `rc_inc`/`rc_dec`).
@@ -212,6 +232,13 @@ fn resolve_mir_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> MirT
     MirType::Any
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LoopFrame {
+    hdr_bb: BlockId,
+    exit_bb: BlockId,
+    loop_info_idx: Option<usize>,
+}
+
 struct FnLowerer<'a> {
     hints: &'a MirProofHints,
     aliases: &'a BTreeMap<String, TypeExpr>,
@@ -219,6 +246,8 @@ struct FnLowerer<'a> {
     next_val: u32,
     next_slot_id: u32,
     blocks: Vec<BasicBlock>,
+    loops: Vec<MirLoopInfo>,
+    loop_stack: Vec<LoopFrame>,
     cur_bb: usize,
     cur_terminated: bool,
     val_types: BTreeMap<MirVal, MirType>,
@@ -258,6 +287,8 @@ impl<'a> FnLowerer<'a> {
             next_val: 0,
             next_slot_id: 0,
             blocks: vec![entry],
+            loops: Vec::new(),
+            loop_stack: Vec::new(),
             cur_bb: 0,
             cur_terminated: false,
             val_types: BTreeMap::new(),
@@ -522,13 +553,43 @@ impl<'a> FnLowerer<'a> {
                         reason: "runtime `assert` statement not lowered in MIR Milestone 1".into(),
                     });
                 }
-                Stmt::While { cond, body, .. } => {
+                Stmt::While { cond, invariants, decreases, body, .. } => {
+                    for frame in &self.loop_stack {
+                        if let Some(pidx) = frame.loop_info_idx {
+                            self.loops[pidx].has_nested_loop = true;
+                        }
+                    }
                     let hdr = self.new_block("while_hdr");
                     let bdy = self.new_block("while_body");
                     let exit = self.new_block("while_exit");
                     self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
+
+                    let entry_var_map = self.var_map.clone();
+                    let loop_info_idx = self.loops.len();
+                    self.loops.push(MirLoopInfo {
+                        hdr_bb: hdr,
+                        body_bb: Some(bdy),
+                        exit_bb: Some(exit),
+                        loop_blocks: BTreeSet::new(),
+                        entry_var_map,
+                        has_break: false,
+                        has_continue: false,
+                        has_nested_loop: false,
+                        cond_has_side_effect_or_exit: false,
+                        invariants: invariants.clone(),
+                        decreases: decreases.clone(),
+                    });
+
                     self.switch_to(hdr);
-                    if let Some(cv) = self.lower_expr(cond, None) {
+                    let blocks_before_cond = self.blocks.len();
+                    let cond_res = self.lower_expr(cond, None);
+                    let blocks_after_cond = self.blocks.len();
+                    let mut cond_blocks = BTreeSet::new();
+                    cond_blocks.insert(hdr);
+                    for bi in blocks_before_cond..blocks_after_cond {
+                        cond_blocks.insert(BlockId(bi as u32));
+                    }
+                    if let Some(cv) = cond_res {
                         self.set_term(MirTerminator::Branch {
                             cond: cv,
                             then_bb: bdy,
@@ -536,15 +597,71 @@ impl<'a> FnLowerer<'a> {
                             else_bb: exit,
                             else_args: Vec::new(),
                         });
+                    } else {
+                        self.loops[loop_info_idx].cond_has_side_effect_or_exit = true;
                     }
+                    let mut cond_impure = cond_res.is_none();
+                    for &cb in &cond_blocks {
+                        let bb = &self.blocks[cb.0 as usize];
+                        if bb.insts.iter().any(|inst| {
+                            matches!(
+                                inst,
+                                MirInst::StoreLocal { .. }
+                                    | MirInst::StoreIndex { .. }
+                                    | MirInst::Call { .. }
+                                    | MirInst::AllocRecord { .. }
+                                    | MirInst::Unsupported { .. }
+                            )
+                        }) {
+                            cond_impure = true;
+                        }
+                        match &bb.term {
+                            MirTerminator::Return(_) | MirTerminator::Unreachable => {
+                                cond_impure = true;
+                            }
+                            MirTerminator::Jump { target, .. } => {
+                                if !cond_blocks.contains(target) && *target != bdy && *target != exit {
+                                    cond_impure = true;
+                                }
+                            }
+                            MirTerminator::Branch { then_bb, else_bb, .. } => {
+                                if (!cond_blocks.contains(then_bb) && *then_bb != bdy && *then_bb != exit)
+                                    || (!cond_blocks.contains(else_bb) && *else_bb != bdy && *else_bb != exit)
+                                {
+                                    cond_impure = true;
+                                }
+                            }
+                        }
+                    }
+                    self.loops[loop_info_idx].cond_has_side_effect_or_exit = cond_impure;
+
                     self.switch_to(bdy);
+                    let blocks_before_body = self.blocks.len();
+                    self.loop_stack.push(LoopFrame {
+                        hdr_bb: hdr,
+                        exit_bb: exit,
+                        loop_info_idx: Some(loop_info_idx),
+                    });
                     let _ = self.lower_block(body);
+                    self.loop_stack.pop();
                     if !self.cur_terminated {
                         self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
+                    }
+                    let blocks_after_body = self.blocks.len();
+                    let loop_blocks = &mut self.loops[loop_info_idx].loop_blocks;
+                    loop_blocks.extend(cond_blocks);
+                    loop_blocks.insert(bdy);
+                    for bi in blocks_before_body..blocks_after_body {
+                        loop_blocks.insert(BlockId(bi as u32));
                     }
                     self.switch_to(exit);
                 }
                 Stmt::For { binding, iter, body, .. } => {
+                    for frame in &self.loop_stack {
+                        if let Some(pidx) = frame.loop_info_idx {
+                            self.loops[pidx].has_nested_loop = true;
+                        }
+                    }
                     if self.lower_expr(iter, None).is_none() {
                         break;
                     }
@@ -563,6 +680,11 @@ impl<'a> FnLowerer<'a> {
                         else_args: Vec::new(),
                     });
                     self.switch_to(bdy);
+                    let u = self.fresh_val(MirType::Any);
+                    self.emit(MirInst::Unsupported {
+                        dst: u,
+                        reason: "`for` loop not lowered in MIR Milestone 2".into(),
+                    });
                     let for_saved = self.var_map.clone();
                     let item_v = self.fresh_val(MirType::Int);
                     self.emit(MirInst::ConstInt { dst: item_v, val: 0 });
@@ -582,15 +704,54 @@ impl<'a> FnLowerer<'a> {
                             }
                         }
                     }
+                    self.loop_stack.push(LoopFrame {
+                        hdr_bb: hdr,
+                        exit_bb: exit,
+                        loop_info_idx: None,
+                    });
                     let _ = self.lower_block(body);
+                    self.loop_stack.pop();
                     self.var_map = for_saved;
                     if !self.cur_terminated {
                         self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
                     }
                     self.switch_to(exit);
                 }
-                Stmt::Break { .. } | Stmt::Continue { .. } => {
+                Stmt::Break { .. } => {
                     self.has_try_or_closure_or_loop_break = true;
+                    if let Some(frame) = self.loop_stack.last().copied() {
+                        if let Some(idx) = frame.loop_info_idx {
+                            self.loops[idx].has_break = true;
+                        }
+                        self.set_term(MirTerminator::Jump {
+                            target: frame.exit_bb,
+                            args: Vec::new(),
+                        });
+                    } else {
+                        let u = self.fresh_val(MirType::Any);
+                        self.emit(MirInst::Unsupported {
+                            dst: u,
+                            reason: "`break` outside loop".into(),
+                        });
+                    }
+                }
+                Stmt::Continue { .. } => {
+                    self.has_try_or_closure_or_loop_break = true;
+                    if let Some(frame) = self.loop_stack.last().copied() {
+                        if let Some(idx) = frame.loop_info_idx {
+                            self.loops[idx].has_continue = true;
+                        }
+                        self.set_term(MirTerminator::Jump {
+                            target: frame.hdr_bb,
+                            args: Vec::new(),
+                        });
+                    } else {
+                        let u = self.fresh_val(MirType::Any);
+                        self.emit(MirInst::Unsupported {
+                            dst: u,
+                            reason: "`continue` outside loop".into(),
+                        });
+                    }
                 }
                 Stmt::Mutate { target, body, .. } => {
                     self.non_movable.insert(self.resolve_slot(target));
@@ -942,22 +1103,217 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                // Record active lexical slots (not raw source spellings) conservatively, and emit
-                // `MirInst::Unsupported` so ALL downstream consumers (eval, verifier, last-use move,
-                // FBIP reuse) fail closed instead of relying on incomplete MIR!
-                let _ = self.lower_expr(scrutinee, None)?;
-                for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        collect_bound_slots_in_expr(&self.var_map, g, &mut self.non_movable);
+                let sv = self.lower_expr(scrutinee, None)?;
+                let sv_ty = self.val_ty(sv);
+                if !can_lower_scalar_match(sv_ty, arms) {
+                    // Non-scalar or unsupported patterns: record active lexical slots conservatively
+                    // and emit `MirInst::Unsupported` so ALL downstream consumers fail closed.
+                    for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            collect_bound_slots_in_expr(&self.var_map, g, &mut self.non_movable);
+                        }
+                        collect_bound_slots_in_expr(&self.var_map, &arm.body, &mut self.non_movable);
                     }
-                    collect_bound_slots_in_expr(&self.var_map, &arm.body, &mut self.non_movable);
+                    let d = self.fresh_val(MirType::Any);
+                    self.emit(MirInst::Unsupported {
+                        dst: d,
+                        reason: "non-scalar or unsupported `match` pattern not lowered in MIR Milestone 2".into(),
+                    });
+                    return Some(d);
                 }
-                let d = self.fresh_val(MirType::Any);
-                self.emit(MirInst::Unsupported {
-                    dst: d,
-                    reason: "`match` pattern matching not lowered in MIR Milestone 1".into(),
-                });
-                Some(d)
+
+                let merge_bb = self.new_block("match_merge");
+                let mut reaching_arms: Vec<(usize, Option<MirVal>)> = Vec::new();
+                let mut covered_bool_true = false;
+                let mut covered_bool_false = false;
+                let mut exhaustive = false;
+
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    let pat_has_wild_or_ident = arm
+                        .patterns
+                        .iter()
+                        .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
+                    let mut arm_covers_true = false;
+                    let mut arm_covers_false = false;
+                    if sv_ty == MirType::Bool {
+                        for p in &arm.patterns {
+                            match p {
+                                Pattern::Bool(true, _) => arm_covers_true = true,
+                                Pattern::Bool(false, _) => arm_covers_false = true,
+                                Pattern::Wildcard(_) | Pattern::Ident(_, _) => {
+                                    arm_covers_true = true;
+                                    arm_covers_false = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let pat_always_matches = pat_has_wild_or_ident
+                        || (sv_ty == MirType::Bool
+                            && (covered_bool_true || arm_covers_true)
+                            && (covered_bool_false || arm_covers_false));
+                    let arm_is_exhaustive = arm.guard.is_none() && pat_always_matches;
+
+                    if arm.guard.is_none() && sv_ty == MirType::Bool {
+                        covered_bool_true |= arm_covers_true;
+                        covered_bool_false |= arm_covers_false;
+                    }
+
+                    let next_arm_bb = if arm_is_exhaustive {
+                        None
+                    } else {
+                        Some(self.new_block(format!("match_next_{}", arm_idx)))
+                    };
+
+                    if !pat_always_matches {
+                        let mut pat_cond: Option<MirVal> = None;
+                        for p in &arm.patterns {
+                            let lit_v = match p {
+                                Pattern::Int(n, _) => {
+                                    let c = self.fresh_val(MirType::Int);
+                                    self.emit(MirInst::ConstInt { dst: c, val: *n });
+                                    c
+                                }
+                                Pattern::Bool(b, _) => {
+                                    let c = self.fresh_val(MirType::Bool);
+                                    self.emit(MirInst::ConstBool { dst: c, val: *b });
+                                    c
+                                }
+                                _ => unreachable!("validated by can_lower_scalar_match"),
+                            };
+                            let eq = self.fresh_val(MirType::Bool);
+                            self.emit(MirInst::BinOp {
+                                dst: eq,
+                                op: "Eq".into(),
+                                lhs: sv,
+                                rhs: lit_v,
+                                ty: MirType::Bool,
+                                proved_no_overflow: false,
+                            });
+                            pat_cond = Some(match pat_cond {
+                                None => eq,
+                                Some(prev) => {
+                                    let comb = self.fresh_val(MirType::Bool);
+                                    self.emit(MirInst::BinOp {
+                                        dst: comb,
+                                        op: "Or".into(),
+                                        lhs: prev,
+                                        rhs: eq,
+                                        ty: MirType::Bool,
+                                        proved_no_overflow: false,
+                                    });
+                                    comb
+                                }
+                            });
+                        }
+                        let cond_v = pat_cond.unwrap();
+                        let arm_bb = self.new_block(format!("match_arm_{}", arm_idx));
+                        self.set_term(MirTerminator::Branch {
+                            cond: cond_v,
+                            then_bb: arm_bb,
+                            then_args: Vec::new(),
+                            else_bb: next_arm_bb.unwrap(),
+                            else_args: Vec::new(),
+                        });
+                        self.switch_to(arm_bb);
+                    }
+
+                    let saved_arm_vars = self.var_map.clone();
+                    if arm.patterns.len() == 1 {
+                        if let Pattern::Ident(bname, _) = &arm.patterns[0] {
+                            if bname != "_" {
+                                let slot = self.alloc_local_slot(bname, sv_ty);
+                                self.emit(MirInst::StoreLocal { name: slot, val: sv });
+                            }
+                        }
+                    }
+
+                    if let Some(guard_expr) = &arm.guard {
+                        let gres = self.lower_expr(guard_expr, None);
+                        if let Some(gv) = gres {
+                            let body_bb = self.new_block(format!("match_body_{}", arm_idx));
+                            self.set_term(MirTerminator::Branch {
+                                cond: gv,
+                                then_bb: body_bb,
+                                then_args: Vec::new(),
+                                else_bb: next_arm_bb.unwrap(),
+                                else_args: Vec::new(),
+                            });
+                            self.switch_to(body_bb);
+                        } else {
+                            // Guard unconditionally terminated (e.g. `return`/`break`/`continue`).
+                            self.var_map = saved_arm_vars;
+                            if let Some(nxt) = next_arm_bb {
+                                self.switch_to(nxt);
+                                continue;
+                            } else {
+                                exhaustive = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    let av = self.lower_expr(&arm.body, None);
+                    self.var_map = saved_arm_vars;
+                    if !self.cur_terminated {
+                        reaching_arms.push((self.cur_bb, av));
+                    }
+
+                    if let Some(nxt) = next_arm_bb {
+                        self.switch_to(nxt);
+                    } else {
+                        exhaustive = true;
+                        break;
+                    }
+                }
+
+                if !exhaustive {
+                    let u = self.fresh_val(MirType::Any);
+                    self.emit(MirInst::Unsupported {
+                        dst: u,
+                        reason: "non-exhaustive match fallthrough".into(),
+                    });
+                    reaching_arms.push((self.cur_bb, Some(u)));
+                }
+
+                if reaching_arms.is_empty() {
+                    self.cur_terminated = true;
+                    return None;
+                }
+
+                let mut res_ty = MirType::Any;
+                for (_, opt_v) in &reaching_arms {
+                    if let Some(v) = opt_v {
+                        res_ty = res_ty.unify(self.val_ty(*v));
+                    } else {
+                        res_ty = res_ty.unify(MirType::Unit);
+                    }
+                }
+
+                if res_ty == MirType::Unit {
+                    for (arm_end, _) in reaching_arms {
+                        self.blocks[arm_end].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: Vec::new(),
+                        };
+                    }
+                    self.switch_to(merge_bb);
+                    Some(self.emit_unit())
+                } else {
+                    let merge_param = self.add_block_param(merge_bb, res_ty);
+                    for (arm_end, opt_v) in reaching_arms {
+                        let arg = opt_v.unwrap_or_else(|| {
+                            self.switch_to(BlockId(arm_end as u32));
+                            self.emit_unit()
+                        });
+                        self.blocks[arm_end].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: vec![arg],
+                        };
+                    }
+                    self.switch_to(merge_bb);
+                    Some(merge_param)
+                }
             }
             ExprKind::Lambda { body, .. } => {
                 self.has_try_or_closure_or_loop_break = true;
@@ -1074,6 +1430,43 @@ impl<'a> FnLowerer<'a> {
     }
 }
 
+fn can_lower_scalar_match(sv_ty: MirType, arms: &[MatchArm]) -> bool {
+    if !matches!(sv_ty, MirType::Int | MirType::Bool) || arms.is_empty() {
+        return false;
+    }
+    for arm in arms {
+        if arm.patterns.is_empty() {
+            return false;
+        }
+        if arm.patterns.len() == 1 {
+            let ok = match (&arm.patterns[0], sv_ty) {
+                (Pattern::Wildcard(_), _) => true,
+                (Pattern::Ident(_, _), _) => true,
+                (Pattern::Int(_, _), MirType::Int) => true,
+                (Pattern::Bool(_, _), MirType::Bool) => true,
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        } else {
+            // Multi-patterns (`p1 | p2`) support only scalar literals and wildcards (no bindings).
+            for p in &arm.patterns {
+                let ok = match (p, sv_ty) {
+                    (Pattern::Wildcard(_), _) => true,
+                    (Pattern::Int(_, _), MirType::Int) => true,
+                    (Pattern::Bool(_, _), MirType::Bool) => true,
+                    _ => false,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn assign_op_name(op: AssignOp) -> &'static str {
     match op {
         AssignOp::Set => "Set",
@@ -1089,11 +1482,15 @@ fn assign_op_name(op: AssignOp) -> &'static str {
     }
 }
 
-/// Removes basic blocks unreachable from `bb0` and compacts remaining `BlockId`s.
-fn prune_unreachable_blocks(blocks: Vec<BasicBlock>) -> Vec<BasicBlock> {
+/// Removes basic blocks unreachable from `bb0`, compacts remaining `BlockId`s, and remaps
+/// `MirLoopInfo` block references accordingly (dropping unreachable loops).
+fn prune_unreachable_blocks(
+    blocks: Vec<BasicBlock>,
+    loops: Vec<MirLoopInfo>,
+) -> (Vec<BasicBlock>, Vec<MirLoopInfo>) {
     let n = blocks.len();
     if n == 0 {
-        return blocks;
+        return (blocks, Vec::new());
     }
     let mut reachable = vec![false; n];
     let mut q = VecDeque::new();
@@ -1140,7 +1537,38 @@ fn prune_unreachable_blocks(blocks: Vec<BasicBlock>) -> Vec<BasicBlock> {
         }
         out.push(bb);
     }
-    out
+    let mut out_loops = Vec::with_capacity(loops.len());
+    for lp in loops {
+        let Some(new_hdr) = remap.get(lp.hdr_bb.0 as usize).copied().flatten() else {
+            continue;
+        };
+        let new_body = lp
+            .body_bb
+            .and_then(|b| remap.get(b.0 as usize).copied().flatten());
+        let new_exit = lp
+            .exit_bb
+            .and_then(|b| remap.get(b.0 as usize).copied().flatten());
+        let mut new_blocks = BTreeSet::new();
+        for b in lp.loop_blocks {
+            if let Some(nb) = remap.get(b.0 as usize).copied().flatten() {
+                new_blocks.insert(nb);
+            }
+        }
+        out_loops.push(MirLoopInfo {
+            hdr_bb: new_hdr,
+            body_bb: new_body,
+            exit_bb: new_exit,
+            loop_blocks: new_blocks,
+            entry_var_map: lp.entry_var_map,
+            has_break: lp.has_break,
+            has_continue: lp.has_continue,
+            has_nested_loop: lp.has_nested_loop,
+            cond_has_side_effect_or_exit: lp.cond_has_side_effect_or_exit,
+            invariants: lp.invariants,
+            decreases: lp.decreases,
+        });
+    }
+    (out, out_loops)
 }
 
 /// Collects the **resolved lexical slot IDs** (via `var_map`, never raw source spellings) of all
@@ -1381,7 +1809,8 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
                 };
                 lowerer.set_term(MirTerminator::Return(ret_v));
             }
-            let pruned_blocks = prune_unreachable_blocks(lowerer.blocks);
+            let (pruned_blocks, pruned_loops) =
+                prune_unreachable_blocks(lowerer.blocks, lowerer.loops);
             let mut mf = MirFunction {
                 name: f.name.clone(),
                 params: f.params.iter().map(|p| (p.name.clone(), p.ty.display_name())).collect(),
@@ -1393,6 +1822,7 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
                 is_no_heap_alloc: f.attrs.iter().any(|a| a.name == "no_heap_alloc"),
                 is_checkfree: f.attrs.iter().any(|a| a.name == "checkfree"),
                 blocks: pruned_blocks,
+                loops: pruned_loops,
                 val_types: lowerer.val_types,
                 local_types: lowerer.local_types,
                 last_use_move_spans: BTreeSet::new(),
@@ -1899,6 +2329,7 @@ pub fn let_early_ret() Int {
                     term: MirTerminator::Return(Some(MirVal(3))),
                 },
             ],
+            loops: Vec::new(),
             val_types: BTreeMap::new(),
             local_types: BTreeMap::new(),
             last_use_move_spans: BTreeSet::new(),
@@ -1968,6 +2399,7 @@ pub fn let_early_ret() Int {
                     term: MirTerminator::Return(Some(MirVal(1))),
                 },
             ],
+            loops: Vec::new(),
             val_types: BTreeMap::new(),
             local_types: BTreeMap::new(),
             last_use_move_spans: BTreeSet::new(),
@@ -2010,28 +2442,22 @@ pub fn transform_node(n Node) Node {
     }
 
     #[test]
-    fn mir_unsupported_and_shadowed_match_arm_disable_last_use_move_and_fbip_reuse() {
-        // Paired test: adding a `match` arm that reads shadowed inner `x` (slot `x$0`) after
-        // `let y = x` MUST cancel ALL move/reuse hints (fail-closed on incomplete MIR + slot IDs),
-        // whereas the exact same shadowed block without `match` still gets `move.local $x$0`.
+    fn mir_unsupported_and_shadowed_match_arm_liveness_safety() {
+        // Paired test covering BOTH:
+        // 1. Lowered scalar `match`: `let y = b` MUST NOT be marked `move.local $b$0` because
+        //    backward liveness sees `LoadLocal($b$0)` in arm `0 => b.v + y.v`!
+        // 2. Non-scalar enum `match`: MUST emit `Unsupported` and clear ALL move/reuse hints.
         let src = r#"
 pub record Box {
     v Int
 }
 
-pub fn shadowed_int_with_match(a Int) Int {
-    let x = a
-    {
-        let x = a + 1
-        let y = x
-        match a {
-            0 => x
-            _ => y
-        }
-    }
+pub enum Tag {
+    A
+    B
 }
 
-pub fn shadowed_rc_with_match(flag Int) Int {
+pub fn shadowed_rc_with_scalar_match(flag Int) Int {
     let b = Box { v = 10 }
     {
         let b = Box { v = 20 }
@@ -2039,6 +2465,18 @@ pub fn shadowed_rc_with_match(flag Int) Int {
         match flag {
             0 => b.v + y.v
             _ => y.v
+        }
+    }
+}
+
+pub fn shadowed_rc_with_enum_match(t Tag) Int {
+    let b = Box { v = 10 }
+    {
+        let b = Box { v = 20 }
+        let y = b
+        match t {
+            A => b.v + y.v
+            B => y.v
         }
     }
 }
@@ -2054,32 +2492,132 @@ pub fn shadowed_without_match(a Int) Int {
 "#;
         let prog = tenon_syntax::parse(src).unwrap();
         let mir = lower_program_to_ssa_mir(&prog, &MirProofHints::default());
-        verify_mir_program(&mir).expect("MIR with match Unsupported must still pass static IR verifier");
+        verify_mir_program(&mir).expect("lowered MIR must pass static IR verifier");
         let txt = format_mir(&mir);
 
-        let f_int = mir.functions.iter().find(|f| f.name == "shadowed_int_with_match").unwrap();
-        assert!(has_unsupported_inst(f_int));
+        // 1. Lowered scalar match: no Unsupported, AND the `let y = b` load in bb0 is NOT a move!
+        let f_sc = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "shadowed_rc_with_scalar_match")
+            .unwrap();
+        assert!(!has_unsupported_inst(f_sc));
+        let bb0_moves_b0 = f_sc.blocks[0].insts.iter().any(|inst| {
+            matches!(
+                inst,
+                MirInst::LoadLocal {
+                    name,
+                    is_last_use_move: true,
+                    ..
+                } if name == "b$0"
+            )
+        });
         assert!(
-            f_int.last_use_move_spans.is_empty() && f_int.fbip_reuse_pairs.is_empty(),
-            "shadowed_int_with_match must NOT mark move/reuse when MIR contains Unsupported:\n{}",
+            !bb0_moves_b0,
+            "let y = b MUST NOT move b$0 when arm 0 reads b.v:\n{}",
             txt
         );
 
-        let f_rc = mir.functions.iter().find(|f| f.name == "shadowed_rc_with_match").unwrap();
-        assert!(has_unsupported_inst(f_rc));
+        // 2. Enum match: Unsupported + Fail-Closed empty move/reuse hints!
+        let f_enum = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "shadowed_rc_with_enum_match")
+            .unwrap();
+        assert!(has_unsupported_inst(f_enum));
         assert!(
-            f_rc.last_use_move_spans.is_empty() && f_rc.fbip_reuse_pairs.is_empty(),
-            "shadowed_rc_with_match must NOT mark move/reuse on RC object with match arm reading b$0:\n{}",
+            f_enum.last_use_move_spans.is_empty() && f_enum.fbip_reuse_pairs.is_empty(),
+            "shadowed_rc_with_enum_match must NOT mark move/reuse when MIR contains Unsupported:\n{}",
             txt
         );
 
-        // Positive control: identical shadowed binding WITHOUT Unsupported still marks `move.local $x$0`
-        let f_ok = mir.functions.iter().find(|f| f.name == "shadowed_without_match").unwrap();
+        // 3. Positive control: identical shadowed binding without match still moves `x$0`.
+        let f_ok = mir
+            .functions
+            .iter()
+            .find(|f| f.name == "shadowed_without_match")
+            .unwrap();
         assert!(!has_unsupported_inst(f_ok));
         assert!(
             !f_ok.last_use_move_spans.is_empty(),
             "shadowed_without_match should still get last-use move:\n{}",
             txt
         );
+    }
+
+    #[test]
+    fn mir_milestone2_scalar_match_and_while_break_continue_eval() {
+        let src = r#"
+pub fn match_lit_or_guard(x Int) Int {
+    match x {
+        1 | 2 => 10
+        n if n > 5 => n * 2
+        n if n == 5 => { return 55 }
+        n if { if n == 4 { return 44 }; false } => 888
+        7 => 999
+        _ => -1
+    }
+}
+
+pub fn match_bool_exhaustive(b Bool) Int {
+    match b {
+        true => 11
+        false => 22
+    }
+}
+
+pub fn match_non_exhaustive(x Int) Int {
+    match x {
+        1 => 10
+        2 => 20
+    }
+}
+
+pub fn while_sum_continue_break(n Int) Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        i = i + 1
+        if i == 3 { continue }
+        if i == 7 { break }
+        acc = acc + i
+    }
+    acc
+}
+"#;
+        let prog = tenon_syntax::parse(src).unwrap();
+        let mir = lower_program_to_mir(&prog);
+        verify_mir_program(&mir).expect("Milestone 2 MIR must pass static verifier");
+
+        // Scalar match with literals, `|`, `Ident` binding, guard fallthrough, guard early return
+        assert_eq!(eval_mir_fn(&mir, "match_lit_or_guard", &[MirValue::Int(1)]).unwrap(), MirValue::Int(10));
+        assert_eq!(eval_mir_fn(&mir, "match_lit_or_guard", &[MirValue::Int(2)]).unwrap(), MirValue::Int(10));
+        assert_eq!(eval_mir_fn(&mir, "match_lit_or_guard", &[MirValue::Int(7)]).unwrap(), MirValue::Int(14));
+        assert_eq!(eval_mir_fn(&mir, "match_lit_or_guard", &[MirValue::Int(5)]).unwrap(), MirValue::Int(55));
+        assert_eq!(eval_mir_fn(&mir, "match_lit_or_guard", &[MirValue::Int(4)]).unwrap(), MirValue::Int(44));
+        assert_eq!(eval_mir_fn(&mir, "match_lit_or_guard", &[MirValue::Int(3)]).unwrap(), MirValue::Int(-1));
+
+        // Exhaustive Bool match has NO Unsupported instruction
+        let f_bool = mir.functions.iter().find(|f| f.name == "match_bool_exhaustive").unwrap();
+        assert!(!has_unsupported_inst(f_bool));
+        assert_eq!(eval_mir_fn(&mir, "match_bool_exhaustive", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(11));
+        assert_eq!(eval_mir_fn(&mir, "match_bool_exhaustive", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(22));
+
+        // Non-exhaustive Int match evaluates matched arms and errors on fallthrough
+        let f_ne = mir.functions.iter().find(|f| f.name == "match_non_exhaustive").unwrap();
+        assert!(has_unsupported_inst(f_ne));
+        assert_eq!(eval_mir_fn(&mir, "match_non_exhaustive", &[MirValue::Int(1)]).unwrap(), MirValue::Int(10));
+        assert!(eval_mir_fn(&mir, "match_non_exhaustive", &[MirValue::Int(9)]).is_err());
+
+        // While with continue & break: i=1,2,(skip 3),4,5,6,(break 7) => 1+2+4+5+6 = 18
+        let f_wh = mir.functions.iter().find(|f| f.name == "while_sum_continue_break").unwrap();
+        assert_eq!(f_wh.loops.len(), 1);
+        assert!(f_wh.loops[0].has_break);
+        assert!(f_wh.loops[0].has_continue);
+        assert!(!f_wh.loops[0].has_nested_loop);
+        assert!(!f_wh.loops[0].cond_has_side_effect_or_exit);
+        assert_eq!(eval_mir_fn(&mir, "while_sum_continue_break", &[MirValue::Int(10)]).unwrap(), MirValue::Int(18));
+        assert_eq!(eval_mir_fn(&mir, "while_sum_continue_break", &[MirValue::Int(4)]).unwrap(), MirValue::Int(7));
+        assert_eq!(eval_mir_fn(&mir, "while_sum_continue_break", &[MirValue::Int(0)]).unwrap(), MirValue::Int(0));
     }
 }

@@ -1,23 +1,25 @@
-//! Parallel MIR-Based Control-Flow Verifier (Milestone 1).
+//! Parallel MIR-Based Control-Flow Verifier (Milestone 2).
 //!
 //! Consumes pure base MIR (`tenon_mir::lower_program_to_mir`) — with zero dependency on the
 //! legacy AST verifier — enforces a strict pre-lowering AST subset check, validates IR
 //! well-formedness via `verify_mir_fn`, and verifies function contracts (`requires`/`ensures`
-//! plus declaration-scoped parameter & return-type refinement aliases) over acyclic CFGs with
-//! MLIR-style block arguments, short-circuit `&&`/`||`/`=>`, local `var` mutations, compound
-//! assignments, and early `return`.
+//! plus declaration-scoped parameter & return-type refinement aliases) over CFGs with
+//! MLIR-style block arguments, `if/else`, scalar `match` (literals, `|`, single `Ident`
+//! bindings, and fallthrough `guard`s), short-circuit `&&`/`||`/`=>`, local `var` mutations,
+//! compound assignments, early `return`, and structured non-nested `while` loops (including
+//! `continue` and `break`) with explicit `decreases` termination measures and inductive
+//! `invariant`s.
 //!
-//! **Unified Integer Semantics (Body, `requires`, `ensures`, and Refinement Predicates)**:
-//! Every `Int` (`Int64`) value and every `Int` arithmetic expression across ALL FOUR positions
+//! **Unified Integer Semantics (Body, `requires`, `ensures`, `invariant`, `decreases`, and Refinement Predicates)**:
+//! Every `Int` (`Int64`) value and every `Int` arithmetic expression across ALL positions
 //! obeys identical 64-bit signed two's-complement semantics matching `eval_mir_fn`, Cranelift JIT,
 //! and LLVM AOT:
-//! - All `Int` parameters and literals are constrained to `[i64::MIN, i64::MAX]`.
+//! - All `Int` parameters, havoc'd loop-modified `Int` locals, and literals are constrained to
+//!   `[i64::MIN, i64::MAX]`.
 //! - `Add`, `Sub`, and unary `Neg` use exact 64-bit two's-complement wrapping in linear integer
-//!   arithmetic (QF_LIA), so `x + 1` means the exact same wrapping operation in body, `requires`,
-//!   `ensures`, and alias predicates.
-//! - `Mul` must be proved overflow-free (`[i64::MIN, i64::MAX]`) under its exact guard condition
-//!   (in BOTH body and contract expressions); if overflow is reachable or the solver returns
-//!   `unknown`, verification fails closed (`Unknown`).
+//!   arithmetic (QF_LIA), so `x + 1` means the exact same wrapping operation everywhere.
+//! - `Mul` must be proved overflow-free (`[i64::MIN, i64::MAX]`) under its exact guard condition;
+//!   if overflow is reachable or the solver returns `unknown`, verification fails closed (`Unknown`).
 //! - `Div` and `Mod` must prove BOTH `rhs != 0` AND `!(lhs == i64::MIN && rhs == -1)` under
 //!   their guard condition.
 //!
@@ -25,11 +27,15 @@
 //! - Type-alias refinement predicates (`type A = Int where P(self)`) are resolved strictly at
 //!   their declaration site (binding only `self` and top-level `Item::Const` declarations) and
 //!   can NEVER be captured by a function parameter that happens to share a constant's name.
+//! - Loop `invariant` and `decreases` clauses are resolved through the loop header's exact
+//!   `entry_var_map` (`source name -> LocalSlot`), never by raw source spelling.
+//! - Loop base-case invariants are verified BEFORE assuming `entry_rc => inv(iter_locals)`,
+//!   guaranteeing conservative extension and preventing vacuous proofs from `invariant false`.
 //!
 //! Outcomes are strictly Fail-Closed:
-//! - `Proved`: all safety obligations and contract clauses proved `unsat` by Z3.
-//! - `Refuted`: Z3 found a concrete counterexample violating a contract or division safety check.
-//! - `Unsupported(reason)`: function uses constructs outside Milestone 1's exact subset.
+//! - `Proved`: all safety obligations, loop induction/termination checks, and contract clauses proved `unsat` by Z3.
+//! - `Refuted`: Z3 found a concrete counterexample violating a contract, loop obligation, or division safety check.
+//! - `Unsupported(reason)`: function uses constructs outside Milestone 2's exact subset.
 //! - `Unknown(reason)`: Z3 returned `unknown` / timeout / overflow-unguarded `Mul`.
 //! - `IrInvalid(errors)`: static MIR IR Verifier rejected the CFG.
 
@@ -167,35 +173,36 @@ fn has_return_refinement(
 }
 
 /// Pre-lowering AST guard ensuring no semantic information can be lost during MIR lowering.
-fn check_ast_milestone1_subset(
+fn check_ast_milestone2_subset(
     fdecl: &FnDecl,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
 ) -> Result<(), String> {
     if !fdecl.type_params.is_empty() {
         return Err(format!(
-            "generic function `{}` not supported in Milestone-1 MIR verifier",
+            "generic function `{}` not supported in Milestone-2 MIR verifier",
             fdecl.name
         ));
     }
     for p in &fdecl.params {
         if p.is_inout {
             return Err(format!(
-                "`inout` parameter `{}` not supported in Milestone-1 MIR verifier",
+                "`inout` parameter `{}` not supported in Milestone-2 MIR verifier",
                 p.name
             ));
         }
         let _ = resolve_milestone1_scalar_type(&p.ty, type_aliases)?;
     }
     let Some(ret_ty) = &fdecl.ret_ty else {
-        return Err("unit-returning function not supported in Milestone-1 MIR verifier".into());
+        return Err("unit-returning function not supported in Milestone-2 MIR verifier".into());
     };
     let _ = resolve_milestone1_scalar_type(ret_ty, type_aliases)?;
-    check_block_milestone1_subset(&fdecl.body, type_aliases)
+    check_block_milestone2_subset(&fdecl.body, type_aliases, false)
 }
 
-fn check_block_milestone1_subset(
+fn check_block_milestone2_subset(
     blk: &Block,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    in_loop: bool,
 ) -> Result<(), String> {
     for st in &blk.stmts {
         match st {
@@ -204,65 +211,86 @@ fn check_block_milestone1_subset(
                     let resolved = resolve_milestone1_scalar_type(t, type_aliases)?;
                     if !resolved.predicates.is_empty() {
                         return Err(format!(
-                            "refined local type annotation `{}` not yet checked in Milestone-1 MIR verifier",
+                            "refined local type annotation `{}` not yet checked in Milestone-2 MIR verifier",
                             t.display_name()
                         ));
                     }
                 }
-                check_expr_milestone1_subset(value, type_aliases)?;
+                check_expr_milestone2_subset(value, type_aliases, in_loop)?;
             }
             Stmt::Assign { target, op, value, .. } => {
                 if !matches!(&target.kind, ExprKind::Ident(_)) {
-                    return Err("non-local assignment target not supported in Milestone-1 MIR verifier".into());
+                    return Err("non-local assignment target not supported in Milestone-2 MIR verifier".into());
                 }
                 if !matches!(
                     op,
                     AssignOp::Set | AssignOp::AddSet | AssignOp::SubSet | AssignOp::MulSet | AssignOp::DivSet
                 ) {
                     return Err(format!(
-                        "assignment op `{:?}` not supported in Milestone-1 MIR verifier",
+                        "assignment op `{:?}` not supported in Milestone-2 MIR verifier",
                         op
                     ));
                 }
-                check_expr_milestone1_subset(value, type_aliases)?;
+                check_expr_milestone2_subset(value, type_aliases, in_loop)?;
             }
             Stmt::Return { value, .. } => {
                 let Some(v) = value else {
-                    return Err("bare `return` without value not supported in Milestone-1 MIR verifier".into());
+                    return Err("bare `return` without value not supported in Milestone-2 MIR verifier".into());
                 };
-                check_expr_milestone1_subset(v, type_aliases)?;
+                check_expr_milestone2_subset(v, type_aliases, in_loop)?;
             }
             Stmt::Expr { expr, .. } => {
-                check_expr_milestone1_subset(expr, type_aliases)?;
+                check_expr_milestone2_subset(expr, type_aliases, in_loop)?;
+            }
+            Stmt::While { cond, decreases, body, .. } => {
+                if in_loop {
+                    return Err("nested `while` loop not supported in Milestone-2 MIR verifier".into());
+                }
+                if decreases.is_none() {
+                    return Err("`while` loop without explicit `decreases` clause not supported in Milestone-2 MIR verifier".into());
+                }
+                check_expr_milestone2_subset(cond, type_aliases, false)?;
+                check_block_milestone2_subset(body, type_aliases, true)?;
+            }
+            Stmt::Continue { .. } => {
+                if !in_loop {
+                    return Err("`continue` outside loop not supported in Milestone-2 MIR verifier".into());
+                }
+            }
+            Stmt::Break { .. } => {
+                if !in_loop {
+                    return Err("`break` outside loop not supported in Milestone-2 MIR verifier".into());
+                }
             }
             other => {
                 return Err(format!(
-                    "statement `{:?}` not supported in Milestone-1 MIR verifier",
+                    "statement `{:?}` not supported in Milestone-2 MIR verifier",
                     std::mem::discriminant(other)
                 ));
             }
         }
     }
     if let Some(t) = &blk.tail {
-        check_expr_milestone1_subset(t, type_aliases)?;
+        check_expr_milestone2_subset(t, type_aliases, in_loop)?;
     }
     Ok(())
 }
 
-fn check_expr_milestone1_subset(
+fn check_expr_milestone2_subset(
     expr: &Expr,
     type_aliases: &BTreeMap<String, &TypeAliasDecl>,
+    in_loop: bool,
 ) -> Result<(), String> {
     match &expr.kind {
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => Ok(()),
         ExprKind::Unary { op, expr: inner } => {
             if !matches!(op, UnOp::Neg | UnOp::Not) {
                 return Err(format!(
-                    "unary op `{:?}` not supported in Milestone-1 MIR verifier",
+                    "unary op `{:?}` not supported in Milestone-2 MIR verifier",
                     op
                 ));
             }
-            check_expr_milestone1_subset(inner, type_aliases)
+            check_expr_milestone2_subset(inner, type_aliases, in_loop)
         }
         ExprKind::Binary { op, left, right } => {
             if !matches!(
@@ -283,36 +311,66 @@ fn check_expr_milestone1_subset(
                     | BinOp::Implies
             ) {
                 return Err(format!(
-                    "binary op `{:?}` not supported in Milestone-1 MIR verifier",
+                    "binary op `{:?}` not supported in Milestone-2 MIR verifier",
                     op
                 ));
             }
-            check_expr_milestone1_subset(left, type_aliases)?;
-            check_expr_milestone1_subset(right, type_aliases)
+            check_expr_milestone2_subset(left, type_aliases, in_loop)?;
+            check_expr_milestone2_subset(right, type_aliases, in_loop)
         }
         ExprKind::If { cond, then_block, else_branch } => {
-            check_expr_milestone1_subset(cond, type_aliases)?;
-            check_block_milestone1_subset(then_block, type_aliases)?;
+            check_expr_milestone2_subset(cond, type_aliases, in_loop)?;
+            check_block_milestone2_subset(then_block, type_aliases, in_loop)?;
             if let Some(eb) = else_branch {
-                check_expr_milestone1_subset(eb, type_aliases)?;
+                check_expr_milestone2_subset(eb, type_aliases, in_loop)?;
             }
             Ok(())
         }
-        ExprKind::Block(b) => check_block_milestone1_subset(b, type_aliases),
-        ExprKind::Match { .. } => {
-            Err("`match` expression not supported in Milestone-1 MIR verifier".into())
+        ExprKind::Block(b) => check_block_milestone2_subset(b, type_aliases, in_loop),
+        ExprKind::Match { scrutinee, arms } => {
+            if arms.is_empty() {
+                return Err("empty `match` expression not supported in Milestone-2 MIR verifier".into());
+            }
+            check_expr_milestone2_subset(scrutinee, type_aliases, in_loop)?;
+            for arm in arms {
+                if arm.patterns.is_empty() {
+                    return Err("empty `match` arm pattern list not supported in Milestone-2 MIR verifier".into());
+                }
+                if arm.patterns.len() == 1 {
+                    if !matches!(
+                        &arm.patterns[0],
+                        Pattern::Wildcard(_)
+                            | Pattern::Int(_, _)
+                            | Pattern::Bool(_, _)
+                            | Pattern::Ident(_, _)
+                    ) {
+                        return Err("non-scalar `match` pattern not supported in Milestone-2 MIR verifier".into());
+                    }
+                } else {
+                    for p in &arm.patterns {
+                        if !matches!(p, Pattern::Wildcard(_) | Pattern::Int(_, _) | Pattern::Bool(_, _)) {
+                            return Err("multi-pattern with binding or non-scalar pattern not supported in Milestone-2 MIR verifier".into());
+                        }
+                    }
+                }
+                if let Some(g) = &arm.guard {
+                    check_expr_milestone2_subset(g, type_aliases, in_loop)?;
+                }
+                check_expr_milestone2_subset(&arm.body, type_aliases, in_loop)?;
+            }
+            Ok(())
         }
         ExprKind::Cast { ty, .. } | ExprKind::TryCast { ty, .. } => Err(format!(
-            "cast to `{}` not supported in Milestone-1 MIR verifier",
+            "cast to `{}` not supported in Milestone-2 MIR verifier",
             ty.display_name()
         )),
         ExprKind::Call { .. } => {
-            Err("function call not supported in Milestone-1 MIR verifier".into())
+            Err("function call not supported in Milestone-2 MIR verifier".into())
         }
         ExprKind::Float(_) => {
-            Err("floating-point expression not supported in Milestone-1 MIR verifier".into())
+            Err("floating-point expression not supported in Milestone-2 MIR verifier".into())
         }
-        _ => Err("expression outside Milestone-1 Int/Bool control-flow subset".into()),
+        _ => Err("expression outside Milestone-2 Int/Bool control-flow subset".into()),
     }
 }
 
@@ -364,8 +422,52 @@ fn mir_ty_to_smt_sort(ty: MirType) -> Result<(&'static str, SmtSort), String> {
     }
 }
 
-/// Computes topological order of reachable blocks; returns `Err` if CFG has a cycle (loop).
-fn topological_order(mf: &MirFunction) -> Result<Vec<usize>, String> {
+fn is_declared_loop_backedge(
+    mf: &MirFunction,
+    loop_by_hdr: &BTreeMap<usize, usize>,
+    from_bb: usize,
+    to_bb: usize,
+) -> Option<usize> {
+    let &loop_idx = loop_by_hdr.get(&to_bb)?;
+    if mf.loops[loop_idx]
+        .loop_blocks
+        .contains(&BlockId(from_bb as u32))
+    {
+        Some(loop_idx)
+    } else {
+        None
+    }
+}
+
+/// Validates structured `while` loop metadata and computes a topological order of blocks after
+/// removing declared loop backedges (`u ∈ loop_blocks -> loop.hdr_bb`). Rejects nested loops,
+/// side-effecting loop conditions, missing `decreases`, and any unstructured CFG cycle.
+fn topological_order_without_backedges(
+    mf: &MirFunction,
+) -> Result<(Vec<usize>, BTreeMap<usize, usize>), String> {
+    let mut loop_by_hdr: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut all_loop_blocks: BTreeSet<BlockId> = BTreeSet::new();
+    for (li, lp) in mf.loops.iter().enumerate() {
+        if lp.has_nested_loop {
+            return Err("nested `while` loop not supported in Milestone-2 MIR verifier".into());
+        }
+        if lp.cond_has_side_effect_or_exit {
+            return Err("`while` condition with side effects or early exit not supported in Milestone-2 MIR verifier".into());
+        }
+        if lp.decreases.is_none() {
+            return Err("`while` loop without explicit `decreases` clause not supported in Milestone-2 MIR verifier".into());
+        }
+        let hdr_idx = lp.hdr_bb.0 as usize;
+        if loop_by_hdr.insert(hdr_idx, li).is_some() {
+            return Err("duplicate loop header block in MIR".into());
+        }
+        for &b in &lp.loop_blocks {
+            if !all_loop_blocks.insert(b) {
+                return Err("overlapping loop blocks not supported in Milestone-2 MIR verifier".into());
+            }
+        }
+    }
+
     let n = mf.blocks.len();
     let mut indeg = vec![0usize; n];
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -373,6 +475,9 @@ fn topological_order(mf: &MirFunction) -> Result<Vec<usize>, String> {
         for (target, _) in terminator_edges(&bb.term) {
             let ti = target.0 as usize;
             if ti < n {
+                if is_declared_loop_backedge(mf, &loop_by_hdr, bi, ti).is_some() {
+                    continue;
+                }
                 adj[bi].push(ti);
                 indeg[ti] += 1;
             }
@@ -395,9 +500,9 @@ fn topological_order(mf: &MirFunction) -> Result<Vec<usize>, String> {
         }
     }
     if order.len() != n {
-        return Err("cyclic CFG (loops) not yet supported in Milestone-1 MIR verifier".into());
+        return Err("unstructured cyclic CFG not supported in Milestone-2 MIR verifier".into());
     }
-    Ok(order)
+    Ok((order, loop_by_hdr))
 }
 
 fn encode_wrap64_add(lv: &str, rv: &str) -> String {
@@ -449,7 +554,9 @@ fn assert_under_cond(rc: &str, formula: &str) -> String {
 }
 
 /// Lexical scope for contract/predicate encoding.
-/// `AliasDecl` NEVER sees function parameters, preventing capture of global constants in type aliases!
+/// - `AliasDecl` NEVER sees function parameters, preventing capture of global constants in type aliases.
+/// - `FnContract` resolves `requires`/`ensures` and inline parameter predicates against entry parameters.
+/// - `LoopSpec` resolves `invariant`/`decreases` strictly by lexical `LocalSlot` identity via `entry_var_map`.
 #[derive(Clone, Copy)]
 enum ContractScope<'a> {
     AliasDecl {
@@ -461,6 +568,11 @@ enum ContractScope<'a> {
         global_consts: &'a BTreeMap<String, &'a ConstDecl>,
         allow_result: bool,
         self_sym: Option<&'a str>,
+    },
+    LoopSpec {
+        entry_var_map: &'a BTreeMap<String, String>,
+        locals: &'a BTreeMap<String, String>,
+        global_consts: &'a BTreeMap<String, &'a ConstDecl>,
     },
 }
 
@@ -551,6 +663,28 @@ fn encode_contract_expr(
                 }
                 Err(format!(
                     "contract references unsupported/unknown identifier `{}`",
+                    s
+                ))
+            }
+            ContractScope::LoopSpec {
+                entry_var_map,
+                locals,
+                global_consts,
+            } => {
+                if let Some(slot) = entry_var_map.get(s) {
+                    if let Some(sym) = locals.get(slot) {
+                        return Ok(sym.clone());
+                    }
+                    return Err(format!(
+                        "loop specification references local `{}` (slot `{}`) with uninitialized/unsupported value",
+                        s, slot
+                    ));
+                }
+                if let Some(cdecl) = global_consts.get(s).copied() {
+                    return encode_const_decl(cdecl, global_consts, type_aliases, guard_cond, acc);
+                }
+                Err(format!(
+                    "loop specification references unknown/out-of-scope identifier `{}`",
                     s
                 ))
             }
@@ -659,6 +793,120 @@ fn build_ite_chain(edges: &[(&str, &str)]) -> String {
     acc
 }
 
+struct LoopIterState {
+    dec_pre_smt: String,
+    dec_pre_acc: ContractEncodeAcc,
+}
+
+struct LoopBackedge {
+    loop_idx: usize,
+    back_rc: String,
+    post_locals: BTreeMap<String, String>,
+}
+
+fn build_smt_prefix(decls: &[String], assertions: &[String], ret_smt_ty: Option<&str>) -> String {
+    let mut s = String::from(
+        "(set-logic ALL)\n(set-option :rlimit 500000)\n(set-option :smt.random_seed 42)\n",
+    );
+    for d in decls {
+        s.push_str(d);
+        s.push('\n');
+    }
+    if let Some(rty) = ret_smt_ty {
+        s.push_str(&format!("(declare-const __mir_result {})\n", rty));
+    }
+    for a in assertions {
+        s.push_str(a);
+        s.push('\n');
+    }
+    s
+}
+
+fn clean_mir_model(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        if let Some(pname) = k.strip_prefix("__mir_param_") {
+            out.insert(pname.to_string(), v);
+        } else if k == "__mir_result" {
+            out.insert("result".to_string(), v);
+        } else if let Some(lvar) = k.strip_prefix("__mir_loop_") {
+            out.insert(format!("loop_{}", lvar), v);
+        }
+    }
+    out
+}
+
+fn discharge_div_checks(
+    prefix: &str,
+    checks: &[(String, String, String)],
+    extra_guard: Option<&str>,
+    ctx_label: &str,
+    vars: &BTreeMap<String, SmtSort>,
+) -> Option<MirVerifyOutcome> {
+    for (gc, lhs, denom) in checks {
+        let cond = match extra_guard {
+            Some(eg) => conjoin_cond(eg, gc),
+            None => gc.clone(),
+        };
+        let mut script = prefix.to_string();
+        if cond != "true" {
+            script.push_str(&format!("(assert {})\n", cond));
+        }
+        script.push_str(&format!(
+            "(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
+            denom, lhs, I64_MIN_SMT, denom
+        ));
+        match solve_mir_smt(&script, vars, true) {
+            SmtOutcome::Proved => {}
+            SmtOutcome::Counterexample(m) => {
+                return Some(MirVerifyOutcome::Refuted {
+                    clause: format!(
+                        "division safety in {} ({} != 0 && !({} == i64::MIN && {} == -1))",
+                        ctx_label, denom, lhs, denom
+                    ),
+                    counterexample: clean_mir_model(m),
+                });
+            }
+            SmtOutcome::Unknown(msg) => return Some(MirVerifyOutcome::Unknown(msg)),
+        }
+    }
+    None
+}
+
+fn discharge_mul_checks(
+    prefix: &str,
+    checks: &[(String, String, String)],
+    extra_guard: Option<&str>,
+    ctx_label: &str,
+    vars: &BTreeMap<String, SmtSort>,
+) -> Option<MirVerifyOutcome> {
+    for (gc, lv, rv) in checks {
+        let cond = match extra_guard {
+            Some(eg) => conjoin_cond(eg, gc),
+            None => gc.clone(),
+        };
+        let mut script = prefix.to_string();
+        if cond != "true" {
+            script.push_str(&format!("(assert {})\n", cond));
+        }
+        script.push_str(&format!(
+            "(assert (or (< (* {} {}) {}) (> (* {} {}) {})))\n(check-sat)\n",
+            lv, rv, I64_MIN_SMT, lv, rv, I64_MAX_SMT
+        ));
+        match solve_mir_smt(&script, vars, true) {
+            SmtOutcome::Proved => {}
+            SmtOutcome::Counterexample(_) => {
+                return Some(MirVerifyOutcome::Unknown(format!(
+                    "signed 64-bit multiplication may overflow in {} (Fail-Closed)",
+                    ctx_label
+                )));
+            }
+            SmtOutcome::Unknown(msg) => return Some(MirVerifyOutcome::Unknown(msg)),
+        }
+    }
+    None
+}
+
 fn verify_single_fn_via_mir(
     fdecl: &FnDecl,
     mf: &MirFunction,
@@ -666,7 +914,7 @@ fn verify_single_fn_via_mir(
     global_consts: &BTreeMap<String, &ConstDecl>,
 ) -> MirVerifyOutcome {
     // 0. Pre-lowering AST subset check (Fail-Closed BEFORE any semantic detail can be lost!).
-    if let Err(reason) = check_ast_milestone1_subset(fdecl, type_aliases) {
+    if let Err(reason) = check_ast_milestone2_subset(fdecl, type_aliases) {
         return MirVerifyOutcome::Unsupported(reason);
     }
 
@@ -685,7 +933,7 @@ fn verify_single_fn_via_mir(
     };
     let (ret_smt_ty, ret_sort) = (resolved_ret.smt_ty, resolved_ret.sort);
 
-    let topo = match topological_order(mf) {
+    let (topo, loop_by_hdr) = match topological_order_without_backedges(mf) {
         Ok(o) => o,
         Err(e) => return MirVerifyOutcome::Unsupported(e),
     };
@@ -780,14 +1028,16 @@ fn verify_single_fn_via_mir(
         has_nonlinear = true;
     }
 
-    // 4. Symbolic execution in topological order across basic blocks with block arguments.
+    // 4. Symbolic execution in DAG topological order (with declared `while` backedges split).
     let n = mf.blocks.len();
     let mut incoming: Vec<Vec<IncomingEdge>> = (0..n).map(|_| Vec::new()).collect();
     let mut val_smt: BTreeMap<MirVal, String> = BTreeMap::new();
     let mut val_sort_map: BTreeMap<MirVal, (&'static str, SmtSort)> = BTreeMap::new();
     let mut return_sites: Vec<(String, Option<String>)> = Vec::new();
-    let mut div_checks: Vec<(String, String, String)> = Vec::new();
+    let mut div_checks: Vec<(String, String, String)> = entry_acc.div_checks;
     let mut mul_overflow_checks: Vec<(String, String, String)> = entry_acc.mul_overflow_checks;
+    let mut loop_states: Vec<Option<LoopIterState>> = (0..mf.loops.len()).map(|_| None).collect();
+    let mut loop_backedges: Vec<LoopBackedge> = Vec::new();
     let mut merge_sym_counter = 0usize;
 
     for &bi in &topo {
@@ -864,6 +1114,192 @@ fn verify_single_fn_via_mir(
             (rc_sym, merged_locals)
         };
 
+        // 4a. Inductive loop header entry:
+        //     1. Verify base-case invariants BEFORE assuming `entry_rc => inv(iter_locals)`
+        //        (conservative extension guarantee: `invariant false` can NEVER prove itself!).
+        //     2. Havoc all modified outer lexical slots to fresh bounded `[i64::MIN, i64::MAX]` / `Bool` symbols.
+        //     3. Assume `entry_rc => inv(iter_locals)` and pre-encode `decreases(iter_locals)`.
+        if let Some(&loop_idx) = loop_by_hdr.get(&bi) {
+            let lp = &mf.loops[loop_idx];
+            let entry_locals = cur_locals;
+            let pre_loop_prefix = build_smt_prefix(&decls, &assertions, None);
+
+            // Step A: Base-case invariant proof under ONLY assertions accumulated BEFORE this loop!
+            for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+                let mut inv_acc = ContractEncodeAcc::default();
+                let scope = ContractScope::LoopSpec {
+                    entry_var_map: &lp.entry_var_map,
+                    locals: &entry_locals,
+                    global_consts,
+                };
+                let inv_smt = match encode_contract_expr(
+                    inv_expr,
+                    scope,
+                    type_aliases,
+                    &reach_cond,
+                    &mut inv_acc,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return MirVerifyOutcome::Unsupported(e),
+                };
+                let label = format!(
+                    "loop invariant #{} base case (span {}..{})",
+                    inv_idx + 1,
+                    inv_expr.span.start,
+                    inv_expr.span.end
+                );
+                if let Some(fail) = discharge_div_checks(
+                    &pre_loop_prefix,
+                    &inv_acc.div_checks,
+                    None,
+                    &label,
+                    &model_vars,
+                ) {
+                    return fail;
+                }
+                if let Some(fail) = discharge_mul_checks(
+                    &pre_loop_prefix,
+                    &inv_acc.mul_overflow_checks,
+                    None,
+                    &label,
+                    &model_vars,
+                ) {
+                    return fail;
+                }
+                let mut bscript = pre_loop_prefix.clone();
+                if reach_cond != "true" {
+                    bscript.push_str(&format!("(assert {})\n", reach_cond));
+                }
+                bscript.push_str(&format!("(assert (not {}))\n(check-sat)\n", inv_smt));
+                match solve_mir_smt(&bscript, &model_vars, has_nonlinear || inv_acc.has_nonlinear) {
+                    SmtOutcome::Proved => {}
+                    SmtOutcome::Counterexample(m) => {
+                        return MirVerifyOutcome::Refuted {
+                            clause: label,
+                            counterexample: clean_mir_model(m),
+                        };
+                    }
+                    SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+                }
+            }
+
+            // Step B: Havoc every lexical slot written by `StoreLocal` anywhere inside `loop_blocks`.
+            let mut modified_slots: BTreeSet<String> = BTreeSet::new();
+            for &lb in &lp.loop_blocks {
+                if let Some(lbb) = mf.blocks.get(lb.0 as usize) {
+                    for inst in &lbb.insts {
+                        if let MirInst::StoreLocal { name, .. } = inst {
+                            if entry_locals.contains_key(name) {
+                                modified_slots.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut iter_locals = entry_locals;
+            for slot in &modified_slots {
+                let Some(&(smt_ty, sort)) = local_sorts.get(slot) else {
+                    return MirVerifyOutcome::Unsupported(format!(
+                        "loop-modified local slot `{}` has unsupported MIR type",
+                        slot
+                    ));
+                };
+                let isym = format!("__mir_loop_{}_{}", loop_idx, smt_ident(slot));
+                decls.push(format!("(declare-const {} {})", isym, smt_ty));
+                if sort == SmtSort::Int {
+                    assertions.push(format!(
+                        "(assert (and (>= {} {}) (<= {} {})))",
+                        isym, I64_MIN_SMT, isym, I64_MAX_SMT
+                    ));
+                }
+                model_vars.insert(isym.clone(), sort);
+                iter_locals.insert(slot.clone(), isym);
+            }
+
+            // Step C: Assume `entry_rc => inv(iter_locals)` sequentially (checking arithmetic safety
+            //         inside each invariant clause before asserting it!).
+            for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+                let mut inv_iter_acc = ContractEncodeAcc::default();
+                let scope = ContractScope::LoopSpec {
+                    entry_var_map: &lp.entry_var_map,
+                    locals: &iter_locals,
+                    global_consts,
+                };
+                let inv_iter_smt = match encode_contract_expr(
+                    inv_expr,
+                    scope,
+                    type_aliases,
+                    &reach_cond,
+                    &mut inv_iter_acc,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => return MirVerifyOutcome::Unsupported(e),
+                };
+                if inv_iter_acc.has_nonlinear {
+                    has_nonlinear = true;
+                }
+                let label = format!(
+                    "loop invariant #{} assumption (span {}..{})",
+                    inv_idx + 1,
+                    inv_expr.span.start,
+                    inv_expr.span.end
+                );
+                if !inv_iter_acc.div_checks.is_empty() || !inv_iter_acc.mul_overflow_checks.is_empty() {
+                    let cur_prefix = build_smt_prefix(&decls, &assertions, None);
+                    if let Some(fail) = discharge_div_checks(
+                        &cur_prefix,
+                        &inv_iter_acc.div_checks,
+                        None,
+                        &label,
+                        &model_vars,
+                    ) {
+                        return fail;
+                    }
+                    if let Some(fail) = discharge_mul_checks(
+                        &cur_prefix,
+                        &inv_iter_acc.mul_overflow_checks,
+                        None,
+                        &label,
+                        &model_vars,
+                    ) {
+                        return fail;
+                    }
+                }
+                assertions.push(assert_under_cond(&reach_cond, &inv_iter_smt));
+            }
+
+            // Step D: Pre-encode `decreases(iter_locals)` for termination checks on backedges.
+            let Some(dec_expr) = &lp.decreases else {
+                return MirVerifyOutcome::Unsupported(
+                    "`while` loop without explicit `decreases` clause".into(),
+                );
+            };
+            let mut dec_pre_acc = ContractEncodeAcc::default();
+            let scope = ContractScope::LoopSpec {
+                entry_var_map: &lp.entry_var_map,
+                locals: &iter_locals,
+                global_consts,
+            };
+            let dec_pre_smt = match encode_contract_expr(
+                dec_expr,
+                scope,
+                type_aliases,
+                "true",
+                &mut dec_pre_acc,
+            ) {
+                Ok(s) => s,
+                Err(e) => return MirVerifyOutcome::Unsupported(e),
+            };
+            if dec_pre_acc.has_nonlinear {
+                has_nonlinear = true;
+            }
+            loop_states[loop_idx] = Some(LoopIterState {
+                dec_pre_smt,
+                dec_pre_acc,
+            });
+            cur_locals = iter_locals;
+        }
+
         for inst in &bb.insts {
             match inst {
                 MirInst::ConstInt { dst, val } => {
@@ -922,7 +1358,7 @@ fn verify_single_fn_via_mir(
                         "Not" => format!("(not {})", ov),
                         other => {
                             return MirVerifyOutcome::Unsupported(format!(
-                                "unary op `{}` not supported in Milestone-1 MIR verifier",
+                                "unary op `{}` not supported in Milestone-2 MIR verifier",
                                 other
                             ));
                         }
@@ -970,7 +1406,7 @@ fn verify_single_fn_via_mir(
                         "Implies" => format!("(=> {} {})", lv, rv),
                         other => {
                             return MirVerifyOutcome::Unsupported(format!(
-                                "binary op `{}` not supported in Milestone-1 MIR verifier",
+                                "binary op `{}` not supported in Milestone-2 MIR verifier",
                                 other
                             ));
                         }
@@ -983,7 +1419,7 @@ fn verify_single_fn_via_mir(
                 }
                 other => {
                     return MirVerifyOutcome::Unsupported(format!(
-                        "MIR instruction `{:?}` not yet supported in Milestone-1 MIR verifier",
+                        "MIR instruction `{:?}` not yet supported in Milestone-2 MIR verifier",
                         other
                     ));
                 }
@@ -1002,11 +1438,20 @@ fn verify_single_fn_via_mir(
                     };
                     eargs.push(s);
                 }
-                incoming[target.0 as usize].push(IncomingEdge {
-                    edge_cond: reach_cond,
-                    args: eargs,
-                    locals: cur_locals,
-                });
+                let ti = target.0 as usize;
+                if let Some(loop_idx) = is_declared_loop_backedge(mf, &loop_by_hdr, bi, ti) {
+                    loop_backedges.push(LoopBackedge {
+                        loop_idx,
+                        back_rc: reach_cond,
+                        post_locals: cur_locals,
+                    });
+                } else {
+                    incoming[ti].push(IncomingEdge {
+                        edge_cond: reach_cond,
+                        args: eargs,
+                        locals: cur_locals,
+                    });
+                }
             }
             MirTerminator::Branch {
                 cond,
@@ -1034,16 +1479,34 @@ fn verify_single_fn_via_mir(
                 }
                 let then_cond = conjoin_cond(&reach_cond, &cs);
                 let else_cond = conjoin_cond(&reach_cond, &format!("(not {})", cs));
-                incoming[then_bb.0 as usize].push(IncomingEdge {
-                    edge_cond: then_cond,
-                    args: targs,
-                    locals: cur_locals.clone(),
-                });
-                incoming[else_bb.0 as usize].push(IncomingEdge {
-                    edge_cond: else_cond,
-                    args: eargs,
-                    locals: cur_locals,
-                });
+                let tti = then_bb.0 as usize;
+                let eti = else_bb.0 as usize;
+                if let Some(loop_idx) = is_declared_loop_backedge(mf, &loop_by_hdr, bi, tti) {
+                    loop_backedges.push(LoopBackedge {
+                        loop_idx,
+                        back_rc: then_cond,
+                        post_locals: cur_locals.clone(),
+                    });
+                } else {
+                    incoming[tti].push(IncomingEdge {
+                        edge_cond: then_cond,
+                        args: targs,
+                        locals: cur_locals.clone(),
+                    });
+                }
+                if let Some(loop_idx) = is_declared_loop_backedge(mf, &loop_by_hdr, bi, eti) {
+                    loop_backedges.push(LoopBackedge {
+                        loop_idx,
+                        back_rc: else_cond,
+                        post_locals: cur_locals,
+                    });
+                } else {
+                    incoming[eti].push(IncomingEdge {
+                        edge_cond: else_cond,
+                        args: eargs,
+                        locals: cur_locals,
+                    });
+                }
             }
             MirTerminator::Return(rv_opt) => {
                 let rv_s = match rv_opt {
@@ -1066,70 +1529,181 @@ fn verify_single_fn_via_mir(
 
     // 5. Discharge division safety (`rhs != 0 && !(lhs == i64::MIN && rhs == -1)`) and
     //    64-bit signed multiplication no-overflow obligations BEFORE trusting arithmetic results.
-    let base_prefix = {
-        let mut s = String::from("(set-logic ALL)\n(set-option :rlimit 500000)\n(set-option :smt.random_seed 42)\n");
-        for d in &decls {
-            s.push_str(d);
-            s.push('\n');
-        }
-        s.push_str(&format!("(declare-const __mir_result {})\n", ret_smt_ty));
-        for a in &assertions {
-            s.push_str(a);
-            s.push('\n');
-        }
-        s
-    };
+    let base_prefix = build_smt_prefix(&decls, &assertions, Some(ret_smt_ty));
 
-    let clean_model = |raw: BTreeMap<String, String>| -> BTreeMap<String, String> {
-        let mut out = BTreeMap::new();
-        for (k, v) in raw {
-            if let Some(pname) = k.strip_prefix("__mir_param_") {
-                out.insert(pname.to_string(), v);
-            } else if k == "__mir_result" {
-                out.insert("result".to_string(), v);
-            }
-        }
-        out
-    };
-
-    for (rc, lhs, denom) in &div_checks {
-        let mut script = base_prefix.clone();
-        if rc != "true" {
-            script.push_str(&format!("(assert {})\n", rc));
-        }
-        script.push_str(&format!(
-            "(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
-            denom, lhs, I64_MIN_SMT, denom
-        ));
-        match solve_mir_smt(&script, &model_vars, true) {
-            SmtOutcome::Proved => {}
-            SmtOutcome::Counterexample(m) => {
-                return MirVerifyOutcome::Refuted {
-                    clause: format!("division safety ({} != 0 && !({} == i64::MIN && {} == -1))", denom, lhs, denom),
-                    counterexample: clean_model(m),
-                };
-            }
-            SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
-        }
+    if let Some(fail) = discharge_div_checks(&base_prefix, &div_checks, None, "body", &model_vars) {
+        return fail;
+    }
+    if let Some(fail) =
+        discharge_mul_checks(&base_prefix, &mul_overflow_checks, None, "body", &model_vars)
+    {
+        return fail;
     }
 
-    for (rc, lv, rv) in &mul_overflow_checks {
-        let mut script = base_prefix.clone();
-        if rc != "true" {
-            script.push_str(&format!("(assert {})\n", rc));
+    // 5b. Discharge inductive loop backedge obligations (termination `decreases >= 0 && post < pre`
+    //     AND inductive preservation of every `invariant`) across every backedge (normal & `continue`).
+    for be in &loop_backedges {
+        let lp = &mf.loops[be.loop_idx];
+        let Some(st) = &loop_states[be.loop_idx] else {
+            return MirVerifyOutcome::Unsupported("missing loop iteration state".into());
+        };
+        let Some(dec_expr) = &lp.decreases else {
+            return MirVerifyOutcome::Unsupported("missing loop `decreases` expression".into());
+        };
+        let dec_label = format!(
+            "loop decreases (span {}..{})",
+            dec_expr.span.start, dec_expr.span.end
+        );
+        if let Some(fail) = discharge_div_checks(
+            &base_prefix,
+            &st.dec_pre_acc.div_checks,
+            Some(&be.back_rc),
+            &dec_label,
+            &model_vars,
+        ) {
+            return fail;
         }
-        script.push_str(&format!(
-            "(assert (or (< (* {} {}) {}) (> (* {} {}) {})))\n(check-sat)\n",
-            lv, rv, I64_MIN_SMT, lv, rv, I64_MAX_SMT
-        ));
-        match solve_mir_smt(&script, &model_vars, true) {
-            SmtOutcome::Proved => {}
-            SmtOutcome::Counterexample(_) => {
-                return MirVerifyOutcome::Unknown(
-                    "signed 64-bit multiplication may overflow (wrapping mul bitvector model not yet enabled; Fail-Closed)".into(),
-                );
+        if let Some(fail) = discharge_mul_checks(
+            &base_prefix,
+            &st.dec_pre_acc.mul_overflow_checks,
+            Some(&be.back_rc),
+            &dec_label,
+            &model_vars,
+        ) {
+            return fail;
+        }
+
+        // Check `dec_pre >= 0` on backedge
+        {
+            let mut script = base_prefix.clone();
+            if be.back_rc != "true" {
+                script.push_str(&format!("(assert {})\n", be.back_rc));
             }
-            SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+            script.push_str(&format!("(assert (not (>= {} 0)))\n(check-sat)\n", st.dec_pre_smt));
+            match solve_mir_smt(&script, &model_vars, has_nonlinear || st.dec_pre_acc.has_nonlinear) {
+                SmtOutcome::Proved => {}
+                SmtOutcome::Counterexample(m) => {
+                    return MirVerifyOutcome::Refuted {
+                        clause: format!("{} non-negative check", dec_label),
+                        counterexample: clean_mir_model(m),
+                    };
+                }
+                SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+            }
+        }
+
+        // Encode `dec_post` and check `dec_post < dec_pre`
+        let mut dec_post_acc = ContractEncodeAcc::default();
+        let post_scope = ContractScope::LoopSpec {
+            entry_var_map: &lp.entry_var_map,
+            locals: &be.post_locals,
+            global_consts,
+        };
+        let dec_post_smt = match encode_contract_expr(
+            dec_expr,
+            post_scope,
+            type_aliases,
+            &be.back_rc,
+            &mut dec_post_acc,
+        ) {
+            Ok(s) => s,
+            Err(e) => return MirVerifyOutcome::Unsupported(e),
+        };
+        if let Some(fail) = discharge_div_checks(
+            &base_prefix,
+            &dec_post_acc.div_checks,
+            None,
+            &dec_label,
+            &model_vars,
+        ) {
+            return fail;
+        }
+        if let Some(fail) = discharge_mul_checks(
+            &base_prefix,
+            &dec_post_acc.mul_overflow_checks,
+            None,
+            &dec_label,
+            &model_vars,
+        ) {
+            return fail;
+        }
+        {
+            let mut script = base_prefix.clone();
+            if be.back_rc != "true" {
+                script.push_str(&format!("(assert {})\n", be.back_rc));
+            }
+            script.push_str(&format!(
+                "(assert (not (< {} {})))\n(check-sat)\n",
+                dec_post_smt, st.dec_pre_smt
+            ));
+            match solve_mir_smt(
+                &script,
+                &model_vars,
+                has_nonlinear || st.dec_pre_acc.has_nonlinear || dec_post_acc.has_nonlinear,
+            ) {
+                SmtOutcome::Proved => {}
+                SmtOutcome::Counterexample(m) => {
+                    return MirVerifyOutcome::Refuted {
+                        clause: format!("{} strict decrease check", dec_label),
+                        counterexample: clean_mir_model(m),
+                    };
+                }
+                SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+            }
+        }
+
+        // Check inductive preservation of every `invariant`
+        for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+            let mut inv_post_acc = ContractEncodeAcc::default();
+            let inv_post_smt = match encode_contract_expr(
+                inv_expr,
+                post_scope,
+                type_aliases,
+                &be.back_rc,
+                &mut inv_post_acc,
+            ) {
+                Ok(s) => s,
+                Err(e) => return MirVerifyOutcome::Unsupported(e),
+            };
+            let inv_label = format!(
+                "loop invariant #{} preservation (span {}..{})",
+                inv_idx + 1,
+                inv_expr.span.start,
+                inv_expr.span.end
+            );
+            if let Some(fail) = discharge_div_checks(
+                &base_prefix,
+                &inv_post_acc.div_checks,
+                None,
+                &inv_label,
+                &model_vars,
+            ) {
+                return fail;
+            }
+            if let Some(fail) = discharge_mul_checks(
+                &base_prefix,
+                &inv_post_acc.mul_overflow_checks,
+                None,
+                &inv_label,
+                &model_vars,
+            ) {
+                return fail;
+            }
+            let mut script = base_prefix.clone();
+            if be.back_rc != "true" {
+                script.push_str(&format!("(assert {})\n", be.back_rc));
+            }
+            script.push_str(&format!("(assert (not {}))\n(check-sat)\n", inv_post_smt));
+            match solve_mir_smt(&script, &model_vars, has_nonlinear || inv_post_acc.has_nonlinear) {
+                SmtOutcome::Proved => {}
+                SmtOutcome::Counterexample(m) => {
+                    return MirVerifyOutcome::Refuted {
+                        clause: inv_label,
+                        counterexample: clean_mir_model(m),
+                    };
+                }
+                SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+            }
         }
     }
 
@@ -1195,45 +1769,23 @@ fn verify_single_fn_via_mir(
                 site_prefix.push_str(&format!("(assert (= __mir_result {}))\n", rv));
             }
             // Check any `Mul` overflow or `Div`/`Mod` safety inside the contract/refinement itself!
-            for (gc, lhs, denom) in &goal.div_checks {
-                let mut dscript = site_prefix.clone();
-                if gc != "true" {
-                    dscript.push_str(&format!("(assert {})\n", gc));
-                }
-                dscript.push_str(&format!(
-                    "(assert (or (= {} 0) (and (= {} {}) (= {} (- 1)))))\n(check-sat)\n",
-                    denom, lhs, I64_MIN_SMT, denom
-                ));
-                match solve_mir_smt(&dscript, &query_vars, true) {
-                    SmtOutcome::Proved => {}
-                    SmtOutcome::Counterexample(m) => {
-                        return MirVerifyOutcome::Refuted {
-                            clause: format!("division safety in {}", goal.label),
-                            counterexample: clean_model(m),
-                        };
-                    }
-                    SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
-                }
+            if let Some(fail) = discharge_div_checks(
+                &site_prefix,
+                &goal.div_checks,
+                None,
+                &goal.label,
+                &query_vars,
+            ) {
+                return fail;
             }
-            for (gc, lv, rv) in &goal.mul_checks {
-                let mut mscript = site_prefix.clone();
-                if gc != "true" {
-                    mscript.push_str(&format!("(assert {})\n", gc));
-                }
-                mscript.push_str(&format!(
-                    "(assert (or (< (* {} {}) {}) (> (* {} {}) {})))\n(check-sat)\n",
-                    lv, rv, I64_MIN_SMT, lv, rv, I64_MAX_SMT
-                ));
-                match solve_mir_smt(&mscript, &query_vars, true) {
-                    SmtOutcome::Proved => {}
-                    SmtOutcome::Counterexample(_) => {
-                        return MirVerifyOutcome::Unknown(format!(
-                            "signed 64-bit multiplication may overflow in {} (Fail-Closed)",
-                            goal.label
-                        ));
-                    }
-                    SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
-                }
+            if let Some(fail) = discharge_mul_checks(
+                &site_prefix,
+                &goal.mul_checks,
+                None,
+                &goal.label,
+                &query_vars,
+            ) {
+                return fail;
             }
 
             let mut script = site_prefix;
@@ -1243,7 +1795,7 @@ fn verify_single_fn_via_mir(
                 SmtOutcome::Counterexample(m) => {
                     return MirVerifyOutcome::Refuted {
                         clause: goal.label.clone(),
-                        counterexample: clean_model(m),
+                        counterexample: clean_mir_model(m),
                     };
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),

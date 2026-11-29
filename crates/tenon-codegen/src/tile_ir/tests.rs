@@ -729,3 +729,24 @@ pub fn rmsnorm_32x4096(x Matrix[32, 4096, Float32], w Matrix[1, 4096, Float32]) 
     assert!(msl.contains("simd_sum("), "expected SIMD reduction in static RMSNorm MSL:\n{}", msl);
     assert!(plan.contains("DISPATCH|") && plan.contains("tg=32,1,1|th=128,1,1"), "unexpected plan:\n{}", plan);
 }
+
+#[test]
+fn tile_ir_generated_metal_q4_0_gemv_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_q4_0_gemv_generated.h");
+    let cfg = emit_metal::TileQ4GemvConfig::apple_silicon_default();
+    let expected = emit_metal::emit_tile_q4_0_gemv_objc_header("tenon_tile_gemv_q4_0", cfg);
+    if std::env::var("TENON_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write generated tile_q4_0_gemv_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path).unwrap_or_else(|e| {
+        panic!("missing `{}` ({}); run with TENON_REGEN_TILE_HEADERS=1", hdr_path.display(), e)
+    });
+    assert_eq!(
+        actual, expected,
+        "`std/gpu/metal/tile_q4_0_gemv_generated.h` drifted from `emit_tile_q4_0_gemv_objc_header` (must be zero-hand-edit)"
+    );
+    assert!(expected.contains("packed_ushort2"));
+    assert!(expected.contains("simd_sum("));
+    assert!(expected.contains("fma(float(d)"));
+}

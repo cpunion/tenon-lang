@@ -17,8 +17,17 @@ pub fn main() Int {
     } else {
         "/tmp/models/v6/Llama-3.2-1B-Instruct-Q4_0.gguf"
     }
-    let tile_flag = sys_env("TENON_TILE_RMSNORM")
-    let mode_tag = if tile_flag == "1" { "tile_ir_rmsnorm" } else { "handwritten_rmsnorm" }
+    let tile_rms = sys_env("TENON_TILE_RMSNORM") == "1"
+    let tile_q4 = sys_env("TENON_TILE_Q4_GEMV") == "1"
+    let mode_tag = if tile_rms && tile_q4 {
+        "tile_ir_rmsnorm+q4_gemv"
+    } else if tile_q4 {
+        "tile_ir_q4_gemv"
+    } else if tile_rms {
+        "tile_ir_rmsnorm"
+    } else {
+        "handwritten_baseline"
+    }
 
     var plan List[Int] = list_filled(9, 0)
     let plan_ok = unsafe { tn_moe_auto_plan(text_cstr_ptr(model_path), 0.0, 4096, -1, list_data_ptr(plan)) }

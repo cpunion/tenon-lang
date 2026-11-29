@@ -265,3 +265,71 @@
     - `pp512`：手写 med `5,919.8`（IQR `590.0`）vs Tile-IR med `5,842.0`（IQR `798.3`），配对差值中位数 **`-1.57%`**（5 组配对：`+10.57%, -5.35%, +1.03%, -2.58%, -1.57%`）；
     - `tg32`：手写 med `238.2`（IQR `47.3`）vs Tile-IR med `253.3`（IQR `33.6`），配对差值中位数 **`+6.36%`**（5 组配对：`+7.96%, +6.36%, +85.98%, -19.03%, +1.37%`，其中 4/5 组为正）。
     - **观察与推论分离**：本轮 5 组配对显示两款模型在 `tg32` 上各有 4/5 组为正、`pp512` 中位差值在 `-1.57%.. -0.05%` 之间，但进程间离散度（IQR 达 `33.6–47.3 tok/s` 与 `590–798 tok/s`）显著高于 RMSNorm 在整网中的计算占比，因此无法仅凭整模型波动归因于单算子差异；下一阶段 Tile-IR 迁移应聚焦于占整网主耗时的 Q4_0/Q4_K 量化 GEMV/GEMM。
+
+---
+
+## 附录 2：三路工程深化实测（MIR 里程碑 2、CPU 小 POD 值布局、GPU Tile-IR Q4_0 GEMV A/B）
+
+> **本机实测环境**：Apple M4 Max（macOS 27.0.1），本地 Z3 `5.3.2 - 64 bit`（含面向 Ubuntu CI Z3 `4.13.3` 保留的非线性 `(check-sat-using (then simplify solve-eqs smt))` 简化策略）。远端 GitHub Actions（Ubuntu x86_64 Z3 `4.13.3` + macOS ARM64）以提交推送后 CI 运行结果为准。
+
+### 1. Track 1：MIR 统一验证里程碑 2（标量 `match` + 归纳 `while` / `break` / `continue`）
+- **MIR 降级与结构化循环元数据**（[`crates/tenon-mir/src/lib.rs`](../crates/tenon-mir/src/lib.rs)）：
+  - 新增 `MirLoopInfo`（`hdr_bb`、`body_bb`、`exit_bb`、`loop_blocks`、循环头词法快照 `entry_var_map`、`has_break`、`has_continue`、`has_nested_loop`、`cond_has_side_effect_or_exit`、`invariants`、`decreases`）并同步维护 `prune_unreachable_blocks` 块 ID 重映射。
+  - 忠实降级标量 `ExprKind::Match`（`Int`/`Bool` 字面量、`Wildcard`、单变量 `Ident` 绑定、`|` 字面量多分支、支持落空与提前 `return` 的 `guard`、穷尽 `Bool` 优化；非穷尽落空边与枚举/记录模式显式发射 `MirInst::Unsupported` 并跳转至 `MirType::Any` 合流块，在保持静态 IR Verifier 合法的同时使求值器、MIR 验证器与 `last_use_move`/`fbip_reuse` 全部 Fail-Closed）。
+  - 降级 `Stmt::While`、`Stmt::Break`、`Stmt::Continue`，将 `Stmt::For` 显式标记为 `MirInst::Unsupported`。
+- **并行 MIR 验证器里程碑 2**（[`crates/tenon-verify/src/mir_verify.rs`](../crates/tenon-verify/src/mir_verify.rs)、[`crates/tenon-verify/src/lib.rs`](../crates/tenon-verify/src/lib.rs)）：
+  - `check_ast_milestone2_subset` 严格界定可验证子集（子集外特性统一返回 `Unsupported`）；`ContractScope::LoopSpec` 仅按循环头精确 `entry_var_map`（`LocalSlot` 身份）解析 `invariant`/`decreases`，防止同名遮蔽捕获。
+  - 循环头验证顺序严格保证保守扩展：先基于入口前前提直接校验 base-case `entry_rc => inv(entry_locals)`，**随后**才 havoc 循环修改的外层槽位至有界 `[i64::MIN, i64::MAX]`/`Bool` 符号并假设 `inv(iter_locals)`，彻底杜绝 `invariant false` 导致的虚空证明；每条回边（正常循环尾与 `continue`）均验证 `dec_pre >= 0`、`dec_post < dec_pre` 与归纳保持 `inv(post_locals)`，同时支持 `break` 与循环内提前 `return`。全路径保持 64 位有符号补码统一整数语义（含 `i64::MIN`/`i64::MAX` 边界与 `decreases` 溢出防误证）。
+- **自动化验证结果**：
+  - `tenon-mir` 单元验证与求值测试 **5/5 passed**；
+  - `TENON_NO_DISK_CACHE=1 TENON_NO_CACHE=1 cargo test -p tenon-verify mir` **6/6 passed**（含 24 个 Milestone 2 正反例：标量 `match`/守卫副作用/遮蔽绑定/非穷尽 `Unsupported`、归纳 `while`/Alpha 重命名等价对/`invariant false` 防虚空/坏初值/坏步进/坏递减/`i64` 溢出/`break`/`continue`/循环内提前 `return`/缺 `decreases` 与嵌套循环 `Unsupported`）；
+  - 三端差分测试（[`crates/tenon-codegen/src/llvm_aot_tests.rs`](../crates/tenon-codegen/src/llvm_aot_tests.rs)）由 240 扩展至 **336/336**（21 函数 × 16 组输入），`base MIR Eval == opt MIR Eval == Cranelift JIT == LLVM AOT -O2` 比特一致，且 `llvm_aot_shadowed_rc_record_match_does_not_prematurely_move` 覆盖降级标量 `match`、未支持枚举 `match` 与 `while`+`match` 组合（`live_objects=0`）。
+
+### 2. Track 2：CPU 撮合热点优化（扁平 `List[PodRecord]` + `__sret` 栈提升 + 无装箱 `Option[Scalar]`）
+- **实现位置**：[`crates/tenon-codegen/src/llvm_aot.rs`](../crates/tenon-codegen/src/llvm_aot.rs)、[`crates/tenon-codegen/src/llvm_aot_rt.rs`](../crates/tenon-codegen/src/llvm_aot_rt.rs)、[`crates/tenon-codegen/src/wasm_llvm.rs`](../crates/tenon-codegen/src/wasm_llvm.rs)、[`crates/tenon-codegen/src/targets.rs`](../crates/tenon-codegen/src/targets.rs)。
+- **三项编译器自动优化（基准源码 `10_matching_replay.tn` 零改动）**：
+  1. **扁平内联 `List[PodRecord]`（`TAG_FLAT_POD_LIST = 21`）**：对无 RC 字段、非 `@c_layout`、`1..=8` 标量字段的 POD 记录列表以连续扁平数组内联存储（零逐元素堆装箱），覆盖 `list_filled`、消费/通用 `push`、原地/COW 索引写 `xs[i] = v`、`obj.field[i] = v`、字段直读 `xs[i].field`、非逃逸栈加载 `let cur = xs[i]` 及逃逸堆物化，并在运行时兼容空未标注列表自动提升。
+  2. **小 POD 记录 `__sret` 内部调用约定 + 栈提升**：模块级逃逸分析（`non_escaping_pod_params` / `sret_pod_fns`）为小 POD 返回函数生成 `void @tenon_fn_<f>__sret(ptr noalias %__sret_out, ...)`（短叶函数自动 `alwaysinline`），配合词法遮蔽安全的 `local_pod_is_stack_safe` 将未逃逸局部记录直接提升为栈帧 `%stkrec_`（`rc = -2`）。
+  3. **无装箱 `Option[Scalar]` 内部调用约定**：`opt_unboxed_fns` 为返回非 RC/非 `Any` 标量 `Option` 的函数（如 `List.pop`、`Map.get`、`Map.remove`）生成 `{ i1, i64 } @tenon_fn_<f>__opt_unboxed(...)`，在直接 `match f(...) { Some(x) => ..., None => ... }` 与弃用调用点自动消除 `Some(...)` 堆分配。
+- **本机 Apple M4 Max 5 次运行实测对比**（[`benchmarks/tenon/10_matching_replay.tn`](tenon/10_matching_replay.tn)，`tenon build --opt O3`，378,000 单，三模式校验和 `32709424` / `20824399` / `7991016` 比特一致，`cow_clones=0`、`live_objects=0`）：
+
+| 模式 | 优化前中位数 (ops/s) | **优化后中位数 (ops/s)** | 5 次样本 (M ops/s) & IQR | 加速比 | 均值延迟 | 64-单批次 P50/P95/P99 | 逐笔单单 P50/P95/P99 | 总堆分配 (378k 单) | 分配 / 单 | `unique_reuse_hits` | `live_objects` |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`flat`**（对照 SoA） | `54.08M` | **`57.74M`** | `[56.82, 57.74, 57.95, 56.75, 58.64]` (IQR `1.13M`) | `1.07×` | `17 ns` | `16 / 19 / 20 ns` | `0 / 42 / 42 ns` | **`67`** | **`0.00018`** | `0` | `0` |
+| **`record`**（`List[Order]` + `FillResult`） | `24.95M` | **`57.83M`** | `[57.54, 57.34, 59.07, 58.18, 57.83]` (IQR `0.64M`) | **`2.32×`** | **`17 ns`** (`40→17`) | **`16 / 19 / 21 ns`** | **`0 / 42 / 42 ns`** | **`91`** (`-99.98%`) | **`0.00024`** (`1.31→0.00024`) | `12,288` | `0` |
+| **`map`**（`record` + `Map[Int, Int]`） | `13.62M` | **`26.27M`** | `[26.69, 26.27, 26.13, 26.46, 26.23]` (IQR `0.24M`) | **`1.93×`** | **`38 ns`** (`73→38`) | **`37 / 44 / 57 ns`** | **`41 / 84 / 125 ns`** | **`232`** (`-99.98%`) | **`0.00061`** (`3.05→0.00061`) | `487,797` | `0` |
+
+- **观察与归因**：
+  - **实测事实**：在不修改基准源码的前提下，`record` 吞吐由 `24.95M` 提升至 `57.83M ops/s`（`2.32×`），与手写 SoA `flat`（`57.74M ops/s`）持平；`map` 由 `13.62M` 提升至 `26.27M ops/s`（`1.93×`）；两者 378k 单总堆分配分别由 `495,773` / `1,151,100` 降至 `91` / `232`（`-99.98%`），`live_objects=0`。
+  - **归因与剩余开销**：`record` 端到端热循环的堆分配已被完全消除，剩余 `map` 与 `record` 之间约 `+21 ns/单`（`38 vs 17 ns`）主要来自 `Map` 哈希桶查找/删除与 `unique_reuse_hits=487,797`（表头重建的 Perceus 原地复用），不再受堆分配器制约；同时新增集成回归测试 `llvm_aot_value_layout_flat_pod_list_sret_and_unboxed_option_zero_leaks` 覆盖 COW 写入/push、逃逸边界、`Option` 逃逸与零泄漏校验。
+
+### 3. Track 3：GPU Tile-IR 迁移主战场 — Q4_0 量化 GEMV 零手改 Metal MSL + 配对 A/B（Apple M4 Max）
+- **生成与接入路径**：
+  - [`crates/tenon-codegen/src/tile_ir/emit_metal.rs`](../crates/tenon-codegen/src/tile_ir/emit_metal.rs) 新增 `TileQ4GemvConfig`（Apple Silicon 默认 `rows_per_sg=4, sgs_per_tg=2, unroll_k=1`，每线程组 `8` 行、`64` 线程；4tpb `packed_ushort2` nibble 解包、`boff += 144ul` 单偏移步进、`half4` 免移位点积 + FP32 `fma(float(d), ...)`）、`emit_tile_q4_0_gemv_msl` 与 `emit_tile_q4_0_gemv_objc_header`；
+  - 零手改自动生成 [`std/gpu/metal/tile_q4_0_gemv_generated.h`](../std/gpu/metal/tile_q4_0_gemv_generated.h)（单测 `tile_ir_generated_metal_q4_0_gemv_header_is_byte_exact` 逐字节锁定防漂移）；
+  - 通过 `TENON_TILE_Q4_GEMV=1` 接入 [`std/gpu/metal/moe_stream_shim.m`](../std/gpu/metal/moe_stream_shim.m) `encode_gemv_raw`（含 `supportIndirectCommandBuffers = YES`，兼容 ICB 录制器）。
+- **独立单算子 21 轮配对交替 A/B 实测**（[`benchmarks/gpu/metal_q4_0_gemv_ab.m`](gpu/metal_q4_0_gemv_ab.m)，Apple M4 Max，严格 `MTLCommandBufferStatusCompleted` + `cb.error == nil` + 全元素 `isfinite()` + CPU FP64 参考精度校验，覆盖 `add_res=0/1`、128K 词表与 `2051×2048` 非 8 倍数尾行；**9/9 形状全部 PASS**）：
+
+| Shape (`M×K`) | 手写 med (IQR) µs | Tile-IR med (IQR) µs | 配对加速比中位数 | 手写 GB/s | Tile-IR GB/s | HW vs FP64 `max_abs` | Tile vs FP64 `max_abs` | Tile `L∞ rel_err` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `2048×2048` | `8.05 (1.18)` | `8.00 (0.41)` | `1.002×` | `295.0` | `297.0` | `8.44e-2` | `8.44e-2` | `1.16e-3` |
+| `8192×2048` | `19.02 (1.10)` | `19.26 (1.18)` | `0.996×` | `498.4` | `492.0` | `6.77e-2` | `6.77e-2` | `8.35e-4` |
+| `2048×8192` | `20.20 (0.22)` | `20.16 (0.66)` | `1.003×` | `469.2` | `470.2` | `1.02e-1` | `1.02e-1` | `4.12e-4` |
+| `4096×4096` | `16.82 (0.18)` | `16.92 (0.05)` | `0.994×` | `563.1` | `559.6` | `1.13e-1` | `1.13e-1` | `8.21e-4` |
+| `14336×4096` | `55.97 (2.52)` | `55.74 (2.44)` | `1.010×` | `591.5` | `593.8` | `1.40e-1` | `1.40e-1` | `1.00e-3` |
+| `4096×14336` | `69.57 (5.86)` | `70.05 (4.44)` | `0.991×` | `475.8` | `472.6` | `2.43e-1` | `2.43e-1` | `6.05e-4` |
+| `32000×2048` | `96.61 (13.66)` | `96.87 (9.98)` | `0.998×` | `383.0` | `382.0` | `8.73e-2` | `8.73e-2` | `9.76e-4` |
+| `128256×2048` | `319.00 (25.61)` | `323.10 (15.39)` | `0.995×` | `464.8` | `458.9` | `7.57e-2` | `7.57e-2` | `1.04e-3` |
+| `2051×2048`（非 8 对齐尾行） | `5.57 (0.22)` | `5.56 (0.30)` | `0.997×` | `427.5` | `427.8` | `1.03e-1` | `1.03e-1` | `1.39e-3` |
+
+- **整模型端到端 5 组配对交替 A/B 实测**（[`benchmarks/tenon/gpu_rmsnorm_e2e_ab.tn`](tenon/gpu_rmsnorm_e2e_ab.tn)，`/tmp/models/v6/Llama-3.2-1B-Instruct-Q4_0.gguf`，16 层 `d=2048`，其中 `16× attn_output` + `14× ffn_down` = `30` 次/token、`302.0M` Q4_0 参数占 16 层 Transformer 矩阵权重的 `31.0%`；其余层 QKV/Gate+Up 走融合核、2 层 `ffn_down` 为 `Q4_1`、共享 `lm_head` 为 `Q6_K`；每次独立进程，偶数对 `A→B`、奇数对 `B→A`）：
+  - **20/20 轮全实验 `32/32` Token 100% 比特一致**（`1268,16287,23751,29034,...`，`CROSS_EXP_TOKEN_PARITY=True`）。
+  - **实验 A（仅 `TENON_TILE_Q4_GEMV=0` vs `1`，`TENON_TILE_RMSNORM=0`）**：
+    - `tg32`：手写 med `169.6`（IQR `26.2`，样本 `[178.8, 182.4, 150.8, 169.6, 152.6]`）vs Tile-IR med `169.6`（IQR `5.9`，样本 `[188.6, 169.6, 170.5, 136.2, 164.6]`）；配对差值中位数 **`+5.51%`**（5 组配对：`+5.51%, -7.00%, +13.04%, -19.70%, +7.87%`）。
+    - `pp512`（AMX 批量 GEMM，不经过 `encode_gemv_raw`，作为进程级调度/变频负对照）：手写 med `1,379.8`（IQR `194.6`）vs Tile-IR med `1,390.5`（IQR `282.7`），配对差值中位数 `+0.32%`（`+49.62%, +21.23%, -15.80%, -24.93%, +0.32%`）。
+  - **实验 B（组合 Tile-IR `TENON_TILE_RMSNORM=1 + TENON_TILE_Q4_GEMV=1` vs 手写 `0+0`）**：
+    - `tg32`：手写 med `159.0`（IQR `8.5`，样本 `[114.9, 187.2, 164.4, 159.0, 155.9]`）vs 组合 Tile-IR med **`186.9`**（IQR `10.9`，样本 `[186.9, 182.9, 194.5, 175.6, 193.8]`）；配对差值中位数 **`+18.31%`**（5 组配对：`+62.60%, -2.31%, +18.31%, +10.45%, +24.34%`，4/5 组为正）。
+    - `pp512`：手写 med `1,178.9`（IQR `409.4`）vs 组合 Tile-IR med `1,092.9`（IQR `210.6`），配对差值中位数 `-11.10%`（`-11.10%, -29.60%, -14.22%, +3.64%, +38.23%`）。
+- **观察与推论分离**：
+  - **单算子权威结论**：21 轮 GPU 硬件时间戳配对实测证实，零手改生成的 `tenon_tile_gemv_q4_0` 在全部 9 个 LLM/尾行形状上与手写 4tpb `moe_gemv_q4` 达到 **`0.991×–1.010×`（±1.0% 以内，峰值 `593.8 GB/s`）** 带宽持平，且与 CPU FP64 参考误差完全一致（`Tile_RelErr <= 1.39e-3`）。
+  - **整模型结论与方差边界**：端到端 20/20 轮验证了 `tenon_tile_gemv_q4_0` 独立与联合 `tenon_tile_rmsnorm` 接入 `moe_stream_shim.m`（含 ICB 支持）后的 **32/32 比特一致输出与零回归**；但如实验 A 的 `pp512` 负对照（IQR `194.6–282.7 tok/s`）及 `A→B`/`B→A` 顺序波动所示，单进程冷启动 E2E 计时存在显著的 Apple Silicon GPU DVFS/系统调度离散度，因此不将实验 B `tg32` 的 `+18.31%` 归因为孤立算子加速，算子级性能以 21 轮 GPU 硬件时间戳实验为准。下一步 Tile-IR 迁移方向为融合 `Q4_0 QKV` 与 `Q4_0 Gate+Up+SwiGLU` 解码核，以覆盖剩余 `69%` 的 Transformer 层 Q4_0 权重带宽。

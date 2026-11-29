@@ -1272,6 +1272,74 @@ pub fn implies_rhs_early_return(a Int, b Int) Int {
     if ok { 1 } else { 0 }
 }
 
+pub fn match_lit_or_guard_fallthrough(a Int, b Int) Int {
+    var trace = 0
+    let v = match a {
+        -2 | 0 => 10 + b
+        n if { trace += 1; n > b } => n * 3 + trace
+        n if { trace += 10; n == 1 } => 50 + trace
+        _ => b - trace
+    }
+    v + trace
+}
+
+pub fn match_scrutinee_once_and_guard_ret(a Int, b Int) Int {
+    var ticks = 0
+    let r = match { ticks += 1; a } {
+        n if { if b < 0 { return -100 - n }; n == 7 } => 70 + ticks
+        1 => 11 + ticks
+        _ => ticks * 5 + b
+    }
+    r + ticks
+}
+
+pub fn match_bool_exhaustive(a Int, b Int) Int {
+    match a > b {
+        true => a - b
+        false => b - a + 1
+    }
+}
+
+pub fn while_sum_continue(a Int, b Int) Int {
+    var n = if a < 0 { -a } else { a }
+    var i = 0
+    var acc = 0
+    while i < n {
+        i += 1
+        if i == 2 { continue }
+        acc += i + b
+    }
+    acc
+}
+
+pub fn while_break_early_ret(a Int, b Int) Int {
+    var i = 0
+    var acc = 0
+    while i < 10 {
+        if i == a { break }
+        if i == b { return acc + 1000 }
+        acc += i
+        i += 1
+    }
+    acc + i
+}
+
+pub fn while_match_combined(a Int, b Int) Int {
+    var i = 0
+    var acc = 0
+    while i < 8 {
+        i += 1
+        let delta = match i {
+            1 | 2 => a
+            n if n == b => { break }
+            n if n == 5 => { continue }
+            _ => i
+        }
+        acc += delta
+    }
+    acc
+}
+
 pub fn main() Int {
     let xs = [-2, 0, 1, 7]
     let ys = [-3, 0, 2, 8]
@@ -1297,6 +1365,12 @@ pub fn main() Int {
             let r12 = compound_assign_rhs_side_effect(a, b)
             let r13 = implies_short_circuit_side_effect(a, b)
             let r14 = implies_rhs_early_return(a, b)
+            let r15 = match_lit_or_guard_fallthrough(a, b)
+            let r16 = match_scrutinee_once_and_guard_ret(a, b)
+            let r17 = match_bool_exhaustive(a, b)
+            let r18 = while_sum_continue(a, b)
+            let r19 = while_break_early_ret(a, b)
+            let r20 = while_match_combined(a, b)
             let _ = print_int(a)
             let _ = print_int(b)
             let _ = print_int(r0)
@@ -1314,7 +1388,13 @@ pub fn main() Int {
             let _ = print_int(r12)
             let _ = print_int(r13)
             let _ = print_int(r14)
-            checksum += r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12 + r13 + r14
+            let _ = print_int(r15)
+            let _ = print_int(r16)
+            let _ = print_int(r17)
+            let _ = print_int(r18)
+            let _ = print_int(r19)
+            let _ = print_int(r20)
+            checksum += r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11 + r12 + r13 + r14 + r15 + r16 + r17 + r18 + r19 + r20
             j += 1
         }
         i += 1
@@ -1369,6 +1449,12 @@ pub fn main() Int {
         "compound_assign_rhs_side_effect",
         "implies_short_circuit_side_effect",
         "implies_rhs_early_return",
+        "match_lit_or_guard_fallthrough",
+        "match_scrutinee_once_and_guard_ret",
+        "match_bool_exhaustive",
+        "while_sum_continue",
+        "while_break_early_ret",
+        "while_match_combined",
     ];
 
     let mut llvm_rows: std::collections::BTreeMap<(i64, i64), Vec<i64>> = std::collections::BTreeMap::new();
@@ -1434,7 +1520,7 @@ pub fn main() Int {
             }
         }
     }
-    assert_eq!(checked_cases, 240);
+    assert_eq!(checked_cases, 336);
     // Explicitly check P1-1 case: x = 1; x += { x = 10; 2 } == 12 across MIR & JIT!
     let p1_mir = tenon_mir::eval_mir_fn(
         &base_mir,
@@ -1456,6 +1542,11 @@ pub record Box {
     v Int
 }
 
+pub enum Tag {
+    A
+    B
+}
+
 pub fn shadowed_rc_match(flag Int) Int {
     let b = Box { v = 10 }
     {
@@ -1468,18 +1559,66 @@ pub fn shadowed_rc_match(flag Int) Int {
     }
 }
 
+pub fn shadowed_rc_enum_match(t Tag) Int {
+    let b = Box { v = 10 }
+    {
+        let b = Box { v = 20 }
+        let y = b
+        match t {
+            A => b.v + y.v
+            B => y.v
+        }
+    }
+}
+
+pub fn shadowed_rc_while_match(n Int) Int {
+    var i = 0
+    var acc = 0
+    while i < n {
+        let b = Box { v = i }
+        let y = b
+        acc += match i {
+            0 => b.v + y.v + 1
+            _ => y.v
+        }
+        i += 1
+    }
+    acc
+}
+
 pub fn main() Int {
-    shadowed_rc_match(0) + shadowed_rc_match(1)
+    let a = shadowed_rc_match(0) + shadowed_rc_match(1)
+    let b = shadowed_rc_enum_match(Tag.A) + shadowed_rc_enum_match(Tag.B)
+    let c = shadowed_rc_while_match(5)
+    a + b + c
 }
 "#;
     let prog = parse(src).expect("parse shadowed RC match test");
     let rep = tenon_verify::check_program(&prog);
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
     let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
-    let f = ssa_mir.functions.iter().find(|f| f.name == "shadowed_rc_match").unwrap();
+
+    // Lowered scalar match: backward liveness MUST keep `b$0` live at `let y = b` (bb0)!
+    let f_sc = ssa_mir.functions.iter().find(|f| f.name == "shadowed_rc_match").unwrap();
+    assert!(!tenon_mir::has_unsupported_inst(f_sc));
+    let bb0_moves_b0 = f_sc.blocks[0].insts.iter().any(|inst| {
+        matches!(
+            inst,
+            tenon_mir::MirInst::LoadLocal {
+                name,
+                is_last_use_move: true,
+                ..
+            } if name == "b$0"
+        )
+    });
+    assert!(!bb0_moves_b0, "let y = b must NOT move b$0 when arm 0 reads b.v");
+
+    // Enum match: still Unsupported -> Fail-Closed empty move spans!
+    let f_en = ssa_mir.functions.iter().find(|f| f.name == "shadowed_rc_enum_match").unwrap();
+    assert!(tenon_mir::has_unsupported_inst(f_en));
     assert!(
-        f.last_use_move_spans.is_empty(),
-        "shadowed_rc_match must not emit last-use move spans when MIR contains Unsupported"
+        f_en.last_use_move_spans.is_empty(),
+        "shadowed_rc_enum_match must not emit last-use move spans when MIR contains Unsupported"
     );
 
     let pid = std::process::id();
@@ -1492,9 +1631,150 @@ pub fn main() Int {
     opts.apply_ssa_mir(&ssa_mir);
     let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
     let out = String::from_utf8_lossy(&run.stdout);
+    // 60 (scalar) + 60 (enum) + (1 + 1 + 2 + 3 + 4 = 11) = 131
     assert!(
-        run.status.success() && out.contains("main() => 60") && out.contains("live_objects=0"),
-        "shadowed RC record match failed (possible premature move / UAF / leak):\nstdout={}\nstderr={}",
+        run.status.success() && out.contains("main() => 131") && out.contains("live_objects=0"),
+        "shadowed RC record match/while failed (possible premature move / UAF / leak):\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn llvm_aot_value_layout_flat_pod_list_sret_and_unboxed_option_zero_leaks() {
+    let src = r#"
+pub record Order {
+    id    Int
+    price Int
+    qty   Int
+    side  Int
+}
+
+pub record FillRes {
+    filled Int
+    rem    Int
+}
+
+pub record BookWrap {
+    orders List[Order]
+}
+
+pub pure fn fill_order(o Order, take Int) FillRes {
+    FillRes { filled = take, rem = o.qty - take }
+}
+
+pub pure fn bump_qty(o Order, dq Int) Order {
+    Order { id = o.id, price = o.price, qty = o.qty + dq, side = o.side }
+}
+
+// Escapes its parameter `o` -> MUST NOT be in `non_escaping_pod_params`!
+pub pure fn escape_order(o Order) Order {
+    o
+}
+
+// Returns `Order` from flat `List[Order]` -> MUST materialize a valid heap `Order`!
+pub pure fn fetch_order(xs List[Order], idx Int) Order {
+    xs[idx]
+}
+
+pub pure fn maybe_val(x Int) Option[Int] {
+    if x > 0 {
+        return Some(x * 10)
+    }
+    None
+}
+
+pub fn main() Int {
+    // 1. Flat POD list literal + COW aliasing on index write
+    var a List[Order] = [
+        Order { id = 1, price = 100, qty = 10, side = 0 },
+        Order { id = 2, price = 200, qty = 20, side = 1 }
+    ]
+    let b = a
+    a[0] = Order { id = 99, price = 999, qty = 99, side = 1 }
+    let cow_idx_ok = if b[0].id == 1 && a[0].id == 99 { 1 } else { 0 }
+
+    // 2. COW aliasing on push to shared flat POD list
+    let c = a
+    a = push(a, bump_qty(a[1], 5))
+    let cow_push_ok = if len(c) == 2 && len(a) == 3 && a[2].qty == 25 { 1 } else { 0 }
+
+    // 3. list_filled + non-escaping stack `cur` + `__sret` `fill_order` & `bump_qty`
+    var d List[Order] = list_filled(4, Order { id = 7, price = 70, qty = 12, side = 1 })
+    let cur = d[2]
+    let fr = fill_order(cur, 4)
+    d[2] = bump_qty(cur, fr.filled)
+    let sret_ok = if fr.filled == 4 && fr.rem == 8 && d[2].qty == 16 && d[1].qty == 12 { 1 } else { 0 }
+
+    // 4. Escaping `cur` passed to `escape_order` + returned via `fetch_order` (MUST NOT dangle!)
+    let escaped1 = {
+        let tmp = d[2]
+        escape_order(tmp)
+    }
+    let escaped2 = fetch_order(d, 0)
+    let esc_ok = if escaped1.qty == 16 && escaped2.price == 70 { 1 } else { 0 }
+
+    // 5. Record field holding `List[Order]` + COW mutation via `obj.field[i] = ...`
+    var w = BookWrap { orders = d }
+    let w2 = w
+    w.orders[0] = Order { id = 55, price = 550, qty = 5, side = 0 }
+    let wrap_ok = if w.orders[0].id == 55 && w2.orders[0].id == 7 { 1 } else { 0 }
+
+    // 6. Unboxed `Option[Int]`: discarded call, direct `match` with guard fallthrough, AND escaping boxed Option
+    let _ = maybe_val(5)
+    let _ = maybe_val(-1)
+    let m1 = match maybe_val(3) {
+        Some(v) if v > 50 => 1
+        Some(v) => v
+        None => -1
+    }
+    let m2 = match maybe_val(0) {
+        Some(v) => v
+        None => 7
+    }
+    let boxed_opts List[Option[Int]] = [maybe_val(2), maybe_val(-3)]
+    let m3 = match boxed_opts[0] {
+        Some(v) => v
+        None => 0
+    }
+    let opt_ok = if m1 == 30 && m2 == 7 && m3 == 20 { 1 } else { 0 }
+
+    cow_idx_ok * 100000 + cow_push_ok * 10000 + sret_ok * 1000 + esc_ok * 100 + wrap_ok * 10 + opt_ok
+}
+"#;
+    let prog = parse(src).expect("parse value-layout test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // Confirm IR emits flat POD list helpers, `__sret`, and `__opt_unboxed`
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_val_layout_{}", pid));
+    let ir_path = std::env::temp_dir().join(format!("tenon_val_layout_{}.ll", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        emit_ll_path: Some(ir_path.clone()),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let ir = fs::read_to_string(&ir_path).unwrap();
+    let _ = fs::remove_file(&ir_path);
+    assert!(
+        ir.contains("@tenon_flat_pod_list_filled") && ir.contains("@tenon_flat_pod_list_push"),
+        "expected flat POD list calls in LLVM IR"
+    );
+    assert!(
+        ir.contains("@tenon_fn_fill_order__sret") && ir.contains("@tenon_fn_bump_qty__sret"),
+        "expected __sret POD companions in LLVM IR"
+    );
+    assert!(
+        ir.contains("@tenon_fn_maybe_val__opt_unboxed"),
+        "expected __opt_unboxed Option[Int] companion in LLVM IR"
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && out.contains("main() => 111111") && out.contains("live_objects=0"),
+        "value-layout test failed:\nstdout={}\nstderr={}",
         out,
         String::from_utf8_lossy(&run.stderr)
     );

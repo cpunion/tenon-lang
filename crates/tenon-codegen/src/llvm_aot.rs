@@ -1436,6 +1436,38 @@ pub fn emit_llvm_ir_with_build_options(
         }
     }
 
+    // Module-level value-layout analysis:
+    // 1. `non_escaping_pod_params`: `(fn_name, param_idx)` where a POD record param is ONLY read via `.field`.
+    // 2. `sret_pod_fns`: functions returning a small POD record (1..=8 scalar fields) eligible for zero-alloc `__sret`.
+    // 3. `opt_unboxed_fns`: functions returning `Option[Scalar]` eligible for zero-alloc `{ i1, i64 }` `__opt_unboxed`.
+    let mut non_escaping_pod_params: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut sret_pod_fns: BTreeMap<String, LlvmRecordLayout> = BTreeMap::new();
+    let mut opt_unboxed_fns: BTreeSet<String> = BTreeSet::new();
+    for f in &sync_fns {
+        for (pidx, p) in f.params.iter().enumerate() {
+            if !p.is_inout
+                && pod_record_layout_of_ty(&p.ty, &alias_bases, &records).is_some()
+                && param_only_used_for_field_reads(&p.name, &f.body)
+            {
+                non_escaping_pod_params.insert((f.name.clone(), pidx));
+            }
+        }
+        if f.name != "main"
+            && f.type_params.is_empty()
+            && extract_export_name(&f.attrs, &f.name).is_none()
+            && !f.attrs.iter().any(|a| a.name == "arena")
+        {
+            if let Some(rt) = &f.ret_ty {
+                if let Some(lay) = pod_record_layout_of_ty(rt, &alias_bases, &records) {
+                    sret_pod_fns.insert(f.name.clone(), lay);
+                } else if option_scalar_elem_ty(rt, &alias_bases, &record_names, &enum_names).is_some()
+                {
+                    opt_unboxed_fns.insert(f.name.clone());
+                }
+            }
+        }
+    }
+
     for f in &sync_fns {
         let sp_id = if debug_info {
             let id = next_md_id;
@@ -1476,6 +1508,9 @@ pub fn emit_llvm_ir_with_build_options(
             non_escaping_vars,
             stack_promotable_vars,
             last_use_move_spans,
+            &non_escaping_pod_params,
+            &sret_pod_fns,
+            &opt_unboxed_fns,
             checked_overflow,
             &mut string_globals,
             &mut string_intern,
@@ -1494,6 +1529,74 @@ pub fn emit_llvm_ir_with_build_options(
                     .is_some_and(|p| !p.contains("/std/") && !p.starts_with("std/")));
         fn_defs.push_str(&cg.emit_sync_fn(f, is_user_pub_method)?);
         fn_defs.push('\n');
+        if let Some(sret_lay) = sret_pod_fns.get(&f.name).cloned() {
+            let mut cg_sret = LlvmFnGen::new(
+                &alias_bases,
+                &records,
+                &record_names,
+                &enum_names,
+                &field_to_idx,
+                &enum_tags,
+                &enum_variants,
+                &fn_metas,
+                &syscall_map,
+                &layout_engine,
+                &extern_fns,
+                dyn_interfaces,
+                &vtable_ifaces,
+                proved_safe_indices,
+                proved_no_overflow,
+                non_escaping_vars,
+                stack_promotable_vars,
+                last_use_move_spans,
+                &non_escaping_pod_params,
+                &sret_pod_fns,
+                &opt_unboxed_fns,
+                checked_overflow,
+                &mut string_globals,
+                &mut string_intern,
+                &mut unit_enum_tags,
+                None,
+                &mut dbg_locs,
+                &mut next_md_id,
+            );
+            fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
+            fn_defs.push('\n');
+        }
+        if opt_unboxed_fns.contains(&f.name) {
+            let mut cg_opt = LlvmFnGen::new(
+                &alias_bases,
+                &records,
+                &record_names,
+                &enum_names,
+                &field_to_idx,
+                &enum_tags,
+                &enum_variants,
+                &fn_metas,
+                &syscall_map,
+                &layout_engine,
+                &extern_fns,
+                dyn_interfaces,
+                &vtable_ifaces,
+                proved_safe_indices,
+                proved_no_overflow,
+                non_escaping_vars,
+                stack_promotable_vars,
+                last_use_move_spans,
+                &non_escaping_pod_params,
+                &sret_pod_fns,
+                &opt_unboxed_fns,
+                checked_overflow,
+                &mut string_globals,
+                &mut string_intern,
+                &mut unit_enum_tags,
+                None,
+                &mut dbg_locs,
+                &mut next_md_id,
+            );
+            fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
+            fn_defs.push('\n');
+        }
         if let Some(cname) = extract_export_name(&f.attrs, &f.name) {
             fn_defs.push_str(&emit_export_wrapper(f, &cname, &alias_bases));
             fn_defs.push('\n');
@@ -1523,6 +1626,9 @@ pub fn emit_llvm_ir_with_build_options(
             non_escaping_vars,
             stack_promotable_vars,
             last_use_move_spans,
+            &non_escaping_pod_params,
+            &sret_pod_fns,
+            &opt_unboxed_fns,
             checked_overflow,
             &mut string_globals,
             &mut string_intern,
@@ -1555,6 +1661,9 @@ pub fn emit_llvm_ir_with_build_options(
             non_escaping_vars,
             stack_promotable_vars,
             last_use_move_spans,
+            &non_escaping_pod_params,
+            &sret_pod_fns,
+            &opt_unboxed_fns,
             checked_overflow,
             &mut string_globals,
             &mut string_intern,
@@ -1644,6 +1753,8 @@ pub fn emit_llvm_ir_with_build_options(
     ir.push_str("declare i64 @tenon_list_filled(i64, i64, i64)\n");
     ir.push_str("declare i64 @tenon_flat_list_filled(i64, i64, ptr)\n");
     ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr)\n");
+    ir.push_str("declare i64 @tenon_flat_pod_list_filled(i64, i64, ptr)\n");
+    ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr)\n");
     ir.push_str("declare i64 @tenon_arena_enter()\n");
     ir.push_str("declare void @tenon_arena_exit(i64)\n");
     ir.push_str("declare i64 @tenon_list_pop_shrink(i64)\n");
@@ -1829,6 +1940,9 @@ struct LlvmFnGen<'a> {
     non_escaping_vars: &'a BTreeMap<String, BTreeSet<String>>,
     stack_promotable_vars: &'a BTreeMap<String, BTreeSet<String>>,
     last_use_move_spans: &'a BTreeMap<String, BTreeSet<usize>>,
+    non_escaping_pod_params: &'a BTreeSet<(String, usize)>,
+    sret_pod_fns: &'a BTreeMap<String, LlvmRecordLayout>,
+    opt_unboxed_fns: &'a BTreeSet<String>,
     checked_overflow: bool,
     string_globals: &'a mut Vec<(String, String)>,
     string_intern: &'a mut BTreeMap<String, String>,
@@ -1855,9 +1969,17 @@ struct LlvmFnGen<'a> {
     loop_stack: Vec<LlvmLoopCtx>,
     fn_returns_rc: bool,
     fn_ret_ty: Option<TypeExpr>,
+    sret_out: Option<(String, LlvmRecordLayout)>,
+    opt_unboxed_ret: bool,
     self_var: Option<String>,
     cur_fn_preemptible: bool,
     terminated: bool,
+}
+
+#[derive(Clone, Copy)]
+enum DirectCallMode<'a> {
+    Sret(&'a str),
+    OptUnboxed,
 }
 
 impl<'a> LlvmFnGen<'a> {
@@ -1881,6 +2003,9 @@ impl<'a> LlvmFnGen<'a> {
         non_escaping_vars: &'a BTreeMap<String, BTreeSet<String>>,
         stack_promotable_vars: &'a BTreeMap<String, BTreeSet<String>>,
         last_use_move_spans: &'a BTreeMap<String, BTreeSet<usize>>,
+        non_escaping_pod_params: &'a BTreeSet<(String, usize)>,
+        sret_pod_fns: &'a BTreeMap<String, LlvmRecordLayout>,
+        opt_unboxed_fns: &'a BTreeSet<String>,
         checked_overflow: bool,
         string_globals: &'a mut Vec<(String, String)>,
         string_intern: &'a mut BTreeMap<String, String>,
@@ -1908,6 +2033,9 @@ impl<'a> LlvmFnGen<'a> {
             non_escaping_vars,
             stack_promotable_vars,
             last_use_move_spans,
+            non_escaping_pod_params,
+            sret_pod_fns,
+            opt_unboxed_fns,
             checked_overflow,
             string_globals,
             string_intern,
@@ -1934,6 +2062,8 @@ impl<'a> LlvmFnGen<'a> {
             loop_stack: Vec::new(),
             fn_returns_rc: false,
             fn_ret_ty: None,
+            sret_out: None,
+            opt_unboxed_ret: false,
             self_var: None,
             cur_fn_preemptible: false,
             terminated: false,
@@ -2860,6 +2990,620 @@ impl<'a> LlvmFnGen<'a> {
                 ok_l, data, base, ep, data, idx_val, v32, ep, end_l, end_l
             ));
         }
+    }
+
+    fn pod_record_elem_info(&self, ty: &TypeExpr) -> Option<LlvmRecordLayout> {
+        pod_record_layout_of_ty(ty, self.alias_bases, self.records)
+    }
+
+    /// Returns `Some(layout)` if `ty` is `List[PodRecord]` where `PodRecord` has 1..=8 pure scalar
+    /// (non-RC, non-`repr(C)`) fields, stored contiguously inline with `TAG_FLAT_POD_LIST = 21`.
+    fn flat_pod_record_list_info(&self, ty: &TypeExpr) -> Option<LlvmRecordLayout> {
+        match resolve_alias_ty(ty, self.alias_bases) {
+            TypeExpr::Named { name, args, .. } if name == "List" && args.len() == 1 => {
+                self.pod_record_elem_info(&args[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// Allocates an entry-block stack `TenonObj` (`rc = -2`, immortal sentinel) for a non-escaping
+    /// small POD record, returning `(obj_i64_ptrtoint, fields_ptr)`.
+    fn emit_alloc_stack_pod_record(&mut self, layout: &LlvmRecordLayout) -> (String, String) {
+        let nfields = layout.fields.len();
+        let nwords = 5 + nfields.max(1);
+        self.slot_id += 1;
+        let stk_arr = format!("%stkrec_{}", self.slot_id);
+        self.entry_allocas
+            .push_str(&format!("  {} = alloca [{} x i64], align 8\n", stk_arr, nwords));
+        let p_rc = self.fresh_tmp();
+        let p_tag = self.fresh_tmp();
+        let p_len = self.fresh_tmp();
+        let p_cap = self.fresh_tmp();
+        let p_mask = self.fresh_tmp();
+        let fields_ptr = self.fresh_tmp();
+        let obj = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n  store i64 -2, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 1\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 2\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 3\n  store i64 {}, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 4\n  store i64 0, ptr {}, align 8\n  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 5\n  {} = ptrtoint ptr {} to i64\n",
+            p_rc, nwords, stk_arr, p_rc,
+            p_tag, nwords, stk_arr, layout.tag, p_tag,
+            p_len, nwords, stk_arr, nfields, p_len,
+            p_cap, nwords, stk_arr, nfields.max(1), p_cap,
+            p_mask, nwords, stk_arr, p_mask,
+            fields_ptr, nwords, stk_arr,
+            obj, stk_arr
+        ));
+        (obj, fields_ptr)
+    }
+
+    fn emit_flat_pod_load_to_fields_ptr(
+        &mut self,
+        list_val: &str,
+        idx_val: &str,
+        fields_ptr: &str,
+        nfields: usize,
+        is_safe: bool,
+    ) {
+        if is_safe {
+            let base = self.fresh_tmp();
+            let data = self.fresh_tmp();
+            let elem_off = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                base, list_val, data, base, elem_off, idx_val, nfields
+            ));
+            for fi in 0..nfields {
+                let widx = if fi == 0 {
+                    elem_off.clone()
+                } else {
+                    let t = self.fresh_tmp();
+                    self.code
+                        .push_str(&format!("  {} = add i64 {}, {}\n", t, elem_off, fi));
+                    t
+                };
+                let sp = self.fresh_tmp();
+                let fv = self.fresh_tmp();
+                let dp = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !7\n",
+                    sp, data, widx, fv, sp, dp, fields_ptr, fi, fv, dp
+                ));
+            }
+        } else {
+            let chk_l = self.fresh_lbl("fpod_chk");
+            let ok_l = self.fresh_lbl("fpod_ok");
+            let oob_l = self.fresh_lbl("fpod_oob");
+            let end_l = self.fresh_lbl("fpod_end");
+            let nz = self.fresh_tmp();
+            let base = self.fresh_tmp();
+            let lp = self.fresh_tmp();
+            let len_v = self.fresh_tmp();
+            let in_b = self.fresh_tmp();
+            let data = self.fresh_tmp();
+            let elem_off = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                nz, list_val, nz, chk_l, oob_l,
+                chk_l, base, list_val, lp, base, len_v, lp, in_b, idx_val, len_v, in_b, ok_l, oob_l,
+                ok_l, data, base, elem_off, idx_val, nfields
+            ));
+            for fi in 0..nfields {
+                let widx = if fi == 0 {
+                    elem_off.clone()
+                } else {
+                    let t = self.fresh_tmp();
+                    self.code
+                        .push_str(&format!("  {} = add i64 {}, {}\n", t, elem_off, fi));
+                    t
+                };
+                let sp = self.fresh_tmp();
+                let fv = self.fresh_tmp();
+                let dp = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !7\n",
+                    sp, data, widx, fv, sp, dp, fields_ptr, fi, fv, dp
+                ));
+            }
+            self.code.push_str(&format!("  br label %{}\n{}:\n", end_l, oob_l));
+            for fi in 0..nfields {
+                let dp = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 0, ptr {}, align 8, !tbaa !7\n",
+                    dp, fields_ptr, fi, dp
+                ));
+            }
+            self.code.push_str(&format!("  br label %{}\n{}:\n", end_l, end_l));
+        }
+    }
+
+    fn emit_flat_pod_load_heap(
+        &mut self,
+        list_val: &str,
+        idx_val: &str,
+        layout: &LlvmRecordLayout,
+        is_safe: bool,
+    ) -> String {
+        let nfields = layout.fields.len();
+        let obj = self.fresh_tmp();
+        let obj_ptr = self.fresh_tmp();
+        let fields_ptr = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = call i64 @tenon_rc_alloc(i64 {}, i64 {})\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n",
+            obj, layout.tag, nfields, obj_ptr, obj, fields_ptr, obj_ptr
+        ));
+        self.emit_flat_pod_load_to_fields_ptr(list_val, idx_val, &fields_ptr, nfields, is_safe);
+        obj
+    }
+
+    fn emit_flat_pod_field_load(
+        &mut self,
+        list_val: &str,
+        idx_val: &str,
+        nfields: usize,
+        fidx: usize,
+        is_safe: bool,
+    ) -> String {
+        if is_safe {
+            let base = self.fresh_tmp();
+            let data = self.fresh_tmp();
+            let elem_off = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                base, list_val, data, base, elem_off, idx_val, nfields
+            ));
+            let widx = if fidx == 0 {
+                elem_off
+            } else {
+                let t = self.fresh_tmp();
+                self.code
+                    .push_str(&format!("  {} = add i64 {}, {}\n", t, elem_off, fidx));
+                t
+            };
+            let sp = self.fresh_tmp();
+            let fv = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n",
+                sp, data, widx, fv, sp
+            ));
+            fv
+        } else {
+            self.slot_id += 1;
+            let rslot = format!("%fpf_{}", self.slot_id);
+            self.entry_allocas
+                .push_str(&format!("  {} = alloca i64, align 8\n", rslot));
+            let chk_l = self.fresh_lbl("fpf_chk");
+            let ok_l = self.fresh_lbl("fpf_ok");
+            let oob_l = self.fresh_lbl("fpf_oob");
+            let end_l = self.fresh_lbl("fpf_end");
+            let nz = self.fresh_tmp();
+            let base = self.fresh_tmp();
+            let lp = self.fresh_tmp();
+            let len_v = self.fresh_tmp();
+            let in_b = self.fresh_tmp();
+            let data = self.fresh_tmp();
+            let elem_off = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                nz, list_val, nz, chk_l, oob_l,
+                chk_l, base, list_val, lp, base, len_v, lp, in_b, idx_val, len_v, in_b, ok_l, oob_l,
+                ok_l, data, base, elem_off, idx_val, nfields
+            ));
+            let widx = if fidx == 0 {
+                elem_off
+            } else {
+                let t = self.fresh_tmp();
+                self.code
+                    .push_str(&format!("  {} = add i64 {}, {}\n", t, elem_off, fidx));
+                t
+            };
+            let sp = self.fresh_tmp();
+            let fv = self.fresh_tmp();
+            let out = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  store i64 {}, ptr {}, align 8\n  br label %{}\n{}:\n  store i64 0, ptr {}, align 8\n  br label %{}\n{}:\n  {} = load i64, ptr {}, align 8\n",
+                sp, data, widx, fv, sp, fv, rslot, end_l,
+                oob_l, rslot, end_l,
+                end_l, out, rslot
+            ));
+            out
+        }
+    }
+
+    fn emit_flat_pod_store_from_fields_ptr(
+        &mut self,
+        list_val: &str,
+        idx_val: &str,
+        fields_ptr: &str,
+        nfields: usize,
+        is_safe: bool,
+    ) {
+        let base = self.fresh_tmp();
+        let data = self.fresh_tmp();
+        let elem_off = self.fresh_tmp();
+        if is_safe {
+            self.code.push_str(&format!(
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                base, list_val, data, base, elem_off, idx_val, nfields
+            ));
+            for fi in 0..nfields {
+                let sp = self.fresh_tmp();
+                let fv = self.fresh_tmp();
+                let widx = if fi == 0 {
+                    elem_off.clone()
+                } else {
+                    let t = self.fresh_tmp();
+                    self.code
+                        .push_str(&format!("  {} = add i64 {}, {}\n", t, elem_off, fi));
+                    t
+                };
+                let dp = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !7\n",
+                    sp, fields_ptr, fi, fv, sp, dp, data, widx, fv, dp
+                ));
+            }
+        } else {
+            let ok_l = self.fresh_lbl("fpods_ok");
+            let end_l = self.fresh_lbl("fpods_end");
+            let lp = self.fresh_tmp();
+            let len_v = self.fresh_tmp();
+            let in_b = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 16\n  {} = load i64, ptr {}, align 8, !tbaa !8\n  {} = icmp ult i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n  {} = mul i64 {}, {}\n",
+                base, list_val, lp, base, len_v, lp, in_b, idx_val, len_v, in_b, ok_l, end_l,
+                ok_l, data, base, elem_off, idx_val, nfields
+            ));
+            for fi in 0..nfields {
+                let sp = self.fresh_tmp();
+                let fv = self.fresh_tmp();
+                let widx = if fi == 0 {
+                    elem_off.clone()
+                } else {
+                    let t = self.fresh_tmp();
+                    self.code
+                        .push_str(&format!("  {} = add i64 {}, {}\n", t, elem_off, fi));
+                    t
+                };
+                let dp = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !7\n",
+                    sp, fields_ptr, fi, fv, sp, dp, data, widx, fv, dp
+                ));
+            }
+            self.code.push_str(&format!("  br label %{}\n{}:\n", end_l, end_l));
+        }
+    }
+
+    /// Evaluates a POD record expression directly into `fields_ptr` (`[nfields x i64]`) with ZERO
+    /// heap allocation whenever the expression is a `RecordLit`, an `__sret` call, or a flat
+    /// `List[PodRecord]` index.
+    fn emit_eval_pod_into_fields_ptr(
+        &mut self,
+        expr: &Expr,
+        fields_ptr: &str,
+        layout: &LlvmRecordLayout,
+    ) -> Result<(), String> {
+        let nfields = layout.fields.len();
+        match &expr.kind {
+            ExprKind::RecordLit { fields, .. } => {
+                // Zero-initialize any omitted fields defensively, then write provided fields
+                let mut written = vec![false; nfields];
+                for (fname, fexpr) in fields {
+                    if let Some((idx, _)) = layout
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.name == *fname)
+                    {
+                        let mut temps = Vec::new();
+                        let fv = self.lower_expr_borrowed(fexpr, &mut temps)?;
+                        if self.terminated {
+                            return Ok(());
+                        }
+                        self.flush_temps(&temps);
+                        let dp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !7\n",
+                            dp, fields_ptr, idx, fv, dp
+                        ));
+                        written[idx] = true;
+                    }
+                }
+                for (idx, w) in written.into_iter().enumerate() {
+                    if !w {
+                        let dp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 0, ptr {}, align 8, !tbaa !7\n",
+                            dp, fields_ptr, idx, dp
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fname) if self.sret_pod_fns.get(fname).is_some_and(|l| l.tag == layout.tag && l.fields.len() == nfields)) =>
+            {
+                let ExprKind::Ident(fname) = &callee.kind else {
+                    unreachable!()
+                };
+                let _ = self.emit_direct_call_common(fname, args, DirectCallMode::Sret(fields_ptr))?;
+                Ok(())
+            }
+            ExprKind::Index { target, index }
+                if self
+                    .flat_pod_record_list_info(&self.infer_expr_type(target))
+                    .is_some_and(|l| l.tag == layout.tag && l.fields.len() == nfields) =>
+            {
+                let mut temps = Vec::new();
+                let t = self.lower_expr_borrowed(target, &mut temps)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let i = self.lower_expr_borrowed(index, &mut temps)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let is_safe = self.proved_safe_indices.contains(&expr.span.start);
+                self.emit_flat_pod_load_to_fields_ptr(&t, &i, fields_ptr, nfields, is_safe);
+                self.flush_temps(&temps);
+                Ok(())
+            }
+            _ => {
+                let mut temps = Vec::new();
+                let v = self.lower_expr_borrowed(expr, &mut temps)?;
+                if self.terminated {
+                    return Ok(());
+                }
+                let ok_l = self.fresh_lbl("cpod_ok");
+                let nil_l = self.fresh_lbl("cpod_nil");
+                let end_l = self.fresh_lbl("cpod_end");
+                let nz = self.fresh_tmp();
+                let obj_p = self.fresh_tmp();
+                let src_f = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n",
+                    nz, v, nz, ok_l, nil_l, ok_l, obj_p, v, src_f, obj_p
+                ));
+                for fi in 0..nfields {
+                    let sp = self.fresh_tmp();
+                    let fv = self.fresh_tmp();
+                    let dp = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  {} = load i64, ptr {}, align 8, !tbaa !7\n  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 {}, ptr {}, align 8, !tbaa !7\n",
+                        sp, src_f, fi, fv, sp, dp, fields_ptr, fi, fv, dp
+                    ));
+                }
+                self.code.push_str(&format!("  br label %{}\n{}:\n", end_l, nil_l));
+                for fi in 0..nfields {
+                    let dp = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n  store i64 0, ptr {}, align 8, !tbaa !7\n",
+                        dp, fields_ptr, fi, dp
+                    ));
+                }
+                self.code.push_str(&format!("  br label %{}\n{}:\n", end_l, end_l));
+                self.flush_temps(&temps);
+                Ok(())
+            }
+        }
+    }
+
+    /// Evaluates an `Option[Scalar]` expression into unboxed `(is_some: i1, payload: i64)` with
+    /// ZERO heap allocation for `None`, `Some(x)`, and `__opt_unboxed` calls.
+    fn emit_eval_opt_scalar(&mut self, expr: &Expr) -> Result<(String, String), String> {
+        match &expr.kind {
+            ExprKind::Ident(s) if s == "None" => Ok(("false".into(), "0".into())),
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(s) if s == "Some") && args.len() == 1 =>
+            {
+                let mut temps = Vec::new();
+                let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                if !self.terminated {
+                    self.flush_temps(&temps);
+                }
+                Ok(("true".into(), v))
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fname) if self.opt_unboxed_fns.contains(fname)) =>
+            {
+                let ExprKind::Ident(fname) = &callee.kind else {
+                    unreachable!()
+                };
+                let opt = self.emit_direct_call_common(fname, args, DirectCallMode::OptUnboxed)?;
+                if self.terminated {
+                    return Ok(("false".into(), "0".into()));
+                }
+                let is_some = self.fresh_tmp();
+                let payload = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = extractvalue {{ i1, i64 }} {}, 0\n  {} = extractvalue {{ i1, i64 }} {}, 1\n",
+                    is_some, opt, payload, opt
+                ));
+                Ok((is_some, payload))
+            }
+            _ => {
+                let mut temps = Vec::new();
+                let obj = self.lower_expr_borrowed(expr, &mut temps)?;
+                if self.terminated {
+                    return Ok(("false".into(), "0".into()));
+                }
+                self.slot_id += 1;
+                let tslot = format!("%uopt_t_{}", self.slot_id);
+                let vslot = format!("%uopt_v_{}", self.slot_id);
+                self.entry_allocas.push_str(&format!(
+                    "  {} = alloca i1\n  {} = alloca i64\n",
+                    tslot, vslot
+                ));
+                let chk_l = self.fresh_lbl("uopt_chk");
+                let some_l = self.fresh_lbl("uopt_some");
+                let none_l = self.fresh_lbl("uopt_none");
+                let end_l = self.fresh_lbl("uopt_end");
+                let nz = self.fresh_tmp();
+                let tag = self.fresh_tmp();
+                let is_s = self.fresh_tmp();
+                let pv = self.fresh_tmp();
+                let out_t = self.fresh_tmp();
+                let out_v = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = call i64 @tenon_rc_get_tag(i64 {})\n  {} = icmp eq i64 {}, {}\n  br i1 {}, label %{}, label %{}\n{}:\n  {} = call i64 @__tn_slot_get(i64 {}, i64 0)\n  store i1 true, ptr {}\n  store i64 {}, ptr {}\n  br label %{}\n{}:\n  store i1 false, ptr {}\n  store i64 0, ptr {}\n  br label %{}\n{}:\n  {} = load i1, ptr {}\n  {} = load i64, ptr {}\n",
+                    nz, obj, nz, chk_l, none_l,
+                    chk_l, tag, obj, is_s, tag, TAG_SOME, is_s, some_l, none_l,
+                    some_l, pv, obj, tslot, pv, vslot, end_l,
+                    none_l, tslot, vslot, end_l,
+                    end_l, out_t, tslot, out_v, vslot
+                ));
+                self.flush_temps(&temps);
+                Ok((out_t, out_v))
+            }
+        }
+    }
+
+    fn emit_direct_call_common(
+        &mut self,
+        fname: &str,
+        args: &[CallArg],
+        mode: DirectCallMode<'_>,
+    ) -> Result<String, String> {
+        let meta = self.fn_metas.get(fname).cloned();
+        let mut temps = Vec::new();
+        let mut avals = Vec::new();
+        let mut writebacks: Vec<(String, String)> = Vec::new();
+        let mut field_writebacks: Vec<(String, usize, String)> = Vec::new();
+        if let DirectCallMode::Sret(out_ptr) = mode {
+            avals.push(format!("ptr {}", out_ptr));
+        }
+        for (idx, a) in args.iter().enumerate() {
+            let is_inout = meta
+                .as_ref()
+                .and_then(|m| m.params_inout.get(idx).copied())
+                .unwrap_or(false);
+            let pty = meta.as_ref().and_then(|m| m.param_tys.get(idx));
+            if is_inout {
+                match &a.value.kind {
+                    ExprKind::Ident(vn) => {
+                        let cur = self.load_ident_val(vn)?;
+                        self.slot_id += 1;
+                        let tmp_slot = format!("%io_{}_{}", self.slot_id, idx);
+                        self.entry_allocas
+                            .push_str(&format!("  {} = alloca i64\n", tmp_slot));
+                        let addr_i = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  store i64 {}, ptr {}\n  {} = ptrtoint ptr {} to i64\n",
+                            cur, tmp_slot, addr_i, tmp_slot
+                        ));
+                        avals.push(format!("i64 {}", addr_i));
+                        writebacks.push((vn.clone(), tmp_slot));
+                    }
+                    ExprKind::Field { target: obj, field }
+                        if matches!(&obj.kind, ExprKind::Ident(_)) =>
+                    {
+                        let ExprKind::Ident(vn) = &obj.kind else {
+                            unreachable!()
+                        };
+                        let (fidx, _) = self.resolve_field_layout(obj, field)?;
+                        let cur_obj = self.load_ident_val(vn)?;
+                        let uniq_obj = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                            uniq_obj, cur_obj
+                        ));
+                        let vslot = self.var_ptrs[vn].clone();
+                        if self.inout_vars.contains(vn) {
+                            let ai = self.fresh_tmp();
+                            let ap = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                ai, vslot, ap, ai, uniq_obj, ap
+                            ));
+                        } else {
+                            self.code.push_str(&format!(
+                                "  store i64 {}, ptr {}\n",
+                                uniq_obj, vslot
+                            ));
+                        }
+                        let cur_fv = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
+                            cur_fv, uniq_obj, fidx
+                        ));
+                        self.slot_id += 1;
+                        let tmp_slot = format!("%iof_{}_{}", self.slot_id, idx);
+                        self.entry_allocas
+                            .push_str(&format!("  {} = alloca i64\n", tmp_slot));
+                        let addr_i = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  store i64 {}, ptr {}\n  {} = ptrtoint ptr {} to i64\n",
+                            cur_fv, tmp_slot, addr_i, tmp_slot
+                        ));
+                        avals.push(format!("i64 {}", addr_i));
+                        field_writebacks.push((uniq_obj, fidx, tmp_slot));
+                    }
+                    _ => {
+                        return Err("inout arg must be variable or record field".into());
+                    }
+                }
+            } else if matches!(&a.value.kind, ExprKind::List(es) if es.is_empty()) && pty.is_some()
+            {
+                let lv = self.lower_expr_owned(&a.value, pty)?;
+                if self.terminated {
+                    return Ok("0".into());
+                }
+                temps.push(lv.clone());
+                avals.push(format!("i64 {}", lv));
+            } else {
+                let av = self.lower_expr_borrowed(&a.value, &mut temps)?;
+                if self.terminated {
+                    return Ok("0".into());
+                }
+                avals.push(format!("i64 {}", av));
+            }
+        }
+        let ret_tmp = match mode {
+            DirectCallMode::Sret(_) => {
+                self.code.push_str(&format!(
+                    "  call void @tenon_fn_{}__sret({})\n",
+                    sanitize(fname),
+                    avals.join(", ")
+                ));
+                "0".into()
+            }
+            DirectCallMode::OptUnboxed => {
+                let res = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = call {{ i1, i64 }} @tenon_fn_{}__opt_unboxed({})\n",
+                    res,
+                    sanitize(fname),
+                    avals.join(", ")
+                ));
+                res
+            }
+        };
+        self.flush_temps(&temps);
+        for (vn, tmp_slot) in writebacks {
+            let updated = self.fresh_tmp();
+            let vslot = self.var_ptrs[&vn].clone();
+            self.code
+                .push_str(&format!("  {} = load i64, ptr {}\n", updated, tmp_slot));
+            if self.inout_vars.contains(&vn) {
+                let ai = self.fresh_tmp();
+                let ap = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                    ai, vslot, ap, ai, updated, ap
+                ));
+            } else {
+                self.code
+                    .push_str(&format!("  store i64 {}, ptr {}\n", updated, vslot));
+            }
+        }
+        for (uniq_obj, fidx, tmp_slot) in field_writebacks {
+            let updated = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                updated, tmp_slot, uniq_obj, fidx, updated
+            ));
+        }
+        Ok(ret_tmp)
     }
 
     fn simd_elem_info(&self, ty: &TypeExpr) -> Option<(&'static str, usize, i64)> {
@@ -4407,6 +5151,154 @@ impl<'a> LlvmFnGen<'a> {
         ))
     }
 
+    fn emit_sret_pod_fn(
+        &mut self,
+        f: &FnDecl,
+        layout: &LlvmRecordLayout,
+    ) -> Result<String, String> {
+        let mut param_list = vec!["ptr noalias %__sret_out".to_string()];
+        for (i, p) in f.params.iter().enumerate() {
+            let pname = format!("%arg_{}", i);
+            param_list.push(format!("i64 {}", pname));
+            let slot = self.fresh_var_slot(&p.name);
+            self.code
+                .push_str(&format!("  store i64 {}, ptr {}\n", pname, slot));
+            self.var_types.insert(p.name.clone(), p.ty.clone());
+            if self.type_is_rc(&p.ty) {
+                self.borrowed_rc_vars.insert(p.name.clone());
+            }
+            if p.is_inout {
+                self.inout_vars.insert(p.name.clone());
+            }
+        }
+        self.fn_returns_rc = true;
+        self.fn_ret_ty = f.ret_ty.clone();
+        self.sret_out = Some(("%__sret_out".to_string(), layout.clone()));
+        self.opt_unboxed_ret = false;
+        self.always_unique_vars = collect_always_unique_locals(&f.body);
+        if let Some(ne) = self.non_escaping_vars.get(&f.name) {
+            self.always_unique_vars.extend(ne.iter().cloned());
+        }
+        self.cur_stack_promotable = self
+            .stack_promotable_vars
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_default();
+        self.cur_last_use_move_spans = self
+            .last_use_move_spans
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_default();
+        self.cur_fn_preemptible = false;
+        self.active_arena_mark = None;
+
+        let mut synth_stmts = f.body.stmts.clone();
+        if let Some(tail) = &f.body.tail {
+            synth_stmts.push(Stmt::Return {
+                value: Some((**tail).clone()),
+                span: f.body.span,
+            });
+        }
+        let synth_body = Block {
+            stmts: synth_stmts,
+            tail: None,
+            span: f.body.span,
+        };
+        let _ = self.lower_block(&synth_body, false, None)?;
+        if !self.terminated {
+            for fi in 0..layout.fields.len() {
+                let dp = self.fresh_tmp();
+                self.code.push_str(&format!(
+                    "  {} = getelementptr inbounds i64, ptr %__sret_out, i64 {}\n  store i64 0, ptr {}, align 8\n",
+                    dp, fi, dp
+                ));
+            }
+            self.code.push_str("  ret void\n");
+        }
+        let inline_attr = if fn_is_small_non_recursive_leaf(f) {
+            " alwaysinline"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "define internal void @tenon_fn_{}__sret({}){} {{\nentry:\n{}{}}}\n",
+            sanitize(&f.name),
+            param_list.join(", "),
+            inline_attr,
+            self.entry_allocas,
+            self.code
+        ))
+    }
+
+    fn emit_opt_unboxed_fn(&mut self, f: &FnDecl) -> Result<String, String> {
+        let mut param_list = Vec::new();
+        for (i, p) in f.params.iter().enumerate() {
+            let pname = format!("%arg_{}", i);
+            param_list.push(format!("i64 {}", pname));
+            let slot = self.fresh_var_slot(&p.name);
+            self.code
+                .push_str(&format!("  store i64 {}, ptr {}\n", pname, slot));
+            self.var_types.insert(p.name.clone(), p.ty.clone());
+            if self.type_is_rc(&p.ty) {
+                self.borrowed_rc_vars.insert(p.name.clone());
+            }
+            if p.is_inout {
+                self.inout_vars.insert(p.name.clone());
+            }
+        }
+        self.fn_returns_rc = true;
+        self.fn_ret_ty = f.ret_ty.clone();
+        self.sret_out = None;
+        self.opt_unboxed_ret = true;
+        self.always_unique_vars = collect_always_unique_locals(&f.body);
+        if let Some(ne) = self.non_escaping_vars.get(&f.name) {
+            self.always_unique_vars.extend(ne.iter().cloned());
+        }
+        self.cur_stack_promotable = self
+            .stack_promotable_vars
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_default();
+        self.cur_last_use_move_spans = self
+            .last_use_move_spans
+            .get(&f.name)
+            .cloned()
+            .unwrap_or_default();
+        self.cur_fn_preemptible = false;
+        self.active_arena_mark = None;
+
+        let mut synth_stmts = f.body.stmts.clone();
+        if let Some(tail) = &f.body.tail {
+            synth_stmts.push(Stmt::Return {
+                value: Some((**tail).clone()),
+                span: f.body.span,
+            });
+        }
+        let synth_body = Block {
+            stmts: synth_stmts,
+            tail: None,
+            span: f.body.span,
+        };
+        let _ = self.lower_block(&synth_body, false, None)?;
+        if !self.terminated {
+            self.code
+                .push_str("  ret { i1, i64 } { i1 false, i64 0 }\n");
+        }
+        let inline_attr = if fn_is_small_non_recursive_leaf(f) {
+            " alwaysinline"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "define internal {{ i1, i64 }} @tenon_fn_{}__opt_unboxed({}){} {{\nentry:\n{}{}}}\n",
+            sanitize(&f.name),
+            param_list.join(", "),
+            inline_attr,
+            self.entry_allocas,
+            self.code
+        ))
+    }
+
     fn emit_record_parser(
         &mut self,
         rname: &str,
@@ -4698,16 +5590,77 @@ impl<'a> LlvmFnGen<'a> {
         self.rc_scopes.push(Vec::new());
 
         let mut last = "0".to_string();
-        for stmt in &blk.stmts {
+        for (stmt_idx, stmt) in blk.stmts.iter().enumerate() {
             if self.terminated {
                 break;
             }
             match stmt {
                 Stmt::Let {
-                    name, ty, value, span, ..
+                    name, ty, value, is_mut, span, ..
                 } => {
+                    // Unboxed discarded `Option[Scalar]` call: `let _ = m.remove(k)` / `let _ = xs.pop()` -> ZERO heap alloc!
+                    if name == "_" {
+                        if let ExprKind::Call { callee, args } = &value.kind {
+                            if let ExprKind::Ident(fname) = &callee.kind {
+                                if self.opt_unboxed_fns.contains(fname) {
+                                    let _ = self.emit_direct_call_common(
+                                        fname,
+                                        args,
+                                        DirectCallMode::OptUnboxed,
+                                    )?;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let effective_ty = ty.clone().unwrap_or_else(|| self.infer_expr_type(value));
-                    // Tier-2 Stack Promotion: non-escaping immutable scalar-only RecordLit -> LLVM entry `alloca`!
+                    // Value-Layout Stack Promotion: non-escaping immutable small POD record bound
+                    // from a `RecordLit`, an `__sret` call, or a flat `List[PodRecord]` index ->
+                    // entry-block stack `TenonObj` (`rc = -2`) with ZERO heap allocation & ZERO RC!
+                    if !*is_mut && name != "_" {
+                        if let Some(layout) = self.pod_record_elem_info(&effective_ty) {
+                            let rhs_supports_stack = matches!(&value.kind, ExprKind::RecordLit { .. })
+                                || matches!(
+                                    &value.kind,
+                                    ExprKind::Call { callee, .. }
+                                    if matches!(&callee.kind, ExprKind::Ident(fname) if self.sret_pod_fns.get(fname).is_some_and(|l| l.tag == layout.tag && l.fields.len() == layout.fields.len()))
+                                )
+                                || matches!(
+                                    &value.kind,
+                                    ExprKind::Index { target, .. }
+                                    if self.flat_pod_record_list_info(&self.infer_expr_type(target)).is_some_and(|l| l.tag == layout.tag && l.fields.len() == layout.fields.len())
+                                );
+                            if rhs_supports_stack
+                                && (self.cur_stack_promotable.contains(name)
+                                    || local_pod_is_stack_safe(
+                                        name,
+                                        &blk.stmts[stmt_idx + 1..],
+                                        blk.tail.as_deref(),
+                                        self.non_escaping_pod_params,
+                                        &self.var_types,
+                                        self.records,
+                                        self.alias_bases,
+                                    ))
+                            {
+                                let (obj, fields_ptr) = self.emit_alloc_stack_pod_record(&layout);
+                                self.emit_eval_pod_into_fields_ptr(value, &fields_ptr, &layout)?;
+                                if self.terminated {
+                                    break;
+                                }
+                                let slot = self.fresh_var_slot(name);
+                                let dbg = self.dbg_suffix(*span);
+                                self.code.push_str(&format!(
+                                    "  store i64 {}, ptr {}{}\n",
+                                    obj, slot, dbg
+                                ));
+                                self.var_types.insert(name.clone(), effective_ty);
+                                self.owned_rc_vars.remove(name);
+                                self.borrowed_rc_vars.insert(name.clone());
+                                continue;
+                            }
+                        }
+                    }
+                    // Tier-2 Stack Promotion fallback for larger scalar-only RecordLits (> 8 fields)
                     if self.cur_stack_promotable.contains(name) {
                         if let ExprKind::RecordLit {
                             name: rname,
@@ -4898,6 +5851,35 @@ impl<'a> LlvmFnGen<'a> {
                                     v32, vv, v32, vslot, res, xs_val, vslot
                                 ));
                                 self.flush_temps(&temps);
+                                res
+                            } else if let Some(pod_lay) = target_ty
+                                .as_ref()
+                                .and_then(|t| self.flat_pod_record_list_info(t))
+                                .or_else(|| self.pod_record_elem_info(&self.infer_expr_type(&args[1].value)))
+                            {
+                                let nfields = pod_lay.fields.len();
+                                let elem_bytes = nfields * 8;
+                                let xs_val = self.load_ident_val(name)?;
+                                self.slot_id += 1;
+                                let vslot = format!("%fpodpush_{}", self.slot_id);
+                                self.entry_allocas.push_str(&format!(
+                                    "  {} = alloca [{} x i64], align 8\n",
+                                    vslot, nfields
+                                ));
+                                let fptr = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                    fptr, nfields, vslot
+                                ));
+                                self.emit_eval_pod_into_fields_ptr(&args[1].value, &fptr, &pod_lay)?;
+                                if self.terminated {
+                                    break;
+                                }
+                                let res = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = call i64 @tenon_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
+                                    res, xs_val, elem_bytes, fptr
+                                ));
                                 res
                             } else {
                             let elem_is_rc = target_ty
@@ -5392,6 +6374,57 @@ impl<'a> LlvmFnGen<'a> {
                                     };
                                     self.emit_flat_scalar4_store(&uniq_list, &idx_v, &final_v, is_safe);
                                     self.flush_temps(&temps);
+                                } else if let Some(pod_lay) = self
+                                    .var_types
+                                    .get(vname)
+                                    .and_then(|t| self.flat_pod_record_list_info(t))
+                                {
+                                    let nfields = pod_lay.fields.len();
+                                    self.slot_id += 1;
+                                    let tmp_arr = format!("%fpodst_{}", self.slot_id);
+                                    self.entry_allocas.push_str(&format!(
+                                        "  {} = alloca [{} x i64], align 8\n",
+                                        tmp_arr, nfields
+                                    ));
+                                    let fptr = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                        fptr, nfields, tmp_arr
+                                    ));
+                                    self.emit_eval_pod_into_fields_ptr(value, &fptr, &pod_lay)?;
+                                    if self.terminated {
+                                        break;
+                                    }
+                                    let cur_list = self.load_ident_val(vname)?;
+                                    let is_always_uniq = self.always_unique_vars.contains(vname);
+                                    let uniq_list = if is_always_uniq {
+                                        cur_list
+                                    } else {
+                                        let u = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                            u, cur_list
+                                        ));
+                                        let vslot = self.var_ptrs[vname].clone();
+                                        if self.inout_vars.contains(vname) {
+                                            let ai = self.fresh_tmp();
+                                            let ap = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                ai, vslot, ap, ai, u, ap
+                                            ));
+                                        } else {
+                                            self.code.push_str(&format!(
+                                                "  store i64 {}, ptr {}\n",
+                                                u, vslot
+                                            ));
+                                        }
+                                        u
+                                    };
+                                    let is_safe = self.proved_safe_indices.contains(&target.span.start);
+                                    self.emit_flat_pod_store_from_fields_ptr(
+                                        &uniq_list, &idx_v, &fptr, nfields, is_safe,
+                                    );
                                 } else {
                                     let elem_ty = self
                                         .var_types
@@ -5502,6 +6535,56 @@ impl<'a> LlvmFnGen<'a> {
                                     unreachable!()
                                 };
                                 let (fidx, fl) = self.resolve_field_layout(obj, field)?;
+                                if let Some(pod_lay) =
+                                    fl.as_ref().and_then(|f| self.flat_pod_record_list_info(&f.ty))
+                                {
+                                    let nfields = pod_lay.fields.len();
+                                    self.slot_id += 1;
+                                    let tmp_arr = format!("%fpodfst_{}", self.slot_id);
+                                    self.entry_allocas.push_str(&format!(
+                                        "  {} = alloca [{} x i64], align 8\n",
+                                        tmp_arr, nfields
+                                    ));
+                                    let fptr = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                        fptr, nfields, tmp_arr
+                                    ));
+                                    self.emit_eval_pod_into_fields_ptr(value, &fptr, &pod_lay)?;
+                                    if self.terminated {
+                                        break;
+                                    }
+                                    let cur_obj = self.load_ident_val(vname)?;
+                                    let uniq_obj = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                        uniq_obj, cur_obj
+                                    ));
+                                    let vslot = self.var_ptrs[vname].clone();
+                                    if self.inout_vars.contains(vname) {
+                                        let ai = self.fresh_tmp();
+                                        let ap = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                            ai, vslot, ap, ai, uniq_obj, ap
+                                        ));
+                                    } else {
+                                        self.code.push_str(&format!(
+                                            "  store i64 {}, ptr {}\n",
+                                            uniq_obj, vslot
+                                        ));
+                                    }
+                                    let cur_list = self.fresh_tmp();
+                                    let uniq_list = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                        cur_list, uniq_obj, fidx, uniq_list, cur_list, uniq_obj, fidx, uniq_list
+                                    ));
+                                    let is_safe = self.proved_safe_indices.contains(&target.span.start);
+                                    self.emit_flat_pod_store_from_fields_ptr(
+                                        &uniq_list, &idx_v, &fptr, nfields, is_safe,
+                                    );
+                                } else {
                                 let elem_ty = fl.as_ref().and_then(|f| self.list_elem_ty(&f.ty));
                                 let elem_is_rc = elem_ty
                                     .as_ref()
@@ -5578,6 +6661,7 @@ impl<'a> LlvmFnGen<'a> {
                                     "  call void {}(i64 {}, i64 {}, i64 {})\n",
                                     setter, uniq_list, idx_v, new_val
                                 ));
+                                }
                             }
                             _ => {}
                         }
@@ -5588,6 +6672,49 @@ impl<'a> LlvmFnGen<'a> {
                     let _ = self.lower_block(body, false, None)?;
                 }
                 Stmt::Return { value, .. } => {
+                    if let Some((sret_ptr, sret_lay)) = self.sret_out.clone() {
+                        if let Some(e) = value {
+                            self.emit_eval_pod_into_fields_ptr(e, &sret_ptr, &sret_lay)?;
+                            if self.terminated {
+                                break;
+                            }
+                        }
+                        self.emit_cleanup_temp_scopes_from(0);
+                        self.emit_cleanup_scopes_from(0, None);
+                        if let Some(am) = &self.active_arena_mark {
+                            self.code
+                                .push_str(&format!("  call void @tenon_arena_exit(i64 {})\n", am));
+                        }
+                        self.code.push_str("  ret void\n");
+                        self.terminated = true;
+                        break;
+                    }
+                    if self.opt_unboxed_ret {
+                        let (is_some, payload) = match value {
+                            Some(e) => {
+                                let pair = self.emit_eval_opt_scalar(e)?;
+                                if self.terminated {
+                                    break;
+                                }
+                                pair
+                            }
+                            None => ("false".into(), "0".into()),
+                        };
+                        self.emit_cleanup_temp_scopes_from(0);
+                        self.emit_cleanup_scopes_from(0, None);
+                        if let Some(am) = &self.active_arena_mark {
+                            self.code
+                                .push_str(&format!("  call void @tenon_arena_exit(i64 {})\n", am));
+                        }
+                        let r0 = self.fresh_tmp();
+                        let r1 = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = insertvalue {{ i1, i64 }} undef, i1 {}, 0\n  {} = insertvalue {{ i1, i64 }} {}, i64 {}, 1\n  ret {{ i1, i64 }} {}\n",
+                            r0, is_some, r1, r0, payload, r1
+                        ));
+                        self.terminated = true;
+                        break;
+                    }
                     let mut move_skip_slot: Option<String> = None;
                     let ret_ty_opt = self.fn_ret_ty.clone();
                     let v = match value {
@@ -5710,6 +6837,19 @@ impl<'a> LlvmFnGen<'a> {
                     self.code.push_str(&format!("{}:\n", ex));
                 }
                 Stmt::Expr { expr, .. } => {
+                    if let ExprKind::Call { callee, args } = &expr.kind {
+                        if let ExprKind::Ident(fname) = &callee.kind {
+                            if self.opt_unboxed_fns.contains(fname) {
+                                let _ = self.emit_direct_call_common(
+                                    fname,
+                                    args,
+                                    DirectCallMode::OptUnboxed,
+                                )?;
+                                last = "0".into();
+                                continue;
+                            }
+                        }
+                    }
                     let mut temps = Vec::new();
                     last = self.lower_expr_borrowed(expr, &mut temps)?;
                     if !self.terminated {
@@ -5904,6 +7044,15 @@ impl<'a> LlvmFnGen<'a> {
                     self.flush_temps(&temps);
                     return Ok(res);
                 }
+                if let Some(pod_lay) = self.flat_pod_record_list_info(&target_ty) {
+                    let mut temps = Vec::new();
+                    let t = self.lower_expr_borrowed(target, &mut temps)?;
+                    let i = self.lower_expr_borrowed(index, &mut temps)?;
+                    let is_safe = self.proved_safe_indices.contains(&expr.span.start);
+                    let res = self.emit_flat_pod_load_heap(&t, &i, &pod_lay, is_safe);
+                    self.flush_temps(&temps);
+                    return Ok(res);
+                }
                 let elem_is_rc = self
                     .list_elem_ty(&target_ty)
                     .is_some_and(|et| self.type_is_rc(&et));
@@ -6049,6 +7198,28 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     return Ok(val);
                 }
+                // Direct scalar field load from flat inline `List[PodRecord]` (`xs[i].field`) -> ZERO record allocation!
+                if let ExprKind::Index { target: list_e, index: idx_e } = &target.kind {
+                    if let Some(pod_lay) = self.flat_pod_record_list_info(&self.infer_expr_type(list_e)) {
+                        if let Some((fidx, _)) = pod_lay
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == *field)
+                        {
+                            let t = self.lower_expr_borrowed(list_e, temps)?;
+                            let i = self.lower_expr_borrowed(idx_e, temps)?;
+                            let is_safe = self.proved_safe_indices.contains(&target.span.start);
+                            return Ok(self.emit_flat_pod_field_load(
+                                &t,
+                                &i,
+                                pod_lay.fields.len(),
+                                fidx,
+                                is_safe,
+                            ));
+                        }
+                    }
+                }
                 let (idx, _) = self.resolve_field_layout(target, field)?;
                 let obj = self.lower_expr_borrowed(target, temps)?;
                 let res = self.fresh_tmp();
@@ -6099,6 +7270,14 @@ impl<'a> LlvmFnGen<'a> {
                     let i = self.lower_expr_borrowed(index, temps)?;
                     let is_safe = self.proved_safe_indices.contains(&expr.span.start);
                     return Ok(self.emit_flat_scalar4_load(&t, &i, is_signed, is_safe));
+                }
+                if let Some(pod_lay) = self.flat_pod_record_list_info(&target_ty) {
+                    let t = self.lower_expr_borrowed(target, temps)?;
+                    let i = self.lower_expr_borrowed(index, temps)?;
+                    let is_safe = self.proved_safe_indices.contains(&expr.span.start);
+                    let obj = self.emit_flat_pod_load_heap(&t, &i, &pod_lay, is_safe);
+                    temps.push(obj.clone());
+                    return Ok(obj);
                 }
                 let is_proved_safe = self.proved_safe_indices.contains(&expr.span.start);
                 let is_nonnull = matches!(&target.kind, ExprKind::Ident(n) if self.always_unique_vars.contains(n));
@@ -6401,6 +7580,151 @@ impl<'a> LlvmFnGen<'a> {
         expected_ty: Option<&TypeExpr>,
     ) -> Result<String, String> {
         let scrutinee_ty = self.infer_expr_type(scrutinee);
+
+        // Unboxed `Option[Scalar]` fast path: `match f(args...) { Some(x) => ..., None => ... }`
+        // calls `@f__opt_unboxed -> { i1, i64 }` directly with ZERO heap allocation!
+        if let ExprKind::Call { callee, args } = &scrutinee.kind {
+            if let ExprKind::Ident(fname) = &callee.kind {
+                if self.opt_unboxed_fns.contains(fname) && can_lower_unboxed_opt_match(arms) {
+                    let opt = self.emit_direct_call_common(
+                        fname,
+                        args,
+                        DirectCallMode::OptUnboxed,
+                    )?;
+                    if self.terminated {
+                        return Ok("0".into());
+                    }
+                    let is_some = self.fresh_tmp();
+                    let payload = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = extractvalue {{ i1, i64 }} {}, 0\n  {} = extractvalue {{ i1, i64 }} {}, 1\n",
+                        is_some, opt, payload, opt
+                    ));
+                    let payload_ty = self.infer_match_binding_type(&scrutinee_ty, "Some");
+
+                    self.slot_id += 1;
+                    let res_slot = format!("%mres_{}", self.slot_id);
+                    self.entry_allocas.push_str(&format!(
+                        "  {} = alloca i64\n  store i64 0, ptr {}\n",
+                        res_slot, res_slot
+                    ));
+                    let end_l = self.fresh_lbl("mend");
+                    let mut any_reachable = false;
+
+                    for arm in arms {
+                        let pat = &arm.patterns[0];
+                        let is_wild = arm.guard.is_none() && matches!(pat, Pattern::Wildcard(_));
+                        if is_wild {
+                            let v = if want_owned {
+                                self.lower_expr_owned(&arm.body, expected_ty)?
+                            } else {
+                                let mut atemps = Vec::new();
+                                let av = self.lower_expr_borrowed(&arm.body, &mut atemps)?;
+                                if !self.terminated {
+                                    self.flush_temps(&atemps);
+                                }
+                                av
+                            };
+                            if !self.terminated {
+                                self.code.push_str(&format!(
+                                    "  store i64 {}, ptr {}\n  br label %{}\n",
+                                    v, res_slot, end_l
+                                ));
+                                any_reachable = true;
+                            }
+                            self.terminated = false;
+                            self.code.push_str(&format!("{}:\n", end_l));
+                            if !any_reachable {
+                                self.code.push_str("  unreachable\n");
+                                self.terminated = true;
+                                return Ok("0".into());
+                            }
+                            let out = self.fresh_tmp();
+                            self.code
+                                .push_str(&format!("  {} = load i64, ptr {}\n", out, res_slot));
+                            return Ok(out);
+                        }
+
+                        let nxt_l = self.fresh_lbl("mnxt");
+                        let saved_arm = self.save_lexical();
+                        match pat {
+                            Pattern::Wildcard(_) => {}
+                            Pattern::Variant { name, binding, .. } if name == "Some" => {
+                                let ok_l = self.fresh_lbl("mopt_ok");
+                                self.code.push_str(&format!(
+                                    "  br i1 {}, label %{}, label %{}\n{}:\n",
+                                    is_some, ok_l, nxt_l, ok_l
+                                ));
+                                if let Some(bname) = binding {
+                                    if bname != "_" {
+                                        let bslot = self.fresh_var_slot(bname);
+                                        self.code.push_str(&format!(
+                                            "  store i64 {}, ptr {}\n",
+                                            payload, bslot
+                                        ));
+                                        self.owned_rc_vars.remove(bname);
+                                        self.borrowed_rc_vars.remove(bname);
+                                        self.var_types.insert(bname.clone(), payload_ty.clone());
+                                    }
+                                }
+                            }
+                            Pattern::Variant { name, .. } if name == "None" => {
+                                let ok_l = self.fresh_lbl("mopt_none");
+                                self.code.push_str(&format!(
+                                    "  br i1 {}, label %{}, label %{}\n{}:\n",
+                                    is_some, nxt_l, ok_l, ok_l
+                                ));
+                            }
+                            _ => unreachable!("validated by can_lower_unboxed_opt_match"),
+                        }
+                        if let Some(guard_expr) = &arm.guard {
+                            let mut gtemps = Vec::new();
+                            let gv = self.lower_expr_borrowed(guard_expr, &mut gtemps)?;
+                            if self.terminated {
+                                self.restore_lexical(saved_arm);
+                                self.terminated = false;
+                                self.code.push_str(&format!("{}:\n", nxt_l));
+                                continue;
+                            }
+                            self.flush_temps(&gtemps);
+                            let gc = self.fresh_tmp();
+                            let body_l = self.fresh_lbl("mgbody");
+                            self.code.push_str(&format!(
+                                "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n",
+                                gc, gv, gc, body_l, nxt_l, body_l
+                            ));
+                        }
+                        let av = if want_owned {
+                            self.lower_expr_owned(&arm.body, expected_ty)?
+                        } else {
+                            let mut atemps = Vec::new();
+                            let v = self.lower_expr_borrowed(&arm.body, &mut atemps)?;
+                            if !self.terminated {
+                                self.flush_temps(&atemps);
+                            }
+                            v
+                        };
+                        self.restore_lexical(saved_arm);
+                        if !self.terminated {
+                            self.code.push_str(&format!(
+                                "  store i64 {}, ptr {}\n  br label %{}\n",
+                                av, res_slot, end_l
+                            ));
+                            any_reachable = true;
+                        }
+                        self.terminated = false;
+                        self.code.push_str(&format!("{}:\n", nxt_l));
+                    }
+
+                    self.code
+                        .push_str(&format!("  br label %{}\n{}:\n", end_l, end_l));
+                    let out = self.fresh_tmp();
+                    self.code
+                        .push_str(&format!("  {} = load i64, ptr {}\n", out, res_slot));
+                    return Ok(out);
+                }
+            }
+        }
 
         let mut mtemps = Vec::new();
         let sv = self.lower_expr_borrowed(scrutinee, &mut mtemps)?;
@@ -6797,6 +8121,37 @@ impl<'a> LlvmFnGen<'a> {
                             v32, vv, ep, data, idx, v32, ep
                         ));
                         self.flush_temps(&temps);
+                    }
+                    return Ok(obj);
+                }
+                if let Some(pod_lay) = expected_ty
+                    .and_then(|t| self.flat_pod_record_list_info(t))
+                    .or_else(|| elems.first().and_then(|e| self.pod_record_elem_info(&self.infer_expr_type(e))))
+                {
+                    let nfields = pod_lay.fields.len();
+                    let elem_bytes = nfields * 8;
+                    let obj = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @tenon_flat_pod_list_filled(i64 {}, i64 {}, ptr null)\n",
+                        obj,
+                        elems.len(),
+                        elem_bytes
+                    ));
+                    if !elems.is_empty() {
+                        let base = self.fresh_tmp();
+                        let data = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = inttoptr i64 {} to ptr\n  {} = getelementptr inbounds i8, ptr {}, i64 40\n",
+                            base, obj, data, base
+                        ));
+                        for (idx, e) in elems.iter().enumerate() {
+                            let ep = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = getelementptr inbounds i64, ptr {}, i64 {}\n",
+                                ep, data, idx * nfields
+                            ));
+                            self.emit_eval_pod_into_fields_ptr(e, &ep, &pod_lay)?;
+                        }
                     }
                     return Ok(obj);
                 }
@@ -7965,6 +9320,33 @@ impl<'a> LlvmFnGen<'a> {
                             self.flush_temps(&temps);
                             return Ok(res);
                         }
+                        if let Some(pod_lay) = self
+                            .flat_pod_record_list_info(&xs_ty)
+                            .or_else(|| expected_ty.and_then(|t| self.flat_pod_record_list_info(t)))
+                            .or_else(|| self.pod_record_elem_info(&self.infer_expr_type(&args[1].value)))
+                        {
+                            let nfields = pod_lay.fields.len();
+                            let elem_bytes = nfields * 8;
+                            let xs = self.lower_expr_owned(&args[0].value, expected_ty)?;
+                            self.slot_id += 1;
+                            let vslot = format!("%fpodpush_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [{} x i64], align 8\n",
+                                vslot, nfields
+                            ));
+                            let fptr = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                fptr, nfields, vslot
+                            ));
+                            self.emit_eval_pod_into_fields_ptr(&args[1].value, &fptr, &pod_lay)?;
+                            let res = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = call i64 @tenon_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
+                                res, xs, elem_bytes, fptr
+                            ));
+                            return Ok(res);
+                        }
                         let elem_is_rc = self
                             .list_elem_ty(&xs_ty)
                             .is_some_and(|et| self.type_is_rc(&et))
@@ -8064,6 +9446,34 @@ impl<'a> LlvmFnGen<'a> {
                             self.code.push_str(&format!(
                                 "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @tenon_flat_list_filled(i64 {}, i64 4, ptr {})\n",
                                 v32, vv, v32, islot, res, count_v, islot
+                            ));
+                            self.flush_temps(&temps);
+                            return Ok(res);
+                        }
+                        if let Some(pod_lay) = expected_ty
+                            .and_then(|t| self.flat_pod_record_list_info(t))
+                            .or_else(|| self.pod_record_elem_info(&self.infer_expr_type(&args[1].value)))
+                        {
+                            let nfields = pod_lay.fields.len();
+                            let elem_bytes = nfields * 8;
+                            let mut temps = Vec::new();
+                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                            self.slot_id += 1;
+                            let islot = format!("%fpodfill_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [{} x i64], align 8\n",
+                                islot, nfields
+                            ));
+                            let fptr = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
+                                fptr, nfields, islot
+                            ));
+                            self.emit_eval_pod_into_fields_ptr(&args[1].value, &fptr, &pod_lay)?;
+                            let res = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = call i64 @tenon_flat_pod_list_filled(i64 {}, i64 {}, ptr {})\n",
+                                res, count_v, elem_bytes, fptr
                             ));
                             self.flush_temps(&temps);
                             return Ok(res);
@@ -8622,6 +10032,496 @@ fn bundle_companion_c_sources(
         rel_csrcs.push(rel.to_string_lossy().replace('\\', "/"));
     }
     Ok(rel_csrcs)
+}
+
+fn pod_record_layout_of_ty(
+    ty: &TypeExpr,
+    alias_bases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> Option<LlvmRecordLayout> {
+    match resolve_alias_ty(ty, alias_bases) {
+        TypeExpr::Named { name, args, .. } if args.is_empty() => {
+            let lay = records.get(&name)?;
+            if lay.c_layout.is_none()
+                && lay.rc_mask == 0
+                && !lay.fields.is_empty()
+                && lay.fields.len() <= 8
+            {
+                Some(lay.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn option_scalar_elem_ty(
+    ty: &TypeExpr,
+    alias_bases: &BTreeMap<String, TypeExpr>,
+    record_names: &BTreeSet<String>,
+    enum_names: &BTreeSet<String>,
+) -> Option<TypeExpr> {
+    match resolve_alias_ty(ty, alias_bases) {
+        TypeExpr::Named { name, args, .. } if name == "Option" && args.len() == 1 => {
+            let elem = &args[0];
+            let resolved_elem = resolve_alias_ty(elem, alias_bases);
+            if resolved_elem.display_name() != "Any"
+                && !is_rc_type_expr(&resolved_elem, alias_bases, record_names, enum_names)
+            {
+                Some(elem.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn pattern_binds_name(pat: &Pattern, name: &str) -> bool {
+    match pat {
+        Pattern::Ident(s, _) => s == name,
+        Pattern::Variant { binding: Some(b), .. } => b == name,
+        Pattern::VariantMulti { patterns, .. } | Pattern::Tuple(patterns, _) => {
+            patterns.iter().any(|p| pattern_binds_name(p, name))
+        }
+        _ => false,
+    }
+}
+
+fn param_only_used_for_field_reads(param: &str, blk: &Block) -> bool {
+    let empty_ne = BTreeSet::new();
+    let empty_vt = BTreeMap::new();
+    let empty_rec = BTreeMap::new();
+    let empty_al = BTreeMap::new();
+    local_pod_is_stack_safe(
+        param,
+        &blk.stmts,
+        blk.tail.as_deref(),
+        &empty_ne,
+        &empty_vt,
+        &empty_rec,
+        &empty_al,
+    )
+}
+
+fn local_pod_is_stack_safe(
+    var: &str,
+    stmts: &[Stmt],
+    tail: Option<&Expr>,
+    non_escaping_pod_params: &BTreeSet<(String, usize)>,
+    var_types: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    alias_bases: &BTreeMap<String, TypeExpr>,
+) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Let { name, value, .. } => {
+                if !expr_pod_var_safe(var, value, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+                if name == var {
+                    // Shadowed for the rest of this block!
+                    return true;
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                if !expr_pod_var_safe(var, value, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+                if names.iter().any(|n| n == var) {
+                    return true;
+                }
+            }
+            Stmt::Assign { target, op, value, .. } => {
+                // Reject mutating `var` or `var.field` directly!
+                match &target.kind {
+                    ExprKind::Ident(n) if n == var => return false,
+                    ExprKind::Field { target: obj, .. }
+                        if matches!(&obj.kind, ExprKind::Ident(n) if n == var) =>
+                    {
+                        return false;
+                    }
+                    ExprKind::Index { target: arr, index } => {
+                        if !expr_pod_var_safe(var, arr, non_escaping_pod_params, var_types, records, alias_bases)
+                            || !expr_pod_var_safe(var, index, non_escaping_pod_params, var_types, records, alias_bases)
+                        {
+                            return false;
+                        }
+                        // Assigning `book[idx] = var` into a flat POD list copies scalar fields by value!
+                        let flat_pod_dst = *op == AssignOp::Set
+                            && matches!(&value.kind, ExprKind::Ident(vn) if vn == var)
+                            && matches!(&arr.kind, ExprKind::Ident(an) if var_types.get(an).and_then(|t| match resolve_alias_ty(t, alias_bases) {
+                                TypeExpr::Named { name, args, .. } if name == "List" && args.len() == 1 => {
+                                    pod_record_layout_of_ty(&args[0], alias_bases, records)
+                                }
+                                _ => None,
+                            }).is_some());
+                        if !flat_pod_dst
+                            && !expr_pod_var_safe(var, value, non_escaping_pod_params, var_types, records, alias_bases)
+                        {
+                            return false;
+                        }
+                        continue;
+                    }
+                    _ => {
+                        if !expr_pod_var_safe(var, target, non_escaping_pod_params, var_types, records, alias_bases) {
+                            return false;
+                        }
+                    }
+                }
+                if !expr_pod_var_safe(var, value, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    if !expr_pod_var_safe(var, v, non_escaping_pod_params, var_types, records, alias_bases) {
+                        return false;
+                    }
+                }
+            }
+            Stmt::Expr { expr, .. } | Stmt::Assert { cond: expr, .. } => {
+                if !expr_pod_var_safe(var, expr, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if !expr_pod_var_safe(var, cond, non_escaping_pod_params, var_types, records, alias_bases)
+                    || !local_pod_is_stack_safe(
+                        var,
+                        &body.stmts,
+                        body.tail.as_deref(),
+                        non_escaping_pod_params,
+                        var_types,
+                        records,
+                        alias_bases,
+                    )
+                {
+                    return false;
+                }
+            }
+            Stmt::For { binding, iter, body, .. } => {
+                if !expr_pod_var_safe(var, iter, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+                let shadowed = match binding {
+                    ForBinding::Ident(v) => v == var,
+                    ForBinding::Tuple(vs) => vs.iter().any(|v| v == var),
+                };
+                if !shadowed
+                    && !local_pod_is_stack_safe(
+                        var,
+                        &body.stmts,
+                        body.tail.as_deref(),
+                        non_escaping_pod_params,
+                        var_types,
+                        records,
+                        alias_bases,
+                    )
+                {
+                    return false;
+                }
+            }
+            Stmt::Mutate { target, body, .. } => {
+                if target == var
+                    || !local_pod_is_stack_safe(
+                        var,
+                        &body.stmts,
+                        body.tail.as_deref(),
+                        non_escaping_pod_params,
+                        var_types,
+                        records,
+                        alias_bases,
+                    )
+                {
+                    return false;
+                }
+            }
+            Stmt::Defer { .. } => return false,
+            Stmt::Break { .. } | Stmt::Continue { .. } | Stmt::Ghost { .. } => {}
+        }
+    }
+    if let Some(t) = tail {
+        return expr_pod_var_safe(var, t, non_escaping_pod_params, var_types, records, alias_bases);
+    }
+    true
+}
+
+fn expr_pod_var_safe(
+    var: &str,
+    expr: &Expr,
+    non_escaping_pod_params: &BTreeSet<(String, usize)>,
+    var_types: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    alias_bases: &BTreeMap<String, TypeExpr>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(s) => s != var,
+        ExprKind::Field { target, .. } => {
+            if matches!(&target.kind, ExprKind::Ident(s) if s == var) {
+                return true;
+            }
+            expr_pod_var_safe(var, target, non_escaping_pod_params, var_types, records, alias_bases)
+        }
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_)
+        | ExprKind::TypeImplements { .. } | ExprKind::UnitValue { .. } => true,
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::Old(e)
+        | ExprKind::ArrayRepeat { value: e, .. } => {
+            expr_pod_var_safe(var, e, non_escaping_pod_params, var_types, records, alias_bases)
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right }
+        | ExprKind::Range { start: left, end: right } => {
+            expr_pod_var_safe(var, left, non_escaping_pod_params, var_types, records, alias_bases)
+                && expr_pod_var_safe(var, right, non_escaping_pod_params, var_types, records, alias_bases)
+        }
+        ExprKind::Call { callee, args } => {
+            if !expr_pod_var_safe(var, callee, non_escaping_pod_params, var_types, records, alias_bases) {
+                return false;
+            }
+            let direct_fname = match &callee.kind {
+                ExprKind::Ident(f) => Some(f.as_str()),
+                _ => None,
+            };
+            for (idx, a) in args.iter().enumerate() {
+                if matches!(&a.value.kind, ExprKind::Ident(s) if s == var) {
+                    let ok = direct_fname
+                        .is_some_and(|f| non_escaping_pod_params.contains(&(f.to_string(), idx)));
+                    if !ok {
+                        return false;
+                    }
+                } else if !expr_pod_var_safe(var, &a.value, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::RecordLit { fields, .. } => fields
+            .iter()
+            .all(|(_, v)| expr_pod_var_safe(var, v, non_escaping_pod_params, var_types, records, alias_bases)),
+        ExprKind::List(es) | ExprKind::Tuple(es) | ExprKind::MacroCall { args: es, .. } => es
+            .iter()
+            .all(|e| expr_pod_var_safe(var, e, non_escaping_pod_params, var_types, records, alias_bases)),
+        ExprKind::If { cond, then_block, else_branch }
+        | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
+            expr_pod_var_safe(var, cond, non_escaping_pod_params, var_types, records, alias_bases)
+                && local_pod_is_stack_safe(
+                    var,
+                    &then_block.stmts,
+                    then_block.tail.as_deref(),
+                    non_escaping_pod_params,
+                    var_types,
+                    records,
+                    alias_bases,
+                )
+                && else_branch.as_deref().is_none_or(|eb| {
+                    expr_pod_var_safe(var, eb, non_escaping_pod_params, var_types, records, alias_bases)
+                })
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => local_pod_is_stack_safe(
+            var,
+            &b.stmts,
+            b.tail.as_deref(),
+            non_escaping_pod_params,
+            var_types,
+            records,
+            alias_bases,
+        ),
+        ExprKind::Match { scrutinee, arms } => {
+            if !expr_pod_var_safe(var, scrutinee, non_escaping_pod_params, var_types, records, alias_bases) {
+                return false;
+            }
+            for arm in arms {
+                if arm.patterns.iter().any(|p| pattern_binds_name(p, var)) {
+                    continue;
+                }
+                if let Some(g) = &arm.guard {
+                    if !expr_pod_var_safe(var, g, non_escaping_pod_params, var_types, records, alias_bases) {
+                        return false;
+                    }
+                }
+                if !expr_pod_var_safe(var, &arm.body, non_escaping_pod_params, var_types, records, alias_bases) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            if params.iter().any(|p| p.name == var) {
+                true
+            } else {
+                // Conservatively reject any mention of `var` inside a closure (may escape!)
+                !expr_mentions_ident(var, body)
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expr_mentions_ident(name: &str, expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Ident(s) => s == name,
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right }
+        | ExprKind::Range { start: left, end: right } => {
+            expr_mentions_ident(name, left) || expr_mentions_ident(name, right)
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::Old(e)
+        | ExprKind::ArrayRepeat { value: e, .. } => expr_mentions_ident(name, e),
+        ExprKind::Call { callee, args } => {
+            expr_mentions_ident(name, callee)
+                || args.iter().any(|a| expr_mentions_ident(name, &a.value))
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().any(|(_, v)| expr_mentions_ident(name, v))
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) | ExprKind::MacroCall { args: es, .. } => {
+            es.iter().any(|e| expr_mentions_ident(name, e))
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            expr_mentions_ident(name, cond)
+                || block_mentions_ident(name, then_block)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|e| expr_mentions_ident(name, e))
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            block_mentions_ident(name, b)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_mentions_ident(name, scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|g| expr_mentions_ident(name, g))
+                        || expr_mentions_ident(name, &a.body)
+                })
+        }
+        ExprKind::Lambda { body, .. } => expr_mentions_ident(name, body),
+        _ => false,
+    }
+}
+
+fn block_mentions_ident(name: &str, blk: &Block) -> bool {
+    blk.stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => expr_mentions_ident(name, value),
+        Stmt::Assign { target, value, .. } => {
+            expr_mentions_ident(name, target) || expr_mentions_ident(name, value)
+        }
+        Stmt::Return { value: Some(v), .. } | Stmt::Expr { expr: v, .. } | Stmt::Assert { cond: v, .. } => {
+            expr_mentions_ident(name, v)
+        }
+        Stmt::While { cond, body, .. } => {
+            expr_mentions_ident(name, cond) || block_mentions_ident(name, body)
+        }
+        Stmt::For { iter, body, .. } => {
+            expr_mentions_ident(name, iter) || block_mentions_ident(name, body)
+        }
+        Stmt::Mutate { target, body, .. } => target == name || block_mentions_ident(name, body),
+        Stmt::Defer { body, .. } => block_mentions_ident(name, body),
+        _ => false,
+    }) || blk.tail.as_deref().is_some_and(|t| expr_mentions_ident(name, t))
+}
+
+fn fn_is_small_non_recursive_leaf(f: &FnDecl) -> bool {
+    fn count_block(b: &Block, fname: &str, count: &mut usize) -> bool {
+        for s in &b.stmts {
+            *count += 1;
+            if *count > 32 {
+                return false;
+            }
+            match s {
+                Stmt::While { .. } | Stmt::For { .. } | Stmt::Defer { .. } => return false,
+                Stmt::Let { value, .. }
+                | Stmt::LetTuple { value, .. }
+                | Stmt::Return { value: Some(value), .. }
+                | Stmt::Expr { expr: value, .. }
+                | Stmt::Assert { cond: value, .. } => {
+                    if !count_expr(value, fname, count) {
+                        return false;
+                    }
+                }
+                Stmt::Assign { target, value, .. } => {
+                    if !count_expr(target, fname, count) || !count_expr(value, fname, count) {
+                        return false;
+                    }
+                }
+                Stmt::Mutate { body, .. } => {
+                    if !count_block(body, fname, count) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            return count_expr(t, fname, count);
+        }
+        true
+    }
+    fn count_expr(e: &Expr, fname: &str, count: &mut usize) -> bool {
+        *count += 1;
+        if *count > 32 {
+            return false;
+        }
+        match &e.kind {
+            ExprKind::Call { callee, args } => {
+                if matches!(&callee.kind, ExprKind::Ident(c) if c == fname) {
+                    return false;
+                }
+                count_expr(callee, fname, count)
+                    && args.iter().all(|a| count_expr(&a.value, fname, count))
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index { target: left, index: right } => {
+                count_expr(left, fname, count) && count_expr(right, fname, count)
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Field { target: inner, .. }
+            | ExprKind::TupleIndex { target: inner, .. } => count_expr(inner, fname, count),
+            ExprKind::RecordLit { fields, .. } => {
+                fields.iter().all(|(_, v)| count_expr(v, fname, count))
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                count_expr(cond, fname, count)
+                    && count_block(then_block, fname, count)
+                    && else_branch
+                        .as_deref()
+                        .is_none_or(|eb| count_expr(eb, fname, count))
+            }
+            ExprKind::Block(b) => count_block(b, fname, count),
+            _ => true,
+        }
+    }
+    let mut c = 0usize;
+    count_block(&f.body, &f.name, &mut c)
+}
+
+fn can_lower_unboxed_opt_match(arms: &[MatchArm]) -> bool {
+    !arms.is_empty()
+        && arms.iter().all(|arm| {
+            arm.patterns.len() == 1
+                && match &arm.patterns[0] {
+                    Pattern::Wildcard(_) => true,
+                    Pattern::Variant { name, .. } if name == "Some" => true,
+                    Pattern::Variant { name, binding: None, .. } if name == "None" => true,
+                    _ => false,
+                }
+        })
 }
 
 fn sanitize(s: &str) -> String {

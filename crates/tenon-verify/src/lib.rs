@@ -5056,15 +5056,30 @@ pub fn compound_bad() Int
             p1_1_rep.outcome_of("compound_bad")
         );
 
-        // P1-2: Unsupported expressions (`match`, narrowing `as` cast) MUST return Unsupported
-        // in `verify_program_via_mir` and Err in `eval_mir_fn`, NEVER fabricate bogus values!
+        // P1-2: Scalar `match` is now faithfully lowered in Milestone 2 (x=0 -> 22, Refuted for `result == 11`),
+        // while non-scalar enum `match` and narrowing `as` cast MUST still return Unsupported in
+        // `verify_program_via_mir` and Err in `eval_mir_fn`, NEVER fabricate bogus values!
         let p1_2_src = r#"
-pub fn match_pattern_outside_subset(x Int) Int
+pub enum Color {
+    Red
+    Blue
+}
+
+pub fn match_scalar_refuted(x Int) Int
     ensures result == 11
 {
     match x {
         7 => 11
         _ => 22
+    }
+}
+
+pub fn match_enum_outside_subset(c Color) Int
+    ensures result == 11
+{
+    match c {
+        Red => 11
+        Blue => 22
     }
 }
 
@@ -5076,9 +5091,23 @@ pub fn narrowing_cast_outside_subset() Int
 "#;
         let p1_2_prog = parse(p1_2_src).unwrap();
         let p1_2_mir = tenon_mir::lower_program_to_mir(&p1_2_prog);
+        assert_eq!(
+            tenon_mir::eval_mir_fn(&p1_2_mir, "match_scalar_refuted", &[tenon_mir::MirValue::Int(0)])
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            22
+        );
+        assert_eq!(
+            tenon_mir::eval_mir_fn(&p1_2_mir, "match_scalar_refuted", &[tenon_mir::MirValue::Int(7)])
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            11
+        );
         assert!(
-            tenon_mir::eval_mir_fn(&p1_2_mir, "match_pattern_outside_subset", &[tenon_mir::MirValue::Int(0)]).is_err(),
-            "eval_mir_fn must reject unmodeled match instead of returning 11"
+            tenon_mir::eval_mir_fn(&p1_2_mir, "match_enum_outside_subset", &[tenon_mir::MirValue::Int(0)]).is_err(),
+            "eval_mir_fn must reject unmodeled enum match"
         );
         assert!(
             tenon_mir::eval_mir_fn(&p1_2_mir, "narrowing_cast_outside_subset", &[]).is_err(),
@@ -5086,9 +5115,14 @@ pub fn narrowing_cast_outside_subset() Int
         );
         let p1_2_rep = verify_program_via_mir(&p1_2_prog);
         assert!(
-            matches!(p1_2_rep.outcome_of("match_pattern_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
-            "match outside subset MUST be Unsupported, got {:?}",
-            p1_2_rep.outcome_of("match_pattern_outside_subset")
+            matches!(p1_2_rep.outcome_of("match_scalar_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "scalar match with false `result == 11` MUST be Refuted, got {:?}",
+            p1_2_rep.outcome_of("match_scalar_refuted")
+        );
+        assert!(
+            matches!(p1_2_rep.outcome_of("match_enum_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
+            "enum match outside subset MUST be Unsupported, got {:?}",
+            p1_2_rep.outcome_of("match_enum_outside_subset")
         );
         assert!(
             matches!(p1_2_rep.outcome_of("narrowing_cast_outside_subset"), Some(MirVerifyOutcome::Unsupported(_))),
@@ -5410,6 +5444,472 @@ pub fn sq_guarded_branched(flag Bool, x Int) Int
             Some(&MirVerifyOutcome::Proved),
             "branched guarded square must be Proved (including Z3 4.13.3 nonlinear tactic): {:?}",
             i64_rep.outcome_of("sq_guarded_branched")
+        );
+    }
+
+    #[test]
+    fn mir_verify_milestone2_scalar_match_and_inductive_while_suite() {
+        let src = r#"
+pub fn match_scalar_proved(x Int) Int
+    ensures (x == 1 || x == 2) => result == 10
+    ensures (x > 5) => result == 100
+    ensures result == 10 || result == 100 || result == -1
+{
+    match x {
+        1 | 2 => 10
+        n if n > 5 => 100
+        _ => -1
+    }
+}
+
+pub fn match_guard_fallthrough_refuted(x Int) Int
+    ensures result == 100
+{
+    match x {
+        n if n > 0 => 100
+        _ => 200
+    }
+}
+
+pub fn match_bool_exhaustive_proved(b Bool) Int
+    ensures (b => result == 1) && (!b => result == 0)
+{
+    match b {
+        true => 1
+        false => 0
+    }
+}
+
+pub fn match_non_exhaustive_unsupported(x Int) Int
+    requires x == 1 || x == 2
+    ensures result == 10 || result == 20
+{
+    match x {
+        1 => 10
+        2 => 20
+    }
+}
+
+pub fn while_sum_proved(n Int) Int
+    requires n >= 0 && n <= 100
+    ensures result == n * 2
+{
+    var i = 0
+    var acc = 0
+    while i < n
+        invariant i >= 0 && i <= n && acc == i * 2
+        decreases n - i
+    {
+        i = i + 1
+        acc = acc + 2
+    }
+    acc
+}
+
+pub fn while_sum_alpha_renamed(limit Int) Int
+    requires limit >= 0 && limit <= 100
+    ensures result == limit * 2
+{
+    var step = 0
+    var total = 0
+    while step < limit
+        invariant step >= 0 && step <= limit && total == step * 2
+        decreases limit - step
+    {
+        step = step + 1
+        total = total + 2
+    }
+    total
+}
+
+pub fn while_invariant_false_never_vacuous(n Int) Int
+    requires n >= 0 && n <= 10
+    ensures result == 999
+{
+    var i = 0
+    while i < n
+        invariant false
+        decreases n - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_broken_base_case(n Int) Int
+    requires n >= 0 && n <= 10
+    ensures result == n
+{
+    var i = -1
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_broken_inductive_step(n Int) Int
+    requires n >= 0 && n <= 10
+    ensures result == n
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i + 2
+    }
+    i
+}
+
+pub fn while_broken_decreases_non_decreasing(n Int) Int
+    requires n >= 0 && n <= 10
+    ensures result >= 0
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i
+    }
+    i
+}
+
+pub fn while_broken_decreases_negative(n Int) Int
+    requires n >= 0 && n <= 10
+    ensures result >= 0
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases -1 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_i64_wrap_inside_body_refuted() Int
+    ensures result >= 9223372036854775806
+{
+    var x = 9223372036854775806
+    var k = 0
+    while k < 3
+        invariant k >= 0 && k <= 3 && x >= 9223372036854775806
+        decreases 3 - k
+    {
+        x = x + 1
+        k = k + 1
+    }
+    x
+}
+
+pub fn while_continue_proved(n Int) Int
+    requires n >= 0 && n <= 100
+    ensures result == n
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i + 1
+        if i == 3 {
+            continue
+        }
+    }
+    i
+}
+
+pub fn while_continue_breaks_decreases_refuted(n Int) Int
+    requires n >= 0 && n <= 100
+    ensures result == n
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        if i == 3 {
+            continue
+        }
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_break_exact_disjunction_proved() Int
+    ensures result == 5 || result == 10
+{
+    var i = 0
+    while i < 10
+        invariant i >= 0 && i <= 10
+        decreases 10 - i
+    {
+        i = i + 1
+        if i == 5 {
+            break
+        }
+    }
+    i
+}
+
+pub fn while_break_too_strong_refuted() Int
+    ensures result == 10
+{
+    var i = 0
+    while i < 10
+        invariant i >= 0 && i <= 10
+        decreases 10 - i
+    {
+        i = i + 1
+        if i == 5 {
+            break
+        }
+    }
+    i
+}
+
+pub fn while_shadowed_loop_slot_proved(n Int) Int
+    requires n >= 0 && n <= 50
+    ensures result == 999 + n
+{
+    var i = 999
+    let inner_res = {
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+            decreases n - i
+        {
+            let i = 777
+            i = i
+            break
+        }
+        0
+    }
+    let inner_res2 = {
+        var i = 0
+        while i < n
+            invariant i >= 0 && i <= n
+            decreases n - i
+        {
+            i = i + 1
+        }
+        i
+    }
+    i + inner_res + inner_res2
+}
+
+pub fn while_early_return_violates_ensures_refuted(n Int, abort Bool) Int
+    requires n >= 0 && n <= 20
+    ensures result >= 0
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        if abort {
+            return -1
+        }
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_missing_decreases_unsupported(n Int) Int
+    requires n >= 0 && n <= 10
+    ensures result == n
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+    {
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_nested_unsupported(n Int) Int
+    requires n >= 0 && n <= 5
+    ensures result >= 0
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        var j = 0
+        while j < n
+            invariant j >= 0 && j <= n
+            decreases n - j
+        {
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i
+}
+
+pub fn while_side_effect_cond_unsupported(n Int) Int
+    requires n >= 0 && n <= 5
+    ensures result >= 0
+{
+    var i = 0
+    while { i = i + 1; i <= n }
+        invariant i >= 0 && i <= n + 1
+        decreases n + 1 - i
+    {
+        let dummy = i
+    }
+    i
+}
+
+pub fn match_ident_shadows_param_refuted(n Int) Int
+    requires n > 0
+    ensures result == n
+{
+    match 1 {
+        n => n
+    }
+}
+
+pub fn match_guard_side_effect_fallthrough_proved(x Int) Int
+    ensures result == 11
+{
+    var s = 1
+    match x {
+        n if { s = 10; false } => 999
+        _ => s + 1
+    }
+}
+
+pub fn while_decreases_i64_wrap_refuted(n Int) Int
+    requires n == 9223372036854775807
+    ensures result == n
+{
+    var i = -1
+    while i < n
+        invariant i >= -1 && i <= n
+        decreases n - i
+    {
+        i = i + 1
+    }
+    i
+}
+"#;
+        let prog = parse(src).unwrap();
+        let rep = verify_program_via_mir(&prog);
+
+        // Scalar match tests
+        assert_eq!(rep.outcome_of("match_scalar_proved"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(rep.outcome_of("match_guard_fallthrough_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "expected Refuted, got {:?}",
+            rep.outcome_of("match_guard_fallthrough_refuted")
+        );
+        assert_eq!(rep.outcome_of("match_bool_exhaustive_proved"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(rep.outcome_of("match_non_exhaustive_unsupported"), Some(MirVerifyOutcome::Unsupported(_))),
+            "expected Unsupported for non-exhaustive match, got {:?}",
+            rep.outcome_of("match_non_exhaustive_unsupported")
+        );
+
+        // Inductive while tests: positive + alpha-renamed pair
+        assert_eq!(rep.outcome_of("while_sum_proved"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(rep.outcome_of("while_sum_alpha_renamed"), Some(&MirVerifyOutcome::Proved));
+
+        // Soundness negative tests (base case, vacuity, induction, decreases, overflow, continue, break, early return)
+        assert!(
+            matches!(rep.outcome_of("while_invariant_false_never_vacuous"), Some(MirVerifyOutcome::Refuted { .. })),
+            "`invariant false` MUST be Refuted at base case, NEVER Proved! Got {:?}",
+            rep.outcome_of("while_invariant_false_never_vacuous")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_broken_base_case"), Some(MirVerifyOutcome::Refuted { .. })),
+            "broken base case must be Refuted, got {:?}",
+            rep.outcome_of("while_broken_base_case")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_broken_inductive_step"), Some(MirVerifyOutcome::Refuted { .. })),
+            "broken inductive step must be Refuted, got {:?}",
+            rep.outcome_of("while_broken_inductive_step")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_broken_decreases_non_decreasing"), Some(MirVerifyOutcome::Refuted { .. })),
+            "non-decreasing loop must be Refuted, got {:?}",
+            rep.outcome_of("while_broken_decreases_non_decreasing")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_broken_decreases_negative"), Some(MirVerifyOutcome::Refuted { .. })),
+            "negative decreases must be Refuted, got {:?}",
+            rep.outcome_of("while_broken_decreases_negative")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_i64_wrap_inside_body_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "i64 wrapping overflow inside loop body must be Refuted, got {:?}",
+            rep.outcome_of("while_i64_wrap_inside_body_refuted")
+        );
+        assert_eq!(rep.outcome_of("while_continue_proved"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(rep.outcome_of("while_continue_breaks_decreases_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "`continue` before increment must refute decreases, got {:?}",
+            rep.outcome_of("while_continue_breaks_decreases_refuted")
+        );
+        assert_eq!(rep.outcome_of("while_break_exact_disjunction_proved"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(rep.outcome_of("while_break_too_strong_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "`break` at i==5 must refute `result == 10`, got {:?}",
+            rep.outcome_of("while_break_too_strong_refuted")
+        );
+        assert_eq!(
+            rep.outcome_of("while_shadowed_loop_slot_proved"),
+            Some(&MirVerifyOutcome::Proved),
+            "shadowed loop slots must resolve by lexical identity, got {:?}",
+            rep.outcome_of("while_shadowed_loop_slot_proved")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_early_return_violates_ensures_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "early return -1 inside loop must refute result >= 0, got {:?}",
+            rep.outcome_of("while_early_return_violates_ensures_refuted")
+        );
+
+        // Fail-Closed Unsupported loop boundaries
+        assert!(
+            matches!(rep.outcome_of("while_missing_decreases_unsupported"), Some(MirVerifyOutcome::Unsupported(_))),
+            "missing decreases must be Unsupported, got {:?}",
+            rep.outcome_of("while_missing_decreases_unsupported")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_nested_unsupported"), Some(MirVerifyOutcome::Unsupported(_))),
+            "nested while must be Unsupported, got {:?}",
+            rep.outcome_of("while_nested_unsupported")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_side_effect_cond_unsupported"), Some(MirVerifyOutcome::Unsupported(_))),
+            "side-effecting while cond must be Unsupported, got {:?}",
+            rep.outcome_of("while_side_effect_cond_unsupported")
+        );
+
+        // Adversarial boundary & lexical isolation checks
+        assert!(
+            matches!(rep.outcome_of("match_ident_shadows_param_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "match binding `n` shadowing param `n` must refute `result == n`, got {:?}",
+            rep.outcome_of("match_ident_shadows_param_refuted")
+        );
+        assert_eq!(
+            rep.outcome_of("match_guard_side_effect_fallthrough_proved"),
+            Some(&MirVerifyOutcome::Proved),
+            "side effect in failed match guard must persist into fallback arm, got {:?}",
+            rep.outcome_of("match_guard_side_effect_fallthrough_proved")
+        );
+        assert!(
+            matches!(rep.outcome_of("while_decreases_i64_wrap_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
+            "wrapping `decreases` (`i64::MAX - (-1) == i64::MIN`) must be Refuted, got {:?}",
+            rep.outcome_of("while_decreases_i64_wrap_refuted")
         );
     }
 }

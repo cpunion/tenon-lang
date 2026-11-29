@@ -539,6 +539,22 @@ int64_t tenon_flat_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
     (void)eb; (void)val_ptr;
     return ptr;
 }
+int64_t tenon_flat_pod_list_filled(int64_t len, int64_t eb, const void* init_ptr) {
+    int64_t words = (len * eb + 7) / 8;
+    if (words < 4) words = 4;
+    int64_t p = tenon_rc_alloc(21, words);
+    TenonObj* obj = (TenonObj*)(uintptr_t)p;
+    obj->len = len;
+    uint8_t* dst = (uint8_t*)obj->fields;
+    if (init_ptr) {
+        for (int64_t i = 0; i < len; i++) tn_fs_copy(dst + i * eb, init_ptr, (size_t)eb);
+    }
+    return p;
+}
+int64_t tenon_flat_pod_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
+    (void)eb; (void)val_ptr;
+    return ptr;
+}
 int64_t tenon_cstruct_alloc(int64_t bytes) {
     int64_t words = (bytes + 7) / 8;
     return tenon_rc_alloc(16, words);
