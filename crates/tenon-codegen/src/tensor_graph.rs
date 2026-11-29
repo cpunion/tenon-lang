@@ -1263,6 +1263,14 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                         let rhs = hlo_add_operand(g, &mut out, b, sh.rows, sh.cols, sh.dtype, &mut fresh);
                         out.push_str(&format!("    %{} = stablehlo.add %{}, {} : {}\n",node.out_var,a,rhs,ty));
                     }
+                    DataflowOp::Relu { x } if !sh.dtype.is_quantized_weight() => {
+                        let zero = fresh("relu_zero");
+                        let mask = fresh("relu_mask");
+                        let mask_ty = format!("tensor<{}x{}xi1>", sh.rows, sh.cols);
+                        out.push_str(&format!("    {zero} = stablehlo.constant dense<0.0> : {ty}\n"));
+                        out.push_str(&format!("    {mask} = stablehlo.compare GT, %{x}, {zero}, FLOAT : ({ty}, {ty}) -> {mask_ty}\n"));
+                        out.push_str(&format!("    %{} = stablehlo.select {mask}, %{x}, {zero} : {mask_ty}, {ty}\n", node.out_var));
+                    }
                     DataflowOp::Mul { a, b } => out.push_str(&format!("    %{} = stablehlo.multiply %{}, %{} : {}\n", node.out_var, a, b, ty)),
                     _ => {}
                 }
@@ -1272,6 +1280,34 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
     out.push_str(&format!("    return %{} : {}\n", g.return_var, ret_ty));
     out.push_str("  }\n}\n");
     out
+}
+
+// Standalone addition and ReLU remain stages when a matmul cannot absorb them.
+fn emit_elementwise_stage(g: &CompiledTensorGraph, node: &DataflowNode, idx: usize, metal: bool) -> String {
+    let shape = node.out_shape;
+    if shape.dtype.is_quantized_weight() {
+        return String::new();
+    }
+    let (op, rhs, expression) = match &node.op {
+        DataflowOp::Relu { .. } => ("relu", false, "((float)x[i] > 0.0f ? (float)x[i] : 0.0f)".to_string()),
+        DataflowOp::Add { b, .. } => {
+            let j = if g.is_row_bias(b, shape.rows) { format!("i % {}u", shape.cols) } else { "i".into() };
+            ("add", true, format!("((float)x[i] + (float)y[{j}])"))
+        }
+        _ => return String::new(),
+    };
+    let entry = format!("{}_stage{idx}_{op}", g.fn_name);
+    let count = shape.rows * shape.cols;
+    if metal {
+        let ty = shape.dtype.msl_ty();
+        let second = if rhs { format!(", device const {ty}* y [[buffer(1)]]") } else { String::new() };
+        let output = if rhs { 2 } else { 1 };
+        format!("kernel void {entry}(device const {ty}* x [[buffer(0)]]{second}, device {ty}* out [[buffer({output})]], uint i [[thread_position_in_grid]]) {{\n    if (i < {count}u) out[i] = ({ty}){expression};\n}}\n")
+    } else {
+        let ty = shape.dtype.cuda_ty();
+        let second = if rhs { format!(", const {ty}* y") } else { String::new() };
+        format!("extern \"C\" __global__ void {entry}(const {ty}* x{second}, {ty}* out) {{\n    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < {count}u) out[i] = ({ty}){expression};\n}}\n")
+    }
 }
 
 /// Compiler Pass 4B: Emits Roofline-scheduled fused **NVIDIA CUDA C++** kernels from the same
@@ -1501,6 +1537,7 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
                     sout = from_f("acc"),
                 ));
             }
+            FusedStage::Single(node) => out.push_str(&emit_elementwise_stage(g, node, idx, false)),
             _ => {}
         }
     }
@@ -1634,6 +1671,7 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
                     fn_name = g.fn_name,
                 ));
             }
+            FusedStage::Single(node) => out.push_str(&emit_elementwise_stage(g, node, idx, true)),
             _ => {}
         }
     }
@@ -1653,6 +1691,12 @@ mod tests {
         assert!(emit_tensor_graph_stablehlo(g).contains("stablehlo.broadcast_in_dim %bias"));
         assert!(emit_tensor_graph_cuda(g).contains("res[col]"));
         assert!(emit_tensor_graph_msl(g).contains("res[col]"));
+        let activated = src.replace("tg_add(tg_matmul(a,w),bias)", "tg_relu(tg_add(tg_matmul(a,w),bias))");
+        let activated_graphs = compile_tensor_graphs(&tenon_syntax::parse(&activated).unwrap());
+        let activated = &activated_graphs[0];
+        assert!(emit_tensor_graph_stablehlo(activated).contains("stablehlo.select"));
+        assert!(emit_tensor_graph_cuda(activated).contains("linear_stage1_relu"));
+        assert!(emit_tensor_graph_msl(activated).contains("linear_stage1_relu"));
         let wrong_width = src.replace("Matrix[1,4]", "Matrix[1,5]");
         assert!(compile_tensor_graphs(&tenon_syntax::parse(&wrong_width).unwrap()).is_empty());
     }

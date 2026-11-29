@@ -479,7 +479,10 @@ pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     let count = a.rows * a.cols
     var data List[DType] = list_filled(count, a.data[0])
     comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
-        if len(b.data) != b.rows*b.cols { let _ = tg_host_unsupported("tg_add: invalid input length") }
+        if len(b.data) != b.rows*b.cols {
+            let _ = tg_host_unsupported("tg_add: invalid input length")
+            return a
+        }
         var i = 0
         while i < count invariant len(data) == count {
             let j = if b.rows == 1 { i % b.cols } else { i }
