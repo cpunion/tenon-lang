@@ -1358,6 +1358,20 @@ fn extract_elementwise_stage<'a>(
     (pre_stmts, out_rhs, idx_var)
 }
 
+// Generated buffers and workgroup arrays share the module namespace with entry
+// points and structures. A separator alone cannot distinguish all source names.
+fn wgsl_global_name(used: &mut BTreeSet<String>, owner: &str, field: &str) -> String {
+    let base = format!("{owner}__{field}");
+    let base = if base.starts_with("__") { format!("tn{base}") } else { base };
+    let mut candidate = base.clone();
+    let mut suffix = 0usize;
+    while !used.insert(candidate.clone()) {
+        suffix += 1;
+        candidate = format!("{base}_{suffix}");
+    }
+    candidate
+}
+
 fn fusion_temp_prefix(params: &[(String, TypeExpr, bool)]) -> String {
     let mut prefix = String::from("tn_fused_tmp");
     while params.iter().any(|(name, _, _)| name.starts_with(&prefix)) {
@@ -1376,6 +1390,7 @@ fn emit_ast_fused_kernel(
     k2: &FnDecl,
     target: ShaderTarget,
     wgsl_group: usize,
+    wgsl_globals: &mut BTreeSet<String>,
     out: &mut String,
 ) {
     let k1_out = k1
@@ -1530,7 +1545,7 @@ fn emit_ast_fused_kernel(
             let mut wgsl_out_nm = out_nm.clone();
             let mut wgsl_total_nm = total_nm.clone();
             for (idx, (nm, ty, is_io)) in fused_params.iter().enumerate() {
-                let gnm = format!("{}__{}", fused_name, nm);
+                let gnm = wgsl_global_name(wgsl_globals, fused_name, nm);
                 let bt = map_type_name(ty, target);
                 for v in wgsl_k1_subst.values_mut() {
                     if v == nm {
@@ -1601,6 +1616,7 @@ fn emit_ast_fused_chain(
     stages: &[&FnDecl],
     target: ShaderTarget,
     wgsl_group: usize,
+    wgsl_globals: &mut BTreeSet<String>,
     out: &mut String,
 ) {
     let mut fused_params: Vec<(String, TypeExpr, bool)> = Vec::new();
@@ -1738,7 +1754,7 @@ fn emit_ast_fused_chain(
             let mut wgsl_out_nm = out_nm.clone();
             let mut wgsl_total_nm = total_nm.clone();
             for (idx, (nm, ty, is_io)) in fused_params.iter().enumerate() {
-                let gnm = format!("{}__{}", fused_name, nm);
+                let gnm = wgsl_global_name(wgsl_globals, fused_name, nm);
                 let bt = map_type_name(ty, target);
                 for s in &mut wgsl_substs {
                     for v in s.values_mut() {
@@ -2217,10 +2233,15 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
         }
     }
 
+    let mut wgsl_globals: BTreeSet<String> = kernel_fns.keys().cloned().collect();
+    for plan in &verified.gpu_graphs {
+        wgsl_globals.extend(plan.fusions.iter().map(|fusion| fusion.fused_name.clone()));
+    }
     // 1. Emit `@gpu_struct` POD definitions
     for item in &program.items {
         if let Item::Record(r) = item {
             if tenon_syntax::has_gpu_struct(&r.attrs) {
+                wgsl_globals.insert(r.name.clone());
                 out.push_str(&format!("struct {} {{\n", r.name));
                 for f in &r.fields {
                     let ft = map_type_name(&f.ty, target);
@@ -2288,13 +2309,13 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                 ShaderTarget::Wgsl => {
                     let mut subst = BTreeMap::new();
                     for (sname, sz, is_f16) in &shared_arrs {
-                        let mname = format!("{}__{}", f.name, sname);
+                        let mname = wgsl_global_name(&mut wgsl_globals, &f.name, sname);
                         let wt = if *is_f16 { "f16" } else { "f32" };
                         out.push_str(&format!("var<workgroup> {}: array<{}, {}>;\n", mname, wt, sz));
                         subst.insert(sname.clone(), mname);
                     }
                     for (idx, p) in f.params.iter().enumerate() {
-                        let global = format!("{}__{}", f.name, p.name);
+                        let global = wgsl_global_name(&mut wgsl_globals, &f.name, &p.name);
                         subst.insert(p.name.clone(), global.clone());
                         let base_t = map_type_name(&p.ty, target);
                         if is_buffer_param(&p.ty) {
@@ -2356,6 +2377,7 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                         &stages,
                         target,
                         wgsl_group,
+                        &mut wgsl_globals,
                         &mut out,
                     );
                     wgsl_group += 1;
@@ -2372,6 +2394,7 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     k2,
                     target,
                     wgsl_group,
+                    &mut wgsl_globals,
                     &mut out,
                 );
                 wgsl_group += 1;
@@ -2871,6 +2894,12 @@ mod tests {
     #[test]
     fn validates_wgsl_block_temps_range_snapshots_and_tuple_match() {
         let source = r#"
+@kernel
+pub fn load(x__y UInt32, inout sink List[Float32]) { sink[gpu_global_id_x()] = x__y as Float32 }
+@kernel
+pub fn load__x(y UInt32, inout sink List[Float32]) { sink[gpu_global_id_x()] = y as Float32 }
+@kernel
+pub fn load__x__y() {}
 @kernel
 pub fn bound(inout out List[Float32]) {
     var start = 0
