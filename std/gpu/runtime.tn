@@ -26,7 +26,19 @@ pub record GraphExecution {
 fn graph_trace(status Int) ExecTrace {
     let backend = if status == 1 { MetalBackend } else { CpuBackend }
     let passes = if status == 1 { 1 } else { 0 }
-    let reason = if status == 1 { "" } else if status == -3 { "CPU requested" } else if status == 0 { "no Metal device" } else if status == -1 { "Metal pipeline unavailable" } else { "Metal execution failed" }
+    let reason = if status == 1 {
+        ""
+    } else if status == -3 {
+        "CPU requested"
+    } else if status == 0 {
+        "no Metal device"
+    } else if status == -5 {
+        "Metal cannot guarantee IEEE Float32 for this input range"
+    } else if status == -1 {
+        "Metal pipeline unavailable"
+    } else {
+        "Metal execution failed"
+    }
     ExecTrace { actual_backend = backend, fused_passes = passes, fallback_reason = reason }
 }
 
