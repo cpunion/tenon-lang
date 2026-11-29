@@ -2,12 +2,15 @@ name: Tenon CI (macOS ARM64 & Linux x86_64)
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/**']
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  TENON_NO_DISK_CACHE: "1"
+  TENON_NO_CACHE: "1"
 
 jobs:
   verify-and-test:
@@ -35,19 +38,67 @@ jobs:
         run: |
           brew install z3 llvm
 
-      - name: Run full Cargo workspace tests
-        run: cargo test --workspace
+      - name: Run full Cargo workspace & doc tests (cold cache)
+        run: |
+          cargo test --workspace
+          cargo test --doc -p tenon-rt
 
       - name: Build release tenon binary
         run: cargo build --release --bin tenon
 
-      - name: Verify Tenon stdlib suites (nn, ui, gpu, sync, net, db, web_app)
+      - name: Verify Tenon stdlib suites (collections, r3, nn, ui, gpu, sync, net, db, web_app)
         run: |
+          ./target/release/tenon test std/stdlib_r3_test.tn
+          ./target/release/tenon test std/db/db_test.tn
+          ./target/release/tenon test std/net/http_test.tn
           ./target/release/tenon test std/nn/nn_test.tn
           ./target/release/tenon test std/ui/gpui_app_test.tn
           ./target/release/tenon test std/gpu/tensor_test.tn
           ./target/release/tenon test std/sync
           ./target/release/tenon test examples/web_app
+
+      - name: Verify std/stdlib_collections_test.tn (Cranelift JIT + LLVM AOT, zero leaks)
+        run: |
+          set -euo pipefail
+          jit_out=$(./target/release/tenon run std/stdlib_collections_test.tn)
+          echo "$jit_out"
+          echo "$jit_out" | grep -q "main() => 6"
+          echo "$jit_out" | grep -q "live_objects=0"
+          ./target/release/tenon build std/stdlib_collections_test.tn -o /tmp/tenon_stdlib_collections_test --opt O2
+          aot_out=$(/tmp/tenon_stdlib_collections_test)
+          echo "$aot_out"
+          echo "$aot_out" | grep -q "main() => 6"
+          echo "$aot_out" | grep -q "live_objects=0"
+          rm -f /tmp/tenon_stdlib_collections_test
+
+      - name: Verify container benchmarks (LLVM -O3 AOT, exact checksums, zero COW, zero leaks)
+        run: |
+          set -euo pipefail
+          check_bench() {
+            local name="$1"
+            local expected="$2"
+            local bin="/tmp/tenon_ci_${name}"
+            ./target/release/tenon check "benchmarks/tenon/${name}.tn"
+            ./target/release/tenon build "benchmarks/tenon/${name}.tn" -o "$bin" --opt O3
+            local out
+            out=$("$bin")
+            rm -f "$bin"
+            echo "[$name] $out"
+            local first_line
+            first_line=$(echo "$out" | head -n 1 | tr -d '\r')
+            if [ "$first_line" != "$expected" ]; then
+              echo "ERROR: $name checksum mismatch: got '$first_line', expected '$expected'"
+              exit 1
+            fi
+            echo "$out" | grep -q "cow_clones=0"
+            echo "$out" | grep -q "live_objects=0"
+          }
+          check_bench 11_int_hashmap 221245910483
+          check_bench 12_list_sort 11262112335
+          check_bench 13_deque_queue 5220070429432
+          check_bench 14_binary_heap 546211995804446
+          check_bench 15_ordered_map 8596145345
+          check_bench 16_pod_record_vec 42482301608634
 
       - name: Verify compile-time shape bug rejection (Tenon-Torch negative control)
         run: |
