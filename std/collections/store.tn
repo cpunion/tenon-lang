@@ -17,6 +17,8 @@ pub record Store[T] {
     alive     List[Bool]
     free_list List[Int]
     count     Int
+    epoch     Int
+    max_gen   Int
 }
 
 pub fn store_new[T]() Store[T] {
@@ -25,7 +27,9 @@ pub fn store_new[T]() Store[T] {
         gens = [],
         alive = [],
         free_list = [],
-        count = 0
+        count = 0,
+        epoch = 1,
+        max_gen = 1
     }
 }
 
@@ -40,7 +44,9 @@ impl[T] Store[T] {
             gens = eg,
             alive = ea,
             free_list = ef,
-            count = 0
+            count = 0,
+            epoch = 1,
+            max_gen = 1
         }
     }
 
@@ -74,11 +80,12 @@ impl[T] Store[T] {
             return Handle { index = slot, gen = self.gens[slot] }
         }
         let idx = len(self.items)
+        let g = self.epoch
         self.items = push(self.items, val)
-        self.gens = push(self.gens, 1)
+        self.gens = push(self.gens, g)
         self.alive = push(self.alive, true)
         self.count += 1
-        Handle { index = idx, gen = 1 }
+        Handle { index = idx, gen = g }
     }
 
     pub pure fn get(self, h Handle) Option[T] {
@@ -101,7 +108,11 @@ impl[T] Store[T] {
             return false
         }
         self.alive[h.index] = false
-        self.gens[h.index] = self.gens[h.index] + 1
+        let next_g = self.gens[h.index] + 1
+        self.gens[h.index] = next_g
+        if next_g > self.max_gen {
+            self.max_gen = next_g
+        }
         self.free_list = push(self.free_list, h.index)
         self.count -= 1
         true
@@ -121,16 +132,17 @@ impl[T] Store[T] {
     }
 
     pub fn clear(inout self) {
-        let n = len(self.alive)
-        var i = 0
-        while i < n {
-            if self.alive[i] {
-                self.alive[i] = false
-                self.gens[i] = self.gens[i] + 1
-                self.free_list = push(self.free_list, i)
-            }
-            i += 1
-        }
+        let next_epoch = self.max_gen + 1
+        self.epoch = next_epoch
+        self.max_gen = next_epoch
+        let ei List[T] = []
+        let eg List[Int] = []
+        let ea List[Bool] = []
+        let ef List[Int] = []
+        self.items = ei
+        self.gens = eg
+        self.alive = ea
+        self.free_list = ef
         self.count = 0
     }
 }

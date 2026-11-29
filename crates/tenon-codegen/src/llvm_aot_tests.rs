@@ -2494,8 +2494,74 @@ pub fn break_in_field_push_loop() Int {
     b.xs[2]
 }
 
+pub interface Op {
+    fn apply(self, x Int) Int
+    fn bump(inout self, delta Int) Int
+}
+
+pub record AddOp {
+    base Int
+    tags List[Int]
+}
+
+impl Op for AddOp {
+    pub fn apply(self, x Int) Int {
+        self.base + x
+    }
+    pub fn bump(inout self, delta Int) Int {
+        self.base += delta
+        self.base
+    }
+}
+
+pub fn make_op() dyn Op {
+    AddOp { base = 10, tags = [1, 2, 3] }
+}
+
+pub fn ret_in_dyn_call_arg() Int {
+    let op dyn Op = AddOp { base = 10, tags = [1, 2] }
+    let _ = op.apply({ return 41; 9 })
+    99
+}
+
+pub fn ret_in_temp_dyn_call_arg() Int {
+    // Temporary `dyn Op` receiver with RC payload MUST be cleaned up on early return!
+    let _ = make_op().apply({ return 43; 9 })
+    99
+}
+
+pub fn ret_in_inout_dyn_call_arg() Int {
+    var op dyn Op = AddOp { base = 10, tags = [1, 2] }
+    let _ = op.bump({ return 47; 5 })
+    99
+}
+
+pub fn ret_in_closure_call_arg() Int {
+    let captured = [10, 20, 30]
+    let add = |x Int| captured[0] + x
+    let _ = add({ return 53; 9 })
+    99
+}
+
+pub fn make_adder() fn(Int) Int {
+    let captured = [10, 20, 30]
+    |x Int| captured[0] + x
+}
+
+pub fn ret_in_temp_closure_call_arg() Int {
+    // Temporary closure capturing an RC `List[Int]` MUST be cleaned up on early return!
+    let _ = make_adder()({ return 59; 9 })
+    99
+}
+
+pub fn ret_in_closure_multi_arg_temp() Int {
+    let combine = |xs List[Int], y Int| len(xs) + y
+    let _ = combine([1, 2, 3], { return 61; 9 })
+    99
+}
+
 pub fn main() Int {
-    // 7 + 11 + 13 + 17 + 19 + 23 + 29 + 39 + 31 + 37 + 40 = 266
+    // 7 + 11 + 13 + 17 + 19 + 23 + 29 + 39 + 31 + 37 + 40 + 41 + 43 + 47 + 53 + 59 + 61 = 570
     var acc = 0
     acc += ret_in_field_push()
     acc += ret_in_field_assign()
@@ -2508,6 +2574,12 @@ pub fn main() Int {
     acc += ret_in_list_and_record_ctor()
     acc += ret_in_nested_return()
     acc += break_in_field_push_loop()
+    acc += ret_in_dyn_call_arg()
+    acc += ret_in_temp_dyn_call_arg()
+    acc += ret_in_inout_dyn_call_arg()
+    acc += ret_in_closure_call_arg()
+    acc += ret_in_temp_closure_call_arg()
+    acc += ret_in_closure_multi_arg_temp()
     acc
 }
 "#;
@@ -2515,11 +2587,11 @@ pub fn main() Int {
     let rep = tenon_verify::check_program(&prog);
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
-    // 1. Cranelift JIT: must compile cleanly and return 266
+    // 1. Cranelift JIT: must compile cleanly and return 570
     let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
-    assert_eq!(jit.call_0("main").expect("JIT main"), 266);
+    assert_eq!(jit.call_0("main").expect("JIT main"), 570);
 
-    // 2. LLVM AOT: must emit valid IR, compile at -O2, return 266, and leak 0 RC objects!
+    // 2. LLVM AOT: must emit valid IR, compile at -O2, return 570, and leak 0 RC objects!
     let pid = std::process::id();
     let bin = std::env::temp_dir().join(format!("tenon_early_ret_rhs_{}", pid));
     let mut opts = BuildOptions {
@@ -2531,9 +2603,83 @@ pub fn main() Int {
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(
         run.status.success()
-            && out.contains("main() => 266")
+            && out.contains("main() => 570")
             && out.contains("live_objects=0"),
         "early-return in assign/call RHS failed in LLVM AOT:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn llvm_aot_store_clear_releases_elements_immediately_and_invalidates_handles() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/collections/store.tn"
+
+extern "C" {
+    fn tenon_rt_live_objects() Int
+}
+
+pub fn main() Int {
+    var st = Store[Text].new()
+    var first = Handle { index = -1, gen = 0 }
+    var i = 0
+    while i < 256 {
+        let s = "item_" ++ byte_to_text(65 + (i % 26)) ++ byte_to_text(48 + (i % 10))
+        let h = st.insert(s)
+        if i == 0 {
+            first = h
+        }
+        i += 1
+    }
+    // Also exercise remove() bumping slot 0's generation above initial epoch before clear()
+    assert st.remove(first)
+    let second = st.insert("reused_slot_0")
+    assert st.get(first).is_none()
+    assert st.get(second).unwrap_or("") == "reused_slot_0"
+
+    let live_before = unsafe { tenon_rt_live_objects() }
+    assert live_before >= 250
+
+    st.clear()
+    let live_after = unsafe { tenon_rt_live_objects() }
+    // While `st` is still alive, all 256 Text elements MUST already be released (only Store + 4 empty lists + 2 Handle records <= 12)!
+    assert live_after <= 12
+
+    // Re-inserting after clear() MUST NOT resurrect either `first` or `second`!
+    let fresh = st.insert("post_clear_val")
+    assert !st.is_valid(first) && st.get(first).is_none()
+    assert !st.is_valid(second) && st.get(second).is_none()
+    assert st.is_valid(fresh) && st.get(fresh).unwrap_or("") == "post_clear_val"
+    assert st.len() == 1
+    1
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_store_clear_live_{}.tn", pid));
+    fs::write(&entry, src).expect("write store clear test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load store clear test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    let bin = std::env::temp_dir().join(format!("tenon_store_clear_live_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && out.contains("main() => 1")
+            && out.contains("live_objects=0"),
+        "Store.clear live-object release & handle invalidation failed:\nstdout={}\nstderr={}",
         out,
         String::from_utf8_lossy(&run.stderr)
     );

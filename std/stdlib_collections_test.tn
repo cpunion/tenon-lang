@@ -322,23 +322,30 @@ pub fn test_ordered_map_lru_store_bytes() Int {
     assert st.get(h3).unwrap_or(-1) == 300
     assert st.get(h2).unwrap_or(-1) == 200
 
-    // Store.clear() MUST bump generations so pre-clear handles NEVER resurrect after re-insert!
+    // Store.clear() MUST bump generations above max_gen so pre-clear handles NEVER resurrect
+    // after remove()+reinsert()+clear()+reinsert(), while releasing cleared element buffers!
     var st2 = Store[Int].new()
     let old_h = st2.insert(10)
     assert st2.get(old_h).unwrap_or(-1) == 10
+    assert st2.remove(old_h)
+    let bumped_h = st2.insert(15)
+    assert st2.get(old_h).is_none() && st2.get(bumped_h).unwrap_or(-1) == 15
     st2.clear()
     assert st2.is_empty() && st2.len() == 0
     assert !st2.is_valid(old_h) && st2.get(old_h).is_none()
+    assert !st2.is_valid(bumped_h) && st2.get(bumped_h).is_none()
     // Calling clear() again on an empty store must remain idempotent
     st2.clear()
     let new_h = st2.insert(20)
     assert st2.len() == 1
     assert !st2.is_valid(old_h) && st2.get(old_h).is_none()
+    assert !st2.is_valid(bumped_h) && st2.get(bumped_h).is_none()
     assert !st2.set(old_h, 99) && !st2.remove(old_h)
+    assert !st2.set(bumped_h, 99) && !st2.remove(bumped_h)
     assert st2.is_valid(new_h) && st2.get(new_h).unwrap_or(-1) == 20
     st2.clear()
     let third_h = st2.insert(30)
-    assert st2.get(old_h).is_none() && st2.get(new_h).is_none()
+    assert st2.get(old_h).is_none() && st2.get(bumped_h).is_none() && st2.get(new_h).is_none()
     assert st2.get(third_h).unwrap_or(-1) == 30
 
     // Bytes hex & endian I/O

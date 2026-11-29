@@ -2682,10 +2682,17 @@ impl<'a> LlvmFnGen<'a> {
         ef: &ExternFnDecl,
         args: &[CallArg],
     ) -> Result<String, String> {
-        let mut temps = Vec::new();
+        let tscope = self.temp_rc_scopes.len();
+        self.temp_rc_scopes.push(Vec::new());
         let mut c_args = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
-            let raw = self.lower_expr_borrowed(&a.value, &mut temps)?;
+            let mut atemps = Vec::new();
+            let raw = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+            if self.terminated {
+                self.temp_rc_scopes.pop();
+                return Ok("0".into());
+            }
+            self.temp_rc_scopes[tscope].extend(atemps);
             let cty = if let Some(p) = ef.params.get(i) {
                 llvm_c_abi_type(&p.ty, self.alias_bases)
             } else {
@@ -2731,6 +2738,7 @@ impl<'a> LlvmFnGen<'a> {
             };
             c_args.push(format!("{} {}", cty, cv));
         }
+        let temps = self.temp_rc_scopes.pop().unwrap();
         let ret_llvm = match &ef.ret_ty {
             Some(rt) => llvm_c_abi_type(rt, self.alias_bases),
             None => "void",
@@ -3350,18 +3358,22 @@ impl<'a> LlvmFnGen<'a> {
                     .flat_pod_record_list_info(&self.infer_expr_type(target))
                     .is_some_and(|l| l.tag == layout.tag && l.fields.len() == nfields) =>
             {
-                let mut temps = Vec::new();
-                let t = self.lower_expr_borrowed(target, &mut temps)?;
+                let mut ttemps = Vec::new();
+                let t = self.lower_expr_borrowed(target, &mut ttemps)?;
                 if self.terminated {
                     return Ok(());
                 }
-                let i = self.lower_expr_borrowed(index, &mut temps)?;
+                self.temp_rc_scopes.push(ttemps);
+                let mut itemps = Vec::new();
+                let i = self.lower_expr_borrowed(index, &mut itemps)?;
+                let ttemps = self.temp_rc_scopes.pop().unwrap();
                 if self.terminated {
                     return Ok(());
                 }
                 let is_safe = self.proved_safe_indices.contains(&expr.span.start);
                 self.emit_flat_pod_load_to_fields_ptr(&t, &i, fields_ptr, nfields, is_safe);
-                self.flush_temps(&temps);
+                self.flush_temps(&itemps);
+                self.flush_temps(&ttemps);
                 Ok(())
             }
             _ => {
@@ -9230,14 +9242,20 @@ impl<'a> LlvmFnGen<'a> {
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Field { target, field } if field == "parse" => {
                     if let ExprKind::Ident(rname) = &target.kind {
-                        let mut temps = Vec::new();
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
                         let mut avals = Vec::new();
                         for a in args {
-                            avals.push(format!(
-                                "i64 {}",
-                                self.lower_expr_borrowed(&a.value, &mut temps)?
-                            ));
+                            let mut atemps = Vec::new();
+                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok("0".into());
+                            }
+                            self.temp_rc_scopes[tscope].extend(atemps);
+                            avals.push(format!("i64 {}", av));
                         }
+                        let temps = self.temp_rc_scopes.pop().unwrap();
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
                             "  {} = call i64 @tenon_fn_{}__parse({})\n",
@@ -9273,8 +9291,15 @@ impl<'a> LlvmFnGen<'a> {
                             .ok_or_else(|| {
                                 format!("unknown method `{}` on `dyn {}` in LLVM codegen", field, interface)
                             })?;
-                        let mut temps = Vec::new();
-                        let mut d_val = self.lower_expr_borrowed(target, &mut temps)?;
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
+                        let mut dtemps = Vec::new();
+                        let mut d_val = self.lower_expr_borrowed(target, &mut dtemps)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes[tscope].extend(dtemps);
                         let mut call_args = Vec::new();
                         let mut inout_dyn_slot: Option<(String, String, Option<String>)> = None;
 
@@ -9328,9 +9353,16 @@ impl<'a> LlvmFnGen<'a> {
                         }
 
                         for a in args {
-                            let av = self.lower_expr_borrowed(&a.value, &mut temps)?;
+                            let mut atemps = Vec::new();
+                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok("0".into());
+                            }
+                            self.temp_rc_scopes[tscope].extend(atemps);
                             call_args.push(format!("i64 {}", av));
                         }
+                        let temps = self.temp_rc_scopes.pop().unwrap();
 
                         let vt_i64 = self.fresh_tmp();
                         let vt_ptr = self.fresh_tmp();
@@ -9393,6 +9425,7 @@ impl<'a> LlvmFnGen<'a> {
                             obj,
                             fptr
                         ));
+                        self.temp_rc_scopes.push(vec![obj.clone()]);
                         for (k, cap) in captures.iter().enumerate() {
                             let bit = 1i64.checked_shl((k + 1) as u32).unwrap_or(0);
                             let is_rc = (rc_mask & bit) != 0;
@@ -9401,9 +9434,15 @@ impl<'a> LlvmFnGen<'a> {
                             } else {
                                 let mut temps = Vec::new();
                                 let v = self.lower_expr_borrowed(&cap.value, &mut temps)?;
-                                self.flush_temps(&temps);
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
                                 v
                             };
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok("0".into());
+                            }
                             self.code.push_str(&format!(
                                 "  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
                                 obj,
@@ -9411,29 +9450,54 @@ impl<'a> LlvmFnGen<'a> {
                                 cv
                             ));
                         }
+                        self.temp_rc_scopes.pop();
                         return Ok(obj);
                     }
                     if fname == "__closure_get" && args.len() == 2 {
-                        let mut temps = Vec::new();
-                        let env = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let idx = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                        let mut etemps = Vec::new();
+                        let env = self.lower_expr_borrowed(&args[0].value, &mut etemps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes.push(etemps);
+                        let mut itemps = Vec::new();
+                        let idx = self.lower_expr_borrowed(&args[1].value, &mut itemps)?;
+                        let etemps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
                             "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
                             res, env, idx
                         ));
-                        self.flush_temps(&temps);
+                        self.flush_temps(&itemps);
+                        self.flush_temps(&etemps);
                         return Ok(res);
                     }
                     if fname == "__call_closure" && !args.is_empty() {
-                        let mut temps = Vec::new();
-                        let cl_val = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
+                        let mut ctemps = Vec::new();
+                        let cl_val = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes[tscope].extend(ctemps);
                         let mut call_args = Vec::with_capacity(args.len());
                         call_args.push(format!("i64 {}", cl_val));
                         for a in &args[1..] {
-                            let av = self.lower_expr_borrowed(&a.value, &mut temps)?;
+                            let mut atemps = Vec::new();
+                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok("0".into());
+                            }
+                            self.temp_rc_scopes[tscope].extend(atemps);
                             call_args.push(format!("i64 {}", av));
                         }
+                        let temps = self.temp_rc_scopes.pop().unwrap();
                         let fn_i64 = self.fresh_tmp();
                         let fn_ptr = self.fresh_tmp();
                         let res = self.fresh_tmp();
@@ -9461,9 +9525,14 @@ impl<'a> LlvmFnGen<'a> {
                         } else {
                             let mut temps = Vec::new();
                             let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                            self.flush_temps(&temps);
+                            if !self.terminated {
+                                self.flush_temps(&temps);
+                            }
                             v
                         };
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         let obj = self.fresh_tmp();
                         let vt_i64 = self.fresh_tmp();
                         self.code.push_str(&format!(
@@ -9728,6 +9797,9 @@ impl<'a> LlvmFnGen<'a> {
                     if fname == "ptr_is_null" && args.len() == 1 {
                         let mut temps = Vec::new();
                         let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         self.flush_temps(&temps);
                         let c = self.fresh_tmp();
                         let r = self.fresh_tmp();
@@ -9776,6 +9848,9 @@ impl<'a> LlvmFnGen<'a> {
                             }
                             let mut temps = Vec::new();
                             let v = self.lower_expr_borrowed(arg, &mut temps)?;
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
                             let dp = self.fresh_tmp();
                             self.code.push_str(&format!(
                                 "  {} = call i64 @__tn_cstruct_data_ptr(i64 {})\n",
@@ -9798,6 +9873,9 @@ impl<'a> LlvmFnGen<'a> {
                         }
                         let mut temps = Vec::new();
                         let v = self.lower_expr_borrowed(arg, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         self.slot_id += 1;
                         let s = format!("%ptrof_{}", self.slot_id);
                         self.entry_allocas.push_str(&format!("  {} = alloca i64\n", s));
@@ -9808,10 +9886,29 @@ impl<'a> LlvmFnGen<'a> {
                         return Ok(p);
                     }
                     if fname == "__ptr_add" && args.len() == 3 {
-                        let mut temps = Vec::new();
-                        let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let n = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
-                        let sz = self.lower_expr_borrowed(&args[2].value, &mut temps)?;
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
+                        let mut t0 = Vec::new();
+                        let p = self.lower_expr_borrowed(&args[0].value, &mut t0)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes[tscope].extend(t0);
+                        let mut t1 = Vec::new();
+                        let n = self.lower_expr_borrowed(&args[1].value, &mut t1)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes[tscope].extend(t1);
+                        let mut t2 = Vec::new();
+                        let sz = self.lower_expr_borrowed(&args[2].value, &mut t2)?;
+                        let mut temps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        temps.extend(t2);
                         self.flush_temps(&temps);
                         let off = self.fresh_tmp();
                         let res = self.fresh_tmp();
@@ -9828,6 +9925,9 @@ impl<'a> LlvmFnGen<'a> {
                             .unwrap_or_else(|| named_ty("Int64"));
                         let mut temps = Vec::new();
                         let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         let v = self.emit_mem_load(&p, 0, &elem_ty, fname == "volatile_read")?;
                         self.flush_temps(&temps);
                         return Ok(v);
@@ -9837,11 +9937,21 @@ impl<'a> LlvmFnGen<'a> {
                         let elem_ty = self
                             .ptr_pointee_ty(&pty)
                             .unwrap_or_else(|| self.infer_expr_type(&args[1].value));
-                        let mut temps = Vec::new();
-                        let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let v = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                        let mut ptemps = Vec::new();
+                        let p = self.lower_expr_borrowed(&args[0].value, &mut ptemps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes.push(ptemps);
+                        let mut vtemps = Vec::new();
+                        let v = self.lower_expr_borrowed(&args[1].value, &mut vtemps)?;
+                        let ptemps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         self.emit_mem_store(&p, 0, &v, &elem_ty, fname == "volatile_write")?;
-                        self.flush_temps(&temps);
+                        self.flush_temps(&vtemps);
+                        self.flush_temps(&ptemps);
                         return Ok("0".into());
                     }
                     if let Some(ef) = self.extern_fns.get(fname).cloned() {
@@ -10011,9 +10121,18 @@ impl<'a> LlvmFnGen<'a> {
                             .and_then(|t| self.flat_simd_list_info(t))
                             .or_else(|| self.simd_elem_info(&self.infer_expr_type(&args[1].value)))
                         {
-                            let mut temps = Vec::new();
-                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                            let vv = self.lower_simd_vec_reg(&args[1].value, vec_ty, elem_bytes, &mut temps)?;
+                            let mut ctemps = Vec::new();
+                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
+                            self.temp_rc_scopes.push(ctemps);
+                            let mut vtemps = Vec::new();
+                            let vv = self.lower_simd_vec_reg(&args[1].value, vec_ty, elem_bytes, &mut vtemps)?;
+                            let ctemps = self.temp_rc_scopes.pop().unwrap();
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
                             self.slot_id += 1;
                             let islot = format!("%ffill_{}", self.slot_id);
                             self.entry_allocas
@@ -10042,7 +10161,8 @@ impl<'a> LlvmFnGen<'a> {
                                 lf_eq, lf_len, lf_exp,
                                 lf_eq
                             ));
-                            self.flush_temps(&temps);
+                            self.flush_temps(&vtemps);
+                            self.flush_temps(&ctemps);
                             return Ok(res);
                         }
                         if expected_ty
@@ -10050,9 +10170,18 @@ impl<'a> LlvmFnGen<'a> {
                             .or_else(|| self.scalar2_elem_info(&self.infer_expr_type(&args[1].value)))
                             .is_some()
                         {
-                            let mut temps = Vec::new();
-                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                            let vv = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                            let mut ctemps = Vec::new();
+                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
+                            self.temp_rc_scopes.push(ctemps);
+                            let mut vtemps = Vec::new();
+                            let vv = self.lower_expr_borrowed(&args[1].value, &mut vtemps)?;
+                            let ctemps = self.temp_rc_scopes.pop().unwrap();
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
                             let v16 = self.fresh_tmp();
                             self.slot_id += 1;
                             let islot = format!("%fs2fill_{}", self.slot_id);
@@ -10062,7 +10191,8 @@ impl<'a> LlvmFnGen<'a> {
                                 "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @tenon_flat_list_filled(i64 {}, i64 2, ptr {})\n",
                                 v16, vv, v16, islot, res, count_v, islot
                             ));
-                            self.flush_temps(&temps);
+                            self.flush_temps(&vtemps);
+                            self.flush_temps(&ctemps);
                             return Ok(res);
                         }
                         if expected_ty
@@ -10070,9 +10200,18 @@ impl<'a> LlvmFnGen<'a> {
                             .or_else(|| self.scalar4_elem_info(&self.infer_expr_type(&args[1].value)))
                             .is_some()
                         {
-                            let mut temps = Vec::new();
-                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                            let vv = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                            let mut ctemps = Vec::new();
+                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
+                            self.temp_rc_scopes.push(ctemps);
+                            let mut vtemps = Vec::new();
+                            let vv = self.lower_expr_borrowed(&args[1].value, &mut vtemps)?;
+                            let ctemps = self.temp_rc_scopes.pop().unwrap();
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
                             let v32 = self.fresh_tmp();
                             self.slot_id += 1;
                             let islot = format!("%fs4fill_{}", self.slot_id);
@@ -10082,7 +10221,8 @@ impl<'a> LlvmFnGen<'a> {
                                 "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @tenon_flat_list_filled(i64 {}, i64 4, ptr {})\n",
                                 v32, vv, v32, islot, res, count_v, islot
                             ));
-                            self.flush_temps(&temps);
+                            self.flush_temps(&vtemps);
+                            self.flush_temps(&ctemps);
                             return Ok(res);
                         }
                         if let Some(pod_lay) = expected_ty
@@ -10091,8 +10231,11 @@ impl<'a> LlvmFnGen<'a> {
                         {
                             let nfields = pod_lay.fields.len();
                             let elem_bytes = nfields * 8;
-                            let mut temps = Vec::new();
-                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                            let mut ctemps = Vec::new();
+                            let count_v = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
                             self.slot_id += 1;
                             let islot = format!("%fpodfill_{}", self.slot_id);
                             self.entry_allocas.push_str(&format!(
@@ -10104,13 +10247,18 @@ impl<'a> LlvmFnGen<'a> {
                                 "  {} = getelementptr inbounds [{} x i64], ptr {}, i64 0, i64 0\n",
                                 fptr, nfields, islot
                             ));
+                            self.temp_rc_scopes.push(ctemps);
                             self.emit_eval_pod_into_fields_ptr(&args[1].value, &fptr, &pod_lay)?;
+                            let ctemps = self.temp_rc_scopes.pop().unwrap();
+                            if self.terminated {
+                                return Ok("0".into());
+                            }
                             let res = self.fresh_tmp();
                             self.code.push_str(&format!(
                                 "  {} = call i64 @tenon_flat_pod_list_filled(i64 {}, i64 {}, ptr {})\n",
                                 res, count_v, elem_bytes, fptr
                             ));
-                            self.flush_temps(&temps);
+                            self.flush_temps(&ctemps);
                             return Ok(res);
                         }
                         let elem_is_rc = expected_ty
@@ -10118,9 +10266,18 @@ impl<'a> LlvmFnGen<'a> {
                             .is_some_and(|et| self.type_is_rc(&et))
                             || self.type_is_rc(&self.infer_expr_type(&args[1].value))
                             || self.expr_produces_rc(&args[1].value);
-                        let mut temps = Vec::new();
-                        let count_v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let init_v = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                        let mut ctemps = Vec::new();
+                        let count_v = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        self.temp_rc_scopes.push(ctemps);
+                        let mut itemps = Vec::new();
+                        let init_v = self.lower_expr_borrowed(&args[1].value, &mut itemps)?;
+                        let ctemps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
                             "  {} = call i64 @tenon_list_filled(i64 {}, i64 {}, i64 {})\n",
@@ -10148,7 +10305,8 @@ impl<'a> LlvmFnGen<'a> {
                             lf_eq, lf_len, lf_exp,
                             lf_eq
                         ));
-                        self.flush_temps(&temps);
+                        self.flush_temps(&itemps);
+                        self.flush_temps(&ctemps);
                         return Ok(res);
                     }
                     if fname == "list_pop_shrink" && args.len() == 1 {

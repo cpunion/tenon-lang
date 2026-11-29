@@ -2591,10 +2591,17 @@ impl<'a, 'b> FnLower<'a, 'b> {
         fid: FuncId,
         args: &[CallArg],
     ) -> Result<Value, String> {
-        let mut temps = Vec::new();
+        let tscope = self.temp_rc_scopes.len();
+        self.temp_rc_scopes.push(Vec::new());
         let mut c_args = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
-            let raw = self.lower_expr_borrowed(&a.value, &mut temps)?;
+            let mut atemps = Vec::new();
+            let raw = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+            if self.terminated {
+                self.temp_rc_scopes.pop();
+                return Ok(raw);
+            }
+            self.temp_rc_scopes[tscope].extend(atemps);
             let pty = ef.params.get(i).map(|p| &p.ty);
             let cval = if let Some(pt) = pty {
                 let pb = resolve_alias_ty(pt, self.alias_bases);
@@ -2617,6 +2624,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
             };
             c_args.push(cval);
         }
+        let temps = self.temp_rc_scopes.pop().unwrap();
         let callee = self.module.declare_func_in_func(fid, self.builder.func);
         let call = self.builder.ins().call(callee, &c_args);
         let results = self.builder.inst_results(call).to_vec();
@@ -5448,11 +5456,20 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         let fid = *self.func_ids.get(&pname).ok_or_else(|| {
                             format!("no derived parser `{}.parse` found", rname)
                         })?;
-                        let mut temps = Vec::new();
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
                         let mut arg_vals = Vec::new();
                         for a in args {
-                            arg_vals.push(self.lower_expr_borrowed(&a.value, &mut temps)?);
+                            let mut atemps = Vec::new();
+                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok(av);
+                            }
+                            self.temp_rc_scopes[tscope].extend(atemps);
+                            arg_vals.push(av);
                         }
+                        let temps = self.temp_rc_scopes.pop().unwrap();
                         let local_callee = self.module.declare_func_in_func(fid, self.builder.func);
                         let call = self.builder.ins().call(local_callee, &arg_vals);
                         let ret = self.builder.inst_results(call)[0];
@@ -5484,8 +5501,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             .ok_or_else(|| {
                                 format!("unknown method `{}` on `dyn {}` in Cranelift codegen", field, interface)
                             })?;
-                        let mut temps = Vec::new();
-                        let mut d_val = self.lower_expr_borrowed(target, &mut temps)?;
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
+                        let mut dtemps = Vec::new();
+                        let mut d_val = self.lower_expr_borrowed(target, &mut dtemps)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok(d_val);
+                        }
+                        self.temp_rc_scopes[tscope].extend(dtemps);
                         let mut call_args = Vec::new();
                         let mut inout_dyn_slot: Option<(Value, cranelift_codegen::ir::StackSlot)> = None;
 
@@ -5520,8 +5544,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
 
                         for a in args {
-                            call_args.push(self.lower_expr_borrowed(&a.value, &mut temps)?);
+                            let mut atemps = Vec::new();
+                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok(av);
+                            }
+                            self.temp_rc_scopes[tscope].extend(atemps);
+                            call_args.push(av);
                         }
+                        let temps = self.temp_rc_scopes.pop().unwrap();
 
                         let one = self.builder.ins().iconst(types::I64, 1);
                         let vt_ptr = self.call_rt_2_vals(self.rt.rc_get_field, d_val, one);
@@ -5576,6 +5608,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         let fref = self.module.declare_func_in_func(fid, self.builder.func);
                         let fptr = self.builder.ins().func_addr(types::I64, fref);
                         self.call_rt_3_void(self.rt.rc_set_field, obj, 0, fptr);
+                        self.temp_rc_scopes.push(vec![obj]);
                         for (k, cap) in captures.iter().enumerate() {
                             let bit = 1i64.checked_shl((k + 1) as u32).unwrap_or(0);
                             let is_rc = (rc_mask & bit) != 0;
@@ -5584,29 +5617,61 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             } else {
                                 let mut temps = Vec::new();
                                 let v = self.lower_expr_borrowed(&cap.value, &mut temps)?;
-                                self.flush_temps(&temps);
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
                                 v
                             };
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok(cv);
+                            }
                             self.call_rt_3_void(self.rt.rc_set_field, obj, (k + 1) as i64, cv);
                         }
+                        self.temp_rc_scopes.pop();
                         return Ok(obj);
                     }
                     if fname == "__closure_get" && args.len() == 2 {
-                        let mut temps = Vec::new();
-                        let env = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let idx = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                        let mut etemps = Vec::new();
+                        let env = self.lower_expr_borrowed(&args[0].value, &mut etemps)?;
+                        if self.terminated {
+                            return Ok(env);
+                        }
+                        self.temp_rc_scopes.push(etemps);
+                        let mut itemps = Vec::new();
+                        let idx = self.lower_expr_borrowed(&args[1].value, &mut itemps)?;
+                        let etemps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok(idx);
+                        }
                         let res = self.call_rt_2_vals(self.rt.rc_get_field, env, idx);
-                        self.flush_temps(&temps);
+                        self.flush_temps(&itemps);
+                        self.flush_temps(&etemps);
                         return Ok(res);
                     }
                     if fname == "__call_closure" && !args.is_empty() {
-                        let mut temps = Vec::new();
-                        let cl_val = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
+                        let mut ctemps = Vec::new();
+                        let cl_val = self.lower_expr_borrowed(&args[0].value, &mut ctemps)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok(cl_val);
+                        }
+                        self.temp_rc_scopes[tscope].extend(ctemps);
                         let mut call_args = Vec::with_capacity(args.len());
                         call_args.push(cl_val);
                         for a in &args[1..] {
-                            call_args.push(self.lower_expr_borrowed(&a.value, &mut temps)?);
+                            let mut atemps = Vec::new();
+                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                            if self.terminated {
+                                self.temp_rc_scopes.pop();
+                                return Ok(av);
+                            }
+                            self.temp_rc_scopes[tscope].extend(atemps);
+                            call_args.push(av);
                         }
+                        let temps = self.temp_rc_scopes.pop().unwrap();
                         let z0 = self.builder.ins().iconst(types::I64, 0);
                         let fn_ptr = self.call_rt_2_vals(self.rt.rc_get_field, cl_val, z0);
                         let mut sig = self.module.make_signature();
@@ -5631,9 +5696,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         } else {
                             let mut temps = Vec::new();
                             let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                            self.flush_temps(&temps);
+                            if !self.terminated {
+                                self.flush_temps(&temps);
+                            }
                             v
                         };
+                        if self.terminated {
+                            return Ok(data_val);
+                        }
                         let obj = self.call_rt_2(self.rt.rc_alloc, TAG_DYN, 2);
                         if data_is_rc {
                             let mv = self.builder.ins().iconst(types::I64, 1);
@@ -5822,6 +5892,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     if fname == "ptr_is_null" && args.len() == 1 {
                         let mut temps = Vec::new();
                         let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(p);
+                        }
                         self.flush_temps(&temps);
                         let z = self.builder.ins().iconst(types::I64, 0);
                         let eq = self.builder.ins().icmp(IntCC::Equal, p, z);
@@ -5850,6 +5923,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             }
                             let mut temps = Vec::new();
                             let v = self.lower_expr_borrowed(arg, &mut temps)?;
+                            if self.terminated {
+                                return Ok(v);
+                            }
                             let p = self.call_rt_1(self.rt.cstruct_data_ptr, v);
                             self.flush_temps(&temps);
                             return Ok(p);
@@ -5862,6 +5938,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
                         let mut temps = Vec::new();
                         let v = self.lower_expr_borrowed(arg, &mut temps)?;
+                        if self.terminated {
+                            return Ok(v);
+                        }
                         let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
                             StackSlotKind::ExplicitSlot,
                             8,
@@ -5873,10 +5952,29 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         return Ok(addr);
                     }
                     if fname == "__ptr_add" && args.len() == 3 {
-                        let mut temps = Vec::new();
-                        let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let n = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
-                        let sz = self.lower_expr_borrowed(&args[2].value, &mut temps)?;
+                        let tscope = self.temp_rc_scopes.len();
+                        self.temp_rc_scopes.push(Vec::new());
+                        let mut t0 = Vec::new();
+                        let p = self.lower_expr_borrowed(&args[0].value, &mut t0)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok(p);
+                        }
+                        self.temp_rc_scopes[tscope].extend(t0);
+                        let mut t1 = Vec::new();
+                        let n = self.lower_expr_borrowed(&args[1].value, &mut t1)?;
+                        if self.terminated {
+                            self.temp_rc_scopes.pop();
+                            return Ok(n);
+                        }
+                        self.temp_rc_scopes[tscope].extend(t1);
+                        let mut t2 = Vec::new();
+                        let sz = self.lower_expr_borrowed(&args[2].value, &mut t2)?;
+                        let mut temps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok(sz);
+                        }
+                        temps.extend(t2);
                         self.flush_temps(&temps);
                         let off = self.builder.ins().imul(n, sz);
                         return Ok(self.builder.ins().iadd(p, off));
@@ -5888,6 +5986,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             .unwrap_or_else(|| named_ty("Int64"));
                         let mut temps = Vec::new();
                         let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(p);
+                        }
                         let v = self.emit_mem_load(p, 0, &elem_ty, fname == "volatile_read")?;
                         self.flush_temps(&temps);
                         return Ok(v);
@@ -5897,11 +5998,21 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         let elem_ty = self
                             .ptr_pointee_ty(&pty)
                             .unwrap_or_else(|| self.infer_expr_type(&args[1].value));
-                        let mut temps = Vec::new();
-                        let p = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
-                        let v = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                        let mut ptemps = Vec::new();
+                        let p = self.lower_expr_borrowed(&args[0].value, &mut ptemps)?;
+                        if self.terminated {
+                            return Ok(p);
+                        }
+                        self.temp_rc_scopes.push(ptemps);
+                        let mut vtemps = Vec::new();
+                        let v = self.lower_expr_borrowed(&args[1].value, &mut vtemps)?;
+                        let ptemps = self.temp_rc_scopes.pop().unwrap();
+                        if self.terminated {
+                            return Ok(v);
+                        }
                         self.emit_mem_store(p, 0, v, &elem_ty, fname == "volatile_write")?;
-                        self.flush_temps(&temps);
+                        self.flush_temps(&vtemps);
+                        self.flush_temps(&ptemps);
                         return Ok(self.builder.ins().iconst(types::I64, 0));
                     }
                     if let Some(ef) = self.extern_fns.get(fname).cloned() {
