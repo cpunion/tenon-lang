@@ -475,7 +475,7 @@ enum GpuCoord {
 enum SymIdx {
     Const(i64),
     Coord(GpuCoord),
-    Var(String),
+    Var(usize, String),
     Add(Box<SymIdx>, Box<SymIdx>),
     Sub(Box<SymIdx>, Box<SymIdx>),
     Mul(Box<SymIdx>, Box<SymIdx>),
@@ -504,7 +504,7 @@ fn gpu_coord_of_builtin(fname: &str) -> Option<GpuCoord> {
 
 fn sym_coord_presence(idx: &SymIdx) -> (bool, bool) {
     match idx {
-        SymIdx::Const(_) | SymIdx::Var(_) => (false, false),
+        SymIdx::Const(_) | SymIdx::Var(_, _) => (false, false),
         SymIdx::Coord(c) => match c {
             GpuCoord::GlobalX
             | GpuCoord::GlobalY
@@ -602,7 +602,12 @@ fn simplify_sym_binop(op: BinOp, l: SymIdx, r: SymIdx) -> SymIdx {
     }
 }
 
-fn eval_sym_expr(expr: &Expr, sym_env: &BTreeMap<String, SymIdx>, depth: usize) -> SymIdx {
+fn eval_sym_expr(
+    expr: &Expr,
+    env: &BTreeMap<String, usize>,
+    sym_store: &BTreeMap<usize, SymIdx>,
+    depth: usize,
+) -> SymIdx {
     if depth > 24 {
         return SymIdx::Opaque {
             has_global: false,
@@ -611,20 +616,28 @@ fn eval_sym_expr(expr: &Expr, sym_env: &BTreeMap<String, SymIdx>, depth: usize) 
     }
     match &expr.kind {
         ExprKind::Int(n) => SymIdx::Const(*n),
-        ExprKind::Ident(s) => sym_env
-            .get(s)
-            .cloned()
-            .unwrap_or_else(|| SymIdx::Var(s.clone())),
-        ExprKind::Cast { expr: inner, .. } | ExprKind::TryCast { expr: inner, .. } => {
-            eval_sym_expr(inner, sym_env, depth + 1)
+        ExprKind::Ident(s) => {
+            if let Some(&id) = env.get(s) {
+                sym_store
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| SymIdx::Var(id, s.clone()))
+            } else {
+                SymIdx::Var(usize::MAX, s.clone())
+            }
         }
-        ExprKind::Unary { op: UnOp::Neg, expr: inner } => match eval_sym_expr(inner, sym_env, depth + 1) {
-            SymIdx::Const(n) => SymIdx::Const(n.wrapping_neg()),
-            other => SymIdx::Neg(Box::new(other)),
-        },
+        ExprKind::Cast { expr: inner, .. } | ExprKind::TryCast { expr: inner, .. } => {
+            eval_sym_expr(inner, env, sym_store, depth + 1)
+        }
+        ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
+            match eval_sym_expr(inner, env, sym_store, depth + 1) {
+                SymIdx::Const(n) => SymIdx::Const(n.wrapping_neg()),
+                other => SymIdx::Neg(Box::new(other)),
+            }
+        }
         ExprKind::Binary { op, left, right } => {
-            let l = eval_sym_expr(left, sym_env, depth + 1);
-            let r = eval_sym_expr(right, sym_env, depth + 1);
+            let l = eval_sym_expr(left, env, sym_store, depth + 1);
+            let r = eval_sym_expr(right, env, sym_store, depth + 1);
             simplify_sym_binop(*op, l, r)
         }
         ExprKind::Call { callee, args } => {
@@ -636,7 +649,7 @@ fn eval_sym_expr(expr: &Expr, sym_env: &BTreeMap<String, SymIdx>, depth: usize) 
             let mut hg = false;
             let mut hl = false;
             for a in args {
-                let (g, l) = sym_coord_presence(&eval_sym_expr(&a.value, sym_env, depth + 1));
+                let (g, l) = sym_coord_presence(&eval_sym_expr(&a.value, env, sym_store, depth + 1));
                 hg |= g;
                 hl |= l;
             }
@@ -646,11 +659,11 @@ fn eval_sym_expr(expr: &Expr, sym_env: &BTreeMap<String, SymIdx>, depth: usize) 
             }
         }
         ExprKind::Field { target, field } => {
-            let t = eval_sym_expr(target, sym_env, depth + 1);
+            let t = eval_sym_expr(target, env, sym_store, depth + 1);
             let (hg, hl) = sym_coord_presence(&t);
             if !hg && !hl {
-                if let SymIdx::Var(v) = t {
-                    return SymIdx::Var(format!("{}.{}", v, field));
+                if let SymIdx::Var(id, v) = t {
+                    return SymIdx::Var(id, format!("{}.{}", v, field));
                 }
             }
             SymIdx::Opaque {
@@ -659,41 +672,105 @@ fn eval_sym_expr(expr: &Expr, sym_env: &BTreeMap<String, SymIdx>, depth: usize) 
             }
         }
         ExprKind::Index { target, index } => {
-            let (gt, lt) = sym_coord_presence(&eval_sym_expr(target, sym_env, depth + 1));
-            let (gi, li) = sym_coord_presence(&eval_sym_expr(index, sym_env, depth + 1));
+            let (gt, lt) = sym_coord_presence(&eval_sym_expr(target, env, sym_store, depth + 1));
+            let (gi, li) = sym_coord_presence(&eval_sym_expr(index, env, sym_store, depth + 1));
             SymIdx::Opaque {
                 has_global: gt || gi,
                 has_local: lt || li,
             }
         }
         ExprKind::If { cond, then_block, else_branch } => {
-            let (gc, lc) = sym_coord_presence(&eval_sym_expr(cond, sym_env, depth + 1));
-            let (gt, lt) = then_block
-                .tail
-                .as_deref()
-                .map(|e| sym_coord_presence(&eval_sym_expr(e, sym_env, depth + 1)))
-                .unwrap_or((false, false));
+            let (gc, lc) = sym_coord_presence(&eval_sym_expr(cond, env, sym_store, depth + 1));
+            let (gt, lt) = sym_coord_presence(&eval_sym_block(then_block, env, sym_store, depth + 1));
             let (ge, le) = else_branch
                 .as_deref()
-                .map(|e| sym_coord_presence(&eval_sym_expr(e, sym_env, depth + 1)))
+                .map(|e| sym_coord_presence(&eval_sym_expr(e, env, sym_store, depth + 1)))
                 .unwrap_or((false, false));
             SymIdx::Opaque {
                 has_global: gc || gt || ge,
                 has_local: lc || lt || le,
             }
         }
-        ExprKind::Block(b) => b
-            .tail
-            .as_deref()
-            .map(|e| eval_sym_expr(e, sym_env, depth + 1))
-            .unwrap_or(SymIdx::Opaque {
-                has_global: false,
-                has_local: false,
-            }),
+        ExprKind::Block(b) => eval_sym_block(b, env, sym_store, depth + 1),
         _ => SymIdx::Opaque {
             has_global: false,
             has_local: false,
         },
+    }
+}
+
+fn eval_sym_block(
+    blk: &Block,
+    env: &BTreeMap<String, usize>,
+    sym_store: &BTreeMap<usize, SymIdx>,
+    depth: usize,
+) -> SymIdx {
+    let mut local_env = env.clone();
+    let mut local_sym = sym_store.clone();
+    let mut next_tmp_id: usize = usize::MAX / 2;
+    for stmt in &blk.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                let sv = eval_sym_expr(value, &local_env, &local_sym, depth + 1);
+                let id = next_tmp_id;
+                next_tmp_id = next_tmp_id.saturating_add(1);
+                local_env.insert(name.clone(), id);
+                local_sym.insert(id, sv);
+            }
+            Stmt::LetTuple { names, .. } => {
+                for name in names {
+                    let id = next_tmp_id;
+                    next_tmp_id = next_tmp_id.saturating_add(1);
+                    local_env.insert(name.clone(), id);
+                }
+            }
+            Stmt::Assign { target, op, value, .. } => {
+                if let ExprKind::Ident(lhs) = &target.kind {
+                    if let Some(&id) = local_env.get(lhs) {
+                        let rhs_sym = eval_sym_expr(value, &local_env, &local_sym, depth + 1);
+                        let new_sym = match op {
+                            AssignOp::Set => rhs_sym,
+                            other => {
+                                let prev = local_sym
+                                    .get(&id)
+                                    .cloned()
+                                    .unwrap_or_else(|| SymIdx::Var(id, lhs.clone()));
+                                let bop = assign_op_to_binop(*other);
+                                simplify_sym_binop(bop, prev, rhs_sym)
+                            }
+                        };
+                        local_sym.insert(id, new_sym);
+                    }
+                } else if let Some(root) = root_ident_of_lvalue(target) {
+                    if let Some(&id) = local_env.get(&root) {
+                        local_sym.remove(&id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    blk.tail
+        .as_deref()
+        .map(|e| eval_sym_expr(e, &local_env, &local_sym, depth + 1))
+        .unwrap_or(SymIdx::Opaque {
+            has_global: false,
+            has_local: false,
+        })
+}
+
+fn assign_op_to_binop(op: AssignOp) -> BinOp {
+    match op {
+        AssignOp::AddSet => BinOp::Add,
+        AssignOp::SubSet => BinOp::Sub,
+        AssignOp::MulSet => BinOp::Mul,
+        AssignOp::DivSet => BinOp::Div,
+        AssignOp::BitAndSet => BinOp::BitAnd,
+        AssignOp::BitOrSet => BinOp::BitOr,
+        AssignOp::BitXorSet => BinOp::BitXor,
+        AssignOp::ShlSet => BinOp::Shl,
+        AssignOp::ShrSet => BinOp::Shr,
+        AssignOp::Set => unreachable!(),
     }
 }
 
@@ -818,12 +895,16 @@ fn root_ident_of_lvalue(expr: &Expr) -> Option<String> {
 }
 
 /// Returns `true` if `expr` may evaluate to different values for different threads inside the
-/// same workgroup (`gpu_global_id_*` / `gpu_local_id_*` or variables derived from them).
+/// same workgroup (`gpu_global_id_*` / `gpu_local_id_*` or lexical bindings derived from them).
 /// Note: `gpu_group_id_*` is uniform across all threads within a single workgroup.
 /// Unknown/user function calls are treated conservatively as workgroup-varying.
-fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool {
+fn expr_varies_in_workgroup(
+    expr: &Expr,
+    env: &BTreeMap<String, usize>,
+    wg_varying: &BTreeSet<usize>,
+) -> bool {
     match &expr.kind {
-        ExprKind::Ident(s) => wg_varying.contains(s),
+        ExprKind::Ident(s) => env.get(s).is_some_and(|id| wg_varying.contains(id)),
         ExprKind::Call { callee, args } => {
             if let ExprKind::Ident(fname) = &callee.kind {
                 if matches!(
@@ -845,11 +926,12 @@ fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool 
                 // Method or indirect call: cannot assume workgroup uniformity.
                 return true;
             }
-            args.iter().any(|a| expr_varies_in_workgroup(&a.value, wg_varying))
+            args.iter()
+                .any(|a| expr_varies_in_workgroup(&a.value, env, wg_varying))
         }
         ExprKind::Binary { left, right, .. } => {
-            expr_varies_in_workgroup(left, wg_varying)
-                || expr_varies_in_workgroup(right, wg_varying)
+            expr_varies_in_workgroup(left, env, wg_varying)
+                || expr_varies_in_workgroup(right, env, wg_varying)
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
@@ -858,38 +940,57 @@ fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool 
         | ExprKind::TupleIndex { target: inner, .. }
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
-        | ExprKind::Old(inner) => expr_varies_in_workgroup(inner, wg_varying),
+        | ExprKind::Old(inner) => expr_varies_in_workgroup(inner, env, wg_varying),
         ExprKind::Index { target, index } => {
-            expr_varies_in_workgroup(target, wg_varying)
-                || expr_varies_in_workgroup(index, wg_varying)
+            expr_varies_in_workgroup(target, env, wg_varying)
+                || expr_varies_in_workgroup(index, env, wg_varying)
         }
         ExprKind::Range { start, end } => {
-            expr_varies_in_workgroup(start, wg_varying) || expr_varies_in_workgroup(end, wg_varying)
+            expr_varies_in_workgroup(start, env, wg_varying)
+                || expr_varies_in_workgroup(end, env, wg_varying)
         }
         ExprKind::Tuple(es) | ExprKind::List(es) => {
-            es.iter().any(|e| expr_varies_in_workgroup(e, wg_varying))
+            es.iter().any(|e| expr_varies_in_workgroup(e, env, wg_varying))
         }
         ExprKind::RecordLit { fields, .. } => fields
             .iter()
-            .any(|(_, v)| expr_varies_in_workgroup(v, wg_varying)),
+            .any(|(_, v)| expr_varies_in_workgroup(v, env, wg_varying)),
         ExprKind::If { cond, then_block, else_branch } => {
-            expr_varies_in_workgroup(cond, wg_varying)
-                || block_tail_varies_in_wg(then_block, wg_varying)
+            expr_varies_in_workgroup(cond, env, wg_varying)
+                || block_tail_varies_in_wg(then_block, env, wg_varying)
                 || else_branch
                     .as_deref()
-                    .is_some_and(|e| expr_varies_in_workgroup(e, wg_varying))
+                    .is_some_and(|e| expr_varies_in_workgroup(e, env, wg_varying))
         }
         ExprKind::Match { scrutinee, arms } => {
-            expr_varies_in_workgroup(scrutinee, wg_varying)
-                || arms.iter().any(|a| {
-                    a.guard
-                        .as_ref()
-                        .is_some_and(|g| expr_varies_in_workgroup(g, wg_varying))
-                        || expr_varies_in_workgroup(&a.body, wg_varying)
-                })
+            let scrut_varies = expr_varies_in_workgroup(scrutinee, env, wg_varying);
+            if scrut_varies {
+                return true;
+            }
+            arms.iter().any(|a| {
+                let mut arm_env = env.clone();
+                let mut arm_wg = wg_varying.clone();
+                let mut next_tmp = usize::MAX / 2;
+                let mut pat_names = Vec::new();
+                for p in &a.patterns {
+                    collect_pattern_bindings(p, &mut pat_names);
+                }
+                for name in pat_names {
+                    let id = next_tmp;
+                    next_tmp = next_tmp.saturating_add(1);
+                    arm_env.insert(name, id);
+                    if scrut_varies {
+                        arm_wg.insert(id);
+                    }
+                }
+                a.guard
+                    .as_ref()
+                    .is_some_and(|g| expr_varies_in_workgroup(g, &arm_env, &arm_wg))
+                    || expr_varies_in_workgroup(&a.body, &arm_env, &arm_wg)
+            })
         }
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
-            block_tail_varies_in_wg(b, wg_varying)
+            block_tail_varies_in_wg(b, env, wg_varying)
         }
         ExprKind::Lambda { .. }
         | ExprKind::MacroCall { .. }
@@ -899,91 +1000,183 @@ fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool 
     }
 }
 
-fn block_tail_varies_in_wg(blk: &Block, wg_varying: &BTreeSet<String>) -> bool {
+fn block_tail_varies_in_wg(
+    blk: &Block,
+    env: &BTreeMap<String, usize>,
+    wg_varying: &BTreeSet<usize>,
+) -> bool {
+    let mut local_env = env.clone();
+    let mut local_wg = wg_varying.clone();
+    let mut next_tmp: usize = usize::MAX / 2;
+    for stmt in &blk.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                let v = expr_varies_in_workgroup(value, &local_env, &local_wg);
+                let id = next_tmp;
+                next_tmp = next_tmp.saturating_add(1);
+                local_env.insert(name.clone(), id);
+                if v {
+                    local_wg.insert(id);
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                let v = expr_varies_in_workgroup(value, &local_env, &local_wg);
+                for name in names {
+                    let id = next_tmp;
+                    next_tmp = next_tmp.saturating_add(1);
+                    local_env.insert(name.clone(), id);
+                    if v {
+                        local_wg.insert(id);
+                    }
+                }
+            }
+            Stmt::Assign { target, op, value, .. } => {
+                let v = expr_varies_in_workgroup(value, &local_env, &local_wg);
+                if let ExprKind::Ident(lhs) = &target.kind {
+                    if let Some(&id) = local_env.get(lhs) {
+                        let new_v = if *op == AssignOp::Set {
+                            v
+                        } else {
+                            local_wg.contains(&id) || v
+                        };
+                        if new_v {
+                            local_wg.insert(id);
+                        } else {
+                            local_wg.remove(&id);
+                        }
+                    }
+                } else if let Some(root) = root_ident_of_lvalue(target) {
+                    if v {
+                        if let Some(&id) = local_env.get(&root) {
+                            local_wg.insert(id);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     blk.tail
         .as_deref()
-        .is_some_and(|e| expr_varies_in_workgroup(e, wg_varying))
-        || blk.stmts.iter().any(|s| match s {
-            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-                expr_varies_in_workgroup(value, wg_varying)
-            }
-            Stmt::Assign { value, .. } => expr_varies_in_workgroup(value, wg_varying),
-            Stmt::Expr { expr, .. } => expr_varies_in_workgroup(expr, wg_varying),
-            _ => false,
-        })
+        .is_some_and(|e| expr_varies_in_workgroup(e, &local_env, &local_wg))
 }
 
-fn collect_mutated_vars_in_block(blk: &Block, out: &mut BTreeSet<String>) {
+/// Collects the lexical `VarId`s of outer bindings (present in `outer_env`) that are mutated via
+/// assignment inside `blk`, respecting inner `let` / `let (...)` / `for` / `match` shadowing.
+fn collect_mutated_outer_var_ids_in_block(
+    blk: &Block,
+    outer_env: &BTreeMap<String, usize>,
+    out: &mut BTreeSet<usize>,
+) {
+    let mut env = outer_env.clone();
     for stmt in &blk.stmts {
         match stmt {
             Stmt::Assign { target, value, .. } => {
                 if let Some(root) = root_ident_of_lvalue(target) {
-                    out.insert(root);
+                    if let Some(&id) = env.get(&root) {
+                        out.insert(id);
+                    }
                 }
-                collect_mutated_vars_in_expr(value, out);
+                collect_mutated_outer_var_ids_in_expr(value, &env, out);
             }
-            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-                collect_mutated_vars_in_expr(value, out);
+            Stmt::Let { name, value, .. } => {
+                collect_mutated_outer_var_ids_in_expr(value, &env, out);
+                // Shadowing `let` introduces a new inner binding; subsequent assigns to `name`
+                // inside this block cannot mutate the outer binding.
+                env.remove(name);
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                collect_mutated_outer_var_ids_in_expr(value, &env, out);
+                for n in names {
+                    env.remove(n);
+                }
             }
             Stmt::While { cond, body, .. } => {
-                collect_mutated_vars_in_expr(cond, out);
-                collect_mutated_vars_in_block(body, out);
+                collect_mutated_outer_var_ids_in_expr(cond, &env, out);
+                collect_mutated_outer_var_ids_in_block(body, &env, out);
             }
-            Stmt::For { iter, body, .. } => {
-                collect_mutated_vars_in_expr(iter, out);
-                collect_mutated_vars_in_block(body, out);
+            Stmt::For { binding, iter, body, .. } => {
+                collect_mutated_outer_var_ids_in_expr(iter, &env, out);
+                let mut inner_env = env.clone();
+                match binding {
+                    ForBinding::Ident(s) => {
+                        inner_env.remove(s);
+                    }
+                    ForBinding::Tuple(vs) => {
+                        for s in vs {
+                            inner_env.remove(s);
+                        }
+                    }
+                }
+                collect_mutated_outer_var_ids_in_block(body, &inner_env, out);
             }
             Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
-                collect_mutated_vars_in_block(body, out);
+                collect_mutated_outer_var_ids_in_block(body, &env, out);
             }
-            Stmt::Expr { expr, .. } => collect_mutated_vars_in_expr(expr, out),
-            Stmt::Return { value: Some(e), .. } => collect_mutated_vars_in_expr(e, out),
+            Stmt::Expr { expr, .. } => collect_mutated_outer_var_ids_in_expr(expr, &env, out),
+            Stmt::Return { value: Some(e), .. } => {
+                collect_mutated_outer_var_ids_in_expr(e, &env, out);
+            }
             _ => {}
         }
     }
     if let Some(tail) = &blk.tail {
-        collect_mutated_vars_in_expr(tail, out);
+        collect_mutated_outer_var_ids_in_expr(tail, &env, out);
     }
 }
 
-fn collect_mutated_vars_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+fn collect_mutated_outer_var_ids_in_expr(
+    expr: &Expr,
+    outer_env: &BTreeMap<String, usize>,
+    out: &mut BTreeSet<usize>,
+) {
     match &expr.kind {
         ExprKind::If { cond, then_block, else_branch } => {
-            collect_mutated_vars_in_expr(cond, out);
-            collect_mutated_vars_in_block(then_block, out);
+            collect_mutated_outer_var_ids_in_expr(cond, outer_env, out);
+            collect_mutated_outer_var_ids_in_block(then_block, outer_env, out);
             if let Some(eb) = else_branch {
-                collect_mutated_vars_in_expr(eb, out);
+                collect_mutated_outer_var_ids_in_expr(eb, outer_env, out);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            collect_mutated_vars_in_expr(scrutinee, out);
+            collect_mutated_outer_var_ids_in_expr(scrutinee, outer_env, out);
             for a in arms {
-                if let Some(g) = &a.guard {
-                    collect_mutated_vars_in_expr(g, out);
+                let mut arm_env = outer_env.clone();
+                let mut pat_names = Vec::new();
+                for p in &a.patterns {
+                    collect_pattern_bindings(p, &mut pat_names);
                 }
-                collect_mutated_vars_in_expr(&a.body, out);
+                for n in &pat_names {
+                    arm_env.remove(n);
+                }
+                if let Some(g) = &a.guard {
+                    collect_mutated_outer_var_ids_in_expr(g, &arm_env, out);
+                }
+                collect_mutated_outer_var_ids_in_expr(&a.body, &arm_env, out);
             }
         }
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
-            collect_mutated_vars_in_block(b, out);
+            collect_mutated_outer_var_ids_in_block(b, outer_env, out);
         }
         ExprKind::Call { callee, args } => {
-            collect_mutated_vars_in_expr(callee, out);
+            collect_mutated_outer_var_ids_in_expr(callee, outer_env, out);
             for a in args {
-                collect_mutated_vars_in_expr(&a.value, out);
+                collect_mutated_outer_var_ids_in_expr(&a.value, outer_env, out);
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            collect_mutated_vars_in_expr(left, out);
-            collect_mutated_vars_in_expr(right, out);
+            collect_mutated_outer_var_ids_in_expr(left, outer_env, out);
+            collect_mutated_outer_var_ids_in_expr(right, outer_env, out);
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::TryCast { expr: inner, .. }
-        | ExprKind::Field { target: inner, .. } => collect_mutated_vars_in_expr(inner, out),
+        | ExprKind::Field { target: inner, .. } => {
+            collect_mutated_outer_var_ids_in_expr(inner, outer_env, out);
+        }
         ExprKind::Index { target, index } => {
-            collect_mutated_vars_in_expr(target, out);
-            collect_mutated_vars_in_expr(index, out);
+            collect_mutated_outer_var_ids_in_expr(target, outer_env, out);
+            collect_mutated_outer_var_ids_in_expr(index, outer_env, out);
         }
         _ => {}
     }
@@ -1011,15 +1204,20 @@ struct KernelWriteSite {
 
 struct KernelCheckState<'a> {
     fn_name: &'a str,
-    inout_buffers: &'a BTreeSet<String>,
-    wg_varying: BTreeSet<String>,
-    sym_env: BTreeMap<String, SymIdx>,
+    inout_buffer_ids: BTreeSet<usize>,
+    /// Lexical name -> unique binding ID (`VarId`) in the current scope.
+    env: BTreeMap<String, usize>,
+    next_var_id: usize,
+    /// Set of lexical `VarId`s whose values may vary across threads in a workgroup.
+    wg_varying: BTreeSet<usize>,
+    /// Symbolic index store keyed by lexical `VarId`.
+    sym_store: BTreeMap<usize, SymIdx>,
     loop_depth: usize,
     divergent_return: bool,
     divergent_loop_exit: bool,
     emit_diags: bool,
-    continue_wgs: Vec<BTreeSet<String>>,
-    break_wgs: Vec<BTreeSet<String>>,
+    continue_wgs: Vec<BTreeSet<usize>>,
+    break_wgs: Vec<BTreeSet<usize>>,
     barrier_unproved_reasons: Vec<String>,
     barrier_diags: Vec<Diagnostic>,
     write_diags: Vec<Diagnostic>,
@@ -1028,6 +1226,17 @@ struct KernelCheckState<'a> {
 }
 
 impl<'a> KernelCheckState<'a> {
+    fn alloc_var_id(&mut self) -> usize {
+        let id = self.next_var_id;
+        self.next_var_id += 1;
+        id
+    }
+
+    fn prune_locals_from(&mut self, min_local_id: usize) {
+        self.wg_varying.retain(|&id| id < min_local_id);
+        self.sym_store.retain(|&id, _| id < min_local_id);
+    }
+
     fn push_barrier_diag(&mut self, span: Span, reason: &str) {
         if !self.emit_diags {
             return;
@@ -1109,71 +1318,91 @@ impl<'a> KernelCheckState<'a> {
             }
             ExprKind::If { cond, then_block, else_branch } => {
                 self.check_expr(cond, in_divergent);
-                let branch_div = eff_div || expr_varies_in_workgroup(cond, &self.wg_varying);
+                let branch_div =
+                    eff_div || expr_varies_in_workgroup(cond, &self.env, &self.wg_varying);
+                let saved_env = self.env.clone();
                 let saved_wg = self.wg_varying.clone();
-                let saved_sym = self.sym_env.clone();
+                let saved_sym = self.sym_store.clone();
                 let saved_ret = self.divergent_return;
                 let saved_lexit = self.divergent_loop_exit;
+                let entry_var_id = self.next_var_id;
 
                 self.check_block(then_block, branch_div);
                 let then_wg = self.wg_varying.clone();
-                let then_sym = self.sym_env.clone();
+                let then_sym = self.sym_store.clone();
                 let then_ret = self.divergent_return;
                 let then_lexit = self.divergent_loop_exit;
 
+                self.env = saved_env.clone();
                 self.wg_varying = saved_wg.clone();
-                self.sym_env = saved_sym.clone();
+                self.sym_store = saved_sym.clone();
                 self.divergent_return = saved_ret;
                 self.divergent_loop_exit = saved_lexit;
 
                 if let Some(eb) = else_branch {
                     self.check_expr(eb, branch_div);
+                    self.prune_locals_from(entry_var_id);
                 }
                 let else_wg = self.wg_varying.clone();
-                let else_sym = self.sym_env.clone();
+                let else_sym = self.sym_store.clone();
                 let else_ret = self.divergent_return;
                 let else_lexit = self.divergent_loop_exit;
 
-                // Merge post-branch workgroup-varying set & symbolic bindings.
-                let mut merged_wg: BTreeSet<String> = then_wg.union(&else_wg).cloned().collect();
+                // Merge post-branch state strictly over outer lexical `VarId`s (< entry_var_id).
+                let mut merged_wg: BTreeSet<usize> = then_wg
+                    .union(&else_wg)
+                    .copied()
+                    .filter(|&id| id < entry_var_id)
+                    .collect();
                 let mut mutated = BTreeSet::new();
-                collect_mutated_vars_in_block(then_block, &mut mutated);
+                collect_mutated_outer_var_ids_in_block(then_block, &saved_env, &mut mutated);
                 if let Some(eb) = else_branch {
-                    collect_mutated_vars_in_expr(eb, &mut mutated);
+                    collect_mutated_outer_var_ids_in_expr(eb, &saved_env, &mut mutated);
                 }
                 if branch_div {
-                    for v in &mutated {
-                        merged_wg.insert(v.clone());
+                    for &id in &mutated {
+                        merged_wg.insert(id);
                     }
                 }
                 let mut merged_sym = BTreeMap::new();
-                for (k, v) in &then_sym {
-                    if else_sym.get(k) == Some(v) && !mutated.contains(k) {
-                        merged_sym.insert(k.clone(), v.clone());
+                for (&id, v) in &then_sym {
+                    if id < entry_var_id
+                        && else_sym.get(&id) == Some(v)
+                        && !mutated.contains(&id)
+                    {
+                        merged_sym.insert(id, v.clone());
                     }
                 }
+                self.env = saved_env;
                 self.wg_varying = merged_wg;
-                self.sym_env = merged_sym;
+                self.sym_store = merged_sym;
                 self.divergent_return = saved_ret || then_ret || else_ret;
                 self.divergent_loop_exit = saved_lexit || then_lexit || else_lexit;
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.check_expr(scrutinee, in_divergent);
-                let scrut_varies = expr_varies_in_workgroup(scrutinee, &self.wg_varying);
+                let scrut_varies = expr_varies_in_workgroup(scrutinee, &self.env, &self.wg_varying);
                 let mut arm_div = eff_div || scrut_varies;
+                let saved_env = self.env.clone();
                 let saved_wg = self.wg_varying.clone();
-                let saved_sym = self.sym_env.clone();
+                let saved_sym = self.sym_store.clone();
                 let saved_ret = self.divergent_return;
                 let saved_lexit = self.divergent_loop_exit;
+                let entry_var_id = self.next_var_id;
 
-                let mut union_wg = saved_wg.clone();
+                let mut union_wg: BTreeSet<usize> = if arms.is_empty() {
+                    saved_wg.clone()
+                } else {
+                    BTreeSet::new()
+                };
                 let mut any_ret = saved_ret;
                 let mut any_lexit = saved_lexit;
                 let mut all_mutated = BTreeSet::new();
 
                 for arm in arms {
+                    self.env = saved_env.clone();
                     self.wg_varying = saved_wg.clone();
-                    self.sym_env = saved_sym.clone();
+                    self.sym_store = saved_sym.clone();
                     self.divergent_return = saved_ret;
                     self.divergent_loop_exit = saved_lexit;
 
@@ -1181,25 +1410,27 @@ impl<'a> KernelCheckState<'a> {
                     for p in &arm.patterns {
                         collect_pattern_bindings(p, &mut pat_names);
                     }
+                    let mut arm_outer_env = saved_env.clone();
                     for name in &pat_names {
+                        let id = self.alloc_var_id();
+                        self.env.insert(name.clone(), id);
+                        arm_outer_env.remove(name);
                         if scrut_varies {
-                            self.wg_varying.insert(name.clone());
-                        } else {
-                            self.wg_varying.remove(name);
+                            self.wg_varying.insert(id);
                         }
-                        self.sym_env.remove(name);
                     }
                     if let Some(g) = &arm.guard {
                         self.check_expr(g, arm_div);
-                        if expr_varies_in_workgroup(g, &self.wg_varying) {
+                        if expr_varies_in_workgroup(g, &self.env, &self.wg_varying) {
                             arm_div = true;
                         }
+                        collect_mutated_outer_var_ids_in_expr(g, &arm_outer_env, &mut all_mutated);
                     }
                     self.check_expr(&arm.body, arm_div);
-                    collect_mutated_vars_in_expr(&arm.body, &mut all_mutated);
-                    for v in &self.wg_varying {
-                        if !pat_names.contains(v) {
-                            union_wg.insert(v.clone());
+                    collect_mutated_outer_var_ids_in_expr(&arm.body, &arm_outer_env, &mut all_mutated);
+                    for &id in &self.wg_varying {
+                        if id < entry_var_id {
+                            union_wg.insert(id);
                         }
                     }
                     any_ret |= self.divergent_return;
@@ -1207,16 +1438,17 @@ impl<'a> KernelCheckState<'a> {
                 }
 
                 if arm_div {
-                    for v in &all_mutated {
-                        union_wg.insert(v.clone());
+                    for &id in &all_mutated {
+                        union_wg.insert(id);
                     }
                 }
                 let mut merged_sym = saved_sym;
-                for v in &all_mutated {
-                    merged_sym.remove(v);
+                for &id in &all_mutated {
+                    merged_sym.remove(&id);
                 }
+                self.env = saved_env;
                 self.wg_varying = union_wg;
-                self.sym_env = merged_sym;
+                self.sym_store = merged_sym;
                 self.divergent_return = any_ret;
                 self.divergent_loop_exit = any_lexit;
             }
@@ -1277,7 +1509,7 @@ impl<'a> KernelCheckState<'a> {
         if !self.emit_diags {
             return;
         }
-        let sidx = eval_sym_expr(index, &self.sym_env, 0);
+        let sidx = eval_sym_expr(index, &self.env, &self.sym_store, 0);
         let (has_global, has_local) = sym_coord_presence(&sidx);
         if !has_global && !has_local {
             self.push_write_diag(
@@ -1326,106 +1558,107 @@ impl<'a> KernelCheckState<'a> {
     }
 
     fn check_block(&mut self, blk: &Block, in_divergent: bool) {
+        let saved_env = self.env.clone();
+        let entry_var_id = self.next_var_id;
+
         for stmt in &blk.stmts {
             let eff_div = in_divergent || self.divergent_return || self.divergent_loop_exit;
             match stmt {
                 Stmt::Let { name, value, .. } => {
                     self.check_expr(value, in_divergent);
-                    let sym_v = eval_sym_expr(value, &self.sym_env, 0);
+                    let sym_v = eval_sym_expr(value, &self.env, &self.sym_store, 0);
                     let is_provably_const = matches!(sym_v, SymIdx::Const(_));
                     let varies = if eff_div {
                         true
                     } else if is_provably_const {
                         false
                     } else {
-                        expr_varies_in_workgroup(value, &self.wg_varying)
+                        expr_varies_in_workgroup(value, &self.env, &self.wg_varying)
                     };
+                    let id = self.alloc_var_id();
+                    self.env.insert(name.clone(), id);
                     if varies {
-                        self.wg_varying.insert(name.clone());
-                    } else {
-                        self.wg_varying.remove(name);
+                        self.wg_varying.insert(id);
                     }
-                    self.sym_env.insert(name.clone(), sym_v);
+                    self.sym_store.insert(id, sym_v);
                 }
                 Stmt::LetTuple { names, value, .. } => {
                     self.check_expr(value, in_divergent);
-                    let varies = eff_div || expr_varies_in_workgroup(value, &self.wg_varying);
+                    let varies =
+                        eff_div || expr_varies_in_workgroup(value, &self.env, &self.wg_varying);
                     for name in names {
+                        let id = self.alloc_var_id();
+                        self.env.insert(name.clone(), id);
                         if varies {
-                            self.wg_varying.insert(name.clone());
-                        } else {
-                            self.wg_varying.remove(name);
+                            self.wg_varying.insert(id);
                         }
-                        self.sym_env.remove(name);
                     }
                 }
                 Stmt::Assign { target, op, value, span } => {
                     self.check_expr(value, in_divergent);
                     if let ExprKind::Ident(lhs) = &target.kind {
-                        let rhs_sym = eval_sym_expr(value, &self.sym_env, 0);
-                        let new_sym = match op {
-                            AssignOp::Set => rhs_sym,
-                            other => {
-                                let prev = self
-                                    .sym_env
-                                    .get(lhs)
-                                    .cloned()
-                                    .unwrap_or_else(|| SymIdx::Var(lhs.clone()));
-                                let bop = match other {
-                                    AssignOp::AddSet => BinOp::Add,
-                                    AssignOp::SubSet => BinOp::Sub,
-                                    AssignOp::MulSet => BinOp::Mul,
-                                    AssignOp::DivSet => BinOp::Div,
-                                    AssignOp::BitAndSet => BinOp::BitAnd,
-                                    AssignOp::BitOrSet => BinOp::BitOr,
-                                    AssignOp::BitXorSet => BinOp::BitXor,
-                                    AssignOp::ShlSet => BinOp::Shl,
-                                    AssignOp::ShrSet => BinOp::Shr,
-                                    AssignOp::Set => unreachable!(),
-                                };
-                                simplify_sym_binop(bop, prev, rhs_sym)
+                        if let Some(&lhs_id) = self.env.get(lhs) {
+                            let rhs_sym = eval_sym_expr(value, &self.env, &self.sym_store, 0);
+                            let new_sym = match op {
+                                AssignOp::Set => rhs_sym,
+                                other => {
+                                    let prev = self
+                                        .sym_store
+                                        .get(&lhs_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| SymIdx::Var(lhs_id, lhs.clone()));
+                                    let bop = assign_op_to_binop(*other);
+                                    simplify_sym_binop(bop, prev, rhs_sym)
+                                }
+                            };
+                            let is_provably_const = matches!(new_sym, SymIdx::Const(_));
+                            let rhs_varies =
+                                expr_varies_in_workgroup(value, &self.env, &self.wg_varying);
+                            let varies = if eff_div {
+                                true
+                            } else if is_provably_const {
+                                false
+                            } else if *op == AssignOp::Set {
+                                rhs_varies
+                            } else {
+                                self.wg_varying.contains(&lhs_id) || rhs_varies
+                            };
+                            if varies {
+                                self.wg_varying.insert(lhs_id);
+                            } else {
+                                self.wg_varying.remove(&lhs_id);
                             }
-                        };
-                        let is_provably_const = matches!(new_sym, SymIdx::Const(_));
-                        let rhs_varies = expr_varies_in_workgroup(value, &self.wg_varying);
-                        let varies = if eff_div {
-                            true
-                        } else if is_provably_const {
-                            false
-                        } else if *op == AssignOp::Set {
-                            rhs_varies
-                        } else {
-                            self.wg_varying.contains(lhs) || rhs_varies
-                        };
-                        if varies {
-                            self.wg_varying.insert(lhs.clone());
-                        } else {
-                            self.wg_varying.remove(lhs);
+                            self.sym_store.insert(lhs_id, new_sym);
                         }
-                        self.sym_env.insert(lhs.clone(), new_sym);
                     } else if let ExprKind::Index { target: arr, index } = &target.kind {
                         self.check_expr(arr, in_divergent);
                         self.check_expr(index, in_divergent);
                         if let ExprKind::Ident(buf_name) = &arr.kind {
-                            if self.inout_buffers.contains(buf_name) {
-                                self.check_inout_write(buf_name, index, *span);
+                            if let Some(&buf_id) = self.env.get(buf_name) {
+                                if self.inout_buffer_ids.contains(&buf_id) {
+                                    self.check_inout_write(buf_name, index, *span);
+                                }
                             }
                         }
                         if eff_div
-                            || expr_varies_in_workgroup(index, &self.wg_varying)
-                            || expr_varies_in_workgroup(value, &self.wg_varying)
+                            || expr_varies_in_workgroup(index, &self.env, &self.wg_varying)
+                            || expr_varies_in_workgroup(value, &self.env, &self.wg_varying)
                         {
                             if let Some(root) = root_ident_of_lvalue(arr) {
-                                self.wg_varying.insert(root.clone());
-                                self.sym_env.remove(&root);
+                                if let Some(&root_id) = self.env.get(&root) {
+                                    self.wg_varying.insert(root_id);
+                                    self.sym_store.remove(&root_id);
+                                }
                             }
                         }
                     } else {
                         self.check_expr(target, in_divergent);
-                        if eff_div || expr_varies_in_workgroup(value, &self.wg_varying) {
+                        if eff_div || expr_varies_in_workgroup(value, &self.env, &self.wg_varying) {
                             if let Some(root) = root_ident_of_lvalue(target) {
-                                self.wg_varying.insert(root.clone());
-                                self.sym_env.remove(&root);
+                                if let Some(&root_id) = self.env.get(&root) {
+                                    self.wg_varying.insert(root_id);
+                                    self.sym_store.remove(&root_id);
+                                }
                             }
                         }
                     }
@@ -1455,12 +1688,14 @@ impl<'a> KernelCheckState<'a> {
                     }
                 }
                 Stmt::While { cond, body, span, .. } => {
+                    let loop_env = self.env.clone();
+                    let loop_entry_var_id = self.next_var_id;
                     let mut mutated = BTreeSet::new();
-                    collect_mutated_vars_in_block(body, &mut mutated);
-                    for v in &mutated {
-                        self.sym_env.remove(v);
+                    collect_mutated_outer_var_ids_in_block(body, &loop_env, &mut mutated);
+                    for &id in &mutated {
+                        self.sym_store.remove(&id);
                     }
-                    let base_sym = self.sym_env.clone();
+                    let base_sym = self.sym_store.clone();
                     let saved_lexit = self.divergent_loop_exit;
                     let saved_emit = self.emit_diags;
                     let saved_conts = std::mem::take(&mut self.continue_wgs);
@@ -1471,15 +1706,17 @@ impl<'a> KernelCheckState<'a> {
                     let mut header_ret = self.divergent_return;
                     let mut header_lexit = false;
                     let mut header_loop_div =
-                        eff_div || expr_varies_in_workgroup(cond, &header_wg);
-                    let mut all_breaks: Vec<BTreeSet<String>> = Vec::new();
+                        eff_div || expr_varies_in_workgroup(cond, &loop_env, &header_wg);
+                    let mut all_breaks: Vec<BTreeSet<usize>> = Vec::new();
                     let mut converged = false;
 
                     self.loop_depth += 1;
                     self.emit_diags = false;
                     for _ in 0..max_iters {
+                        self.env = loop_env.clone();
+                        self.next_var_id = loop_entry_var_id;
                         self.wg_varying = header_wg.clone();
-                        self.sym_env = base_sym.clone();
+                        self.sym_store = base_sym.clone();
                         self.divergent_return = header_ret;
                         self.divergent_loop_exit = header_lexit;
                         self.continue_wgs.clear();
@@ -1489,16 +1726,21 @@ impl<'a> KernelCheckState<'a> {
                         self.check_block(body, header_loop_div);
 
                         let mut next_wg = header_wg.clone();
-                        next_wg.extend(self.wg_varying.iter().cloned());
+                        next_wg.extend(
+                            self.wg_varying
+                                .iter()
+                                .copied()
+                                .filter(|&id| id < loop_entry_var_id),
+                        );
                         for cwg in &self.continue_wgs {
-                            next_wg.extend(cwg.iter().cloned());
+                            next_wg.extend(cwg.iter().copied().filter(|&id| id < loop_entry_var_id));
                         }
                         let next_ret = header_ret || self.divergent_return;
                         let next_lexit = header_lexit || self.divergent_loop_exit;
                         let next_loop_div = header_loop_div
                             || next_ret
                             || next_lexit
-                            || expr_varies_in_workgroup(cond, &next_wg);
+                            || expr_varies_in_workgroup(cond, &loop_env, &next_wg);
 
                         if next_wg == header_wg
                             && next_ret == header_ret
@@ -1526,8 +1768,10 @@ impl<'a> KernelCheckState<'a> {
 
                     // Final pass at fixed point to emit diagnostics & collect write sites.
                     self.emit_diags = saved_emit;
+                    self.env = loop_env.clone();
+                    self.next_var_id = loop_entry_var_id;
                     self.wg_varying = header_wg.clone();
-                    self.sym_env = base_sym.clone();
+                    self.sym_store = base_sym.clone();
                     self.divergent_return = header_ret;
                     self.divergent_loop_exit = header_lexit;
                     self.continue_wgs.clear();
@@ -1540,58 +1784,73 @@ impl<'a> KernelCheckState<'a> {
 
                     self.loop_depth -= 1;
                     let mut post_wg = header_wg;
-                    post_wg.extend(self.wg_varying.iter().cloned());
+                    post_wg.extend(
+                        self.wg_varying
+                            .iter()
+                            .copied()
+                            .filter(|&id| id < loop_entry_var_id),
+                    );
                     for bwg in &all_breaks {
-                        post_wg.extend(bwg.iter().cloned());
+                        post_wg.extend(bwg.iter().copied().filter(|&id| id < loop_entry_var_id));
                     }
+                    self.env = loop_env;
                     self.wg_varying = post_wg;
                     self.divergent_return = header_ret || self.divergent_return;
                     self.divergent_loop_exit = saved_lexit;
                     self.continue_wgs = saved_conts;
                     self.break_wgs = saved_breaks;
-                    self.sym_env = base_sym;
+                    self.sym_store = base_sym;
                 }
                 Stmt::For { binding, iter, body, span } => {
                     self.check_expr(iter, in_divergent);
-                    let mut mutated = BTreeSet::new();
-                    collect_mutated_vars_in_block(body, &mut mutated);
+                    let outer_env = self.env.clone();
+                    let for_outer_var_id = self.next_var_id;
+
                     let bind_names: Vec<String> = match binding {
                         ForBinding::Ident(s) => vec![s.clone()],
                         ForBinding::Tuple(vs) => vs.clone(),
                     };
+                    let mut loop_env = outer_env.clone();
+                    let mut bind_ids = Vec::with_capacity(bind_names.len());
                     for b in &bind_names {
-                        mutated.insert(b.clone());
+                        let id = self.alloc_var_id();
+                        loop_env.insert(b.clone(), id);
+                        bind_ids.push(id);
                     }
-                    for v in &mutated {
-                        self.sym_env.remove(v);
+                    let loop_body_start_id = self.next_var_id;
+
+                    let mut mutated = BTreeSet::new();
+                    collect_mutated_outer_var_ids_in_block(body, &loop_env, &mut mutated);
+                    for &id in &mutated {
+                        self.sym_store.remove(&id);
                     }
-                    let base_sym = self.sym_env.clone();
+                    let base_sym = self.sym_store.clone();
                     let saved_lexit = self.divergent_loop_exit;
                     let saved_emit = self.emit_diags;
                     let saved_conts = std::mem::take(&mut self.continue_wgs);
                     let saved_breaks = std::mem::take(&mut self.break_wgs);
 
                     let max_iters = mutated.len().saturating_add(16);
-                    let iter_div = eff_div || expr_varies_in_workgroup(iter, &self.wg_varying);
+                    let iter_div = eff_div || expr_varies_in_workgroup(iter, &outer_env, &self.wg_varying);
                     let mut header_wg = self.wg_varying.clone();
-                    for b in &bind_names {
-                        if iter_div {
-                            header_wg.insert(b.clone());
-                        } else {
-                            header_wg.remove(b);
+                    if iter_div {
+                        for &bid in &bind_ids {
+                            header_wg.insert(bid);
                         }
                     }
                     let mut header_ret = self.divergent_return;
                     let mut header_lexit = false;
                     let mut header_loop_div = iter_div;
-                    let mut all_breaks: Vec<BTreeSet<String>> = Vec::new();
+                    let mut all_breaks: Vec<BTreeSet<usize>> = Vec::new();
                     let mut converged = false;
 
                     self.loop_depth += 1;
                     self.emit_diags = false;
                     for _ in 0..max_iters {
+                        self.env = loop_env.clone();
+                        self.next_var_id = loop_body_start_id;
                         self.wg_varying = header_wg.clone();
-                        self.sym_env = base_sym.clone();
+                        self.sym_store = base_sym.clone();
                         self.divergent_return = header_ret;
                         self.divergent_loop_exit = header_lexit;
                         self.continue_wgs.clear();
@@ -1600,19 +1859,24 @@ impl<'a> KernelCheckState<'a> {
                         self.check_block(body, header_loop_div);
 
                         let mut next_wg = header_wg.clone();
-                        next_wg.extend(self.wg_varying.iter().cloned());
+                        next_wg.extend(
+                            self.wg_varying
+                                .iter()
+                                .copied()
+                                .filter(|&id| id < loop_body_start_id),
+                        );
                         for cwg in &self.continue_wgs {
-                            next_wg.extend(cwg.iter().cloned());
+                            next_wg.extend(cwg.iter().copied().filter(|&id| id < loop_body_start_id));
                         }
                         let next_ret = header_ret || self.divergent_return;
                         let next_lexit = header_lexit || self.divergent_loop_exit;
                         let next_loop_div = header_loop_div
                             || next_ret
                             || next_lexit
-                            || expr_varies_in_workgroup(iter, &next_wg);
+                            || expr_varies_in_workgroup(iter, &outer_env, &next_wg);
                         if next_loop_div {
-                            for b in &bind_names {
-                                next_wg.insert(b.clone());
+                            for &bid in &bind_ids {
+                                next_wg.insert(bid);
                             }
                         }
 
@@ -1640,8 +1904,10 @@ impl<'a> KernelCheckState<'a> {
                     }
 
                     self.emit_diags = saved_emit;
+                    self.env = loop_env.clone();
+                    self.next_var_id = loop_body_start_id;
                     self.wg_varying = header_wg.clone();
-                    self.sym_env = base_sym.clone();
+                    self.sym_store = base_sym.clone();
                     self.divergent_return = header_ret;
                     self.divergent_loop_exit = header_lexit;
                     self.continue_wgs.clear();
@@ -1652,17 +1918,27 @@ impl<'a> KernelCheckState<'a> {
                     }
 
                     self.loop_depth -= 1;
-                    let mut post_wg = header_wg;
-                    post_wg.extend(self.wg_varying.iter().cloned());
+                    let mut post_wg: BTreeSet<usize> = header_wg
+                        .into_iter()
+                        .filter(|&id| id < for_outer_var_id)
+                        .collect();
+                    post_wg.extend(
+                        self.wg_varying
+                            .iter()
+                            .copied()
+                            .filter(|&id| id < for_outer_var_id),
+                    );
                     for bwg in &all_breaks {
-                        post_wg.extend(bwg.iter().cloned());
+                        post_wg.extend(bwg.iter().copied().filter(|&id| id < for_outer_var_id));
                     }
+                    self.env = outer_env;
                     self.wg_varying = post_wg;
                     self.divergent_return = header_ret || self.divergent_return;
                     self.divergent_loop_exit = saved_lexit;
                     self.continue_wgs = saved_conts;
                     self.break_wgs = saved_breaks;
-                    self.sym_env = base_sym;
+                    self.sym_store = base_sym;
+                    self.prune_locals_from(for_outer_var_id);
                 }
                 Stmt::Assert { cond, .. } => self.check_expr(cond, in_divergent),
                 Stmt::Mutate { body, .. } => {
@@ -1682,6 +1958,11 @@ impl<'a> KernelCheckState<'a> {
         if let Some(tail) = &blk.tail {
             self.check_expr(tail, in_divergent);
         }
+
+        // Restore enclosing lexical bindings and prune block-local `VarId`s so inner `let`
+        // shadowing can never overwrite or erase outer variables' thread dependence.
+        self.env = saved_env;
+        self.prune_locals_from(entry_var_id);
     }
 
     fn check_cross_site_conflicts(&mut self) {
@@ -1749,21 +2030,29 @@ impl<'a> KernelCheckState<'a> {
 ///    NOTE: Passing `E0843` pre-checks does NOT emit a formal disjoint-write race-freedom proof;
 ///    verified pairwise SMT disjoint-write proofs will be emitted separately once implemented.
 pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord>) {
-    let inout_buffers: BTreeSet<String> = f
-        .params
-        .iter()
-        .filter(|p| {
-            p.is_inout
-                && matches!(&p.ty, TypeExpr::Named { name, .. } if name == "List" || name == "Bytes")
-        })
-        .map(|p| p.name.clone())
-        .collect();
+    let mut env = BTreeMap::new();
+    let mut sym_store = BTreeMap::new();
+    let mut inout_buffer_ids = BTreeSet::new();
+    let mut next_var_id = 0usize;
+    for p in &f.params {
+        let id = next_var_id;
+        next_var_id += 1;
+        env.insert(p.name.clone(), id);
+        sym_store.insert(id, SymIdx::Var(id, p.name.clone()));
+        if p.is_inout
+            && matches!(&p.ty, TypeExpr::Named { name, .. } if name == "List" || name == "Bytes")
+        {
+            inout_buffer_ids.insert(id);
+        }
+    }
 
     let mut st = KernelCheckState {
         fn_name: &f.name,
-        inout_buffers: &inout_buffers,
+        inout_buffer_ids,
+        env,
+        next_var_id,
         wg_varying: BTreeSet::new(),
-        sym_env: BTreeMap::new(),
+        sym_store,
         loop_depth: 0,
         divergent_return: false,
         divergent_loop_exit: false,

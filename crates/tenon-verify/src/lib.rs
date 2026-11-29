@@ -6981,7 +6981,20 @@ pub fn ok_uniform_return_and_group_barrier(inout out List[Float32], n UInt32) {
     if x == 0 {
         let _ = gpu_barrier()
     }
+    var lane = gpu_local_id_x() as Int
+    if (n as Int) == 0 {
+        lane = 0
+    } else {
+        lane = 0
+    }
+    if lane == 0 {
+        let _ = gpu_barrier()
+    }
     let i = gpu_global_id_x()
+    {
+        let i = 0
+        let _ = i
+    }
     out[i] = 1.0 as Float32
 }
 "#;
@@ -7104,6 +7117,20 @@ pub fn bad_cross_scaled(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i] = x[i]
     out[2 * i] = x[i]
+}
+"#,
+            ),
+            (
+                "shadowed_inner_gid_leaves_outer_zero",
+                r#"
+@kernel
+pub fn bad_shadow_outer_zero(x List[Float32], inout out List[Float32]) {
+    let i = 0
+    {
+        let i = gpu_global_id_x()
+        let _ = i
+    }
+    out[i] = x[0]
 }
 "#,
             ),
@@ -7312,6 +7339,121 @@ pub fn bad_helper_cond_barrier(inout out List[Float32]) {
         let _ = gpu_barrier()
     }
     out[gpu_global_id_x()] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "shadow_let_in_both_if_else_branches",
+                r#"
+@kernel
+pub fn shadow_scope(flag UInt32) {
+    let lane = gpu_local_id_x() as Int
+    if flag == (0 as UInt32) {
+        let lane = 0
+    } else {
+        let lane = 0
+    }
+    if lane == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "shadow_let_in_inner_block",
+                r#"
+@kernel
+pub fn shadow_block_scope() {
+    let lane = gpu_local_id_x() as Int
+    {
+        let lane = 0
+        let _ = lane
+    }
+    if lane == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "shadow_let_in_one_branch_assign_in_other",
+                r#"
+@kernel
+pub fn shadow_then_assign_else(flag UInt32) {
+    var lane = gpu_local_id_x() as Int
+    if flag == (0 as UInt32) {
+        let lane = 0
+        let _ = lane
+    } else {
+        lane = 0
+    }
+    if lane == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "shadow_for_binding_preserves_outer_lane",
+                r#"
+@kernel
+pub fn shadow_for_scope() {
+    let lane = gpu_local_id_x() as Int
+    for lane in 0..4 {
+        let _ = lane
+    }
+    if lane == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "shadow_match_pattern_preserves_outer_lane",
+                r#"
+@kernel
+pub fn shadow_match_scope(flag UInt32) {
+    let lane = gpu_local_id_x() as Int
+    match flag as Int {
+        lane => { let _ = lane }
+    }
+    if lane == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "divergent_branch_const_assign_outer_var",
+                r#"
+@kernel
+pub fn divergent_const_assign() {
+    let lane = gpu_local_id_x() as Int
+    var x = 0
+    if lane == 0 {
+        x = 1
+    } else {
+        x = 2
+    }
+    if x == 1 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "block_expr_shadow_let_reading_outer_lane",
+                r#"
+@kernel
+pub fn block_expr_reads_outer_lane() {
+    let lane = gpu_local_id_x() as Int
+    let v = {
+        let x = lane
+        x
+    }
+    if v == 0 {
+        let _ = gpu_barrier()
+    }
 }
 "#,
             ),
