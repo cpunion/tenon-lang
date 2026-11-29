@@ -2118,6 +2118,148 @@ pub fn main() Int {
     );
 }
 
+#[test]
+fn llvm_aot_consuming_field_push_pop_zero_cow_and_unboxed_option_method_fusion() {
+    let src = r#"
+pub record Buf {
+    xs List[Int]
+}
+
+impl[T] Option[T] {
+    pub pure fn is_some(self) Bool {
+        match self {
+            Some(_) => true
+            None => false
+        }
+    }
+
+    pub pure fn is_none(self) Bool {
+        match self {
+            Some(_) => false
+            None => true
+        }
+    }
+
+    pub pure fn unwrap_or(self, fallback T) T {
+        match self {
+            Some(v) => v
+            None => fallback
+        }
+    }
+}
+
+pub pure fn maybe_double(x Int) Option[Int] {
+    if (x & 1) == 0 {
+        return Some(x * 2)
+    }
+    None
+}
+
+impl Buf {
+    pub pure fn push_val(inout self, v Int) {
+        self.xs = push(self.xs, v)
+    }
+
+    pub pure fn pop_val(inout self) Option[Int] {
+        let n = len(self.xs)
+        if n == 0 {
+            return None
+        }
+        let v = self.xs[n - 1]
+        self.xs = list_pop_shrink(self.xs)
+        Some(v)
+    }
+}
+
+pub fn check_unique_and_option_fusion() Int {
+    var b = Buf { xs = [] }
+    var i = 0
+    while i < 100 {
+        b.push_val(i)
+        i += 1
+    }
+    var sum = 0
+    var k = 0
+    while k < 100 {
+        sum += b.pop_val().unwrap_or(0)
+        if maybe_double(k).is_some() {
+            sum += maybe_double(k).unwrap_or(0)
+        }
+        if maybe_double(k).is_none() {
+            sum += 1
+        }
+        k += 1
+    }
+    sum
+}
+
+pub fn check_cow_isolation() Int {
+    var a = Buf { xs = [10, 20] }
+    let snap = a
+    a.push_val(30)
+    let popped = a.pop_val().unwrap_or(0)
+    let _ = a.pop_val()
+    // snap MUST still have [10, 20], a has [10], popped == 30
+    len(snap.xs) * 1000 + snap.xs[1] * 10 + len(a.xs) + popped
+}
+
+pub fn main() Int {
+    // sum(0..100)=4950, sum_{even k<100}(2k)=4900, odd_count=50 => 9900
+    // cow_isolation: 2*1000 + 20*10 + 1 + 30 = 2231
+    check_unique_and_option_fusion() * 10000 + check_cow_isolation()
+}
+"#;
+    let prog = parse(src).expect("parse field push/pop & option fusion test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT parity (also exercises Cranelift consuming field push/pop!)
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 99002231);
+
+    // 2. LLVM AOT: verify `.opt_unboxed` calls + zero leaks + minimal COW (ONLY from `snap`!)
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_field_opt_fusion_{}", pid));
+    let ir_path = std::env::temp_dir().join(format!("tenon_field_opt_fusion_{}.ll", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        emit_ll_path: Some(ir_path.clone()),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let ir = fs::read_to_string(&ir_path).expect("read LLVM IR");
+    let _ = fs::remove_file(&ir_path);
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        ir.contains("call { i1, i64 } @tenon_fn.maybe_double.opt_unboxed(")
+            && ir.contains("call { i1, i64 } @tenon_fn.__m__Buf__pop_val.opt_unboxed("),
+        "expected `.unwrap_or`/`.is_some`/`.is_none` to fuse with `.opt_unboxed` in LLVM IR"
+    );
+    assert!(
+        run.status.success()
+            && out.contains("main() => 99002231")
+            && out.contains("live_objects=0"),
+        "consuming field push/pop & option fusion failed:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // Extract cow_clones: only the intentional `snap` COW (<= 3 clones, NEVER 200 clones!)
+    let cow_val: usize = out
+        .split("cow_clones=")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(9999);
+    assert!(
+        cow_val <= 3,
+        "expected <= 3 COW clones (only intentional `snap` alias), got cow_clones={}:\n{}",
+        cow_val,
+        out
+    );
+}
+
+
 
 
 

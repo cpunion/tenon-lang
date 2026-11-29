@@ -3180,55 +3180,152 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             } else {
                                 let (fidx, fl) = self.resolve_field_layout(obj, field)?;
                                 let field_is_rc = fl.as_ref().is_some_and(|f| f.is_rc);
-                                let field_ty = fl.as_ref().map(|f| &f.ty);
-                                let rhs = if field_is_rc && *op == AssignOp::Set {
-                                    self.lower_expr_owned(value, field_ty)?
-                                } else {
-                                    let mut temps = Vec::new();
-                                    let v = self.lower_expr_borrowed(value, &mut temps)?;
-                                    self.flush_temps(&temps);
-                                    v
+                                let field_ty = fl.as_ref().map(|f| f.ty.clone());
+                                let is_same_field = |e: &Expr| -> bool {
+                                    matches!(
+                                        &e.kind,
+                                        ExprKind::Field { target: t, field: f }
+                                        if f == field
+                                            && matches!(&t.kind, ExprKind::Ident(vn) if vn == vname)
+                                    )
                                 };
-                                let is_inout = self.inout_vars.contains(vname);
-                                let var = *self
-                                    .vars
-                                    .get(vname)
-                                    .ok_or_else(|| format!("undefined variable `{}`", vname))?;
-                                let cur_handle = if is_inout {
-                                    let slot_ptr = self.builder.use_var(var);
-                                    self.builder
-                                        .ins()
-                                        .load(types::I64, MemFlags::new(), slot_ptr, 0)
-                                } else {
-                                    self.builder.use_var(var)
+                                let consuming_field_push = *op == AssignOp::Set
+                                    && matches!(
+                                        &value.kind,
+                                        ExprKind::Call { callee, args }
+                                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "push")
+                                            && args.len() == 2
+                                            && is_same_field(&args[0].value)
+                                    );
+                                let consuming_field_pop = *op == AssignOp::Set
+                                    && matches!(
+                                        &value.kind,
+                                        ExprKind::Call { callee, args }
+                                        if matches!(&callee.kind, ExprKind::Ident(f) if f == "list_pop_shrink")
+                                            && args.len() == 1
+                                            && is_same_field(&args[0].value)
+                                    );
+                                let consuming_field_cow = *op == AssignOp::Set
+                                    && matches!(
+                                        &value.kind,
+                                        ExprKind::Call { callee, args }
+                                        if matches!(&callee.kind, ExprKind::Ident(f) if is_consuming_cow_builtin(f) && self.func_ids.contains_key(f))
+                                            && !args.is_empty()
+                                            && is_same_field(&args[0].value)
+                                    );
+
+                                let ensure_unique_owner = |this: &mut Self| -> Result<Value, String> {
+                                    let is_inout = this.inout_vars.contains(vname);
+                                    let var = *this
+                                        .vars
+                                        .get(vname)
+                                        .ok_or_else(|| format!("undefined variable `{}`", vname))?;
+                                    let cur_handle = if is_inout {
+                                        let slot_ptr = this.builder.use_var(var);
+                                        this.builder
+                                            .ins()
+                                            .load(types::I64, MemFlags::new(), slot_ptr, 0)
+                                    } else {
+                                        this.builder.use_var(var)
+                                    };
+                                    let uniq_handle = this.call_rt_1(this.rt.rc_ensure_unique, cur_handle);
+                                    if is_inout {
+                                        let slot_ptr = this.builder.use_var(var);
+                                        this.builder
+                                            .ins()
+                                            .store(MemFlags::new(), uniq_handle, slot_ptr, 0);
+                                    } else {
+                                        this.builder.def_var(var, uniq_handle);
+                                    }
+                                    Ok(uniq_handle)
                                 };
-                                let uniq_handle = self.call_rt_1(self.rt.rc_ensure_unique, cur_handle);
-                                if is_inout {
-                                    let slot_ptr = self.builder.use_var(var);
-                                    self.builder
-                                        .ins()
-                                        .store(MemFlags::new(), uniq_handle, slot_ptr, 0);
-                                } else {
-                                    self.builder.def_var(var, uniq_handle);
-                                }
-                                let sk = field_ty.and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
-                                let is_flt = field_ty
-                                    .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
-                                    || self.is_float_expr(value);
-                                let new_field_val = if *op == AssignOp::Set {
-                                    rhs
-                                } else {
+
+                                if consuming_field_push {
+                                    let ExprKind::Call { args, .. } = &value.kind else {
+                                        unreachable!()
+                                    };
+                                    let elem_is_rc = field_ty
+                                        .as_ref()
+                                        .and_then(|t| self.list_elem_ty(t))
+                                        .is_some_and(|et| self.type_is_rc(&et))
+                                        || self.expr_produces_rc(&args[1].value);
+                                    let val_v = if elem_is_rc {
+                                        self.lower_expr_owned(&args[1].value, None)?
+                                    } else {
+                                        let mut temps = Vec::new();
+                                        let v = self.lower_expr_borrowed(&args[1].value, &mut temps)?;
+                                        self.flush_temps(&temps);
+                                        v
+                                    };
+                                    let uniq_handle = ensure_unique_owner(self)?;
                                     let idx_v = self.builder.ins().iconst(types::I64, fidx as i64);
-                                    let cur_f =
-                                        self.call_rt_2_vals(self.rt.rc_get_field, uniq_handle, idx_v);
-                                    self.emit_compound_op(cur_f, rhs, *op, is_flt, sk)
-                                };
-                                self.call_rt_3_void(
-                                    self.rt.rc_set_field,
-                                    uniq_handle,
-                                    fidx as i64,
-                                    new_field_val,
-                                );
+                                    let xs_val = self.call_rt_2_vals(self.rt.rc_get_field, uniq_handle, idx_v);
+                                    if elem_is_rc {
+                                        let mask_v = self.builder.ins().iconst(types::I64, RC_MASK_ALL as i64);
+                                        self.call_rt_2_void(self.rt.rc_set_rc_mask, xs_val, mask_v);
+                                    }
+                                    let fresh = self.call_rt_2_vals(self.rt.list_push, xs_val, val_v);
+                                    self.call_rt_3_void(self.rt.rc_set_field_raw, uniq_handle, fidx as i64, fresh);
+                                } else if consuming_field_pop {
+                                    let uniq_handle = ensure_unique_owner(self)?;
+                                    let idx_v = self.builder.ins().iconst(types::I64, fidx as i64);
+                                    let xs_val = self.call_rt_2_vals(self.rt.rc_get_field, uniq_handle, idx_v);
+                                    let fresh = self.call_rt_1(self.rt.list_pop_shrink, xs_val);
+                                    self.call_rt_3_void(self.rt.rc_set_field_raw, uniq_handle, fidx as i64, fresh);
+                                } else if consuming_field_cow {
+                                    let ExprKind::Call { callee, args } = &value.kind else {
+                                        unreachable!()
+                                    };
+                                    let ExprKind::Ident(fname) = &callee.kind else {
+                                        unreachable!()
+                                    };
+                                    let fid = self.func_ids[fname];
+                                    let mut temps = Vec::new();
+                                    let mut tail_vals = Vec::with_capacity(args.len().saturating_sub(1));
+                                    for a in &args[1..] {
+                                        tail_vals.push(self.lower_expr_borrowed(&a.value, &mut temps)?);
+                                    }
+                                    self.flush_temps(&temps);
+                                    let uniq_handle = ensure_unique_owner(self)?;
+                                    let idx_v = self.builder.ins().iconst(types::I64, fidx as i64);
+                                    let xs_val = self.call_rt_2_vals(self.rt.rc_get_field, uniq_handle, idx_v);
+                                    let mut call_args = Vec::with_capacity(args.len());
+                                    call_args.push(xs_val);
+                                    call_args.extend(tail_vals);
+                                    let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                                    let call = self.builder.ins().call(fref, &call_args);
+                                    let fresh = self.builder.inst_results(call)[0];
+                                    self.call_rt_3_void(self.rt.rc_set_field_raw, uniq_handle, fidx as i64, fresh);
+                                } else {
+                                    let rhs = if field_is_rc && *op == AssignOp::Set {
+                                        self.lower_expr_owned(value, field_ty.as_ref())?
+                                    } else {
+                                        let mut temps = Vec::new();
+                                        let v = self.lower_expr_borrowed(value, &mut temps)?;
+                                        self.flush_temps(&temps);
+                                        v
+                                    };
+                                    let uniq_handle = ensure_unique_owner(self)?;
+                                    let sk = field_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                                    let is_flt = field_ty
+                                        .as_ref()
+                                        .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
+                                        || self.is_float_expr(value);
+                                    let new_field_val = if *op == AssignOp::Set {
+                                        rhs
+                                    } else {
+                                        let idx_v = self.builder.ins().iconst(types::I64, fidx as i64);
+                                        let cur_f =
+                                            self.call_rt_2_vals(self.rt.rc_get_field, uniq_handle, idx_v);
+                                        self.emit_compound_op(cur_f, rhs, *op, is_flt, sk)
+                                    };
+                                    self.call_rt_3_void(
+                                        self.rt.rc_set_field,
+                                        uniq_handle,
+                                        fidx as i64,
+                                        new_field_val,
+                                    );
+                                }
                             }
                         }
                     }
