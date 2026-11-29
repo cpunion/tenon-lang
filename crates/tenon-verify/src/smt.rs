@@ -232,8 +232,8 @@ pub fn verify_proof_certificates_dir(
             if is_cvc5 && out.status.success() {
                 let output = String::from_utf8_lossy(&out.stdout);
                 let mut lines = output.trim().lines().rev();
-                if lines.next() == Some("unsat")
-                    && lines.clone().next().is_some()
+                let status = lines.next();
+                if (status == Some("unknown") || (status == Some("unsat") && lines.clone().next().is_some()))
                     && lines.all(|line| line == "unsupported")
                     && let Some(portable) = without_z3_tuning(&bytes)
                 {
