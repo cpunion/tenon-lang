@@ -12,8 +12,8 @@ import "std/core/ops.tn"
 import "std/text/text.tn"
 
 pub record Map[K Hash + Eq, V] {
-    /// Open-addressing power-of-2 hash index table: -1 = empty, -2 = tombstone, >= 0 = dense slot index
-    buckets List[Int]
+    /// Open-addressing power-of-2 hash index table (4B Int32): -1 = empty, -2 = tombstone, >= 0 = dense slot index
+    buckets List[Int32]
     /// Dense SoA key storage (always `keys.len() == count`)
     keys    List[K]
     /// Dense SoA value storage parallel to `keys`
@@ -42,7 +42,7 @@ pub pure fn map_next_pow2_cap(min_cap NonNegative) Positive
 
 impl[K Hash + Eq, V] Map[K, V] {
     pub pure fn new() Map[K, V] {
-        let empty_buckets List[Int] = []
+        let empty_buckets List[Int32] = []
         let empty_keys List[K] = []
         let empty_vals List[V] = []
         let empty_hashes List[Int] = []
@@ -64,7 +64,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         let empty_vals List[V] = []
         let empty_hashes List[Int] = []
         Map {
-            buckets = list_filled(cap, -1),
+            buckets = list_filled(cap, -1 as Int32),
             keys = empty_keys,
             vals = empty_vals,
             hashes = empty_hashes,
@@ -95,7 +95,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 return None
             }
@@ -119,7 +119,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 return default
             }
@@ -143,7 +143,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 return false
             }
@@ -161,18 +161,19 @@ impl[K Hash + Eq, V] Map[K, V] {
         self.has(key)
     }
 
+    @cold
     pub pure fn rehash(inout self, target_cap NonNegative) {
         let cap = map_next_pow2_cap(target_cap)
         let mask = cap - 1
-        var new_buckets = list_filled(cap, -1)
+        var new_buckets = list_filled(cap, -1 as Int32)
         let total = len(self.hashes)
         var i = 0
         while i < total {
             var slot = self.hashes[i] & mask
-            while new_buckets[slot] != -1 {
+            while (new_buckets[slot] as Int) != -1 {
                 slot = (slot + 1) & mask
             }
-            new_buckets[slot] = i
+            new_buckets[slot] = i as Int32
             i += 1
         }
         let live_ok = clamp_non_neg(total)
@@ -209,7 +210,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         var first_tombstone = -1
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 let target = if first_tombstone >= 0 { first_tombstone } else { slot }
                 let new_idx = len(self.keys)
@@ -229,7 +230,7 @@ impl[K Hash + Eq, V] Map[K, V] {
                         self.used += 1
                     }
                 }
-                self.buckets[target] = new_idx
+                self.buckets[target] = new_idx as Int32
                 return
             }
             if idx == -2 {
@@ -264,7 +265,7 @@ impl[K Hash + Eq, V] Map[K, V] {
         var first_tombstone = -1
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 let target = if first_tombstone >= 0 { first_tombstone } else { slot }
                 let new_idx = len(self.keys)
@@ -284,7 +285,7 @@ impl[K Hash + Eq, V] Map[K, V] {
                         self.used += 1
                     }
                 }
-                self.buckets[target] = new_idx
+                self.buckets[target] = new_idx as Int32
                 return None
             }
             if idx == -2 {
@@ -319,14 +320,14 @@ impl[K Hash + Eq, V] Map[K, V] {
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 return None
             }
             if idx >= 0 && self.hashes[idx] == h && self.keys[idx] == key {
                 let old_val = self.vals[idx]
                 let last_idx = len(self.keys) - 1
-                self.buckets[slot] = -2
+                self.buckets[slot] = -2 as Int32
                 if idx != last_idx {
                     let last_h = self.hashes[last_idx]
                     self.keys[idx] = self.keys[last_idx]
@@ -335,8 +336,8 @@ impl[K Hash + Eq, V] Map[K, V] {
                     var b = last_h & mask
                     var bp = 0
                     while bp < cap {
-                        if self.buckets[b] == last_idx {
-                            self.buckets[b] = idx
+                        if (self.buckets[b] as Int) == last_idx {
+                            self.buckets[b] = idx as Int32
                             break
                         }
                         b = (b + 1) & mask
@@ -409,7 +410,7 @@ impl[K Hash + Eq, V] Map[K, V] {
             self.used = keep
         }
         if keep == 0 {
-            let empty_buckets List[Int] = []
+            let empty_buckets List[Int32] = []
             mutate self {
                 self.buckets = empty_buckets
             }
@@ -428,7 +429,7 @@ impl[K Hash + Eq, V] Map[K, V] {
     }
 
     pub pure fn clear(inout self) {
-        let empty_buckets List[Int] = []
+        let empty_buckets List[Int32] = []
         let empty_keys List[K] = []
         let empty_vals List[V] = []
         let empty_hashes List[Int] = []

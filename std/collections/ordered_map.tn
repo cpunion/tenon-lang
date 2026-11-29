@@ -12,12 +12,12 @@ import "std/core/ops.tn"
 pub record OrderedMap[K Ord, V] {
     keys      List[K]
     vals      List[V]
-    left      List[Int]
-    right     List[Int]
-    height    List[Int]
-    free_list List[Int]
-    path_node List[Int]
-    path_dir  List[Int]
+    left      List[Int32]
+    right     List[Int32]
+    height    List[Int32]
+    free_list List[Int32]
+    path_node List[Int32]
+    path_dir  List[Int32]
     root      Int
     count     NonNegative
 }
@@ -26,12 +26,12 @@ impl[K Ord, V] OrderedMap[K, V] {
     pub pure fn new() OrderedMap[K, V] {
         let ek List[K] = []
         let ev List[V] = []
-        let el List[Int] = []
-        let er List[Int] = []
-        let eh List[Int] = []
-        let ef List[Int] = []
-        let epn List[Int] = []
-        let epd List[Int] = []
+        let el List[Int32] = []
+        let er List[Int32] = []
+        let eh List[Int32] = []
+        let ef List[Int32] = []
+        let epn List[Int32] = []
+        let epd List[Int32] = []
         OrderedMap {
             keys = ek,
             vals = ev,
@@ -54,27 +54,31 @@ impl[K Ord, V] OrderedMap[K, V] {
         self.count == 0
     }
 
+    @inline
     pure fn node_h(self, u Int) Int {
-        if u < 0 { 0 } else { self.height[u] }
+        if u < 0 { 0 } else { self.height[u] as Int }
     }
 
+    @inline
     pure fn update_h(inout self, u Int) {
-        let hl = self.node_h(self.left[u])
-        let hr = self.node_h(self.right[u])
-        self.height[u] = (if hl > hr { hl } else { hr }) + 1
+        let hl = self.node_h(self.left[u] as Int)
+        let hr = self.node_h(self.right[u] as Int)
+        let mh = if hl > hr { hl } else { hr }
+        self.height[u] = (mh + 1) as Int32
     }
 
+    @inline
     pure fn balance_factor(self, u Int) Int {
         if u < 0 {
             return 0
         }
-        self.node_h(self.left[u]) - self.node_h(self.right[u])
+        self.node_h(self.left[u] as Int) - self.node_h(self.right[u] as Int)
     }
 
     pure fn rotate_right(inout self, y Int) Int {
-        let x = self.left[y]
+        let x = self.left[y] as Int
         let t2 = self.right[x]
-        self.right[x] = y
+        self.right[x] = y as Int32
         self.left[y] = t2
         self.update_h(y)
         self.update_h(x)
@@ -82,9 +86,9 @@ impl[K Ord, V] OrderedMap[K, V] {
     }
 
     pure fn rotate_left(inout self, x Int) Int {
-        let y = self.right[x]
+        let y = self.right[x] as Int
         let t2 = self.left[y]
-        self.left[y] = x
+        self.left[y] = x as Int32
         self.right[x] = t2
         self.update_h(x)
         self.update_h(y)
@@ -95,16 +99,16 @@ impl[K Ord, V] OrderedMap[K, V] {
         self.update_h(u)
         let bf = self.balance_factor(u)
         if bf > 1 {
-            let l = self.left[u]
+            let l = self.left[u] as Int
             if self.balance_factor(l) < 0 {
-                self.left[u] = self.rotate_left(l)
+                self.left[u] = self.rotate_left(l) as Int32
             }
             return self.rotate_right(u)
         }
         if bf < -1 {
-            let r = self.right[u]
+            let r = self.right[u] as Int
             if self.balance_factor(r) > 0 {
-                self.right[u] = self.rotate_right(r)
+                self.right[u] = self.rotate_right(r) as Int32
             }
             return self.rotate_left(u)
         }
@@ -114,34 +118,34 @@ impl[K Ord, V] OrderedMap[K, V] {
     pure fn alloc_node(inout self, key K, val V) Int {
         let fl = len(self.free_list)
         if fl > 0 {
-            let slot = self.free_list[fl - 1]
+            let slot = self.free_list[fl - 1] as Int
             mutate self {
                 self.free_list = list_pop_shrink(self.free_list)
             }
             self.keys[slot] = key
             self.vals[slot] = val
-            self.left[slot] = -1
-            self.right[slot] = -1
-            self.height[slot] = 1
+            self.left[slot] = -1 as Int32
+            self.right[slot] = -1 as Int32
+            self.height[slot] = 1 as Int32
             return slot
         }
         let slot = len(self.keys)
         mutate self {
             self.keys = push(self.keys, key)
             self.vals = push(self.vals, val)
-            self.left = push(self.left, -1)
-            self.right = push(self.right, -1)
-            self.height = push(self.height, 1)
+            self.left = push(self.left, -1 as Int32)
+            self.right = push(self.right, -1 as Int32)
+            self.height = push(self.height, 1 as Int32)
         }
         slot
     }
 
     pure fn free_node(inout self, u Int) {
-        self.left[u] = -1
-        self.right[u] = -1
-        self.height[u] = 0
+        self.left[u] = -1 as Int32
+        self.right[u] = -1 as Int32
+        self.height[u] = 0 as Int32
         mutate self {
-            self.free_list = push(self.free_list, u)
+            self.free_list = push(self.free_list, u as Int32)
         }
     }
 
@@ -152,7 +156,7 @@ impl[K Ord, V] OrderedMap[K, V] {
             if c == 0 {
                 return Some(self.vals[cur])
             }
-            cur = if c < 0 { self.left[cur] } else { self.right[cur] }
+            cur = if c < 0 { self.left[cur] as Int } else { self.right[cur] as Int }
         }
         None
     }
@@ -164,7 +168,7 @@ impl[K Ord, V] OrderedMap[K, V] {
             if c == 0 {
                 return self.vals[cur]
             }
-            cur = if c < 0 { self.left[cur] } else { self.right[cur] }
+            cur = if c < 0 { self.left[cur] as Int } else { self.right[cur] as Int }
         }
         default
     }
@@ -176,7 +180,7 @@ impl[K Ord, V] OrderedMap[K, V] {
             if c == 0 {
                 return true
             }
-            cur = if c < 0 { self.left[cur] } else { self.right[cur] }
+            cur = if c < 0 { self.left[cur] as Int } else { self.right[cur] as Int }
         }
         false
     }
@@ -193,8 +197,8 @@ impl[K Ord, V] OrderedMap[K, V] {
         }
         if len(self.path_node) < 64 {
             mutate self {
-                self.path_node = list_filled(64, -1)
-                self.path_dir = list_filled(64, 0)
+                self.path_node = list_filled(64, -1 as Int32)
+                self.path_dir = list_filled(64, 0 as Int32)
             }
         }
         var depth = 0
@@ -205,31 +209,42 @@ impl[K Ord, V] OrderedMap[K, V] {
                 self.vals[cur] = val
                 return
             }
-            self.path_node[depth] = cur
+            self.path_node[depth] = cur as Int32
             if c < 0 {
-                self.path_dir[depth] = -1
-                cur = self.left[cur]
+                self.path_dir[depth] = -1 as Int32
+                cur = self.left[cur] as Int
             } else {
-                self.path_dir[depth] = 1
-                cur = self.right[cur]
+                self.path_dir[depth] = 1 as Int32
+                cur = self.right[cur] as Int
             }
             depth += 1
         }
         let fresh = self.alloc_node(key, val)
+        var new_root = self.root
         var child = fresh
         var i = depth - 1
         while i >= 0 {
-            let p = self.path_node[i]
-            if self.path_dir[i] < 0 {
-                self.left[p] = child
+            let p = self.path_node[i] as Int
+            let old_h = self.height[p] as Int
+            if (self.path_dir[i] as Int) < 0 {
+                self.left[p] = child as Int32
             } else {
-                self.right[p] = child
+                self.right[p] = child as Int32
             }
-            child = self.rebalance_node(p)
+            let sub = self.rebalance_node(p)
+            let new_h = self.height[sub] as Int
+            if i == 0 {
+                new_root = sub
+                break
+            }
+            if sub == p && new_h == old_h {
+                break
+            }
+            child = sub
             i -= 1
         }
         mutate self {
-            self.root = child
+            self.root = new_root
             self.count += 1
         }
     }
@@ -241,8 +256,8 @@ impl[K Ord, V] OrderedMap[K, V] {
         }
         if len(self.path_node) < 64 {
             mutate self {
-                self.path_node = list_filled(64, -1)
-                self.path_dir = list_filled(64, 0)
+                self.path_node = list_filled(64, -1 as Int32)
+                self.path_dir = list_filled(64, 0 as Int32)
             }
         }
         var depth = 0
@@ -252,13 +267,13 @@ impl[K Ord, V] OrderedMap[K, V] {
             if c == 0 {
                 break
             }
-            self.path_node[depth] = cur
+            self.path_node[depth] = cur as Int32
             if c < 0 {
-                self.path_dir[depth] = -1
-                cur = self.left[cur]
+                self.path_dir[depth] = -1 as Int32
+                cur = self.left[cur] as Int
             } else {
-                self.path_dir[depth] = 1
-                cur = self.right[cur]
+                self.path_dir[depth] = 1 as Int32
+                cur = self.right[cur] as Int
             }
             depth += 1
         }
@@ -267,38 +282,49 @@ impl[K Ord, V] OrderedMap[K, V] {
         }
         let old_val = self.vals[cur]
         var target = cur
-        if self.left[cur] >= 0 && self.right[cur] >= 0 {
+        if (self.left[cur] as Int) >= 0 && (self.right[cur] as Int) >= 0 {
             // Find in-order successor (leftmost node of right subtree), copy into `cur`, then delete successor
-            self.path_node[depth] = cur
-            self.path_dir[depth] = 1
+            self.path_node[depth] = cur as Int32
+            self.path_dir[depth] = 1 as Int32
             depth += 1
-            var succ = self.right[cur]
-            while self.left[succ] >= 0 {
-                self.path_node[depth] = succ
-                self.path_dir[depth] = -1
+            var succ = self.right[cur] as Int
+            while (self.left[succ] as Int) >= 0 {
+                self.path_node[depth] = succ as Int32
+                self.path_dir[depth] = -1 as Int32
                 depth += 1
-                succ = self.left[succ]
+                succ = self.left[succ] as Int
             }
             self.keys[cur] = self.keys[succ]
             self.vals[cur] = self.vals[succ]
             target = succ
         }
-        var child = if self.left[target] >= 0 { self.left[target] } else { self.right[target] }
+        var child = if (self.left[target] as Int) >= 0 { self.left[target] as Int } else { self.right[target] as Int }
         self.free_node(target)
+        var new_root = if depth == 0 { child } else { self.root }
         var i = depth - 1
         while i >= 0 {
-            let p = self.path_node[i]
-            if self.path_dir[i] < 0 {
-                self.left[p] = child
+            let p = self.path_node[i] as Int
+            let old_h = self.height[p] as Int
+            if (self.path_dir[i] as Int) < 0 {
+                self.left[p] = child as Int32
             } else {
-                self.right[p] = child
+                self.right[p] = child as Int32
             }
-            child = self.rebalance_node(p)
+            let sub = self.rebalance_node(p)
+            let new_h = self.height[sub] as Int
+            if i == 0 {
+                new_root = sub
+                break
+            }
+            if sub == p && new_h == old_h {
+                break
+            }
+            child = sub
             i -= 1
         }
         let next_count = if self.count > 0 { clamp_non_neg(self.count - 1) } else { 0 }
         mutate self {
-            self.root = child
+            self.root = new_root
             self.count = next_count
         }
         Some(old_val)
@@ -309,8 +335,8 @@ impl[K Ord, V] OrderedMap[K, V] {
             return None
         }
         var cur = self.root
-        while self.left[cur] >= 0 {
-            cur = self.left[cur]
+        while (self.left[cur] as Int) >= 0 {
+            cur = self.left[cur] as Int
         }
         Some((self.keys[cur], self.vals[cur]))
     }
@@ -320,8 +346,8 @@ impl[K Ord, V] OrderedMap[K, V] {
             return None
         }
         var cur = self.root
-        while self.right[cur] >= 0 {
-            cur = self.right[cur]
+        while (self.right[cur] as Int) >= 0 {
+            cur = self.right[cur] as Int
         }
         Some((self.keys[cur], self.vals[cur]))
     }
@@ -337,9 +363,9 @@ impl[K Ord, V] OrderedMap[K, V] {
             }
             if c > 0 {
                 best = cur
-                cur = self.right[cur]
+                cur = self.right[cur] as Int
             } else {
-                cur = self.left[cur]
+                cur = self.left[cur] as Int
             }
         }
         if best < 0 {
@@ -359,9 +385,9 @@ impl[K Ord, V] OrderedMap[K, V] {
             }
             if c < 0 {
                 best = cur
-                cur = self.left[cur]
+                cur = self.left[cur] as Int
             } else {
-                cur = self.right[cur]
+                cur = self.right[cur] as Int
             }
         }
         if best < 0 {
@@ -376,19 +402,19 @@ impl[K Ord, V] OrderedMap[K, V] {
         if self.root < 0 {
             return out
         }
-        var stk = list_filled(64, -1)
+        var stk = list_filled(64, -1 as Int32)
         var sp = 0
         var cur = self.root
         while cur >= 0 || sp > 0 {
             while cur >= 0 {
-                stk[sp] = cur
+                stk[sp] = cur as Int32
                 sp += 1
-                cur = self.left[cur]
+                cur = self.left[cur] as Int
             }
             sp -= 1
-            let u = stk[sp]
+            let u = stk[sp] as Int
             out = push(out, self.keys[u])
-            cur = self.right[u]
+            cur = self.right[u] as Int
         }
         out
     }
@@ -399,19 +425,19 @@ impl[K Ord, V] OrderedMap[K, V] {
         if self.root < 0 {
             return out
         }
-        var stk = list_filled(64, -1)
+        var stk = list_filled(64, -1 as Int32)
         var sp = 0
         var cur = self.root
         while cur >= 0 || sp > 0 {
             while cur >= 0 {
-                stk[sp] = cur
+                stk[sp] = cur as Int32
                 sp += 1
-                cur = self.left[cur]
+                cur = self.left[cur] as Int
             }
             sp -= 1
-            let u = stk[sp]
+            let u = stk[sp] as Int
             out = push(out, self.vals[u])
-            cur = self.right[u]
+            cur = self.right[u] as Int
         }
         out
     }
@@ -422,29 +448,29 @@ impl[K Ord, V] OrderedMap[K, V] {
         if self.root < 0 || lo.cmp(hi) > 0 {
             return out
         }
-        var stk = list_filled(64, -1)
+        var stk = list_filled(64, -1 as Int32)
         var sp = 0
         var cur = self.root
         while cur >= 0 || sp > 0 {
             while cur >= 0 {
                 if self.keys[cur].cmp(lo) < 0 {
-                    cur = self.right[cur]
+                    cur = self.right[cur] as Int
                 } else {
-                    stk[sp] = cur
+                    stk[sp] = cur as Int32
                     sp += 1
-                    cur = self.left[cur]
+                    cur = self.left[cur] as Int
                 }
             }
             if sp == 0 {
                 break
             }
             sp -= 1
-            let u = stk[sp]
+            let u = stk[sp] as Int
             if self.keys[u].cmp(hi) > 0 {
                 break
             }
             out = push(out, self.keys[u])
-            cur = self.right[u]
+            cur = self.right[u] as Int
         }
         out
     }
@@ -452,10 +478,10 @@ impl[K Ord, V] OrderedMap[K, V] {
     pub pure fn clear(inout self) {
         let ek List[K] = []
         let ev List[V] = []
-        let el List[Int] = []
-        let er List[Int] = []
-        let eh List[Int] = []
-        let ef List[Int] = []
+        let el List[Int32] = []
+        let er List[Int32] = []
+        let eh List[Int32] = []
+        let ef List[Int32] = []
         mutate self {
             self.keys = ek
             self.vals = ev

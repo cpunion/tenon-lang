@@ -74,6 +74,7 @@ impl[T] Deque[T] {
         len(self.buf)
     }
 
+    @cold
     pure fn grow(inout self, seed T) {
         let old_cap = len(self.buf)
         if old_cap == 0 {
@@ -99,12 +100,17 @@ impl[T] Deque[T] {
         }
     }
 
+    @inline
     pub pure fn push_back(inout self, item T) {
         let cur_cap = len(self.buf)
         if cur_cap == 0 || self.count >= cur_cap {
             self.grow(item)
         }
-        let mask = len(self.buf) - 1
+        let cap = len(self.buf)
+        if cap == 0 {
+            return
+        }
+        let mask = cap - 1
         let tail = (self.head + self.count) & mask
         self.buf[tail] = item
         mutate self {
@@ -112,12 +118,17 @@ impl[T] Deque[T] {
         }
     }
 
+    @inline
     pub pure fn push_front(inout self, item T) {
         let cur_cap = len(self.buf)
         if cur_cap == 0 || self.count >= cur_cap {
             self.grow(item)
         }
-        let mask = len(self.buf) - 1
+        let cap = len(self.buf)
+        if cap == 0 {
+            return
+        }
+        let mask = cap - 1
         let new_head = clamp_non_neg((self.head - 1) & mask)
         self.buf[new_head] = item
         mutate self {
@@ -126,6 +137,7 @@ impl[T] Deque[T] {
         }
     }
 
+    @inline
     pub pure fn pop_front(inout self) Option[T] {
         let cap = len(self.buf)
         if self.count == 0 || cap == 0 {
@@ -142,6 +154,7 @@ impl[T] Deque[T] {
         Some(item)
     }
 
+    @inline
     pub pure fn pop_back(inout self) Option[T] {
         let cap = len(self.buf)
         if self.count == 0 || cap == 0 {
@@ -159,6 +172,7 @@ impl[T] Deque[T] {
         Some(item)
     }
 
+    @inline
     pub pure fn front(self) Option[T] {
         if self.count == 0 || len(self.buf) == 0 {
             return None
@@ -166,6 +180,7 @@ impl[T] Deque[T] {
         Some(self.buf[self.head])
     }
 
+    @inline
     pub pure fn back(self) Option[T] {
         let cap = len(self.buf)
         if self.count == 0 || cap == 0 {

@@ -1006,9 +1006,12 @@ int64_t tenon_list_push(int64_t ptr, int64_t val) {
     int64_t old_len = obj->len;
     uint64_t mask = obj->rc_mask;
 #ifdef TENON_THREAD_SAFE
-    int shared = !tenon_rc_is_unique_mt(obj);
+    int is_uniq = tenon_rc_is_unique_mt(obj);
+    int shared = !is_uniq;
+    int can_realloc = (obj->rc > 0 && is_uniq);
 #else
     int shared = obj->rc > 1;
+    int can_realloc = (obj->rc == 1);
 #endif
     if (!shared && old_len < obj->cap) {
         g_reuse++;
@@ -1019,6 +1022,15 @@ int64_t tenon_list_push(int64_t ptr, int64_t val) {
     int64_t new_cap = (old_len >= obj->cap) ? (obj->cap * 2) : (old_len + 4);
     if (new_cap < old_len + 1) new_cap = old_len + 1;
     if (new_cap < 4) new_cap = 4;
+    if (can_realloc) {
+        TenonObj* grown = (TenonObj*)realloc(obj, sizeof(TenonObj) + (size_t)new_cap * sizeof(int64_t));
+        if (!grown) abort();
+        grown->cap = new_cap;
+        grown->fields[old_len] = val;
+        grown->len = old_len + 1;
+        g_reuse++;
+        return (int64_t)(uintptr_t)grown;
+    }
     int64_t fp = tenon_rc_alloc(4, new_cap);
     TenonObj* fresh = (TenonObj*)(uintptr_t)fp;
     fresh->len = old_len + 1;
@@ -1101,9 +1113,12 @@ int64_t tenon_flat_list_push(int64_t ptr, int64_t elem_bytes, const void* val_pt
     int64_t old_len = obj->len;
     int64_t cap_elems = (obj->cap * 8) / elem_bytes;
 #ifdef TENON_THREAD_SAFE
-    int shared = !tenon_rc_is_unique_mt(obj);
+    int is_uniq = tenon_rc_is_unique_mt(obj);
+    int shared = !is_uniq;
+    int can_realloc = (obj->rc > 0 && is_uniq);
 #else
     int shared = obj->rc > 1;
+    int can_realloc = (obj->rc == 1);
 #endif
     if (!shared && old_len < cap_elems) {
         g_reuse++;
@@ -1115,6 +1130,15 @@ int64_t tenon_flat_list_push(int64_t ptr, int64_t elem_bytes, const void* val_pt
     if (new_elems < old_len + 1) new_elems = old_len + 1;
     if (new_elems < 4) new_elems = 4;
     int64_t new_words = (new_elems * elem_bytes + 7) / 8;
+    if (can_realloc) {
+        TenonObj* grown = (TenonObj*)realloc(obj, sizeof(TenonObj) + (size_t)new_words * sizeof(int64_t));
+        if (!grown) abort();
+        grown->cap = new_words;
+        memcpy((uint8_t*)grown->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+        grown->len = old_len + 1;
+        g_reuse++;
+        return (int64_t)(uintptr_t)grown;
+    }
     TenonObj* fresh = tenon_rc_alloc_raw(tag, old_len + 1, new_words);
     if (old_len > 0) {
         memcpy(fresh->fields, obj->fields, (size_t)(old_len * elem_bytes));
@@ -1154,9 +1178,12 @@ int64_t tenon_flat_pod_list_push(int64_t ptr, int64_t elem_bytes, const void* va
     int64_t old_len = obj->len;
     int64_t cap_elems = (obj->cap * 8) / elem_bytes;
 #ifdef TENON_THREAD_SAFE
-    int shared = !tenon_rc_is_unique_mt(obj);
+    int is_uniq = tenon_rc_is_unique_mt(obj);
+    int shared = !is_uniq;
+    int can_realloc = (obj->rc > 0 && is_uniq);
 #else
     int shared = obj->rc > 1;
+    int can_realloc = (obj->rc == 1);
 #endif
     if (!shared && old_len < cap_elems) {
         g_reuse++;
@@ -1168,6 +1195,15 @@ int64_t tenon_flat_pod_list_push(int64_t ptr, int64_t elem_bytes, const void* va
     if (new_elems < old_len + 1) new_elems = old_len + 1;
     if (new_elems < 4) new_elems = 4;
     int64_t new_words = (new_elems * elem_bytes + 7) / 8;
+    if (can_realloc) {
+        TenonObj* grown = (TenonObj*)realloc(obj, sizeof(TenonObj) + (size_t)new_words * sizeof(int64_t));
+        if (!grown) abort();
+        grown->cap = new_words;
+        memcpy((uint8_t*)grown->fields + (size_t)(old_len * elem_bytes), val_ptr, (size_t)elem_bytes);
+        grown->len = old_len + 1;
+        g_reuse++;
+        return (int64_t)(uintptr_t)grown;
+    }
     TenonObj* fresh = tenon_rc_alloc_raw(21, old_len + 1, new_words);
     if (old_len > 0) {
         memcpy(fresh->fields, obj->fields, (size_t)(old_len * elem_bytes));
@@ -1763,6 +1799,138 @@ retp:
 ret0:
   ret i64 0
 }
+
+define internal i64 @__tn_list_push(i64 %p, i64 %val) alwaysinline {
+entry:
+  %nz = icmp ne i64 %p, 0
+  br i1 %nz, label %chk_rc, label %slow
+chk_rc:
+  %obj = inttoptr i64 %p to ptr
+  %rc = load i64, ptr %obj, align 8, !tbaa !6
+  %u1 = icmp eq i64 %rc, 1
+  br i1 %u1, label %chk_cap, label %slow
+chk_cap:
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  %cp = getelementptr inbounds i8, ptr %obj, i64 24
+  %cap = load i64, ptr %cp, align 8, !tbaa !12
+  %ok = icmp ult i64 %len, %cap
+  br i1 %ok, label %fast, label %slow
+fast:
+  %base = getelementptr inbounds i8, ptr %obj, i64 40
+  %fp = getelementptr inbounds i64, ptr %base, i64 %len
+  store i64 %val, ptr %fp, align 8, !tbaa !10
+  %nlen = add nsw i64 %len, 1
+  store i64 %nlen, ptr %lp, align 8, !tbaa !8
+  ret i64 %p
+slow:
+  %res = tail call i64 @tenon_list_push(i64 %p, i64 %val)
+  ret i64 %res
+}
+
+define internal i64 @__tn_flat_list_push(i64 %p, i64 %expect_tag, i64 %eb, ptr %vp) alwaysinline {
+entry:
+  %nz = icmp ne i64 %p, 0
+  br i1 %nz, label %chk_rc, label %slow
+chk_rc:
+  %obj = inttoptr i64 %p to ptr
+  %rc = load i64, ptr %obj, align 8, !tbaa !6
+  %u1 = icmp eq i64 %rc, 1
+  br i1 %u1, label %chk_tag, label %slow
+chk_tag:
+  %tp = getelementptr inbounds i8, ptr %obj, i64 8
+  %tag = load i64, ptr %tp, align 8, !tbaa !7
+  %tok = icmp eq i64 %tag, %expect_tag
+  br i1 %tok, label %chk_cap, label %slow
+chk_cap:
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  %cp = getelementptr inbounds i8, ptr %obj, i64 24
+  %cap = load i64, ptr %cp, align 8, !tbaa !12
+  %off = mul i64 %len, %eb
+  %end = add i64 %off, %eb
+  %cap_b = shl i64 %cap, 3
+  %ok = icmp ule i64 %end, %cap_b
+  br i1 %ok, label %fast, label %slow
+fast:
+  %base = getelementptr inbounds i8, ptr %obj, i64 40
+  %dst = getelementptr inbounds i8, ptr %base, i64 %off
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %vp, i64 %eb, i1 false)
+  %nlen = add nsw i64 %len, 1
+  store i64 %nlen, ptr %lp, align 8, !tbaa !8
+  ret i64 %p
+slow:
+  %res = tail call i64 @tenon_flat_list_push(i64 %p, i64 %eb, ptr %vp)
+  ret i64 %res
+}
+
+define internal i64 @__tn_flat_pod_list_push(i64 %p, i64 %eb, ptr %vp) alwaysinline {
+entry:
+  %nz = icmp ne i64 %p, 0
+  br i1 %nz, label %chk_rc, label %slow
+chk_rc:
+  %obj = inttoptr i64 %p to ptr
+  %rc = load i64, ptr %obj, align 8, !tbaa !6
+  %u1 = icmp eq i64 %rc, 1
+  br i1 %u1, label %chk_tag, label %slow
+chk_tag:
+  %tp = getelementptr inbounds i8, ptr %obj, i64 8
+  %tag = load i64, ptr %tp, align 8, !tbaa !7
+  %tok = icmp eq i64 %tag, 21
+  br i1 %tok, label %chk_cap, label %slow
+chk_cap:
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  %cp = getelementptr inbounds i8, ptr %obj, i64 24
+  %cap = load i64, ptr %cp, align 8, !tbaa !12
+  %off = mul i64 %len, %eb
+  %end = add i64 %off, %eb
+  %cap_b = shl i64 %cap, 3
+  %ok = icmp ule i64 %end, %cap_b
+  br i1 %ok, label %fast, label %slow
+fast:
+  %base = getelementptr inbounds i8, ptr %obj, i64 40
+  %dst = getelementptr inbounds i8, ptr %base, i64 %off
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %vp, i64 %eb, i1 false)
+  %nlen = add nsw i64 %len, 1
+  store i64 %nlen, ptr %lp, align 8, !tbaa !8
+  ret i64 %p
+slow:
+  %res = tail call i64 @tenon_flat_pod_list_push(i64 %p, i64 %eb, ptr %vp)
+  ret i64 %res
+}
+
+define internal i64 @__tn_list_pop_shrink(i64 %p) alwaysinline {
+entry:
+  %nz = icmp ne i64 %p, 0
+  br i1 %nz, label %chk_rc, label %ret0
+chk_rc:
+  %obj = inttoptr i64 %p to ptr
+  %rc = load i64, ptr %obj, align 8, !tbaa !6
+  %u1 = icmp eq i64 %rc, 1
+  br i1 %u1, label %chk_mask, label %slow
+chk_mask:
+  %mp = getelementptr inbounds i8, ptr %obj, i64 32
+  %mask = load i64, ptr %mp, align 8, !tbaa !9
+  %prim = icmp eq i64 %mask, 0
+  br i1 %prim, label %chk_len, label %slow
+chk_len:
+  %lp = getelementptr inbounds i8, ptr %obj, i64 16
+  %len = load i64, ptr %lp, align 8, !tbaa !8
+  %pos = icmp sgt i64 %len, 0
+  br i1 %pos, label %fast, label %retp
+fast:
+  %nlen = add nsw i64 %len, -1
+  store i64 %nlen, ptr %lp, align 8, !tbaa !8
+  ret i64 %p
+slow:
+  %res = tail call i64 @tenon_list_pop_shrink(i64 %p)
+  ret i64 %res
+retp:
+  ret i64 %p
+ret0:
+  ret i64 0
+}
 "#;
 
 pub(crate) const TENON_INLINE_IR_HELPERS: &str = r#"
@@ -2042,6 +2210,8 @@ pub(crate) const TENON_TBAA_METADATA: &str = r#"
 !8 = !{!3, !3, i64 0}
 !9 = !{!4, !4, i64 0}
 !10 = !{!5, !5, i64 0}
+!11 = !{!"tn_cap", !0, i64 0}
+!12 = !{!11, !11, i64 0}
 !98 = !{!"llvm.loop.vectorize.enable", i1 true}
 !99 = distinct !{!99, !98}
 "#;

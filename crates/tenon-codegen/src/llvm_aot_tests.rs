@@ -2685,6 +2685,184 @@ pub fn main() Int {
     );
 }
 
+#[test]
+fn llvm_aot_m2_realloc_arena_loop_hoist_int32_field_and_pdqsort_adversarial() {
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = r#"
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/collections/algo.tn"
+
+pub record Pair {
+    a Int
+    b Int
+}
+
+pub record Int32Box {
+    xs List[Int32]
+}
+
+@arena
+fn test_arena_push_never_reallocs() Int {
+    var xs List[Int] = []
+    var i = 0
+    while i < 128 {
+        xs = push(xs, i * 3 + 1)
+        i += 1
+    }
+    var ps List[Pair] = []
+    var j = 0
+    while j < 64 {
+        ps = push(ps, Pair { a = j, b = j * 2 })
+        j += 1
+    }
+    var n32 List[Int32] = []
+    var k = 0
+    while k < 64 {
+        n32 = push(n32, (k - 10) as Int32)
+        k += 1
+    }
+    xs[127] + ps[63].b + (n32[63] as Int)
+}
+
+fn zero_iter_loop_no_cow(inout xs List[Int], n Int) {
+    var i = 0
+    while i < n {
+        xs[i] = i * 10
+        i += 1
+    }
+}
+
+pub fn main() Int {
+    // 1. Arena objects (rc == -2) MUST grow cleanly inside slab without calling realloc()
+    let a_sum = test_arena_push_never_reallocs()
+    assert a_sum == (127 * 3 + 1) + (63 * 2) + 53
+
+    // 2. Heap realloc growth + shared alias COW preservation for Int, Int32, and flat POD lists
+    var h_int List[Int] = []
+    var i = 0
+    while i < 200 {
+        h_int = push(h_int, i)
+        i += 1
+    }
+    let snap_int = h_int
+    // 0-iteration hoisted loop on shared alias MUST NOT mutate or corrupt `snap_int`
+    zero_iter_loop_no_cow(h_int, 0)
+    assert snap_int[0] == 0 && h_int[0] == 0
+    // Multi-iteration hoisted loop on shared alias MUST COW once and keep `snap_int` intact
+    zero_iter_loop_no_cow(h_int, 5)
+    assert snap_int[0] == 0 && snap_int[4] == 4
+    assert h_int[0] == 0 && h_int[4] == 40
+    h_int = push(h_int, 999)
+    assert len(snap_int) == 200 && len(h_int) == 201 && h_int[200] == 999
+
+    // 3. Flat Int32 record-field index write + COW isolation
+    var bx = Int32Box { xs = list_filled(32, -1 as Int32) }
+    let bx_snap = bx
+    var m = 0
+    while m < 32 {
+        bx.xs[m] = (m * 7 - 50) as Int32
+        m += 1
+    }
+    assert (bx_snap.xs[0] as Int) == -1 && (bx_snap.xs[31] as Int) == -1
+    assert (bx.xs[0] as Int) == -50 && (bx.xs[31] as Int) == 167
+
+    // 4. Flat POD list realloc + pop_shrink + COW isolation
+    var pods List[Pair] = []
+    var p = 0
+    while p < 100 {
+        pods = push(pods, Pair { a = p, b = p * 10 })
+        p += 1
+    }
+    let pod_snap = pods
+    pods = list_pop_shrink(pods)
+    pods = push(pods, Pair { a = 777, b = 888 })
+    assert pod_snap[99].a == 99 && pod_snap[99].b == 990
+    assert pods[99].a == 777 && pods[99].b == 888
+
+    // 5. pdqsort / BlockQuicksort adversarial suites (all-equal, sorted, reversed, organ-pipe, few-unique, NaN floats)
+    var eq_xs = list_filled(300, 42)
+    sort(eq_xs)
+    assert is_sorted(eq_xs) && eq_xs[0] == 42 && eq_xs[299] == 42
+
+    var sorted_xs = list_filled(300, 0)
+    var rev_xs = list_filled(300, 0)
+    var pipe_xs = list_filled(300, 0)
+    var few_xs = list_filled(300, 0)
+    var s = 0
+    while s < 300 {
+        sorted_xs[s] = s
+        rev_xs[s] = 299 - s
+        pipe_xs[s] = if s < 150 { s } else { 299 - s }
+        few_xs[s] = (s * 7) % 5
+        s += 1
+    }
+    sort(sorted_xs)
+    sort(rev_xs)
+    sort(pipe_xs)
+    sort(few_xs)
+    assert is_sorted(sorted_xs) && sorted_xs[0] == 0 && sorted_xs[299] == 299
+    assert is_sorted(rev_xs) && rev_xs[0] == 0 && rev_xs[299] == 299
+    assert is_sorted(pipe_xs) && pipe_xs[0] == 0 && pipe_xs[299] == 149
+    assert is_sorted(few_xs) && few_xs[0] == 0 && few_xs[299] == 4
+
+    // Custom comparator (descending) on 300 elements
+    sort_by(rev_xs, |x Int, y Int| y.cmp(x))
+    assert rev_xs[0] == 299 && rev_xs[299] == 0
+
+    // Float sort with NaN values (NaN orders cleanly at the end without corrupting partition)
+    var flts List[Float] = [3.5, 0.0 / 0.0, -2.0, 1.0, 0.0 / 0.0, 0.0]
+    var fi = 0
+    while fi < 150 {
+        flts = push(flts, int_to_float((fi * 37) % 19 - 9))
+        fi += 1
+    }
+    sort(flts)
+    assert is_sorted(flts)
+    assert flts[0] == -9.0
+    assert float_is_nan(flts[len(flts) - 1]) && float_is_nan(flts[len(flts) - 2])
+
+    1
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_m2_perf_soundness_{}.tn", pid));
+    fs::write(&entry, src).expect("write m2 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load m2 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // Verify Cranelift JIT matches!
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 1);
+
+    // Verify LLVM AOT matches with zero leaks!
+    let bin = std::env::temp_dir().join(format!("tenon_m2_perf_soundness_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && out.contains("main() => 1")
+            && out.contains("live_objects=0"),
+        "M2 realloc/arena/loop-hoist/int32-field/pdqsort AOT test failed:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+
 
 
 

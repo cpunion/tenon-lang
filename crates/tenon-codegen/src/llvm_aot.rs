@@ -1762,15 +1762,15 @@ pub fn emit_llvm_ir_with_build_options(
     ir.push_str("declare i64 @tenon_rc_get_len(i64)\n");
     ir.push_str("declare i64 @tenon_text_new(i64, i64)\n");
     ir.push_str("declare i64 @tenon_text_eq(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_list_push(i64, i64)\n");
+    ir.push_str("declare i64 @tenon_list_push(i64, i64) cold\n");
     ir.push_str("declare i64 @tenon_list_filled(i64, i64, i64)\n");
     ir.push_str("declare i64 @tenon_flat_list_filled(i64, i64, ptr)\n");
-    ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr)\n");
+    ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr) cold\n");
     ir.push_str("declare i64 @tenon_flat_pod_list_filled(i64, i64, ptr)\n");
-    ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr)\n");
+    ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr) cold\n");
     ir.push_str("declare i64 @tenon_arena_enter()\n");
     ir.push_str("declare void @tenon_arena_exit(i64)\n");
-    ir.push_str("declare i64 @tenon_list_pop_shrink(i64)\n");
+    ir.push_str("declare i64 @tenon_list_pop_shrink(i64) cold\n");
     ir.push_str("declare i64 @tenon_async_frame_alloc(i64, i64)\n");
     ir.push_str("declare i64 @tenon_async_yield_create(i64)\n");
     ir.push_str("declare i64 @tenon_async_poll_frame(i64)\n");
@@ -1975,6 +1975,7 @@ struct LlvmFnGen<'a> {
     owned_rc_vars: BTreeSet<String>,
     borrowed_rc_vars: BTreeSet<String>,
     always_unique_vars: BTreeSet<String>,
+    always_unique_fields: BTreeSet<(String, String)>,
     cur_stack_promotable: BTreeSet<String>,
     cur_last_use_move_spans: BTreeSet<usize>,
     active_arena_mark: Option<String>,
@@ -2070,6 +2071,7 @@ impl<'a> LlvmFnGen<'a> {
             owned_rc_vars: BTreeSet::new(),
             borrowed_rc_vars: BTreeSet::new(),
             always_unique_vars: BTreeSet::new(),
+            always_unique_fields: BTreeSet::new(),
             cur_stack_promotable: BTreeSet::new(),
             cur_last_use_move_spans: BTreeSet::new(),
             active_arena_mark: None,
@@ -5094,6 +5096,7 @@ impl<'a> LlvmFnGen<'a> {
         self.fn_returns_rc = self.fn_metas.get(&f.name).is_some_and(|m| m.returns_rc);
         self.fn_ret_ty = f.ret_ty.clone();
         self.always_unique_vars = collect_always_unique_locals(&f.body);
+        self.always_unique_fields.clear();
         if let Some(ne) = self.non_escaping_vars.get(&f.name) {
             self.always_unique_vars.extend(ne.iter().cloned());
         }
@@ -5210,6 +5213,7 @@ impl<'a> LlvmFnGen<'a> {
         self.sret_out = Some(("%__sret_out".to_string(), layout.clone()));
         self.opt_unboxed_ret = false;
         self.always_unique_vars = collect_always_unique_locals(&f.body);
+        self.always_unique_fields.clear();
         if let Some(ne) = self.non_escaping_vars.get(&f.name) {
             self.always_unique_vars.extend(ne.iter().cloned());
         }
@@ -5281,6 +5285,7 @@ impl<'a> LlvmFnGen<'a> {
         self.sret_out = None;
         self.opt_unboxed_ret = true;
         self.always_unique_vars = collect_always_unique_locals(&f.body);
+        self.always_unique_fields.clear();
         if let Some(ne) = self.non_escaping_vars.get(&f.name) {
             self.always_unique_vars.extend(ne.iter().cloned());
         }
@@ -5843,9 +5848,10 @@ impl<'a> LlvmFnGen<'a> {
                                 self.entry_allocas
                                     .push_str(&format!("  {} = alloca {}, align 8\n", vslot, vec_ty));
                                 let res = self.fresh_tmp();
+                                let tag = if elem_bytes == 16 { 17 } else { 18 };
                                 self.code.push_str(&format!(
-                                    "  store {} {}, ptr {}, align 8\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 {}, ptr {})\n",
-                                    vec_ty, vv, vslot, res, xs_val, elem_bytes, vslot
+                                    "  store {} {}, ptr {}, align 8\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 {}, i64 {}, ptr {})\n",
+                                    vec_ty, vv, vslot, res, xs_val, tag, elem_bytes, vslot
                                 ));
                                 self.flush_temps(&temps);
                                 res
@@ -5864,7 +5870,7 @@ impl<'a> LlvmFnGen<'a> {
                                 self.entry_allocas.push_str(&format!("  {} = alloca i16, align 2\n", vslot));
                                 let res = self.fresh_tmp();
                                 self.code.push_str(&format!(
-                                    "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 2, ptr {})\n",
+                                    "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 20, i64 2, ptr {})\n",
                                     v16, vv, v16, vslot, res, xs_val, vslot
                                 ));
                                 self.flush_temps(&temps);
@@ -5884,7 +5890,7 @@ impl<'a> LlvmFnGen<'a> {
                                 self.entry_allocas.push_str(&format!("  {} = alloca i32, align 4\n", vslot));
                                 let res = self.fresh_tmp();
                                 self.code.push_str(&format!(
-                                    "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 4, ptr {})\n",
+                                    "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 19, i64 4, ptr {})\n",
                                     v32, vv, v32, vslot, res, xs_val, vslot
                                 ));
                                 self.flush_temps(&temps);
@@ -5914,7 +5920,7 @@ impl<'a> LlvmFnGen<'a> {
                                 }
                                 let res = self.fresh_tmp();
                                 self.code.push_str(&format!(
-                                    "  {} = call i64 @tenon_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
+                                    "  {} = call i64 @__tn_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
                                     res, xs_val, elem_bytes, fptr
                                 ));
                                 res
@@ -5939,7 +5945,7 @@ impl<'a> LlvmFnGen<'a> {
                             };
                             let res = self.fresh_tmp();
                             self.code.push_str(&format!(
-                                "  {} = call i64 @tenon_list_push(i64 {}, i64 {})\n",
+                                "  {} = call i64 @__tn_list_push(i64 {}, i64 {})\n",
                                 res, xs_val, val_v
                             ));
                             res
@@ -5948,7 +5954,7 @@ impl<'a> LlvmFnGen<'a> {
                             let xs_val = self.load_ident_val(name)?;
                             let res = self.fresh_tmp();
                             self.code.push_str(&format!(
-                                "  {} = call i64 @tenon_list_pop_shrink(i64 {})\n",
+                                "  {} = call i64 @__tn_list_pop_shrink(i64 {})\n",
                                 res, xs_val
                             ));
                             res
@@ -6235,9 +6241,10 @@ impl<'a> LlvmFnGen<'a> {
                                         self.entry_allocas
                                             .push_str(&format!("  {} = alloca {}, align 8\n", vslot, vec_ty));
                                         let res = self.fresh_tmp();
+                                        let tag = if elem_bytes == 16 { 17 } else { 18 };
                                         self.code.push_str(&format!(
-                                            "  store {} {}, ptr {}, align 8\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 {}, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
-                                            vec_ty, vv, vslot, res, xs_val, elem_bytes, vslot, uniq, fidx, res
+                                            "  store {} {}, ptr {}, align 8\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 {}, i64 {}, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                            vec_ty, vv, vslot, res, xs_val, tag, elem_bytes, vslot, uniq, fidx, res
                                         ));
                                     } else if field_ty
                                         .as_ref()
@@ -6260,7 +6267,7 @@ impl<'a> LlvmFnGen<'a> {
                                         self.entry_allocas.push_str(&format!("  {} = alloca i16, align 2\n", vslot));
                                         let res = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 2, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                            "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 20, i64 2, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
                                             v16, vv, v16, vslot, res, xs_val, vslot, uniq, fidx, res
                                         ));
                                     } else if field_ty
@@ -6284,7 +6291,7 @@ impl<'a> LlvmFnGen<'a> {
                                         self.entry_allocas.push_str(&format!("  {} = alloca i32, align 4\n", vslot));
                                         let res = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 4, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                            "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 19, i64 4, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
                                             v32, vv, v32, vslot, res, xs_val, vslot, uniq, fidx, res
                                         ));
                                     } else if let Some(pod_lay) = field_ty
@@ -6317,7 +6324,7 @@ impl<'a> LlvmFnGen<'a> {
                                         ));
                                         let res = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = call i64 @tenon_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                            "  {} = call i64 @__tn_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
                                             res, xs_val, elem_bytes, fptr, uniq, fidx, res
                                         ));
                                     } else {
@@ -6348,7 +6355,7 @@ impl<'a> LlvmFnGen<'a> {
                                         }
                                         let res = self.fresh_tmp();
                                         self.code.push_str(&format!(
-                                            "  {} = call i64 @tenon_list_push(i64 {}, i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                            "  {} = call i64 @__tn_list_push(i64 {}, i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
                                             res, xs_val, val_v, uniq, fidx, res
                                         ));
                                     }
@@ -6357,7 +6364,7 @@ impl<'a> LlvmFnGen<'a> {
                                     let xs_val = self.fresh_tmp();
                                     let res = self.fresh_tmp();
                                     self.code.push_str(&format!(
-                                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @tenon_list_pop_shrink(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @__tn_list_pop_shrink(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
                                         xs_val, uniq, fidx, res, xs_val, uniq, fidx, res
                                     ));
                                 } else if consuming_field_cow {
@@ -6828,7 +6835,92 @@ impl<'a> LlvmFnGen<'a> {
                                     unreachable!()
                                 };
                                 let (fidx, fl) = self.resolve_field_layout(obj, field)?;
-                                if let Some(pod_lay) =
+                                let ensure_unique_owner_and_list = |this: &mut Self| -> Result<String, String> {
+                                    let cur_obj = this.load_ident_val(vname)?;
+                                    let owner_uniq = this.always_unique_vars.contains(vname)
+                                        || this.cur_stack_promotable.contains(vname);
+                                    let uniq_obj = if owner_uniq {
+                                        cur_obj
+                                    } else {
+                                        let u = this.fresh_tmp();
+                                        this.code.push_str(&format!(
+                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                            u, cur_obj
+                                        ));
+                                        let vslot = this.var_ptrs[vname].clone();
+                                        if this.inout_vars.contains(vname) {
+                                            let ai = this.fresh_tmp();
+                                            let ap = this.fresh_tmp();
+                                            this.code.push_str(&format!(
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                ai, vslot, ap, ai, u, ap
+                                            ));
+                                        } else {
+                                            this.code.push_str(&format!(
+                                                "  store i64 {}, ptr {}\n",
+                                                u, vslot
+                                            ));
+                                        }
+                                        u
+                                    };
+                                    let cur_list = this.fresh_tmp();
+                                    this.code.push_str(&format!(
+                                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
+                                        cur_list, uniq_obj, fidx
+                                    ));
+                                    if this.always_unique_fields.contains(&(vname.clone(), field.clone())) {
+                                        Ok(cur_list)
+                                    } else {
+                                        let uniq_list = this.fresh_tmp();
+                                        this.code.push_str(&format!(
+                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                            uniq_list, cur_list, uniq_obj, fidx, uniq_list
+                                        ));
+                                        Ok(uniq_list)
+                                    }
+                                };
+                                let is_safe = self.proved_safe_indices.contains(&target.span.start);
+                                if let Some(is_signed) =
+                                    fl.as_ref().and_then(|f| self.flat_scalar2_list_info(&f.ty))
+                                {
+                                    let elem_ty = fl.as_ref().and_then(|f| self.list_elem_ty(&f.ty));
+                                    let mut temps = Vec::new();
+                                    let rhs = self.lower_expr_borrowed(value, &mut temps)?;
+                                    if self.terminated {
+                                        break;
+                                    }
+                                    let uniq_list = ensure_unique_owner_and_list(self)?;
+                                    let final_v = if *op == AssignOp::Set {
+                                        rhs
+                                    } else {
+                                        let cur = self.emit_flat_scalar2_load(&uniq_list, &idx_v, is_signed, is_safe);
+                                        let sk = elem_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                                        let is_flt = elem_ty.as_ref().is_some_and(|t| is_float_type_expr(t, self.alias_bases));
+                                        self.emit_compound_op(&cur, &rhs, *op, is_flt, sk)
+                                    };
+                                    self.emit_flat_scalar2_store(&uniq_list, &idx_v, &final_v, is_safe);
+                                    self.flush_temps(&temps);
+                                } else if let Some(is_signed) =
+                                    fl.as_ref().and_then(|f| self.flat_scalar4_list_info(&f.ty))
+                                {
+                                    let elem_ty = fl.as_ref().and_then(|f| self.list_elem_ty(&f.ty));
+                                    let mut temps = Vec::new();
+                                    let rhs = self.lower_expr_borrowed(value, &mut temps)?;
+                                    if self.terminated {
+                                        break;
+                                    }
+                                    let uniq_list = ensure_unique_owner_and_list(self)?;
+                                    let final_v = if *op == AssignOp::Set {
+                                        rhs
+                                    } else {
+                                        let cur = self.emit_flat_scalar4_load(&uniq_list, &idx_v, is_signed, is_safe);
+                                        let sk = elem_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                                        let is_flt = elem_ty.as_ref().is_some_and(|t| is_float_type_expr(t, self.alias_bases));
+                                        self.emit_compound_op(&cur, &rhs, *op, is_flt, sk)
+                                    };
+                                    self.emit_flat_scalar4_store(&uniq_list, &idx_v, &final_v, is_safe);
+                                    self.flush_temps(&temps);
+                                } else if let Some(pod_lay) =
                                     fl.as_ref().and_then(|f| self.flat_pod_record_list_info(&f.ty))
                                 {
                                     let nfields = pod_lay.fields.len();
@@ -6847,118 +6939,72 @@ impl<'a> LlvmFnGen<'a> {
                                     if self.terminated {
                                         break;
                                     }
-                                    let cur_obj = self.load_ident_val(vname)?;
-                                    let uniq_obj = self.fresh_tmp();
-                                    self.code.push_str(&format!(
-                                        "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
-                                        uniq_obj, cur_obj
-                                    ));
-                                    let vslot = self.var_ptrs[vname].clone();
-                                    if self.inout_vars.contains(vname) {
-                                        let ai = self.fresh_tmp();
-                                        let ap = self.fresh_tmp();
-                                        self.code.push_str(&format!(
-                                            "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
-                                            ai, vslot, ap, ai, uniq_obj, ap
-                                        ));
-                                    } else {
-                                        self.code.push_str(&format!(
-                                            "  store i64 {}, ptr {}\n",
-                                            uniq_obj, vslot
-                                        ));
-                                    }
-                                    let cur_list = self.fresh_tmp();
-                                    let uniq_list = self.fresh_tmp();
-                                    self.code.push_str(&format!(
-                                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
-                                        cur_list, uniq_obj, fidx, uniq_list, cur_list, uniq_obj, fidx, uniq_list
-                                    ));
-                                    let is_safe = self.proved_safe_indices.contains(&target.span.start);
+                                    let uniq_list = ensure_unique_owner_and_list(self)?;
                                     self.emit_flat_pod_store_from_fields_ptr(
                                         &uniq_list, &idx_v, &fptr, nfields, is_safe,
                                     );
                                 } else {
-                                let elem_ty = fl.as_ref().and_then(|f| self.list_elem_ty(&f.ty));
-                                let elem_is_rc = elem_ty
-                                    .as_ref()
-                                    .is_some_and(|et| self.type_is_rc(et))
-                                    || self.expr_produces_rc(value);
-                                let rhs = if elem_is_rc && *op == AssignOp::Set {
-                                    self.lower_expr_owned(value, elem_ty.as_ref())?
-                                } else {
-                                    let mut temps = Vec::new();
-                                    let v = self.lower_expr_borrowed(value, &mut temps)?;
-                                    if !self.terminated {
-                                        self.flush_temps(&temps);
+                                    let elem_ty = fl.as_ref().and_then(|f| self.list_elem_ty(&f.ty));
+                                    let elem_is_rc = elem_ty
+                                        .as_ref()
+                                        .is_some_and(|et| self.type_is_rc(et))
+                                        || self.expr_produces_rc(value);
+                                    let rhs = if elem_is_rc && *op == AssignOp::Set {
+                                        self.lower_expr_owned(value, elem_ty.as_ref())?
+                                    } else {
+                                        let mut temps = Vec::new();
+                                        let v = self.lower_expr_borrowed(value, &mut temps)?;
+                                        if !self.terminated {
+                                            self.flush_temps(&temps);
+                                        }
+                                        v
+                                    };
+                                    if self.terminated {
+                                        break;
                                     }
-                                    v
-                                };
-                                if self.terminated {
-                                    break;
-                                }
-                                let cur_obj = self.load_ident_val(vname)?;
-                                let uniq_obj = self.fresh_tmp();
-                                self.code.push_str(&format!(
-                                    "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
-                                    uniq_obj, cur_obj
-                                ));
-                                let vslot = self.var_ptrs[vname].clone();
-                                if self.inout_vars.contains(vname) {
-                                    let ai = self.fresh_tmp();
-                                    let ap = self.fresh_tmp();
+                                    let uniq_list = ensure_unique_owner_and_list(self)?;
+                                    if elem_is_rc {
+                                        self.code.push_str(&format!(
+                                            "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
+                                            uniq_list, RC_MASK_ALL as i64
+                                        ));
+                                    }
+                                    let sk = elem_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                                    let is_flt = elem_ty
+                                        .as_ref()
+                                        .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
+                                        || self.is_float_expr(value);
+                                    let getter = if is_safe {
+                                        "@__tn_list_get_unchecked"
+                                    } else {
+                                        "@__tn_list_get"
+                                    };
+                                    let new_val = if *op == AssignOp::Set {
+                                        rhs
+                                    } else {
+                                        let ce = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 {}(i64 {}, i64 {})\n",
+                                            ce, getter, uniq_list, idx_v
+                                        ));
+                                        self.emit_compound_op(&ce, &rhs, *op, is_flt, sk)
+                                    };
+                                    let setter = if *op != AssignOp::Set {
+                                        if is_safe { "@__tn_list_set_prim_unchecked" } else { "@__tn_list_set_prim" }
+                                    } else if elem_is_rc {
+                                        "@__tn_list_set_rc"
+                                    } else if elem_ty
+                                        .as_ref()
+                                        .is_some_and(|et| et.display_name() != "Any")
+                                    {
+                                        if is_safe { "@__tn_list_set_prim_unchecked" } else { "@__tn_list_set_prim" }
+                                    } else {
+                                        "@tenon_rc_set_field"
+                                    };
                                     self.code.push_str(&format!(
-                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
-                                        ai, vslot, ap, ai, uniq_obj, ap
+                                        "  call void {}(i64 {}, i64 {}, i64 {})\n",
+                                        setter, uniq_list, idx_v, new_val
                                     ));
-                                } else {
-                                    self.code.push_str(&format!(
-                                        "  store i64 {}, ptr {}\n",
-                                        uniq_obj, vslot
-                                    ));
-                                }
-                                let cur_list = self.fresh_tmp();
-                                let uniq_list = self.fresh_tmp();
-                                self.code.push_str(&format!(
-                                    "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
-                                    cur_list, uniq_obj, fidx, uniq_list, cur_list, uniq_obj, fidx, uniq_list
-                                ));
-                                if elem_is_rc {
-                                    self.code.push_str(&format!(
-                                        "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
-                                        uniq_list, RC_MASK_ALL as i64
-                                    ));
-                                }
-                                let sk = elem_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
-                                let is_flt = elem_ty
-                                    .as_ref()
-                                    .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
-                                    || self.is_float_expr(value);
-                                let new_val = if *op == AssignOp::Set {
-                                    rhs
-                                } else {
-                                    let ce = self.fresh_tmp();
-                                    self.code.push_str(&format!(
-                                        "  {} = call i64 @__tn_list_get(i64 {}, i64 {})\n",
-                                        ce, uniq_list, idx_v
-                                    ));
-                                    self.emit_compound_op(&ce, &rhs, *op, is_flt, sk)
-                                };
-                                let setter = if *op != AssignOp::Set {
-                                    "@__tn_list_set_prim"
-                                } else if elem_is_rc {
-                                    "@__tn_list_set_rc"
-                                } else if elem_ty
-                                    .as_ref()
-                                    .is_some_and(|et| et.display_name() != "Any")
-                                {
-                                    "@__tn_list_set_prim"
-                                } else {
-                                    "@tenon_rc_set_field"
-                                };
-                                self.code.push_str(&format!(
-                                    "  call void {}(i64 {}, i64 {}, i64 {})\n",
-                                    setter, uniq_list, idx_v, new_val
-                                ));
                                 }
                             }
                             _ => {}
@@ -7106,21 +7152,159 @@ impl<'a> LlvmFnGen<'a> {
                     ));
                 }
                 Stmt::While { cond, body, .. } => {
+                    // Guarded loop-invariant `rc_ensure_unique` hoisting:
+                    // When `cond` is side-effect-free and `body` mutates `xs[i] = ...` or
+                    // `rec.field[i] = ...` without ever aliasing or reassigning those containers,
+                    // hoist a SINGLE `@__tn_rc_ensure_unique` into a guarded preheader (entered
+                    // only if `cond` holds on iteration 0 -> zero COW on 0-iteration loops!) and
+                    // mark them unique inside the loop body.
+                    let mut hoist_vars: Vec<String> = Vec::new();
+                    let mut hoist_fields: Vec<(String, String, usize)> = Vec::new();
+                    if expr_is_pure_loop_cond(cond) {
+                        let mut cand_vars = BTreeSet::new();
+                        let mut cand_fields = BTreeSet::new();
+                        collect_loop_index_mutated_targets(body, &mut cand_vars, &mut cand_fields);
+                        for v in cand_vars {
+                            if !self.always_unique_vars.contains(&v)
+                                && self.var_ptrs.contains_key(&v)
+                                && self.var_types.get(&v).is_some_and(|t| self.list_elem_ty(t).is_some())
+                                && expr_keeps_unique(cond, &v)
+                                && block_keeps_unique(body, &v)
+                            {
+                                hoist_vars.push(v);
+                            }
+                        }
+                        for (owner, field) in cand_fields {
+                            if self.always_unique_fields.contains(&(owner.clone(), field.clone()))
+                                || !self.var_ptrs.contains_key(&owner)
+                            {
+                                continue;
+                            }
+                            let owner_expr = Expr {
+                                kind: ExprKind::Ident(owner.clone()),
+                                span: cond.span,
+                            };
+                            let Ok((fidx, Some(fl))) = self.resolve_field_layout(&owner_expr, &field) else {
+                                continue;
+                            };
+                            if self.list_elem_ty(&fl.ty).is_none() {
+                                continue;
+                            }
+                            if expr_keeps_unique(cond, &owner)
+                                && block_keeps_unique(body, &owner)
+                                && field_keeps_unique_in_expr(cond, &owner, &field)
+                                && field_keeps_unique_in_block(body, &owner, &field)
+                            {
+                                hoist_fields.push((owner, field, fidx));
+                            }
+                        }
+                    }
+
                     let hdr = self.fresh_lbl("whdr");
                     let lp = self.fresh_lbl("wbody");
                     let ex = self.fresh_lbl("wexit");
-                    self.code.push_str(&format!("  br label %{}\n{}:\n", hdr, hdr));
-                    let mut ctemps = Vec::new();
-                    let c = self.lower_expr_borrowed(cond, &mut ctemps)?;
-                    if self.terminated {
-                        break;
+                    let prev_unique_vars = self.always_unique_vars.clone();
+                    let prev_unique_fields = self.always_unique_fields.clone();
+
+                    if !hoist_vars.is_empty() || !hoist_fields.is_empty() {
+                        let prehdr = self.fresh_lbl("wpre");
+                        let mut e_temps = Vec::new();
+                        let ec = self.lower_expr_borrowed(cond, &mut e_temps)?;
+                        if self.terminated {
+                            break;
+                        }
+                        self.flush_temps(&e_temps);
+                        let ecmp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n",
+                            ecmp, ec, ecmp, prehdr, ex, prehdr
+                        ));
+                        let mut hoisted_owners = BTreeSet::new();
+                        for v in &hoist_vars {
+                            let cur = self.load_ident_val(v)?;
+                            let u = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                u, cur
+                            ));
+                            let vslot = self.var_ptrs[v].clone();
+                            if self.inout_vars.contains(v) {
+                                let ai = self.fresh_tmp();
+                                let ap = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                    ai, vslot, ap, ai, u, ap
+                                ));
+                            } else {
+                                self.code.push_str(&format!("  store i64 {}, ptr {}\n", u, vslot));
+                            }
+                            self.always_unique_vars.insert(v.clone());
+                        }
+                        for (owner, field, fidx) in &hoist_fields {
+                            let uniq_owner = if self.always_unique_vars.contains(owner)
+                                || self.cur_stack_promotable.contains(owner)
+                                || hoisted_owners.contains(owner)
+                            {
+                                self.load_ident_val(owner)?
+                            } else {
+                                let cur = self.load_ident_val(owner)?;
+                                let u = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                    u, cur
+                                ));
+                                let vslot = self.var_ptrs[owner].clone();
+                                if self.inout_vars.contains(owner) {
+                                    let ai = self.fresh_tmp();
+                                    let ap = self.fresh_tmp();
+                                    self.code.push_str(&format!(
+                                        "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                        ai, vslot, ap, ai, u, ap
+                                    ));
+                                } else {
+                                    self.code.push_str(&format!("  store i64 {}, ptr {}\n", u, vslot));
+                                }
+                                hoisted_owners.insert(owner.clone());
+                                self.always_unique_vars.insert(owner.clone());
+                                u
+                            };
+                            let cur_l = self.fresh_tmp();
+                            let uniq_l = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                cur_l, uniq_owner, fidx, uniq_l, cur_l, uniq_owner, fidx, uniq_l
+                            ));
+                            self.always_unique_fields.insert((owner.clone(), field.clone()));
+                        }
+                        self.code.push_str(&format!("  br label %{}\n{}:\n", lp, hdr));
+                        let mut ctemps = Vec::new();
+                        let c = self.lower_expr_borrowed(cond, &mut ctemps)?;
+                        if self.terminated {
+                            self.always_unique_vars = prev_unique_vars;
+                            self.always_unique_fields = prev_unique_fields;
+                            break;
+                        }
+                        self.flush_temps(&ctemps);
+                        let cmp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n",
+                            cmp, c, cmp, lp, ex, lp
+                        ));
+                    } else {
+                        self.code.push_str(&format!("  br label %{}\n{}:\n", hdr, hdr));
+                        let mut ctemps = Vec::new();
+                        let c = self.lower_expr_borrowed(cond, &mut ctemps)?;
+                        if self.terminated {
+                            break;
+                        }
+                        self.flush_temps(&ctemps);
+                        let cmp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n",
+                            cmp, c, cmp, lp, ex, lp
+                        ));
                     }
-                    self.flush_temps(&ctemps);
-                    let cmp = self.fresh_tmp();
-                    self.code.push_str(&format!(
-                        "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n{}:\n",
-                        cmp, c, cmp, lp, ex, lp
-                    ));
+
                     self.loop_stack.push(LlvmLoopCtx {
                         hdr_lbl: hdr.clone(),
                         exit_lbl: ex.clone(),
@@ -7129,6 +7313,8 @@ impl<'a> LlvmFnGen<'a> {
                     });
                     let _ = self.lower_block(body, false, None)?;
                     self.loop_stack.pop();
+                    self.always_unique_vars = prev_unique_vars;
+                    self.always_unique_fields = prev_unique_fields;
                     if !self.terminated {
                         if self.cur_fn_preemptible {
                             let pf = self.fresh_tmp();
@@ -9980,9 +10166,10 @@ impl<'a> LlvmFnGen<'a> {
                             self.entry_allocas
                                 .push_str(&format!("  {} = alloca {}, align 8\n", vslot, vec_ty));
                             let res = self.fresh_tmp();
+                            let tag = if elem_bytes == 16 { 17 } else { 18 };
                             self.code.push_str(&format!(
-                                "  store {} {}, ptr {}, align 8\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 {}, ptr {})\n",
-                                vec_ty, vv, vslot, res, xs, elem_bytes, vslot
+                                "  store {} {}, ptr {}, align 8\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 {}, i64 {}, ptr {})\n",
+                                vec_ty, vv, vslot, res, xs, tag, elem_bytes, vslot
                             ));
                             self.flush_temps(&temps);
                             return Ok(res);
@@ -10010,7 +10197,7 @@ impl<'a> LlvmFnGen<'a> {
                             self.entry_allocas.push_str(&format!("  {} = alloca i16, align 2\n", vslot));
                             let res = self.fresh_tmp();
                             self.code.push_str(&format!(
-                                "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 2, ptr {})\n",
+                                "  {} = trunc i64 {} to i16\n  store i16 {}, ptr {}, align 2\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 20, i64 2, ptr {})\n",
                                 v16, vv, v16, vslot, res, xs, vslot
                             ));
                             self.flush_temps(&temps);
@@ -10039,7 +10226,7 @@ impl<'a> LlvmFnGen<'a> {
                             self.entry_allocas.push_str(&format!("  {} = alloca i32, align 4\n", vslot));
                             let res = self.fresh_tmp();
                             self.code.push_str(&format!(
-                                "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @tenon_flat_list_push(i64 {}, i64 4, ptr {})\n",
+                                "  {} = trunc i64 {} to i32\n  store i32 {}, ptr {}, align 4\n  {} = call i64 @__tn_flat_list_push(i64 {}, i64 19, i64 4, ptr {})\n",
                                 v32, vv, v32, vslot, res, xs, vslot
                             ));
                             self.flush_temps(&temps);
@@ -10075,7 +10262,7 @@ impl<'a> LlvmFnGen<'a> {
                             }
                             let res = self.fresh_tmp();
                             self.code.push_str(&format!(
-                                "  {} = call i64 @tenon_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
+                                "  {} = call i64 @__tn_flat_pod_list_push(i64 {}, i64 {}, ptr {})\n",
                                 res, xs, elem_bytes, fptr
                             ));
                             return Ok(res);
@@ -10111,7 +10298,7 @@ impl<'a> LlvmFnGen<'a> {
                         }
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
-                            "  {} = call i64 @tenon_list_push(i64 {}, i64 {})\n",
+                            "  {} = call i64 @__tn_list_push(i64 {}, i64 {})\n",
                             res, xs, val
                         ));
                         return Ok(res);
@@ -10316,7 +10503,7 @@ impl<'a> LlvmFnGen<'a> {
                         }
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
-                            "  {} = call i64 @tenon_list_pop_shrink(i64 {})\n",
+                            "  {} = call i64 @__tn_list_pop_shrink(i64 {})\n",
                             res, xs
                         ));
                         return Ok(res);
@@ -10844,6 +11031,179 @@ fn expr_keeps_unique(expr: &Expr, name: &str) -> bool {
         | ExprKind::TryCast { expr: e, .. }
         | ExprKind::ArrayRepeat { value: e, .. }
         | ExprKind::Await(e) => expr_keeps_unique(e, name),
+        _ => false,
+    }
+}
+
+fn expr_is_pure_loop_cond(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Ident(_) => true,
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::Cast { expr: inner, .. } => expr_is_pure_loop_cond(inner),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right } => {
+            expr_is_pure_loop_cond(left) && expr_is_pure_loop_cond(right)
+        }
+        ExprKind::Call { callee, args } => {
+            matches!(&callee.kind, ExprKind::Ident(f) if f == "len")
+                && args.len() == 1
+                && expr_is_pure_loop_cond(&args[0].value)
+        }
+        _ => false,
+    }
+}
+
+fn collect_loop_index_mutated_targets(
+    blk: &Block,
+    vars: &mut BTreeSet<String>,
+    fields: &mut BTreeSet<(String, String)>,
+) {
+    fn visit_expr(e: &Expr, vars: &mut BTreeSet<String>, fields: &mut BTreeSet<(String, String)>) {
+        match &e.kind {
+            ExprKind::If { then_block, else_branch, .. } => {
+                collect_loop_index_mutated_targets(then_block, vars, fields);
+                if let Some(eb) = else_branch {
+                    visit_expr(eb, vars, fields);
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                for a in arms {
+                    visit_expr(&a.body, vars, fields);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                collect_loop_index_mutated_targets(b, vars, fields);
+            }
+            _ => {}
+        }
+    }
+    for s in &blk.stmts {
+        match s {
+            Stmt::Assign { target, .. } => {
+                if let ExprKind::Index { target: lt, .. } = &target.kind {
+                    match &lt.kind {
+                        ExprKind::Ident(v) => {
+                            vars.insert(v.clone());
+                        }
+                        ExprKind::Field { target: obj, field } => {
+                            if let ExprKind::Ident(o) = &obj.kind {
+                                fields.insert((o.clone(), field.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Stmt::While { body, .. } | Stmt::For { body, .. } | Stmt::Mutate { body, .. } => {
+                collect_loop_index_mutated_targets(body, vars, fields);
+            }
+            Stmt::Expr { expr, .. } => visit_expr(expr, vars, fields),
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        visit_expr(t, vars, fields);
+    }
+}
+
+fn is_owner_field_expr(e: &Expr, owner: &str, field: &str) -> bool {
+    matches!(
+        &e.kind,
+        ExprKind::Field { target, field: f }
+            if f == field && matches!(&target.kind, ExprKind::Ident(o) if o == owner)
+    )
+}
+
+fn field_keeps_unique_in_block(blk: &Block, owner: &str, field: &str) -> bool {
+    blk.stmts.iter().all(|s| field_keeps_unique_in_stmt(s, owner, field))
+        && blk.tail.as_deref().is_none_or(|t| field_keeps_unique_in_expr(t, owner, field))
+}
+
+fn field_keeps_unique_in_stmt(stmt: &Stmt, owner: &str, field: &str) -> bool {
+    match stmt {
+        Stmt::Let { name, value, .. } => name != owner && field_keeps_unique_in_expr(value, owner, field),
+        Stmt::Assign { target, value, .. } => {
+            if is_owner_field_expr(target, owner, field) {
+                return false;
+            }
+            let target_ok = match &target.kind {
+                ExprKind::Index { target: lt, index } => {
+                    (is_owner_field_expr(lt, owner, field) || field_keeps_unique_in_expr(lt, owner, field))
+                        && field_keeps_unique_in_expr(index, owner, field)
+                }
+                _ => field_keeps_unique_in_expr(target, owner, field),
+            };
+            target_ok && field_keeps_unique_in_expr(value, owner, field)
+        }
+        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            field_keeps_unique_in_block(body, owner, field)
+        }
+        Stmt::While { cond, body, .. } => {
+            field_keeps_unique_in_expr(cond, owner, field)
+                && field_keeps_unique_in_block(body, owner, field)
+        }
+        Stmt::Return { value, .. } => value.as_ref().is_none_or(|e| field_keeps_unique_in_expr(e, owner, field)),
+        Stmt::Assert { cond, .. } => field_keeps_unique_in_expr(cond, owner, field),
+        Stmt::Expr { expr, .. } => field_keeps_unique_in_expr(expr, owner, field),
+        Stmt::Break { .. } | Stmt::Continue { .. } => true,
+        Stmt::LetTuple { .. } | Stmt::For { .. } => false,
+    }
+}
+
+fn field_keeps_unique_in_expr(expr: &Expr, owner: &str, field: &str) -> bool {
+    if is_owner_field_expr(expr, owner, field) {
+        return false;
+    }
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Ident(_) => true,
+        ExprKind::Index { target, index } => {
+            (is_owner_field_expr(target, owner, field) || field_keeps_unique_in_expr(target, owner, field))
+                && field_keeps_unique_in_expr(index, owner, field)
+        }
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+            field_keeps_unique_in_expr(target, owner, field)
+        }
+        ExprKind::Call { callee, args } => {
+            if matches!(&callee.kind, ExprKind::Ident(f) if f == "len")
+                && args.len() == 1
+                && is_owner_field_expr(&args[0].value, owner, field)
+            {
+                return true;
+            }
+            field_keeps_unique_in_expr(callee, owner, field)
+                && args.iter().all(|a| field_keeps_unique_in_expr(&a.value, owner, field))
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. }
+        | ExprKind::Await(e) => field_keeps_unique_in_expr(e, owner, field),
+        ExprKind::Binary { left, right, .. } => {
+            field_keeps_unique_in_expr(left, owner, field)
+                && field_keeps_unique_in_expr(right, owner, field)
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            fields.iter().all(|(_, e)| field_keeps_unique_in_expr(e, owner, field))
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            es.iter().all(|e| field_keeps_unique_in_expr(e, owner, field))
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            field_keeps_unique_in_expr(cond, owner, field)
+                && field_keeps_unique_in_block(then_block, owner, field)
+                && else_branch.as_deref().is_none_or(|e| field_keeps_unique_in_expr(e, owner, field))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            field_keeps_unique_in_expr(scrutinee, owner, field)
+                && arms.iter().all(|a| {
+                    !a.patterns.iter().any(|p| pattern_mentions_name(p, owner))
+                        && a.guard.as_ref().is_none_or(|g| field_keeps_unique_in_expr(g, owner, field))
+                        && field_keeps_unique_in_expr(&a.body, owner, field)
+                })
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => field_keeps_unique_in_block(b, owner, field),
         _ => false,
     }
 }

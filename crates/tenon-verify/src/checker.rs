@@ -5498,6 +5498,13 @@ impl CheckerCtx {
                                 smt_premises.push((le, BTreeMap::new()));
                             }
                         }
+                        self.record_bitand_mask_bounds(
+                            name,
+                            &rhs_for_smt,
+                            *span,
+                            env,
+                            smt_premises,
+                        );
                     }
                 }
                 Stmt::Assert { cond, span } => {
@@ -5803,9 +5810,16 @@ impl CheckerCtx {
                                 rename_ident_in_expr(&mut rhs_renamed, vname, &prev_name);
                                 rename_ident_in_premises(smt_premises, vname, &prev_name);
                                 smt_premises.push((
-                                    Self::make_bind_eq(vname.clone(), rhs_renamed, *span),
+                                    Self::make_bind_eq(vname.clone(), rhs_renamed.clone(), *span),
                                     BTreeMap::new(),
                                 ));
+                                self.record_bitand_mask_bounds(
+                                    vname,
+                                    &rhs_renamed,
+                                    *span,
+                                    env,
+                                    smt_premises,
+                                );
                                 if let Some(crs) = assign_call_ret_sym {
                                     self.transfer_call_ret_sym(
                                         &crs,
@@ -11680,6 +11694,34 @@ impl CheckerCtx {
         if env.check_predicate(&goal, None) == L0Result::Proved {
             return Some(ProofTier::L0Fast);
         }
+        // Sound BitAnd mask reduction: for any 64-bit integer `x` and non-negative mask `m`,
+        // `0 <= (x & m) <= m`. Proving `0 <= m < len(list)` proves `0 <= (x & m) < len(list)`
+        // algebraically without Z3's nonlinear `int2bv`/`bv2nat` bridge!
+        if let ExprKind::Binary {
+            op: BinOp::BitAnd,
+            left,
+            right,
+        } = &index.kind
+        {
+            if let Some(t) = self.try_prove_list_index_in_bounds(
+                list_expr,
+                right,
+                env,
+                smt_int_vars,
+                smt_premises,
+            ) {
+                return Some(t);
+            }
+            if let Some(t) = self.try_prove_list_index_in_bounds(
+                list_expr,
+                left,
+                env,
+                smt_int_vars,
+                smt_premises,
+            ) {
+                return Some(t);
+            }
+        }
         if !self.expr_smt_encodable(index) {
             return None;
         }
@@ -14970,7 +15012,126 @@ impl CheckerCtx {
                 self.synthesize_accumulator_invariants(body, &iv, mutated, pre_env, sp, &mut out);
             }
         }
+        // Masked ring-buffer / hash-probe loop invariant synthesis:
+        // If every mutation of `v` inside `body` has the form `v = _ & mask` (with `mask`
+        // unmodified in `body` and `mask >= 0` on entry) and `0 <= v <= mask` already holds on
+        // entry, then `0 <= v && v <= mask` is a sound inductive loop invariant!
+        for v in mutated {
+            let mut found_mask: Option<Option<String>> = None;
+            collect_masked_loop_var_updates(body, v, &mut found_mask);
+            let Some(Some(mask_var)) = found_mask else {
+                continue;
+            };
+            if mutated.contains(&mask_var) || mask_var == *v {
+                continue;
+            }
+            let sp = cond.span;
+            let v_expr = Expr {
+                kind: ExprKind::Ident(v.clone()),
+                span: sp,
+            };
+            let m_expr = Expr {
+                kind: ExprKind::Ident(mask_var.clone()),
+                span: sp,
+            };
+            let m_ge0 = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(m_expr.clone()),
+                    right: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                },
+                span: sp,
+            };
+            let v_ge0 = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(v_expr.clone()),
+                    right: Box::new(Expr { kind: ExprKind::Int(0), span: sp }),
+                },
+                span: sp,
+            };
+            let v_le_m = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Le,
+                    left: Box::new(v_expr),
+                    right: Box::new(m_expr),
+                },
+                span: sp,
+            };
+            if pre_env.check_predicate(&m_ge0, None) == L0Result::Proved
+                && pre_env.check_predicate(&v_ge0, None) == L0Result::Proved
+                && pre_env.check_predicate(&v_le_m, None) == L0Result::Proved
+            {
+                out.push(v_ge0);
+                out.push(v_le_m);
+            }
+        }
         out
+    }
+
+    /// For `v = a & m` (or `m & a`) where `m >= 0` is provable in L0, soundly records
+    /// `0 <= v && v <= m` in both `L0Env` and linear `smt_premises`.
+    fn record_bitand_mask_bounds(
+        &self,
+        var_name: &str,
+        rhs: &Expr,
+        span: Span,
+        env: &mut L0Env,
+        smt_premises: &mut Vec<(Expr, BTreeMap<String, String>)>,
+    ) {
+        let ExprKind::Binary {
+            op: BinOp::BitAnd,
+            left,
+            right,
+        } = &rhs.kind
+        else {
+            return;
+        };
+        let mut try_mask = |mask_expr: &Expr| -> bool {
+            let m_ge0 = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(mask_expr.clone()),
+                    right: Box::new(Expr { kind: ExprKind::Int(0), span }),
+                },
+                span,
+            };
+            let m_nonneg = env.eval_abs_int(mask_expr, None).interval.min >= 0
+                || env.check_predicate(&m_ge0, None) == L0Result::Proved;
+            if !m_nonneg {
+                return false;
+            }
+            let v_expr = Expr {
+                kind: ExprKind::Ident(var_name.to_string()),
+                span,
+            };
+            let v_ge0 = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Ge,
+                    left: Box::new(v_expr.clone()),
+                    right: Box::new(Expr { kind: ExprKind::Int(0), span }),
+                },
+                span,
+            };
+            let v_le_m = Expr {
+                kind: ExprKind::Binary {
+                    op: BinOp::Le,
+                    left: Box::new(v_expr),
+                    right: Box::new(mask_expr.clone()),
+                },
+                span,
+            };
+            env.assume_expr(&v_ge0, None);
+            env.assume_expr(&v_le_m, None);
+            smt_premises.push((v_ge0, BTreeMap::new()));
+            if self.expr_smt_encodable(mask_expr) {
+                smt_premises.push((v_le_m, BTreeMap::new()));
+            }
+            true
+        };
+        if !try_mask(right) {
+            let _ = try_mask(left);
+        }
     }
 
     fn synthesize_accumulator_invariants(
@@ -15410,5 +15571,159 @@ fn strip_is_finite_conjuncts(expr: &Expr) -> Option<Expr> {
             }
         }
         _ => None,
+    }
+}
+
+/// Inspects all mutations of `var_name` inside `blk`.
+/// Sets `*found = Some(Some(mask_ident))` iff every assignment to `var_name` in `blk` has the
+/// form `var_name = _ & mask_ident` (or `mask_ident & _`) with the same `mask_ident` and
+/// `var_name` is never mutated via any other assignment or call.
+fn collect_masked_loop_var_updates(blk: &Block, var_name: &str, found: &mut Option<Option<String>>) {
+    fn invalidate(found: &mut Option<Option<String>>) {
+        *found = Some(None);
+    }
+    fn record_mask(found: &mut Option<Option<String>>, mask: String) {
+        match found {
+            None => *found = Some(Some(mask)),
+            Some(Some(prev)) if *prev == mask => {}
+            _ => *found = Some(None),
+        }
+    }
+    fn visit_expr(e: &Expr, var_name: &str, found: &mut Option<Option<String>>) {
+        if matches!(found, Some(None)) {
+            return;
+        }
+        match &e.kind {
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                visit_expr(cond, var_name, found);
+                collect_masked_loop_var_updates(then_block, var_name, found);
+                if let Some(eb) = else_branch {
+                    visit_expr(eb, var_name, found);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                visit_expr(scrutinee, var_name, found);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        visit_expr(g, var_name, found);
+                    }
+                    visit_expr(&a.body, var_name, found);
+                }
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                collect_masked_loop_var_updates(b, var_name, found);
+            }
+            ExprKind::Call { callee, args } => {
+                visit_expr(callee, var_name, found);
+                for a in args {
+                    if matches!(&a.value.kind, ExprKind::Ident(s) if s == var_name) {
+                        invalidate(found);
+                        return;
+                    }
+                    visit_expr(&a.value, var_name, found);
+                }
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index {
+                target: left,
+                index: right,
+            } => {
+                visit_expr(left, var_name, found);
+                visit_expr(right, var_name, found);
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Field { target: inner, .. }
+            | ExprKind::TupleIndex { target: inner, .. }
+            | ExprKind::Cast { expr: inner, .. } => visit_expr(inner, var_name, found),
+            ExprKind::List(es) | ExprKind::Tuple(es) => {
+                for x in es {
+                    visit_expr(x, var_name, found);
+                }
+            }
+            ExprKind::RecordLit { fields, .. } => {
+                for (_, x) in fields {
+                    visit_expr(x, var_name, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in &blk.stmts {
+        if matches!(found, Some(None)) {
+            return;
+        }
+        match s {
+            Stmt::Let { name, value, .. } => {
+                visit_expr(value, var_name, found);
+                if name == var_name {
+                    invalidate(found);
+                    return;
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                visit_expr(value, var_name, found);
+                if names.iter().any(|n| n == var_name) {
+                    invalidate(found);
+                    return;
+                }
+            }
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                visit_expr(value, var_name, found);
+                if matches!(&target.kind, ExprKind::Ident(s) if s == var_name) {
+                    if *op == AssignOp::Set {
+                        if let ExprKind::Binary {
+                            op: BinOp::BitAnd,
+                            left,
+                            right,
+                        } = &value.kind
+                        {
+                            if let ExprKind::Ident(m) = &right.kind {
+                                record_mask(found, m.clone());
+                            } else if let ExprKind::Ident(m) = &left.kind {
+                                record_mask(found, m.clone());
+                            } else {
+                                invalidate(found);
+                            }
+                        } else {
+                            invalidate(found);
+                        }
+                    } else if *op == AssignOp::BitAndSet {
+                        if let ExprKind::Ident(m) = &value.kind {
+                            record_mask(found, m.clone());
+                        } else {
+                            invalidate(found);
+                        }
+                    } else {
+                        invalidate(found);
+                    }
+                } else {
+                    visit_expr(target, var_name, found);
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                visit_expr(cond, var_name, found);
+                collect_masked_loop_var_updates(body, var_name, found);
+            }
+            Stmt::For { .. } => {
+                invalidate(found);
+                return;
+            }
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_masked_loop_var_updates(body, var_name, found);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => visit_expr(e, var_name, found),
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        visit_expr(t, var_name, found);
     }
 }
