@@ -7,4 +7,3 @@ license.workspace = true
 [dependencies]
 serde.workspace = true
 tenon-syntax.workspace = true
-tenon-verify.workspace = true

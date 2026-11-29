@@ -5,6 +5,7 @@ pub mod evolve;
 pub mod gpu_graph;
 pub mod l0;
 pub mod mir;
+pub mod mir_verify;
 pub mod modelcheck;
 pub mod smt;
 pub mod sync_solver;
@@ -23,6 +24,7 @@ pub use evolve::{
 };
 pub use gpu_graph::{GpuFusionPlan, GpuGraphNode, GpuGraphPlan};
 pub use mir::{MirFnSummary, VerifiedMir};
+pub use mir_verify::{MirFnVerifyResult, MirVerifyOutcome, MirVerifyReport, verify_program_via_mir};
 pub use smt::{
     ExportedProofCert, ProofAuditReport, begin_proof_recording, end_proof_recording,
     export_proof_certificates, solve_batch_parallel, verify_proof_certificates_dir,
@@ -4734,5 +4736,281 @@ pub fn ok_scalar_div_mod_neg(x Int) Int
             "expected truncating `-3 / 2 == -1` and `(-3 / 2) + (-3 % 2) == -2` to pass: {:?}",
             r12_ok.diagnostics
         );
+    }
+
+    #[test]
+    fn lowers_to_ssa_mir_with_proof_facts_and_last_use_move_liveness() {
+        let src = r#"
+pub record Box { v Int }
+
+pub pure fn safe_add(a Int, b Int) Int
+    requires a >= 0 && a <= 100 && b >= 0 && b <= 100
+{
+    a + b
+}
+
+pub fn make_and_forward(x Int) Box {
+    let b = Box { v = x }
+    let c = b
+    c
+}
+"#;
+        let prog = parse(src).unwrap();
+        let rep = check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+        let mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
+        tenon_mir::verify_mir_program(&mir).expect("MIR with proof hints must pass IR verifier");
+        let txt = tenon_mir::format_mir(&mir);
+        assert!(
+            txt.contains("binop.Add nsw"),
+            "expected overflow-free proof fact to emit binop.Add nsw:\n{}",
+            txt
+        );
+        assert!(
+            txt.contains("move.local $b"),
+            "expected last-use move pass to convert load.local $b to move.local $b:\n{}",
+            txt
+        );
+    }
+
+    #[test]
+    fn mir_verifier_milestone1_parallel_consistency_and_unsupported_fail_closed() {
+        // 1. Positive control-flow contracts: BOTH legacy AST verifier and parallel MIR verifier must prove!
+        let valid_src = r#"
+pub fn if_max(a Int, b Int) Int
+    ensures result >= a && result >= b && (result == a || result == b)
+{
+    if a >= b { a } else { b }
+}
+
+pub fn early_return_abs(x Int) Int
+    ensures result >= 0 && (result == x || result == -x)
+{
+    if x < 0 {
+        return -x
+    }
+    x
+}
+
+pub fn early_return_in_cond(a Int, b Int) Int
+    ensures result >= 10
+{
+    if {
+        if a > 0 { return 77 }
+        b > 0
+    } { 10 } else { 20 }
+}
+
+pub fn short_circuit_and_guards_div(a Int, b Int) Int
+    ensures result >= 0 && result <= 1
+{
+    if b != 0 && (a / b) > 0 { 1 } else { 0 }
+}
+
+pub fn short_circuit_or_side_effect(flag Bool, x Int) Int
+    ensures result >= 10 && result <= 11
+{
+    var side = 0
+    let _ = flag || {
+        side = 1
+        x > 0
+    }
+    10 + side
+}
+
+pub fn short_circuit_and_rhs_early_return(a Int, b Int) Int
+    ensures result >= 0
+{
+    let ok = (a > 0) && {
+        if b < 0 { return 42 }
+        b > 5
+    }
+    if ok { 1 } else { 0 }
+}
+
+pub fn branch_var_mutation_and_shadow(flag Bool, x Int) Int
+    requires x >= 0
+    ensures result >= 10
+{
+    var acc = x
+    if flag {
+        acc += 10
+    } else {
+        acc += 20
+    }
+    let acc = acc + 1
+    acc
+}
+"#;
+        let valid_prog = parse(valid_src).unwrap();
+        let ast_ok = check_program(&valid_prog);
+        assert!(ast_ok.ok, "legacy AST verifier failed valid control-flow suite: {:?}", ast_ok.diagnostics);
+        let mir_ok = verify_program_via_mir(&valid_prog);
+        assert_eq!(mir_ok.results.len(), 7);
+        for r in &mir_ok.results {
+            assert_eq!(
+                r.outcome,
+                MirVerifyOutcome::Proved,
+                "parallel MIR verifier failed to prove `{}`: {:?}",
+                r.fn_name,
+                r.outcome
+            );
+        }
+
+        // 1b. Path-sensitive precision improvement: MIR CFG models short-circuit edges exactly,
+        // so it proves exact flag->side correlations that legacy AST widening over-approximates!
+        let exact_sc_prog = parse(r#"
+pub fn short_circuit_or_exact(flag Bool, x Int) Int
+    ensures flag => result == 10
+    ensures !flag => result == 11
+{
+    var side = 0
+    let _ = flag || {
+        side = 1
+        x > 0
+    }
+    10 + side
+}
+"#).unwrap();
+        let exact_sc_mir = verify_program_via_mir(&exact_sc_prog);
+        assert_eq!(
+            exact_sc_mir.outcome_of("short_circuit_or_exact"),
+            Some(&MirVerifyOutcome::Proved),
+            "MIR verifier must prove exact path-sensitive short-circuit side effects: {:?}",
+            exact_sc_mir.results
+        );
+
+        // 2. Buggy control-flow contracts: BOTH legacy AST verifier and parallel MIR verifier must REFUTE!
+        let buggy_cases = [
+            (
+                "bug_else_branch",
+                r#"
+pub fn bug_else_branch(flag Bool) Int
+    ensures result == 10
+{
+    if flag { 10 } else { 20 }
+}
+"#,
+            ),
+            (
+                "bug_early_return_branch",
+                r#"
+pub fn bug_early_return_branch(flag Bool) Int
+    ensures result >= 0
+{
+    if flag { return -1 }
+    5
+}
+"#,
+            ),
+            (
+                "bug_short_circuit_side_effect",
+                r#"
+pub fn bug_short_circuit_side_effect(a Int, b Int) Int
+    ensures result == 0
+{
+    var side = 0
+    let _ = (a > 0) && {
+        side = 1
+        b > 0
+    }
+    side
+}
+"#,
+            ),
+            (
+                "bug_short_circuit_rhs_early_return",
+                r#"
+pub fn bug_short_circuit_rhs_early_return(a Int, b Int) Int
+    ensures result >= 0
+{
+    let ok = (a > 0) && {
+        if b < 0 { return -5 }
+        b > 5
+    }
+    if ok { 1 } else { 0 }
+}
+"#,
+            ),
+            (
+                "bug_branch_var_mutation",
+                r#"
+pub fn bug_branch_var_mutation(flag Bool) Int
+    ensures result == 1
+{
+    var x = 1
+    if flag { x = 2 }
+    x
+}
+"#,
+            ),
+            (
+                "bug_reachable_div_by_zero",
+                r#"
+pub fn bug_reachable_div_by_zero(a Int, b Int) Int
+    ensures result == result
+{
+    if a > 0 || (10 / b) > 0 { 1 } else { 0 }
+}
+"#,
+            ),
+        ];
+
+        for (name, src) in buggy_cases {
+            let p = parse(src).unwrap();
+            let ast_rep = check_program(&p);
+            assert!(
+                !ast_rep.ok,
+                "legacy AST verifier unexpectedly accepted buggy case `{}`",
+                name
+            );
+            let mir_rep = verify_program_via_mir(&p);
+            match mir_rep.outcome_of(name) {
+                Some(MirVerifyOutcome::Refuted { .. }) => {}
+                other => panic!(
+                    "parallel MIR verifier expected Refuted for `{}`, got {:?}",
+                    name, other
+                ),
+            }
+        }
+
+        // 3. Unsupported constructs outside Milestone 1 MUST fail closed (`Unsupported`), NEVER `Proved`!
+        let unsupported_src = r#"
+pub fn has_loop(n Int) Int
+    requires n >= 0
+    ensures result >= 0
+{
+    var i = 0
+    while i < n {
+        i += 1
+    }
+    i
+}
+
+pub fn has_float(x Float) Float
+    ensures result == x
+{
+    x
+}
+
+pub fn helper(x Int) Int { x + 1 }
+
+pub fn has_call(x Int) Int
+    ensures result == x + 1
+{
+    helper(x)
+}
+"#;
+        let unsup_prog = parse(unsupported_src).unwrap();
+        let unsup_rep = verify_program_via_mir(&unsup_prog);
+        for fname in ["has_loop", "has_float", "has_call"] {
+            match unsup_rep.outcome_of(fname) {
+                Some(MirVerifyOutcome::Unsupported(_)) => {}
+                other => panic!(
+                    "expected Unsupported (fail-closed) for `{}`, got {:?}",
+                    fname, other
+                ),
+            }
+        }
     }
 }

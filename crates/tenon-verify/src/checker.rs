@@ -102,6 +102,12 @@ pub fn check_program(program: &Program) -> CheckReport {
     // Derive SQL CHECK constraints for visible refined records
     let sql_checks = derive_sqlite_checks(program);
 
+    // Polish verification diagnostics: sanitize counterexample models to business-level
+    // variables (stripping internal SSA/temp symbols & unrelated global constants, formatting
+    // flattened fields as `order.qty`) and explicitly classify concrete refutation vs
+    // fail-closed undetermined obligations.
+    polish_diagnostics_for_program(program, &mut ctx.diagnostics);
+
     let refine_cast_types: BTreeMap<usize, String> = ctx
         .refine_cast_types
         .into_iter()
@@ -215,6 +221,7 @@ pub fn emit_repro_test_from_diagnostics(
                         let mut f_inits = Vec::new();
                         for rf in &rdecl.fields {
                             let fv = ce_val(&format!("{}__{}", p.name, rf.name))
+                                .or_else(|| ce_val(&format!("{}.{}", p.name, rf.name)))
                                 .or_else(|| ce_val(&rf.name))
                                 .unwrap_or_else(|| default_literal_for_ty(&rf.ty));
                             f_inits.push(format!("{} = {}", rf.name, fv));
@@ -270,6 +277,375 @@ pub fn emit_repro_test_from_diagnostics(
         out.push_str("// No SMT counterexamples were reported.\n");
     }
     out
+}
+
+fn is_verification_diag_code(code: &str) -> bool {
+    code.starts_with("V10")
+        || matches!(
+            code,
+            "E0410" | "E0411" | "E0412" | "E0413" | "E0420" | "E0421" | "E0430" | "E0440" | "E0441" | "E0442" | "E0443"
+        )
+}
+
+fn is_undetermined_diag(d: &Diagnostic) -> bool {
+    matches!(d.code.as_str(), "V1005" | "E0411" | "E0441" | "E0443")
+        || d.message.contains("unproved ")
+        || d.message.contains("not proved ")
+        || d.message.contains("(Fail-Closed)")
+}
+
+fn collect_expr_user_idents(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Ident(name) => {
+            out.insert(name.clone());
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Old(expr)
+        | ExprKind::Try(expr)
+        | ExprKind::Await(expr)
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::TryCast { expr, .. }
+        | ExprKind::GenericInst { expr, .. }
+        | ExprKind::ArrayRepeat { value: expr, .. } => {
+            collect_expr_user_idents(expr, out);
+        }
+        ExprKind::Unsafe(b) | ExprKind::Comptime(b) | ExprKind::Block(b) => {
+            collect_block_user_idents(b, out);
+        }
+        ExprKind::Binary { left, right, .. } => {
+            collect_expr_user_idents(left, out);
+            collect_expr_user_idents(right, out);
+        }
+        ExprKind::Range { start, end } => {
+            collect_expr_user_idents(start, out);
+            collect_expr_user_idents(end, out);
+        }
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+            collect_expr_user_idents(target, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_expr_user_idents(target, out);
+            collect_expr_user_idents(index, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_expr_user_idents(callee, out);
+            for a in args {
+                collect_expr_user_idents(&a.value, out);
+            }
+        }
+        ExprKind::MacroCall { args, .. } => {
+            for a in args {
+                collect_expr_user_idents(a, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (fname, fexpr) in fields {
+                out.insert(fname.clone());
+                collect_expr_user_idents(fexpr, out);
+            }
+        }
+        ExprKind::List(elems) | ExprKind::Tuple(elems) => {
+            for el in elems {
+                collect_expr_user_idents(el, out);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch }
+        | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
+            collect_expr_user_idents(cond, out);
+            collect_block_user_idents(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_expr_user_idents(eb, out);
+            }
+        }
+        ExprKind::ComptimeFor { binding, iter, body } => {
+            out.insert(binding.clone());
+            collect_expr_user_idents(iter, out);
+            collect_block_user_idents(body, out);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_user_idents(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_user_idents(g, out);
+                }
+                collect_expr_user_idents(&arm.body, out);
+            }
+        }
+        ExprKind::Quantifier { var, lo, hi, body, .. } => {
+            out.insert(var.clone());
+            collect_expr_user_idents(lo, out);
+            collect_expr_user_idents(hi, out);
+            collect_expr_user_idents(body, out);
+        }
+        ExprKind::Forall { binders, guard, body } => {
+            for (b, _) in binders {
+                out.insert(b.clone());
+            }
+            if let Some(g) = guard {
+                collect_expr_user_idents(g, out);
+            }
+            collect_expr_user_idents(body, out);
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            for p in params {
+                out.insert(p.name.clone());
+            }
+            collect_expr_user_idents(body, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_user_idents(b: &Block, out: &mut BTreeSet<String>) {
+    for st in &b.stmts {
+        match st {
+            Stmt::Let { name, value, .. } => {
+                out.insert(name.clone());
+                collect_expr_user_idents(value, out);
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                for n in names {
+                    out.insert(n.clone());
+                }
+                collect_expr_user_idents(value, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_expr_user_idents(target, out);
+                collect_expr_user_idents(value, out);
+            }
+            Stmt::Return { value: Some(v), .. } => collect_expr_user_idents(v, out),
+            Stmt::Assert { cond, .. } => collect_expr_user_idents(cond, out),
+            Stmt::Expr { expr, .. } => collect_expr_user_idents(expr, out),
+            Stmt::Mutate { target, body, .. } => {
+                out.insert(target.clone());
+                collect_block_user_idents(body, out);
+            }
+            Stmt::While { cond, invariants, decreases, body, .. } => {
+                collect_expr_user_idents(cond, out);
+                for inv in invariants {
+                    collect_expr_user_idents(inv, out);
+                }
+                if let Some(dec) = decreases {
+                    collect_expr_user_idents(dec, out);
+                }
+                collect_block_user_idents(body, out);
+            }
+            Stmt::For { binding, iter, body, .. } => {
+                match binding {
+                    ForBinding::Ident(v) => {
+                        out.insert(v.clone());
+                    }
+                    ForBinding::Tuple(vs) => {
+                        for v in vs {
+                            out.insert(v.clone());
+                        }
+                    }
+                }
+                collect_expr_user_idents(iter, out);
+                collect_block_user_idents(body, out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_block_user_idents(body, out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_expr_user_idents(t, out);
+    }
+}
+
+fn collect_fn_user_idents(f: &FnDecl) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for p in &f.params {
+        out.insert(p.name.clone());
+    }
+    for req in &f.requires {
+        collect_expr_user_idents(req, &mut out);
+    }
+    for ens in &f.ensures {
+        collect_expr_user_idents(ens, &mut out);
+    }
+    collect_block_user_idents(&f.body, &mut out);
+    out
+}
+
+fn clean_counterexample_key(
+    raw: &str,
+    user_vars: Option<&BTreeSet<String>>,
+    global_consts: &BTreeSet<String>,
+    strict_scope: bool,
+) -> Option<String> {
+    if raw.is_empty() || raw.contains('!') || raw.starts_with('@') {
+        return None;
+    }
+    // Special human-readable rewrites for verifier-encoded business properties
+    if let Some(rest) = raw.strip_prefix("__len__") {
+        // Only surface `len(...)` in counterexamples if the enclosing function actually uses `len(...)`
+        if let Some(uv) = user_vars {
+            if !uv.is_empty() && !uv.contains("len") {
+                return None;
+            }
+        }
+        let dotted = rest.replace("__", ".");
+        let root = dotted.split('.').next().unwrap_or("");
+        if root.is_empty() || root.starts_with('_') {
+            return None;
+        }
+        if strict_scope {
+            if let Some(uv) = user_vars {
+                if !uv.is_empty() && !uv.contains(root) && root != "result" && root != "self" {
+                    return None;
+                }
+            }
+        }
+        return Some(format!("len({})", dotted));
+    }
+    if let Some(rest) = raw.strip_prefix("__old_") {
+        let dotted = rest.replace("__", ".");
+        let root = dotted.split('.').next().unwrap_or("");
+        if root.is_empty() || root.starts_with('_') {
+            return None;
+        }
+        if strict_scope {
+            if let Some(uv) = user_vars {
+                if !uv.is_empty() && !uv.contains(root) {
+                    return None;
+                }
+            }
+        }
+        return Some(format!("old({})", dotted));
+    }
+    if let Some(rest) = raw.strip_prefix("__ret_") {
+        // Internal return symbol created when a parameter is named `result` (e.g. `__ret_0` or `__ret_0__qty`)
+        if let Some((_, field_part)) = rest.split_once("__") {
+            let field_dotted = field_part.replace("__", ".");
+            return Some(format!("result.{}", field_dotted));
+        }
+        if rest.chars().all(|c| c.is_ascii_digit()) {
+            return Some("result".to_string());
+        }
+        return None;
+    }
+    // Strip all other internal verifier symbols (`__ssa_*`, `__dec_entry_*`, `__call_ret_*`,
+    // `__sh_*`, `__phi_*`, `__val`, `__val_*`, `__discard_*`, `__for_*`, `__tmp_*`, etc.)
+    if raw.starts_with("__") {
+        return None;
+    }
+    let dotted = raw.replace("__", ".");
+    let root = dotted.split('.').next().unwrap_or("");
+    if root.is_empty() || root.starts_with('_') {
+        return None;
+    }
+    if global_consts.contains(root) {
+        let used_in_fn = user_vars.is_some_and(|uv| uv.contains(root));
+        if !used_in_fn {
+            return None;
+        }
+    }
+    if strict_scope {
+        if let Some(uv) = user_vars {
+            if !uv.is_empty() && !uv.contains(root) && root != "result" && root != "self" {
+                return None;
+            }
+        }
+    }
+    Some(dotted)
+}
+
+fn polish_diagnostics_for_program(program: &Program, diagnostics: &mut [Diagnostic]) {
+    let mut global_consts: BTreeSet<String> = BTreeSet::new();
+    let mut all_fns: Vec<&FnDecl> = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Const(c) => {
+                global_consts.insert(c.name.clone());
+            }
+            Item::Fn(f) => all_fns.push(f),
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    all_fns.push(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for d in diagnostics.iter_mut() {
+        // 1. Locate enclosing function (same file_id, preferring exact span containment, else nearest preceding)
+        let enclosing_fn = all_fns
+            .iter()
+            .copied()
+            .filter(|f| f.span.file_id == d.span.file_id)
+            .filter(|f| {
+                (f.span.start <= d.span.start && d.span.start <= f.body.span.end)
+                    || (f.span.line <= d.span.line && d.span.line <= f.body.span.line.max(f.span.line))
+            })
+            .max_by_key(|f| f.span.start)
+            .or_else(|| {
+                all_fns
+                    .iter()
+                    .copied()
+                    .filter(|f| f.span.file_id == d.span.file_id && f.span.line <= d.span.line)
+                    .max_by_key(|f| f.span.line)
+            });
+
+        let user_vars = enclosing_fn.map(collect_fn_user_idents);
+
+        // 2. Sanitize counterexample model into clean business-level variables
+        if !d.counterexample.is_empty() {
+            let mut strict_clean: BTreeMap<String, String> = BTreeMap::new();
+            for (k, v) in &d.counterexample {
+                if let Some(ck) = clean_counterexample_key(k, user_vars.as_ref(), &global_consts, true) {
+                    strict_clean.entry(ck).or_insert_with(|| v.clone());
+                }
+            }
+            if !strict_clean.is_empty() {
+                d.counterexample = strict_clean;
+            } else {
+                // Soft fallback: still strip internal `__*` symbols and unrelated global constants
+                let mut soft_clean: BTreeMap<String, String> = BTreeMap::new();
+                for (k, v) in &d.counterexample {
+                    if let Some(ck) = clean_counterexample_key(k, user_vars.as_ref(), &global_consts, false) {
+                        soft_clean.entry(ck).or_insert_with(|| v.clone());
+                    }
+                }
+                if !soft_clean.is_empty() {
+                    d.counterexample = soft_clean;
+                } else if let Some(val) = d.counterexample.get("__val").cloned() {
+                    let mut fallback = BTreeMap::new();
+                    fallback.insert("value".to_string(), val);
+                    d.counterexample = fallback;
+                } else {
+                    d.counterexample.clear();
+                }
+            }
+            // Drop dummy scalar root placeholders (e.g. `result = 0` or `o = 0`) whenever
+            // structured field entries (`result.remaining_qty`, `o.qty`) are present.
+            let roots_with_fields: BTreeSet<String> = d
+                .counterexample
+                .keys()
+                .filter_map(|k| k.split_once('.').map(|(r, _)| r.to_string()))
+                .collect();
+            for r in roots_with_fields {
+                d.counterexample.remove(&r);
+            }
+        }
+
+        // 3. Classify verification verdict explicitly: concrete counterexample vs undetermined (fail-closed)
+        if is_verification_diag_code(&d.code)
+            && !d.notes.iter().any(|n| n.starts_with("verdict:"))
+        {
+            let verdict = if is_undetermined_diag(d) {
+                "verdict: undetermined (solver could not prove obligation — fail-closed, no concrete counterexample)"
+            } else if !d.counterexample.is_empty() {
+                "verdict: refuted (concrete counterexample found)"
+            } else {
+                "verdict: refuted (static contradiction proved by L0)"
+            };
+            d.notes.insert(0, verdict.to_string());
+        }
+    }
 }
 
 fn default_literal_for_ty(ty: &TypeExpr) -> String {

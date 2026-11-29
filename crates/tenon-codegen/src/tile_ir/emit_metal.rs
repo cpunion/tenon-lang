@@ -1943,31 +1943,59 @@ fn emit_msl_row_reduce(
     match op {
         ReduceOp::RmsNorm | ReduceOp::LayerNorm => {
             let is_ln = op == ReduceOp::LayerNorm;
-            msl.push_str(&format!(
-                "kernel void {kname}(\n\
-                 \tdevice const {mt}* x [[buffer(0)]]{w_param}{ep_params}, device {mt}* out [[buffer({out_bi})]],\n\
-                 \tuint row [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],\n\
-                 \tuint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]\n\
-                 ) {{\n\
-                 \tif (row >= {rows}u) return;\n\
-                 \tthreadgroup float s_sq[8]; threadgroup float s_sm[8];\n\
-                 \tfloat lsq = 0.0f, lsm = 0.0f;\n\
-                 \tfor (uint c = lid; c < {cols}u; c += {tx}u) {{ float v = (float)x[row * {cols}u + c]; lsm += v; lsq = fma(v, v, lsq); }}\n\
-                 \tlsq = simd_sum(lsq); lsm = simd_sum(lsm);\n\
-                 \tif (lane == 0u) {{ s_sq[sg] = lsq; s_sm[sg] = lsm; }}\n\
-                 \tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                 \tfloat tsq = 0.0f, tsm = 0.0f;\n\
-                 \tfor (uint s = 0; s < {n_sg}u; s++) {{ tsq += s_sq[s]; tsm += s_sm[s]; }}\n\
-                 \tfloat mean = {mean_expr};\n\
-                 \tfloat inv = rsqrt(max(tsq / (float){cols}u - mean * mean, 0.0f) + 1e-5f);\n\
-                 \tfor (uint c = lid; c < {cols}u; c += {tx}u) {{\n\
-                 \t\tfloat val = ((float)x[row * {cols}u + c] - mean) * inv * (float)w[c];\n\
-                 \t\t{ep_code}\n\
-                 \t\tout[row * {cols}u + c] = ({mt})val;\n\
-                 \t}}\n\
-                 }}\n\n",
-                mean_expr = if is_ln { format!("tsm / (float){cols}u") } else { "0.0f".to_string() },
-            ));
+            if !is_ln && vectorized && dt == IrDType::F32 && cols % 4 == 0 && ep.is_empty() {
+                let vec_cols = cols / 4;
+                msl.push_str(&format!(
+                    "kernel void {kname}(\n\
+                     \tdevice const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* out [[buffer(2)]],\n\
+                     \tuint row [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],\n\
+                     \tuint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]\n\
+                     ) {{\n\
+                     \tif (row >= {rows}u) return;\n\
+                     \tthreadgroup float s_sq[8];\n\
+                     \tdevice const float4* xv = (device const float4*)(x + (ulong)row * {cols}u);\n\
+                     \tdevice const float4* wv = (device const float4*)w;\n\
+                     \tdevice float4* ov = (device float4*)(out + (ulong)row * {cols}u);\n\
+                     \tfloat4 acc4 = float4(0.0f);\n\
+                     \tfor (uint c = lid; c < {vec_cols}u; c += {tx}u) {{ float4 v = xv[c]; acc4 = fma(v, v, acc4); }}\n\
+                     \tfloat lsq = simd_sum((acc4.x + acc4.y) + (acc4.z + acc4.w));\n\
+                     \tif (lane == 0u) s_sq[sg] = lsq;\n\
+                     \tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     \tfloat tsq = 0.0f;\n\
+                     \tfor (uint s = 0; s < {n_sg}u; s++) tsq += s_sq[s];\n\
+                     \tfloat inv = rsqrt(tsq / (float){cols}u + 1e-5f);\n\
+                     \tfor (uint c = lid; c < {vec_cols}u; c += {tx}u) {{\n\
+                     \t\tov[c] = (xv[c] * inv) * wv[c];\n\
+                     \t}}\n\
+                     }}\n\n"
+                ));
+            } else {
+                msl.push_str(&format!(
+                    "kernel void {kname}(\n\
+                     \tdevice const {mt}* x [[buffer(0)]]{w_param}{ep_params}, device {mt}* out [[buffer({out_bi})]],\n\
+                     \tuint row [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],\n\
+                     \tuint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]\n\
+                     ) {{\n\
+                     \tif (row >= {rows}u) return;\n\
+                     \tthreadgroup float s_sq[8]; threadgroup float s_sm[8];\n\
+                     \tfloat lsq = 0.0f, lsm = 0.0f;\n\
+                     \tfor (uint c = lid; c < {cols}u; c += {tx}u) {{ float v = (float)x[row * {cols}u + c]; lsm += v; lsq = fma(v, v, lsq); }}\n\
+                     \tlsq = simd_sum(lsq); lsm = simd_sum(lsm);\n\
+                     \tif (lane == 0u) {{ s_sq[sg] = lsq; s_sm[sg] = lsm; }}\n\
+                     \tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+                     \tfloat tsq = 0.0f, tsm = 0.0f;\n\
+                     \tfor (uint s = 0; s < {n_sg}u; s++) {{ tsq += s_sq[s]; tsm += s_sm[s]; }}\n\
+                     \tfloat mean = {mean_expr};\n\
+                     \tfloat inv = rsqrt(max(tsq / (float){cols}u - mean * mean, 0.0f) + 1e-5f);\n\
+                     \tfor (uint c = lid; c < {cols}u; c += {tx}u) {{\n\
+                     \t\tfloat val = ((float)x[row * {cols}u + c] - mean) * inv * (float)w[c];\n\
+                     \t\t{ep_code}\n\
+                     \t\tout[row * {cols}u + c] = ({mt})val;\n\
+                     \t}}\n\
+                     }}\n\n",
+                    mean_expr = if is_ln { format!("tsm / (float){cols}u") } else { "0.0f".to_string() },
+                ));
+            }
         }
         ReduceOp::Softmax => {
             msl.push_str(&format!(
@@ -2009,6 +2037,98 @@ fn emit_msl_row_reduce(
             ));
         }
     }
+}
+
+/// 4B. Standalone Dynamic-Shape Tile-IR Metal RMSNorm Emitter (ABI-compatible with `moe_stream_shim.m`).
+///
+/// Emits a zero-hand-edit Metal 3.x kernel matching the `MoeNormArgs { dim, n_groups, eps, shared_w }`
+/// runtime descriptor (`256` threads / `8` simdgroups per group, coalesced 128-bit `float4` fast path
+/// when `dim % 4 == 0` with scalar tail fallback, safe for in-place `out == x` aliasing).
+pub fn emit_tile_dynamic_rmsnorm_msl(kname: &str, dt: IrDType, vectorized: bool) -> String {
+    let mt = dt.msl_ty();
+    let vec_branch = if vectorized && dt == IrDType::F32 {
+        "\tif ((p.dim & 3u) == 0u) {\n\
+         \t\tuint vec_dim = p.dim >> 2u;\n\
+         \t\tdevice const float4* xv = (device const float4*)(x + base);\n\
+         \t\tdevice const float4* wv = (device const float4*)(w + wbase);\n\
+         \t\tdevice float4* ov = (device float4*)(out + base);\n\
+         \t\tfloat4 acc4 = float4(0.0f);\n\
+         \t\tfor (uint i = lid; i < vec_dim; i += 256u) {\n\
+         \t\t\tfloat4 v = xv[i];\n\
+         \t\t\tacc4 = fma(v, v, acc4);\n\
+         \t\t}\n\
+         \t\tfloat lsq = simd_sum((acc4.x + acc4.y) + (acc4.z + acc4.w));\n\
+         \t\tif (lane == 0u) s_sq[sg] = lsq;\n\
+         \t\tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \t\tfloat tot = 0.0f;\n\
+         \t\tfor (uint s = 0u; s < 8u; s++) tot += s_sq[s];\n\
+         \t\tfloat inv = rsqrt(tot / float(p.dim) + p.eps);\n\
+         \t\tfor (uint i = lid; i < vec_dim; i += 256u) {\n\
+         \t\t\tov[i] = (xv[i] * inv) * wv[i];\n\
+         \t\t}\n\
+         \t\treturn;\n\
+         \t}\n"
+    } else {
+        ""
+    };
+    format!(
+        "// Auto-generated by Tenon Tile-IR (`tenon_codegen::tile_ir::emit_metal::emit_tile_dynamic_rmsnorm_msl`)\n\
+         #include <metal_stdlib>\n\
+         using namespace metal;\n\
+         struct TenonTileNormArgs {{ uint dim; uint n_groups; float eps; uint shared_w; }};\n\
+         kernel void {kname}(\n\
+         \tdevice const {mt}* x [[buffer(0)]],\n\
+         \tdevice const {mt}* w [[buffer(1)]],\n\
+         \tdevice {mt}* out [[buffer(2)]],\n\
+         \tconstant TenonTileNormArgs& p [[buffer(3)]],\n\
+         \tuint g [[threadgroup_position_in_grid]],\n\
+         \tuint lid [[thread_index_in_threadgroup]],\n\
+         \tuint sg [[simdgroup_index_in_threadgroup]],\n\
+         \tuint lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \tif (g >= p.n_groups) return;\n\
+         \tthreadgroup float s_sq[8];\n\
+         \tulong base = (ulong)g * (ulong)p.dim;\n\
+         \tulong wbase = p.shared_w ? 0ul : base;\n\
+         {vec_branch}\tfloat lsq = 0.0f;\n\
+         \tfor (uint i = lid; i < p.dim; i += 256u) {{\n\
+         \t\tfloat v = (float)x[base + i];\n\
+         \t\tlsq = fma(v, v, lsq);\n\
+         \t}}\n\
+         \tlsq = simd_sum(lsq);\n\
+         \tif (lane == 0u) s_sq[sg] = lsq;\n\
+         \tthreadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \tfloat tot = 0.0f;\n\
+         \tfor (uint s = 0u; s < 8u; s++) tot += s_sq[s];\n\
+         \tfloat inv = rsqrt(tot / float(p.dim) + p.eps);\n\
+         \tfor (uint i = lid; i < p.dim; i += 256u) {{\n\
+         \t\tout[base + i] = ({mt})(((float)x[base + i] * inv) * (float)w[wbase + i]);\n\
+         \t}}\n\
+         }}\n"
+    )
+}
+
+/// Wraps `emit_tile_dynamic_rmsnorm_msl` verbatim in an Objective-C header included by `moe_stream_shim.m`.
+/// Verified byte-for-byte in `tenon_codegen::tile_ir::tests::tile_ir_generated_metal_rmsnorm_header_is_byte_exact`.
+pub fn emit_tile_rmsnorm_objc_header(kname: &str, dt: IrDType, vectorized: bool) -> String {
+    let msl = emit_tile_dynamic_rmsnorm_msl(kname, dt, vectorized);
+    let mut escaped = String::new();
+    for line in msl.lines() {
+        let esc = line
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\t', "\\t");
+        escaped.push_str(&format!("    \"{}\\n\"\n", esc));
+    }
+    format!(
+        "// DO NOT EDIT — Auto-generated verbatim by `tenon_codegen::tile_ir::emit_metal::emit_tile_rmsnorm_objc_header`.\n\
+         // Checked byte-for-byte by `cargo test -p tenon-codegen tile_ir_generated_metal_rmsnorm_header_is_byte_exact`.\n\
+         #ifndef TENON_TILE_RMSNORM_GENERATED_H\n\
+         #define TENON_TILE_RMSNORM_GENERATED_H\n\
+         static NSString* const kTenonTileRmsNormMsl = @(\n\
+         {escaped});\n\
+         #endif\n"
+    )
 }
 
 /// 5B. Facility #12 (`streaming_cache`): 64-Byte Full-Cacheline 4x128-Bit Streaming Elementwise Burst!

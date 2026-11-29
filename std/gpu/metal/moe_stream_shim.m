@@ -12,6 +12,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "../common/tenon_io_hal.h"
+#include "tile_rmsnorm_generated.h"
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach.h>
@@ -450,6 +451,12 @@ static id<MTLCommandQueue> g_moe_aux_q = nil;
 static id<MTLLibrary> g_moe_lib = nil;
 static id<MTLComputePipelineState> g_pso_embed = nil;
 static id<MTLComputePipelineState> g_pso_rmsnorm = nil;
+static id<MTLComputePipelineState> g_pso_tile_rmsnorm = nil;
+static int g_use_tile_rmsnorm = 0;
+
+static inline id<MTLComputePipelineState> moe_active_rmsnorm_pso(void) {
+    return (g_use_tile_rmsnorm && g_pso_tile_rmsnorm != nil) ? g_pso_tile_rmsnorm : g_pso_rmsnorm;
+}
 static id<MTLComputePipelineState> g_pso_rmsnorm_add = nil;
 static id<MTLComputePipelineState> g_pso_rmsnorm_add_norm = nil;
 static id<MTLComputePipelineState> g_pso_gemv_qkv_q5_0 = nil;
@@ -12278,6 +12285,33 @@ static int moe_init_metal(void) {
     };
     g_pso_embed             = mk(@"moe_embed_lookup");
     g_pso_rmsnorm           = mk(@"moe_rmsnorm");
+    const char* tile_rms_env = getenv("TENON_TILE_RMSNORM");
+    g_use_tile_rmsnorm = (tile_rms_env && atoi(tile_rms_env) != 0) ? 1 : 0;
+    if (g_use_tile_rmsnorm) {
+        NSError* terr = nil;
+        id<MTLLibrary> tlib = [g_moe_dev newLibraryWithSource:kTenonTileRmsNormMsl options:opts error:&terr];
+        if (!tlib) {
+            fprintf(stderr, "[tenon-stream] Tile-IR RMSNorm MSL compile error: %s\n", [[terr localizedDescription] UTF8String]);
+            return 0;
+        }
+        id<MTLFunction> tfn = [tlib newFunctionWithName:@"tenon_tile_rmsnorm"];
+        if (!tfn) {
+            fprintf(stderr, "[tenon-stream] Tile-IR RMSNorm kernel `tenon_tile_rmsnorm` missing\n");
+            return 0;
+        }
+        MTLComputePipelineDescriptor* tdesc = [[MTLComputePipelineDescriptor alloc] init];
+        tdesc.computeFunction = tfn;
+        tdesc.supportIndirectCommandBuffers = YES;
+        g_pso_tile_rmsnorm = [g_moe_dev newComputePipelineStateWithDescriptor:tdesc options:0 reflection:nil error:&terr];
+        if (!g_pso_tile_rmsnorm) {
+            terr = nil;
+            g_pso_tile_rmsnorm = [g_moe_dev newComputePipelineStateWithFunction:tfn error:&terr];
+        }
+        if (!g_pso_tile_rmsnorm) {
+            fprintf(stderr, "[tenon-stream] Tile-IR RMSNorm PSO error: %s\n", [[terr localizedDescription] UTF8String]);
+            return 0;
+        }
+    }
     g_pso_rmsnorm_add       = mk(@"moe_rmsnorm_add");
     g_pso_rmsnorm_add_norm  = mk(@"moe_rmsnorm_add_norm");
     g_pso_gemv_qkv_q5_0     = mk(@"moe_gemv_qkv_q5_0");
@@ -13569,7 +13603,7 @@ static void encode_gemv(id<MTLComputeCommandEncoder> enc, const MoeWeightRef* w,
 static void encode_rmsnorm(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> x, const MoeWeightRef* w, id<MTLBuffer> out,
                            uint32_t dim, uint32_t n_groups, float eps, uint32_t shared_w) {
     struct { uint32_t dim, n_groups; float eps; uint32_t shared_w; } args = { dim, n_groups, eps, shared_w };
-    [enc setComputePipelineState:g_pso_rmsnorm];
+    [enc setComputePipelineState:moe_active_rmsnorm_pso()];
     [enc setBuffer:x offset:0 atIndex:0];
     [enc setBuffer:w->buf offset:(NSUInteger)w->offset atIndex:1];
     [enc setBuffer:out offset:0 atIndex:2];
@@ -16407,7 +16441,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
             } else {
                 for (uint32_t bi = 0; bi < B; bi++) {
                     struct { uint32_t dim, n_groups; float eps; uint32_t shared_w; } nargs = { kv_r, 1u, m->rms_eps, 0u };
-                    [enc setComputePipelineState:g_pso_rmsnorm];
+                    [enc setComputePipelineState:moe_active_rmsnorm_pso()];
                     [enc setBuffer:m->pbuf_mla_kv offset:(NSUInteger)((size_t)bi * lat_d * 4u) atIndex:0];
                     [enc setBuffer:ly->kv_a_norm.buf offset:(NSUInteger)ly->kv_a_norm.offset atIndex:1];
                     [enc setBuffer:m->pbuf_mla_kv offset:(NSUInteger)((size_t)bi * lat_d * 4u) atIndex:2];
@@ -17450,7 +17484,7 @@ int64_t tn_moe_paged_prefill(int64_t handle, int64_t slot_id, int64_t tok_ids_pt
                 if (off + B == n_toks) {
                     NSUInteger last_off = (NSUInteger)((size_t)(B - 1u) * (size_t)m->d_model * 4u);
                     struct { uint32_t dim, n_groups; float eps; uint32_t shared_w; } nargs = { (uint32_t)m->d_model, 1u, m->rms_eps, 0u };
-                    [enc setComputePipelineState:g_pso_rmsnorm];
+                    [enc setComputePipelineState:moe_active_rmsnorm_pso()];
                     [enc setBuffer:m->pbuf_x offset:last_off atIndex:0];
                     [enc setBuffer:m->out_norm.buf offset:(NSUInteger)m->out_norm.offset atIndex:1];
                     [enc setBuffer:m->buf_xn offset:0 atIndex:2];

@@ -24,6 +24,25 @@ pub record Order {
     qty   Qty
 }
 
+pub record FillResult {
+    filled_qty    Int where self >= 1 && self <= 100000
+    remaining_qty Int where self >= 0 && self <= 100000
+}
+
+// Verified partial-fill rule: fill quantity must not exceed the order's remaining quantity
+// (`fill_qty <= o.qty`), and the post-fill remaining quantity is guaranteed to equal
+// `o.qty - fill_qty` and stay non-negative.
+pub pure fn apply_partial_fill(o Order, fill_qty Qty) FillResult
+    requires fill_qty <= o.qty
+    ensures result.filled_qty == fill_qty
+    ensures result.remaining_qty == o.qty - fill_qty && result.remaining_qty >= 0
+{
+    FillResult {
+        filled_qty = fill_qty,
+        remaining_qty = o.qty - fill_qty,
+    }
+}
+
 // `@no_heap_alloc`: strictly register-only fee computation (proved overflow-free `nsw`!)
 @no_heap_alloc
 pub pure fn calc_fee_notional(px Price, qty Qty, bps FeeBps) Int {
@@ -33,7 +52,9 @@ pub pure fn calc_fee_notional(px Price, qty Qty, bps FeeBps) Int {
 
 // `@fip`: zero net heap allocation by reusing owned `Order` Perceus cell in-place!
 @fip
-pub pure fn adjust_order_qty(o Order, new_qty Qty) Order {
+pub pure fn adjust_order_qty(o Order, new_qty Qty) Order
+    ensures result.id == o.id && result.price == o.price && result.qty == new_qty
+{
     Order { id = o.id, price = o.price, qty = new_qty }
 }
 
@@ -78,9 +99,13 @@ pub fn build_and_score_book(n Int where self >= 1 && self <= 32, base_px Range[1
 }
 
 pub fn main() Int {
-    // 1. Order adjustment via `@fip` + risk check via `refine_cast`
+    // 1. Order adjustment via `@fip` + verified partial-fill rule + risk check via `refine_cast`
     let o0 = Order { id = 1, price = 42000, qty = 10 }
     let o1 = adjust_order_qty(o0, 15)
+    let partial = apply_partial_fill(o1, 6)
+    assert partial.filled_qty == 6 && partial.remaining_qty == 9
+    let full = apply_partial_fill(o1, 15)
+    assert full.filled_qty == 15 && full.remaining_qty == 0
     let fee = calc_fee_notional(o1.price, o1.qty, 10)
 
     let risk_ok = match check_price_risk(o1.price) {

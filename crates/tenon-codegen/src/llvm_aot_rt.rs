@@ -1200,7 +1200,15 @@ int main(void) {
 
 pub(crate) const TENON_AOT_MAIN_CLI_C: &str = r#"
 int main(void) {
-    return (int)tenon_fn_main();
+    int64_t res = tenon_fn_main();
+    if (getenv("TENON_PRINT_STATS") != NULL) {
+        int64_t tot_live = tenon_total_live();
+        int64_t tot_allocs = tenon_total_allocs();
+        printf("Perceus/Async stats: allocs=%lld, unique_reuse_hits=%lld, cow_clones=%lld, live_objects=%lld, async_polls=%lld, async_suspends=%lld\n",
+               (long long)tot_allocs, (long long)g_reuse, (long long)g_cow,
+               (long long)tot_live, (long long)g_polls, (long long)g_suspends);
+    }
+    return (int)res;
 }
 "#;
 

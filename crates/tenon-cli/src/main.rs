@@ -113,7 +113,46 @@ fn load_and_parse(path: &str) -> Result<tenon_syntax::Program, String> {
     load_program_with_imports(Path::new(path))
 }
 
+fn is_verification_diag_code(code: &str) -> bool {
+    code.starts_with("V10")
+        || matches!(
+            code,
+            "E0410" | "E0411" | "E0412" | "E0413" | "E0420" | "E0421" | "E0430" | "E0440" | "E0441" | "E0442" | "E0443"
+        )
+}
+
+pub(crate) fn extract_span_snippet(src: &str, span: tenon_syntax::Span) -> Option<String> {
+    if span.end <= span.start || span.end > src.len() {
+        return None;
+    }
+    if !src.is_char_boundary(span.start) || !src.is_char_boundary(span.end) {
+        return None;
+    }
+    let raw = src[span.start..span.end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    // Collapse multiline whitespace to a single readable condition line (capped at 140 chars)
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        None
+    } else if compact.len() > 140 {
+        Some(format!("{}...", &compact[..137]))
+    } else {
+        Some(compact)
+    }
+}
+
 fn format_rich_diagnostic(file: &str, prog: &tenon_syntax::Program, d: &tenon_verify::Diagnostic) -> String {
+    format_rich_diagnostic_with_src(file, prog, d, None)
+}
+
+pub(crate) fn format_rich_diagnostic_with_src(
+    file: &str,
+    prog: &tenon_syntax::Program,
+    d: &tenon_verify::Diagnostic,
+    src_override: Option<&str>,
+) -> String {
     let mut out = String::new();
     let diag_file = prog
         .source_files
@@ -124,21 +163,42 @@ fn format_rich_diagnostic(file: &str, prog: &tenon_syntax::Program, d: &tenon_ve
         "error[{}]: {}\n  --> {}:{}:{}\n",
         d.code, d.message, diag_file, d.span.line, d.span.col
     ));
+    let owned_src;
+    let src_opt: Option<&str> = if let Some(s) = src_override {
+        Some(s)
+    } else if d.span.line > 0 {
+        owned_src = fs::read_to_string(diag_file).ok();
+        owned_src.as_deref()
+    } else {
+        None
+    };
+    let mut condition_snippet: Option<String> = None;
     if d.span.line > 0 {
-        if let Ok(src) = fs::read_to_string(diag_file) {
+        if let Some(src) = src_opt {
+            if is_verification_diag_code(&d.code) {
+                condition_snippet = extract_span_snippet(src, d.span);
+            }
             if let Some(src_line) = src.lines().nth(d.span.line - 1) {
                 let lno = format!("{}", d.span.line);
                 let pad = " ".repeat(lno.len());
                 let col_off = d.span.col.saturating_sub(1);
-                let width = d.span.end.saturating_sub(d.span.start).clamp(1, 32);
+                let max_line_w = src_line.len().saturating_sub(col_off).clamp(1, 100);
+                let width = d.span.end.saturating_sub(d.span.start).clamp(1, max_line_w);
                 out.push_str(&format!("  {} |\n", pad));
                 out.push_str(&format!("  {} | {}\n", lno, src_line));
                 out.push_str(&format!("  {} | {}{}\n", pad, " ".repeat(col_off), "^".repeat(width)));
             }
         }
     }
+    if let Some(cond) = condition_snippet {
+        out.push_str(&format!("  = condition: {}\n", cond));
+    }
     for n in &d.notes {
-        out.push_str(&format!("  = note: {}\n", n));
+        if let Some(v) = n.strip_prefix("verdict: ") {
+            out.push_str(&format!("  = verdict: {}\n", v));
+        } else {
+            out.push_str(&format!("  = note: {}\n", n));
+        }
     }
     if !d.counterexample.is_empty() {
         let pairs: Vec<String> = d
@@ -2302,7 +2362,7 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
         println!("Emitted Go cgo bindings -> `{}`", p.display());
     }
     opts.apply_verified_mir(&report.mir);
-    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &report.mir);
+    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &report.mir.to_mir_hints());
     opts.apply_ssa_mir(&ssa_mir);
 
     if let Some(exp_spec) = &export_langs {
@@ -3704,7 +3764,7 @@ fn cmd_bench(args: &[String]) -> ExitCode {
     let bin = std::env::temp_dir().join(format!("tenon_bench_{}", std::process::id()));
     let mut opts = tenon_codegen::llvm_aot::BuildOptions::default();
     opts.apply_verified_mir(&report.mir);
-    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &report.mir);
+    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &report.mir.to_mir_hints());
     opts.apply_ssa_mir(&ssa_mir);
     let art = match tenon_codegen::llvm_aot::compile_with_options(&prog, &bin, &opts) {
         Ok(a) => a,

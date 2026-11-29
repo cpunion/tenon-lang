@@ -697,3 +697,35 @@ fn dsv2_v11_full_stack(x Matrix[16, 2048, Float16], w_q Matrix[2048, 2048, FP8],
     let (_, plan) = emit_metal::emit_metal_graph_and_plan(&on[0]);
     assert!(plan.contains("tp_graph=1|moe_mega_v3=1|pd_layer=1|fd_splits=16|ha_hotswap=1"));
 }
+
+#[test]
+fn tile_ir_generated_metal_rmsnorm_header_is_byte_exact() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let hdr_path = repo_root.join("std/gpu/metal/tile_rmsnorm_generated.h");
+    let expected = emit_metal::emit_tile_rmsnorm_objc_header("tenon_tile_rmsnorm", IrDType::F32, true);
+    if std::env::var("TENON_REGEN_TILE_HEADERS").ok().as_deref() == Some("1") {
+        std::fs::write(&hdr_path, &expected).expect("write generated tile_rmsnorm_generated.h");
+    }
+    let actual = std::fs::read_to_string(&hdr_path).unwrap_or_else(|e| {
+        panic!("missing `{}` ({}); run with TENON_REGEN_TILE_HEADERS=1", hdr_path.display(), e)
+    });
+    assert_eq!(
+        actual, expected,
+        "`std/gpu/metal/tile_rmsnorm_generated.h` drifted from `emit_tile_rmsnorm_objc_header` (must be zero-hand-edit)"
+    );
+
+    // Also verify static `@gpu_graph` `tg_rmsnorm` lowers cleanly to vectorized `float4` Metal MSL!
+    let src = r#"
+@gpu_graph("tensor_dataflow")
+pub fn rmsnorm_32x4096(x Matrix[32, 4096, Float32], w Matrix[1, 4096, Float32]) Matrix[32, 4096, Float32] {
+    tg_rmsnorm(x, w)
+}
+"#;
+    let prog = tenon_syntax::parse(src).expect("parse rmsnorm graph");
+    let compiled = compile_universal_graphs(&prog, GpuOptConfig::stage1());
+    assert_eq!(compiled.len(), 1);
+    let (msl, plan) = emit_metal::emit_metal_graph_and_plan(&compiled[0]);
+    assert!(msl.contains("device const float4* xv"), "expected vectorized float4 static RMSNorm MSL:\n{}", msl);
+    assert!(msl.contains("simd_sum("), "expected SIMD reduction in static RMSNorm MSL:\n{}", msl);
+    assert!(plan.contains("DISPATCH|") && plan.contains("tg=32,1,1|th=128,1,1"), "unexpected plan:\n{}", plan);
+}

@@ -61,6 +61,20 @@ pub struct VerifiedMir {
     pub fn_summaries: BTreeMap<String, MirFnSummary>,
 }
 
+impl VerifiedMir {
+    /// Projects verifier proof annotations into a `tenon_mir::MirProofHints` side-table,
+    /// keeping `tenon-mir` decoupled from `tenon-verify`.
+    pub fn to_mir_hints(&self) -> tenon_mir::MirProofHints {
+        tenon_mir::MirProofHints {
+            proved_safe_indices: self.proved_safe_indices.clone(),
+            proved_no_overflow: self.proved_no_overflow.clone(),
+            stack_promotable_vars: self.stack_promotable_vars.clone(),
+            arena_verified_fns: self.arena_verified_fns.clone(),
+            fip_verified_fns: self.fip_verified_fns.clone(),
+        }
+    }
+}
+
 /// Returns the inclusive mathematical `[min, max]` range for a scalar integer type.
 pub fn scalar_int_bounds(sk: Option<ScalarKind>) -> (i128, i128) {
     match sk {

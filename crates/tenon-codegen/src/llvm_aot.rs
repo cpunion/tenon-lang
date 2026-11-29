@@ -6202,6 +6202,9 @@ impl<'a> LlvmFnGen<'a> {
     ) -> Result<String, String> {
         let mut ctemps = Vec::new();
         let c = self.lower_expr_borrowed(cond, &mut ctemps)?;
+        if self.terminated {
+            return Ok(c);
+        }
         self.flush_temps(&ctemps);
 
         let cmp = self.fresh_tmp();
@@ -6934,6 +6937,9 @@ impl<'a> LlvmFnGen<'a> {
                 ));
                 let mut ltemps = Vec::new();
                 let l = self.lower_expr_borrowed(left, &mut ltemps)?;
+                if self.terminated {
+                    return Ok(l);
+                }
                 self.flush_temps(&ltemps);
                 let lb = self.fresh_tmp();
                 let rhs_l = self.fresh_lbl("and_rhs");
@@ -6944,13 +6950,17 @@ impl<'a> LlvmFnGen<'a> {
                 ));
                 let mut rtemps = Vec::new();
                 let r = self.lower_expr_borrowed(right, &mut rtemps)?;
-                self.flush_temps(&rtemps);
-                let rb = self.fresh_tmp();
-                let rz = self.fresh_tmp();
-                self.code.push_str(&format!(
-                    "  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n  store i64 {}, ptr {}\n  br label %{}\n{}:\n",
-                    rb, r, rz, rb, rz, slot, end_l, end_l
-                ));
+                if !self.terminated {
+                    self.flush_temps(&rtemps);
+                    let rb = self.fresh_tmp();
+                    let rz = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n  store i64 {}, ptr {}\n  br label %{}\n",
+                        rb, r, rz, rb, rz, slot, end_l
+                    ));
+                }
+                self.terminated = false;
+                self.code.push_str(&format!("{}:\n", end_l));
                 let out = self.fresh_tmp();
                 self.code
                     .push_str(&format!("  {} = load i64, ptr {}\n", out, slot));
@@ -6969,6 +6979,9 @@ impl<'a> LlvmFnGen<'a> {
                 ));
                 let mut ltemps = Vec::new();
                 let l = self.lower_expr_borrowed(left, &mut ltemps)?;
+                if self.terminated {
+                    return Ok(l);
+                }
                 self.flush_temps(&ltemps);
                 let lb = self.fresh_tmp();
                 let rhs_l = self.fresh_lbl("or_rhs");
@@ -6979,13 +6992,17 @@ impl<'a> LlvmFnGen<'a> {
                 ));
                 let mut rtemps = Vec::new();
                 let r = self.lower_expr_borrowed(right, &mut rtemps)?;
-                self.flush_temps(&rtemps);
-                let rb = self.fresh_tmp();
-                let rz = self.fresh_tmp();
-                self.code.push_str(&format!(
-                    "  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n  store i64 {}, ptr {}\n  br label %{}\n{}:\n",
-                    rb, r, rz, rb, rz, slot, end_l, end_l
-                ));
+                if !self.terminated {
+                    self.flush_temps(&rtemps);
+                    let rb = self.fresh_tmp();
+                    let rz = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n  store i64 {}, ptr {}\n  br label %{}\n",
+                        rb, r, rz, rb, rz, slot, end_l
+                    ));
+                }
+                self.terminated = false;
+                self.code.push_str(&format!("{}:\n", end_l));
                 let out = self.fresh_tmp();
                 self.code
                     .push_str(&format!("  {} = load i64, ptr {}\n", out, slot));

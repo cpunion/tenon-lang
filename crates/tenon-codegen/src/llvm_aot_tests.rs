@@ -727,7 +727,7 @@ pub fn main() Int {
     .unwrap();
     let rep = tenon_verify::check_program(&prog);
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
-    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir);
+    let ssa_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
     let mir_txt = tenon_mir::format_mir(&ssa_mir);
     assert!(mir_txt.contains("move.local $b"), "expected move.local $b in MIR:\n{}", mir_txt);
 
@@ -1145,5 +1145,262 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
         .expect("spawn test thread");
     handle.join().expect("cross_gpu_link_bundle test panicked");
 }
+
+#[test]
+fn mir_cranelift_llvm_control_flow_consistency_if_short_circuit_and_early_return() {
+    let handle = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            mir_cranelift_llvm_control_flow_consistency_impl();
+        })
+        .expect("spawn control-flow differential test thread");
+    handle.join().expect("control-flow differential test panicked");
+}
+
+fn mir_cranelift_llvm_control_flow_consistency_impl() {
+    let src = r#"
+pub fn basic_if(flag Int, x Int) Int {
+    if flag != 0 { x + 10 } else { x - 20 }
+}
+
+pub fn nested_if(a Int, b Int) Int {
+    if a > 0 {
+        if b > 0 { a + b + 100 } else { a - b + 200 }
+    } else {
+        if b > 0 { b - a + 300 } else { -a - b + 400 }
+    }
+}
+
+pub fn early_ret_then(flag Int, x Int) Int {
+    let v = if flag != 0 { return 100 } else { x + 1 }
+    v + 5
+}
+
+pub fn early_ret_else(flag Int, x Int) Int {
+    let v = if flag != 0 { x + 2 } else { return -100 }
+    v * 3
+}
+
+pub fn early_ret_both(flag Int, x Int) Int {
+    let _ = if flag != 0 { return x + 10 } else { return x - 10 }
+    999
+}
+
+pub fn early_ret_in_cond(a Int, b Int) Int {
+    if {
+        if a > 0 { return 77 }
+        b > 0
+    } { 10 } else { 20 }
+}
+
+pub fn and_short_circuit_side_effect(a Int, b Int) Int {
+    var side = 0
+    let ok = (a > 0) && {
+        side = 1
+        b > 0
+    }
+    if ok { 10 + side } else { side }
+}
+
+pub fn or_short_circuit_side_effect(a Int, b Int) Int {
+    var side = 0
+    let ok = (a > 0) || {
+        side = 1
+        b > 0
+    }
+    if ok { 10 + side } else { side }
+}
+
+pub fn and_rhs_early_return(a Int, b Int) Int {
+    let ok = (a > 0) && {
+        if b < 0 { return -55 }
+        b > 5
+    }
+    if ok { 1 } else { 0 }
+}
+
+pub fn or_rhs_early_return(a Int, b Int) Int {
+    let ok = (a > 0) || {
+        if b < 0 { return -66 }
+        b > 5
+    }
+    if ok { 1 } else { 0 }
+}
+
+pub fn let_early_return_and_shadow(a Int, b Int) Int {
+    let x = if a > 0 { return a * 2 } else { b + 1 }
+    let x = x + 10
+    x
+}
+
+pub fn if_var_mutation_and_merge(a Int, b Int) Int {
+    var acc = 5
+    let v = if a > 0 {
+        acc += 10
+        if b > 0 { return acc + 1 }
+        acc
+    } else {
+        acc -= 2
+        acc * 2
+    }
+    v + acc
+}
+
+pub fn main() Int {
+    let xs = [-2, 0, 1, 7]
+    let ys = [-3, 0, 2, 8]
+    var i = 0
+    var checksum = 0
+    while i < 4 {
+        var j = 0
+        while j < 4 {
+            let a = xs[i]
+            let b = ys[j]
+            let r0 = basic_if(a, b)
+            let r1 = nested_if(a, b)
+            let r2 = early_ret_then(a, b)
+            let r3 = early_ret_else(a, b)
+            let r4 = early_ret_both(a, b)
+            let r5 = early_ret_in_cond(a, b)
+            let r6 = and_short_circuit_side_effect(a, b)
+            let r7 = or_short_circuit_side_effect(a, b)
+            let r8 = and_rhs_early_return(a, b)
+            let r9 = or_rhs_early_return(a, b)
+            let r10 = let_early_return_and_shadow(a, b)
+            let r11 = if_var_mutation_and_merge(a, b)
+            let _ = print_int(a)
+            let _ = print_int(b)
+            let _ = print_int(r0)
+            let _ = print_int(r1)
+            let _ = print_int(r2)
+            let _ = print_int(r3)
+            let _ = print_int(r4)
+            let _ = print_int(r5)
+            let _ = print_int(r6)
+            let _ = print_int(r7)
+            let _ = print_int(r8)
+            let _ = print_int(r9)
+            let _ = print_int(r10)
+            let _ = print_int(r11)
+            checksum += r0 + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9 + r10 + r11
+            j += 1
+        }
+        i += 1
+    }
+    checksum
+}
+"#;
+    let prog = parse(src).expect("parse control-flow differential suite");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Lower to base MIR (unoptimized + optimized) and verify IR invariants statically
+    let base_mir = tenon_mir::lower_program_to_mir(&prog);
+    tenon_mir::verify_mir_program(&base_mir).expect("base MIR must pass static IR verifier");
+    let opt_mir = tenon_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
+    tenon_mir::verify_mir_program(&opt_mir).expect("optimized MIR must pass static IR verifier");
+
+    // 2. Compile with Cranelift JIT
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+
+    // 3. Compile & run with LLVM AOT (-O2)
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_cf_diff_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    opts.apply_ssa_mir(&opt_mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.contains("live_objects=0"),
+        "LLVM AOT run failed:\nstdout={}\nstderr={}",
+        stdout,
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let fns = [
+        "basic_if",
+        "nested_if",
+        "early_ret_then",
+        "early_ret_else",
+        "early_ret_both",
+        "early_ret_in_cond",
+        "and_short_circuit_side_effect",
+        "or_short_circuit_side_effect",
+        "and_rhs_early_return",
+        "or_rhs_early_return",
+        "let_early_return_and_shadow",
+        "if_var_mutation_and_merge",
+    ];
+
+    let mut llvm_rows: std::collections::BTreeMap<(i64, i64), Vec<i64>> = std::collections::BTreeMap::new();
+    let parsed_ints: Vec<i64> = stdout
+        .lines()
+        .filter_map(|line| line.trim().parse::<i64>().ok())
+        .collect();
+    let stride = 2 + fns.len();
+    assert_eq!(
+        parsed_ints.len(),
+        16 * stride,
+        "expected {} printed ints from LLVM AOT, got {}:\n{}",
+        16 * stride,
+        parsed_ints.len(),
+        stdout
+    );
+    for chunk in parsed_ints.chunks_exact(stride) {
+        llvm_rows.insert((chunk[0], chunk[1]), chunk[2..].to_vec());
+    }
+    assert_eq!(llvm_rows.len(), 16, "expected 16 (a,b) rows from LLVM AOT");
+
+    let mut checked_cases = 0usize;
+    for &a in &[-2i64, 0, 1, 7] {
+        for &b in &[-3i64, 0, 2, 8] {
+            let llvm_vals = llvm_rows.get(&(a, b)).expect("missing LLVM row");
+            for (idx, &fname) in fns.iter().enumerate() {
+                let mir_base = tenon_mir::eval_mir_fn(
+                    &base_mir,
+                    fname,
+                    &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+                )
+                .unwrap_or_else(|e| panic!("base MIR eval failed for {}({}, {}): {}", fname, a, b, e))
+                .as_i64()
+                .unwrap();
+                let mir_opt = tenon_mir::eval_mir_fn(
+                    &opt_mir,
+                    fname,
+                    &[tenon_mir::MirValue::Int(a), tenon_mir::MirValue::Int(b)],
+                )
+                .unwrap_or_else(|e| panic!("opt MIR eval failed for {}({}, {}): {}", fname, a, b, e))
+                .as_i64()
+                .unwrap();
+                let jit_val = jit
+                    .call_2(fname, a, b)
+                    .unwrap_or_else(|e| panic!("JIT failed for {}({}, {}): {}", fname, a, b, e));
+                let llvm_val = llvm_vals[idx];
+                assert_eq!(
+                    mir_base, mir_opt,
+                    "base MIR vs opt MIR mismatch for {}({}, {})",
+                    fname, a, b
+                );
+                assert_eq!(
+                    mir_base, jit_val,
+                    "MIR vs Cranelift JIT mismatch for {}({}, {})",
+                    fname, a, b
+                );
+                assert_eq!(
+                    jit_val, llvm_val,
+                    "Cranelift JIT vs LLVM AOT mismatch for {}({}, {})",
+                    fname, a, b
+                );
+                checked_cases += 1;
+            }
+        }
+    }
+    assert_eq!(checked_cases, 192);
+}
+
 
 

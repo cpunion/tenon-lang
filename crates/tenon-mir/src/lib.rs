@@ -1,18 +1,30 @@
-//! Unified Typed SSA/CFG Middle-End IR (`tenon-mir`) shared across Cranelift JIT,
-//! LLVM 22 AOT, and LLVM Wasm32 backends.
+//! Unified Typed SSA/CFG Middle-End IR (`tenon-mir`) shared across `tenon-verify`,
+//! Cranelift JIT, LLVM AOT, and Wasm32 backends.
+//!
+//! Architecture & Dependency Direction:
+//!   `tenon-syntax` -> `tenon-mir` -> `tenon-verify` -> `tenon-codegen` -> `tenon-cli`
 //!
 //! Responsibilities:
-//! 1. Lowers verified Tenon AST + `VerifiedMir` facts into explicit SSA basic blocks.
-//! 2. Preserves proof-driven optimization flags (`proved_no_overflow`, `proved_in_bounds`,
-//!    `stack_promoted`, `@arena`, `@fip`, `@checkfree`).
-//! 3. Runs sound backward liveness analysis (`run_last_use_move_pass`) to identify Last-Use Move
-//!    sites where owned Perceus RC handles can be moved with zero `rc_inc` / `rc_dec` overhead.
-//! 4. Pretty-prints inspectable SSA CFG IR (`--emit-mir <file.mir>`).
+//! 1. Lowers Tenon AST into MLIR-style Typed SSA CFG basic blocks with explicit block arguments
+//!    (`BasicBlock.params` + edge args on `Jump`/`Branch`) and explicit local variable slots.
+//! 2. Accurately represents `if/else` value merges, short-circuit `&&`/`||`/`=>` (including RHS
+//!    side effects and early `return`), and early `return` inside `let` / blocks / branches.
+//! 3. Provides a strict static IR Verifier (`verify_mir_program`) enforcing SSA dominance,
+//!    edge argument arity & `MirType` matching, and valid terminators.
+//! 4. Provides an independent MIR Reference Evaluator (`eval_mir_fn`) for differential testing
+//!    against Cranelift JIT and LLVM AOT.
+//! 5. Applies optional side-table proof annotations (`MirProofHints`) and runs liveness
+//!    (`run_last_use_move_pass`), constant folding, DCE, and FBIP drop-reuse pairing.
+
+pub mod eval;
+pub mod verify;
+
+pub use eval::{MirValue, eval_mir_fn};
+pub use verify::{MirVerifyError, verify_mir_fn, verify_mir_program};
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tenon_syntax::*;
-use tenon_verify::VerifiedMir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct MirVal(pub u32);
@@ -20,27 +32,113 @@ pub struct MirVal(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BlockId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum MirType {
+    Int,
+    Bool,
+    Float,
+    Text,
+    Unit,
+    Any,
+}
+
+impl MirType {
+    pub fn compatible_with(self, other: MirType) -> bool {
+        self == other || self == MirType::Any || other == MirType::Any
+    }
+
+    pub fn unify(self, other: MirType) -> MirType {
+        if self == other {
+            self
+        } else if self == MirType::Any {
+            other
+        } else if other == MirType::Any {
+            self
+        } else {
+            MirType::Any
+        }
+    }
+
+    pub fn display_str(self) -> &'static str {
+        match self {
+            MirType::Int => "Int",
+            MirType::Bool => "Bool",
+            MirType::Float => "Float",
+            MirType::Text => "Text",
+            MirType::Unit => "Unit",
+            MirType::Any => "Any",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockParam {
+    pub val: MirVal,
+    pub ty: MirType,
+}
+
+/// Side-table proof annotations optionally supplied by `tenon-verify` after base MIR lowering.
+/// Keeps `tenon-mir` completely independent of `tenon-verify`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MirProofHints {
+    pub proved_safe_indices: BTreeSet<usize>,
+    pub proved_no_overflow: BTreeSet<usize>,
+    pub stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
+    pub arena_verified_fns: BTreeSet<String>,
+    pub fip_verified_fns: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MirInst {
     ConstInt { dst: MirVal, val: i64 },
     ConstFloat { dst: MirVal, val: f64 },
     ConstBool { dst: MirVal, val: bool },
     ConstText { dst: MirVal, val: String },
-    LoadLocal { dst: MirVal, name: String, is_last_use_move: bool, span_start: usize },
+    ConstUnit { dst: MirVal },
+    LoadLocal {
+        dst: MirVal,
+        name: String,
+        ty: MirType,
+        is_last_use_move: bool,
+        span_start: usize,
+    },
     StoreLocal { name: String, val: MirVal },
-    BinOp { dst: MirVal, op: String, lhs: MirVal, rhs: MirVal, proved_no_overflow: bool },
+    UnaryOp { dst: MirVal, op: String, operand: MirVal, ty: MirType },
+    BinOp {
+        dst: MirVal,
+        op: String,
+        lhs: MirVal,
+        rhs: MirVal,
+        ty: MirType,
+        proved_no_overflow: bool,
+    },
     LoadIndex { dst: MirVal, target: MirVal, index: MirVal, proved_in_bounds: bool },
     StoreIndex { target: String, index: MirVal, val: MirVal, proved_in_bounds: bool },
-    AllocRecord { dst: MirVal, record: String, fields: Vec<(String, MirVal)>, stack_promoted: bool, reuse_from: Option<String> },
+    AllocRecord {
+        dst: MirVal,
+        record: String,
+        fields: Vec<(String, MirVal)>,
+        stack_promoted: bool,
+        reuse_from: Option<String>,
+    },
     FieldLoad { dst: MirVal, target: MirVal, field: String },
-    Call { dst: MirVal, callee: String, args: Vec<MirVal> },
+    Call { dst: MirVal, callee: String, args: Vec<MirVal>, ty: MirType },
     RcMove { var: String, span_start: usize },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum MirTerminator {
-    Jump(BlockId),
-    Branch { cond: MirVal, then_bb: BlockId, else_bb: BlockId },
+    Jump {
+        target: BlockId,
+        args: Vec<MirVal>,
+    },
+    Branch {
+        cond: MirVal,
+        then_bb: BlockId,
+        then_args: Vec<MirVal>,
+        else_bb: BlockId,
+        else_args: Vec<MirVal>,
+    },
     Return(Option<MirVal>),
     Unreachable,
 }
@@ -49,6 +147,7 @@ pub enum MirTerminator {
 pub struct BasicBlock {
     pub id: BlockId,
     pub label: String,
+    pub params: Vec<BlockParam>,
     pub insts: Vec<MirInst>,
     pub term: MirTerminator,
 }
@@ -57,12 +156,16 @@ pub struct BasicBlock {
 pub struct MirFunction {
     pub name: String,
     pub params: Vec<(String, String)>,
+    pub param_types: Vec<MirType>,
     pub ret_ty: String,
+    pub ret_mir_ty: MirType,
     pub is_arena: bool,
     pub is_fip: bool,
     pub is_no_heap_alloc: bool,
     pub is_checkfree: bool,
     pub blocks: Vec<BasicBlock>,
+    pub val_types: BTreeMap<MirVal, MirType>,
+    pub local_types: BTreeMap<String, MirType>,
     /// Span start offsets of identifier reads proved to be Last-Use Moves (zero `rc_inc`/`rc_dec`).
     pub last_use_move_spans: BTreeSet<usize>,
     pub stack_promoted_locals: BTreeSet<String>,
@@ -77,22 +180,61 @@ pub struct MirProgram {
     pub functions: Vec<MirFunction>,
 }
 
+fn resolve_mir_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> MirType {
+    let mut cur = ty;
+    for _ in 0..16 {
+        match cur {
+            TypeExpr::Named { name, .. } => match name.as_str() {
+                "Int" | "Int8" | "Int16" | "Int32" | "Int64" | "ISize" | "UInt8" | "UInt16"
+                | "UInt32" | "UInt64" | "USize" | "Byte" | "CInt" | "CUInt" | "CSize" => {
+                    return MirType::Int;
+                }
+                "Bool" => return MirType::Bool,
+                "Float" | "Float16" | "BFloat16" | "Float32" | "Float64" => return MirType::Float,
+                "Text" | "String" => return MirType::Text,
+                "Unit" => return MirType::Unit,
+                other => {
+                    if let Some(base) = aliases.get(other) {
+                        cur = base;
+                    } else {
+                        return MirType::Any;
+                    }
+                }
+            },
+            _ => return MirType::Any,
+        }
+    }
+    MirType::Any
+}
+
 struct FnLowerer<'a> {
-    verified: &'a VerifiedMir,
+    hints: &'a MirProofHints,
+    aliases: &'a BTreeMap<String, TypeExpr>,
+    fn_ret_types: &'a BTreeMap<String, MirType>,
     next_val: u32,
+    next_slot_id: u32,
     blocks: Vec<BasicBlock>,
     cur_bb: usize,
+    cur_terminated: bool,
+    val_types: BTreeMap<MirVal, MirType>,
+    local_types: BTreeMap<String, MirType>,
+    var_map: BTreeMap<String, String>,
+    used_slots: BTreeSet<String>,
     stack_promoted: BTreeSet<String>,
-    /// Variables conservatively excluded from Last-Use Move (e.g. used in `defer`, captured by
-    /// closure, mutated by `mutate`, or present in a function with `?` early-error propagation).
+    /// Variables conservatively excluded from Last-Use Move.
     non_movable: BTreeSet<String>,
     has_try_or_closure_or_loop_break: bool,
     seen_spans: BTreeMap<usize, usize>,
 }
 
 impl<'a> FnLowerer<'a> {
-    fn new(fn_name: &str, verified: &'a VerifiedMir) -> Self {
-        let stack_promoted = verified
+    fn new(
+        fn_name: &str,
+        hints: &'a MirProofHints,
+        aliases: &'a BTreeMap<String, TypeExpr>,
+        fn_ret_types: &'a BTreeMap<String, MirType>,
+    ) -> Self {
+        let stack_promoted = hints
             .stack_promotable_vars
             .get(fn_name)
             .cloned()
@@ -100,14 +242,23 @@ impl<'a> FnLowerer<'a> {
         let entry = BasicBlock {
             id: BlockId(0),
             label: "entry".into(),
+            params: Vec::new(),
             insts: Vec::new(),
             term: MirTerminator::Unreachable,
         };
         Self {
-            verified,
+            hints,
+            aliases,
+            fn_ret_types,
             next_val: 0,
+            next_slot_id: 0,
             blocks: vec![entry],
             cur_bb: 0,
+            cur_terminated: false,
+            val_types: BTreeMap::new(),
+            local_types: BTreeMap::new(),
+            var_map: BTreeMap::new(),
+            used_slots: BTreeSet::new(),
             stack_promoted,
             non_movable: BTreeSet::new(),
             has_try_or_closure_or_loop_break: false,
@@ -115,10 +266,15 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn fresh_val(&mut self) -> MirVal {
+    fn fresh_val(&mut self, ty: MirType) -> MirVal {
         let v = MirVal(self.next_val);
         self.next_val += 1;
+        self.val_types.insert(v, ty);
         v
+    }
+
+    fn val_ty(&self, v: MirVal) -> MirType {
+        self.val_types.get(&v).copied().unwrap_or(MirType::Any)
     }
 
     fn new_block(&mut self, label: impl Into<String>) -> BlockId {
@@ -126,73 +282,186 @@ impl<'a> FnLowerer<'a> {
         self.blocks.push(BasicBlock {
             id,
             label: label.into(),
+            params: Vec::new(),
             insts: Vec::new(),
             term: MirTerminator::Unreachable,
         });
         id
     }
 
+    fn add_block_param(&mut self, bb: BlockId, ty: MirType) -> MirVal {
+        let v = self.fresh_val(ty);
+        self.blocks[bb.0 as usize].params.push(BlockParam { val: v, ty });
+        v
+    }
+
+    fn switch_to(&mut self, bb: BlockId) {
+        self.cur_bb = bb.0 as usize;
+        self.cur_terminated = !matches!(self.blocks[self.cur_bb].term, MirTerminator::Unreachable);
+    }
+
     fn emit(&mut self, inst: MirInst) {
-        self.blocks[self.cur_bb].insts.push(inst);
+        if !self.cur_terminated {
+            self.blocks[self.cur_bb].insts.push(inst);
+        }
     }
 
     fn set_term(&mut self, term: MirTerminator) {
-        self.blocks[self.cur_bb].term = term;
+        if !self.cur_terminated {
+            self.blocks[self.cur_bb].term = term;
+            self.cur_terminated = true;
+        }
+    }
+
+    fn alloc_local_slot(&mut self, orig: &str, ty: MirType) -> String {
+        let slot = if self.used_slots.insert(orig.to_string()) {
+            orig.to_string()
+        } else {
+            loop {
+                let cand = format!("{}${}", orig, self.next_slot_id);
+                self.next_slot_id += 1;
+                if self.used_slots.insert(cand.clone()) {
+                    break cand;
+                }
+            }
+        };
+        self.var_map.insert(orig.to_string(), slot.clone());
+        self.local_types.insert(slot.clone(), ty);
+        slot
+    }
+
+    fn resolve_slot(&self, name: &str) -> String {
+        self.var_map
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
     }
 
     fn record_load(&mut self, name: &str, span_start: usize) -> MirVal {
-        let d = self.fresh_val();
+        let slot = self.resolve_slot(name);
+        let ty = self.local_types.get(&slot).copied().unwrap_or(MirType::Any);
+        let d = self.fresh_val(ty);
         if span_start > 0 {
             *self.seen_spans.entry(span_start).or_insert(0) += 1;
         }
         self.emit(MirInst::LoadLocal {
             dst: d,
-            name: name.to_string(),
+            name: slot,
+            ty,
             is_last_use_move: false,
             span_start,
         });
         d
     }
 
+    fn emit_unit(&mut self) -> MirVal {
+        let d = self.fresh_val(MirType::Unit);
+        self.emit(MirInst::ConstUnit { dst: d });
+        d
+    }
+
     fn lower_block(&mut self, blk: &Block) -> Option<MirVal> {
+        let saved_vars = self.var_map.clone();
         for stmt in &blk.stmts {
+            if self.cur_terminated {
+                break;
+            }
             match stmt {
-                Stmt::Let { name, value, .. } => {
-                    let v = self.lower_expr(value, Some(name.as_str()));
-                    self.emit(MirInst::StoreLocal { name: name.clone(), val: v });
+                Stmt::Let { name, ty, value, .. } => {
+                    let Some(v) = self.lower_expr(value, Some(name.as_str())) else {
+                        // Early `return` inside `let` RHS terminated control flow!
+                        break;
+                    };
+                    if name != "_" {
+                        let mty = ty
+                            .as_ref()
+                            .map(|t| resolve_mir_type(t, self.aliases))
+                            .filter(|&t| t != MirType::Any)
+                            .unwrap_or_else(|| self.val_ty(v));
+                        let slot = self.alloc_local_slot(name, mty);
+                        self.emit(MirInst::StoreLocal { name: slot, val: v });
+                    }
                 }
                 Stmt::LetTuple { names, value, .. } => {
-                    let v = self.lower_expr(value, None);
+                    let Some(v) = self.lower_expr(value, None) else {
+                        break;
+                    };
                     for n in names {
-                        self.emit(MirInst::StoreLocal { name: n.clone(), val: v });
+                        if n != "_" {
+                            let slot = self.alloc_local_slot(n, MirType::Any);
+                            self.emit(MirInst::StoreLocal { name: slot, val: v });
+                        }
                     }
                 }
-                Stmt::Assign { target, op, value, .. } => {
-                    // For compound assignments (`x += e`), `target` is also read before write.
-                    if *op != AssignOp::Set {
-                        let _ = self.lower_expr(target, None);
-                    }
-                    let v = self.lower_expr(value, None);
+                Stmt::Assign { target, op, value, span } => {
                     match &target.kind {
                         ExprKind::Ident(n) => {
-                            self.emit(MirInst::StoreLocal { name: n.clone(), val: v });
+                            let slot = self.resolve_slot(n);
+                            let cur_val = if *op != AssignOp::Set {
+                                Some(self.record_load(n, target.span.start))
+                            } else {
+                                None
+                            };
+                            let Some(rhs) = self.lower_expr(value, None) else {
+                                break;
+                            };
+                            let store_val = if let Some(lhs) = cur_val {
+                                let bop = assign_op_name(*op);
+                                let ty = self.val_ty(lhs).unify(self.val_ty(rhs));
+                                let d = self.fresh_val(ty);
+                                let nsw = self.hints.proved_no_overflow.contains(&span.start);
+                                self.emit(MirInst::BinOp {
+                                    dst: d,
+                                    op: bop.to_string(),
+                                    lhs,
+                                    rhs,
+                                    ty,
+                                    proved_no_overflow: nsw,
+                                });
+                                d
+                            } else {
+                                rhs
+                            };
+                            self.emit(MirInst::StoreLocal { name: slot, val: store_val });
                         }
                         ExprKind::Field { target: obj, .. } => {
-                            let _ = self.lower_expr(obj, None);
+                            if *op != AssignOp::Set {
+                                if self.lower_expr(target, None).is_none() {
+                                    break;
+                                }
+                            }
+                            if self.lower_expr(value, None).is_none() {
+                                break;
+                            }
+                            if self.lower_expr(obj, None).is_none() {
+                                break;
+                            }
                             if let ExprKind::Ident(n) = &obj.kind {
-                                self.non_movable.insert(n.clone());
+                                self.non_movable.insert(self.resolve_slot(n));
                             }
                         }
                         ExprKind::Index { target: arr, index } => {
-                            let idx = self.lower_expr(index, None);
+                            if *op != AssignOp::Set {
+                                if self.lower_expr(target, None).is_none() {
+                                    break;
+                                }
+                            }
+                            let Some(v) = self.lower_expr(value, None) else {
+                                break;
+                            };
+                            let Some(idx) = self.lower_expr(index, None) else {
+                                break;
+                            };
                             let aname = match &arr.kind {
-                                ExprKind::Ident(s) => s.clone(),
+                                ExprKind::Ident(s) => self.resolve_slot(s),
                                 _ => {
-                                    let _ = self.lower_expr(arr, None);
+                                    if self.lower_expr(arr, None).is_none() {
+                                        break;
+                                    }
                                     "<expr>".into()
                                 }
                             };
-                            let safe = self.verified.proved_safe_indices.contains(&target.span.start);
+                            let safe = self.hints.proved_safe_indices.contains(&target.span.start);
                             self.emit(MirInst::StoreIndex {
                                 target: aname,
                                 index: idx,
@@ -201,68 +470,104 @@ impl<'a> FnLowerer<'a> {
                             });
                         }
                         _ => {
-                            let _ = self.lower_expr(target, None);
+                            let _ = self.lower_expr(value, None);
+                            if !self.cur_terminated {
+                                let _ = self.lower_expr(target, None);
+                            }
                         }
                     }
                 }
                 Stmt::Return { value, .. } => {
-                    let rv = value.as_ref().map(|e| self.lower_expr(e, None));
+                    let rv = match value {
+                        Some(e) => match self.lower_expr(e, None) {
+                            Some(v) => Some(v),
+                            None => {
+                                // `e` itself already executed an inner `return`!
+                                break;
+                            }
+                        },
+                        None => None,
+                    };
                     self.set_term(MirTerminator::Return(rv));
-                    let dead = self.new_block("after_ret");
-                    self.cur_bb = dead.0 as usize;
+                    break;
                 }
                 Stmt::Expr { expr, .. } | Stmt::Assert { cond: expr, .. } => {
-                    let _ = self.lower_expr(expr, None);
+                    if self.lower_expr(expr, None).is_none() {
+                        break;
+                    }
                 }
                 Stmt::While { cond, body, .. } => {
                     let hdr = self.new_block("while_hdr");
                     let bdy = self.new_block("while_body");
                     let exit = self.new_block("while_exit");
-                    self.set_term(MirTerminator::Jump(hdr));
-                    self.cur_bb = hdr.0 as usize;
-                    let cv = self.lower_expr(cond, None);
-                    self.set_term(MirTerminator::Branch { cond: cv, then_bb: bdy, else_bb: exit });
-                    self.cur_bb = bdy.0 as usize;
-                    let _ = self.lower_block(body);
-                    if matches!(self.blocks[self.cur_bb].term, MirTerminator::Unreachable) {
-                        self.set_term(MirTerminator::Jump(hdr));
+                    self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
+                    self.switch_to(hdr);
+                    if let Some(cv) = self.lower_expr(cond, None) {
+                        self.set_term(MirTerminator::Branch {
+                            cond: cv,
+                            then_bb: bdy,
+                            then_args: Vec::new(),
+                            else_bb: exit,
+                            else_args: Vec::new(),
+                        });
                     }
-                    self.cur_bb = exit.0 as usize;
+                    self.switch_to(bdy);
+                    let _ = self.lower_block(body);
+                    if !self.cur_terminated {
+                        self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
+                    }
+                    self.switch_to(exit);
                 }
                 Stmt::For { binding, iter, body, .. } => {
-                    let _iv = self.lower_expr(iter, None);
+                    if self.lower_expr(iter, None).is_none() {
+                        break;
+                    }
                     let hdr = self.new_block("for_hdr");
                     let bdy = self.new_block("for_body");
                     let exit = self.new_block("for_exit");
-                    self.set_term(MirTerminator::Jump(hdr));
-                    self.cur_bb = hdr.0 as usize;
-                    let cond = self.fresh_val();
+                    self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
+                    self.switch_to(hdr);
+                    let cond = self.fresh_val(MirType::Bool);
                     self.emit(MirInst::ConstBool { dst: cond, val: true });
-                    self.set_term(MirTerminator::Branch { cond, then_bb: bdy, else_bb: exit });
-                    self.cur_bb = bdy.0 as usize;
-                    let item_v = self.fresh_val();
+                    self.set_term(MirTerminator::Branch {
+                        cond,
+                        then_bb: bdy,
+                        then_args: Vec::new(),
+                        else_bb: exit,
+                        else_args: Vec::new(),
+                    });
+                    self.switch_to(bdy);
+                    let for_saved = self.var_map.clone();
+                    let item_v = self.fresh_val(MirType::Int);
                     self.emit(MirInst::ConstInt { dst: item_v, val: 0 });
                     match binding {
                         ForBinding::Ident(var) => {
-                            self.emit(MirInst::StoreLocal { name: var.clone(), val: item_v });
+                            if var != "_" {
+                                let slot = self.alloc_local_slot(var, MirType::Int);
+                                self.emit(MirInst::StoreLocal { name: slot, val: item_v });
+                            }
                         }
                         ForBinding::Tuple(vars) => {
                             for v in vars {
-                                self.emit(MirInst::StoreLocal { name: v.clone(), val: item_v });
+                                if v != "_" {
+                                    let slot = self.alloc_local_slot(v, MirType::Any);
+                                    self.emit(MirInst::StoreLocal { name: slot, val: item_v });
+                                }
                             }
                         }
                     }
                     let _ = self.lower_block(body);
-                    if matches!(self.blocks[self.cur_bb].term, MirTerminator::Unreachable) {
-                        self.set_term(MirTerminator::Jump(hdr));
+                    self.var_map = for_saved;
+                    if !self.cur_terminated {
+                        self.set_term(MirTerminator::Jump { target: hdr, args: Vec::new() });
                     }
-                    self.cur_bb = exit.0 as usize;
+                    self.switch_to(exit);
                 }
                 Stmt::Break { .. } | Stmt::Continue { .. } => {
                     self.has_try_or_closure_or_loop_break = true;
                 }
                 Stmt::Mutate { target, body, .. } => {
-                    self.non_movable.insert(target.clone());
+                    self.non_movable.insert(self.resolve_slot(target));
                     let _ = self.record_load(target, 0);
                     let _ = self.lower_block(body);
                 }
@@ -273,77 +578,181 @@ impl<'a> FnLowerer<'a> {
                 Stmt::Ghost { .. } => {}
             }
         }
-        blk.tail.as_ref().map(|t| self.lower_expr(t, None))
+        let res = if self.cur_terminated {
+            None
+        } else {
+            match &blk.tail {
+                Some(t) => self.lower_expr(t, None),
+                None => Some(self.emit_unit()),
+            }
+        };
+        self.var_map = saved_vars;
+        res
     }
 
-    fn lower_expr(&mut self, expr: &Expr, bind_name: Option<&str>) -> MirVal {
+    /// Lowers an expression to `Some(MirVal)` if normal control flow continues,
+    /// or `None` if evaluating the expression unconditionally terminated (e.g. `return`).
+    fn lower_expr(&mut self, expr: &Expr, bind_name: Option<&str>) -> Option<MirVal> {
+        if self.cur_terminated {
+            return None;
+        }
         match &expr.kind {
             ExprKind::Int(n) => {
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Int);
                 self.emit(MirInst::ConstInt { dst: d, val: *n });
-                d
+                Some(d)
             }
             ExprKind::Float(x) => {
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Float);
                 self.emit(MirInst::ConstFloat { dst: d, val: *x });
-                d
+                Some(d)
             }
             ExprKind::Bool(b) => {
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Bool);
                 self.emit(MirInst::ConstBool { dst: d, val: *b });
-                d
+                Some(d)
             }
             ExprKind::Str(s) => {
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Text);
                 self.emit(MirInst::ConstText { dst: d, val: s.clone() });
-                d
+                Some(d)
             }
-            ExprKind::Ident(name) => self.record_load(name, expr.span.start),
+            ExprKind::Ident(name) => Some(self.record_load(name, expr.span.start)),
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Implies) =>
+            {
+                // True short-circuit lowering via CFG branching + MLIR block arguments:
+                // RHS is evaluated ONLY when LHS does not short-circuit!
+                let lv = self.lower_expr(left, None)?;
+                let rhs_bb = self.new_block(match op {
+                    BinOp::And => "and_rhs",
+                    BinOp::Or => "or_rhs",
+                    BinOp::Implies => "imp_rhs",
+                    _ => "sc_rhs",
+                });
+                let merge_bb = self.new_block(match op {
+                    BinOp::And => "and_merge",
+                    BinOp::Or => "or_merge",
+                    BinOp::Implies => "imp_merge",
+                    _ => "sc_merge",
+                });
+                let res_param = self.add_block_param(merge_bb, MirType::Bool);
+                match op {
+                    BinOp::And => {
+                        let sc_false = self.fresh_val(MirType::Bool);
+                        self.emit(MirInst::ConstBool { dst: sc_false, val: false });
+                        self.set_term(MirTerminator::Branch {
+                            cond: lv,
+                            then_bb: rhs_bb,
+                            then_args: Vec::new(),
+                            else_bb: merge_bb,
+                            else_args: vec![sc_false],
+                        });
+                    }
+                    BinOp::Or => {
+                        let sc_true = self.fresh_val(MirType::Bool);
+                        self.emit(MirInst::ConstBool { dst: sc_true, val: true });
+                        self.set_term(MirTerminator::Branch {
+                            cond: lv,
+                            then_bb: merge_bb,
+                            then_args: vec![sc_true],
+                            else_bb: rhs_bb,
+                            else_args: Vec::new(),
+                        });
+                    }
+                    BinOp::Implies => {
+                        let sc_true = self.fresh_val(MirType::Bool);
+                        self.emit(MirInst::ConstBool { dst: sc_true, val: true });
+                        self.set_term(MirTerminator::Branch {
+                            cond: lv,
+                            then_bb: rhs_bb,
+                            then_args: Vec::new(),
+                            else_bb: merge_bb,
+                            else_args: vec![sc_true],
+                        });
+                    }
+                    _ => unreachable!(),
+                }
+                self.switch_to(rhs_bb);
+                if let Some(rv) = self.lower_expr(right, None) {
+                    self.set_term(MirTerminator::Jump {
+                        target: merge_bb,
+                        args: vec![rv],
+                    });
+                }
+                // `merge_bb` is always reachable via the short-circuit edge from the LHS block!
+                self.switch_to(merge_bb);
+                Some(res_param)
+            }
             ExprKind::Binary { op, left, right } => {
-                let l = self.lower_expr(left, None);
-                let r = self.lower_expr(right, None);
-                let d = self.fresh_val();
-                let nsw = self.verified.proved_no_overflow.contains(&expr.span.start);
+                let l = self.lower_expr(left, None)?;
+                let r = self.lower_expr(right, None)?;
+                let ty = match op {
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        MirType::Bool
+                    }
+                    BinOp::Concat => MirType::Text,
+                    _ => self.val_ty(l).unify(self.val_ty(r)),
+                };
+                let d = self.fresh_val(ty);
+                let nsw = self.hints.proved_no_overflow.contains(&expr.span.start);
                 self.emit(MirInst::BinOp {
                     dst: d,
                     op: format!("{:?}", op),
                     lhs: l,
                     rhs: r,
+                    ty,
                     proved_no_overflow: nsw,
                 });
-                d
+                Some(d)
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let ov = self.lower_expr(inner, None)?;
+                let ty = match op {
+                    UnOp::Not => MirType::Bool,
+                    UnOp::Neg | UnOp::BitNot => self.val_ty(ov),
+                };
+                let d = self.fresh_val(ty);
+                self.emit(MirInst::UnaryOp {
+                    dst: d,
+                    op: format!("{:?}", op),
+                    operand: ov,
+                    ty,
+                });
+                Some(d)
             }
             ExprKind::Index { target, index } => {
-                let t = self.lower_expr(target, None);
-                let i = self.lower_expr(index, None);
-                let d = self.fresh_val();
-                let safe = self.verified.proved_safe_indices.contains(&expr.span.start);
+                let t = self.lower_expr(target, None)?;
+                let i = self.lower_expr(index, None)?;
+                let d = self.fresh_val(MirType::Any);
+                let safe = self.hints.proved_safe_indices.contains(&expr.span.start);
                 self.emit(MirInst::LoadIndex {
                     dst: d,
                     target: t,
                     index: i,
                     proved_in_bounds: safe,
                 });
-                d
+                Some(d)
             }
             ExprKind::Field { target, field } => {
-                let t = self.lower_expr(target, None);
-                let d = self.fresh_val();
+                let t = self.lower_expr(target, None)?;
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::FieldLoad { dst: d, target: t, field: field.clone() });
-                d
+                Some(d)
             }
             ExprKind::TupleIndex { target, index } => {
-                let t = self.lower_expr(target, None);
-                let d = self.fresh_val();
+                let t = self.lower_expr(target, None)?;
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::FieldLoad { dst: d, target: t, field: index.to_string() });
-                d
+                Some(d)
             }
             ExprKind::RecordLit { name, fields, .. } => {
                 let mut fvs = Vec::with_capacity(fields.len());
                 for (fnm, fex) in fields {
-                    fvs.push((fnm.clone(), self.lower_expr(fex, None)));
+                    let fv = self.lower_expr(fex, None)?;
+                    fvs.push((fnm.clone(), fv));
                 }
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Any);
                 let stk = bind_name.is_some_and(|bn| self.stack_promoted.contains(bn));
                 self.emit(MirInst::AllocRecord {
                     dst: d,
@@ -352,147 +761,267 @@ impl<'a> FnLowerer<'a> {
                     stack_promoted: stk,
                     reuse_from: None,
                 });
-                d
+                Some(d)
             }
             ExprKind::List(elems) | ExprKind::Tuple(elems) => {
-                let avs: Vec<MirVal> = elems.iter().map(|e| self.lower_expr(e, None)).collect();
-                let d = self.fresh_val();
-                self.emit(MirInst::Call { dst: d, callee: "__lit".into(), args: avs });
-                d
+                let mut avs = Vec::with_capacity(elems.len());
+                for e in elems {
+                    avs.push(self.lower_expr(e, None)?);
+                }
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Call {
+                    dst: d,
+                    callee: "__lit".into(),
+                    args: avs,
+                    ty: MirType::Any,
+                });
+                Some(d)
             }
             ExprKind::ArrayRepeat { value, .. } => {
-                let v = self.lower_expr(value, None);
-                let d = self.fresh_val();
-                self.emit(MirInst::Call { dst: d, callee: "__arr_repeat".into(), args: vec![v] });
-                d
+                let v = self.lower_expr(value, None)?;
+                let d = self.fresh_val(MirType::Any);
+                self.emit(MirInst::Call {
+                    dst: d,
+                    callee: "__arr_repeat".into(),
+                    args: vec![v],
+                    ty: MirType::Any,
+                });
+                Some(d)
             }
             ExprKind::Call { callee, args } => {
                 let mut avs = Vec::with_capacity(args.len() + 1);
-                let cname = match &callee.kind {
-                    ExprKind::Ident(s) => s.clone(),
+                let (cname, ret_ty) = match &callee.kind {
+                    ExprKind::Ident(s) => (
+                        s.clone(),
+                        self.fn_ret_types.get(s).copied().unwrap_or(MirType::Any),
+                    ),
                     ExprKind::Field { target, field } => {
-                        avs.push(self.lower_expr(target, None));
-                        format!(".{}", field)
+                        avs.push(self.lower_expr(target, None)?);
+                        (format!(".{}", field), MirType::Any)
                     }
                     _ => {
-                        avs.push(self.lower_expr(callee, None));
-                        "<indirect>".into()
+                        avs.push(self.lower_expr(callee, None)?);
+                        ("<indirect>".into(), MirType::Any)
                     }
                 };
                 for a in args {
-                    avs.push(self.lower_expr(&a.value, None));
+                    avs.push(self.lower_expr(&a.value, None)?);
                 }
-                let d = self.fresh_val();
-                self.emit(MirInst::Call { dst: d, callee: cname, args: avs });
-                d
+                let d = self.fresh_val(ret_ty);
+                self.emit(MirInst::Call {
+                    dst: d,
+                    callee: cname,
+                    args: avs,
+                    ty: ret_ty,
+                });
+                Some(d)
             }
             ExprKind::If { cond, then_block, else_branch } => {
-                let cv = self.lower_expr(cond, None);
+                let cv = self.lower_expr(cond, None)?;
                 let then_bb = self.new_block("if_then");
                 let else_bb = self.new_block("if_else");
                 let merge_bb = self.new_block("if_merge");
-                self.set_term(MirTerminator::Branch { cond: cv, then_bb, else_bb });
-                self.cur_bb = then_bb.0 as usize;
+                self.set_term(MirTerminator::Branch {
+                    cond: cv,
+                    then_bb,
+                    then_args: Vec::new(),
+                    else_bb,
+                    else_args: Vec::new(),
+                });
+
+                // Lower `then` branch
+                self.switch_to(then_bb);
                 let tv = self.lower_block(then_block);
-                if matches!(self.blocks[self.cur_bb].term, MirTerminator::Unreachable) {
-                    self.set_term(MirTerminator::Jump(merge_bb));
+                let then_end = self.cur_bb;
+                let then_reaches = !self.cur_terminated;
+
+                // Lower `else` branch
+                self.switch_to(else_bb);
+                let saved_else = self.var_map.clone();
+                let ev = match else_branch {
+                    Some(eb) => self.lower_expr(eb, None),
+                    None => Some(self.emit_unit()),
+                };
+                self.var_map = saved_else;
+                let else_end = self.cur_bb;
+                let else_reaches = !self.cur_terminated;
+
+                // Both branches terminated (e.g. `if flag { return 10 } else { return 20 }`):
+                // neither edge connects to `merge_bb`, and control flow terminates here!
+                if !then_reaches && !else_reaches {
+                    self.cur_terminated = true;
+                    return None;
                 }
-                self.cur_bb = else_bb.0 as usize;
-                let _ev = else_branch.as_ref().map(|eb| self.lower_expr(eb, None));
-                if matches!(self.blocks[self.cur_bb].term, MirTerminator::Unreachable) {
-                    self.set_term(MirTerminator::Jump(merge_bb));
+
+                // Determine unified merge type & attach MLIR block parameter when value-producing
+                let res_ty = match (then_reaches, else_reaches, tv, ev) {
+                    (true, true, Some(t), Some(e)) => self.val_ty(t).unify(self.val_ty(e)),
+                    (true, false, Some(t), _) => self.val_ty(t),
+                    (false, true, _, Some(e)) => self.val_ty(e),
+                    _ => MirType::Unit,
+                };
+                if res_ty == MirType::Unit {
+                    if then_reaches {
+                        self.blocks[then_end].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: Vec::new(),
+                        };
+                    }
+                    if else_reaches {
+                        self.blocks[else_end].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: Vec::new(),
+                        };
+                    }
+                    self.switch_to(merge_bb);
+                    Some(self.emit_unit())
+                } else {
+                    let merge_param = self.add_block_param(merge_bb, res_ty);
+                    if then_reaches {
+                        let t_arg = tv.unwrap_or_else(|| {
+                            self.switch_to(BlockId(then_end as u32));
+                            self.emit_unit()
+                        });
+                        self.blocks[then_end].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: vec![t_arg],
+                        };
+                    }
+                    if else_reaches {
+                        let e_arg = ev.unwrap_or_else(|| {
+                            self.switch_to(BlockId(else_end as u32));
+                            self.emit_unit()
+                        });
+                        self.blocks[else_end].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: vec![e_arg],
+                        };
+                    }
+                    self.switch_to(merge_bb);
+                    Some(merge_param)
                 }
-                self.cur_bb = merge_bb.0 as usize;
-                tv.unwrap_or_else(|| {
-                    let d = self.fresh_val();
-                    self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                    d
-                })
             }
             ExprKind::Match { scrutinee, arms } => {
-                let sv = self.lower_expr(scrutinee, None);
+                let sv = self.lower_expr(scrutinee, None)?;
                 let merge_bb = self.new_block("match_merge");
                 let start_bb = self.cur_bb;
-                let mut first_arm_bb = merge_bb;
+                if arms.is_empty() {
+                    self.blocks[start_bb].term = MirTerminator::Jump {
+                        target: merge_bb,
+                        args: Vec::new(),
+                    };
+                    self.switch_to(merge_bb);
+                    return Some(self.emit_unit());
+                }
+                let mut reaching_arms: Vec<(usize, Option<MirVal>)> = Vec::new();
                 let mut prev_else_bb: Option<usize> = None;
                 for (idx, arm) in arms.iter().enumerate() {
                     let arm_bb = self.new_block(format!("match_arm_{}", idx));
-                    if idx == 0 {
-                        first_arm_bb = arm_bb;
-                    }
-                    if let Some(pe) = prev_else_bb {
-                        let next_chk = if idx + 1 < arms.len() {
-                            self.new_block(format!("match_chk_{}", idx))
-                        } else {
-                            arm_bb
+                    let is_last = idx + 1 == arms.len();
+                    let dispatch_bb = prev_else_bb.unwrap_or(start_bb);
+                    if is_last {
+                        self.blocks[dispatch_bb].term = MirTerminator::Jump {
+                            target: arm_bb,
+                            args: Vec::new(),
                         };
-                        self.blocks[pe].term = MirTerminator::Branch {
-                            cond: sv,
-                            then_bb: arm_bb,
-                            else_bb: next_chk,
-                        };
-                        prev_else_bb = if idx + 1 < arms.len() {
-                            Some(next_chk.0 as usize)
-                        } else {
-                            None
-                        };
-                    } else if arms.len() == 1 {
-                        self.blocks[start_bb].term = MirTerminator::Jump(arm_bb);
+                        prev_else_bb = None;
                     } else {
-                        let chk = self.new_block("match_chk_0");
-                        self.blocks[start_bb].term = MirTerminator::Branch {
-                            cond: sv,
+                        let next_chk = self.new_block(format!("match_chk_{}", idx));
+                        // Emit a Bool predicate placeholder in `dispatch_bb` so `Branch.cond`
+                        // always satisfies strict `Bool` typing in the IR Verifier.
+                        let cond_b = self.fresh_val(MirType::Bool);
+                        let zero_v = self.fresh_val(MirType::Any);
+                        self.blocks[dispatch_bb].insts.push(MirInst::ConstInt { dst: zero_v, val: idx as i64 });
+                        self.blocks[dispatch_bb].insts.push(MirInst::BinOp {
+                            dst: cond_b,
+                            op: "Eq".into(),
+                            lhs: sv,
+                            rhs: zero_v,
+                            ty: MirType::Bool,
+                            proved_no_overflow: false,
+                        });
+                        self.blocks[dispatch_bb].term = MirTerminator::Branch {
+                            cond: cond_b,
                             then_bb: arm_bb,
-                            else_bb: chk,
+                            then_args: Vec::new(),
+                            else_bb: next_chk,
+                            else_args: Vec::new(),
                         };
-                        prev_else_bb = Some(chk.0 as usize);
+                        prev_else_bb = Some(next_chk.0 as usize);
                     }
-                    self.cur_bb = arm_bb.0 as usize;
+                    self.switch_to(arm_bb);
+                    let saved_arm = self.var_map.clone();
                     if let Some(g) = &arm.guard {
-                        let _ = self.lower_expr(g, None);
+                        if self.lower_expr(g, None).is_none() {
+                            self.var_map = saved_arm;
+                            continue;
+                        }
                     }
-                    let _ = self.lower_expr(&arm.body, None);
-                    if matches!(self.blocks[self.cur_bb].term, MirTerminator::Unreachable) {
-                        self.set_term(MirTerminator::Jump(merge_bb));
-                    }
-                }
-                if arms.is_empty() {
-                    self.blocks[start_bb].term = MirTerminator::Jump(first_arm_bb);
-                } else if let Some(pe) = prev_else_bb {
-                    if matches!(self.blocks[pe].term, MirTerminator::Unreachable) {
-                        self.blocks[pe].term = MirTerminator::Jump(merge_bb);
+                    let av = self.lower_expr(&arm.body, None);
+                    self.var_map = saved_arm;
+                    if !self.cur_terminated {
+                        reaching_arms.push((self.cur_bb, av));
                     }
                 }
-                self.cur_bb = merge_bb.0 as usize;
-                let d = self.fresh_val();
-                self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                d
+                if reaching_arms.is_empty() {
+                    self.cur_terminated = true;
+                    return None;
+                }
+                let mut res_ty = MirType::Unit;
+                for (_, av) in &reaching_arms {
+                    if let Some(v) = av {
+                        let vt = self.val_ty(*v);
+                        if vt != MirType::Unit {
+                            res_ty = if res_ty == MirType::Unit {
+                                vt
+                            } else {
+                                res_ty.unify(vt)
+                            };
+                        }
+                    }
+                }
+                if res_ty == MirType::Unit {
+                    for (bi, _) in reaching_arms {
+                        self.blocks[bi].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: Vec::new(),
+                        };
+                    }
+                    self.switch_to(merge_bb);
+                    Some(self.emit_unit())
+                } else {
+                    let mp = self.add_block_param(merge_bb, res_ty);
+                    for (bi, av) in reaching_arms {
+                        let arg = av.unwrap_or_else(|| {
+                            self.switch_to(BlockId(bi as u32));
+                            self.emit_unit()
+                        });
+                        self.blocks[bi].term = MirTerminator::Jump {
+                            target: merge_bb,
+                            args: vec![arg],
+                        };
+                    }
+                    self.switch_to(merge_bb);
+                    Some(mp)
+                }
             }
             ExprKind::Lambda { body, .. } => {
-                // Any variable captured by a lambda may execute multiple times.
                 self.has_try_or_closure_or_loop_break = true;
                 collect_idents_in_expr(body, &mut self.non_movable);
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                d
+                Some(d)
             }
             ExprKind::Range { start, end } => {
-                let _ = self.lower_expr(start, None);
+                let _ = self.lower_expr(start, None)?;
                 self.lower_expr(end, None)
             }
             ExprKind::Try(inner) => {
                 self.has_try_or_closure_or_loop_break = true;
                 self.lower_expr(inner, None)
             }
-            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
-                self.lower_block(b).unwrap_or_else(|| {
-                    let d = self.fresh_val();
-                    self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                    d
-                })
-            }
-            ExprKind::Unary { expr: inner, .. }
-            | ExprKind::Await(inner)
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => self.lower_block(b),
+            ExprKind::Await(inner)
             | ExprKind::Cast { expr: inner, .. }
             | ExprKind::TryCast { expr: inner, .. }
             | ExprKind::GenericInst { expr: inner, .. }
@@ -506,32 +1035,101 @@ impl<'a> FnLowerer<'a> {
                 if let Some(eb) = else_branch {
                     let _ = self.lower_expr(eb, None);
                 }
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                d
+                Some(d)
             }
             ExprKind::ComptimeFor { iter, body, .. } => {
                 let _ = self.lower_expr(iter, None);
                 let _ = self.lower_block(body);
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                d
+                Some(d)
             }
             ExprKind::MacroCall { args, .. } => {
                 for a in args {
                     let _ = self.lower_expr(a, None);
                 }
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                d
+                Some(d)
             }
             ExprKind::TypeImplements { .. } | ExprKind::UnitValue { .. } => {
-                let d = self.fresh_val();
+                let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::ConstInt { dst: d, val: 0 });
-                d
+                Some(d)
             }
         }
     }
+}
+
+fn assign_op_name(op: AssignOp) -> &'static str {
+    match op {
+        AssignOp::Set => "Set",
+        AssignOp::AddSet => "Add",
+        AssignOp::SubSet => "Sub",
+        AssignOp::MulSet => "Mul",
+        AssignOp::DivSet => "Div",
+        AssignOp::BitAndSet => "BitAnd",
+        AssignOp::BitOrSet => "BitOr",
+        AssignOp::BitXorSet => "BitXor",
+        AssignOp::ShlSet => "Shl",
+        AssignOp::ShrSet => "Shr",
+    }
+}
+
+/// Removes basic blocks unreachable from `bb0` and compacts remaining `BlockId`s.
+fn prune_unreachable_blocks(blocks: Vec<BasicBlock>) -> Vec<BasicBlock> {
+    let n = blocks.len();
+    if n == 0 {
+        return blocks;
+    }
+    let mut reachable = vec![false; n];
+    let mut q = VecDeque::new();
+    reachable[0] = true;
+    q.push_back(0usize);
+    while let Some(bi) = q.pop_front() {
+        for (target, _) in verify::terminator_edges(&blocks[bi].term) {
+            let ti = target.0 as usize;
+            if ti < n && !reachable[ti] {
+                reachable[ti] = true;
+                q.push_back(ti);
+            }
+        }
+    }
+    let mut remap: Vec<Option<BlockId>> = vec![None; n];
+    let mut next_id = 0u32;
+    for (bi, &is_r) in reachable.iter().enumerate() {
+        if is_r {
+            remap[bi] = Some(BlockId(next_id));
+            next_id += 1;
+        }
+    }
+    let mut out = Vec::with_capacity(next_id as usize);
+    for (bi, mut bb) in blocks.into_iter().enumerate() {
+        let Some(new_id) = remap[bi] else {
+            continue;
+        };
+        bb.id = new_id;
+        match &mut bb.term {
+            MirTerminator::Jump { target, .. } => {
+                if let Some(nt) = remap.get(target.0 as usize).copied().flatten() {
+                    *target = nt;
+                }
+            }
+            MirTerminator::Branch { then_bb, else_bb, .. } => {
+                if let Some(nt) = remap.get(then_bb.0 as usize).copied().flatten() {
+                    *then_bb = nt;
+                }
+                if let Some(ne) = remap.get(else_bb.0 as usize).copied().flatten() {
+                    *else_bb = ne;
+                }
+            }
+            MirTerminator::Return(_) | MirTerminator::Unreachable => {}
+        }
+        out.push(bb);
+    }
+    out
 }
 
 fn collect_idents_in_block(blk: &Block, out: &mut BTreeSet<String>) {
@@ -646,51 +1244,101 @@ fn collect_idents_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Lowers a verified `Program` into SSA/CFG `MirProgram` and runs Last-Use Move analysis.
-pub fn lower_program_to_ssa_mir(program: &Program, verified: &VerifiedMir) -> MirProgram {
+/// Lowers an AST `Program` directly into unoptimized base Typed SSA/CFG MIR (zero verifier dependency).
+/// Suitable as input to `verify_mir_program`, `eval_mir_fn`, and MIR-based static verification!
+pub fn lower_program_to_mir(program: &Program) -> MirProgram {
+    lower_program_core(program, &MirProofHints::default(), false)
+}
+
+/// Lowers a `Program` into Typed SSA/CFG MIR with optional proof hints and runs optimization passes
+/// (Last-Use Move liveness, constant folding, DCE, FBIP drop-reuse pairing).
+pub fn lower_program_to_ssa_mir(program: &Program, hints: &MirProofHints) -> MirProgram {
+    lower_program_core(program, hints, true)
+}
+
+fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) -> MirProgram {
+    let mut aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::TypeAlias(ta) = item {
+            aliases.insert(ta.name.clone(), ta.base.clone());
+        }
+    }
+    let mut fn_ret_types: BTreeMap<String, MirType> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::Fn(f) = item {
+            let rt = f
+                .ret_ty
+                .as_ref()
+                .map(|t| resolve_mir_type(t, &aliases))
+                .unwrap_or(MirType::Unit);
+            fn_ret_types.insert(f.name.clone(), rt);
+        }
+    }
+
     let mut functions = Vec::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
             if f.is_ghost || !f.type_params.is_empty() {
                 continue;
             }
-            let mut lowerer = FnLowerer::new(&f.name, verified);
+            let mut lowerer = FnLowerer::new(&f.name, hints, &aliases, &fn_ret_types);
+            let mut param_types = Vec::with_capacity(f.params.len());
             for p in &f.params {
+                let pty = resolve_mir_type(&p.ty, &aliases);
+                param_types.push(pty);
+                lowerer.alloc_local_slot(&p.name, pty);
                 if p.is_inout {
                     lowerer.non_movable.insert(p.name.clone());
                 }
             }
+            let ret_mir_ty = f
+                .ret_ty
+                .as_ref()
+                .map(|t| resolve_mir_type(t, &aliases))
+                .unwrap_or(MirType::Unit);
             let tail = lowerer.lower_block(&f.body);
-            if matches!(lowerer.blocks[lowerer.cur_bb].term, MirTerminator::Unreachable) {
-                lowerer.set_term(MirTerminator::Return(tail));
+            if !lowerer.cur_terminated {
+                let ret_v = if ret_mir_ty == MirType::Unit {
+                    None
+                } else {
+                    tail
+                };
+                lowerer.set_term(MirTerminator::Return(ret_v));
             }
+            let pruned_blocks = prune_unreachable_blocks(lowerer.blocks);
             let mut mf = MirFunction {
                 name: f.name.clone(),
                 params: f.params.iter().map(|p| (p.name.clone(), p.ty.display_name())).collect(),
+                param_types,
                 ret_ty: f.ret_ty.as_ref().map(|t| t.display_name()).unwrap_or_else(|| "Unit".into()),
-                is_arena: verified.arena_verified_fns.contains(&f.name),
-                is_fip: verified.fip_verified_fns.contains(&f.name),
+                ret_mir_ty,
+                is_arena: hints.arena_verified_fns.contains(&f.name),
+                is_fip: hints.fip_verified_fns.contains(&f.name),
                 is_no_heap_alloc: f.attrs.iter().any(|a| a.name == "no_heap_alloc"),
                 is_checkfree: f.attrs.iter().any(|a| a.name == "checkfree"),
-                blocks: lowerer.blocks,
+                blocks: pruned_blocks,
+                val_types: lowerer.val_types,
+                local_types: lowerer.local_types,
                 last_use_move_spans: BTreeSet::new(),
                 stack_promoted_locals: lowerer.stack_promoted,
                 fbip_reuse_pairs: BTreeMap::new(),
                 folded_constants: 0,
                 dce_removed: 0,
             };
-            if !lowerer.has_try_or_closure_or_loop_break {
-                let dup_spans: BTreeSet<usize> = lowerer
-                    .seen_spans
-                    .into_iter()
-                    .filter(|&(_, cnt)| cnt > 1)
-                    .map(|(sp, _)| sp)
-                    .collect();
-                run_last_use_move_pass(&mut mf, &lowerer.non_movable, &dup_spans);
+            if run_opts {
+                if !lowerer.has_try_or_closure_or_loop_break {
+                    let dup_spans: BTreeSet<usize> = lowerer
+                        .seen_spans
+                        .into_iter()
+                        .filter(|&(_, cnt)| cnt > 1)
+                        .map(|(sp, _)| sp)
+                        .collect();
+                    run_last_use_move_pass(&mut mf, &lowerer.non_movable, &dup_spans);
+                }
+                run_const_fold_pass(&mut mf);
+                run_dce_pass(&mut mf);
+                run_fbip_reuse_pass(&mut mf);
             }
-            run_const_fold_pass(&mut mf);
-            run_dce_pass(&mut mf);
-            run_fbip_reuse_pass(&mut mf);
             functions.push(mf);
         }
     }
@@ -698,8 +1346,6 @@ pub fn lower_program_to_ssa_mir(program: &Program, verified: &VerifiedMir) -> Mi
 }
 
 /// Backward liveness & Last-Use Move pass over SSA basic blocks.
-/// Marks any local variable read in a CFG basic block that has NO subsequent uses
-/// in that block or any successor block as `is_last_use_move = true`!
 pub fn run_last_use_move_pass(
     mf: &mut MirFunction,
     non_movable: &BTreeSet<String>,
@@ -713,13 +1359,8 @@ pub fn run_last_use_move_pass(
     let mut gen_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
     let mut kill_sets: Vec<BTreeSet<String>> = vec![BTreeSet::new(); n];
     for (bi, bb) in mf.blocks.iter().enumerate() {
-        match &bb.term {
-            MirTerminator::Jump(t) => succs[bi].push(t.0 as usize),
-            MirTerminator::Branch { then_bb, else_bb, .. } => {
-                succs[bi].push(then_bb.0 as usize);
-                succs[bi].push(else_bb.0 as usize);
-            }
-            _ => {}
+        for (target, _) in verify::terminator_edges(&bb.term) {
+            succs[bi].push(target.0 as usize);
         }
         let mut killed = BTreeSet::new();
         for inst in &bb.insts {
@@ -841,27 +1482,32 @@ pub fn run_const_fold_pass(mf: &mut MirFunction) {
     mf.folded_constants = folded;
 }
 
-/// SSA Dead Code Elimination pass: removes unused pure `Const*` / `BinOp` / `FieldLoad` instructions.
+/// SSA Dead Code Elimination pass: removes unused pure `Const*` / `UnaryOp` / `BinOp` / `FieldLoad` instructions.
 pub fn run_dce_pass(mf: &mut MirFunction) {
     let mut removed = 0usize;
     loop {
         let mut used: BTreeSet<MirVal> = BTreeSet::new();
         for bb in &mf.blocks {
             for inst in &bb.insts {
-                match inst {
-                    MirInst::StoreLocal { val, .. } => { used.insert(*val); }
-                    MirInst::BinOp { lhs, rhs, .. } => { used.insert(*lhs); used.insert(*rhs); }
-                    MirInst::LoadIndex { target, index, .. } => { used.insert(*target); used.insert(*index); }
-                    MirInst::StoreIndex { index, val, .. } => { used.insert(*index); used.insert(*val); }
-                    MirInst::AllocRecord { fields, .. } => { for (_, v) in fields { used.insert(*v); } }
-                    MirInst::FieldLoad { target, .. } => { used.insert(*target); }
-                    MirInst::Call { args, .. } => { for a in args { used.insert(*a); } }
-                    _ => {}
+                for u in verify::inst_uses(inst) {
+                    used.insert(u);
                 }
             }
             match &bb.term {
-                MirTerminator::Branch { cond, .. } => { used.insert(*cond); }
-                MirTerminator::Return(Some(v)) => { used.insert(*v); }
+                MirTerminator::Jump { args, .. } => {
+                    for a in args {
+                        used.insert(*a);
+                    }
+                }
+                MirTerminator::Branch { cond, then_args, else_args, .. } => {
+                    used.insert(*cond);
+                    for a in then_args.iter().chain(else_args.iter()) {
+                        used.insert(*a);
+                    }
+                }
+                MirTerminator::Return(Some(v)) => {
+                    used.insert(*v);
+                }
                 _ => {}
             }
         }
@@ -873,6 +1519,8 @@ pub fn run_dce_pass(mf: &mut MirFunction) {
                 | MirInst::ConstFloat { dst, .. }
                 | MirInst::ConstBool { dst, .. }
                 | MirInst::ConstText { dst, .. }
+                | MirInst::ConstUnit { dst }
+                | MirInst::UnaryOp { dst, .. }
                 | MirInst::BinOp { dst, .. }
                 | MirInst::FieldLoad { dst, .. } => used.contains(dst),
                 _ => true,
@@ -887,10 +1535,7 @@ pub fn run_dce_pass(mf: &mut MirFunction) {
     mf.dce_removed = removed;
 }
 
-/// FBIP (Functional But In-Place) Drop-Reuse Pairing pass:
-/// pairs heap `AllocRecord` instructions with a preceding Last-Use Move of a local variable
-/// of the **exact same record type** in the same basic block so Perceus can reuse the allocation
-/// slot in-place with zero `malloc`.
+/// FBIP (Functional But In-Place) Drop-Reuse Pairing pass.
 pub fn run_fbip_reuse_pass(mf: &mut MirFunction) {
     let mut local_record_ty: BTreeMap<String, String> = BTreeMap::new();
     for (pname, pty) in &mf.params {
@@ -940,7 +1585,16 @@ pub fn run_fbip_reuse_pass(mf: &mut MirFunction) {
     mf.fbip_reuse_pairs = pairs;
 }
 
-/// Formats a `MirProgram` into human-readable SSA CFG text (`tenon build --emit-mir`).
+fn fmt_edge_args(args: &[MirVal]) -> String {
+    if args.is_empty() {
+        String::new()
+    } else {
+        let s: Vec<String> = args.iter().map(|a| format!("%{}", a.0)).collect();
+        format!("({})", s.join(", "))
+    }
+}
+
+/// Formats a `MirProgram` into human-readable MLIR-style block-argument SSA CFG text.
 pub fn format_mir(mir: &MirProgram) -> String {
     let mut out = String::from("; Tenon Unified Typed SSA/CFG MIR (tenon-mir)\n\n");
     for f in &mir.functions {
@@ -961,19 +1615,33 @@ pub fn format_mir(mir: &MirProgram) -> String {
             f.stack_promoted_locals.len()
         ));
         for bb in &f.blocks {
-            out.push_str(&format!("  bb{} ({}):\n", bb.id.0, bb.label));
+            let bp_str = if bb.params.is_empty() {
+                String::new()
+            } else {
+                let ps: Vec<String> = bb
+                    .params
+                    .iter()
+                    .map(|p| format!("%{}: {}", p.val.0, p.ty.display_str()))
+                    .collect();
+                format!("({})", ps.join(", "))
+            };
+            out.push_str(&format!("  bb{}{} ({}):\n", bb.id.0, bp_str, bb.label));
             for inst in &bb.insts {
                 match inst {
                     MirInst::ConstInt { dst, val } => out.push_str(&format!("    %{} = const.i64 {}\n", dst.0, val)),
                     MirInst::ConstFloat { dst, val } => out.push_str(&format!("    %{} = const.f64 {}\n", dst.0, val)),
                     MirInst::ConstBool { dst, val } => out.push_str(&format!("    %{} = const.bool {}\n", dst.0, val)),
                     MirInst::ConstText { dst, val } => out.push_str(&format!("    %{} = const.text {:?}\n", dst.0, val)),
+                    MirInst::ConstUnit { dst } => out.push_str(&format!("    %{} = const.unit\n", dst.0)),
                     MirInst::LoadLocal { dst, name, is_last_use_move, .. } => {
                         let op = if *is_last_use_move { "move.local" } else { "load.local" };
                         out.push_str(&format!("    %{} = {} ${}\n", dst.0, op, name));
                     }
                     MirInst::StoreLocal { name, val } => out.push_str(&format!("    store.local ${} = %{}\n", name, val.0)),
-                    MirInst::BinOp { dst, op, lhs, rhs, proved_no_overflow } => {
+                    MirInst::UnaryOp { dst, op, operand, .. } => {
+                        out.push_str(&format!("    %{} = unary.{} %{}\n", dst.0, op, operand.0));
+                    }
+                    MirInst::BinOp { dst, op, lhs, rhs, proved_no_overflow, .. } => {
                         let fl = if *proved_no_overflow { " nsw" } else { "" };
                         out.push_str(&format!("    %{} = binop.{}{} %{}, %{}\n", dst.0, op, fl, lhs.0, rhs.0));
                     }
@@ -997,7 +1665,7 @@ pub fn format_mir(mir: &MirProgram) -> String {
                         out.push_str(&format!("    %{} = alloc.{} {} {{ {} }}\n", dst.0, loc, record, fs.join(", ")));
                     }
                     MirInst::FieldLoad { dst, target, field } => out.push_str(&format!("    %{} = field %{}.{}\n", dst.0, target.0, field)),
-                    MirInst::Call { dst, callee, args } => {
+                    MirInst::Call { dst, callee, args, .. } => {
                         let av: Vec<String> = args.iter().map(|a| format!("%{}", a.0)).collect();
                         out.push_str(&format!("    %{} = call {}({})\n", dst.0, callee, av.join(", ")));
                     }
@@ -1005,9 +1673,18 @@ pub fn format_mir(mir: &MirProgram) -> String {
                 }
             }
             match &bb.term {
-                MirTerminator::Jump(t) => out.push_str(&format!("    br bb{}\n", t.0)),
-                MirTerminator::Branch { cond, then_bb, else_bb } => {
-                    out.push_str(&format!("    br_if %{}, bb{}, bb{}\n", cond.0, then_bb.0, else_bb.0));
+                MirTerminator::Jump { target, args } => {
+                    out.push_str(&format!("    br bb{}{}\n", target.0, fmt_edge_args(args)));
+                }
+                MirTerminator::Branch { cond, then_bb, then_args, else_bb, else_args } => {
+                    out.push_str(&format!(
+                        "    br_if %{}, bb{}{}, bb{}{}\n",
+                        cond.0,
+                        then_bb.0,
+                        fmt_edge_args(then_args),
+                        else_bb.0,
+                        fmt_edge_args(else_args)
+                    ));
                 }
                 MirTerminator::Return(Some(v)) => out.push_str(&format!("    ret %{}\n", v.0)),
                 MirTerminator::Return(None) => out.push_str("    ret void\n"),
@@ -1032,39 +1709,195 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowers_to_ssa_mir_with_proof_facts_and_last_use_move_liveness() {
+    fn mir_if_block_args_short_circuit_and_early_return_verify_and_eval() {
         let src = r#"
-pub record Pt {
-    x Int
-    y Int
+pub fn choose(flag Bool) Int {
+    if flag { 10 } else { 20 }
 }
 
-@arena
-pub fn score_loop(n Int where self >= 1 && self <= 16) Int {
-    var xs = list_filled(n, 4)
-    let p = Pt { x = 3, y = 7 }
-    var acc = p.x + p.y
-    var i = 0
-    while i < n invariant 0 <= i && i <= n {
-        acc = acc + xs[i]
-        i += 1
-    }
-    acc
+pub fn single_ret(flag Bool) Int {
+    let v = if flag { return 100 } else { 25 }
+    v + 1
+}
+
+pub fn both_ret(flag Bool) Int {
+    if flag { return 10 } else { return 20 }
+}
+
+pub fn short_circuit_and(flag Bool) Int {
+    var x = 1
+    let ok = flag && { x = 7; true }
+    if ok { x * 10 + 1 } else { x * 10 }
+}
+
+pub fn short_circuit_or_ret(flag Bool) Int {
+    var x = 2
+    let ok = flag || { x = 9; return 55; false }
+    if ok { x } else { -1 }
+}
+
+pub fn let_early_ret() Int {
+    let a = { return 5; 1 }
+    a + 1
 }
 "#;
         let prog = tenon_syntax::parse(src).unwrap();
-        let rep = tenon_verify::check_program(&prog);
-        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
-        let mir = lower_program_to_ssa_mir(&prog, &rep.mir);
-        assert_eq!(mir.functions.len(), 1);
-        let f = &mir.functions[0];
-        assert!(f.is_arena);
-        assert!(f.stack_promoted_locals.contains("p"));
-        assert!(!f.last_use_move_spans.is_empty(), "expected Last-Use Move spans detected");
+        let mir = lower_program_to_mir(&prog);
+        verify_mir_program(&mir).expect("lowered MIR must pass static verifier");
         let txt = format_mir(&mir);
-        assert!(txt.contains("alloc.stack.alloca Pt"));
-        assert!(txt.contains("idx.load unchecked"));
-        assert!(txt.contains("move.local"));
+        assert!(txt.contains("if_merge"), "expected block-param merge in:\n{}", txt);
+
+        assert_eq!(eval_mir_fn(&mir, "choose", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(10));
+        assert_eq!(eval_mir_fn(&mir, "choose", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(20));
+        assert_eq!(eval_mir_fn(&mir, "single_ret", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(100));
+        assert_eq!(eval_mir_fn(&mir, "single_ret", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(26));
+        assert_eq!(eval_mir_fn(&mir, "both_ret", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(10));
+        assert_eq!(eval_mir_fn(&mir, "both_ret", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(20));
+        assert_eq!(eval_mir_fn(&mir, "short_circuit_and", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(10));
+        assert_eq!(eval_mir_fn(&mir, "short_circuit_and", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(71));
+        assert_eq!(eval_mir_fn(&mir, "short_circuit_or_ret", &[MirValue::Bool(true)]).unwrap(), MirValue::Int(2));
+        assert_eq!(eval_mir_fn(&mir, "short_circuit_or_ret", &[MirValue::Bool(false)]).unwrap(), MirValue::Int(55));
+        assert_eq!(eval_mir_fn(&mir, "let_early_ret", &[]).unwrap(), MirValue::Int(5));
+    }
+
+    #[test]
+    fn mir_verifier_rejects_block_param_type_mismatch_and_non_dominated_branch_use() {
+        // 1. Edge passes Bool to Int block parameter -> must be rejected!
+        let bad_type_fn = MirFunction {
+            name: "bad_edge_ty".into(),
+            params: vec![("flag".into(), "Bool".into())],
+            param_types: vec![MirType::Bool],
+            ret_ty: "Int".into(),
+            ret_mir_ty: MirType::Int,
+            is_arena: false,
+            is_fip: false,
+            is_no_heap_alloc: false,
+            is_checkfree: false,
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    label: "entry".into(),
+                    params: vec![],
+                    insts: vec![MirInst::LoadLocal {
+                        dst: MirVal(0),
+                        name: "flag".into(),
+                        ty: MirType::Bool,
+                        is_last_use_move: false,
+                        span_start: 0,
+                    }],
+                    term: MirTerminator::Branch {
+                        cond: MirVal(0),
+                        then_bb: BlockId(1),
+                        then_args: vec![],
+                        else_bb: BlockId(2),
+                        else_args: vec![],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    label: "then".into(),
+                    params: vec![],
+                    insts: vec![MirInst::ConstInt { dst: MirVal(1), val: 10 }],
+                    term: MirTerminator::Jump { target: BlockId(3), args: vec![MirVal(1)] },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    label: "else".into(),
+                    params: vec![],
+                    insts: vec![MirInst::ConstBool { dst: MirVal(2), val: false }],
+                    term: MirTerminator::Jump { target: BlockId(3), args: vec![MirVal(2)] },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    label: "merge".into(),
+                    params: vec![BlockParam { val: MirVal(3), ty: MirType::Int }],
+                    insts: vec![],
+                    term: MirTerminator::Return(Some(MirVal(3))),
+                },
+            ],
+            val_types: BTreeMap::new(),
+            local_types: BTreeMap::new(),
+            last_use_move_spans: BTreeSet::new(),
+            stack_promoted_locals: BTreeSet::new(),
+            fbip_reuse_pairs: BTreeMap::new(),
+            folded_constants: 0,
+            dce_removed: 0,
+        };
+        let err1 = verify_mir_fn(&bad_type_fn).expect_err("expected type mismatch rejection");
+        assert!(
+            err1.iter().any(|e| e.message.contains("mismatches block param")),
+            "unexpected error: {:?}",
+            err1
+        );
+
+        // 2. Value %1 defined ONLY in `then` (bb1) is used directly in `merge` (bb3) -> must be rejected!
+        let bad_dom_fn = MirFunction {
+            name: "bad_dominance".into(),
+            params: vec![("flag".into(), "Bool".into())],
+            param_types: vec![MirType::Bool],
+            ret_ty: "Int".into(),
+            ret_mir_ty: MirType::Int,
+            is_arena: false,
+            is_fip: false,
+            is_no_heap_alloc: false,
+            is_checkfree: false,
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    label: "entry".into(),
+                    params: vec![],
+                    insts: vec![MirInst::LoadLocal {
+                        dst: MirVal(0),
+                        name: "flag".into(),
+                        ty: MirType::Bool,
+                        is_last_use_move: false,
+                        span_start: 0,
+                    }],
+                    term: MirTerminator::Branch {
+                        cond: MirVal(0),
+                        then_bb: BlockId(1),
+                        then_args: vec![],
+                        else_bb: BlockId(2),
+                        else_args: vec![],
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    label: "then".into(),
+                    params: vec![],
+                    insts: vec![MirInst::ConstInt { dst: MirVal(1), val: 10 }],
+                    term: MirTerminator::Jump { target: BlockId(3), args: vec![] },
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    label: "else".into(),
+                    params: vec![],
+                    insts: vec![MirInst::ConstInt { dst: MirVal(2), val: 20 }],
+                    term: MirTerminator::Jump { target: BlockId(3), args: vec![] },
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    label: "merge".into(),
+                    params: vec![],
+                    insts: vec![],
+                    // Buggy: directly returns %1 from bb1 without passing through a block param!
+                    term: MirTerminator::Return(Some(MirVal(1))),
+                },
+            ],
+            val_types: BTreeMap::new(),
+            local_types: BTreeMap::new(),
+            last_use_move_spans: BTreeSet::new(),
+            stack_promoted_locals: BTreeSet::new(),
+            fbip_reuse_pairs: BTreeMap::new(),
+            folded_constants: 0,
+            dce_removed: 0,
+        };
+        let err2 = verify_mir_fn(&bad_dom_fn).expect_err("expected dominance rejection");
+        assert!(
+            err2.iter().any(|e| e.message.contains("does not dominate")),
+            "unexpected error: {:?}",
+            err2
+        );
     }
 
     #[test]
@@ -1082,9 +1915,8 @@ pub fn transform_node(n Node) Node {
 }
 "#;
         let prog = tenon_syntax::parse(src).unwrap();
-        let rep = tenon_verify::check_program(&prog);
-        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
-        let mir = lower_program_to_ssa_mir(&prog, &rep.mir);
+        let mir = lower_program_to_ssa_mir(&prog, &MirProofHints::default());
+        verify_mir_program(&mir).expect("optimized MIR must pass static verifier");
         let f = &mir.functions[0];
         assert!(f.folded_constants >= 2, "expected const folding of 20*3 and 10+60, got {}", f.folded_constants);
         assert!(f.dce_removed >= 1, "expected DCE to drop dead constants, got {}", f.dce_removed);

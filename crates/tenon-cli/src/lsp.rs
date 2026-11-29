@@ -497,8 +497,23 @@ impl LspServer {
                     1
                 };
                 let mut full_msg = d.message.clone();
+                if d.span.file_id == analyzed.active_file_id
+                    && (d.code.starts_with("V10")
+                        || matches!(
+                            d.code.as_str(),
+                            "E0410" | "E0411" | "E0412" | "E0413" | "E0420" | "E0421" | "E0430" | "E0440" | "E0441" | "E0442" | "E0443"
+                        ))
+                {
+                    if let Some(cond) = crate::extract_span_snippet(&doc.text, d.span) {
+                        full_msg.push_str(&format!("\ncondition: {}", cond));
+                    }
+                }
                 for note in &d.notes {
-                    full_msg.push_str(&format!("\nnote: {}", note));
+                    if note.starts_with("verdict:") {
+                        full_msg.push_str(&format!("\n{}", note));
+                    } else {
+                        full_msg.push_str(&format!("\nnote: {}", note));
+                    }
                 }
                 if !d.counterexample.is_empty() {
                     let ce: Vec<String> = d
@@ -3346,5 +3361,174 @@ pub pure fn inspect_tensor(t Tensor[1, 1, 2, 3, 4, DType = Float16]) Int {
             "expected Tensor[1,1,2,3,4,DType=Float16] inlay hint (rank=5, numel=24, 48B Float16), got {:?}",
             hints
         );
+    }
+
+    #[test]
+    fn cli_and_lsp_matching_engine_partial_fill_contract_diagnostics_ux() {
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let me_path = repo_root.join("examples/dogfood/matching_engine.tn");
+        let me_src = std::fs::read_to_string(&me_path).expect("read matching_engine.tn");
+
+        // 1. Correct implementation (`examples/dogfood/matching_engine.tn` with `apply_partial_fill`) -> PASS in CLI & LSP
+        let ok_prog = tenon_syntax::load_program_with_imports(&me_path).expect("load matching_engine.tn");
+        let ok_rep = tenon_verify::check_program(&ok_prog);
+        assert!(ok_rep.ok, "correct matching_engine.tn must verify cleanly: {:?}", ok_rep.diagnostics);
+
+        let me_uri = format!("file://{}", std::fs::canonicalize(&me_path).unwrap().display());
+        let run_lsp_diags = |uri: &str, text: &str| -> Vec<Value> {
+            let mut input = Vec::new();
+            input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })));
+            input.extend_from_slice(&frame(&json!({
+                "jsonrpc": "2.0", "method": "textDocument/didOpen",
+                "params": { "textDocument": { "uri": uri, "languageId": "tenon", "version": 1, "text": text } }
+            })));
+            input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null })));
+            input.extend_from_slice(&frame(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null })));
+            let mut reader = Cursor::new(input);
+            let mut output = Vec::new();
+            let mut server = LspServer::new();
+            assert!(server.run_loop(&mut reader, &mut output));
+            let msgs = read_all_messages(&output);
+            msgs.into_iter()
+                .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("textDocument/publishDiagnostics"))
+                .expect("publishDiagnostics notification")["params"]["diagnostics"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+
+        let ok_lsp_diags = run_lsp_diags(&me_uri, &me_src);
+        assert!(
+            ok_lsp_diags.is_empty(),
+            "LSP should publish 0 diagnostics for valid matching_engine.tn, got {:?}",
+            ok_lsp_diags
+        );
+
+        // 2. Boundary-buggy implementation: off-by-one `remaining_qty = o.qty - fill_qty - 1`
+        //    (Note: matching_engine.tn imports `std/db/sqlite.tn` with SQLITE_OK/SQLITE_DONE globals —
+        //    diagnostics MUST filter out unrelated globals & internal SSA/temp symbols!)
+        let buggy_src = me_src.replace(
+            "remaining_qty = o.qty - fill_qty,",
+            "remaining_qty = o.qty - fill_qty - 1,",
+        );
+        assert_ne!(buggy_src, me_src, "buggy replacement must apply");
+        let mut overlays = BTreeMap::new();
+        let canon_me = std::fs::canonicalize(&me_path).unwrap();
+        overlays.insert(canon_me.clone(), buggy_src.clone());
+        let buggy_prog = tenon_syntax::load_package_with_overlays(
+            &canon_me,
+            tenon_syntax::LoadMode::Production,
+            &BTreeMap::new(),
+            &overlays,
+        )
+        .expect("load buggy overlay");
+        let buggy_rep = tenon_verify::check_program(&buggy_prog);
+        assert!(!buggy_rep.ok, "off-by-one partial fill MUST fail verification");
+
+        let cli_rendered: String = buggy_rep
+            .diagnostics
+            .iter()
+            .map(|d| crate::format_rich_diagnostic_with_src(&canon_me.to_string_lossy(), &buggy_prog, d, Some(&buggy_src)))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // CLI must cite the failed source condition, explicit concrete-refutation verdict, and clean business variables
+        assert!(
+            cli_rendered.contains("= condition:")
+                && cli_rendered.contains("= verdict: refuted (concrete counterexample found)")
+                && cli_rendered.contains("= counterexample:")
+                && cli_rendered.contains("fill_qty =")
+                && cli_rendered.contains("o.qty ="),
+            "CLI diagnostic missing condition/verdict/clean business vars:\n{}",
+            cli_rendered
+        );
+        for noise in ["SQLITE_OK", "SQLITE_DONE", "__ssa_", "__dec_entry_", "__call_ret_", "o__qty", "len(fill_qty)", "result = 0"] {
+            assert!(
+                !cli_rendered.contains(noise),
+                "CLI diagnostic leaked internal/unrelated symbol `{}`:\n{}",
+                noise,
+                cli_rendered
+            );
+        }
+
+        // LSP must publish matching condition, verdict, and clean business variables
+        let buggy_lsp_diags = run_lsp_diags(&me_uri, &buggy_src);
+        assert!(!buggy_lsp_diags.is_empty(), "LSP must report buggy partial fill");
+        let lsp_msgs: String = buggy_lsp_diags
+            .iter()
+            .filter_map(|d| d["message"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(
+            lsp_msgs.contains("condition:")
+                && lsp_msgs.contains("verdict: refuted (concrete counterexample found)")
+                && lsp_msgs.contains("Z3 counterexample:")
+                && lsp_msgs.contains("fill_qty =")
+                && lsp_msgs.contains("o.qty ="),
+            "LSP diagnostic missing condition/verdict/clean business vars:\n{}",
+            lsp_msgs
+        );
+        for noise in ["SQLITE_OK", "SQLITE_DONE", "__ssa_", "__dec_entry_", "__call_ret_", "o__qty", "len(fill_qty)", "result = 0"] {
+            assert!(
+                !lsp_msgs.contains(noise),
+                "LSP diagnostic leaked internal/unrelated symbol `{}`:\n{}",
+                noise,
+                lsp_msgs
+            );
+        }
+
+        // 3. Undetermined (fail-closed) obligation MUST be explicitly distinguished from concrete counterexample!
+        let undet_src = r#"pub type NoZero = Float where self != 0.0
+pub fn nonlinear_prod(x Float, y Float) NoZero
+    requires x != 0.0 && y != 0.0
+{
+    x * y
+}
+"#;
+        let undet_prog = tenon_syntax::parse(undet_src).unwrap();
+        let undet_rep = tenon_verify::check_program(&undet_prog);
+        assert!(!undet_rep.ok, "nonlinear float product refinement must fail closed");
+        let undet_cli: String = undet_rep
+            .diagnostics
+            .iter()
+            .map(|d| crate::format_rich_diagnostic_with_src("undet.tn", &undet_prog, d, Some(undet_src)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Note: Z3 may either find a concrete underflow counterexample (subnormal * subnormal == 0.0)
+        // OR return `unknown` (undetermined). Check an explicitly unencodable call ensures (`V1005`) for
+        // deterministic undetermined verdict verification!
+        let undet_det_src = r#"pub fn unknown_oracle(x Int) Int { x + 1 }
+pub fn check_undet(x Int) Int
+    ensures result == unknown_oracle(x)
+{
+    x + 1
+}
+"#;
+        let undet_det_prog = tenon_syntax::parse(undet_det_src).unwrap();
+        let undet_det_rep = tenon_verify::check_program(&undet_det_prog);
+        assert!(!undet_det_rep.ok && undet_det_rep.diagnostics.iter().any(|d| d.code == "V1005"));
+        let undet_det_cli: String = undet_det_rep
+            .diagnostics
+            .iter()
+            .map(|d| crate::format_rich_diagnostic_with_src("undet_det.tn", &undet_det_prog, d, Some(undet_det_src)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            undet_det_cli.contains("= condition: result == unknown_oracle(x)")
+                && undet_det_cli.contains("= verdict: undetermined (solver could not prove obligation")
+                && !undet_det_cli.contains("= counterexample:"),
+            "CLI undetermined diagnostic should clearly report undetermined without fake counterexample:\n{}",
+            undet_det_cli
+        );
+        let undet_lsp = run_lsp_diags("file:///tmp/undet_det.tn", undet_det_src);
+        let undet_lsp_msg = undet_lsp[0]["message"].as_str().unwrap_or("");
+        assert!(
+            undet_lsp_msg.contains("condition: result == unknown_oracle(x)")
+                && undet_lsp_msg.contains("verdict: undetermined (solver could not prove obligation")
+                && !undet_lsp_msg.contains("Z3 counterexample:"),
+            "LSP undetermined diagnostic should clearly report undetermined without fake counterexample:\n{}",
+            undet_lsp_msg
+        );
+        let _ = undet_cli;
     }
 }

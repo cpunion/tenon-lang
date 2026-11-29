@@ -1493,6 +1493,8 @@ int64_t tenon_time_now_ns(void) {
     LARGE_INTEGER cnt;
     QueryPerformanceCounter(&cnt);
     return (int64_t)((double)cnt.QuadPart * 1e9 / (double)(freq.QuadPart > 0 ? freq.QuadPart : 1));
+#elif defined(__APPLE__)
+    return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

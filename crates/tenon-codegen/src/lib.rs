@@ -3856,6 +3856,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
     ) -> Result<Value, String> {
         let mut ctemps = Vec::new();
         let c = self.lower_expr_borrowed(cond, &mut ctemps)?;
+        if self.terminated {
+            return Ok(c);
+        }
         self.flush_temps(&ctemps);
 
         let z = self.builder.ins().iconst(types::I64, 0);
@@ -4410,6 +4413,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
             } => {
                 let mut ltemps = Vec::new();
                 let l = self.lower_expr_borrowed(left, &mut ltemps)?;
+                if self.terminated {
+                    return Ok(l);
+                }
                 self.flush_temps(&ltemps);
                 let z = self.builder.ins().iconst(types::I64, 0);
                 let lb = self.builder.ins().icmp(IntCC::NotEqual, l, z);
@@ -4428,12 +4434,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 self.builder.seal_block(rhs_b);
                 let mut rtemps = Vec::new();
                 let r = self.lower_expr_borrowed(right, &mut rtemps)?;
-                self.flush_temps(&rtemps);
-                let rz = self.builder.ins().iconst(types::I64, 0);
-                let rb = self.builder.ins().icmp(IntCC::NotEqual, r, rz);
-                let rval = self.builder.ins().uextend(types::I64, rb);
-                self.builder.ins().jump(merge_b, &[rval.into()]);
-
+                if !self.terminated {
+                    self.flush_temps(&rtemps);
+                    let rz = self.builder.ins().iconst(types::I64, 0);
+                    let rb = self.builder.ins().icmp(IntCC::NotEqual, r, rz);
+                    let rval = self.builder.ins().uextend(types::I64, rb);
+                    self.builder.ins().jump(merge_b, &[rval.into()]);
+                }
+                // `merge_b` is always reachable via `short_b`!
+                self.terminated = false;
                 self.builder.switch_to_block(merge_b);
                 self.builder.seal_block(merge_b);
                 Ok(self.builder.block_params(merge_b)[0])
@@ -4445,6 +4454,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
             } => {
                 let mut ltemps = Vec::new();
                 let l = self.lower_expr_borrowed(left, &mut ltemps)?;
+                if self.terminated {
+                    return Ok(l);
+                }
                 self.flush_temps(&ltemps);
                 let z = self.builder.ins().iconst(types::I64, 0);
                 let lb = self.builder.ins().icmp(IntCC::NotEqual, l, z);
@@ -4463,12 +4475,15 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 self.builder.seal_block(rhs_b);
                 let mut rtemps = Vec::new();
                 let r = self.lower_expr_borrowed(right, &mut rtemps)?;
-                self.flush_temps(&rtemps);
-                let rz = self.builder.ins().iconst(types::I64, 0);
-                let rb = self.builder.ins().icmp(IntCC::NotEqual, r, rz);
-                let rval = self.builder.ins().uextend(types::I64, rb);
-                self.builder.ins().jump(merge_b, &[rval.into()]);
-
+                if !self.terminated {
+                    self.flush_temps(&rtemps);
+                    let rz = self.builder.ins().iconst(types::I64, 0);
+                    let rb = self.builder.ins().icmp(IntCC::NotEqual, r, rz);
+                    let rval = self.builder.ins().uextend(types::I64, rb);
+                    self.builder.ins().jump(merge_b, &[rval.into()]);
+                }
+                // `merge_b` is always reachable via `short_b`!
+                self.terminated = false;
                 self.builder.switch_to_block(merge_b);
                 self.builder.seal_block(merge_b);
                 Ok(self.builder.block_params(merge_b)[0])
