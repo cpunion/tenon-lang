@@ -3,7 +3,7 @@ pub(crate) mod checker_builtins;
 pub mod db;
 pub mod evolve;
 pub mod gpu_graph;
-mod gpu_writes;
+pub mod gpu_writes;
 pub mod l0;
 pub mod mir;
 pub mod mir_verify;
@@ -1773,6 +1773,11 @@ pub pure fn illegal_pure(v Int) Int {
         assert!(!certs.is_empty());
         let _ = export_proof_certificates(&cert_dir, &certs).unwrap();
         let audit = verify_proof_certificates_dir(&cert_dir, "auto").unwrap();
+        let first = &certs[0];
+        let path = cert_dir.join(format!("vc_{:04}_{}.smt2", first.index, &first.sha256[..12]));
+        std::fs::write(&path, format!("{}\n; replay annotation\n", first.smtlib2)).unwrap();
+        let changed = verify_proof_certificates_dir(&cert_dir, "auto").unwrap();
+        assert!(!changed.ok && changed.failed.iter().any(|s| s.contains("SHA-256 mismatch")));
         let _ = std::fs::remove_dir_all(&cert_dir);
         assert!(audit.ok && audit.verified == audit.total && audit.total >= 2, "audit failed: {:?}", audit);
 

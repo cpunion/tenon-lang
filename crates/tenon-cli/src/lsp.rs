@@ -2950,7 +2950,10 @@ pub fn bad_call() Int {
 "#;
         // First open valid code (without `pkt.`) to test diagnostics + hover + definition + completion + symbols + fmt
         let valid_with_refinement_err = sample_src.replace("    pkt.\n", "");
-        let uri = "file:///tmp/tenon_lsp_unit_test.tn";
+        // Package loading includes sibling .tn files; isolate the overlay from other tests.
+        let dir = std::env::temp_dir().join(format!("tenon_lsp_lifecycle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uri = path_to_uri(&dir.canonicalize().unwrap().join("main.tn"));
 
         let mut input = Vec::new();
         input.extend_from_slice(&frame(&json!({
@@ -3006,6 +3009,7 @@ pub fn bad_call() Int {
         assert!(server.run_loop(&mut reader, &mut output));
 
         let msgs = read_all_messages(&output);
+        std::fs::remove_dir(dir).unwrap();
         // 1. Initialize response advertises capabilities
         let init_resp = msgs.iter().find(|m| m.get("id") == Some(&json!(1))).unwrap();
         assert_eq!(init_resp["result"]["capabilities"]["hoverProvider"], json!(true));

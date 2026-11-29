@@ -134,3 +134,14 @@ test fn test_tg_matmul_exact_host_reference() {
     let ch Matrix[1, 1, Float16] = tg_matmul(ah, bh)
     assert float_to_int(ch.data[0] as Float) == 6
 }
+
+test fn test_host_row_add_and_relu() {
+    let a = tensor2d_from_data(2,2,[-1.0 as Float32,3.0 as Float32,2.0 as Float32,-4.0 as Float32])
+    let bias = tensor2d_from_data(1,2,[0.5 as Float32,1.0 as Float32])
+    let sum = tg_add(a,bias)
+    let y = tg_relu(sum)
+    assert sum.data[0] == (-0.5 as Float32) && sum.data[3] == (-3.0 as Float32)
+    assert y.rows == 2 && y.cols == 2 && len(y.data) == 4
+    assert y.data[0] == (0.0 as Float32) && y.data[1] == (4.0 as Float32)
+    assert y.data[2] == (2.5 as Float32) && y.data[3] == (0.0 as Float32)
+}

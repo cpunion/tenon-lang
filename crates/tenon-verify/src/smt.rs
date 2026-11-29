@@ -54,13 +54,13 @@ pub fn export_proof_certificates(
         manifest.push(serde_json::json!({
             "index": c.index,
             "file": fname,
-            "sha256": c.sha256,
+            "sha256": format!("{:x}", Sha256::digest(c.smtlib2.as_bytes())),
             "expected": "unsat"
         }));
     }
     let mpath = dir.join("proof_manifest.json");
     let mjson = serde_json::to_string_pretty(&serde_json::json!({
-        "format": "tenon-smtlib2-proof-certificates-v1",
+        "format": "tenon-smtlib2-proof-certificates-v2",
         "count": certs.len(),
         "certificates": manifest
     }))
@@ -97,6 +97,14 @@ pub fn verify_proof_certificates_dir(
         .and_then(|c| c.as_array())
         .ok_or_else(|| "proof_manifest.json missing `certificates` array".to_string())?;
 
+    let legacy = match val.get("format").and_then(|v| v.as_str()) {
+        Some("tenon-smtlib2-proof-certificates-v1") => true,
+        Some("tenon-smtlib2-proof-certificates-v2") => false,
+        _ => return Err("unknown proof certificate format".into()),
+    };
+    if val["count"].as_u64() != Some(certs.len() as u64) {
+        return Err("proof manifest count mismatch".into());
+    }
     let chosen_solver = if solver == "auto" {
         if Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()) {
             "z3"
@@ -116,17 +124,46 @@ pub fn verify_proof_certificates_dir(
             .get("file")
             .and_then(|f| f.as_str())
             .unwrap_or("<missing>");
-        let fpath = dir.join(fname);
-        if !fpath.is_file() {
-            failed.push(format!("{}: file missing", fname));
+        if std::path::Path::new(fname).file_name().and_then(|s| s.to_str()) != Some(fname)
+            || entry["expected"].as_str() != Some("unsat") {
+            failed.push(format!("invalid certificate entry: {fname}"));
+            continue;
+        }
+        let bytes = match std::fs::read(dir.join(fname)) {
+            Ok(bytes) => bytes,
+            Err(e) => { failed.push(format!("{fname}: {e}")); continue }
+        };
+        let digest = entry["sha256"].as_str().unwrap_or("");
+        let valid = if legacy {
+            // v1 identified the original solver query and added a deterministic replay header.
+            let index = entry["index"].as_u64().unwrap_or(0);
+            let header = format!("; Tenon Independent SMT-LIB2 Proof Certificate #{index}\n; SHA-256: {digest}\n; Verify independently: z3 <file.smt2>  (expected: unsat)\n");
+            bytes.strip_prefix(header.as_bytes()).is_some_and(|body| {
+                let hash = Sha256::new().chain_update(body);
+                format!("{:x}", hash.clone().finalize()) == digest
+                    || format!("{:x}", hash.chain_update(b"(get-model)\n").finalize()) == digest
+            })
+        } else {
+            format!("{:x}", Sha256::digest(&bytes)) == digest
+        };
+        if !valid {
+            failed.push(format!("{fname}: SHA-256 mismatch"));
             continue;
         }
         let mut cmd = Command::new(chosen_solver);
-        if chosen_solver == "cvc5" {
-            cmd.arg("--lang=smt2");
-        }
-        cmd.arg(&fpath);
-        match cmd.output() {
+        if chosen_solver == "cvc5" { cmd.arg("--lang=smt2"); } else { cmd.arg("-in"); }
+        // Replay exactly the bytes we hashed, including if the file changes concurrently.
+        let output = (|| -> std::io::Result<_> {
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+            let mut stdin = child.stdin.take().unwrap();
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(move || stdin.write_all(&bytes));
+                let output = child.wait_with_output()?;
+                writer.join().unwrap()?;
+                Ok(output)
+            })
+        })();
+        match output {
             Ok(out) => {
                 let first = String::from_utf8_lossy(&out.stdout)
                     .lines()
@@ -134,7 +171,7 @@ pub fn verify_proof_certificates_dir(
                     .unwrap_or("")
                     .trim()
                     .to_string();
-                if out.status.success() && first == "unsat" {
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "unsat" {
                     verified += 1;
                 } else {
                     failed.push(format!(

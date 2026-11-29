@@ -1,18 +1,19 @@
-// Hosted Float32 graph execution. The bias has shape [M,N]; expand a row bias explicitly.
+// Hosted FP32 graphs. Each bias is [M,N] or a broadcast [1,N] row.
 import "std/gpu/tensor.tn"
 
 @c_src("native/linear_relu.m")
+@c_src("native/linear_cuda.c")
 @link(framework = "Metal")
 @link(framework = "Foundation")
 extern "C" {
     fn tn_linear_relu_last() Int
     fn tn_linear_relu_record(value Int) Int
-    fn tn_linear_relu_metal_status() Int
-    fn tn_linear_relu_metal_run(a Ptr[UInt8], b Ptr[UInt8], bias Ptr[UInt8], out Ptr[UInt8], m Int, k Int, n Int) Int
+    fn tn_linear_backend_status() Int
+    fn tn_linear_graph_run(a Ptr[UInt8], w Ptr[UInt8], b Ptr[UInt8], w2 Ptr[UInt8], b2 Ptr[UInt8], out Ptr[UInt8], geometry Ptr[UInt8]) Int
 }
 
 pub enum FallbackPolicy { AllowCpuFallback, RequireGpu, CpuOnly }
-pub enum GraphBackend { CpuBackend, MetalBackend }
+pub enum GraphBackend { CpuBackend, MetalBackend, CudaBackend }
 pub record ExecTrace {
     actual_backend GraphBackend
     fused_passes Int
@@ -24,16 +25,20 @@ pub record GraphExecution {
 }
 
 fn graph_trace(status Int) ExecTrace {
-    let backend = if status == 1 { MetalBackend } else { CpuBackend }
-    let passes = if status == 1 { 1 } else { 0 }
-    let reason = if status == 1 {
+    let backend = if status == 1 || status == 3 { MetalBackend } else if status == 2 || status == 4 { CudaBackend } else { CpuBackend }
+    let passes = if status == 3 || status == 4 { 2 } else if status > 0 { 1 } else { 0 }
+    let reason = if status > 0 {
         ""
     } else if status == -3 {
         "CPU requested"
     } else if status == 0 {
-        "no Metal device"
+        "no supported GPU device"
     } else if status == -5 {
         "Metal cannot guarantee IEEE Float32 for this input range"
+    } else if status == -7 {
+        "invalid graph tensor geometry or backing length"
+    } else if status == -6 {
+        "CUDA initialization or execution failed"
     } else if status == -1 {
         "Metal pipeline unavailable"
     } else {
@@ -57,67 +62,118 @@ fn graph_transport(xs List[Float32]) List[Float] {
     data
 }
 
-fn graph_reference(a Tensor2D, b Tensor2D, bias Tensor2D, status Int) GraphExecution
-    requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
-    requires a.cols == b.rows && bias.rows == a.rows && bias.cols == b.cols
-    requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
-    requires len(bias.data) == bias.rows * bias.cols
-{
-    let p = tensor2d_matmul(a, b)
-    let output = tensor2d_add_relu(p, bias)
+fn graph_try(a Tensor2D, w Tensor2D, b Tensor2D, w2 Tensor2D, b2 Tensor2D, second Bool, policy FallbackPolicy) Result[GraphExecution, Int] {
+    if a.rows < 1 || a.rows > 4096 || a.cols < 1 || a.cols > 4096 || w.cols < 1 || w.cols > 4096 ||
+        w.rows != a.cols || (b.rows != 1 && b.rows != a.rows) || b.cols != w.cols { return Err(-7) }
+    if len(a.data) != a.rows*a.cols || len(w.data) != w.rows*w.cols || len(b.data) != b.rows*b.cols { return Err(-7) }
+    if second && (w2.rows != w.cols || w2.cols < 1 || w2.cols > 4096 ||
+        (b2.rows != 1 && b2.rows != a.rows) || b2.cols != w2.cols) { return Err(-7) }
+    if second && (len(w2.data) != w2.rows*w2.cols || len(b2.data) != b2.rows*b2.cols) { return Err(-7) }
+    if (match policy { CpuOnly => true _ => false }) { return Err(-3) }
+    let ready = unsafe { tn_linear_backend_status() }
+    if ready != 1 && ready != 2 { return Err(ready) }
+    let aa = graph_transport(a.data)
+    let ww = graph_transport(w.data)
+    let bb = graph_transport(b.data)
+    let ww2 List[Float] = if second { graph_transport(w2.data) } else { [] }
+    let bb2 List[Float] = if second { graph_transport(b2.data) } else { [] }
+    let cols = if second { w2.cols } else { w.cols }
+    let n2 = if second { w2.cols } else { 0 }
+    let geometry List[Int] = [a.rows, a.cols, w.cols, b.rows, n2, b2.rows]
+    let count = a.rows * cols
+    let host List[Float] = list_filled(count, 0.0)
+    let status = unsafe {
+        tn_linear_graph_run(list_data_ptr(aa), list_data_ptr(ww), list_data_ptr(bb),
+            list_data_ptr(ww2), list_data_ptr(bb2), list_data_ptr(host), list_data_ptr(geometry))
+    }
+    if status != 1 && status != 2 { return Err(status) }
+    var data List[Float32] = list_filled(count, 0.0 as Float32)
+    var i = 0
+    while i < count invariant len(data) == count {
+        data[i] = host[i] as Float32
+        i += 1
+    }
+    let completed = if second { status + 2 } else { status }
+    let _ = unsafe { tn_linear_relu_record(completed) }
+    let output Tensor2D = Tensor2D { rows = a.rows, cols = cols, data = data }
+    Ok(GraphExecution { output = output, trace = graph_trace(completed) })
+}
+
+fn graph_cpu_result(output Tensor2D, status Int) GraphExecution {
     let _ = unsafe { tn_linear_relu_record(status) }
     GraphExecution { output = output, trace = graph_trace(status) }
 }
 
-/// Executes relu(A @ B + bias) with FP32 accumulation. A successful Metal trace follows command completion.
-pub fn gpu_run_linear_relu(a Tensor2D, b Tensor2D, bias Tensor2D, policy FallbackPolicy) Result[GraphExecution, Text]
-    requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
-    requires a.cols == b.rows && bias.rows == a.rows && bias.cols == b.cols
-    requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+fn graph_error(status Int) Text {
+    let _ = unsafe { tn_linear_relu_record(-4) }
+    graph_trace(status).fallback_reason
+}
+
+pub fn gpu_run_linear_relu(a Tensor2D, w Tensor2D, bias Tensor2D, policy FallbackPolicy) Result[GraphExecution, Text]
+    requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096
+    requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
+    requires len(a.data) == a.rows * a.cols && len(w.data) == w.rows * w.cols
     requires len(bias.data) == bias.rows * bias.cols
 {
-    let cpu = match policy { CpuOnly => true _ => false }
-    if cpu { return Ok(graph_reference(a, b, bias, -3)) }
-    var status = unsafe { tn_linear_relu_metal_status() }
-    if status == 1 {
-        let aa = graph_transport(a.data)
-        let bb = graph_transport(b.data)
-        let cc = graph_transport(bias.data)
-        let count = a.rows * b.cols
-        let host List[Float] = list_filled(count, 0.0)
-        status = unsafe {
-            tn_linear_relu_metal_run(list_data_ptr(aa), list_data_ptr(bb), list_data_ptr(cc),
-                list_data_ptr(host), a.rows, a.cols, b.cols)
-        }
-        if status == 1 {
-            var data List[Float32] = list_filled(count, 0.0 as Float32)
-            var i = 0
-            while i < count invariant len(data) == count {
-                data[i] = host[i] as Float32
-                i += 1
+    match graph_try(a,w,bias,w,bias,false,policy) {
+        Ok(run) => Ok(run)
+        Err(s) if s == -7 => Err(graph_error(s))
+        Err(status) => match policy {
+            RequireGpu => Err(graph_error(status))
+            _ => {
+                let product = tensor2d_matmul(a,w)
+                let first = tensor2d_add_relu(product,bias)
+                Ok(graph_cpu_result(first, status))
             }
-            let output Tensor2D = Tensor2D { rows = a.rows, cols = b.cols, data = data }
-            let _ = unsafe { tn_linear_relu_record(1) }
-            return Ok(GraphExecution { output = output, trace = graph_trace(1) })
         }
-    }
-    match policy {
-        RequireGpu => {
-            let _ = unsafe { tn_linear_relu_record(-4) }
-            Err(graph_trace(status).fallback_reason)
-        }
-        _ => Ok(graph_reference(a, b, bias, status))
     }
 }
 
-/// Automatic execution for shape-checked Float32 graphs.
-pub fn gpu_auto_linear_relu(a Tensor2D, b Tensor2D, bias Tensor2D) Tensor2D
-    requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
-    requires a.cols == b.rows && bias.rows == a.rows && bias.cols == b.cols
-    requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
+pub fn gpu_auto_linear_relu(a Tensor2D, w Tensor2D, bias Tensor2D) Tensor2D
+    requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096
+    requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
+    requires len(a.data) == a.rows * a.cols && len(w.data) == w.rows * w.cols
     requires len(bias.data) == bias.rows * bias.cols
 {
-    match gpu_run_linear_relu(a, b, bias, AllowCpuFallback) {
+    match gpu_run_linear_relu(a, w, bias,AllowCpuFallback) {
+        Ok(run) => run.output
+        Err(reason) => { let _ = tg_host_unsupported(reason); bias }
+    }
+}
+
+pub fn gpu_run_mlp(a Tensor2D, w Tensor2D, bias Tensor2D, w2 Tensor2D, bias2 Tensor2D, policy FallbackPolicy) Result[GraphExecution, Text]
+    requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096
+    requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
+    requires len(a.data) == a.rows * a.cols && len(w.data) == w.rows * w.cols
+    requires len(bias.data) == bias.rows * bias.cols
+    requires w2.cols <= 4096 && w.cols == w2.rows && (bias2.rows == 1 || bias2.rows == a.rows) && bias2.cols == w2.cols
+    requires len(w2.data) == w2.rows * w2.cols && len(bias2.data) == bias2.rows * bias2.cols
+{
+    match graph_try(a,w,bias,w2,bias2,true,policy) {
+        Ok(run) => Ok(run)
+        Err(s) if s == -7 => Err(graph_error(s))
+        Err(status) => match policy {
+            RequireGpu => Err(graph_error(status))
+            _ => {
+                let product = tensor2d_matmul(a,w)
+                let first = tensor2d_add_relu(product,bias)
+                let product2 = tensor2d_matmul(first,w2)
+                let output = tensor2d_add_relu(product2,bias2)
+                Ok(graph_cpu_result(output, status))
+            }
+        }
+    }
+}
+
+pub fn gpu_auto_mlp(a Tensor2D, w Tensor2D, bias Tensor2D, w2 Tensor2D, bias2 Tensor2D) Tensor2D
+    requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096
+    requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
+    requires len(a.data) == a.rows * a.cols && len(w.data) == w.rows * w.cols
+    requires len(bias.data) == bias.rows * bias.cols
+    requires w2.cols <= 4096 && w.cols == w2.rows && (bias2.rows == 1 || bias2.rows == a.rows) && bias2.cols == w2.cols
+    requires len(w2.data) == w2.rows * w2.cols && len(bias2.data) == bias2.rows * bias2.cols
+{
+    match gpu_run_mlp(a, w, bias, w2, bias2,AllowCpuFallback) {
         Ok(run) => run.output
         Err(reason) => { let _ = tg_host_unsupported(reason); bias }
     }

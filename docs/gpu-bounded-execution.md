@@ -13,25 +13,48 @@ pub fn clear(inout out List[Float32]) {
 
 For each output binding, E0843 checks every pair of write sites, including a site paired with itself. Z3 checks whether two distinct invocations can reach the sites with the same index. A collision reports both coordinates, the write index and the source lines. For the example above, using only the x coordinate for the index causes an overlap between rows. Successful proofs appear in `tenon check` and CodeLens. `tenon check --emit-proofs DIR FILE` exports the SMT obligations.
 
-The scope is the declared grid, entry contracts and one output binding at a time. When using local or group IDs, also specify the actual `group_x`, `group_y`, and `group_z`. The host launching the shader must supply those dimensions. External binding aliases, read/write hazards and buffer capacity require separate checks. Overlapping writes separated by a barrier are conservatively reported. E0842 handles participation in workgroup barriers independently.
+The scope is the declared grid, entry contracts and one output binding at a time. When using local or group IDs, also specify the actual `group_x`, `group_y`, and `group_z`. Managed launches enforce the declared geometry and validate buffer bindings as described below. The write-pair proof does not cover reads racing with writes inside the same buffer. Overlapping writes separated by a barrier are conservatively reported. E0842 handles participation in workgroup barriers independently.
 
 The modeled subset includes signed 32-bit shader arithmetic with overflow checks, wrapping UInt32 arithmetic, casts between these widths, scalar parameters, lexical bindings and conditional statements. Missing partial dimensions, unsupported index calculations and solver limits produce an unproved diagnostic for an explicitly bounded kernel. Existing kernels without dispatch dimensions retain the E0843 precheck and show their unproved status in the CLI and LSP.
 
-## Automatic Metal execution
+## Launching a bounded kernel
 
-Import `std/gpu/runtime.tn`. A hosted `@gpu_graph` using the following Float32 composition is lowered by the common JIT/AOT pass.
+The generated WebGPU host's `dispatch` takes **workgroup counts**. Each count times the generated WGSL workgroup dimension must equal the proven grid. Explicit group dimensions are used as declared. Otherwise the emitter uses the largest divisor of the grid width up to 64 and one thread on each other axis. Buffers can be supplied directly or as `{buffer, offset, size}` views. For each modeled read and write the compiler derives a minimum binding extent from the accessible indices. The host checks the supplied range and rejects overlapping bindings whenever either is writable.
+
+The standard Metal bridge reads the same manifest from the emitted MSL. `tn_metal_dispatch_compute4` takes global thread counts. `tn_metal_dispatch_threadgroups4` takes group counts and threads per group. Both check whole-buffer lengths, exclusive bindings and geometry before encoding a command. Scalar entry predicates, unsupported layouts, or a fused entry without a matching bounded proof prevent managed bounded dispatch. Raw driver calls made directly by the application are outside this contract.
+
+Export certificates with `tenon check --emit-proofs DIR FILE` and replay them with `tenon verify-proofs DIR --solver z3`. The v2 manifest hashes the exact bytes supplied to the solver. The auditor also supports v1 query hashes. A digest mismatch or an answer other than a single successful `unsat` fails the audit. The manifest must come from a trusted build.
+
+## Automatic hosted Float32 execution
+
+Import `std/gpu/runtime.tn`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu_graph` function can run through both Cranelift JIT and LLVM AOT. For example:
 
 ```tenon
-let product = tensor2d_matmul(a, b)
-tensor2d_add_relu(product, bias)
+let h = tg_relu(tg_add(tensor2d_matmul(a, w), bias))
+tensor2d_add_relu(tensor2d_matmul(h, w2), bias2)
 ```
 
-The inputs have shapes `[M,K]`, `[K,N]` and `[M,N]`, with dimensions from 1 to 4096. The bias is elementwise. A caller with a row bias expands it to `[M,N]` before the call. The runtime uploads FP32 buffers and executes one fused Metal kernel on an available device. Pipeline and command queue creation are cached. A completed call exposes a thread-local receipt through `gpu_last_linear_relu_trace()`. The equivalent CPU reference is available on every hosted platform in this slice.
+The compiler recognizes the standard implementations in nested or named-intermediate form. Each layer accepts a row bias `[1,N]` or a full bias `[M,N]`. It checks the backing lengths and supports dimensions from 1 to 4096. The GPU performs a separate Float32 multiply and add for each dot-product term. Generic `tg_matmul` retains its wider CPU accumulator. The two-layer path keeps the intermediate on device and reads back only the final output.
 
-`gpu_run_linear_relu(a,b,bias,policy)` returns `Result[GraphExecution,Text]`. `AllowCpuFallback` attempts Metal and records a reason when CPU computes the result. `CpuOnly` runs the reference implementation. `RequireGpu` returns an error if Metal is unavailable or execution fails. Metal can flush FP32 subnormals. During upload the runtime checks the binary precision of each input and selects the IEEE CPU reference if it cannot guarantee normal nonzero intermediates. Non-finite inputs use the same policy. The trace or strict-mode error identifies the numerical reason. The pass matches the standard library implementations and a single immutable intermediate with direct tensor arguments. Other graph shapes follow their existing execution paths. Host transport currently stages through double-width scalar lists shared by the JIT and AOT ABIs.
+`gpu_run_linear_relu` and `gpu_run_mlp` accept an explicit policy. `CpuOnly` runs the reference. `AllowCpuFallback` attempts the device and records the reason for fallback. `RequireGpu` returns an error when the backend cannot execute the graph under its numerical contract. The result includes the actual backend and completed GPU passes. An ordinary graph call exposes the same information through `gpu_last_linear_relu_trace()`. The Metal backend checks inputs and intermediates for ranges where subnormal flushing could change the result. The Linux CUDA backend dynamically loads the driver and retains the primary context. It uses PTX with explicit rounding and separate multiply and add.
 
-The complete example is `examples/gpu/linear_relu.tn`. Run it with `tenon run` or build it with `tenon build --opt O2`. It checks the actual backend, the strict policy and all four elements of a rectangular matrix result.
+## M4 Max timing
+
+These are end-to-end LLVM AOT `-O3` medians on Apple M4 Max, including host packing, device transfer, compute and final readback. Each cell uses five fresh processes. Cold measures the first call in each process. Warm takes the median of seven further calls in each process, then the median across processes. CPU and GPU order alternates by round. Each iteration checks every element against an independent value.
+
+| Layers | Square size | Cold CPU / Metal (ms) | Warm CPU / Metal (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 64 | 0.105 / 39.360 | 0.100 / 0.267 |
+| 1 | 128 | 0.976 / 44.061 | 0.965 / 0.382 |
+| 1 | 256 | 10.202 / 39.600 | 10.133 / 0.741 |
+| 2 | 64 | 0.213 / 42.479 | 0.202 / 0.334 |
+| 2 | 128 | 2.011 / 40.394 | 1.886 / 0.542 |
+| 2 | 256 | 20.623 / 43.068 | 20.364 / 1.057 |
+
+128 was the first sampled width with faster warm GPU execution for either depth. CPU won the cold comparison at all six sampled widths from 4 to 256. The runtime exposes the choice through its policy. Applications can use the cold and warm results for their expected number of calls. [All raw samples](../benchmarks/gpu/hosted_mlp/results_m4_max.json) and [benchmark runner](../benchmarks/gpu/hosted_mlp/run.py).
 
 ## Differential checks
 
 `python3 tests/gpu/differential.py --webgpu --require-metal` runs ten seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/tenon-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
+
+Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. For this milestone Metal has physical M4 Max measurements. The CUDA PTX has been assembled for SM 8.9. Physical NVIDIA results are pending.

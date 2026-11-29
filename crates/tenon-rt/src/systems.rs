@@ -2588,6 +2588,8 @@ mod reactor_tests {
 
 // Shared with native AOT executables via the std/gpu/runtime.tn companion source.
 unsafe extern "C" {
+    pub fn tn_linear_backend_status() -> i64;
+    pub fn tn_linear_graph_run(a:*const f64,w:*const f64,b:*const f64,w2:*const f64,b2:*const f64,out:*mut f64,shape:*const i64) -> i64;
     pub fn tn_linear_relu_last() -> i64;
     pub fn tn_linear_relu_record(value: i64) -> i64;
     pub fn tn_linear_relu_metal_status() -> i64;

@@ -2,6 +2,7 @@ pub mod ast;
 pub mod comptime;
 pub mod derive;
 pub mod layout;
+pub mod graph_calls;
 pub mod lexer;
 pub mod parser;
 pub mod project;

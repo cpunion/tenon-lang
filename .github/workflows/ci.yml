@@ -63,22 +63,20 @@ jobs:
             test -f "${drivers[0]}"
             export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
             python3 tests/gpu/differential.py --webgpu
+            ./target/release/tenon build tests/gpu/bounded_copy.tn -o "$RUNNER_TEMP/bounded" --emit-webgpu "$RUNNER_TEMP/bounded.mjs"
+            deno run --unstable-webgpu --allow-read tests/gpu/managed_dispatch.js "file://$RUNNER_TEMP/bounded.mjs"
           else
             python3 tests/gpu/differential.py
+            ./target/release/tenon build tests/gpu/bounded_copy.tn -o "$RUNNER_TEMP/bounded" --emit-msl "$RUNNER_TEMP/bounded.metal"
+            clang -O2 -fobjc-arc tests/gpu/managed_metal.m std/gpu/metal/metal_shim.m -framework Metal -framework Foundation -o "$RUNNER_TEMP/managed"
+            "$RUNNER_TEMP/managed" "$RUNNER_TEMP/bounded.metal" || test "$?" -eq 77
           fi
 
-      - name: Check automatic linear graph numerical output, backend trace and RequireGpu
+      - name: Execute one- and two-layer graphs through Cranelift and LLVM
         shell: bash
         run: |
-          ./target/release/tenon run examples/gpu/linear_relu.tn > "$RUNNER_TEMP/graph-jit"
-          ./target/release/tenon build examples/gpu/linear_relu.tn --opt O2 -o "$RUNNER_TEMP/linear-relu"
-          TENON_PRINT_STATS=1 "$RUNNER_TEMP/linear-relu" > "$RUNNER_TEMP/graph-aot"
-          for log in "$RUNNER_TEMP/graph-jit" "$RUNNER_TEMP/graph-aot"; do
-            cat "$log"
-            grep -q 'main() => 0' "$log"
-            grep -q 'live_objects=0' "$log"
-            if [[ "$RUNNER_OS" == Linux ]]; then grep -qx '0' "$log"; fi
-          done
+          if [[ "$RUNNER_OS" == Linux ]]; then expected=cpu; else expected=auto; fi
+          python3 tests/gpu/check_mlp.py --expect "$expected"
 
       - name: Compare rectangular Float32 graph with CPU under cancellation
         run: |

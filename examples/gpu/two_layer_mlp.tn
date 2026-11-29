@@ -1,0 +1,50 @@
+import "std/gpu/runtime.tn"
+
+@gpu_graph
+pub fn model(a Tensor2D, w Tensor2D, bias Tensor2D, w2 Tensor2D, bias2 Tensor2D) Tensor2D
+    requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096
+    requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
+    requires len(a.data) == a.rows * a.cols && len(w.data) == w.rows * w.cols
+    requires len(bias.data) == bias.rows * bias.cols
+    requires w2.cols <= 4096 && w.cols == w2.rows && (bias2.rows == 1 || bias2.rows == a.rows) && bias2.cols == w2.cols
+    requires len(w2.data) == w2.rows * w2.cols && len(bias2.data) == bias2.rows * bias2.cols
+{
+    let h = tg_relu(tg_add(tensor2d_matmul(a,w),bias))
+    tensor2d_add_relu(tensor2d_matmul(h,w2),bias2)
+}
+
+pub fn main() Int {
+    let a = tensor2d_from_data(2,3,[1.0 as Float32,-2.0 as Float32,0.5 as Float32,4.0 as Float32,1.0 as Float32,-1.0 as Float32])
+    let w = tensor2d_from_data(3,2,[2.0 as Float32,-1.0 as Float32,3.0 as Float32,0.5 as Float32,4.0 as Float32,2.0 as Float32])
+    let bias = tensor2d_from_data(1,2,[1.0 as Float32,2.0 as Float32])
+    let w2 = tensor2d_from_data(2,3,[1.0 as Float32,0.5 as Float32,-2.0 as Float32,3.0 as Float32,-1.0 as Float32,1.0 as Float32])
+    let bias2 = tensor2d_from_data(1,3,[1.0 as Float32,-2.0 as Float32,2.0 as Float32])
+    let output = model(a,w,bias,w2,bias2)
+    let backend = match gpu_last_linear_relu_trace() {
+        None => -1
+        Some(trace) => match trace.actual_backend {
+            CpuBackend => if trace.fused_passes == 0 { 0 } else { -1 }
+            MetalBackend => if trace.fused_passes == 2 { 1 } else { -1 }
+            CudaBackend => if trace.fused_passes == 2 { 2 } else { -1 }
+        }
+    }
+    let _ = print_int(backend)
+    let expected List[Float32] = [4.0 as Float32,0.0 as Float32,3.0 as Float32,9.0 as Float32,2.0 as Float32,0.0 as Float32]
+    let cpu_ok = match gpu_run_mlp(a,w,bias,w2,bias2,CpuOnly) {
+        Ok(cpu) => {
+            var ok = true
+            var i = 0
+            while i < 6 {
+                if output.data[i] != expected[i] || cpu.output.data[i] != expected[i] { ok = false }
+                i += 1
+            }
+            ok
+        }
+        Err(_) => false
+    }
+    let strict_ok = match gpu_run_mlp(a,w,bias,w2,bias2,RequireGpu) {
+        Ok(run) => run.trace.fused_passes == 2 && backend > 0
+        Err(reason) => len(reason) > 0 && backend == 0
+    }
+    if backend >= 0 && cpu_ok && strict_ok { 0 } else { 1 }
+}

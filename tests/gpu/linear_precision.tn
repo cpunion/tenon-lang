@@ -7,11 +7,11 @@ fn subnormal_reference_preserved() Bool {
     let bias = tensor2d_from_data(1,1,[0.0 as Float32])
     let cpu = tensor2d_matmul(a,b)
     let auto = gpu_auto_linear_relu(a,b,bias)
-    let strict_declined = match gpu_run_linear_relu(a,b,bias,RequireGpu) {
+    let strict_correct = match gpu_run_linear_relu(a,b,bias,RequireGpu) {
         Err(reason) => len(reason) > 0
-        Ok(_) => false
+        Ok(run) => run.output.data[0] == cpu.data[0]
     }
-    strict_declined && cpu.data[0] > (0.99 as Float32) && auto.data[0] == cpu.data[0]
+    strict_correct && cpu.data[0] > (0.99 as Float32) && auto.data[0] == cpu.data[0]
 }
 
 pub fn main() Int {

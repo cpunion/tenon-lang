@@ -3646,6 +3646,9 @@ impl CheckerCtx {
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
+        let named = graph_calls::named_graph_calls(f, |op| self.all_fns.get(op)
+            .is_some_and(|d|d.is_pure && d.params.iter().all(|p|!p.is_inout)));
+        let f = named.as_ref().unwrap_or(f);
         let prev_tp = self.cur_type_params.clone();
         let prev_bounds = self.cur_type_param_bounds.clone();
         let prev_unsafe = self.in_unsafe;

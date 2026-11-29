@@ -57,6 +57,7 @@ struct Thread {
     defs: String,
     next: usize,
     sites: Vec<Site>,
+    reads: Vec<Site>,
     overflow: Vec<String>,
 }
 impl Thread {
@@ -206,10 +207,17 @@ impl Thread {
                 self.binary(*op, a, b)?
             }
             ExprKind::Index { target, index } => {
-                if !matches!(self.expr(target)?.ty, Ty::Buffer(_)) {
+                let buf = self.expr(target)?;
+                if !matches!(buf.ty, Ty::Buffer(_)) {
                     return Err("unsupported buffer access".into());
                 }
-                self.expr(index)?.num()?;
+                let idx = self.expr(index)?;
+                self.reads.push(Site {
+                    buffer: buf.term,
+                    guard: self.guard.clone(),
+                    index: idx.num()?.into(),
+                    line: e.span.line,
+                });
                 Value::new("", Ty::Data)
             }
             _ => return Err(format!("unsupported expression at line {}", e.span.line)),
@@ -368,7 +376,14 @@ enum WriteCheck {
     Overlap(String, BTreeMap<String, String>),
 }
 
-fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
+struct Model {
+    grid: [i64; 3],
+    group: Option<[i64; 3]>,
+    base: String,
+    vars: BTreeMap<String, SmtSort>,
+    threads: Vec<Thread>,
+}
+fn build_model(f: &FnDecl, attr: &Attr) -> Result<Model> {
     let grid = dims(attr, "grid_")?.ok_or("missing grid dimensions")?;
     let group = dims(attr, "group_")?;
     let mut base = String::from("(set-logic ALL)\n(set-option :timeout 2000)\n");
@@ -429,6 +444,7 @@ fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
             defs: String::new(),
             next: 0,
             sites: Vec::new(),
+            reads: Vec::new(),
             overflow: Vec::new(),
         };
         for cond in f
@@ -468,6 +484,23 @@ fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
             }
         }
     }
+    Ok(Model {
+        grid,
+        group,
+        base,
+        vars,
+        threads,
+    })
+}
+
+fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
+    let Model {
+        grid,
+        group,
+        mut base,
+        mut vars,
+        threads,
+    } = build_model(f, attr)?;
     base.push_str("(assert (or (distinct x1 x2) (distinct y1 y2) (distinct z1 z2)))\n");
     base.push_str("(declare-const write_index Int)\n");
     vars.insert("write_index".into(), SmtSort::Int);
@@ -514,15 +547,106 @@ fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
     )))
 }
 
-pub(super) fn verify(f: &FnDecl) -> Option<std::result::Result<ProofRecord, Diagnostic>> {
-    let a = f.attrs.iter().find(|a| {
+pub fn bounded_attribute(f: &FnDecl) -> Option<&Attr> {
+    f.attrs.iter().find(|a| {
         a.name == "kernel"
-            && a.args.iter().any(|p| {
-                p.key
+            && a.args.iter().any(|v| {
+                v.key
                     .as_deref()
                     .is_some_and(|k| k.starts_with("grid_") || k.starts_with("group_"))
             })
-    })?;
+    })
+}
+
+pub fn wgsl_geometry(attr: &Attr) -> Result<([i64; 3], [i64; 3])> {
+    let grid = dims(attr, "grid_")?.ok_or("missing grid")?;
+    let group = dims(attr, "group_")?.unwrap_or_else(|| {
+        let x = (1..=64).rev().find(|n| grid[0] % n == 0).unwrap();
+        [x, 1, 1]
+    });
+    Ok((grid, group))
+}
+
+#[derive(serde::Serialize)]
+pub struct DispatchBinding {
+    bytes: u64,
+    writable: bool,
+}
+#[derive(serde::Serialize)]
+pub struct DispatchContract {
+    grid: [i64; 3],
+    group: [i64; 3],
+    bindings: Vec<DispatchBinding>,
+}
+
+/// Called after normal kernel verification. Bound *all* memory accesses over
+/// the legal invocations, independently of the size of the caller's buffers.
+pub fn dispatch_contract(f: &FnDecl, attr: &Attr) -> Result<DispatchContract> {
+    if !f.requires.is_empty() || f.params.iter().any(|p| p.predicate.is_some()) {
+        return Err("host cannot validate this kernel's scalar entry predicates".into());
+    }
+    let model = build_model(f, attr)?;
+    let (grid, group) = wgsl_geometry(attr)?;
+    let lane = &model.threads[0];
+    let mut bindings = Vec::new();
+    for p in &f.params {
+        let mut bytes = 4;
+        let t = p.ty.display_name();
+        if ["List[Float32]", "List[Int]", "List[Int32]", "List[UInt32]"].contains(&t.as_str()) {
+            let sites: Vec<_> = lane
+                .reads
+                .iter()
+                .chain(&lane.sites)
+                .filter(|s| s.buffer == p.name)
+                .collect();
+            if !sites.is_empty() {
+                let outside = |op: &str, bound: u64| -> Result<bool> {
+                    let tests: Vec<_> = sites
+                        .iter()
+                        .map(|s| format!("(and {} ({op} {} {bound}))", s.guard, s.index))
+                        .collect();
+                    let q = format!(
+                        "{}(assert (or {}))\n(check-sat)",
+                        model.base,
+                        tests.join(" ")
+                    );
+                    match solve_raw_smtlib(&q, &model.vars) {
+                        SmtOutcome::Proved => Ok(false),
+                        SmtOutcome::Counterexample(_) => Ok(true),
+                        SmtOutcome::Unknown(s) => Err(s),
+                    }
+                };
+                if outside("<", 0)? {
+                    return Err(format!("{} can access a negative index", p.name));
+                }
+                // Indices in the supported shader model are at most UInt32::MAX.
+                let (mut lo, mut hi) = (0u64, 1u64 << 32);
+                while hi > lo + 1 {
+                    let mid = (lo + hi) / 2;
+                    if outside(">=", mid)? {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                bytes = hi * 4;
+            }
+        } else if !["Int", "Int32", "UInt32", "Float32"].contains(&t.as_str()) {
+            return Err(format!("unsupported WebGPU binding layout: {t}"));
+        }
+        bindings.push(DispatchBinding {
+            bytes,
+            writable: p.is_inout,
+        });
+    }
+    Ok(DispatchContract {
+        grid,
+        group,
+        bindings,
+    })
+}
+pub(super) fn verify(f: &FnDecl) -> Option<std::result::Result<ProofRecord, Diagnostic>> {
+    let a = bounded_attribute(f)?;
     let (message, counterexample) = match analyze(f, a) {
         Ok(WriteCheck::Disjoint(obligation)) => {
             return Some(Ok(ProofRecord {

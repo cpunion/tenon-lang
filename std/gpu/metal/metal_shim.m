@@ -16,6 +16,7 @@ static char g_device_name_buf[256] = "Unavailable";
 #define MAX_HANDLES 4096
 static id<MTLBuffer> g_buffers[MAX_HANDLES];
 static id<MTLComputePipelineState> g_pipelines[MAX_HANDLES];
+static NSDictionary *g_contracts[MAX_HANDLES];
 static id<MTLRenderPipelineState> g_quad_render_pipe = nil;
 
 static int64_t ensure_metal_init(void) {
@@ -147,6 +148,29 @@ int64_t tn_metal_compile_compute(int64_t msl_cstr, int64_t fn_cstr) {
             if (g_pipelines[i] == nil) { slot = i; break; }
         }
         if (slot < 0) return 0;
+        NSDictionary *contract = nil;
+        NSString *marker = @"\n// @tenon.dispatch.v1 ";
+        NSRange loc = [src rangeOfString:marker];
+        if (loc.location != NSNotFound) {
+            NSString *line = [[[src substringFromIndex:NSMaxRange(loc)] componentsSeparatedByString:@"\n"] firstObject];
+            id manifest = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+            if (![manifest isKindOfClass:[NSDictionary class]]) return 0;
+            contract = manifest[fnName];
+            if (contract && (![contract isKindOfClass:[NSDictionary class]] || contract[@"error"] ||
+                [contract[@"grid"] count] != 3 || [contract[@"group"] count] != 3 ||
+                ![contract[@"bindings"] isKindOfClass:[NSArray class]] || [contract[@"bindings"] count] > 4)) return 0;
+        }
+        if (contract) {
+            MTLSize limits = g_mtl_device.maxThreadsPerThreadgroup;
+            NSUInteger axes[3] = {limits.width, limits.height, limits.depth};
+            NSUInteger remaining = pso.maxTotalThreadsPerThreadgroup;
+            for (NSUInteger axis = 0; axis < 3; axis++) {
+                NSUInteger n = [contract[@"group"][axis] unsignedIntegerValue];
+                if (n == 0 || n > axes[axis] || n > remaining) return 0;
+                remaining /= n;
+            }
+        }
+        g_contracts[slot] = contract;
         g_pipelines[slot] = pso;
         return (int64_t)slot;
     }
@@ -154,8 +178,32 @@ int64_t tn_metal_compile_compute(int64_t msl_cstr, int64_t fn_cstr) {
 
 int64_t tn_metal_pipe_free(int64_t handle) {
     if (handle <= 0 || handle >= MAX_HANDLES) return 0;
+    g_contracts[handle] = nil;
     g_pipelines[handle] = nil;
     return 1;
+}
+
+static BOOL check_bounded_launch(NSDictionary *contract, const int64_t *handles,
+                                 const int64_t *counts, const int64_t *threads) {
+    if (!contract) return YES;
+    for (int dim=0; dim<3; dim++) {
+        int64_t grid=[contract[@"grid"][dim] longLongValue];
+        if (threads) {
+            int64_t group=[contract[@"group"][dim] longLongValue];
+            if (threads[dim]!=group || group<1 || grid%group || counts[dim]!=grid/group) return NO;
+        } else if (counts[dim]!=grid) return NO;
+    }
+    NSArray *bindings=contract[@"bindings"];
+    for (NSUInteger i=0; i<bindings.count; i++) {
+        int64_t h=handles[i];
+        if (h<=0 || h>=MAX_HANDLES || !g_buffers[h] ||
+            g_buffers[h].length < [bindings[i][@"bytes"] unsignedLongLongValue]) return NO;
+        for (NSUInteger j=0; j<i; j++) {
+            if (g_buffers[h]==g_buffers[handles[j]] && ([bindings[i][@"writable"] boolValue] ||
+                [bindings[j][@"writable"] boolValue])) return NO;
+        }
+    }
+    return YES;
 }
 
 int64_t tn_metal_dispatch_compute4(
@@ -165,6 +213,8 @@ int64_t tn_metal_dispatch_compute4(
 ) {
     if (pipe_handle <= 0 || pipe_handle >= MAX_HANDLES || g_pipelines[pipe_handle] == nil) return 0;
     if (gx <= 0 || gy <= 0 || gz <= 0) return 0;
+    NSDictionary *contract=g_contracts[pipe_handle];
+    if (!check_bounded_launch(contract,(int64_t[]){b0,b1,b2,b3},(int64_t[]){gx,gy,gz},NULL)) return 0;
     @autoreleasepool {
         id<MTLComputePipelineState> pso = g_pipelines[pipe_handle];
         id<MTLCommandBuffer> cmd = [g_mtl_queue commandBuffer];
@@ -182,6 +232,8 @@ int64_t tn_metal_dispatch_compute4(
         NSUInteger ty = (NSUInteger)gy < 16 ? (NSUInteger)gy : 16;
         while (tx * ty > maxT && ty > 1) ty /= 2;
         MTLSize tg = MTLSizeMake(tx, ty, 1);
+        if (contract) tg=MTLSizeMake([contract[@"group"][0] unsignedIntegerValue],
+            [contract[@"group"][1] unsignedIntegerValue],[contract[@"group"][2] unsignedIntegerValue]);
         [enc dispatchThreads:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         [cmd commit];
@@ -198,6 +250,8 @@ int64_t tn_metal_dispatch_threadgroups4(
 ) {
     if (pipe_handle <= 0 || pipe_handle >= MAX_HANDLES || g_pipelines[pipe_handle] == nil) return 0;
     if (tgx <= 0 || tgy <= 0 || tgz <= 0 || tx <= 0 || ty <= 0 || tz <= 0) return 0;
+    if (!check_bounded_launch(g_contracts[pipe_handle],(int64_t[]){b0,b1,b2,b3},
+        (int64_t[]){tgx,tgy,tgz},(int64_t[]){tx,ty,tz})) return 0;
     @autoreleasepool {
         id<MTLComputePipelineState> pso = g_pipelines[pipe_handle];
         id<MTLCommandBuffer> cmd = [g_mtl_queue commandBuffer];

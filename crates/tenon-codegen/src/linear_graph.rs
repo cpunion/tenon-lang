@@ -1,5 +1,4 @@
-//! Lower a closed Float32 graph to the hosted runtime. Match only the two standard
-//! operations, in SSA order, with whole tensor inputs and no intervening effects.
+//! Lower single-use Float32 graph layers with whole tensor inputs and no intervening effects.
 use std::path::Path;
 use tenon_syntax::*;
 
@@ -39,55 +38,102 @@ fn fused_call(f: &FnDecl) -> Option<Expr> {
     if !f.attrs.iter().any(|a| a.name == "gpu_graph") {
         return None;
     }
-    let [
-        Stmt::Let {
+    // Consume the single-use intermediates backwards from the return value. Any
+    // unused operation, mutable binding, shadow or non-graph argument prevents fusion.
+    let mut definitions = std::collections::BTreeMap::new();
+    let mut params = std::collections::BTreeSet::new();
+    const OPS: &[&str] = &[
+        "tensor2d_matmul",
+        "tensor2d_add_relu",
+        "tg_relu",
+        "tg_add",
+        "gpu_auto_mlp",
+        "gpu_auto_linear_relu",
+    ];
+    for p in &f.params {
+        if p.is_inout || p.ty.display_name() != "Tensor2D" || OPS.contains(&p.name.as_str()) {
+            return None;
+        }
+        params.insert(p.name.as_str());
+    }
+    for stmt in &f.body.stmts {
+        let Stmt::Let {
             name,
             value,
-            ty: None,
             is_mut: false,
+            ty,
             ..
-        },
-    ] = &f.body.stmts[..]
-    else {
-        return None;
-    };
-    let (_, product) = args(value, "tensor2d_matmul")?;
-    let [a, b] = product else { return None };
-    let tail = f.body.tail.as_deref()?;
-    let (op, sum) = args(tail, "tensor2d_add_relu")?;
-    let [ab, bias] = sum else { return None };
-    if ident(&ab.value)? != name || ident(&bias.value)? == name {
-        return None;
-    }
-    for arg in [a, b, bias] {
-        let param = ident(&arg.value)?;
-        if !f
-            .params
-            .iter()
-            .any(|p| p.name == param && !p.is_inout && p.ty.display_name() == "Tensor2D")
+        } = stmt
+        else {
+            return None;
+        };
+        if ty.as_ref().is_some_and(|t| t.display_name() != "Tensor2D")
+            || params.contains(name.as_str())
+            || OPS.contains(&name.as_str())
+            || definitions.insert(name.as_str(), value).is_some()
         {
             return None;
         }
     }
-    // A function-typed parameter can shadow a library function in a call.
-    if f.params.iter().any(|p| {
-        matches!(
-            p.name.as_str(),
-            "tensor2d_matmul" | "tensor2d_add_relu" | "gpu_auto_linear_relu"
-        )
-    }) || matches!(name.as_str(), "tensor2d_add_relu" | "gpu_auto_linear_relu")
-    {
+    let tail = f.body.tail.as_deref()?;
+    let mut current = tail;
+    let mut layers = Vec::new();
+    loop {
+        if let Some(name) = ident(current) {
+            if params.contains(name) {
+                break;
+            }
+            current = definitions.remove(name)?;
+        }
+        let (product, bias) = if let Some((_, [product, bias])) = args(current, "tensor2d_add_relu")
+        {
+            (product, bias)
+        } else {
+            let (_, [add]) = args(current, "tg_relu")? else {
+                return None;
+            };
+            let sum = definitions.remove(ident(&add.value)?)?;
+            let (_, [product, bias]) = args(sum, "tg_add")? else {
+                return None;
+            };
+            (product, bias)
+        };
+        let product = definitions.remove(ident(&product.value)?)?;
+        let (_, [a, w]) = args(product, "tensor2d_matmul")? else {
+            return None;
+        };
+        if !params.contains(ident(&w.value)?) || !params.contains(ident(&bias.value)?) {
+            return None;
+        }
+        layers.push((w, bias));
+        current = &a.value;
+        if layers.len() > 2 {
+            return None;
+        }
+    }
+    if !definitions.is_empty() || layers.is_empty() {
         return None;
     }
-    let callee = Box::new(Expr {
-        kind: ExprKind::Ident("gpu_auto_linear_relu".into()),
-        span: op.span,
-    });
+    let target = if layers.len() == 2 {
+        "gpu_auto_mlp"
+    } else {
+        "gpu_auto_linear_relu"
+    };
+    let mut inputs = vec![CallArg {
+        name: None,
+        value: current.clone(),
+    }];
+    for (w, bias) in layers.into_iter().rev() {
+        inputs.extend([w.clone(), bias.clone()]);
+    }
     Some(Expr {
         span: tail.span,
         kind: ExprKind::Call {
-            callee,
-            args: vec![a.clone(), b.clone(), bias.clone()],
+            callee: Box::new(Expr {
+                span: tail.span,
+                kind: ExprKind::Ident(target.into()),
+            }),
+            args: inputs,
         },
     })
 }
@@ -100,19 +146,44 @@ pub(super) fn lower(p: &mut Program) {
     {
         return;
     }
+    let pure: std::collections::BTreeSet<_> = p
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Fn(f) if f.is_pure && f.params.iter().all(|p| !p.is_inout) => {
+                Some(f.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    for item in &mut p.items {
+        if let Item::Fn(f) = item {
+            if let Some(named) = graph_calls::named_graph_calls(f, |op| pure.contains(op)) {
+                *f = named;
+            }
+        }
+    }
     if !std_function(
         p,
         "gpu_auto_linear_relu",
         "std/gpu/runtime.tn",
         include_str!("../../../std/gpu/runtime.tn"),
-    ) || !["tensor2d_matmul", "tensor2d_add_relu"].iter().all(|op| {
-        std_function(
-            p,
-            op,
-            "std/gpu/tensor.tn",
-            include_str!("../../../std/gpu/tensor.tn"),
-        )
-    }) {
+    ) || !std_function(
+        p,
+        "gpu_auto_mlp",
+        "std/gpu/runtime.tn",
+        include_str!("../../../std/gpu/runtime.tn"),
+    ) || !["tensor2d_matmul", "tensor2d_add_relu", "tg_add", "tg_relu"]
+        .iter()
+        .all(|op| {
+            std_function(
+                p,
+                op,
+                "std/gpu/tensor.tn",
+                include_str!("../../../std/gpu/tensor.tn"),
+            )
+        })
+    {
         return;
     }
     for item in &mut p.items {

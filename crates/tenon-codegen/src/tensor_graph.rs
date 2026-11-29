@@ -238,6 +238,27 @@ pub struct CompiledTensorGraph {
     pub roofline: RooflineEstimate,
 }
 
+impl CompiledTensorGraph {
+    fn is_row_bias(&self, name: &str, rows: usize) -> bool {
+        let shape = self.params.iter().find(|(p, _)| p == name).map(|(_, s)| s)
+            .or_else(|| self.raw_nodes.iter().find(|n| n.out_var == name).map(|n| &n.out_shape));
+        rows > 1 && shape.is_some_and(|s| s.rows == 1)
+    }
+}
+
+fn hlo_add_operand(
+    g: &CompiledTensorGraph, out: &mut String, name: &str, rows: usize, cols: usize,
+    dtype: TensorDType, fresh: &mut impl FnMut(&str) -> String,
+) -> String {
+    if !g.is_row_bias(name, rows) {
+        return format!("%{name}");
+    }
+    let expanded = fresh("rowbias");
+    let et = dtype.mlir_ty();
+    out.push_str(&format!("    {expanded} = stablehlo.broadcast_in_dim %{name}, dims = [0, 1] : (tensor<1x{cols}x{et}>) -> tensor<{rows}x{cols}x{et}>\n"));
+    expanded
+}
+
 fn parse_const_dim_ty(ty: &TypeExpr) -> Option<usize> {
     if let TypeExpr::Named { name, args, .. } = ty {
         if args.is_empty() {
@@ -306,7 +327,7 @@ fn arg_ident(args: &[CallArg], idx: usize) -> Option<String> {
 /// runs automatic horizontal + vertical SRAM + epilogue fusion, and computes physical silicon rooflines!
 pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
     let mut graphs = Vec::new();
-    for item in &program.items {
+    'functions: for item in &program.items {
         let Item::Fn(f) = item else { continue };
         if !f.attrs.iter().any(|a| a.name == "gpu_graph") {
             continue;
@@ -327,6 +348,8 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
             continue;
         }
 
+        let named = tenon_syntax::graph_calls::named_graph_calls(f, |_| true);
+        let f = named.as_ref().unwrap_or(f);
         let mut raw_nodes = Vec::new();
         let parse_op = |id: usize, expr: &Expr, out_var: String, shapes: &mut BTreeMap<String, MatrixShape>| -> Option<DataflowNode> {
             let ExprKind::Call { callee, args } = &expr.kind else { return None };
@@ -384,6 +407,10 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
                     let a = arg_ident(args, 0)?;
                     let b = arg_ident(args, 1)?;
                     let sa = *shapes.get(&a)?;
+                    let sb = *shapes.get(&b)?;
+                    if sa.cols != sb.cols || (sb.rows != sa.rows && sb.rows != 1) || sa.dtype != sb.dtype {
+                        return None;
+                    }
                     shapes.insert(out_var.clone(), sa);
                     Some(DataflowNode { id, out_var, op: DataflowOp::Add { a, b }, out_shape: sa })
                 }
@@ -428,6 +455,8 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
                     if let Some(node) = parse_op(id, tail, out_name.clone(), &mut shapes) {
                         raw_nodes.push(node);
                         return_var = out_name;
+                    } else {
+                        continue 'functions;
                     }
                 }
                 _ => {}
@@ -708,7 +737,7 @@ fn fuse_tensor_dataflow(nodes: &[DataflowNode], shapes: &BTreeMap<String, Matrix
                             if x1 == mm_out {
                                 res_add = Some((j, x2.clone()));
                                 break;
-                            } else if x2 == mm_out {
+                            } else if x2 == mm_out && shapes[x1].rows == nodes[i].out_shape.rows {
                                 res_add = Some((j, x1.clone()));
                                 break;
                             }
@@ -851,7 +880,7 @@ fn compute_roofline(
             FusedStage::MatMulEpilogue { seq, k, n, residual, dtype, weight_dtype, .. } => {
                 let ab = dtype.bytes_f64();
                 let wb = weight_dtype.bytes_f64();
-                let res_b = if residual.is_some() { seq * n } else { 0 };
+                let res_b = residual.as_ref().map_or(0, |name| shapes[name].rows * n);
                 fused_bytes += ((seq * k + res_b + seq * n) as f64) * ab + ((k * n) as f64) * wb;
             }
             FusedStage::Single(node) => {
@@ -1206,11 +1235,12 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                 let b_ref = format!("%{}", b);
                 let mf = emit_w_dot_f32(&mut out, &a_ref, &b_ref, *seq, *k, *n, *dtype, *weight_dtype, &mut fresh);
                 let final_f32 = if let Some(rv) = residual {
+                    let expanded = hlo_add_operand(g, &mut out, rv, *seq, *n, *dtype, &mut fresh);
                     let rf = if *dtype == TensorDType::Float32 {
-                        format!("%{}", rv)
+                        expanded
                     } else {
                         let t = fresh("resf");
-                        out.push_str(&format!("    {} = stablehlo.convert %{} : (tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", t, rv, seq, n, et, seq, n));
+                        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", t, expanded, seq, n, et, seq, n));
                         t
                     };
                     let addf = fresh("add");
@@ -1229,7 +1259,10 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                 let sh = node.out_shape;
                 let ty = format!("tensor<{}x{}x{}>", sh.rows, sh.cols, sh.dtype.mlir_ty());
                 match &node.op {
-                    DataflowOp::Add { a, b } => out.push_str(&format!("    %{} = stablehlo.add %{}, %{} : {}\n", node.out_var, a, b, ty)),
+                    DataflowOp::Add { a, b } => {
+                        let rhs = hlo_add_operand(g, &mut out, b, sh.rows, sh.cols, sh.dtype, &mut fresh);
+                        out.push_str(&format!("    %{} = stablehlo.add %{}, {} : {}\n",node.out_var,a,rhs,ty));
+                    }
                     DataflowOp::Mul { a, b } => out.push_str(&format!("    %{} = stablehlo.multiply %{}, %{} : {}\n", node.out_var, a, b, ty)),
                     _ => {}
                 }
@@ -1445,7 +1478,7 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
                     _ => format!("({})({})", ct, e),
                 };
                 let res_param = if residual.is_some() { format!(", const {ct}* __restrict__ res") } else { String::new() };
-                let res_add = if residual.is_some() { format!("acc += {}; ", to_f("res[row * N + col]")) } else { String::new() };
+                let res_add = if let Some(bias) = residual { format!("acc += {}; ", to_f(if g.is_row_bias(bias,*seq) { "res[col]" } else { "res[row * N + col]" })) } else { String::new() };
                 out.push_str(&format!(
                     "// Stage {idx}: Auto-Fused MatMul{ep} [{seq}x{k} @ {k}x{n}] ({layout})\n\
                      extern \"C\" __global__ void {fn_name}_stage{idx}_matmul_epilogue(\n\
@@ -1579,7 +1612,7 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
                 let wt = weight_dtype.msl_ty();
                 let res_param = if residual.is_some() { format!(", device const {mt}* res [[buffer(3)]]") } else { String::new() };
                 let out_idx = if residual.is_some() { 4 } else { 3 };
-                let res_add = if residual.is_some() { "acc += (float)res[row * N + col]; " } else { "" };
+                let res_add = match residual { Some(bias) if g.is_row_bias(bias,*seq) => "acc += (float)res[col]; ", Some(_) => "acc += (float)res[row * N + col]; ", None => "" };
                 out.push_str(&format!(
                     "// Stage {idx}: Auto-Fused SIMD-Group Cooperative MatMul{ep} [{seq}x{k} @ {k}x{n}] ({layout})\n\
                      kernel void {fn_name}_stage{idx}_matmul_epilogue(\n\
@@ -1610,6 +1643,19 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_bias_uses_the_column_for_both_rows_in_every_exporter() {
+        let src = "@gpu_graph pub fn linear(a Matrix[2,3], w Matrix[3,4], bias Matrix[1,4]) Matrix[2,4] { tg_add(tg_matmul(a,w),bias) }";
+        let graphs = compile_tensor_graphs(&tenon_syntax::parse(src).unwrap());
+        let [g] = graphs.as_slice() else { panic!("expected one graph") };
+        assert_eq!((g.return_shape.rows, g.return_shape.cols), (2, 4));
+        assert!(emit_tensor_graph_stablehlo(g).contains("stablehlo.broadcast_in_dim %bias"));
+        assert!(emit_tensor_graph_cuda(g).contains("res[col]"));
+        assert!(emit_tensor_graph_msl(g).contains("res[col]"));
+        let wrong_width = src.replace("Matrix[1,4]", "Matrix[1,5]");
+        assert!(compile_tensor_graphs(&tenon_syntax::parse(&wrong_width).unwrap()).is_empty());
+    }
 
     #[test]
     fn fuses_declarative_dependent_typed_llama3_ffn_to_stablehlo_cuda_and_msl() {

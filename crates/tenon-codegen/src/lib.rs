@@ -1093,6 +1093,8 @@ impl JitProgram {
             if let Item::ExternFn(ef) = item {
                 extern_fns.insert(ef.name.clone(), ef.clone());
                 let mut resolved_addr = match ef.name.as_str() {
+                    "tn_linear_backend_status" => Some(systems::tn_linear_backend_status as *const u8),
+                    "tn_linear_graph_run" => Some(systems::tn_linear_graph_run as *const u8),
                     "tn_linear_relu_last" => Some(systems::tn_linear_relu_last as *const u8),
                     "tn_linear_relu_record" => Some(systems::tn_linear_relu_record as *const u8),
                     "tn_linear_relu_metal_status" => Some(systems::tn_linear_relu_metal_status as *const u8),

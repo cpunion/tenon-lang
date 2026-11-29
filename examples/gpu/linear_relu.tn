@@ -19,6 +19,7 @@ pub fn main() Int {
     let backend = match gpu_last_linear_relu_trace() {
         Some(trace) => match trace.actual_backend {
             MetalBackend => if trace.fused_passes == 1 && trace.fallback_reason == "" { 1 } else { -1 }
+            CudaBackend => if trace.fused_passes == 1 { 2 } else { -1 }
             CpuBackend => if trace.fused_passes == 0 && len(trace.fallback_reason) > 0 { 0 } else { -1 }
         }
         None => -1
@@ -37,7 +38,7 @@ pub fn main() Int {
         }
     }
     let strict = match gpu_run_linear_relu(a,b,bias,RequireGpu) {
-        Ok(run) => (match run.trace.actual_backend { MetalBackend => true _ => false }) && run.trace.fused_passes == 1 && backend == 1
+        Ok(run) => (match run.trace.actual_backend { CpuBackend => false _ => true }) && run.trace.fused_passes == 1 && backend > 0
         Err(reason) => len(reason) > 0 && backend == 0 && (match gpu_last_linear_relu_trace() { None => true _ => false })
     }
     let _ = print_int(backend)
