@@ -1,0 +1,164 @@
+// Tenon Standard Library — Layer 2: std/log/log.tn
+// Structured Leveled Logger supporting human-readable Text and machine-readable JSON formats
+// with RFC 3339 timestamps (`std/time/time.tn`) and safe JSON string escaping.
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/time/time.tn"
+import "std/text/text.tn"
+import "std/os/io.tn"
+
+pub const LOG_DEBUG Int = 10
+pub const LOG_INFO  Int = 20
+pub const LOG_WARN  Int = 30
+pub const LOG_ERROR Int = 40
+
+pub pure fn log_level_name(level Int) Text {
+    if level <= LOG_DEBUG {
+        return "DEBUG"
+    }
+    if level <= LOG_INFO {
+        return "INFO"
+    }
+    if level <= LOG_WARN {
+        return "WARN"
+    }
+    "ERROR"
+}
+
+pure fn log_json_escape(s Text) Text {
+    let n = len(s)
+    let b = buf_new()
+    var i = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch == 34 {
+            let _ = buf_push_str(b, "\\\"")
+        } else if ch == 92 {
+            let _ = buf_push_str(b, "\\\\")
+        } else if ch == 10 {
+            let _ = buf_push_str(b, "\\n")
+        } else if ch == 13 {
+            let _ = buf_push_str(b, "\\r")
+        } else if ch == 9 {
+            let _ = buf_push_str(b, "\\t")
+        } else {
+            let _ = buf_push_byte(b, ch)
+        }
+        i += 1
+    }
+    buf_finish(b)
+}
+
+pub record Logger {
+    service   Text
+    min_level Int
+    use_json  Bool
+}
+
+impl Logger {
+    pub pure fn new(service Text) Logger {
+        Logger {
+            service = service,
+            min_level = LOG_INFO,
+            use_json = false
+        }
+    }
+
+    pub pure fn json(service Text) Logger {
+        Logger {
+            service = service,
+            min_level = LOG_INFO,
+            use_json = true
+        }
+    }
+
+    pub pure fn with_level(self, level Int) Logger {
+        Logger {
+            service = self.service,
+            min_level = level,
+            use_json = self.use_json
+        }
+    }
+
+    pub pure fn should_log(self, level Int) Bool {
+        level >= self.min_level
+    }
+
+    /// Formats a structured log line deterministically for a given Unix epoch second `unix_secs`
+    /// and key-value `fields` (`List[(Text, Text)]`).
+    pub pure fn format_record(self, unix_secs Int, level Int, msg Text, fields List[(Text, Text)]) Text {
+        let ts = format_rfc3339(unix_secs_to_datetime(unix_secs))
+        let lvl = log_level_name(level)
+        let nf = len(fields)
+        let b = buf_new()
+        if self.use_json {
+            let _ = buf_push_str(b, "{\"ts\":\"")
+            let _ = buf_push_str(b, ts)
+            let _ = buf_push_str(b, "\",\"level\":\"")
+            let _ = buf_push_str(b, lvl)
+            let _ = buf_push_str(b, "\",\"service\":\"")
+            let _ = buf_push_str(b, log_json_escape(self.service))
+            let _ = buf_push_str(b, "\",\"msg\":\"")
+            let _ = buf_push_str(b, log_json_escape(msg))
+            let _ = buf_push_str(b, "\"")
+            var i = 0
+            while i < nf {
+                let (k, v) = fields[i]
+                let _ = buf_push_str(b, ",\"")
+                let _ = buf_push_str(b, log_json_escape(k))
+                let _ = buf_push_str(b, "\":\"")
+                let _ = buf_push_str(b, log_json_escape(v))
+                let _ = buf_push_str(b, "\"")
+                i += 1
+            }
+            let _ = buf_push_str(b, "}")
+        } else {
+            let _ = buf_push_str(b, ts)
+            let _ = buf_push_str(b, " [")
+            let _ = buf_push_str(b, lvl)
+            let _ = buf_push_str(b, "] ")
+            let _ = buf_push_str(b, self.service)
+            let _ = buf_push_str(b, ": ")
+            let _ = buf_push_str(b, msg)
+            var i = 0
+            while i < nf {
+                let (k, v) = fields[i]
+                let _ = buf_push_str(b, " ")
+                let _ = buf_push_str(b, k)
+                let _ = buf_push_str(b, "=")
+                let _ = buf_push_str(b, v)
+                i += 1
+            }
+        }
+        buf_finish(b)
+    }
+
+    pub fn log_fields(self, level Int, msg Text, fields List[(Text, Text)]) {
+        if !self.should_log(level) {
+            return
+        }
+        let now_s = time_now_ms() / 1000
+        let _ = println(self.format_record(now_s, level, msg, fields))
+    }
+
+    pub fn debug(self, msg Text) {
+        let empty List[(Text, Text)] = []
+        self.log_fields(LOG_DEBUG, msg, empty)
+    }
+
+    pub fn info(self, msg Text) {
+        let empty List[(Text, Text)] = []
+        self.log_fields(LOG_INFO, msg, empty)
+    }
+
+    pub fn warn(self, msg Text) {
+        let empty List[(Text, Text)] = []
+        self.log_fields(LOG_WARN, msg, empty)
+    }
+
+    pub fn error(self, msg Text) {
+        let empty List[(Text, Text)] = []
+        self.log_fields(LOG_ERROR, msg, empty)
+    }
+}

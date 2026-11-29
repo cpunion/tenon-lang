@@ -57,7 +57,7 @@ jobs:
           ./target/release/tenon test std/sync
           ./target/release/tenon test examples/web_app
 
-      - name: Verify std/stdlib_collections_test.tn (Cranelift JIT + LLVM AOT, zero leaks)
+      - name: Verify std/stdlib_collections_test.tn & std/stdlib_phase1_test.tn (Cranelift JIT + LLVM AOT, zero leaks)
         run: |
           set -euo pipefail
           jit_out=$(./target/release/tenon run std/stdlib_collections_test.tn)
@@ -70,6 +70,17 @@ jobs:
           echo "$aot_out" | grep -q "main() => 6"
           echo "$aot_out" | grep -q "live_objects=0"
           rm -f /tmp/tenon_stdlib_collections_test
+
+          jit_p1=$(./target/release/tenon run std/stdlib_phase1_test.tn)
+          echo "$jit_p1"
+          echo "$jit_p1" | grep -q "main() => 7"
+          echo "$jit_p1" | grep -q "live_objects=0"
+          ./target/release/tenon build std/stdlib_phase1_test.tn -o /tmp/tenon_stdlib_phase1_test --opt O2
+          aot_p1=$(/tmp/tenon_stdlib_phase1_test)
+          echo "$aot_p1"
+          echo "$aot_p1" | grep -q "main() => 7"
+          echo "$aot_p1" | grep -q "live_objects=0"
+          rm -f /tmp/tenon_stdlib_phase1_test
 
       - name: Verify container benchmarks (LLVM -O3 AOT, exact checksums, zero COW, zero leaks)
         run: |

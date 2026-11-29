@@ -1,8 +1,9 @@
 // Tenon Standard Library — Layer 1: std/collections/set.tn
 // Direct Compact Open-Addressing Hash Set `Set[T Hash + Eq]`:
-//   - Zero `List[Bool]` value-array overhead (direct dense `items` + `hashes` + power-of-2 `buckets`)
-//   - Single-probe `insert` (no double hashing/probing!) and zero-box O(1) swap-remove
-//   - Complete set algebra: `union`, `intersection`, `difference`, `symmetric_difference`,
+//   - Zero `List[Bool]` value-array overhead (direct dense `items` + `hashes` + 4B `List[Int32]` `buckets`)
+//   - Optional HashDoS-resistant keyed hashing (`with_seed` / `with_random_seed`)
+//   - Single-probe `insert` and zero-box O(1) swap-remove
+//   - Complete set algebra: `union_with`, `intersection`, `difference`, `symmetric_difference`,
 //     `is_subset`, `is_superset`, `is_disjoint`, `from_list`, `extend`, `retain`, `for_each`.
 
 import "std/core/types.tn"
@@ -10,16 +11,17 @@ import "std/core/ops.tn"
 import "std/collections/map.tn"
 
 pub record Set[T Hash + Eq] {
-    buckets List[Int]
+    buckets List[Int32]
     items   List[T]
     hashes  List[Int]
     count   NonNegative
     used    NonNegative
+    seed    Int
 }
 
 impl[T Hash + Eq] Set[T] {
     pub pure fn new() Set[T] {
-        let empty_buckets List[Int] = []
+        let empty_buckets List[Int32] = []
         let empty_items List[T] = []
         let empty_hashes List[Int] = []
         Set {
@@ -27,8 +29,29 @@ impl[T Hash + Eq] Set[T] {
             items = empty_items,
             hashes = empty_hashes,
             count = 0,
-            used = 0
+            used = 0,
+            seed = 0
         }
+    }
+
+    /// Creates a HashDoS-hardened `Set` keyed by explicit `seed`.
+    pub pure fn with_seed(seed Int) Set[T] {
+        let empty_buckets List[Int32] = []
+        let empty_items List[T] = []
+        let empty_hashes List[Int] = []
+        Set {
+            buckets = empty_buckets,
+            items = empty_items,
+            hashes = empty_hashes,
+            count = 0,
+            used = 0,
+            seed = if seed == 0 { 1 } else { seed }
+        }
+    }
+
+    /// Creates a HashDoS-hardened `Set` keyed from runtime monotonic entropy.
+    pub fn with_random_seed() Set[T] {
+        Set[T].with_seed(map_random_seed())
     }
 
     pub pure fn with_capacity(expected_items NonNegative) Set[T] {
@@ -37,11 +60,12 @@ impl[T Hash + Eq] Set[T] {
         let empty_items List[T] = []
         let empty_hashes List[Int] = []
         Set {
-            buckets = list_filled(cap, -1),
+            buckets = list_filled(cap, -1 as Int32),
             items = empty_items,
             hashes = empty_hashes,
             count = 0,
-            used = 0
+            used = 0,
+            seed = 0
         }
     }
 
@@ -71,11 +95,11 @@ impl[T Hash + Eq] Set[T] {
             return false
         }
         let mask = cap - 1
-        let h = item.hash()
+        let h = map_mix_hash(item.hash(), self.seed)
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 return false
             }
@@ -88,18 +112,19 @@ impl[T Hash + Eq] Set[T] {
         false
     }
 
+    @cold
     pub pure fn rehash(inout self, target_cap NonNegative) {
         let cap = map_next_pow2_cap(target_cap)
         let mask = cap - 1
-        var new_buckets = list_filled(cap, -1)
+        var new_buckets = list_filled(cap, -1 as Int32)
         let total = len(self.hashes)
         var i = 0
         while i < total {
             var slot = self.hashes[i] & mask
-            while new_buckets[slot] != -1 {
+            while (new_buckets[slot] as Int) != -1 {
                 slot = (slot + 1) & mask
             }
-            new_buckets[slot] = i
+            new_buckets[slot] = i as Int32
             i += 1
         }
         let live_ok = clamp_non_neg(total)
@@ -131,12 +156,12 @@ impl[T Hash + Eq] Set[T] {
         }
         let cap = len(self.buckets)
         let mask = cap - 1
-        let h = item.hash()
+        let h = map_mix_hash(item.hash(), self.seed)
         var slot Int = h & mask
         var first_tombstone = -1
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 let target = if first_tombstone >= 0 { first_tombstone } else { slot }
                 let new_idx = len(self.items)
@@ -154,7 +179,7 @@ impl[T Hash + Eq] Set[T] {
                         self.used += 1
                     }
                 }
-                self.buckets[target] = new_idx
+                self.buckets[target] = new_idx as Int32
                 return true
             }
             if idx == -2 {
@@ -177,17 +202,17 @@ impl[T Hash + Eq] Set[T] {
             return false
         }
         let mask = cap - 1
-        let h = item.hash()
+        let h = map_mix_hash(item.hash(), self.seed)
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
-            let idx = self.buckets[slot]
+            let idx = self.buckets[slot] as Int
             if idx == -1 {
                 return false
             }
             if idx >= 0 && self.hashes[idx] == h && self.items[idx] == item {
                 let last_idx = len(self.items) - 1
-                self.buckets[slot] = -2
+                self.buckets[slot] = -2 as Int32
                 if idx != last_idx {
                     let last_h = self.hashes[last_idx]
                     self.items[idx] = self.items[last_idx]
@@ -195,8 +220,8 @@ impl[T Hash + Eq] Set[T] {
                     var b = last_h & mask
                     var bp = 0
                     while bp < cap {
-                        if self.buckets[b] == last_idx {
-                            self.buckets[b] = idx
+                        if (self.buckets[b] as Int) == last_idx {
+                            self.buckets[b] = idx as Int32
                             break
                         }
                         b = (b + 1) & mask
@@ -338,7 +363,7 @@ impl[T Hash + Eq] Set[T] {
             self.used = keep
         }
         if keep == 0 {
-            let empty_buckets List[Int] = []
+            let empty_buckets List[Int32] = []
             mutate self {
                 self.buckets = empty_buckets
             }
@@ -353,7 +378,7 @@ impl[T Hash + Eq] Set[T] {
     }
 
     pub pure fn clear(inout self) {
-        let empty_buckets List[Int] = []
+        let empty_buckets List[Int32] = []
         let empty_items List[T] = []
         let empty_hashes List[Int] = []
         mutate self {

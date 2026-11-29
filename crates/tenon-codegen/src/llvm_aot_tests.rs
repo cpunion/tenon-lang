@@ -2625,10 +2625,12 @@ extern "C" {
 pub fn main() Int {
     var st = Store[Text].new()
     var first = Handle { index = -1, gen = 0 }
+    var handles List[Handle] = []
     var i = 0
     while i < 256 {
         let s = "item_" ++ byte_to_text(65 + (i % 26)) ++ byte_to_text(48 + (i % 10))
         let h = st.insert(s)
+        handles = push(handles, h)
         if i == 0 {
             first = h
         }
@@ -2643,10 +2645,20 @@ pub fn main() Int {
     let live_before = unsafe { tenon_rt_live_objects() }
     assert live_before >= 250
 
+    // Remove 200 elements individually: Dense SlotMap MUST release all 200 Text objects IMMEDIATELY!
+    var r = 1
+    while r <= 200 {
+        assert st.remove(handles[r])
+        r += 1
+    }
+    let live_after_remove = unsafe { tenon_rt_live_objects() }
+    assert live_before - live_after_remove >= 190
+    assert st.len() == 56
+
     st.clear()
     let live_after = unsafe { tenon_rt_live_objects() }
-    // While `st` is still alive, all 256 Text elements MUST already be released (only Store + 4 empty lists + 2 Handle records <= 12)!
-    assert live_after <= 12
+    // While `st` is still alive, all remaining Text elements MUST already be released (only Store + empty lists + handles list)!
+    assert live_after <= 20
 
     // Re-inserting after clear() MUST NOT resurrect either `first` or `second`!
     let fresh = st.insert("post_clear_val")

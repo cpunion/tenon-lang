@@ -1,0 +1,184 @@
+// Tenon Standard Library — Layer 2: std/encoding/base64.tn
+// Strict RFC 4648 Standard & URL-Safe Base64 encoder/decoder:
+//   - Standard alphabet (`A-Za-z0-9+/`, `=` padded) and URL-safe (`A-Za-z0-9-_`, padded or unpadded)
+//   - Strict RFC 4648 §3.5 validation: rejects invalid characters, invalid lengths (`len % 4 == 1`),
+//     mid-stream padding, and non-zero canonical trailing pad bits.
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+
+pure fn b64_enc_char(v Int, url_safe Bool) Int {
+    if v < 26 {
+        return 65 + v
+    }
+    if v < 52 {
+        return 97 + (v - 26)
+    }
+    if v < 62 {
+        return 48 + (v - 52)
+    }
+    if v == 62 {
+        return if url_safe { 45 } else { 43 }
+    }
+    if url_safe { 95 } else { 47 }
+}
+
+pure fn b64_dec_val(ch Int, url_safe Bool) Int {
+    if ch >= 65 && ch <= 90 {
+        return ch - 65
+    }
+    if ch >= 97 && ch <= 122 {
+        return ch - 97 + 26
+    }
+    if ch >= 48 && ch <= 57 {
+        return ch - 48 + 52
+    }
+    if url_safe {
+        if ch == 45 { return 62 }
+        if ch == 95 { return 63 }
+    } else {
+        if ch == 43 { return 62 }
+        if ch == 47 { return 63 }
+    }
+    -1
+}
+
+pure fn b64_encode_impl(data Bytes, url_safe Bool, pad Bool) Text {
+    let n = bytes_len(data)
+    let b = buf_new()
+    var i = 0
+    while i + 2 < n {
+        let x0 = bytes_get(data, i) as Int
+        let x1 = bytes_get(data, i + 1) as Int
+        let x2 = bytes_get(data, i + 2) as Int
+        let triple = (x0 << 16) | (x1 << 8) | x2
+        let _ = buf_push_byte(b, b64_enc_char((triple >> 18) & 63, url_safe))
+        let _ = buf_push_byte(b, b64_enc_char((triple >> 12) & 63, url_safe))
+        let _ = buf_push_byte(b, b64_enc_char((triple >> 6) & 63, url_safe))
+        let _ = buf_push_byte(b, b64_enc_char(triple & 63, url_safe))
+        i += 3
+    }
+    let rem = n - i
+    if rem == 1 {
+        let x0 = bytes_get(data, i) as Int
+        let _ = buf_push_byte(b, b64_enc_char((x0 >> 2) & 63, url_safe))
+        let _ = buf_push_byte(b, b64_enc_char((x0 & 3) << 4, url_safe))
+        if pad {
+            let _ = buf_push_byte(b, 61)
+            let _ = buf_push_byte(b, 61)
+        }
+    } else if rem == 2 {
+        let x0 = bytes_get(data, i) as Int
+        let x1 = bytes_get(data, i + 1) as Int
+        let _ = buf_push_byte(b, b64_enc_char((x0 >> 2) & 63, url_safe))
+        let _ = buf_push_byte(b, b64_enc_char(((x0 & 3) << 4) | ((x1 >> 4) & 15), url_safe))
+        let _ = buf_push_byte(b, b64_enc_char((x1 & 15) << 2, url_safe))
+        if pad {
+            let _ = buf_push_byte(b, 61)
+        }
+    }
+    buf_finish(b)
+}
+
+pure fn b64_decode_impl(s Text, url_safe Bool, require_pad Bool) Result[Bytes, Text] {
+    let n = len(s)
+    if n == 0 {
+        return Ok(bytes_new(0))
+    }
+    if require_pad && (n % 4) != 0 {
+        return Err("base64 input length must be a multiple of 4")
+    }
+    var eff_len = n
+    var pad_count = 0
+    if eff_len > 0 && byte_at(s, eff_len - 1) == 61 {
+        eff_len -= 1
+        pad_count += 1
+        if eff_len > 0 && byte_at(s, eff_len - 1) == 61 {
+            eff_len -= 1
+            pad_count += 1
+        }
+    }
+    if pad_count > 0 && (n % 4) != 0 {
+        return Err("invalid base64 padding length")
+    }
+    let tail = eff_len % 4
+    if tail == 1 {
+        return Err("invalid base64 length (mod 4 == 1)")
+    }
+    if pad_count > 0 && ((tail == 2 && pad_count != 2) || (tail == 3 && pad_count != 1) || tail == 0) {
+        return Err("mismatched base64 padding")
+    }
+    let out_cap = (eff_len / 4) * 3 + (if tail == 2 { 1 } else if tail == 3 { 2 } else { 0 })
+    var out = bytes_new(out_cap)
+    let full = eff_len - tail
+    var i = 0
+    while i < full {
+        let v0 = b64_dec_val(byte_at(s, i), url_safe)
+        let v1 = b64_dec_val(byte_at(s, i + 1), url_safe)
+        let v2 = b64_dec_val(byte_at(s, i + 2), url_safe)
+        let v3 = b64_dec_val(byte_at(s, i + 3), url_safe)
+        if v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0 {
+            return Err("invalid base64 character")
+        }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out = bytes_push(out, ((triple >> 16) & 255) as UInt8)
+        out = bytes_push(out, ((triple >> 8) & 255) as UInt8)
+        out = bytes_push(out, (triple & 255) as UInt8)
+        i += 4
+    }
+    if tail == 2 {
+        let v0 = b64_dec_val(byte_at(s, full), url_safe)
+        let v1 = b64_dec_val(byte_at(s, full + 1), url_safe)
+        if v0 < 0 || v1 < 0 {
+            return Err("invalid base64 character in tail")
+        }
+        if (v1 & 15) != 0 {
+            return Err("non-canonical trailing bits in base64")
+        }
+        out = bytes_push(out, ((v0 << 2) | (v1 >> 4)) as UInt8)
+    } else if tail == 3 {
+        let v0 = b64_dec_val(byte_at(s, full), url_safe)
+        let v1 = b64_dec_val(byte_at(s, full + 1), url_safe)
+        let v2 = b64_dec_val(byte_at(s, full + 2), url_safe)
+        if v0 < 0 || v1 < 0 || v2 < 0 {
+            return Err("invalid base64 character in tail")
+        }
+        if (v2 & 3) != 0 {
+            return Err("non-canonical trailing bits in base64")
+        }
+        out = bytes_push(out, ((v0 << 2) | (v1 >> 4)) as UInt8)
+        out = bytes_push(out, (((v1 & 15) << 4) | (v2 >> 2)) as UInt8)
+    }
+    Ok(out)
+}
+
+pub pure fn base64_encode(data Bytes) Text {
+    b64_encode_impl(data, false, true)
+}
+
+pub pure fn base64_encode_text(s Text) Text {
+    b64_encode_impl(text_to_bytes(s), false, true)
+}
+
+pub pure fn base64_decode(s Text) Result[Bytes, Text] {
+    b64_decode_impl(s, false, true)
+}
+
+pub pure fn base64_decode_text(s Text) Result[Text, Text] {
+    match base64_decode(s) {
+        Ok(bs) => Ok(bytes_to_text(bs))
+        Err(e) => Err(e)
+    }
+}
+
+pub pure fn base64_url_encode(data Bytes) Text {
+    b64_encode_impl(data, true, true)
+}
+
+pub pure fn base64_url_encode_no_pad(data Bytes) Text {
+    b64_encode_impl(data, true, false)
+}
+
+pub pure fn base64_url_decode(s Text) Result[Bytes, Text] {
+    b64_decode_impl(s, true, false)
+}

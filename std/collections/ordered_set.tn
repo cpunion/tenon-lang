@@ -1,0 +1,130 @@
+// Tenon Standard Library — Layer 1: std/collections/ordered_set.tn
+// Balanced Sorted Set `OrderedSet[T Ord]` backed by Flat-Arena AVL `OrderedMap[T, Bool]`:
+//   - Guaranteed O(log n) `insert`, `contains`, `remove`, `min_item`, `max_item`, `floor`, `ceil`
+//   - O(log n + k) pruned `range(lo, hi)` queries and O(n) sorted `to_list()`
+//   - Set algebra: `union_with`, `intersection`, `difference`.
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/collections/ordered_map.tn"
+
+pub record OrderedSet[T Ord] {
+    inner OrderedMap[T, Bool]
+}
+
+impl[T Ord] OrderedSet[T] {
+    pub pure fn new() OrderedSet[T] {
+        OrderedSet { inner = OrderedMap[T, Bool].new() }
+    }
+
+    pub pure fn from_list(xs List[T]) OrderedSet[T] {
+        var s = OrderedSet[T].new()
+        let n = len(xs)
+        var i = 0
+        while i < n {
+            let _ = s.insert(xs[i])
+            i += 1
+        }
+        s
+    }
+
+    pub pure fn len(self) NonNegative {
+        self.inner.len()
+    }
+
+    pub pure fn is_empty(self) Bool {
+        self.inner.is_empty()
+    }
+
+    /// Inserts `item`. Returns `true` if newly added, `false` if already present.
+    pub pure fn insert(inout self, item T) Bool {
+        if self.inner.contains_key(item) {
+            return false
+        }
+        self.inner.set(item, true)
+        true
+    }
+
+    pub pure fn contains(self, item T) Bool {
+        self.inner.contains_key(item)
+    }
+
+    /// Removes `item`. Returns `true` if present and removed.
+    pub pure fn remove(inout self, item T) Bool {
+        self.inner.remove(item).is_some()
+    }
+
+    pub pure fn min_item(self) Option[T] {
+        match self.inner.min_entry() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+
+    pub pure fn max_item(self) Option[T] {
+        match self.inner.max_entry() {
+            Some((k, _)) => Some(k)
+            None => None
+        }
+    }
+
+    pub pure fn floor(self, target T) Option[T] {
+        self.inner.floor_key(target)
+    }
+
+    pub pure fn ceil(self, target T) Option[T] {
+        self.inner.ceil_key(target)
+    }
+
+    pub pure fn range(self, lo T, hi T) List[T] {
+        self.inner.range_keys(lo, hi)
+    }
+
+    pub pure fn to_list(self) List[T] {
+        self.inner.keys()
+    }
+
+    pub pure fn union_with(self, other OrderedSet[T]) OrderedSet[T] {
+        var out = self
+        let rhs = other.to_list()
+        let n = len(rhs)
+        var i = 0
+        while i < n {
+            let _ = out.insert(rhs[i])
+            i += 1
+        }
+        out
+    }
+
+    pub pure fn intersection(self, other OrderedSet[T]) OrderedSet[T] {
+        var out = OrderedSet[T].new()
+        let lhs = self.to_list()
+        let n = len(lhs)
+        var i = 0
+        while i < n {
+            if other.contains(lhs[i]) {
+                let _ = out.insert(lhs[i])
+            }
+            i += 1
+        }
+        out
+    }
+
+    pub pure fn difference(self, other OrderedSet[T]) OrderedSet[T] {
+        var out = OrderedSet[T].new()
+        let lhs = self.to_list()
+        let n = len(lhs)
+        var i = 0
+        while i < n {
+            if !other.contains(lhs[i]) {
+                let _ = out.insert(lhs[i])
+            }
+            i += 1
+        }
+        out
+    }
+
+    pub pure fn clear(inout self) {
+        self.inner.clear()
+    }
+}
