@@ -38,6 +38,12 @@ BENCHMARKS = [
     ("07_simd_dot", "51.2M 4-wide SIMD Float64x4 dot products"),
     ("08_packet_codec", "20M @packed + bitfield binary frame codec"),
     ("09_mpmc_threads", "4-thread parallel compute + MPMC channel"),
+    ("11_int_hashmap", "200k Int HashMap (set/upd/get/del)"),
+    ("12_list_sort", "200k Introsort + 100k lower_bound"),
+    ("13_deque_queue", "1M Ring-Buffer Deque push/pop ops"),
+    ("14_binary_heap", "300k MinHeap Priority Queue ops"),
+    ("15_ordered_map", "100k Balanced OrderedMap (AVL/BTree)"),
+    ("16_pod_record_vec", "500k Flat POD Record List push+5x scan"),
 ]
 
 LANGS = ["c", "rust", "go", "tenon"]
