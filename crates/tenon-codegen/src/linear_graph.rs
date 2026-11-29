@@ -124,3 +124,49 @@ pub(super) fn lower(p: &mut Program) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_function_names_do_not_replace_custom_implementations() {
+        let reference = "pub fn tensor2d_matmul(x Int) Int { x + 1 }";
+        let mut program = parse_with_file_id(reference, 0).unwrap();
+        program.source_files = vec!["/project/std/gpu/tensor.tn".into()];
+        assert!(std_function(
+            &program,
+            "tensor2d_matmul",
+            "std/gpu/tensor.tn",
+            reference
+        ));
+        program.items = parse_with_file_id(&reference.replace("+ 1", "+ 2"), 0)
+            .unwrap()
+            .items;
+        assert!(!std_function(
+            &program,
+            "tensor2d_matmul",
+            "std/gpu/tensor.tn",
+            reference
+        ));
+
+        let src = "@gpu_graph pub fn layer(a Tensor2D,b Tensor2D,bias Tensor2D) Tensor2D { let tmp = tensor2d_matmul(a,b); tensor2d_add_relu(tmp,bias) }";
+        for (code, should_fuse) in [
+            (src.to_string(), true),
+            (src.replace("tmp", "bias"), false),
+            (
+                src.replace(
+                    "tensor2d_add_relu(tmp",
+                    "print_int(1); tensor2d_add_relu(tmp",
+                ),
+                false,
+            ),
+        ] {
+            let parsed = parse(&code).unwrap();
+            let Item::Fn(f) = &parsed.items[0] else {
+                panic!("expected graph")
+            };
+            assert_eq!(fused_call(f).is_some(), should_fuse);
+        }
+    }
+}

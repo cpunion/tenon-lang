@@ -80,6 +80,13 @@ jobs:
             if [[ "$RUNNER_OS" == Linux ]]; then grep -qx '0' "$log"; fi
           done
 
+      - name: Compare rectangular Float32 graph with CPU under cancellation
+        run: |
+          ./target/release/tenon run tests/gpu/linear_precision.tn | tee "$RUNNER_TEMP/precision-jit"
+          grep -q 'main() => 0' "$RUNNER_TEMP/precision-jit"
+          ./target/release/tenon build tests/gpu/linear_precision.tn --opt O2 -o "$RUNNER_TEMP/precision"
+          TENON_PRINT_STATS=1 "$RUNNER_TEMP/precision"
+
       - name: Check unique and shared snapshot clone counts
         run: python3 benchmarks/snapshots/run.py --rounds 1
 

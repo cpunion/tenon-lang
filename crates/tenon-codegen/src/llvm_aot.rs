@@ -508,7 +508,7 @@ pub fn compile_with_options(
                 if let Some(sr) = &opts.sysroot {
                     ce.arg("--sysroot").arg(sr);
                 }
-                if csrc.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "m" || e == "mm") {
+                if apple_target && csrc.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "m" || e == "mm") {
                     ce.arg("-fobjc-arc");
                 }
                 if opts.debug_info {
