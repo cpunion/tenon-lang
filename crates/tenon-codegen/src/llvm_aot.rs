@@ -4779,9 +4779,14 @@ impl<'a> LlvmFnGen<'a> {
                     } else {
                         let mut temps = Vec::new();
                         let val = self.lower_expr_borrowed(value, &mut temps)?;
-                        self.flush_temps(&temps);
+                        if !self.terminated {
+                            self.flush_temps(&temps);
+                        }
                         val
                     };
+                    if self.terminated {
+                        break;
+                    }
                     if let Some(sk) = scalar_kind_of_ty(&effective_ty, self.alias_bases) {
                         if sk.is_int() {
                             v = self.normalize_scalar(&v, sk);
@@ -6484,6 +6489,12 @@ impl<'a> LlvmFnGen<'a> {
             if let Some(guard_expr) = &arm.guard {
                 let mut gtemps = Vec::new();
                 let gv = self.lower_expr_borrowed(guard_expr, &mut gtemps)?;
+                if self.terminated {
+                    self.restore_lexical(saved_arm);
+                    self.terminated = false;
+                    self.code.push_str(&format!("{}:\n", nxt_l));
+                    continue;
+                }
                 self.flush_temps(&gtemps);
                 let gc = self.fresh_tmp();
                 let body_l = self.fresh_lbl("mgbody");

@@ -326,6 +326,7 @@ struct CheckerCtx {
     cur_bool_vars: BTreeSet<String>,
     cur_shadowed_consts: BTreeSet<String>,
     cur_used_idents: BTreeSet<String>,
+    cur_call_ret_syms: BTreeMap<(usize, usize), String>,
     cur_file_id: u32,
     file_packages: Vec<u32>,
     test_file_ids: BTreeSet<u32>,
@@ -755,6 +756,7 @@ impl CheckerCtx {
             cur_bool_vars: BTreeSet::new(),
             cur_shadowed_consts: BTreeSet::new(),
             cur_used_idents: BTreeSet::new(),
+            cur_call_ret_syms: BTreeMap::new(),
             cur_file_id: 0,
             file_packages: program.file_packages.clone(),
             test_file_ids: program.test_file_ids.iter().copied().collect(),
@@ -2737,16 +2739,26 @@ impl CheckerCtx {
         }
     }
 
-    fn alpha_rename_body(&mut self, body: &Block, initial_scope: &BTreeSet<String>) -> Block {
+    fn alpha_rename_body_with_init(
+        &mut self,
+        body: &Block,
+        initial_scope: &BTreeSet<String>,
+        init_map: &BTreeMap<String, String>,
+        old_map: &BTreeMap<String, String>,
+    ) -> Block {
         let mut used_names = initial_scope.clone();
-        let env_map = BTreeMap::new();
-        self.alpha_rename_block(body, &env_map, &mut used_names)
+        self.alpha_rename_block(body, init_map, old_map, &mut used_names)
     }
 
-    fn alpha_rename_expr_root(&mut self, expr: &Expr, initial_scope: &BTreeSet<String>) -> Expr {
+    fn alpha_rename_expr_with_init(
+        &mut self,
+        expr: &Expr,
+        initial_scope: &BTreeSet<String>,
+        init_map: &BTreeMap<String, String>,
+        old_map: &BTreeMap<String, String>,
+    ) -> Expr {
         let mut used_names = initial_scope.clone();
-        let env_map = BTreeMap::new();
-        self.alpha_rename_expr(expr, &env_map, &mut used_names)
+        self.alpha_rename_expr(expr, init_map, old_map, &mut used_names)
     }
 
     fn alpha_bind_name(
@@ -2759,7 +2771,8 @@ impl CheckerCtx {
             return "_".to_string();
         }
         if used_names.contains(orig) || is_reserved_verifier_local(orig) {
-            let fresh = self.fresh_internal_name(&format!("__sh_{}", orig));
+            let safe_stem = orig.replace("__", "_");
+            let fresh = self.fresh_internal_name(&format!("__sh_{}", safe_stem));
             used_names.insert(fresh.clone());
             local_map.insert(orig.to_string(), fresh.clone());
             fresh
@@ -2837,6 +2850,7 @@ impl CheckerCtx {
         &mut self,
         blk: &Block,
         env_map: &BTreeMap<String, String>,
+        old_map: &BTreeMap<String, String>,
         used_names: &mut BTreeSet<String>,
     ) -> Block {
         let mut local_map = env_map.clone();
@@ -2851,7 +2865,7 @@ impl CheckerCtx {
                     span,
                 } => {
                     // Rewrite RHS in OUTER lexical scope BEFORE binding `name`!
-                    let new_val = self.alpha_rename_expr(value, &local_map, used_names);
+                    let new_val = self.alpha_rename_expr(value, &local_map, old_map, used_names);
                     let new_name = self.alpha_bind_name(name, &mut local_map, used_names);
                     Stmt::Let {
                         name: new_name,
@@ -2868,7 +2882,7 @@ impl CheckerCtx {
                     is_mut,
                     span,
                 } => {
-                    let new_val = self.alpha_rename_expr(value, &local_map, used_names);
+                    let new_val = self.alpha_rename_expr(value, &local_map, old_map, used_names);
                     let new_names = names
                         .iter()
                         .map(|n| self.alpha_bind_name(n, &mut local_map, used_names))
@@ -2887,19 +2901,19 @@ impl CheckerCtx {
                     value,
                     span,
                 } => Stmt::Assign {
-                    target: self.alpha_rename_expr(target, &local_map, used_names),
+                    target: self.alpha_rename_expr(target, &local_map, old_map, used_names),
                     op: *op,
-                    value: self.alpha_rename_expr(value, &local_map, used_names),
+                    value: self.alpha_rename_expr(value, &local_map, old_map, used_names),
                     span: *span,
                 },
                 Stmt::Return { value, span } => Stmt::Return {
                     value: value
                         .as_ref()
-                        .map(|e| self.alpha_rename_expr(e, &local_map, used_names)),
+                        .map(|e| self.alpha_rename_expr(e, &local_map, old_map, used_names)),
                     span: *span,
                 },
                 Stmt::Assert { cond, span } => Stmt::Assert {
-                    cond: self.alpha_rename_expr(cond, &local_map, used_names),
+                    cond: self.alpha_rename_expr(cond, &local_map, old_map, used_names),
                     span: *span,
                 },
                 Stmt::Mutate { target, body, span } => {
@@ -2909,7 +2923,7 @@ impl CheckerCtx {
                         .unwrap_or_else(|| target.clone());
                     Stmt::Mutate {
                         target: new_target,
-                        body: self.alpha_rename_block(body, &local_map, used_names),
+                        body: self.alpha_rename_block(body, &local_map, old_map, used_names),
                         span: *span,
                     }
                 }
@@ -2920,15 +2934,15 @@ impl CheckerCtx {
                     body,
                     span,
                 } => Stmt::While {
-                    cond: self.alpha_rename_expr(cond, &local_map, used_names),
+                    cond: self.alpha_rename_expr(cond, &local_map, old_map, used_names),
                     invariants: invariants
                         .iter()
-                        .map(|e| self.alpha_rename_expr(e, &local_map, used_names))
+                        .map(|e| self.alpha_rename_expr(e, &local_map, old_map, used_names))
                         .collect(),
                     decreases: decreases
                         .as_ref()
-                        .map(|e| self.alpha_rename_expr(e, &local_map, used_names)),
-                    body: self.alpha_rename_block(body, &local_map, used_names),
+                        .map(|e| self.alpha_rename_expr(e, &local_map, old_map, used_names)),
+                    body: self.alpha_rename_block(body, &local_map, old_map, used_names),
                     span: *span,
                 },
                 Stmt::For {
@@ -2937,7 +2951,7 @@ impl CheckerCtx {
                     body,
                     span,
                 } => {
-                    let new_iter = self.alpha_rename_expr(iter, &local_map, used_names);
+                    let new_iter = self.alpha_rename_expr(iter, &local_map, old_map, used_names);
                     let mut body_map = local_map.clone();
                     let new_binding = match binding {
                         ForBinding::Ident(v) => {
@@ -2952,22 +2966,22 @@ impl CheckerCtx {
                     Stmt::For {
                         binding: new_binding,
                         iter: new_iter,
-                        body: self.alpha_rename_block(body, &body_map, used_names),
+                        body: self.alpha_rename_block(body, &body_map, old_map, used_names),
                         span: *span,
                     }
                 }
                 Stmt::Break { span } => Stmt::Break { span: *span },
                 Stmt::Continue { span } => Stmt::Continue { span: *span },
                 Stmt::Defer { body, span } => Stmt::Defer {
-                    body: self.alpha_rename_block(body, &local_map, used_names),
+                    body: self.alpha_rename_block(body, &local_map, old_map, used_names),
                     span: *span,
                 },
                 Stmt::Ghost { body, span } => Stmt::Ghost {
-                    body: self.alpha_rename_block(body, &local_map, used_names),
+                    body: self.alpha_rename_block(body, &local_map, old_map, used_names),
                     span: *span,
                 },
                 Stmt::Expr { expr, span } => Stmt::Expr {
-                    expr: self.alpha_rename_expr(expr, &local_map, used_names),
+                    expr: self.alpha_rename_expr(expr, &local_map, old_map, used_names),
                     span: *span,
                 },
             };
@@ -2976,7 +2990,7 @@ impl CheckerCtx {
         let new_tail = blk
             .tail
             .as_deref()
-            .map(|e| Box::new(self.alpha_rename_expr(e, &local_map, used_names)));
+            .map(|e| Box::new(self.alpha_rename_expr(e, &local_map, old_map, used_names)));
         Block {
             stmts: new_stmts,
             tail: new_tail,
@@ -2988,6 +3002,7 @@ impl CheckerCtx {
         &mut self,
         expr: &Expr,
         env_map: &BTreeMap<String, String>,
+        old_map: &BTreeMap<String, String>,
         used_names: &mut BTreeSet<String>,
     ) -> Expr {
         let kind = match &expr.kind {
@@ -3012,45 +3027,45 @@ impl CheckerCtx {
             }
             ExprKind::Binary { op, left, right } => ExprKind::Binary {
                 op: *op,
-                left: Box::new(self.alpha_rename_expr(left, env_map, used_names)),
-                right: Box::new(self.alpha_rename_expr(right, env_map, used_names)),
+                left: Box::new(self.alpha_rename_expr(left, env_map, old_map, used_names)),
+                right: Box::new(self.alpha_rename_expr(right, env_map, old_map, used_names)),
             },
             ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
                 op: *op,
-                expr: Box::new(self.alpha_rename_expr(inner, env_map, used_names)),
+                expr: Box::new(self.alpha_rename_expr(inner, env_map, old_map, used_names)),
             },
             ExprKind::Call { callee, args } => ExprKind::Call {
-                callee: Box::new(self.alpha_rename_expr(callee, env_map, used_names)),
+                callee: Box::new(self.alpha_rename_expr(callee, env_map, old_map, used_names)),
                 args: args
                     .iter()
                     .map(|a| CallArg {
                         name: a.name.clone(),
-                        value: self.alpha_rename_expr(&a.value, env_map, used_names),
+                        value: self.alpha_rename_expr(&a.value, env_map, old_map, used_names),
                     })
                     .collect(),
             },
             ExprKind::GenericInst { expr: inner, type_args } => ExprKind::GenericInst {
-                expr: Box::new(self.alpha_rename_expr(inner, env_map, used_names)),
+                expr: Box::new(self.alpha_rename_expr(inner, env_map, old_map, used_names)),
                 type_args: type_args.clone(),
             },
             ExprKind::Field { target, field } => ExprKind::Field {
-                target: Box::new(self.alpha_rename_expr(target, env_map, used_names)),
+                target: Box::new(self.alpha_rename_expr(target, env_map, old_map, used_names)),
                 field: field.clone(),
             },
             ExprKind::TupleIndex { target, index } => ExprKind::TupleIndex {
-                target: Box::new(self.alpha_rename_expr(target, env_map, used_names)),
+                target: Box::new(self.alpha_rename_expr(target, env_map, old_map, used_names)),
                 index: *index,
             },
             ExprKind::Index { target, index } => ExprKind::Index {
-                target: Box::new(self.alpha_rename_expr(target, env_map, used_names)),
-                index: Box::new(self.alpha_rename_expr(index, env_map, used_names)),
+                target: Box::new(self.alpha_rename_expr(target, env_map, old_map, used_names)),
+                index: Box::new(self.alpha_rename_expr(index, env_map, old_map, used_names)),
             },
             ExprKind::Try(inner) => {
-                ExprKind::Try(Box::new(self.alpha_rename_expr(inner, env_map, used_names)))
+                ExprKind::Try(Box::new(self.alpha_rename_expr(inner, env_map, old_map, used_names)))
             }
             ExprKind::Range { start, end } => ExprKind::Range {
-                start: Box::new(self.alpha_rename_expr(start, env_map, used_names)),
-                end: Box::new(self.alpha_rename_expr(end, env_map, used_names)),
+                start: Box::new(self.alpha_rename_expr(start, env_map, old_map, used_names)),
+                end: Box::new(self.alpha_rename_expr(end, env_map, old_map, used_names)),
             },
             ExprKind::Lambda {
                 params,
@@ -3069,7 +3084,7 @@ impl CheckerCtx {
                 ExprKind::Lambda {
                     params: new_params,
                     ret_ty: ret_ty.clone(),
-                    body: Box::new(self.alpha_rename_expr(body, &lam_map, used_names)),
+                    body: Box::new(self.alpha_rename_expr(body, &lam_map, old_map, used_names)),
                 }
             }
             ExprKind::RecordLit {
@@ -3084,7 +3099,7 @@ impl CheckerCtx {
                     .map(|(fnm, fexpr)| {
                         (
                             fnm.clone(),
-                            self.alpha_rename_expr(fexpr, env_map, used_names),
+                            self.alpha_rename_expr(fexpr, env_map, old_map, used_names),
                         )
                     })
                     .collect(),
@@ -3092,61 +3107,63 @@ impl CheckerCtx {
             ExprKind::Tuple(elems) => ExprKind::Tuple(
                 elems
                     .iter()
-                    .map(|e| self.alpha_rename_expr(e, env_map, used_names))
+                    .map(|e| self.alpha_rename_expr(e, env_map, old_map, used_names))
                     .collect(),
             ),
             ExprKind::List(elems) => ExprKind::List(
                 elems
                     .iter()
-                    .map(|e| self.alpha_rename_expr(e, env_map, used_names))
+                    .map(|e| self.alpha_rename_expr(e, env_map, old_map, used_names))
                     .collect(),
             ),
             ExprKind::ArrayRepeat { value, len } => ExprKind::ArrayRepeat {
-                value: Box::new(self.alpha_rename_expr(value, env_map, used_names)),
+                value: Box::new(self.alpha_rename_expr(value, env_map, old_map, used_names)),
                 len: *len,
             },
             ExprKind::Cast { expr: inner, ty } => ExprKind::Cast {
-                expr: Box::new(self.alpha_rename_expr(inner, env_map, used_names)),
+                expr: Box::new(self.alpha_rename_expr(inner, env_map, old_map, used_names)),
                 ty: ty.clone(),
             },
             ExprKind::TryCast { expr: inner, ty } => ExprKind::TryCast {
-                expr: Box::new(self.alpha_rename_expr(inner, env_map, used_names)),
+                expr: Box::new(self.alpha_rename_expr(inner, env_map, old_map, used_names)),
                 ty: ty.clone(),
             },
-            ExprKind::Unsafe(b) => ExprKind::Unsafe(self.alpha_rename_block(b, env_map, used_names)),
+            ExprKind::Unsafe(b) => {
+                ExprKind::Unsafe(self.alpha_rename_block(b, env_map, old_map, used_names))
+            }
             ExprKind::Comptime(b) => {
-                ExprKind::Comptime(self.alpha_rename_block(b, env_map, used_names))
+                ExprKind::Comptime(self.alpha_rename_block(b, env_map, old_map, used_names))
             }
             ExprKind::ComptimeIf {
                 cond,
                 then_block,
                 else_branch,
             } => ExprKind::ComptimeIf {
-                cond: Box::new(self.alpha_rename_expr(cond, env_map, used_names)),
-                then_block: self.alpha_rename_block(then_block, env_map, used_names),
+                cond: Box::new(self.alpha_rename_expr(cond, env_map, old_map, used_names)),
+                then_block: self.alpha_rename_block(then_block, env_map, old_map, used_names),
                 else_branch: else_branch
                     .as_deref()
-                    .map(|e| Box::new(self.alpha_rename_expr(e, env_map, used_names))),
+                    .map(|e| Box::new(self.alpha_rename_expr(e, env_map, old_map, used_names))),
             },
             ExprKind::ComptimeFor {
                 binding,
                 iter,
                 body,
             } => {
-                let new_iter = Box::new(self.alpha_rename_expr(iter, env_map, used_names));
+                let new_iter = Box::new(self.alpha_rename_expr(iter, env_map, old_map, used_names));
                 let mut body_map = env_map.clone();
                 let new_binding = self.alpha_bind_name(binding, &mut body_map, used_names);
                 ExprKind::ComptimeFor {
                     binding: new_binding,
                     iter: new_iter,
-                    body: self.alpha_rename_block(body, &body_map, used_names),
+                    body: self.alpha_rename_block(body, &body_map, old_map, used_names),
                 }
             }
             ExprKind::MacroCall { name, args } => ExprKind::MacroCall {
                 name: name.clone(),
                 args: args
                     .iter()
-                    .map(|e| self.alpha_rename_expr(e, env_map, used_names))
+                    .map(|e| self.alpha_rename_expr(e, env_map, old_map, used_names))
                     .collect(),
             },
             ExprKind::If {
@@ -3154,14 +3171,14 @@ impl CheckerCtx {
                 then_block,
                 else_branch,
             } => ExprKind::If {
-                cond: Box::new(self.alpha_rename_expr(cond, env_map, used_names)),
-                then_block: self.alpha_rename_block(then_block, env_map, used_names),
+                cond: Box::new(self.alpha_rename_expr(cond, env_map, old_map, used_names)),
+                then_block: self.alpha_rename_block(then_block, env_map, old_map, used_names),
                 else_branch: else_branch
                     .as_deref()
-                    .map(|e| Box::new(self.alpha_rename_expr(e, env_map, used_names))),
+                    .map(|e| Box::new(self.alpha_rename_expr(e, env_map, old_map, used_names))),
             },
             ExprKind::Match { scrutinee, arms } => ExprKind::Match {
-                scrutinee: Box::new(self.alpha_rename_expr(scrutinee, env_map, used_names)),
+                scrutinee: Box::new(self.alpha_rename_expr(scrutinee, env_map, old_map, used_names)),
                 arms: arms
                     .iter()
                     .map(|arm| {
@@ -3184,19 +3201,30 @@ impl CheckerCtx {
                             guard: arm
                                 .guard
                                 .as_ref()
-                                .map(|g| self.alpha_rename_expr(g, &arm_map, used_names)),
-                            body: self.alpha_rename_expr(&arm.body, &arm_map, used_names),
+                                .map(|g| self.alpha_rename_expr(g, &arm_map, old_map, used_names)),
+                            body: self.alpha_rename_expr(&arm.body, &arm_map, old_map, used_names),
                             span: arm.span,
                         }
                     })
                     .collect(),
             },
-            ExprKind::Block(b) => ExprKind::Block(self.alpha_rename_block(b, env_map, used_names)),
-            ExprKind::Await(inner) => {
-                ExprKind::Await(Box::new(self.alpha_rename_expr(inner, env_map, used_names)))
+            ExprKind::Block(b) => {
+                ExprKind::Block(self.alpha_rename_block(b, env_map, old_map, used_names))
             }
-            // `old(...)` always refers to function entry parameters, never shadowed locals!
-            ExprKind::Old(inner) => ExprKind::Old(inner.clone()),
+            ExprKind::Await(inner) => {
+                ExprKind::Await(Box::new(self.alpha_rename_expr(inner, env_map, old_map, used_names)))
+            }
+            // `old(...)` always refers to function entry parameters (using entry `old_map`,
+            // NEVER inner shadowed local bindings in `env_map`)!
+            ExprKind::Old(inner) => {
+                if old_map.is_empty() {
+                    ExprKind::Old(inner.clone())
+                } else {
+                    ExprKind::Old(Box::new(
+                        self.alpha_rename_expr(inner, old_map, old_map, used_names),
+                    ))
+                }
+            }
             ExprKind::Quantifier {
                 is_forall,
                 var,
@@ -3204,8 +3232,8 @@ impl CheckerCtx {
                 hi,
                 body,
             } => {
-                let new_lo = Box::new(self.alpha_rename_expr(lo, env_map, used_names));
-                let new_hi = Box::new(self.alpha_rename_expr(hi, env_map, used_names));
+                let new_lo = Box::new(self.alpha_rename_expr(lo, env_map, old_map, used_names));
+                let new_hi = Box::new(self.alpha_rename_expr(hi, env_map, old_map, used_names));
                 let mut q_map = env_map.clone();
                 let new_var = self.alpha_bind_name(var, &mut q_map, used_names);
                 ExprKind::Quantifier {
@@ -3213,7 +3241,7 @@ impl CheckerCtx {
                     var: new_var,
                     lo: new_lo,
                     hi: new_hi,
-                    body: Box::new(self.alpha_rename_expr(body, &q_map, used_names)),
+                    body: Box::new(self.alpha_rename_expr(body, &q_map, old_map, used_names)),
                 }
             }
             ExprKind::Forall {
@@ -3230,8 +3258,8 @@ impl CheckerCtx {
                     binders: new_binders,
                     guard: guard
                         .as_deref()
-                        .map(|g| Box::new(self.alpha_rename_expr(g, &f_map, used_names))),
-                    body: Box::new(self.alpha_rename_expr(body, &f_map, used_names)),
+                        .map(|g| Box::new(self.alpha_rename_expr(g, &f_map, old_map, used_names))),
+                    body: Box::new(self.alpha_rename_expr(body, &f_map, old_map, used_names)),
                 }
             }
         };
@@ -3250,6 +3278,7 @@ impl CheckerCtx {
         let prev_bools = std::mem::take(&mut self.cur_bool_vars);
         let prev_shadowed_consts = std::mem::take(&mut self.cur_shadowed_consts);
         let prev_used_idents = std::mem::take(&mut self.cur_used_idents);
+        let prev_call_ret_syms = std::mem::take(&mut self.cur_call_ret_syms);
         let prev_file_id = self.cur_file_id;
         self.in_unsafe = f.is_unsafe;
         self.in_ghost = f.is_ghost;
@@ -3263,6 +3292,25 @@ impl CheckerCtx {
             self.cur_type_param_bounds.insert(k.clone(), v.clone());
         }
 
+        // Pre-populate `cur_used_idents` BEFORE creating ANY verifier-synthesized symbols
+        // (`old__*`, `__len__*`, `__arr__*`, `__up_*`, `__uc_*`, `__sh_*`, `__ssa_*`, `__call_ret_*`)!
+        for p in &f.params {
+            self.cur_used_idents.insert(p.name.clone());
+            if let Some(pred) = &p.predicate {
+                collect_all_idents_expr(pred, &mut self.cur_used_idents);
+            }
+        }
+        for cname in self.consts.keys() {
+            self.cur_used_idents.insert(cname.clone());
+        }
+        for req in &f.requires {
+            collect_all_idents_expr(req, &mut self.cur_used_idents);
+        }
+        for ens in &f.ensures {
+            collect_all_idents_expr(ens, &mut self.cur_used_idents);
+        }
+        collect_all_idents_block(&f.body, &mut self.cur_used_idents);
+
         let mut env = L0Env {
             pure_fns: self.pure_fns.clone(),
             type_aliases: self.type_aliases.clone(),
@@ -3272,34 +3320,134 @@ impl CheckerCtx {
         let mut smt_int_vars: BTreeSet<String> = BTreeSet::new();
         let mut var_types: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut mutable_vars: BTreeSet<String> = BTreeSet::new();
-        let param_names: BTreeSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
-        for (cname, (cdecl, iv, fv)) in &self.consts {
-            if param_names.contains(cname) {
-                self.cur_shadowed_consts.insert(cname.clone());
+        let raw_param_names: BTreeSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+
+        // Canonicalize user parameters and constants whose names collide with verifier-reserved
+        // namespaces (`result` or any name containing `__`, e.g. `old__x`, `__len__xs`, `p__f`,
+        // `__sh_x_0`). Keep receiver `"self"` intact so method `self` resolution is preserved.
+        let mut canon_map: BTreeMap<String, String> = BTreeMap::new();
+        for p in &f.params {
+            if p.name != "self" && (p.name == "result" || p.name.contains("__")) {
+                let fresh = self.fresh_internal_name("__up");
+                canon_map.insert(p.name.clone(), fresh);
+            }
+        }
+        let const_entries: Vec<(String, ConstDecl, Option<i64>, Option<f64>)> = self
+            .consts
+            .iter()
+            .map(|(k, (c, iv, fv))| (k.clone(), c.clone(), *iv, *fv))
+            .collect();
+        for (cname, cdecl, iv, fv) in const_entries {
+            if raw_param_names.contains(&cname) {
+                self.cur_shadowed_consts.insert(cname);
                 continue;
             }
-            var_types.insert(cname.clone(), cdecl.ty.clone());
+            let eff_cname = if cname == "result" || cname.contains("__") {
+                self.cur_shadowed_consts.insert(cname.clone());
+                let fresh = self.fresh_internal_name("__uc");
+                canon_map.insert(cname, fresh.clone());
+                fresh
+            } else {
+                cname
+            };
+            let was_canonicalized = eff_cname.starts_with("__uc_");
+            var_types.insert(eff_cname.clone(), cdecl.ty.clone());
             if let Some(n) = iv {
-                env.set_int(cname, AbsInt::exact(*n as i128));
-                smt_int_vars.insert(cname.clone());
+                env.set_int(&eff_cname, AbsInt::exact(n as i128));
+                smt_int_vars.insert(eff_cname.clone());
+                if was_canonicalized {
+                    smt_premises.push((
+                        Self::make_bind_eq(
+                            eff_cname.clone(),
+                            Expr { kind: ExprKind::Int(n), span: cdecl.span },
+                            cdecl.span,
+                        ),
+                        BTreeMap::new(),
+                    ));
+                }
             }
             if let Some(x) = fv {
-                env.set_float(cname, *x, *x);
+                env.set_float(&eff_cname, x, x);
                 if let Some(sk) = self.float_scalar_of_ty(&cdecl.ty) {
-                    env.float_precisions.insert(cname.clone(), sk);
+                    env.float_precisions.insert(eff_cname.clone(), sk);
                 }
                 let fsort = self
                     .float_sort_of_ty(&cdecl.ty)
                     .unwrap_or(crate::smt::SmtSort::Float64);
-                self.cur_float_sorts.insert(cname.clone(), fsort);
+                self.cur_float_sorts.insert(eff_cname.clone(), fsort);
+                if was_canonicalized {
+                    smt_premises.push((
+                        Self::make_bind_eq(
+                            eff_cname.clone(),
+                            Expr { kind: ExprKind::Float(x), span: cdecl.span },
+                            cdecl.span,
+                        ),
+                        BTreeMap::new(),
+                    ));
+                }
             }
             if self.is_bool_ty(&cdecl.ty) {
-                self.cur_bool_vars.insert(cname.clone());
+                self.cur_bool_vars.insert(eff_cname.clone());
+                if was_canonicalized {
+                    if let ExprKind::Bool(b) = cdecl.value.kind {
+                        env.bools.insert(eff_cname.clone(), b);
+                        smt_premises.push((
+                            Self::make_bind_eq(
+                                eff_cname.clone(),
+                                Expr { kind: ExprKind::Bool(b), span: cdecl.span },
+                                cdecl.span,
+                            ),
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
             }
         }
 
+        let mut f_canon = f.clone();
+        if !canon_map.is_empty() {
+            let empty_scope = BTreeSet::new();
+            let mut pred_canon = canon_map.clone();
+            pred_canon.remove("self");
+            for p in &mut f_canon.params {
+                if let Some(new_name) = canon_map.get(&p.name) {
+                    p.name = new_name.clone();
+                }
+                if let Some(pred) = &mut p.predicate {
+                    *pred = self.alpha_rename_expr_with_init(
+                        pred,
+                        &empty_scope,
+                        &pred_canon,
+                        &pred_canon,
+                    );
+                }
+            }
+            for req in &mut f_canon.requires {
+                *req = self.alpha_rename_expr_with_init(
+                    req,
+                    &empty_scope,
+                    &canon_map,
+                    &canon_map,
+                );
+            }
+            // In `ensures`, `result` ALWAYS denotes the function's return value, NEVER a parameter/const!
+            let mut ens_canon = canon_map.clone();
+            ens_canon.remove("result");
+            if !ens_canon.is_empty() {
+                for ens in &mut f_canon.ensures {
+                    *ens = self.alpha_rename_expr_with_init(
+                        ens,
+                        &empty_scope,
+                        &ens_canon,
+                        &ens_canon,
+                    );
+                }
+            }
+        }
+        let param_names: BTreeSet<String> = f_canon.params.iter().map(|p| p.name.clone()).collect();
+
         // 1. Register parameters, mutability, dyn object-safety, refinements, `old(...)` snapshots & record invariants
-        for p in &f.params {
+        for p in &f_canon.params {
             self.check_dyn_type_valid(&p.ty, p.span);
             var_types.insert(p.name.clone(), p.ty.clone());
             if p.is_inout {
@@ -3324,6 +3472,7 @@ impl CheckerCtx {
             // Snapshot entry state `old__p` (and `old__p__field`) for `inout` parameters so `ensures` can prove `old(...)`!
             if p.is_inout {
                 let old_k = format!("old__{}", p.name);
+                self.cur_used_idents.insert(old_k.clone());
                 if self.is_int_type_name(&p.ty.display_name()) {
                     let cur_abs = env.get_int(&p.name);
                     env.set_int(old_k.clone(), cur_abs);
@@ -3369,6 +3518,7 @@ impl CheckerCtx {
                         for fld in &rec.fields {
                             let fk = format!("{}.{}", p.name, fld.name);
                             let ok = format!("old__{}__{}", p.name, fld.name);
+                            self.cur_used_idents.insert(ok.clone());
                             if self.is_int_type_name(&fld.ty.display_name()) {
                                 let cur_abs = env.get_int(&fk);
                                 env.set_int(ok.clone(), cur_abs);
@@ -3390,12 +3540,12 @@ impl CheckerCtx {
                 }
             }
         }
-        if let Some(rt) = &f.ret_ty {
-            self.check_dyn_type_valid(rt, f.span);
+        if let Some(rt) = &f_canon.ret_ty {
+            self.check_dyn_type_valid(rt, f_canon.span);
         }
 
         // 2. Assume function `requires`
-        for req in &f.requires {
+        for req in &f_canon.requires {
             env.assume_expr(req, None);
             env.assume_float_expr(req, None);
             smt_premises.push((req.clone(), BTreeMap::new()));
@@ -3516,41 +3666,28 @@ impl CheckerCtx {
         //     `let x = f(x)`) NEVER generates contradictory SMT equations,
         //   - cross-type shadowing (`x Float` -> `let x = i Int`) NEVER collides in SMT variable sorts, and
         //   - shadowed global `const` names NEVER inherit global constant values!
-        // Pre-populate `cur_used_idents` with EVERY identifier occurring in parameters, consts,
-        // contracts, and the function body so no synthetic verifier symbol (`__sh_*`, `__ssa_*`,
-        // `__val_*`, `__ret_*`) can EVER collide with a user identifier!
-        for p in &f.params {
-            self.cur_used_idents.insert(p.name.clone());
-            if let Some(pred) = &p.predicate {
-                collect_all_idents_expr(pred, &mut self.cur_used_idents);
-            }
-        }
-        for cname in self.consts.keys() {
-            self.cur_used_idents.insert(cname.clone());
-        }
-        for req in &f.requires {
-            collect_all_idents_expr(req, &mut self.cur_used_idents);
-        }
-        for ens in &f.ensures {
-            collect_all_idents_expr(ens, &mut self.cur_used_idents);
-        }
-        collect_all_idents_block(&f.body, &mut self.cur_used_idents);
-
         let mut initial_scope = param_names.clone();
+        for k in raw_param_names {
+            initial_scope.insert(k);
+        }
         for cname in self.consts.keys() {
             initial_scope.insert(cname.clone());
+        }
+        for v in canon_map.values() {
+            initial_scope.insert(v.clone());
         }
         // Reserve contract/verifier special symbols so local bindings like `let result = 1`
         // or `let __val = 1` are alpha-renamed and never collide with `ensures result` or `__val`!
         for reserved in ["result", "__val", "self", "__elem__"] {
             initial_scope.insert(reserved.to_string());
         }
-        let alpha_body = self.alpha_rename_body(&f.body, &initial_scope);
+        let alpha_body =
+            self.alpha_rename_body_with_init(&f.body, &initial_scope, &canon_map, &canon_map);
         let mut active_mutate: Option<String> = None;
         let mut saw_return = false;
         let tail_expr = self.check_block(
             &alpha_body,
-            f,
+            &f_canon,
             &mut env,
             &mut smt_int_vars,
             &mut smt_premises,
@@ -3562,14 +3699,14 @@ impl CheckerCtx {
 
         // 5. Verify return type & refinement on final tail expression (early `Stmt::Return` paths were already checked!)
         if let Some(ret_expr) = &tail_expr {
-            if let Some(ret_ty) = &f.ret_ty {
+            if let Some(ret_ty) = &f_canon.ret_ty {
                 let actual_ty = self.infer_expr_type_expected(ret_expr, Some(ret_ty), &var_types);
                 if !self.types_compatible(ret_ty, &actual_ty) {
                     self.diagnostics.push(Diagnostic {
                         code: "E0205".into(),
                         message: format!(
                             "return type mismatch in `{}`: expected `{}`, found `{}`",
-                            f.name,
+                            f_canon.name,
                             ret_ty.display_name(),
                             actual_ty.display_name()
                         ),
@@ -3584,12 +3721,12 @@ impl CheckerCtx {
                     &env,
                     &smt_int_vars,
                     &smt_premises,
-                    &format!("return value of `{}`", f.name),
+                    &format!("return value of `{}`", f_canon.name),
                     ret_expr.span,
                 );
             }
-            for ens in &f.ensures {
-                self.check_ensures(f, ens, Some(ret_expr), &env, &smt_int_vars, &smt_premises, &var_types);
+            for ens in &f_canon.ensures {
+                self.check_ensures(&f_canon, ens, Some(ret_expr), &env, &smt_int_vars, &smt_premises, &var_types);
             }
             // I4: Interprocedural Pure Return Summary Inference — automatically infer `[lo, hi]`
             // return bounds for pure integer functions without explicit `ensures` so callers benefit!
@@ -3650,8 +3787,8 @@ impl CheckerCtx {
                 }
             }
         } else if !saw_return {
-            for ens in &f.ensures {
-                self.check_ensures(f, ens, None, &env, &smt_int_vars, &smt_premises, &var_types);
+            for ens in &f_canon.ensures {
+                self.check_ensures(&f_canon, ens, None, &env, &smt_int_vars, &smt_premises, &var_types);
             }
         }
         // 6. Post-checking contracts: `@checkfree` (E0622) and `@linear`/`@must_use` resource tokens (E0821)
@@ -3837,6 +3974,7 @@ impl CheckerCtx {
         self.cur_bool_vars = prev_bools;
         self.cur_shadowed_consts = prev_shadowed_consts;
         self.cur_used_idents = prev_used_idents;
+        self.cur_call_ret_syms = prev_call_ret_syms;
         self.cur_file_id = prev_file_id;
     }
 
@@ -4329,7 +4467,24 @@ impl CheckerCtx {
             env.fn_var_ret_tys.insert(var_name.to_string(), (**r).clone());
             return;
         }
-        if let TypeExpr::Array { elem, span, .. } = ty {
+        if let TypeExpr::Array { elem, len, span } = ty {
+            if var_name != "_" {
+                let lk = format!("__len__{}", var_name.replace('.', "__"));
+                let n = *len as i64;
+                env.set_int(lk.clone(), AbsInt::exact(n as i128));
+                smt_int_vars.insert(lk.clone());
+                smt_premises.push((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
+                            right: Box::new(Expr { kind: ExprKind::Int(n), span: *span }),
+                        },
+                        span: *span,
+                    },
+                    BTreeMap::new(),
+                ));
+            }
             if let Some(eabs) = self.compute_elem_abs_int(elem, env) {
                 env.elem_ints.insert(var_name.to_string(), eabs);
                 Self::push_elem_bounds_quantifier(var_name, eabs, *span, smt_premises);
@@ -4435,7 +4590,7 @@ impl CheckerCtx {
                     is_mut,
                     span,
                 } => {
-                    if let ExprKind::Lambda { params, ret_ty, body } = &value.kind {
+                    let call_ret_sym = if let ExprKind::Lambda { params, ret_ty, body } = &value.kind {
                         self.check_lambda(
                             params,
                             ret_ty.as_ref(),
@@ -4444,6 +4599,7 @@ impl CheckerCtx {
                             var_types,
                             value.span,
                         );
+                        None
                     } else {
                         self.check_expr(
                             value,
@@ -4456,7 +4612,9 @@ impl CheckerCtx {
                             active_mutate,
                             saw_return,
                         );
-                    }
+                        self.cur_call_ret_syms
+                            .remove(&(value.span.start, value.span.end))
+                    };
                     let inferred = self.infer_expr_type_expected(value, ty.as_ref(), var_types);
                     let effective_ty = if let Some(t) = ty {
                         self.check_dyn_type_valid(t, *span);
@@ -4519,42 +4677,11 @@ impl CheckerCtx {
                         inferred
                     };
 
-                    // Discard binding `let _ = expr`: never declare `_` (reserved SMT-LIB2 keyword!)
-                    // or let multiple discards collide; only propagate callee postconditions if any.
+                    // Discard binding `let _ = expr`: never declare `_` (reserved SMT-LIB2 keyword!).
+                    // Call postconditions were already instantiated ONCE with a fresh isolated
+                    // `__call_ret_*` symbol inside `check_expr(value)` -> `apply_call_postconditions`.
                     if name == "_" {
-                        if let ExprKind::Call { callee, args } = &value.kind {
-                            let fd_opt = match &callee.kind {
-                                ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned(),
-                                ExprKind::Field { target, field } => {
-                                    if let ExprKind::Ident(tname) = &target.kind {
-                                        self.resolve_assoc_method_sig(tname, field)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(fdecl) = fd_opt {
-                                if !fdecl.ensures.is_empty() && fdecl.params.len() == args.len() {
-                                    let dname = self.fresh_internal_name("__discard");
-                                    self.assume_type_facts(&dname, &effective_ty, env, smt_int_vars, smt_premises);
-                                    let mut map = BTreeMap::new();
-                                    map.insert(
-                                        "result".to_string(),
-                                        Expr { kind: ExprKind::Ident(dname), span: *span },
-                                    );
-                                    for (p, a) in fdecl.params.iter().zip(args.iter()) {
-                                        map.insert(p.name.clone(), a.value.clone());
-                                    }
-                                    for ens in &fdecl.ensures {
-                                        let inst = substitute_expr_idents(ens, &map);
-                                        env.assume_expr(&inst, None);
-                                        env.assume_float_expr(&inst, None);
-                                        smt_premises.push((inst, BTreeMap::new()));
-                                    }
-                                }
-                            }
-                        }
+                        let _ = call_ret_sym;
                         continue;
                     }
 
@@ -4931,41 +5058,12 @@ impl CheckerCtx {
                                 }
                             }
                         }
-                        ExprKind::Call { callee, args } => {
-                            // Modular Hoare-logic postcondition propagation:
-                            // For any verified function call `let x = f(a1, a2, ...)` with `ensures`,
-                            // instantiate `result -> x` and `param -> arg` into `env` & `smt_premises`!
-                            let fd_opt = match &callee.kind {
-                                ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned(),
-                                ExprKind::Field { target, field } => {
-                                    if let ExprKind::Ident(tname) = &target.kind {
-                                        self.resolve_assoc_method_sig(tname, field)
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(fdecl) = fd_opt {
-                                if !fdecl.ensures.is_empty() && fdecl.params.len() == args.len() {
-                                    let mut map = BTreeMap::new();
-                                    map.insert(
-                                        "result".to_string(),
-                                        Expr { kind: ExprKind::Ident(name.clone()), span: *span },
-                                    );
-                                    for (p, a) in fdecl.params.iter().zip(args.iter()) {
-                                        map.insert(p.name.clone(), a.value.clone());
-                                    }
-                                    for ens in &fdecl.ensures {
-                                        let inst = substitute_expr_idents(ens, &map);
-                                        env.assume_expr(&inst, None);
-                                        env.assume_float_expr(&inst, None);
-                                        smt_premises.push((inst, BTreeMap::new()));
-                                    }
-                                }
-                            }
-                        }
                         _ => {}
+                    }
+                    // Transfer unified call postcondition return symbol (`__call_ret_*` -> `name`)
+                    // instantiated ONCE during `check_expr(value)` -> `apply_call_postconditions`.
+                    if let Some(crs) = call_ret_sym {
+                        self.transfer_call_ret_sym(&crs, name, env, smt_int_vars, smt_premises);
                     }
                     if self.is_int_type_name(&effective_ty.display_name()) {
                         smt_int_vars.insert(name.clone());
@@ -5072,6 +5170,12 @@ impl CheckerCtx {
                         active_mutate,
                         saw_return,
                     );
+                    let assign_call_ret_sym = if matches!(op, AssignOp::Set) {
+                        self.cur_call_ret_syms
+                            .remove(&(value.span.start, value.span.end))
+                    } else {
+                        None
+                    };
                     match &target.kind {
                         ExprKind::Ident(vname) => {
                             if !mutable_vars.contains(vname) && var_types.contains_key(vname) {
@@ -5326,6 +5430,51 @@ impl CheckerCtx {
                                     Self::make_bind_eq(vname.clone(), rhs_renamed, *span),
                                     BTreeMap::new(),
                                 ));
+                                if let Some(crs) = assign_call_ret_sym {
+                                    self.transfer_call_ret_sym(
+                                        &crs,
+                                        vname,
+                                        env,
+                                        smt_int_vars,
+                                        smt_premises,
+                                    );
+                                }
+                            } else if let Some(crs) = assign_call_ret_sym {
+                                let is_scalar_target = expected_ty_opt.as_ref().is_some_and(|t| {
+                                    self.is_int_type_name(&t.display_name())
+                                        || self.is_float_ty(t)
+                                        || self.is_bool_ty(t)
+                                });
+                                if is_scalar_target {
+                                    let prev_name =
+                                        self.fresh_internal_name(&format!("__ssa_{}", vname));
+                                    if let Some(fsort) = expected_ty_opt
+                                        .as_ref()
+                                        .and_then(|t| self.float_sort_of_ty(t))
+                                    {
+                                        self.cur_float_sorts.insert(prev_name.clone(), fsort);
+                                    } else if expected_ty_opt
+                                        .as_ref()
+                                        .is_some_and(|t| self.is_bool_ty(t))
+                                    {
+                                        self.cur_bool_vars.insert(prev_name.clone());
+                                        self.cur_bool_vars.insert(vname.clone());
+                                    } else {
+                                        smt_int_vars.insert(prev_name.clone());
+                                        smt_int_vars.insert(vname.clone());
+                                    }
+                                    rename_ident_in_premises(smt_premises, vname, &prev_name);
+                                } else {
+                                    smt_premises
+                                        .retain(|(p, s)| !premise_mentions_target(p, s, vname));
+                                }
+                                self.transfer_call_ret_sym(
+                                    &crs,
+                                    vname,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                );
                             } else {
                                 // Fallback (including record/list assignment): drop ALL stale premises
                                 // mentioning `vname`, `vname.*`, `__len__<vname>*`, `__arr__<vname>*`,
@@ -5520,13 +5669,15 @@ impl CheckerCtx {
                                     && expr_simple_path(list_expr).is_some()
                                 {
                                     let lpath = expr_simple_path(list_expr).unwrap();
-                                    if let Some(tier) = self.try_prove_list_index_in_bounds(
-                                        list_expr,
-                                        index,
-                                        env,
-                                        smt_int_vars,
-                                        smt_premises,
-                                    ) {
+                                    let idx_proved_in_bounds = if let Some(tier) = self
+                                        .try_prove_list_index_in_bounds(
+                                            list_expr,
+                                            index,
+                                            env,
+                                            smt_int_vars,
+                                            smt_premises,
+                                        )
+                                    {
                                         self.proved_safe_indices.insert(target.span.start);
                                         self.proofs.push(ProofRecord {
                                             obligation: format!(
@@ -5536,14 +5687,31 @@ impl CheckerCtx {
                                             tier,
                                             span: target.span,
                                         });
-                                    }
+                                        true
+                                    } else {
+                                        false
+                                    };
                                     // Always advance/invalidate `__arr__<lpath_flat>` on ANY index write
                                     // (`xs[i] = v`, `xs[i] += v`, `p.xs[i] = v`, or non-SMT values) so
                                     // stale pre-write constant arrays can NEVER survive!
                                     let lpath_flat = lpath.replace('.', "__");
                                     let ak = format!("__arr__{}", lpath_flat);
+                                    let lk = format!("__len__{}", lpath_flat);
                                     let prev_ak = self.fresh_internal_name(&format!("__arr__ssa_{}", lpath_flat));
                                     rename_ident_in_premises(smt_premises, &ak, &prev_ak);
+                                    let store_val_ty = self.infer_expr_type(value, var_types);
+                                    if matches!(op, AssignOp::DivSet) && self.is_int_ty(&store_val_ty) {
+                                        let denom = env.eval_abs_int(value, None);
+                                        if !denom.non_zero {
+                                            self.diagnostics.push(Diagnostic {
+                                                code: "E0430".into(),
+                                                message: "potential division by zero in `/=`: denominator is not proved NonZero".into(),
+                                                span: *span,
+                                                notes: vec!["guard denominator with `if denom != 0`".into()],
+                                                counterexample: BTreeMap::new(),
+                                            });
+                                        }
+                                    }
                                     let eff_val = match assign_op_to_binop(*op) {
                                         None => value.clone(),
                                         Some(bop) => Expr {
@@ -5555,7 +5723,6 @@ impl CheckerCtx {
                                             span: *span,
                                         },
                                     };
-                                    let store_val_ty = self.infer_expr_type(value, var_types);
                                     if ln == "List"
                                         && self.is_int_ty(&store_val_ty)
                                         && self.expr_smt_encodable(index)
@@ -5563,29 +5730,76 @@ impl CheckerCtx {
                                     {
                                         let mut idx_ren = index.clone();
                                         let mut val_ren = eff_val;
-                                        rename_ident_in_expr(&mut idx_ren, &ak, &prev_ak);
-                                        rename_ident_in_expr(&mut val_ren, &ak, &prev_ak);
-                                        smt_premises.push((
-                                            Expr {
-                                                kind: ExprKind::Binary {
-                                                    op: BinOp::Eq,
-                                                    left: Box::new(Expr { kind: ExprKind::Ident(ak), span: *span }),
-                                                    right: Box::new(Expr {
-                                                        kind: ExprKind::Call {
-                                                            callee: Box::new(Expr { kind: ExprKind::Ident("__smt_store".into()), span: *span }),
-                                                            args: vec![
-                                                                CallArg { name: None, value: Expr { kind: ExprKind::Ident(prev_ak), span: *span } },
-                                                                CallArg { name: None, value: *idx_ren },
-                                                                CallArg { name: None, value: val_ren },
-                                                            ],
-                                                        },
-                                                        span: *span,
-                                                    }),
+                                        let idx_ok = rename_ident_in_expr_checked(&mut idx_ren, &ak, &prev_ak);
+                                        let val_ok = rename_ident_in_expr_checked(&mut val_ren, &ak, &prev_ak);
+                                        if idx_ok && val_ok {
+                                            let store_expr = Expr {
+                                                kind: ExprKind::Call {
+                                                    callee: Box::new(Expr { kind: ExprKind::Ident("__smt_store".into()), span: *span }),
+                                                    args: vec![
+                                                        CallArg { name: None, value: Expr { kind: ExprKind::Ident(prev_ak.clone()), span: *span } },
+                                                        CallArg { name: None, value: (*idx_ren).clone() },
+                                                        CallArg { name: None, value: val_ren },
+                                                    ],
                                                 },
                                                 span: *span,
-                                            },
-                                            BTreeMap::new(),
-                                        ));
+                                            };
+                                            // Only emit unconditional `(store prev_ak idx val)` when bounds
+                                            // are statically proved; otherwise model runtime OOB no-op
+                                            // `(ite (and (>= idx 0) (< idx __len__xs)) (store ...) prev_ak)`.
+                                            let next_arr_expr = if idx_proved_in_bounds {
+                                                store_expr
+                                            } else {
+                                                let in_bounds_cond = Expr {
+                                                    kind: ExprKind::Binary {
+                                                        op: BinOp::And,
+                                                        left: Box::new(Expr {
+                                                            kind: ExprKind::Binary {
+                                                                op: BinOp::Ge,
+                                                                left: Box::new((*idx_ren).clone()),
+                                                                right: Box::new(Expr { kind: ExprKind::Int(0), span: *span }),
+                                                            },
+                                                            span: *span,
+                                                        }),
+                                                        right: Box::new(Expr {
+                                                            kind: ExprKind::Binary {
+                                                                op: BinOp::Lt,
+                                                                left: Box::new(*idx_ren),
+                                                                right: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
+                                                            },
+                                                            span: *span,
+                                                        }),
+                                                    },
+                                                    span: *span,
+                                                };
+                                                Expr {
+                                                    kind: ExprKind::If {
+                                                        cond: Box::new(in_bounds_cond),
+                                                        then_block: Block {
+                                                            stmts: Vec::new(),
+                                                            tail: Some(Box::new(store_expr)),
+                                                            span: *span,
+                                                        },
+                                                        else_branch: Some(Box::new(Expr {
+                                                            kind: ExprKind::Ident(prev_ak),
+                                                            span: *span,
+                                                        })),
+                                                    },
+                                                    span: *span,
+                                                }
+                                            };
+                                            smt_premises.push((
+                                                Expr {
+                                                    kind: ExprKind::Binary {
+                                                        op: BinOp::Eq,
+                                                        left: Box::new(Expr { kind: ExprKind::Ident(ak), span: *span }),
+                                                        right: Box::new(next_arr_expr),
+                                                    },
+                                                    span: *span,
+                                                },
+                                                BTreeMap::new(),
+                                            ));
+                                        }
                                     }
                                 }
                                 if ln == "List" && la.len() == 1 {
@@ -5681,32 +5895,42 @@ impl CheckerCtx {
                     // 1b. Sound Canonical Counting Loop Auto-Invariant Synthesis (`0 <= i && i <= bound`):
                     // Automatically infers sound invariants for canonical loops like `var i = 0; while i < n { ...; i += 1 }`
                     // BEFORE widening mutated variables, so `@checkfree` and bounds-check elision work effortlessly!
-                    let mut mutated = BTreeSet::new();
+                    let mut cond_muts = BTreeSet::new();
+                    self.collect_mutated_targets_in_expr(cond, var_types, &mut cond_muts);
+                    let mut mutated = cond_muts.clone();
                     self.collect_mutated_targets_in_block(body, var_types, &mut mutated);
-                    let auto_invariants = self.synthesize_canonical_loop_invariants(cond, body, &mutated, env);
+                    let auto_invariants = if cond_muts.is_empty() {
+                        self.synthesize_canonical_loop_invariants(cond, body, &mutated, env)
+                    } else {
+                        Vec::new()
+                    };
 
-                    // 2. Soundly widen variables mutated inside the loop before checking cond & body!
+                    // 2. Soundly widen variables mutated inside cond & body BEFORE checking cond & body!
+                    // Check `cond` in a cloned environment so any side effect in `cond` cannot
+                    // re-establish a stale constant in post-loop `env` when `body` also mutates it!
                     self.widen_mutated_targets(&mutated, env, smt_int_vars, smt_premises, var_types);
-                    self.check_expr(
-                        cond,
-                        cur_fn,
-                        env,
-                        smt_int_vars,
-                        smt_premises,
-                        var_types,
-                        mutable_vars,
-                        active_mutate,
-                        saw_return,
-                    );
-
-                    // 3. Inductive Hypothesis: inside body, assume `invariants`, sound `auto_invariants`, AND `cond`.
                     let mut body_env = env.clone();
                     let mut body_vars = smt_int_vars.clone();
                     let mut body_premises = smt_premises.clone();
                     let mut body_types = var_types.clone();
                     let mut body_mut = mutable_vars.clone();
+                    self.check_expr(
+                        cond,
+                        cur_fn,
+                        &mut body_env,
+                        &mut body_vars,
+                        &mut body_premises,
+                        &body_types,
+                        &body_mut,
+                        active_mutate,
+                        saw_return,
+                    );
+
+                    // 3. Inductive Hypothesis: inside body, assume `invariants`, sound `auto_invariants`, AND `cond`.
                     body_env.assume_expr(cond, None);
-                    body_premises.push((cond.clone(), BTreeMap::new()));
+                    if self.expr_smt_encodable(cond) {
+                        body_premises.push((cond.clone(), BTreeMap::new()));
+                    }
                     for inv in invariants.iter().chain(auto_invariants.iter()) {
                         body_env.assume_expr(inv, None);
                         body_env.assume_float_expr(inv, None);
@@ -6025,10 +6249,10 @@ impl CheckerCtx {
                     body,
                     span,
                 } => {
-                    // Soundly widen variables mutated inside the `for` loop body!
-                    let mut mutated = BTreeSet::new();
-                    self.collect_mutated_targets_in_block(body, var_types, &mut mutated);
-                    self.widen_mutated_targets(&mutated, env, smt_int_vars, smt_premises, var_types);
+                    // 1. Check the once-evaluated `iter` expression FIRST in the pre-loop environment,
+                    // BEFORE widening variables mutated by `body`, so mutations inside `iter`
+                    // (e.g. `for i in { x = 1.0; 0..n } { x = y }`) are properly widened for both
+                    // loop entry and post-loop exit!
                     self.check_expr(
                         iter,
                         cur_fn,
@@ -6041,6 +6265,57 @@ impl CheckerCtx {
                         saw_return,
                     );
                     let iter_ty = self.resolve_base_type(&self.infer_expr_type(iter, var_types));
+                    // Pre-compute loop-body variable types including `binding` so method calls on
+                    // the loop element receiver resolve `inout` arguments accurately.
+                    let mut mut_scan_types = var_types.clone();
+                    match (&iter_ty, binding) {
+                        (TypeExpr::Named { name, .. }, ForBinding::Ident(v))
+                            if name == "Range" && v != "_" =>
+                        {
+                            mut_scan_types.insert(v.clone(), named_ty("Int"));
+                        }
+                        (TypeExpr::Array { elem, .. }, ForBinding::Ident(v)) if v != "_" => {
+                            mut_scan_types.insert(v.clone(), (**elem).clone());
+                        }
+                        (TypeExpr::Named { name, args, .. }, ForBinding::Ident(v))
+                            if name == "List" && args.len() == 1 && v != "_" =>
+                        {
+                            mut_scan_types.insert(v.clone(), args[0].clone());
+                        }
+                        _ => {}
+                    }
+                    let mut mutated = BTreeSet::new();
+                    self.collect_mutated_targets_in_block(body, &mut_scan_types, &mut mutated);
+                    // Snapshot pre-loop range endpoints if `body` mutates any variable mentioned
+                    // in `start` or `end` (so `i < end` never conflates entry bound with mutated `end`).
+                    let range_bounds_snap: Option<(Expr, Expr, AbsInt, AbsInt)> =
+                        if let ExprKind::Range { start, end } = &iter.kind {
+                            let start_abs = env.eval_abs_int(start, None);
+                            let end_abs = env.eval_abs_int(end, None);
+                            let start_mutated = mutated
+                                .iter()
+                                .any(|mv| premise_mentions_target(start, &BTreeMap::new(), mv));
+                            let end_mutated = mutated
+                                .iter()
+                                .any(|mv| premise_mentions_target(end, &BTreeMap::new(), mv));
+                            let eff_start = if start_mutated {
+                                let lo_sym = self.fresh_internal_name("__for_lo");
+                                Expr { kind: ExprKind::Ident(lo_sym), span: start.span }
+                            } else {
+                                (**start).clone()
+                            };
+                            let eff_end = if end_mutated {
+                                let hi_sym = self.fresh_internal_name("__for_hi");
+                                Expr { kind: ExprKind::Ident(hi_sym), span: end.span }
+                            } else {
+                                (**end).clone()
+                            };
+                            Some((eff_start, eff_end, start_abs, end_abs))
+                        } else {
+                            None
+                        };
+                    // 2. Now soundly widen all targets mutated inside `body` for both loop entry and post-loop exit!
+                    self.widen_mutated_targets(&mutated, env, smt_int_vars, smt_premises, var_types);
                     let mut body_env = env.clone();
                     let mut body_vars = smt_int_vars.clone();
                     let mut body_premises = smt_premises.clone();
@@ -6054,7 +6329,21 @@ impl CheckerCtx {
                                     body_types.insert(v.clone(), named_ty("Int"));
                                     body_mut.remove(v);
                                     body_vars.insert(v.clone());
-                                    if let ExprKind::Range { start, end } = &iter.kind {
+                                    if let Some((eff_start, eff_end, start_abs, end_abs)) =
+                                        range_bounds_snap
+                                    {
+                                        if let ExprKind::Ident(ref s) = eff_start.kind {
+                                            if s.starts_with("__for_lo_") {
+                                                body_env.set_int(s.clone(), start_abs);
+                                                body_vars.insert(s.clone());
+                                            }
+                                        }
+                                        if let ExprKind::Ident(ref s) = eff_end.kind {
+                                            if s.starts_with("__for_hi_") {
+                                                body_env.set_int(s.clone(), end_abs);
+                                                body_vars.insert(s.clone());
+                                            }
+                                        }
                                         let ge = Expr {
                                             kind: ExprKind::Binary {
                                                 op: BinOp::Ge,
@@ -6062,7 +6351,7 @@ impl CheckerCtx {
                                                     kind: ExprKind::Ident(v.clone()),
                                                     span: *span,
                                                 }),
-                                                right: start.clone(),
+                                                right: Box::new(eff_start),
                                             },
                                             span: *span,
                                         };
@@ -6073,7 +6362,7 @@ impl CheckerCtx {
                                                     kind: ExprKind::Ident(v.clone()),
                                                     span: *span,
                                                 }),
-                                                right: end.clone(),
+                                                right: Box::new(eff_end),
                                             },
                                             span: *span,
                                         };
@@ -8511,19 +8800,24 @@ impl CheckerCtx {
                 );
                 let st = self.infer_expr_type(scrutinee, var_types);
                 self.check_match_exhaustiveness(&st, arms, expr.span);
-                let pre_env = env.clone();
+                // Running fallthrough state across match arms so side effects from a failed
+                // earlier arm guard (`pat1 if { x = 2; false } => ...`) are soundly merged
+                // before checking subsequent arms!
+                let mut fall_env = env.clone();
+                let mut fall_smt_vars = smt_int_vars.clone();
+                let mut fall_premises = smt_premises.clone();
                 let mut mutated = BTreeSet::new();
                 let mut branch_envs: Vec<L0Env> = Vec::new();
                 for arm in arms {
-                    if let Some(g) = &arm.guard {
-                        self.collect_mutated_targets_in_expr(g, var_types, &mut mutated);
-                    }
-                    self.collect_mutated_targets_in_expr(&arm.body, var_types, &mut mutated);
                     let mut arm_vars = var_types.clone();
-                    let mut arm_env = env.clone();
-                    let mut arm_smt_vars = smt_int_vars.clone();
-                    let mut arm_premises = smt_premises.clone();
                     self.bind_match_arm_types(&st, arm, &mut arm_vars);
+                    if let Some(g) = &arm.guard {
+                        self.collect_mutated_targets_in_expr(g, &arm_vars, &mut mutated);
+                    }
+                    self.collect_mutated_targets_in_expr(&arm.body, &arm_vars, &mut mutated);
+                    let mut arm_env = fall_env.clone();
+                    let mut arm_smt_vars = fall_smt_vars.clone();
+                    let mut arm_premises = fall_premises.clone();
                     // Assume type facts for all bound pattern variables (including nested & tuple patterns)
                     let mut bound_names = BTreeSet::new();
                     for p in &arm.patterns {
@@ -8541,6 +8835,14 @@ impl CheckerCtx {
                         }
                     }
                     if let Some(g) = &arm.guard {
+                        let mut guard_muts = BTreeSet::new();
+                        self.collect_mutated_targets_in_expr(g, &arm_vars, &mut guard_muts);
+                        // Keep only targets rooted outside this arm's local pattern bindings
+                        guard_muts.retain(|tgt| {
+                            !bound_names
+                                .iter()
+                                .any(|b| crate::l0::key_matches_var(tgt, b))
+                        });
                         self.check_expr(
                             g,
                             cur_fn,
@@ -8552,9 +8854,24 @@ impl CheckerCtx {
                             active_mutate,
                             saw_return,
                         );
+                        if !guard_muts.is_empty() {
+                            let pre_arm_fall = fall_env.clone();
+                            let post_guard_env = arm_env.clone();
+                            self.merge_mutated_targets_after_branches(
+                                &guard_muts,
+                                &[pre_arm_fall, post_guard_env],
+                                None,
+                                &mut fall_env,
+                                &mut fall_smt_vars,
+                                &mut fall_premises,
+                                var_types,
+                            );
+                        }
                         arm_env.assume_expr(g, None);
                         arm_env.assume_float_expr(g, None);
-                        arm_premises.push((g.clone(), BTreeMap::new()));
+                        if self.expr_smt_encodable(g) {
+                            arm_premises.push((g.clone(), BTreeMap::new()));
+                        }
                     }
                     self.check_expr(
                         &arm.body,
@@ -8581,13 +8898,13 @@ impl CheckerCtx {
                             var_types,
                         );
                     } else {
-                        // Conservatively include pre-match state if match has guards without an unguarded fallback
+                        // Conservatively include running fallthrough state if match has guards without an unguarded fallback
                         let has_unguarded_catchall = arms.iter().any(|a| {
                             a.guard.is_none()
                                 && a.patterns.iter().any(pattern_is_irrefutable)
                         });
                         if !has_unguarded_catchall && arms.iter().any(|a| a.guard.is_some()) {
-                            branch_envs.push(pre_env);
+                            branch_envs.push(fall_env);
                         }
                         self.merge_mutated_targets_after_branches(
                             &mutated,
@@ -9432,9 +9749,22 @@ impl CheckerCtx {
                 span,
             );
         }
-        self.apply_inout_mutations(
+        let mut inout_param_names = BTreeSet::new();
+        if has_self && mdecl.params[0].is_inout {
+            inout_param_names.insert("self".to_string());
+        }
+        for p in explicit_params {
+            if p.is_inout {
+                inout_param_names.insert(p.name.clone());
+            }
+        }
+        let arity_ok = args.len() == explicit_params.len();
+        self.apply_call_postconditions(
             label,
             mdecl,
+            mdecl.ret_ty.as_ref(),
+            arity_ok,
+            &inout_param_names,
             &mutated_inout_targets,
             &param_arg_map,
             env,
@@ -9713,9 +10043,26 @@ impl CheckerCtx {
                 span,
             );
         }
-        self.apply_inout_mutations(
+        let inout_param_names: BTreeSet<String> = fdecl
+            .params
+            .iter()
+            .filter(|p| p.is_inout)
+            .map(|p| p.name.clone())
+            .collect();
+        let inst_ret_ty = fdecl.ret_ty.as_ref().map(|rt| {
+            if inferred_tp.is_empty() {
+                rt.clone()
+            } else {
+                subst_type_expr(rt, &inferred_tp)
+            }
+        });
+        let arity_ok = args.len() == fdecl.params.len();
+        self.apply_call_postconditions(
             fname,
             fdecl,
+            inst_ret_ty.as_ref(),
+            arity_ok,
+            &inout_param_names,
             &mutated_inout_targets,
             &param_arg_map,
             env,
@@ -9885,6 +10232,7 @@ impl CheckerCtx {
         let mut lam_premises = Vec::new();
         let prev_shadowed_consts = self.cur_shadowed_consts.clone();
         let prev_used_idents = self.cur_used_idents.clone();
+        let prev_call_ret_syms = std::mem::take(&mut self.cur_call_ret_syms);
         let mut lam_scope: BTreeSet<String> = outer_var_types.keys().cloned().collect();
         for cname in self.consts.keys() {
             lam_scope.insert(cname.clone());
@@ -9893,10 +10241,15 @@ impl CheckerCtx {
         for k in outer_var_types.keys() {
             self.cur_used_idents.insert(k.clone());
         }
+        for p in params {
+            self.cur_used_idents.insert(p.name.clone());
+        }
+        collect_all_idents_expr(body, &mut self.cur_used_idents);
         for reserved in ["result", "__val", "self", "__elem__"] {
             lam_scope.insert(reserved.to_string());
             self.cur_used_idents.insert(reserved.to_string());
         }
+        let mut lam_canon_map = BTreeMap::new();
         for (i, p) in params.iter().enumerate() {
             let pty = p
                 .ty
@@ -9907,14 +10260,23 @@ impl CheckerCtx {
                 if self.consts.contains_key(&p.name) {
                     self.cur_shadowed_consts.insert(p.name.clone());
                 }
+                let eff_name = if p.name == "result" || p.name.contains("__") {
+                    let fresh = self.fresh_internal_name("__up");
+                    lam_canon_map.insert(p.name.clone(), fresh.clone());
+                    fresh
+                } else {
+                    p.name.clone()
+                };
                 lam_scope.insert(p.name.clone());
-                self.cur_used_idents.insert(p.name.clone());
-                lam_vars.insert(p.name.clone(), pty.clone());
-                self.assume_type_facts(&p.name, &pty, &mut lam_env, &mut lam_smt_vars, &mut lam_premises);
+                lam_scope.insert(eff_name.clone());
+                self.cur_used_idents.insert(eff_name.clone());
+                lam_vars.insert(eff_name.clone(), pty.clone());
+                self.assume_type_facts(&eff_name, &pty, &mut lam_env, &mut lam_smt_vars, &mut lam_premises);
             }
         }
-        collect_all_idents_expr(body, &mut self.cur_used_idents);
-        let alpha_lam_body = self.alpha_rename_expr_root(body, &lam_scope);
+        let empty_old = BTreeMap::new();
+        let alpha_lam_body =
+            self.alpha_rename_expr_with_init(body, &lam_scope, &lam_canon_map, &empty_old);
         let body = &alpha_lam_body;
         let effective_ret = ret_ty.cloned().or(exp_ret);
         let synth_fn = FnDecl {
@@ -9979,6 +10341,7 @@ impl CheckerCtx {
         let _ = &mut lam_mut;
         self.cur_shadowed_consts = prev_shadowed_consts;
         self.cur_used_idents = prev_used_idents;
+        self.cur_call_ret_syms = prev_call_ret_syms;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10041,56 +10404,60 @@ impl CheckerCtx {
         // Float refinement verification: structural branch/block/match decomposition -> L0 -> L1 Z3 IEEE-754!
         if self.is_float_ty(ty) {
             if let ExprKind::If { cond, then_block, else_branch: Some(eb) } = &expr.kind {
-                let diag_before = self.diagnostics.len();
-                let proofs_before = self.proofs.len();
-                let mut then_env = env.clone();
-                then_env.assume_expr(cond, None);
-                then_env.assume_float_expr(cond, None);
-                let mut then_prems = smt_premises.to_vec();
-                if self.expr_smt_encodable(cond) {
-                    then_prems.push((cond.as_ref().clone(), BTreeMap::new()));
+                let mut cond_muts = BTreeSet::new();
+                self.collect_mutated_targets_in_expr_opt(cond, None, &mut cond_muts);
+                if cond_muts.is_empty() {
+                    let diag_before = self.diagnostics.len();
+                    let proofs_before = self.proofs.len();
+                    let mut then_env = env.clone();
+                    then_env.assume_expr(cond, None);
+                    then_env.assume_float_expr(cond, None);
+                    let mut then_prems = smt_premises.to_vec();
+                    if self.expr_smt_encodable(cond) {
+                        then_prems.push((cond.as_ref().clone(), BTreeMap::new()));
+                    }
+                    let neg_cond = Expr {
+                        kind: ExprKind::Unary {
+                            op: UnOp::Not,
+                            expr: cond.clone(),
+                        },
+                        span: cond.span,
+                    };
+                    let mut else_env = env.clone();
+                    else_env.assume_expr(&neg_cond, None);
+                    else_env.assume_float_expr(&neg_cond, None);
+                    let mut else_prems = smt_premises.to_vec();
+                    if self.expr_smt_encodable(&neg_cond) {
+                        else_prems.push((neg_cond, BTreeMap::new()));
+                    }
+                    let then_expr = Expr {
+                        kind: ExprKind::Block(then_block.clone()),
+                        span: then_block.span,
+                    };
+                    self.check_expr_satisfies_type(
+                        &then_expr,
+                        ty,
+                        &then_env,
+                        smt_int_vars,
+                        &then_prems,
+                        context,
+                        span,
+                    );
+                    self.check_expr_satisfies_type(
+                        eb,
+                        ty,
+                        &else_env,
+                        smt_int_vars,
+                        &else_prems,
+                        context,
+                        span,
+                    );
+                    if self.diagnostics.len() == diag_before {
+                        return;
+                    }
+                    self.diagnostics.truncate(diag_before);
+                    self.proofs.truncate(proofs_before);
                 }
-                let neg_cond = Expr {
-                    kind: ExprKind::Unary {
-                        op: UnOp::Not,
-                        expr: cond.clone(),
-                    },
-                    span: cond.span,
-                };
-                let mut else_env = env.clone();
-                else_env.assume_expr(&neg_cond, None);
-                else_env.assume_float_expr(&neg_cond, None);
-                let mut else_prems = smt_premises.to_vec();
-                if self.expr_smt_encodable(&neg_cond) {
-                    else_prems.push((neg_cond, BTreeMap::new()));
-                }
-                let then_expr = Expr {
-                    kind: ExprKind::Block(then_block.clone()),
-                    span: then_block.span,
-                };
-                self.check_expr_satisfies_type(
-                    &then_expr,
-                    ty,
-                    &then_env,
-                    smt_int_vars,
-                    &then_prems,
-                    context,
-                    span,
-                );
-                self.check_expr_satisfies_type(
-                    eb,
-                    ty,
-                    &else_env,
-                    smt_int_vars,
-                    &else_prems,
-                    context,
-                    span,
-                );
-                if self.diagnostics.len() == diag_before {
-                    return;
-                }
-                self.diagnostics.truncate(diag_before);
-                self.proofs.truncate(proofs_before);
             } else if let ExprKind::Block(blk) = &expr.kind {
                 let only_pure_lets = blk
                     .stmts
@@ -10142,32 +10509,38 @@ impl CheckerCtx {
                         self.proofs.truncate(proofs_before);
                     }
                 }
-            } else if let ExprKind::Match { arms, .. } = &expr.kind {
+            } else if let ExprKind::Match { scrutinee, arms } = &expr.kind {
                 if !arms.is_empty() {
                     let diag_before = self.diagnostics.len();
                     let proofs_before = self.proofs.len();
+                    let mut prior_muts = BTreeSet::new();
+                    self.collect_mutated_targets_in_expr_opt(scrutinee, None, &mut prior_muts);
                     for arm in arms {
+                        if let Some(g) = &arm.guard {
+                            self.collect_mutated_targets_in_expr_opt(g, None, &mut prior_muts);
+                        }
                         let mut bound = BTreeSet::new();
                         for pat in &arm.patterns {
                             collect_pattern_bindings(pat, &mut bound);
                         }
                         let mut arm_env = env.clone();
-                        for b in &bound {
+                        for b in bound.iter().chain(prior_muts.iter()) {
                             arm_env.remove_var_and_fields(b);
                         }
-                        let arm_prems: Vec<(Expr, BTreeMap<String, String>)> = if bound.is_empty() {
-                            smt_premises.to_vec()
-                        } else {
-                            smt_premises
-                                .iter()
-                                .filter(|(p, sub)| {
-                                    let mut used = BTreeSet::new();
-                                    collect_expr_var_refs(p, sub, &mut used);
-                                    used.is_disjoint(&bound)
-                                })
-                                .cloned()
-                                .collect()
-                        };
+                        let arm_prems: Vec<(Expr, BTreeMap<String, String>)> =
+                            if bound.is_empty() && prior_muts.is_empty() {
+                                smt_premises.to_vec()
+                            } else {
+                                smt_premises
+                                    .iter()
+                                    .filter(|(p, sub)| {
+                                        !bound.iter().chain(prior_muts.iter()).any(|tgt| {
+                                            premise_mentions_target(p, sub, tgt)
+                                        })
+                                    })
+                                    .cloned()
+                                    .collect()
+                            };
                         self.check_expr_satisfies_type(
                             &arm.body,
                             ty,
@@ -11105,7 +11478,24 @@ impl CheckerCtx {
             env.fn_var_ret_tys.insert(var_name.to_string(), (**r).clone());
             return;
         }
-        if let TypeExpr::Array { elem, span, .. } = ty {
+        if let TypeExpr::Array { elem, len, span } = ty {
+            if var_name != "_" {
+                let lk = format!("__len__{}", var_name.replace('.', "__"));
+                let n = *len as i64;
+                env.set_int(lk.clone(), AbsInt::exact(n as i128));
+                smt_int_vars.insert(lk.clone());
+                smt_premises.push((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
+                            right: Box::new(Expr { kind: ExprKind::Int(n), span: *span }),
+                        },
+                        span: *span,
+                    },
+                    BTreeMap::new(),
+                ));
+            }
             if let Some(eabs) = self.compute_elem_abs_int(elem, env) {
                 env.elem_ints.insert(var_name.to_string(), eabs);
                 Self::push_elem_bounds_quantifier(var_name, eabs, *span, smt_premises);
@@ -11229,11 +11619,57 @@ impl CheckerCtx {
         CastVerdict::Fallible
     }
 
+    fn transfer_call_ret_sym(
+        &mut self,
+        call_ret: &str,
+        target: &str,
+        env: &mut L0Env,
+        smt_int_vars: &mut BTreeSet<String>,
+        smt_premises: &mut Vec<(Expr, BTreeMap<String, String>)>,
+    ) {
+        if call_ret == target {
+            return;
+        }
+        env.rename_symbol(call_ret, target);
+        rename_ident_in_premises(smt_premises, call_ret, target);
+        let int_moves: Vec<(String, String)> = smt_int_vars
+            .iter()
+            .filter_map(|k| crate::l0::rename_key_var(k, call_ret, target).map(|nk| (k.clone(), nk)))
+            .collect();
+        for (ok, nk) in int_moves {
+            smt_int_vars.remove(&ok);
+            smt_int_vars.insert(nk);
+        }
+        let float_moves: Vec<(String, String, crate::smt::SmtSort)> = self
+            .cur_float_sorts
+            .iter()
+            .filter_map(|(k, &fs)| {
+                crate::l0::rename_key_var(k, call_ret, target).map(|nk| (k.clone(), nk, fs))
+            })
+            .collect();
+        for (ok, nk, fs) in float_moves {
+            self.cur_float_sorts.remove(&ok);
+            self.cur_float_sorts.entry(nk).or_insert(fs);
+        }
+        let bool_moves: Vec<(String, String)> = self
+            .cur_bool_vars
+            .iter()
+            .filter_map(|k| crate::l0::rename_key_var(k, call_ret, target).map(|nk| (k.clone(), nk)))
+            .collect();
+        for (ok, nk) in bool_moves {
+            self.cur_bool_vars.remove(&ok);
+            self.cur_bool_vars.insert(nk);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn apply_inout_mutations(
+    fn apply_call_postconditions(
         &mut self,
         label: &str,
         fdecl: &FnDecl,
+        ret_ty: Option<&TypeExpr>,
+        arity_ok: bool,
+        inout_param_names: &BTreeSet<String>,
         mutated_inout_targets: &[(String, TypeExpr)],
         param_arg_map: &BTreeMap<String, Expr>,
         env: &mut L0Env,
@@ -11288,12 +11724,40 @@ impl CheckerCtx {
             }
             self.assume_type_facts(v, pty, env, smt_int_vars, smt_premises);
         }
-        // Inject instantiated `ensures` from `lemma`/`ghost fn` calls AND `inout` calls!
-        if fdecl.is_ghost || !mutated_inout_targets.is_empty() {
+        // Unified single-point postcondition instantiation for ALL verified calls:
+        // - Allocates an isolated fresh per-call return symbol `__call_ret_*`
+        // - Binds `"result"` LAST so a callee parameter named `result` can NEVER overwrite it
+        // - Rewrites `old(...)` to this call's pre-call SSA snapshots and drops any unresolved `old(...)`
+        //   (so caller entry `old__x` is NEVER conflated with callee `old(x)`)!
+        if arity_ok && !fdecl.ensures.is_empty() {
+            let call_ret = self.fresh_internal_name("__call_ret");
+            if let Some(rt) = ret_ty {
+                self.assume_type_facts(&call_ret, rt, env, smt_int_vars, smt_premises);
+            }
+            let mut ens_map: BTreeMap<String, Expr> = BTreeMap::new();
+            for (pname, arg_expr) in param_arg_map {
+                let mut val = arg_expr.clone();
+                if !inout_param_names.contains(pname) && !inout_prev_map.is_empty() {
+                    for (mut_t, prev_sym) in &inout_prev_map {
+                        let _ = rename_ident_in_expr_checked(&mut val, mut_t, prev_sym);
+                    }
+                }
+                ens_map.insert(pname.clone(), val);
+            }
+            ens_map.insert(
+                "result".to_string(),
+                Expr {
+                    kind: ExprKind::Ident(call_ret.clone()),
+                    span,
+                },
+            );
             for ens in &fdecl.ensures {
-                let mut inst = substitute_expr_idents(ens, param_arg_map);
+                let mut inst = substitute_expr_idents(ens, &ens_map);
                 if !inout_prev_map.is_empty() {
                     rewrite_old_to_prev_in_expr(&mut inst, &inout_prev_map);
+                }
+                if expr_contains_old(&inst) {
+                    continue;
                 }
                 env.assume_expr(&inst, None);
                 env.assume_float_expr(&inst, None);
@@ -11306,6 +11770,8 @@ impl CheckerCtx {
                     });
                 }
             }
+            self.cur_call_ret_syms
+                .insert((span.start, span.end), call_ret);
         }
     }
 
@@ -11373,6 +11839,15 @@ impl CheckerCtx {
         let first = &branch_envs[0];
         let rest = &branch_envs[1..];
         for mv in mutated {
+            // If a strict ancestor of `mv` (e.g. whole record `p` when `mv` is `p.f`) is also in
+            // `mutated`, that ancestor already wipes, joins, and restores every descendant path.
+            // Processing `mv` separately could erroneously synthesize a field phi-node after `p = q`!
+            if mutated
+                .iter()
+                .any(|other| other != mv && crate::l0::key_matches_var(mv, other))
+            {
+                continue;
+            }
             // 1. Collect candidate keys from branch 0 matching `mv` (including `mv.*` and `__len__<mv_flat>*`)
             let mut cand_keys = BTreeSet::new();
             for k in first
@@ -11463,9 +11938,11 @@ impl CheckerCtx {
                 // with no inter-variable mutation dependencies, emit the exact SSA phi-node
                 // `(= mv (ite cond rhs_t_ren rhs_e_ren))` — strictly sound AND preserves loop invariants!
                 if let Some((cond_e, then_blk, else_opt)) = if_phi
-                    && !mutated
-                        .iter()
-                        .any(|other| other != mv && premise_mentions_target(cond_e, &BTreeMap::new(), other))
+                    && !mutated.iter().any(|other| {
+                        other != mv
+                            && (paths_overlap(other, mv)
+                                || premise_mentions_target(cond_e, &BTreeMap::new(), other))
+                    })
                 {
                     let prev_expr = Expr {
                         kind: ExprKind::Ident(prev.clone()),
@@ -11473,12 +11950,13 @@ impl CheckerCtx {
                     };
                     let mut then_muts = BTreeSet::new();
                     self.collect_mutated_targets_in_block(then_blk, var_types, &mut then_muts);
-                    let then_rhs_opt = if !then_muts.contains(mv) {
+                    let then_rhs_opt = if !then_muts.iter().any(|tm| paths_overlap(tm, mv)) {
                         Some(prev_expr.clone())
                     } else {
-                        extract_simple_scalar_assign_in_block(then_blk, mv, &mutated).and_then(|mut r| {
-                            if self.expr_smt_encodable(&r) {
-                                rename_ident_in_expr(&mut r, mv, &prev);
+                        extract_simple_scalar_assign_in_block(then_blk, mv, mutated).and_then(|mut r| {
+                            if self.expr_smt_encodable(&r)
+                                && rename_ident_in_expr_checked(&mut r, mv, &prev)
+                            {
                                 Some(r)
                             } else {
                                 None
@@ -11490,12 +11968,13 @@ impl CheckerCtx {
                         Some(eb) => {
                             let mut else_muts = BTreeSet::new();
                             self.collect_mutated_targets_in_expr(eb, var_types, &mut else_muts);
-                            if !else_muts.contains(mv) {
+                            if !else_muts.iter().any(|em| paths_overlap(em, mv)) {
                                 Some(prev_expr)
                             } else if let ExprKind::Block(eblk) = &eb.kind {
-                                extract_simple_scalar_assign_in_block(eblk, mv, &mutated).and_then(|mut r| {
-                                    if self.expr_smt_encodable(&r) {
-                                        rename_ident_in_expr(&mut r, mv, &prev);
+                                extract_simple_scalar_assign_in_block(eblk, mv, mutated).and_then(|mut r| {
+                                    if self.expr_smt_encodable(&r)
+                                        && rename_ident_in_expr_checked(&mut r, mv, &prev)
+                                    {
                                         Some(r)
                                     } else {
                                         None
@@ -11508,24 +11987,25 @@ impl CheckerCtx {
                     };
                     if let (Some(tr), Some(er)) = (then_rhs_opt, else_rhs_opt) {
                         let mut cond_ren = cond_e.clone();
-                        rename_ident_in_expr(&mut cond_ren, mv, &prev);
-                        let phi_expr = Expr {
-                            kind: ExprKind::If {
-                                cond: Box::new(cond_ren),
-                                then_block: Block {
-                                    stmts: Vec::new(),
-                                    tail: Some(Box::new(tr)),
-                                    span: then_blk.span,
+                        if rename_ident_in_expr_checked(&mut cond_ren, mv, &prev) {
+                            let phi_expr = Expr {
+                                kind: ExprKind::If {
+                                    cond: Box::new(cond_ren),
+                                    then_block: Block {
+                                        stmts: Vec::new(),
+                                        tail: Some(Box::new(tr)),
+                                        span: then_blk.span,
+                                    },
+                                    else_branch: Some(Box::new(er)),
                                 },
-                                else_branch: Some(Box::new(er)),
-                            },
-                            span: cond_e.span,
-                        };
-                        smt_premises.push((
-                            Self::make_bind_eq(mv.clone(), phi_expr, cond_e.span),
-                            BTreeMap::new(),
-                        ));
-                        emitted_phi = true;
+                                span: cond_e.span,
+                            };
+                            smt_premises.push((
+                                Self::make_bind_eq(mv.clone(), phi_expr, cond_e.span),
+                                BTreeMap::new(),
+                            ));
+                            emitted_phi = true;
+                        }
                     }
                 }
             } else {
@@ -11627,13 +12107,41 @@ impl CheckerCtx {
         var_types: Option<&BTreeMap<String, TypeExpr>>,
         out: &mut BTreeSet<String>,
     ) {
+        let mut local_vt: Option<BTreeMap<String, TypeExpr>> = var_types.cloned();
         for stmt in &blk.stmts {
             match stmt {
-                Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
-                    self.collect_mutated_targets_in_expr_opt(value, var_types, out);
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
+                    self.collect_mutated_targets_in_expr_opt(value, local_vt.as_ref(), out);
+                    if let Some(vt) = local_vt.as_mut() {
+                        if name != "_" {
+                            let eff_ty = ty
+                                .clone()
+                                .unwrap_or_else(|| self.infer_expr_type(value, vt));
+                            vt.insert(name.clone(), eff_ty);
+                        }
+                    }
+                }
+                Stmt::LetTuple {
+                    names, ty, value, ..
+                } => {
+                    self.collect_mutated_targets_in_expr_opt(value, local_vt.as_ref(), out);
+                    if let Some(vt) = local_vt.as_mut() {
+                        let eff_ty = ty
+                            .clone()
+                            .unwrap_or_else(|| self.infer_expr_type(value, vt));
+                        if let TypeExpr::Tuple(elems, _) = self.resolve_base_type(&eff_ty) {
+                            for (n, ety) in names.iter().zip(elems.into_iter()) {
+                                if n != "_" {
+                                    vt.insert(n.clone(), ety);
+                                }
+                            }
+                        }
+                    }
                 }
                 Stmt::Assign { target, value, .. } => {
-                    self.collect_mutated_targets_in_expr_opt(value, var_types, out);
+                    self.collect_mutated_targets_in_expr_opt(value, local_vt.as_ref(), out);
                     match &target.kind {
                         ExprKind::Ident(s) => {
                             out.insert(s.clone());
@@ -11646,7 +12154,7 @@ impl CheckerCtx {
                             }
                         }
                         ExprKind::Index { target: list_expr, index } => {
-                            self.collect_mutated_targets_in_expr_opt(index, var_types, out);
+                            self.collect_mutated_targets_in_expr_opt(index, local_vt.as_ref(), out);
                             if let Some(lp) = expr_simple_path(list_expr) {
                                 out.insert(format!("__arr__{}", lp.replace('.', "__")));
                             } else if let Some(root) = extract_access_path(list_expr).and_then(|p| p.into_iter().next()) {
@@ -11658,29 +12166,55 @@ impl CheckerCtx {
                 }
                 Stmt::Mutate { target, body, .. } => {
                     out.insert(target.clone());
-                    self.collect_mutated_targets_in_block_opt(body, var_types, out);
+                    self.collect_mutated_targets_in_block_opt(body, local_vt.as_ref(), out);
                 }
                 Stmt::While { cond, body, .. } => {
-                    self.collect_mutated_targets_in_expr_opt(cond, var_types, out);
-                    self.collect_mutated_targets_in_block_opt(body, var_types, out);
+                    self.collect_mutated_targets_in_expr_opt(cond, local_vt.as_ref(), out);
+                    self.collect_mutated_targets_in_block_opt(body, local_vt.as_ref(), out);
                 }
-                Stmt::For { iter, body, .. } => {
-                    self.collect_mutated_targets_in_expr_opt(iter, var_types, out);
-                    self.collect_mutated_targets_in_block_opt(body, var_types, out);
+                Stmt::For {
+                    binding,
+                    iter,
+                    body,
+                    ..
+                } => {
+                    self.collect_mutated_targets_in_expr_opt(iter, local_vt.as_ref(), out);
+                    let for_vt = local_vt.as_ref().map(|vt| {
+                        let mut fvt = vt.clone();
+                        let iter_ty = self.resolve_base_type(&self.infer_expr_type(iter, vt));
+                        match (&iter_ty, binding) {
+                            (TypeExpr::Named { name, .. }, ForBinding::Ident(v))
+                                if name == "Range" && v != "_" =>
+                            {
+                                fvt.insert(v.clone(), named_ty("Int"));
+                            }
+                            (TypeExpr::Array { elem, .. }, ForBinding::Ident(v)) if v != "_" => {
+                                fvt.insert(v.clone(), (**elem).clone());
+                            }
+                            (TypeExpr::Named { name, args, .. }, ForBinding::Ident(v))
+                                if name == "List" && args.len() == 1 && v != "_" =>
+                            {
+                                fvt.insert(v.clone(), args[0].clone());
+                            }
+                            _ => {}
+                        }
+                        fvt
+                    });
+                    self.collect_mutated_targets_in_block_opt(body, for_vt.as_ref(), out);
                 }
                 Stmt::Return { value: Some(e), .. }
                 | Stmt::Assert { cond: e, .. }
                 | Stmt::Expr { expr: e, .. } => {
-                    self.collect_mutated_targets_in_expr_opt(e, var_types, out);
+                    self.collect_mutated_targets_in_expr_opt(e, local_vt.as_ref(), out);
                 }
                 Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
-                    self.collect_mutated_targets_in_block_opt(body, var_types, out);
+                    self.collect_mutated_targets_in_block_opt(body, local_vt.as_ref(), out);
                 }
                 Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
             }
         }
         if let Some(tail) = &blk.tail {
-            self.collect_mutated_targets_in_expr_opt(tail, var_types, out);
+            self.collect_mutated_targets_in_expr_opt(tail, local_vt.as_ref(), out);
         }
     }
 
@@ -11723,16 +12257,19 @@ impl CheckerCtx {
                 for a in args {
                     self.collect_mutated_targets_in_expr_opt(&a.value, var_types, out);
                 }
+                let record_target = |e: &Expr, out: &mut BTreeSet<String>| {
+                    if let Some(tp) = expr_simple_path(e) {
+                        out.insert(tp);
+                    } else if let Some(root) = extract_access_path(e).and_then(|ap| ap.into_iter().next()) {
+                        out.insert(root);
+                    }
+                };
                 match &callee.kind {
                     ExprKind::Ident(fname) => {
                         if let Some(fd) = self.all_fns.get(fname) {
                             for (p, a) in fd.params.iter().zip(args.iter()) {
                                 if p.is_inout {
-                                    if let Some(tp) = expr_simple_path(&a.value) {
-                                        out.insert(tp);
-                                    } else if let Some(root) = extract_access_path(&a.value).and_then(|ap| ap.into_iter().next()) {
-                                        out.insert(root);
-                                    }
+                                    record_target(&a.value, out);
                                 }
                             }
                         }
@@ -11742,46 +12279,74 @@ impl CheckerCtx {
                             if let Some(fd) = self.all_fns.get(fname) {
                                 for (p, a) in fd.params.iter().zip(args.iter()) {
                                     if p.is_inout {
-                                        if let Some(tp) = expr_simple_path(&a.value) {
-                                            out.insert(tp);
-                                        }
+                                        record_target(&a.value, out);
                                     }
                                 }
                             }
                         }
                     }
                     ExprKind::Field { target, field } => {
+                        let mut resolved_mdecl: Option<FnDecl> = None;
                         if let Some(vt) = var_types {
-                            let recv_ty = self.infer_expr_type(target, vt);
-                            if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                                let has_self = mdecl.params.first().is_some_and(|p| p.name == "self");
-                                if has_self && mdecl.params[0].is_inout {
-                                    if let Some(tp) = expr_simple_path(target) {
-                                        out.insert(tp);
-                                    }
+                            if let ExprKind::Ident(tname) = &target.kind {
+                                if !vt.contains_key(tname) && self.is_known_type_name(tname) {
+                                    resolved_mdecl = self.resolve_assoc_method_sig(tname, field);
                                 }
-                                let exp_params = if has_self { &mdecl.params[1..] } else { &mdecl.params[..] };
-                                for (p, a) in exp_params.iter().zip(args.iter()) {
-                                    if p.is_inout {
-                                        if let Some(tp) = expr_simple_path(&a.value) {
-                                            out.insert(tp);
-                                        }
-                                    }
+                            } else if let ExprKind::GenericInst { expr: inner, .. } = &target.kind {
+                                if let ExprKind::Ident(tname) = &inner.kind {
+                                    resolved_mdecl = self.resolve_assoc_method_sig(tname, field);
+                                }
+                            }
+                            if resolved_mdecl.is_none() {
+                                let recv_ty = self.infer_expr_type(target, vt);
+                                resolved_mdecl = self.resolve_method_sig(&recv_ty, field);
+                            }
+                        }
+                        if let Some(mdecl) = resolved_mdecl {
+                            let has_self = mdecl.params.first().is_some_and(|p| p.name == "self");
+                            if has_self && mdecl.params[0].is_inout {
+                                record_target(target, out);
+                            }
+                            let exp_params = if has_self { &mdecl.params[1..] } else { &mdecl.params[..] };
+                            for (p, a) in exp_params.iter().zip(args.iter()) {
+                                if p.is_inout {
+                                    record_target(&a.value, out);
                                 }
                             }
                         } else {
-                            // Conservative fallback without `var_types`: check if any method named `field` takes `inout`
-                            let any_inout_self = self
-                                .inherent_methods
-                                .iter()
-                                .any(|((_, mn), fd)| mn == field && fd.params.first().is_some_and(|p| p.is_inout))
-                                || self
-                                    .impl_methods
-                                    .iter()
-                                    .any(|((_, mn), fds)| mn == field && fds.iter().any(|(_, fd)| fd.params.first().is_some_and(|p| p.is_inout)));
-                            if any_inout_self {
-                                if let Some(tp) = expr_simple_path(target) {
-                                    out.insert(tp);
+                            // Conservative fallback whenever receiver type is unknown/unresolved:
+                            // inspect ALL methods named `field` across inherent methods, impl methods,
+                            // and interfaces for BOTH `inout self` AND explicit `inout` arguments!
+                            let mut candidates: Vec<&[_]> = Vec::new();
+                            for ((_, mn), fd) in &self.inherent_methods {
+                                if mn == field {
+                                    candidates.push(&fd.params);
+                                }
+                            }
+                            for ((_, mn), fds) in &self.impl_methods {
+                                if mn == field {
+                                    for (_, fd) in fds {
+                                        candidates.push(&fd.params);
+                                    }
+                                }
+                            }
+                            for iface in self.interfaces.values() {
+                                for m in &iface.methods {
+                                    if &m.name == field {
+                                        candidates.push(&m.params);
+                                    }
+                                }
+                            }
+                            for params in candidates {
+                                let has_self = params.first().is_some_and(|p| p.name == "self");
+                                if has_self && params[0].is_inout {
+                                    record_target(target, out);
+                                }
+                                let exp_params = if has_self { &params[1..] } else { params };
+                                for (p, a) in exp_params.iter().zip(args.iter()) {
+                                    if p.is_inout {
+                                        record_target(&a.value, out);
+                                    }
                                 }
                             }
                         }
@@ -11807,11 +12372,19 @@ impl CheckerCtx {
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.collect_mutated_targets_in_expr_opt(scrutinee, var_types, out);
+                let scrut_ty = var_types.map(|vt| self.infer_expr_type(scrutinee, vt));
                 for a in arms {
+                    let arm_vt = var_types.map(|vt| {
+                        let mut avt = vt.clone();
+                        if let Some(ref st) = scrut_ty {
+                            self.bind_match_arm_types(st, a, &mut avt);
+                        }
+                        avt
+                    });
                     if let Some(g) = &a.guard {
-                        self.collect_mutated_targets_in_expr_opt(g, var_types, out);
+                        self.collect_mutated_targets_in_expr_opt(g, arm_vt.as_ref(), out);
                     }
-                    self.collect_mutated_targets_in_expr_opt(&a.body, var_types, out);
+                    self.collect_mutated_targets_in_expr_opt(&a.body, arm_vt.as_ref(), out);
                 }
             }
             ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
@@ -11826,83 +12399,222 @@ impl CheckerCtx {
     }
 }
 
+fn paths_overlap(a: &str, b: &str) -> bool {
+    crate::l0::key_matches_var(a, b) || crate::l0::key_matches_var(b, a)
+}
+
 fn rename_ident_in_premises(
     premises: &mut Vec<(Expr, BTreeMap<String, String>)>,
     old_name: &str,
     new_name: &str,
 ) {
-    for (p, subst) in premises.iter_mut() {
-        let mut touched = false;
-        for v in subst.values_mut() {
+    premises.retain_mut(|(p, subst)| {
+        let mut subst_has_key = false;
+        for (k, v) in subst.iter_mut() {
+            if k == old_name {
+                subst_has_key = true;
+            }
             if v == old_name {
                 *v = new_name.to_string();
-                touched = true;
+            } else if let Some(nv) = crate::l0::rename_key_var(v, old_name, new_name) {
+                *v = nv;
             }
         }
-        if !touched || expr_mentions_ident(p, old_name) {
-            rename_ident_in_expr(p, old_name, new_name);
+        let ok = if subst_has_key {
+            true
+        } else {
+            rename_ident_in_expr_checked(p, old_name, new_name)
+        };
+        if !ok {
+            return false;
         }
-    }
+        // Fail-Closed: if the premise still references `old_name` after rewriting, drop it!
+        !premise_mentions_target(p, subst, old_name)
+    });
 }
 
 fn rename_ident_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
+    let _ = rename_ident_in_expr_checked(expr, old_name, new_name);
+}
+
+fn rename_ident_in_block_checked(blk: &mut Block, old_name: &str, new_name: &str) -> bool {
+    let mut shadowed = false;
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if !shadowed && !rename_ident_in_expr_checked(value, old_name, new_name) {
+                    return false;
+                }
+                if name == new_name {
+                    return false;
+                }
+                if crate::l0::key_matches_var(old_name, name) {
+                    shadowed = true;
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                if !shadowed && !rename_ident_in_expr_checked(value, old_name, new_name) {
+                    return false;
+                }
+                if names.iter().any(|n| n == new_name) {
+                    return false;
+                }
+                if names
+                    .iter()
+                    .any(|n| crate::l0::key_matches_var(old_name, n))
+                {
+                    shadowed = true;
+                }
+            }
+            Stmt::Expr { expr: e, .. }
+            | Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. } => {
+                if !shadowed && !rename_ident_in_expr_checked(e, old_name, new_name) {
+                    return false;
+                }
+            }
+            Stmt::Return { value: None, .. }
+            | Stmt::Break { .. }
+            | Stmt::Continue { .. } => {}
+            Stmt::Assign { .. }
+            | Stmt::Mutate { .. }
+            | Stmt::While { .. }
+            | Stmt::For { .. }
+            | Stmt::Defer { .. }
+            | Stmt::Ghost { .. } => return false,
+        }
+    }
+    if let Some(tail) = &mut blk.tail {
+        if !shadowed && !rename_ident_in_expr_checked(tail, old_name, new_name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str) -> bool {
     match &mut expr.kind {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::UnitValue { .. }
+        | ExprKind::TypeImplements { .. } => true,
         ExprKind::Ident(s) => {
             if s == old_name {
                 *s = new_name.to_string();
+            } else if !old_name.contains('.')
+                && !old_name.starts_with("__len__")
+                && !old_name.starts_with("__arr__")
+                && !old_name.starts_with("__set__")
+            {
+                if let Some(nv) = crate::l0::rename_key_var(s, old_name, new_name) {
+                    *s = nv;
+                }
             }
+            true
         }
         ExprKind::Field { target, field } => {
             if let ExprKind::Ident(base) = &target.kind {
                 if format!("{}.{}", base, field) == old_name {
                     expr.kind = ExprKind::Ident(new_name.to_string());
-                    return;
+                    return true;
                 }
             }
-            rename_ident_in_expr(target, old_name, new_name);
+            rename_ident_in_expr_checked(target, old_name, new_name)
         }
-        ExprKind::Binary { left, right, .. } => {
-            rename_ident_in_expr(left, old_name, new_name);
-            rename_ident_in_expr(right, old_name, new_name);
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        } => {
+            rename_ident_in_expr_checked(left, old_name, new_name)
+                && rename_ident_in_expr_checked(right, old_name, new_name)
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::TryCast { expr: inner, .. }
         | ExprKind::Try(inner)
-        | ExprKind::Await(inner) => rename_ident_in_expr(inner, old_name, new_name),
+        | ExprKind::Await(inner)
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => {
+            rename_ident_in_expr_checked(inner, old_name, new_name)
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => es
+            .iter_mut()
+            .all(|e| rename_ident_in_expr_checked(e, old_name, new_name)),
+        ExprKind::RecordLit { fields, .. } => fields
+            .iter_mut()
+            .all(|(_, e)| rename_ident_in_expr_checked(e, old_name, new_name)),
         // Do NOT rename inside `old(...)` — `old(x)` stays pinned to `old__x`!
-        ExprKind::Old(_) => {}
+        ExprKind::Old(_) => true,
         ExprKind::Call { callee, args } => {
             if let ExprKind::Ident(fname) = &callee.kind {
                 if fname == "len" && args.len() == 1 {
                     if let Some(lpath) = expr_simple_path(&args[0].value) {
                         if format!("__len__{}", lpath.replace('.', "__")) == old_name {
                             expr.kind = ExprKind::Ident(new_name.to_string());
-                            return;
+                            return true;
                         }
                     }
                 }
+            } else if !rename_ident_in_expr_checked(callee, old_name, new_name) {
+                return false;
             }
-            for a in args {
-                rename_ident_in_expr(&mut a.value, old_name, new_name);
-            }
+            args.iter_mut()
+                .all(|a| rename_ident_in_expr_checked(&mut a.value, old_name, new_name))
         }
         ExprKind::Index { target, index } => {
+            if !rename_ident_in_expr_checked(index, old_name, new_name) {
+                return false;
+            }
             if let Some(lpath) = expr_simple_path(target) {
                 let ak = if lpath.starts_with("__arr__") {
-                    lpath
+                    lpath.clone()
                 } else {
                     format!("__arr__{}", lpath.replace('.', "__"))
                 };
                 if ak == old_name {
-                    target.kind = ExprKind::Ident(new_name.to_string());
-                } else {
-                    rename_ident_in_expr(target, old_name, new_name);
+                    if lpath.starts_with("__arr__") {
+                        target.kind = ExprKind::Ident(new_name.to_string());
+                    } else {
+                        // Preserve runtime OOB bounds check (`0 <= idx < __len__<lpath>`) explicitly
+                        // via `__smt_list_get(prev_arr, __len__<lpath>, idx)` across array SSA steps!
+                        let lk = format!("__len__{}", lpath.replace('.', "__"));
+                        let idx_val = (**index).clone();
+                        let sp = expr.span;
+                        expr.kind = ExprKind::Call {
+                            callee: Box::new(Expr {
+                                kind: ExprKind::Ident("__smt_list_get".into()),
+                                span: sp,
+                            }),
+                            args: vec![
+                                CallArg {
+                                    name: None,
+                                    value: Expr {
+                                        kind: ExprKind::Ident(new_name.to_string()),
+                                        span: sp,
+                                    },
+                                },
+                                CallArg {
+                                    name: None,
+                                    value: Expr {
+                                        kind: ExprKind::Ident(lk),
+                                        span: sp,
+                                    },
+                                },
+                                CallArg {
+                                    name: None,
+                                    value: idx_val,
+                                },
+                            ],
+                        };
+                    }
+                    return true;
                 }
-            } else {
-                rename_ident_in_expr(target, old_name, new_name);
             }
-            rename_ident_in_expr(index, old_name, new_name);
+            rename_ident_in_expr_checked(target, old_name, new_name)
         }
         ExprKind::Quantifier {
             var,
@@ -11911,27 +12623,115 @@ fn rename_ident_in_expr(expr: &mut Expr, old_name: &str, new_name: &str) {
             body,
             ..
         } => {
-            rename_ident_in_expr(lo, old_name, new_name);
-            rename_ident_in_expr(hi, old_name, new_name);
-            if var != old_name {
-                rename_ident_in_expr(body, old_name, new_name);
+            if !rename_ident_in_expr_checked(lo, old_name, new_name)
+                || !rename_ident_in_expr_checked(hi, old_name, new_name)
+            {
+                return false;
+            }
+            if var == new_name {
+                return false;
+            }
+            if !crate::l0::key_matches_var(old_name, var) {
+                rename_ident_in_expr_checked(body, old_name, new_name)
+            } else {
+                true
             }
         }
-        ExprKind::If { cond, then_block, else_branch } => {
-            rename_ident_in_expr(cond, old_name, new_name);
-            for s in &mut then_block.stmts {
-                if let Stmt::Expr { expr: e, .. } = s {
-                    rename_ident_in_expr(e, old_name, new_name);
+        ExprKind::Forall {
+            binders,
+            guard,
+            body,
+        } => {
+            if binders.iter().any(|(n, _)| n == new_name) {
+                return false;
+            }
+            if binders
+                .iter()
+                .any(|(n, _)| crate::l0::key_matches_var(old_name, n))
+            {
+                return true;
+            }
+            if let Some(g) = guard {
+                if !rename_ident_in_expr_checked(g, old_name, new_name) {
+                    return false;
                 }
             }
-            if let Some(t) = &mut then_block.tail {
-                rename_ident_in_expr(t, old_name, new_name);
+            rename_ident_in_expr_checked(body, old_name, new_name)
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            if !rename_ident_in_expr_checked(cond, old_name, new_name) {
+                return false;
+            }
+            if !rename_ident_in_block_checked(then_block, old_name, new_name) {
+                return false;
             }
             if let Some(eb) = else_branch {
-                rename_ident_in_expr(eb, old_name, new_name);
+                if !rename_ident_in_expr_checked(eb, old_name, new_name) {
+                    return false;
+                }
             }
+            true
         }
-        _ => {}
+        ExprKind::Block(blk) => rename_ident_in_block_checked(blk, old_name, new_name),
+        ExprKind::Match { scrutinee, arms } => {
+            if !rename_ident_in_expr_checked(scrutinee, old_name, new_name) {
+                return false;
+            }
+            for arm in arms {
+                let mut bound = BTreeSet::new();
+                for p in &arm.patterns {
+                    collect_pattern_bindings(p, &mut bound);
+                }
+                if bound.contains(new_name) {
+                    return false;
+                }
+                if !bound
+                    .iter()
+                    .any(|b| crate::l0::key_matches_var(old_name, b))
+                {
+                    if let Some(g) = &mut arm.guard {
+                        if !rename_ident_in_expr_checked(g, old_name, new_name) {
+                            return false;
+                        }
+                    }
+                    if !rename_ident_in_expr_checked(&mut arm.body, old_name, new_name) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        ExprKind::Lambda { .. }
+        | ExprKind::Unsafe(_)
+        | ExprKind::Comptime(_)
+        | ExprKind::ComptimeIf { .. }
+        | ExprKind::ComptimeFor { .. }
+        | ExprKind::MacroCall { .. } => false,
+    }
+}
+
+fn rewrite_old_to_prev_in_block(blk: &mut Block, old_map: &BTreeMap<String, String>) {
+    for stmt in &mut blk.stmts {
+        match stmt {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                rewrite_old_to_prev_in_expr(value, old_map);
+            }
+            Stmt::Assign { target, value, .. } => {
+                rewrite_old_to_prev_in_expr(target, old_map);
+                rewrite_old_to_prev_in_expr(value, old_map);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => rewrite_old_to_prev_in_expr(e, old_map),
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut blk.tail {
+        rewrite_old_to_prev_in_expr(t, old_map);
     }
 }
 
@@ -11944,19 +12744,160 @@ fn rewrite_old_to_prev_in_expr(expr: &mut Expr, old_map: &BTreeMap<String, Strin
                 }
             }
         }
-        ExprKind::Binary { left, right, .. } => {
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        } => {
             rewrite_old_to_prev_in_expr(left, old_map);
             rewrite_old_to_prev_in_expr(right, old_map);
         }
-        ExprKind::Unary { expr: inner, .. } | ExprKind::Cast { expr: inner, .. } => {
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => {
             rewrite_old_to_prev_in_expr(inner, old_map);
         }
-        ExprKind::Call { args, .. } => {
+        ExprKind::Call { callee, args } => {
+            rewrite_old_to_prev_in_expr(callee, old_map);
             for a in args {
                 rewrite_old_to_prev_in_expr(&mut a.value, old_map);
             }
         }
+        ExprKind::Tuple(es) | ExprKind::List(es) => {
+            for e in es {
+                rewrite_old_to_prev_in_expr(e, old_map);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, e) in fields {
+                rewrite_old_to_prev_in_expr(e, old_map);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            rewrite_old_to_prev_in_expr(cond, old_map);
+            rewrite_old_to_prev_in_block(then_block, old_map);
+            if let Some(eb) = else_branch {
+                rewrite_old_to_prev_in_expr(eb, old_map);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_old_to_prev_in_expr(scrutinee, old_map);
+            for a in arms {
+                if let Some(g) = &mut a.guard {
+                    rewrite_old_to_prev_in_expr(g, old_map);
+                }
+                rewrite_old_to_prev_in_expr(&mut a.body, old_map);
+            }
+        }
+        ExprKind::Block(b) => rewrite_old_to_prev_in_block(b, old_map),
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            rewrite_old_to_prev_in_expr(lo, old_map);
+            rewrite_old_to_prev_in_expr(hi, old_map);
+            rewrite_old_to_prev_in_expr(body, old_map);
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            if let Some(g) = guard {
+                rewrite_old_to_prev_in_expr(g, old_map);
+            }
+            rewrite_old_to_prev_in_expr(body, old_map);
+        }
         _ => {}
+    }
+}
+
+fn block_contains_old(blk: &Block) -> bool {
+    blk.stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => expr_contains_old(value),
+        Stmt::Assign { target, value, .. } => {
+            expr_contains_old(target) || expr_contains_old(value)
+        }
+        Stmt::Return { value: Some(e), .. }
+        | Stmt::Assert { cond: e, .. }
+        | Stmt::Expr { expr: e, .. } => expr_contains_old(e),
+        Stmt::While { cond, body, .. } => expr_contains_old(cond) || block_contains_old(body),
+        Stmt::For { iter, body, .. } => expr_contains_old(iter) || block_contains_old(body),
+        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            block_contains_old(body)
+        }
+        _ => false,
+    }) || blk.tail.as_deref().is_some_and(expr_contains_old)
+}
+
+fn expr_contains_old(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Old(_) => true,
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index {
+            target: left,
+            index: right,
+        }
+        | ExprKind::Range {
+            start: left,
+            end: right,
+        } => expr_contains_old(left) || expr_contains_old(right),
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => expr_contains_old(inner),
+        ExprKind::Call { callee, args } => {
+            expr_contains_old(callee) || args.iter().any(|a| expr_contains_old(&a.value))
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) | ExprKind::MacroCall { args: es, .. } => {
+            es.iter().any(expr_contains_old)
+        }
+        ExprKind::RecordLit { fields, .. } => fields.iter().any(|(_, e)| expr_contains_old(e)),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        }
+        | ExprKind::ComptimeIf {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_contains_old(cond)
+                || block_contains_old(then_block)
+                || else_branch.as_deref().is_some_and(expr_contains_old)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_contains_old(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_contains_old)
+                        || expr_contains_old(&a.body)
+                })
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => block_contains_old(b),
+        ExprKind::ComptimeFor { iter, body, .. } => {
+            expr_contains_old(iter) || block_contains_old(body)
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            expr_contains_old(lo) || expr_contains_old(hi) || expr_contains_old(body)
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            guard.as_deref().is_some_and(expr_contains_old) || expr_contains_old(body)
+        }
+        ExprKind::Lambda { body, .. } => expr_contains_old(body),
+        _ => false,
     }
 }
 
@@ -12061,6 +13002,12 @@ fn extract_simple_scalar_assign_in_block(
     if blk.tail.is_some() || blk.stmts.is_empty() {
         return None;
     }
+    if all_branch_mutated
+        .iter()
+        .any(|other| other != target_path && paths_overlap(other, target_path))
+    {
+        return None;
+    }
     let mut found: Option<Expr> = None;
     for stmt in &blk.stmts {
         let Stmt::Assign { target, op, value, span } = stmt else {
@@ -12085,13 +13032,15 @@ fn extract_simple_scalar_assign_in_block(
             let mut refs = BTreeSet::new();
             collect_expr_var_refs(&rhs, &BTreeMap::new(), &mut refs);
             for other in all_branch_mutated {
-                if other != target_path
-                    && refs.iter().any(|r| crate::l0::key_matches_var(r, other))
-                {
+                if other != target_path && refs.iter().any(|r| paths_overlap(r, other)) {
                     return None;
                 }
             }
             found = Some(rhs);
+        } else if paths_overlap(&tpath, target_path) {
+            // An overlapping ancestor/descendant write (e.g. `p = q` after `p.f = 1`)
+            // invalidates exact scalar phi extraction — fall back to sound widening!
+            return None;
         }
     }
     found
@@ -12465,7 +13414,7 @@ fn apply_mutate_block_symbolic(
                                     if is_real_field {
                                         format!("(/ {} {})", cur, rhs)
                                     } else {
-                                        format!("(div {} {})", cur, rhs)
+                                        crate::smt::encode_smt_tdiv(&cur, &rhs)
                                     }
                                 }
                                 AssignOp::BitAndSet
@@ -12832,16 +13781,7 @@ fn check_float_interval_l0(pred: &Expr, lo: f64, hi: f64) -> Option<bool> {
 }
 
 fn is_reserved_verifier_local(name: &str) -> bool {
-    matches!(name, "result" | "__val" | "self" | "__elem__")
-        || name.starts_with("__sh_")
-        || name.starts_with("__ssa_")
-        || name.starts_with("__len__")
-        || name.starts_with("__arr__")
-        || name.starts_with("__set__")
-        || name.starts_with("old__")
-        || name.starts_with("__dec_entry_")
-        || name.starts_with("__discard_")
-        || name.starts_with("__ret_")
+    matches!(name, "result" | "self") || name.contains("__")
 }
 
 fn collect_all_idents_pattern(pat: &Pattern, out: &mut BTreeSet<String>) {
@@ -13066,6 +14006,21 @@ fn collect_expr_var_refs_block(
             | Stmt::Expr { expr: e, .. } => {
                 collect_expr_var_refs(e, subst, out);
             }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_var_refs(cond, subst, out);
+                collect_expr_var_refs_block(body, subst, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_expr_var_refs(iter, subst, out);
+                collect_expr_var_refs_block(body, subst, out);
+            }
+            Stmt::Mutate { target, body, .. } => {
+                insert_var_and_root(target, out);
+                collect_expr_var_refs_block(body, subst, out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_expr_var_refs_block(body, subst, out);
+            }
             _ => {}
         }
     }
@@ -13096,14 +14051,19 @@ fn collect_expr_var_refs(
                 collect_expr_var_refs(target, subst, out);
             }
         }
-        ExprKind::Old(inner)
-        | ExprKind::Unary { expr: inner, .. }
+        ExprKind::Old(inner) => {
+            if let Some(p) = expr_simple_path(inner) {
+                out.insert(format!("old__{}", p.replace('.', "__")));
+            }
+        }
+        ExprKind::Unary { expr: inner, .. }
         | ExprKind::Cast { expr: inner, .. }
         | ExprKind::TryCast { expr: inner, .. }
         | ExprKind::Try(inner)
         | ExprKind::Await(inner)
         | ExprKind::TupleIndex { target: inner, .. }
-        | ExprKind::ArrayRepeat { value: inner, .. } => {
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => {
             collect_expr_var_refs(inner, subst, out);
         }
         ExprKind::Binary { left, right, .. }
@@ -13119,7 +14079,7 @@ fn collect_expr_var_refs(
                 collect_expr_var_refs(fexpr, subst, out);
             }
         }
-        ExprKind::Tuple(elems) | ExprKind::List(elems) => {
+        ExprKind::Tuple(elems) | ExprKind::List(elems) | ExprKind::MacroCall { args: elems, .. } => {
             for e in elems {
                 collect_expr_var_refs(e, subst, out);
             }
@@ -13129,6 +14089,8 @@ fn collect_expr_var_refs(
                 if let Some(lp) = expr_simple_path(&args[0].value) {
                     out.insert(format!("__len__{}", lp.replace('.', "__")));
                 }
+            } else if !matches!(&callee.kind, ExprKind::Ident(_)) {
+                collect_expr_var_refs(callee, subst, out);
             }
             for a in args {
                 collect_expr_var_refs(&a.value, subst, out);
@@ -13150,6 +14112,11 @@ fn collect_expr_var_refs(
             cond,
             then_block,
             else_branch,
+        }
+        | ExprKind::ComptimeIf {
+            cond,
+            then_block,
+            else_branch,
         } => {
             collect_expr_var_refs(cond, subst, out);
             collect_expr_var_refs_block(then_block, subst, out);
@@ -13166,10 +14133,25 @@ fn collect_expr_var_refs(
                 collect_expr_var_refs(&a.body, subst, out);
             }
         }
-        ExprKind::Block(b) => collect_expr_var_refs_block(b, subst, out),
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_expr_var_refs_block(b, subst, out);
+        }
+        ExprKind::ComptimeFor { iter, body, .. } => {
+            collect_expr_var_refs(iter, subst, out);
+            collect_expr_var_refs_block(body, subst, out);
+        }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_expr_var_refs(lo, subst, out);
             collect_expr_var_refs(hi, subst, out);
+            collect_expr_var_refs(body, subst, out);
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            if let Some(g) = guard {
+                collect_expr_var_refs(g, subst, out);
+            }
+            collect_expr_var_refs(body, subst, out);
+        }
+        ExprKind::Lambda { body, .. } => {
             collect_expr_var_refs(body, subst, out);
         }
         _ => {}

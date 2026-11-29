@@ -2971,9 +2971,14 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     } else {
                         let mut temps = Vec::new();
                         let val = self.lower_expr_borrowed(value, &mut temps)?;
-                        self.flush_temps(&temps);
+                        if !self.terminated {
+                            self.flush_temps(&temps);
+                        }
                         val
                     };
+                    if self.terminated {
+                        break;
+                    }
                     if let Some(sk) = scalar_kind_of_ty(&effective_ty, self.alias_bases) {
                         if sk.is_int() {
                             v = self.normalize_scalar(v, sk);
@@ -4111,6 +4116,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
             if let Some(guard_expr) = &arm.guard {
                 let mut gtemps = Vec::new();
                 let gv = self.lower_expr_borrowed(guard_expr, &mut gtemps)?;
+                if self.terminated {
+                    self.restore_lexical(saved_arm);
+                    self.terminated = false;
+                    self.builder.switch_to_block(next_b);
+                    self.builder.seal_block(next_b);
+                    continue;
+                }
                 self.flush_temps(&gtemps);
                 let gz = self.builder.ins().iconst(types::I64, 0);
                 let gc = self.builder.ins().icmp(IntCC::NotEqual, gv, gz);

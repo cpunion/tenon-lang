@@ -317,6 +317,58 @@ pub fn key_matches_var(key: &str, name: &str) -> bool {
     false
 }
 
+pub fn rename_key_var(key: &str, old_var: &str, new_var: &str) -> Option<String> {
+    if key == old_var {
+        return Some(new_var.to_string());
+    }
+    if let Some(rest) = key.strip_prefix(old_var) {
+        if rest.starts_with('.') {
+            return Some(format!("{}{}", new_var, rest));
+        }
+    }
+    let old_flat = old_var.replace('.', "__");
+    let new_flat = new_var.replace('.', "__");
+    for pfx in ["__len__", "__arr__", "__set__"] {
+        if let Some(after) = key.strip_prefix(pfx) {
+            if after == old_flat {
+                return Some(format!("{}{}", pfx, new_flat));
+            }
+            if let Some(rest) = after.strip_prefix(&old_flat) {
+                if rest.starts_with("__") {
+                    return Some(format!("{}{}{}", pfx, new_flat, rest));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rename_proved_call_var(call_key: &str, old_var: &str, new_var: &str) -> Option<String> {
+    let open = call_key.find('(')?;
+    let close = call_key.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let mut changed = false;
+    let args: Vec<String> = call_key[open + 1..close]
+        .split(',')
+        .map(|arg| {
+            let trimmed = arg.trim();
+            if let Some(renamed) = rename_key_var(trimmed, old_var, new_var) {
+                changed = true;
+                renamed
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect();
+    if changed {
+        Some(format!("{}({})", &call_key[..open], args.join(",")))
+    } else {
+        None
+    }
+}
+
 fn proved_call_mentions_var(call_key: &str, name: &str) -> bool {
     let Some(open) = call_key.find('(') else {
         return false;
@@ -560,6 +612,161 @@ impl L0Env {
         self.fn_var_ret_tys.retain(|k, _| !key_matches_var(k, name));
         self.proved_calls
             .retain(|c| !proved_call_mentions_var(c, name));
+    }
+
+    /// Transfers all L0 facts keyed by `old_sym` (including `old_sym.*`, `__len__<old_sym>*`,
+    /// `diffs`, `product_lbs`, `proved_calls`) to `new_sym`, merging with any existing facts on `new_sym`.
+    pub fn rename_symbol(&mut self, old_sym: &str, new_sym: &str) {
+        if old_sym == new_sym {
+            return;
+        }
+        let int_moves: Vec<(String, String, AbsInt)> = self
+            .ints
+            .iter()
+            .filter_map(|(k, &v)| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk, v)))
+            .collect();
+        for (ok, nk, v) in int_moves {
+            self.ints.remove(&ok);
+            if let Some(existing) = self.ints.get(&nk).copied() {
+                let lo = existing.interval.min.max(v.interval.min);
+                let hi = existing.interval.max.min(v.interval.max);
+                let interval = if lo <= hi {
+                    Interval { min: lo, max: hi }
+                } else {
+                    v.interval
+                };
+                let cong = if v.cong.modulus > existing.cong.modulus {
+                    v.cong
+                } else {
+                    existing.cong
+                };
+                self.ints.insert(
+                    nk,
+                    AbsInt {
+                        interval,
+                        cong,
+                        non_zero: existing.non_zero || v.non_zero || lo > 0 || hi < 0,
+                    },
+                );
+            } else {
+                self.ints.insert(nk, v);
+            }
+        }
+        let bool_moves: Vec<(String, String, bool)> = self
+            .bools
+            .iter()
+            .filter_map(|(k, &b)| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk, b)))
+            .collect();
+        for (ok, nk, b) in bool_moves {
+            self.bools.remove(&ok);
+            self.bools.entry(nk).or_insert(b);
+        }
+        let float_moves: Vec<(String, String, (f64, f64))> = self
+            .floats
+            .iter()
+            .filter_map(|(k, &iv)| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk, iv)))
+            .collect();
+        for (ok, nk, (lo, hi)) in float_moves {
+            self.floats.remove(&ok);
+            if let Some(&(elo, ehi)) = self.floats.get(&nk) {
+                let nlo = elo.max(lo);
+                let nhi = ehi.min(hi);
+                if !nlo.is_nan() && !nhi.is_nan() && nlo <= nhi {
+                    self.floats.insert(nk, (nlo, nhi));
+                }
+            } else {
+                self.floats.insert(nk, (lo, hi));
+            }
+        }
+        let fin_moves: Vec<(String, String)> = self
+            .finite_floats
+            .iter()
+            .filter_map(|k| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk)))
+            .collect();
+        for (ok, nk) in fin_moves {
+            self.finite_floats.remove(&ok);
+            self.finite_floats.insert(nk);
+        }
+        let nz_moves: Vec<(String, String)> = self
+            .nonzero_floats
+            .iter()
+            .filter_map(|k| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk)))
+            .collect();
+        for (ok, nk) in nz_moves {
+            self.nonzero_floats.remove(&ok);
+            self.nonzero_floats.insert(nk);
+        }
+        let prec_moves: Vec<(String, String, ScalarKind)> = self
+            .float_precisions
+            .iter()
+            .filter_map(|(k, &sk)| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk, sk)))
+            .collect();
+        for (ok, nk, sk) in prec_moves {
+            self.float_precisions.remove(&ok);
+            self.float_precisions.entry(nk).or_insert(sk);
+        }
+        let diff_moves: Vec<((String, String), (String, String), i128)> = self
+            .diffs
+            .iter()
+            .filter_map(|((a, b), &c)| {
+                let na = rename_key_var(a, old_sym, new_sym);
+                let nb = rename_key_var(b, old_sym, new_sym);
+                if na.is_some() || nb.is_some() {
+                    Some((
+                        (a.clone(), b.clone()),
+                        (na.unwrap_or_else(|| a.clone()), nb.unwrap_or_else(|| b.clone())),
+                        c,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (ok, nk, c) in diff_moves {
+            self.diffs.remove(&ok);
+            if nk.0 != nk.1 {
+                self.diffs
+                    .entry(nk)
+                    .and_modify(|prev| *prev = (*prev).min(c))
+                    .or_insert(c);
+            }
+        }
+        let old_prods = std::mem::take(&mut self.product_lbs);
+        for (k, pairs) in old_prods {
+            let nk = rename_key_var(&k, old_sym, new_sym).unwrap_or(k);
+            for (a, b) in pairs {
+                let na = rename_key_var(&a, old_sym, new_sym).unwrap_or(a);
+                let nb = rename_key_var(&b, old_sym, new_sym).unwrap_or(b);
+                self.record_product_lb(nk.clone(), na, nb);
+            }
+        }
+        let elem_moves: Vec<(String, String, AbsInt)> = self
+            .elem_ints
+            .iter()
+            .filter_map(|(k, &v)| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk, v)))
+            .collect();
+        for (ok, nk, v) in elem_moves {
+            self.elem_ints.remove(&ok);
+            self.elem_ints.entry(nk).or_insert(v);
+        }
+        let fn_moves: Vec<(String, String, TypeExpr)> = self
+            .fn_var_ret_tys
+            .iter()
+            .filter_map(|(k, t)| rename_key_var(k, old_sym, new_sym).map(|nk| (k.clone(), nk, t.clone())))
+            .collect();
+        for (ok, nk, t) in fn_moves {
+            self.fn_var_ret_tys.remove(&ok);
+            self.fn_var_ret_tys.entry(nk).or_insert(t);
+        }
+        let call_moves: Vec<(String, String)> = self
+            .proved_calls
+            .iter()
+            .filter_map(|c| rename_proved_call_var(c, old_sym, new_sym).map(|nc| (c.clone(), nc)))
+            .collect();
+        for (oc, nc) in call_moves {
+            self.proved_calls.remove(&oc);
+            self.proved_calls.insert(nc);
+        }
     }
 
     /// Resolves a `TypeExpr` through `self.type_aliases` chains to its underlying `ScalarKind`.
@@ -2365,7 +2572,9 @@ impl L0Env {
         for (p, v) in f.params.iter().zip(args.iter()) {
             locals.insert(p.name.clone(), v.clone());
         }
-        self.ctfe_block(&f.body, &mut locals, budget - 1)
+        match self.ctfe_block(&f.body, &mut locals, budget - 1)? {
+            CtfeFlow::Value(v) | CtfeFlow::Return(v) => Some(v),
+        }
     }
 
     fn ctfe_block(
@@ -2373,7 +2582,7 @@ impl L0Env {
         block: &Block,
         locals: &mut BTreeMap<String, CtfeVal>,
         budget: usize,
-    ) -> Option<CtfeVal> {
+    ) -> Option<CtfeFlow> {
         if budget == 0 {
             return None;
         }
@@ -2381,13 +2590,23 @@ impl L0Env {
         for stmt in &block.stmts {
             match stmt {
                 Stmt::Let { name, value, .. } => {
-                    let v = self.ctfe_expr(value, &mut block_locals, budget - 1)?;
-                    block_locals.insert(name.clone(), v);
+                    match self.ctfe_expr(value, &mut block_locals, budget - 1)? {
+                        CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                        CtfeFlow::Value(v) => {
+                            if name != "_" {
+                                block_locals.insert(name.clone(), v);
+                            }
+                        }
+                    }
                 }
                 Stmt::Return { value, .. } => {
                     return match value {
-                        Some(e) => self.ctfe_expr(e, &mut block_locals, budget - 1),
-                        None => Some(CtfeVal::Unit),
+                        Some(e) => match self.ctfe_expr(e, &mut block_locals, budget - 1)? {
+                            CtfeFlow::Value(rv) | CtfeFlow::Return(rv) => {
+                                Some(CtfeFlow::Return(rv))
+                            }
+                        },
+                        None => Some(CtfeFlow::Return(CtfeVal::Unit)),
                     };
                 }
                 _ => return None,
@@ -2395,7 +2614,7 @@ impl L0Env {
         }
         match &block.tail {
             Some(e) => self.ctfe_expr(e, &mut block_locals, budget - 1),
-            None => Some(CtfeVal::Unit),
+            None => Some(CtfeFlow::Value(CtfeVal::Unit)),
         }
     }
 
@@ -2404,61 +2623,103 @@ impl L0Env {
         expr: &Expr,
         locals: &mut BTreeMap<String, CtfeVal>,
         budget: usize,
-    ) -> Option<CtfeVal> {
+    ) -> Option<CtfeFlow> {
         if budget == 0 {
             return None;
         }
         match &expr.kind {
-            ExprKind::Int(n) => Some(CtfeVal::Int(*n as i128)),
-            ExprKind::Bool(b) => Some(CtfeVal::Bool(*b)),
-            ExprKind::Ident(s) => locals.get(s).cloned(),
-            ExprKind::Unary { op, expr } => match (op, self.ctfe_expr(expr, locals, budget - 1)?) {
-                (UnOp::Neg, CtfeVal::Int(n)) => Some(CtfeVal::Int(-n)),
-                (UnOp::Not, CtfeVal::Bool(b)) => Some(CtfeVal::Bool(!b)),
-                (UnOp::BitNot, CtfeVal::Int(n)) => Some(CtfeVal::Int(!n)),
-                _ => None,
-            },
+            ExprKind::Int(n) => Some(CtfeFlow::Value(CtfeVal::Int(*n as i128))),
+            ExprKind::Bool(b) => Some(CtfeFlow::Value(CtfeVal::Bool(*b))),
+            ExprKind::Ident(s) => locals.get(s).cloned().map(CtfeFlow::Value),
+            ExprKind::Unary { op, expr } => {
+                let inner = match self.ctfe_expr(expr, locals, budget - 1)? {
+                    CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                    CtfeFlow::Value(v) => v,
+                };
+                let res = match (op, inner) {
+                    (UnOp::Neg, CtfeVal::Int(n)) => CtfeVal::Int(n.checked_neg()?),
+                    (UnOp::Not, CtfeVal::Bool(b)) => CtfeVal::Bool(!b),
+                    (UnOp::BitNot, CtfeVal::Int(n)) => CtfeVal::Int(!n),
+                    _ => return None,
+                };
+                Some(CtfeFlow::Value(res))
+            }
             ExprKind::Binary { op, left, right } => {
-                let l = self.ctfe_expr(left, locals, budget - 1)?;
-                let r = self.ctfe_expr(right, locals, budget - 1)?;
-                match (op, l, r) {
-                    (BinOp::Add, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Int(a + b)),
-                    (BinOp::Sub, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Int(a - b)),
-                    (BinOp::Mul, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Int(a * b)),
+                let l = match self.ctfe_expr(left, locals, budget - 1)? {
+                    CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                    CtfeFlow::Value(v) => v,
+                };
+                // Short-circuit logical operators before evaluating RHS (RHS may `return` early!)
+                match (op, &l) {
+                    (BinOp::And, CtfeVal::Bool(false)) => {
+                        return Some(CtfeFlow::Value(CtfeVal::Bool(false)));
+                    }
+                    (BinOp::Or, CtfeVal::Bool(true)) => {
+                        return Some(CtfeFlow::Value(CtfeVal::Bool(true)));
+                    }
+                    (BinOp::Implies, CtfeVal::Bool(false)) => {
+                        return Some(CtfeFlow::Value(CtfeVal::Bool(true)));
+                    }
+                    _ => {}
+                }
+                let r = match self.ctfe_expr(right, locals, budget - 1)? {
+                    CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                    CtfeFlow::Value(v) => v,
+                };
+                let res = match (op, l, r) {
+                    (BinOp::Add, CtfeVal::Int(a), CtfeVal::Int(b)) => {
+                        CtfeVal::Int(a.checked_add(b)?)
+                    }
+                    (BinOp::Sub, CtfeVal::Int(a), CtfeVal::Int(b)) => {
+                        CtfeVal::Int(a.checked_sub(b)?)
+                    }
+                    (BinOp::Mul, CtfeVal::Int(a), CtfeVal::Int(b)) => {
+                        CtfeVal::Int(a.checked_mul(b)?)
+                    }
                     (BinOp::Div, CtfeVal::Int(a), CtfeVal::Int(b)) if b != 0 => {
-                        Some(CtfeVal::Int(a / b))
+                        CtfeVal::Int(a.checked_div(b)?)
                     }
                     (BinOp::Mod, CtfeVal::Int(a), CtfeVal::Int(b)) if b != 0 => {
-                        Some(CtfeVal::Int(a % b))
+                        CtfeVal::Int(a.checked_rem(b)?)
                     }
-                    (BinOp::Eq, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Bool(a == b)),
-                    (BinOp::Ne, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Bool(a != b)),
-                    (BinOp::Lt, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Bool(a < b)),
-                    (BinOp::Le, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Bool(a <= b)),
-                    (BinOp::Gt, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Bool(a > b)),
-                    (BinOp::Ge, CtfeVal::Int(a), CtfeVal::Int(b)) => Some(CtfeVal::Bool(a >= b)),
-                    (BinOp::And, CtfeVal::Bool(a), CtfeVal::Bool(b)) => Some(CtfeVal::Bool(a && b)),
-                    (BinOp::Or, CtfeVal::Bool(a), CtfeVal::Bool(b)) => Some(CtfeVal::Bool(a || b)),
+                    (BinOp::Eq, CtfeVal::Int(a), CtfeVal::Int(b)) => CtfeVal::Bool(a == b),
+                    (BinOp::Ne, CtfeVal::Int(a), CtfeVal::Int(b)) => CtfeVal::Bool(a != b),
+                    (BinOp::Lt, CtfeVal::Int(a), CtfeVal::Int(b)) => CtfeVal::Bool(a < b),
+                    (BinOp::Le, CtfeVal::Int(a), CtfeVal::Int(b)) => CtfeVal::Bool(a <= b),
+                    (BinOp::Gt, CtfeVal::Int(a), CtfeVal::Int(b)) => CtfeVal::Bool(a > b),
+                    (BinOp::Ge, CtfeVal::Int(a), CtfeVal::Int(b)) => CtfeVal::Bool(a >= b),
+                    (BinOp::And, CtfeVal::Bool(a), CtfeVal::Bool(b)) => CtfeVal::Bool(a && b),
+                    (BinOp::Or, CtfeVal::Bool(a), CtfeVal::Bool(b)) => CtfeVal::Bool(a || b),
                     (BinOp::Implies, CtfeVal::Bool(a), CtfeVal::Bool(b)) => {
-                        Some(CtfeVal::Bool(!a || b))
+                        CtfeVal::Bool(!a || b)
                     }
-                    _ => None,
-                }
+                    _ => return None,
+                };
+                Some(CtfeFlow::Value(res))
             }
             ExprKind::If {
                 cond,
                 then_block,
                 else_branch,
-            } => match self.ctfe_expr(cond, locals, budget - 1)? {
-                CtfeVal::Bool(true) => self.ctfe_block(then_block, locals, budget - 1),
-                CtfeVal::Bool(false) => match else_branch {
-                    Some(e) => self.ctfe_expr(e, locals, budget - 1),
-                    None => Some(CtfeVal::Unit),
-                },
-                _ => None,
-            },
+            } => {
+                let cv = match self.ctfe_expr(cond, locals, budget - 1)? {
+                    CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                    CtfeFlow::Value(v) => v,
+                };
+                match cv {
+                    CtfeVal::Bool(true) => self.ctfe_block(then_block, locals, budget - 1),
+                    CtfeVal::Bool(false) => match else_branch {
+                        Some(e) => self.ctfe_expr(e, locals, budget - 1),
+                        None => Some(CtfeFlow::Value(CtfeVal::Unit)),
+                    },
+                    _ => None,
+                }
+            }
             ExprKind::Match { scrutinee, arms } => {
-                let sv = self.ctfe_expr(scrutinee, locals, budget - 1)?;
+                let sv = match self.ctfe_expr(scrutinee, locals, budget - 1)? {
+                    CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                    CtfeFlow::Value(v) => v,
+                };
                 for arm in arms {
                     enum PatOutcome {
                         Yes(Option<(String, CtfeVal)>),
@@ -2513,8 +2774,11 @@ impl L0Env {
                             }
                             if let Some(guard) = &arm.guard {
                                 match self.ctfe_expr(guard, &mut arm_locals, budget - 1) {
-                                    Some(CtfeVal::Bool(true)) => {}
-                                    Some(CtfeVal::Bool(false)) => continue,
+                                    Some(CtfeFlow::Return(rv)) => {
+                                        return Some(CtfeFlow::Return(rv));
+                                    }
+                                    Some(CtfeFlow::Value(CtfeVal::Bool(true))) => {}
+                                    Some(CtfeFlow::Value(CtfeVal::Bool(false))) => continue,
                                     _ => return None,
                                 }
                             }
@@ -2530,22 +2794,35 @@ impl L0Env {
             ExprKind::Block(blk) => self.ctfe_block(blk, locals, budget - 1),
             ExprKind::Call { callee, args } => {
                 if let ExprKind::GenericInst { expr: inner, .. } = &callee.kind {
-                    if matches!(&inner.kind, ExprKind::Ident(n) if n == "refine_cast") && args.len() == 1 {
+                    if matches!(&inner.kind, ExprKind::Ident(n) if n == "refine_cast")
+                        && args.len() == 1
+                    {
                         return self.ctfe_expr(&args[0].value, locals, budget - 1);
                     }
                 }
                 if let ExprKind::Ident(fname) = &callee.kind {
                     let mut vals = Vec::new();
                     for a in args {
-                        vals.push(self.ctfe_expr(&a.value, locals, budget - 1)?);
+                        match self.ctfe_expr(&a.value, locals, budget - 1)? {
+                            CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
+                            CtfeFlow::Value(v) => vals.push(v),
+                        }
                     }
-                    return self.ctfe_call(fname, &vals, budget - 1);
+                    return self
+                        .ctfe_call(fname, &vals, budget - 1)
+                        .map(CtfeFlow::Value);
                 }
                 None
             }
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CtfeFlow {
+    Value(CtfeVal),
+    Return(CtfeVal),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

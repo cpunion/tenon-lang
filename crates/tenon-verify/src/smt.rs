@@ -186,7 +186,7 @@ fn disk_cache_path() -> Option<PathBuf> {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v6.json"))
+    Some(cwd.join(".tenon-cache").join("vc_cache_v7.json"))
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
@@ -214,7 +214,7 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
         return;
     }
     if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v6.{}.tmp", std::process::id()));
+        let tmp = parent.join(format!("vc_cache_v7.{}.tmp", std::process::id()));
         if std::fs::write(&tmp, &json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
@@ -397,6 +397,7 @@ impl SmtQuery {
                 | "__smt_bind_eq"
                 | "__smt_const_array"
                 | "__smt_store"
+                | "__smt_list_get"
                 | "Some"
                 | "Ok"
                 | "Err"
@@ -798,6 +799,7 @@ impl SmtQuery {
                             | "__smt_bind_eq"
                             | "__smt_const_array"
                             | "__smt_store"
+                            | "__smt_list_get"
                             | "Some"
                             | "Ok"
                             | "Err"
@@ -1802,6 +1804,204 @@ fn smt_key_matches_var(key: &str, name: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('.'))
 }
 
+/// Runtime-exact bounds-guarded list read: returns `(select arr idx)` when `0 <= idx < len`, else `0`.
+/// Avoids wrapping atomic indices (e.g. quantifier variable `k`) in `(let ((__tn_idx k)) ...)` so Z3
+/// E-matching triggers on `(select arr k)` fire immediately inside `forall` invariants!
+fn encode_list_get_guarded(arr_s: &str, len_s: &str, idx_s: &str) -> String {
+    if !idx_s.starts_with('(') {
+        format!(
+            "(ite (and (>= {i} 0) (< {i} {l})) (select {a} {i}) 0)",
+            i = idx_s,
+            l = len_s,
+            a = arr_s
+        )
+    } else {
+        format!(
+            "(let ((__tn_idx {i})) (ite (and (>= __tn_idx 0) (< __tn_idx {l})) (select {a} __tn_idx) 0))",
+            i = idx_s,
+            l = len_s,
+            a = arr_s
+        )
+    }
+}
+
+/// Encodes signed integer division truncating toward zero (matching Cranelift/LLVM `sdiv` & CTFE `/`).
+pub fn encode_smt_tdiv(l: &str, r: &str) -> String {
+    format!(
+        "(let ((__tn_da {}) (__tn_db {})) (ite (>= __tn_da 0) (ite (>= __tn_db 0) (div __tn_da __tn_db) (- (div __tn_da (- __tn_db)))) (ite (>= __tn_db 0) (- (div (- __tn_da) __tn_db)) (div (- __tn_da) (- __tn_db)))))",
+        l, r
+    )
+}
+
+/// Encodes signed integer remainder truncating toward zero (matching Cranelift/LLVM `srem` & CTFE `%`).
+pub fn encode_smt_tmod(l: &str, r: &str) -> String {
+    format!(
+        "(let ((__tn_ma {}) (__tn_mb {})) (let ((__tn_ab (ite (>= __tn_mb 0) __tn_mb (- __tn_mb)))) (ite (>= __tn_ma 0) (mod __tn_ma __tn_ab) (- (mod (- __tn_ma) __tn_ab)))))",
+        l, r
+    )
+}
+
+fn smt_text_mentions_ident(s: &str, ident: &str) -> bool {
+    s.split(|c: char| c == '(' || c == ')' || c.is_whitespace())
+        .any(|tok| tok == ident)
+}
+
+fn collect_smt_tokens(s: &str, out: &mut BTreeSet<String>) {
+    for tok in s.split(|c: char| c == '(' || c == ')' || c.is_whitespace()) {
+        if !tok.is_empty() {
+            out.insert(tok.to_string());
+        }
+    }
+}
+
+fn collect_smt_idents_pat(pat: &Pattern, out: &mut BTreeSet<String>) {
+    match pat {
+        Pattern::Ident(s, _) => {
+            out.insert(s.clone());
+            out.insert(smt_ident(s));
+        }
+        Pattern::Variant { binding: Some(b), .. } => {
+            out.insert(b.clone());
+            out.insert(smt_ident(b));
+        }
+        Pattern::VariantMulti { patterns, .. } | Pattern::Tuple(patterns, _) => {
+            for p in patterns {
+                collect_smt_idents_pat(p, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_smt_idents_stmts(stmts: &[Stmt], tail: Option<&Expr>, out: &mut BTreeSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                out.insert(name.clone());
+                out.insert(smt_ident(name));
+                collect_smt_idents_expr(value, out);
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                for n in names {
+                    out.insert(n.clone());
+                    out.insert(smt_ident(n));
+                }
+                collect_smt_idents_expr(value, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_smt_idents_expr(target, out);
+                collect_smt_idents_expr(value, out);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => collect_smt_idents_expr(e, out),
+            Stmt::While { cond, body, .. } => {
+                collect_smt_idents_expr(cond, out);
+                collect_smt_idents_stmts(&body.stmts, body.tail.as_deref(), out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_smt_idents_expr(iter, out);
+                collect_smt_idents_stmts(&body.stmts, body.tail.as_deref(), out);
+            }
+            Stmt::Mutate { target, body, .. } => {
+                out.insert(target.clone());
+                out.insert(smt_ident(target));
+                collect_smt_idents_stmts(&body.stmts, body.tail.as_deref(), out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_smt_idents_stmts(&body.stmts, body.tail.as_deref(), out);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = tail {
+        collect_smt_idents_expr(t, out);
+    }
+}
+
+fn collect_smt_idents_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(s) => {
+            out.insert(s.clone());
+            out.insert(smt_ident(s));
+        }
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right }
+        | ExprKind::Range { start: left, end: right } => {
+            collect_smt_idents_expr(left, out);
+            collect_smt_idents_expr(right, out);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Old(inner)
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => collect_smt_idents_expr(inner, out),
+        ExprKind::Call { callee, args } => {
+            collect_smt_idents_expr(callee, out);
+            for a in args {
+                collect_smt_idents_expr(&a.value, out);
+            }
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) | ExprKind::MacroCall { args: es, .. } => {
+            for e in es {
+                collect_smt_idents_expr(e, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, e) in fields {
+                collect_smt_idents_expr(e, out);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch }
+        | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
+            collect_smt_idents_expr(cond, out);
+            collect_smt_idents_stmts(&then_block.stmts, then_block.tail.as_deref(), out);
+            if let Some(eb) = else_branch {
+                collect_smt_idents_expr(eb, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_smt_idents_expr(scrutinee, out);
+            for a in arms {
+                for p in &a.patterns {
+                    collect_smt_idents_pat(p, out);
+                }
+                if let Some(g) = &a.guard {
+                    collect_smt_idents_expr(g, out);
+                }
+                collect_smt_idents_expr(&a.body, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_smt_idents_stmts(&b.stmts, b.tail.as_deref(), out);
+        }
+        ExprKind::Quantifier { var, lo, hi, body, .. } => {
+            out.insert(var.clone());
+            out.insert(smt_ident(var));
+            collect_smt_idents_expr(lo, out);
+            collect_smt_idents_expr(hi, out);
+            collect_smt_idents_expr(body, out);
+        }
+        _ => {}
+    }
+}
+
+fn fresh_smt_binder(prefix: &str, used: &BTreeSet<String>) -> String {
+    let mut i = 0usize;
+    loop {
+        let cand = format!("{}_{}", prefix, i);
+        if !used.contains(&cand) {
+            return cand;
+        }
+        i += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_stmts(
     stmts: &[Stmt],
@@ -1858,6 +2058,23 @@ fn encode_stmts(
             next_subst.retain(|k, _| !smt_key_matches_var(k, name));
             let mut next_floats = float_vars.clone();
             next_floats.retain(|k, _| !smt_key_matches_var(k, name));
+            let name_smt = smt_ident(name);
+            let captures_subst = next_subst
+                .values()
+                .any(|val| smt_text_mentions_ident(val, &name_smt));
+            let binder = if captures_subst {
+                let mut used = BTreeSet::new();
+                collect_smt_idents_stmts(rest, tail, &mut used);
+                for (k, val) in &next_subst {
+                    used.insert(k.clone());
+                    collect_smt_tokens(val, &mut used);
+                }
+                let fresh = fresh_smt_binder("__tn_let", &used);
+                next_subst.insert(name.clone(), fresh.clone());
+                fresh
+            } else {
+                name_smt
+            };
             if let Some(fs) = expr_float_sort_with_aliases(
                 value,
                 subst,
@@ -1867,6 +2084,7 @@ fn encode_stmts(
                 default_fp,
             ) {
                 next_floats.insert(name.clone(), fs);
+                next_floats.insert(binder.clone(), fs);
             }
             let body = encode_stmts(
                 rest,
@@ -1879,7 +2097,7 @@ fn encode_stmts(
                 default_fp,
                 mode,
             )?;
-            Ok(format!("(let (({} {})) {})", smt_ident(name), v, body))
+            Ok(format!("(let (({} {})) {})", binder, v, body))
         }
         Stmt::Return { value: Some(e), .. } => {
             if mode == BlockMode::ValueExpr {
@@ -2942,10 +3160,10 @@ fn encode_expr_with_mode(
                     if target_float.is_some() {
                         "/"
                     } else {
-                        "div"
+                        return Ok(encode_smt_tdiv(&l, &r));
                     }
                 }
-                BinOp::Mod => "mod",
+                BinOp::Mod => return Ok(encode_smt_tmod(&l, &r)),
                 _ => return Err(format!("unsupported SMT op {:?}", op)),
             };
             Ok(format!("({} {} {})", sym, l, r))
@@ -3002,17 +3220,47 @@ fn encode_expr_with_mode(
                 default_fp,
                 BlockMode::ValueExpr,
             )?;
-            encode_match_arms(
-                &sc,
-                arms,
+            let sc_float_sort = expr_float_sort_with_aliases(
+                scrutinee,
                 subst,
                 float_vars,
+                float_fns,
+                type_aliases,
+                default_fp,
+            );
+            // Bind evaluated scrutinee once in a fresh non-colliding SMT binder so pattern
+            // variables (`match x { v => { let x = 99; v } }`) can NEVER be captured by inner `let`!
+            let mut used = BTreeSet::new();
+            for a in arms {
+                for p in &a.patterns {
+                    collect_smt_idents_pat(p, &mut used);
+                }
+                if let Some(g) = &a.guard {
+                    collect_smt_idents_expr(g, &mut used);
+                }
+                collect_smt_idents_expr(&a.body, &mut used);
+            }
+            for (k, val) in subst {
+                used.insert(k.clone());
+                collect_smt_tokens(val, &mut used);
+            }
+            let sc_var = fresh_smt_binder("__tn_match", &used);
+            let mut match_floats = float_vars.clone();
+            if let Some(fs) = sc_float_sort {
+                match_floats.insert(sc_var.clone(), fs);
+            }
+            let body = encode_match_arms(
+                &sc_var,
+                arms,
+                subst,
+                &match_floats,
                 float_fns,
                 fn_param_sorts,
                 type_aliases,
                 default_fp,
                 mode,
-            )
+            )?;
+            Ok(format!("(let (({} {})) {})", sc_var, sc, body))
         }
         ExprKind::Block(blk) => encode_stmts(
             &blk.stmts,
@@ -3026,33 +3274,6 @@ fn encode_expr_with_mode(
             mode,
         ),
         ExprKind::Index { target, index } => {
-            let arr_s = match &target.kind {
-                ExprKind::Ident(v) => {
-                    let ak = if v.starts_with("__arr__") {
-                        v.clone()
-                    } else {
-                        format!("__arr__{}", v)
-                    };
-                    if let Some(rep) = subst.get(&ak) {
-                        smt_ident(rep)
-                    } else {
-                        smt_ident(&ak)
-                    }
-                }
-                ExprKind::Field { target: obj, field } => {
-                    if let ExprKind::Ident(b) = &obj.kind {
-                        let b_res = if b == "self" {
-                            subst.get("self").map(|s| s.as_str()).unwrap_or("self")
-                        } else {
-                            b.as_str()
-                        };
-                        smt_ident(&format!("__arr__{}__{}", b_res, field))
-                    } else {
-                        return Err("complex array field target in SMT".into());
-                    }
-                }
-                _ => return Err("complex array target in SMT".into()),
-            };
             let idx_s = encode_expr_with_float_env_and_aliases(
                 index,
                 subst,
@@ -3062,7 +3283,51 @@ fn encode_expr_with_mode(
                 type_aliases,
                 None,
             )?;
-            Ok(format!("(select {} {})", arr_s, idx_s))
+            match &target.kind {
+                ExprKind::Ident(v) if v.starts_with("__arr__") => {
+                    let arr_s = subst
+                        .get(v)
+                        .map(|r| smt_ident(r))
+                        .unwrap_or_else(|| smt_ident(v));
+                    Ok(format!("(select {} {})", arr_s, idx_s))
+                }
+                ExprKind::Ident(v) => {
+                    let v_res = subst.get(v).map(|s| s.as_str()).unwrap_or(v.as_str());
+                    let flat = v_res.replace('.', "__");
+                    let ak = format!("__arr__{}", flat);
+                    let lk = format!("__len__{}", flat);
+                    let arr_s = subst
+                        .get(&ak)
+                        .map(|r| smt_ident(r))
+                        .unwrap_or_else(|| smt_ident(&ak));
+                    let len_s = subst
+                        .get(&lk)
+                        .map(|r| smt_ident(r))
+                        .unwrap_or_else(|| smt_ident(&lk));
+                    // Runtime list indexing returns `0` when `idx < 0 || idx >= len(list)`!
+                    Ok(encode_list_get_guarded(&arr_s, &len_s, &idx_s))
+                }
+                ExprKind::Field { target: obj, field } => {
+                    if let ExprKind::Ident(b) = &obj.kind {
+                        let b_res = subst.get(b).map(|s| s.as_str()).unwrap_or(b.as_str());
+                        let flat = format!("{}__{}", b_res.replace('.', "__"), field);
+                        let ak = format!("__arr__{}", flat);
+                        let lk = format!("__len__{}", flat);
+                        let arr_s = subst
+                            .get(&ak)
+                            .map(|r| smt_ident(r))
+                            .unwrap_or_else(|| smt_ident(&ak));
+                        let len_s = subst
+                            .get(&lk)
+                            .map(|r| smt_ident(r))
+                            .unwrap_or_else(|| smt_ident(&lk));
+                        Ok(encode_list_get_guarded(&arr_s, &len_s, &idx_s))
+                    } else {
+                        Err("complex array field target in SMT".into())
+                    }
+                }
+                _ => Err("complex array target in SMT".into()),
+            }
         }
         ExprKind::Quantifier {
             is_forall,
@@ -3091,6 +3356,23 @@ fn encode_expr_with_mode(
             )?;
             let mut inner_subst = subst.clone();
             inner_subst.remove(var);
+            let raw_v_s = smt_ident(var);
+            let v_s = if inner_subst
+                .values()
+                .any(|val| smt_text_mentions_ident(val, &raw_v_s))
+            {
+                let mut used = BTreeSet::new();
+                collect_smt_idents_expr(body, &mut used);
+                for (k, val) in &inner_subst {
+                    used.insert(k.clone());
+                    collect_smt_tokens(val, &mut used);
+                }
+                let fresh = fresh_smt_binder("__tn_q", &used);
+                inner_subst.insert(var.clone(), fresh.clone());
+                fresh
+            } else {
+                raw_v_s
+            };
             let body_s = encode_expr_with_float_env_and_aliases(
                 body,
                 &inner_subst,
@@ -3100,7 +3382,6 @@ fn encode_expr_with_mode(
                 type_aliases,
                 default_fp,
             )?;
-            let v_s = smt_ident(var);
             if *is_forall {
                 Ok(format!(
                     "(forall (({} Int)) (=> (and (<= {} {}) (< {} {})) {}))",
@@ -3275,6 +3556,36 @@ fn encode_expr_with_mode(
                         None,
                     )?;
                     return Ok(format!("(store {} {} {})", a_s, i_s, v_s));
+                }
+                if fname == "__smt_list_get" && args.len() == 3 {
+                    let a_s = encode_expr_with_float_env_and_aliases(
+                        &args[0].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        fn_param_sorts,
+                        type_aliases,
+                        None,
+                    )?;
+                    let l_s = encode_expr_with_float_env_and_aliases(
+                        &args[1].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        fn_param_sorts,
+                        type_aliases,
+                        None,
+                    )?;
+                    let i_s = encode_expr_with_float_env_and_aliases(
+                        &args[2].value,
+                        subst,
+                        float_vars,
+                        float_fns,
+                        fn_param_sorts,
+                        type_aliases,
+                        None,
+                    )?;
+                    return Ok(encode_list_get_guarded(&a_s, &l_s, &i_s));
                 }
                 // Algebraic Datatype constructors (`Option[Int]` / `Result[Int, Int]`)
                 if fname == "Some" && args.len() == 1 {
@@ -3458,6 +3769,9 @@ fn encode_match_arms(
             Pattern::Ident(v, _) if v != "_" && v != "None" => {
                 last_subst.insert(v.clone(), scrutinee.to_string());
                 last_floats.retain(|k, _| !smt_key_matches_var(k, v));
+                if let Some(&fs) = float_vars.get(scrutinee) {
+                    last_floats.insert(v.clone(), fs);
+                }
             }
             Pattern::Variant { name, binding: Some(b), .. } if name == "Some" => {
                 if b != "_" {
@@ -3518,6 +3832,9 @@ fn encode_match_arms(
                     conds.push("true".into());
                     arm_subst.insert(v.clone(), scrutinee.to_string());
                     arm_floats.retain(|k, _| !smt_key_matches_var(k, v));
+                    if let Some(&fs) = float_vars.get(scrutinee) {
+                        arm_floats.insert(v.clone(), fs);
+                    }
                 }
                 Pattern::Variant { name, binding, .. } if name == "None" && binding.is_none() => {
                     conds.push(format!("((_ is TN_None) {})", scrutinee));
