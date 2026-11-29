@@ -2148,12 +2148,42 @@ impl TileQ4GemvConfig {
         }
     }
 
+    pub const fn normalized(self) -> Self {
+        let rows_per_sg = if self.rows_per_sg < 1 {
+            1
+        } else if self.rows_per_sg > 8 {
+            8
+        } else {
+            self.rows_per_sg
+        };
+        let sgs_per_tg = if self.sgs_per_tg < 1 {
+            1
+        } else if self.sgs_per_tg > 8 {
+            8
+        } else {
+            self.sgs_per_tg
+        };
+        let unroll_k = if self.unroll_k < 1 {
+            1
+        } else if self.unroll_k > 2 {
+            2
+        } else {
+            self.unroll_k
+        };
+        Self {
+            rows_per_sg,
+            sgs_per_tg,
+            unroll_k,
+        }
+    }
+
     pub const fn rows_per_tg(self) -> u32 {
-        self.rows_per_sg * self.sgs_per_tg
+        let n = self.normalized();
+        n.rows_per_sg * n.sgs_per_tg
     }
 
     pub const fn threads_per_tg(self) -> u32 {
-        self.sgs_per_tg * 32
+        self.normalized().sgs_per_tg * 32
     }
 }
 
@@ -2166,9 +2196,10 @@ impl TileQ4GemvConfig {
 /// - FP32 FMA block-scale accumulation (`fma(float(d), float(dot + xs), acc)`) avoiding FP16 scale underflow.
 /// - Configurable `unroll_k` (`1` or `2`) for DRAM latency hiding on Apple Silicon unified memory.
 pub fn emit_tile_q4_0_gemv_msl(kname: &str, cfg: TileQ4GemvConfig) -> String {
-    let rows_per_sg = cfg.rows_per_sg.clamp(1, 8);
-    let sgs_per_tg = cfg.sgs_per_tg.clamp(1, 8);
-    let unroll_k = cfg.unroll_k.clamp(1, 2);
+    let cfg = cfg.normalized();
+    let rows_per_sg = cfg.rows_per_sg;
+    let sgs_per_tg = cfg.sgs_per_tg;
+    let unroll_k = cfg.unroll_k;
 
     let mut s = String::new();
     s.push_str(&format!(
@@ -2287,6 +2318,7 @@ pub fn emit_tile_q4_0_gemv_msl(kname: &str, cfg: TileQ4GemvConfig) -> String {
 /// Wraps `emit_tile_q4_0_gemv_msl` verbatim in an Objective-C header included by `moe_stream_shim.m`.
 /// Verified byte-for-byte in `tenon_codegen::tile_ir::tests::tile_ir_generated_metal_q4_0_gemv_header_is_byte_exact`.
 pub fn emit_tile_q4_0_gemv_objc_header(kname: &str, cfg: TileQ4GemvConfig) -> String {
+    let cfg = cfg.normalized();
     let msl = emit_tile_q4_0_gemv_msl(kname, cfg);
     let mut escaped = String::new();
     for line in msl.lines() {

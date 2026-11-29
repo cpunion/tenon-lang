@@ -5551,7 +5551,7 @@ pub fn while_broken_base_case(n Int) Int
 }
 
 pub fn while_broken_inductive_step(n Int) Int
-    requires n >= 0 && n <= 10
+    requires n == 5
     ensures result == n
 {
     var i = 0
@@ -5910,6 +5910,257 @@ pub fn while_decreases_i64_wrap_refuted(n Int) Int
             matches!(rep.outcome_of("while_decreases_i64_wrap_refuted"), Some(MirVerifyOutcome::Refuted { .. })),
             "wrapping `decreases` (`i64::MAX - (-1) == i64::MIN`) must be Refuted, got {:?}",
             rep.outcome_of("while_decreases_i64_wrap_refuted")
+        );
+    }
+
+    #[test]
+    fn mir_verify_round14_zero_iter_unconfirmed_standalone_loop_and_pure_cond_bindings() {
+        let src = r#"
+// P1-2a: Zero-iteration loop must preserve entry state (`i == 0`), NEVER report unreachable widened state as Refuted!
+pub fn while_false_zero_iter_proved() Int
+    ensures result == 0
+{
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 1
+    }
+    i
+}
+
+// P1-2b: Conditional 0-iteration loop preserves exact entry value `i == 7` when `x <= 0`.
+pub fn while_cond_zero_iter_entry_proved(x Int) Int
+    requires x <= 0
+    ensures result == 7
+{
+    var i = 7
+    while x > 0
+        invariant i >= 0
+        decreases x
+    {
+        i = 0
+    }
+    i
+}
+
+// P1-2c: Early return inside an unreachable `while false` body is unreachable.
+pub fn while_false_early_return_unreachable_proved() Int
+    ensures result == 0
+{
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        return -1
+    }
+    i
+}
+
+// P1-2d: Weak invariant (`i >= 0`) proves termination (`10 - i >= 0`), cannot prove `result == 10`
+// because exit state allows `i >= 10`, BUT concrete execution DOES return 10 -> MUST return `Unknown`,
+// NEVER a bogus `Refuted` counterexample!
+pub fn while_weak_invariant_returns_unknown_not_refuted() Int
+    ensures result == 10
+{
+    var i = 0
+    while i < 10
+        invariant i >= 0
+        decreases 10 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P1-2d2: Even weaker `invariant true` fails `decreases 10 - i >= 0` due to unreachable `i = i64::MIN`;
+// concrete execution never violates `decreases`, so it MUST also return `Unknown`, NEVER `Refuted`!
+pub fn while_true_invariant_returns_unknown_not_refuted() Int
+    ensures result == 10
+{
+    var i = 0
+    while i < 10
+        invariant true
+        decreases 10 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P1-2e: Weak invariant (`i >= 0`) with genuinely FALSE `ensures result == 9` IS confirmed by
+// concrete execution (`result == 10`), reporting confirmed `result = 10` (not widened `11`)!
+pub fn while_weak_inv_real_bug_confirmed_refuted() Int
+    ensures result == 9
+{
+    var i = 0
+    while i < 10
+        invariant i >= 0
+        decreases 10 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P2-2a: Standalone loop obligation in a function with NO `ensures` and NO return refinement MUST NOT be skipped!
+pub fn standalone_loop_invariant_false() Int {
+    var i = 0
+    while i < 5
+        invariant false
+        decreases 5 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P2-2b: Standalone valid loop obligation with NO `ensures` MUST be verified and return `Proved`.
+pub fn standalone_loop_valid(n Int) Int
+    requires n >= 0 && n <= 20
+{
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n
+        decreases n - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P2-3a/b/c: Pure local bindings inside `while` condition (`match` binding and block `let`) MUST NOT be
+// rejected as loop-condition side effects!
+pub fn countdown_plain(n Int) Int
+    requires n >= 0 && n <= 20
+    ensures result == 0
+{
+    var i = n
+    while i > 0
+        invariant i >= 0
+        decreases i
+    {
+        i = i - 1
+    }
+    i
+}
+
+pub fn countdown_match_cond(n Int) Int
+    requires n >= 0 && n <= 20
+    ensures result == 0
+{
+    var i = n
+    while match i { v => v > 0 }
+        invariant i >= 0
+        decreases i
+    {
+        i = i - 1
+    }
+    i
+}
+
+pub fn countdown_let_cond(n Int) Int
+    requires n >= 0 && n <= 20
+    ensures result == 0
+{
+    var i = n
+    while { let j = i; j > 0 }
+        invariant i >= 0
+        decreases i
+    {
+        i = i - 1
+    }
+    i
+}
+
+// P2-3d: Actual mutation of outer slot inside `while` condition MUST STILL be rejected as Unsupported.
+pub fn countdown_mutating_cond(n Int) Int
+    requires n >= 0 && n <= 20
+    ensures result >= -1
+{
+    var i = n
+    while { i = i - 1; i >= 0 }
+        invariant i >= -1
+        decreases i + 1
+    {
+        let _ = i
+    }
+    i
+}
+"#;
+        let prog = parse(src).expect("parse round14 mir_verify suite");
+        let rep = verify_program_via_mir(&prog);
+
+        assert_eq!(rep.outcome_of("while_false_zero_iter_proved"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(rep.outcome_of("while_cond_zero_iter_entry_proved"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(rep.outcome_of("while_false_early_return_unreachable_proved"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(
+                rep.outcome_of("while_weak_invariant_returns_unknown_not_refuted"),
+                Some(MirVerifyOutcome::Unknown(_))
+            ),
+            "weak invariant on true contract MUST be Unknown (never false Refuted), got {:?}",
+            rep.outcome_of("while_weak_invariant_returns_unknown_not_refuted")
+        );
+        assert!(
+            matches!(
+                rep.outcome_of("while_true_invariant_returns_unknown_not_refuted"),
+                Some(MirVerifyOutcome::Unknown(_))
+            ),
+            "`invariant true` on true contract MUST be Unknown (never false Refuted), got {:?}",
+            rep.outcome_of("while_true_invariant_returns_unknown_not_refuted")
+        );
+        match rep.outcome_of("while_weak_inv_real_bug_confirmed_refuted") {
+            Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                assert_eq!(
+                    counterexample.get("result").map(|s| s.as_str()),
+                    Some("10"),
+                    "confirmed counterexample must carry actual concrete result 10, got {:?}",
+                    counterexample
+                );
+            }
+            other => panic!("expected confirmed Refuted with result=10, got {:?}", other),
+        }
+
+        // P2-2 standalone loop obligations
+        assert!(
+            matches!(
+                rep.outcome_of("standalone_loop_invariant_false"),
+                Some(MirVerifyOutcome::Refuted { .. })
+            ),
+            "standalone `invariant false` without `ensures` must be checked & Refuted, got {:?}",
+            rep.outcome_of("standalone_loop_invariant_false")
+        );
+        assert_eq!(
+            rep.outcome_of("standalone_loop_valid"),
+            Some(&MirVerifyOutcome::Proved),
+            "standalone valid loop without `ensures` must be checked & Proved, got {:?}",
+            rep.outcome_of("standalone_loop_valid")
+        );
+
+        // P2-3 pure bindings vs outer mutation in `while` condition + MIR eval parity
+        assert_eq!(rep.outcome_of("countdown_plain"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(rep.outcome_of("countdown_match_cond"), Some(&MirVerifyOutcome::Proved));
+        assert_eq!(rep.outcome_of("countdown_let_cond"), Some(&MirVerifyOutcome::Proved));
+        assert!(
+            matches!(
+                rep.outcome_of("countdown_mutating_cond"),
+                Some(MirVerifyOutcome::Unsupported(_))
+            ),
+            "mutating outer slot in while cond must stay Unsupported, got {:?}",
+            rep.outcome_of("countdown_mutating_cond")
+        );
+        let mir = tenon_mir::lower_program_to_mir(&prog);
+        for fname in ["countdown_plain", "countdown_match_cond", "countdown_let_cond"] {
+            let v = tenon_mir::eval_mir_fn(&mir, fname, &[tenon_mir::eval::MirValue::Int(7)])
+                .unwrap_or_else(|e| panic!("eval {} failed: {}", fname, e));
+            assert_eq!(v, tenon_mir::eval::MirValue::Int(0), "{} must evaluate to 0", fname);
+        }
+        assert_eq!(
+            tenon_mir::eval_mir_fn(&mir, "while_false_zero_iter_proved", &[]).unwrap(),
+            tenon_mir::eval::MirValue::Int(0)
         );
     }
 }

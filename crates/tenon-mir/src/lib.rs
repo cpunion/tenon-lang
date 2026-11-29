@@ -166,6 +166,7 @@ pub struct MirLoopInfo {
     pub hdr_bb: BlockId,
     pub body_bb: Option<BlockId>,
     pub exit_bb: Option<BlockId>,
+    pub cond_blocks: BTreeSet<BlockId>,
     pub loop_blocks: BTreeSet<BlockId>,
     pub entry_var_map: BTreeMap<String, String>,
     pub has_break: bool,
@@ -570,6 +571,7 @@ impl<'a> FnLowerer<'a> {
                         hdr_bb: hdr,
                         body_bb: Some(bdy),
                         exit_bb: Some(exit),
+                        cond_blocks: BTreeSet::new(),
                         loop_blocks: BTreeSet::new(),
                         entry_var_map,
                         has_break: false,
@@ -581,6 +583,7 @@ impl<'a> FnLowerer<'a> {
                     });
 
                     self.switch_to(hdr);
+                    let slots_before_cond = self.used_slots.clone();
                     let blocks_before_cond = self.blocks.len();
                     let cond_res = self.lower_expr(cond, None);
                     let blocks_after_cond = self.blocks.len();
@@ -603,15 +606,18 @@ impl<'a> FnLowerer<'a> {
                     let mut cond_impure = cond_res.is_none();
                     for &cb in &cond_blocks {
                         let bb = &self.blocks[cb.0 as usize];
-                        if bb.insts.iter().any(|inst| {
-                            matches!(
-                                inst,
-                                MirInst::StoreLocal { .. }
-                                    | MirInst::StoreIndex { .. }
-                                    | MirInst::Call { .. }
-                                    | MirInst::AllocRecord { .. }
-                                    | MirInst::Unsupported { .. }
-                            )
+                        if bb.insts.iter().any(|inst| match inst {
+                            // Fresh local slots allocated inside `cond` (e.g. `{ let j = i; j > 0 }`
+                            // or `match i { v => v > 0 }`) are pure bindings; only stores to slots
+                            // existing prior to `cond` (or unresolved external names) mutate outer state.
+                            MirInst::StoreLocal { name, .. } => {
+                                slots_before_cond.contains(name) || !self.used_slots.contains(name)
+                            }
+                            MirInst::StoreIndex { .. }
+                            | MirInst::Call { .. }
+                            | MirInst::AllocRecord { .. }
+                            | MirInst::Unsupported { .. } => true,
+                            _ => false,
                         }) {
                             cond_impure = true;
                         }
@@ -634,6 +640,7 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                     self.loops[loop_info_idx].cond_has_side_effect_or_exit = cond_impure;
+                    self.loops[loop_info_idx].cond_blocks = cond_blocks.clone();
 
                     self.switch_to(bdy);
                     let blocks_before_body = self.blocks.len();
@@ -1548,6 +1555,12 @@ fn prune_unreachable_blocks(
         let new_exit = lp
             .exit_bb
             .and_then(|b| remap.get(b.0 as usize).copied().flatten());
+        let mut new_cond_blocks = BTreeSet::new();
+        for b in lp.cond_blocks {
+            if let Some(nb) = remap.get(b.0 as usize).copied().flatten() {
+                new_cond_blocks.insert(nb);
+            }
+        }
         let mut new_blocks = BTreeSet::new();
         for b in lp.loop_blocks {
             if let Some(nb) = remap.get(b.0 as usize).copied().flatten() {
@@ -1558,6 +1571,7 @@ fn prune_unreachable_blocks(
             hdr_bb: new_hdr,
             body_bb: new_body,
             exit_bb: new_exit,
+            cond_blocks: new_cond_blocks,
             loop_blocks: new_blocks,
             entry_var_map: lp.entry_var_map,
             has_break: lp.has_break,

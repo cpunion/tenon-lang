@@ -342,35 +342,54 @@ int main(void) {
             }
 
             double* y_ref = (double*)malloc((size_t)M * sizeof(double));
-            // Full CPU FP64 check for shapes up to 32K rows; check first 2048 + last 2048 rows for 128K vocab
-            uint32_t check_rows = (M <= 32768u) ? M : 4096u;
-            cpu_q4_0_gemv_ref(hw_ptr, hx_ptr, y_ref, check_rows, K, NULL);
+            // Full CPU FP64 check for shapes up to 32K rows; check first 2048 + last 2048 rows against
+            // CPU FP64 for >32K shapes AND verify Tile-vs-Handwritten agreement across ALL M rows!
+            uint32_t head_rows = (M <= 32768u) ? M : 2048u;
+            uint32_t tail_start = (M <= 32768u) ? M : (M - 2048u);
+            cpu_q4_0_gemv_ref(hw_ptr, hx_ptr, y_ref, head_rows, K, NULL);
+            if (tail_start < M) {
+                size_t row_bytes = (size_t)nb * 18u;
+                cpu_q4_0_gemv_ref(
+                    hw_ptr + (size_t)tail_start * row_bytes,
+                    hx_ptr,
+                    y_ref + tail_start,
+                    M - tail_start,
+                    K,
+                    NULL
+                );
+            }
             const float* out_hw = (const float*)by_hw.contents;
             const float* out_tl = (const float*)by_tile.contents;
-            double hw_max_abs = 0.0, tl_max_abs = 0.0, ref_max_mag = 0.0, max_hw_vs_tl = 0.0;
+            double hw_max_abs = 0.0, tl_max_abs = 0.0, ref_max_mag = 0.0;
+            double max_hw_vs_tl = 0.0, hw_max_mag = 0.0;
             for (uint32_t r = 0; r < M; r++) {
                 if (!isfinite(out_hw[r]) || !isfinite(out_tl[r])) {
                     fprintf(stderr, "ERROR: non-finite output at (%u,%u) row=%u (hw=%g tile=%g)\n", M, K, r, out_hw[r], out_tl[r]);
                     any_fail = 1;
                     break;
                 }
+                double hmag = fabs((double)out_hw[r]);
+                if (hmag > hw_max_mag) hw_max_mag = hmag;
                 double diff_ht = fabs((double)out_hw[r] - (double)out_tl[r]);
-                if (diff_ht > max_hw_vs_tl) max_hw_vs_tl = diff_ht;
-                if (r < check_rows) {
+                if (!isfinite(diff_ht) || diff_ht > max_hw_vs_tl) max_hw_vs_tl = diff_ht;
+                if (r < head_rows || r >= tail_start) {
                     double eh = fabs((double)out_hw[r] - y_ref[r]);
                     double et = fabs((double)out_tl[r] - y_ref[r]);
                     double mag = fabs(y_ref[r]);
                     if (mag > ref_max_mag) ref_max_mag = mag;
-                    if (eh > hw_max_abs) hw_max_abs = eh;
-                    if (et > tl_max_abs) tl_max_abs = et;
+                    if (!isfinite(eh) || eh > hw_max_abs) hw_max_abs = eh;
+                    if (!isfinite(et) || et > tl_max_abs) tl_max_abs = et;
                 }
             }
             double tl_rel_linf = tl_max_abs / (ref_max_mag + 1e-6);
-            // FP16 half4 inner dot over K elements has ~1e-3 L-inf relative rounding; verify Tile-IR is
-            // within 5e-3 L-inf relative error AND no worse than handwritten + 1e-2 margin.
-            if (tl_rel_linf > 5e-3 || tl_max_abs > hw_max_abs + 1e-2) {
-                fprintf(stderr, "ERROR: accuracy violation on (%u,%u): tl_abs=%.3e hw_abs=%.3e tl_rel=%.3e\n",
-                        M, K, tl_max_abs, hw_max_abs, tl_rel_linf);
+            double ht_rel_linf = max_hw_vs_tl / (hw_max_mag + 1e-6);
+            // FP16 half4 inner dot over K elements has ~1e-3 L-inf relative rounding; verify:
+            //  1) CPU FP64 accuracy on checked rows (<= 5e-3 rel and <= hw_abs + 1e-2), AND
+            //  2) Full-row (0..M) Tile-vs-Handwritten agreement (<= 5e-3 rel, catches any tail corruption!).
+            if (!isfinite(tl_rel_linf) || !isfinite(ht_rel_linf) || !isfinite(tl_max_abs) || !isfinite(hw_max_abs)
+                || tl_rel_linf > 5e-3 || tl_max_abs > hw_max_abs + 1e-2 || ht_rel_linf > 5e-3) {
+                fprintf(stderr, "ERROR: accuracy violation on (%u,%u): tl_abs=%.3e hw_abs=%.3e tl_rel=%.3e ht_abs=%.3e ht_rel=%.3e\n",
+                        M, K, tl_max_abs, hw_max_abs, tl_rel_linf, max_hw_vs_tl, ht_rel_linf);
                 any_fail = 1;
             }
 
@@ -388,16 +407,27 @@ int main(void) {
                     return 1;
                 }
                 cpu_q4_0_gemv_ref(hw_ptr, hx_ptr, y_ref, M, K, res_init);
+                const float* res_hw = (const float*)by_hw.contents;
+                const float* res_tl = (const float*)by_tile.contents;
                 double res_err_tl = 0.0, res_err_hw = 0.0, res_mag = 0.0;
+                int res_nonfinite = 0;
                 for (uint32_t r = 0; r < M; r++) {
-                    double et = fabs((double)((float*)by_tile.contents)[r] - y_ref[r]);
-                    double eh = fabs((double)((float*)by_hw.contents)[r] - y_ref[r]);
+                    if (!isfinite(res_hw[r]) || !isfinite(res_tl[r])) {
+                        fprintf(stderr, "ERROR: non-finite add_res=1 output at (%u,%u) row=%u (hw=%g tile=%g)\n",
+                                M, K, r, res_hw[r], res_tl[r]);
+                        res_nonfinite = 1;
+                        any_fail = 1;
+                        break;
+                    }
+                    double et = fabs((double)res_tl[r] - y_ref[r]);
+                    double eh = fabs((double)res_hw[r] - y_ref[r]);
                     double mg = fabs(y_ref[r]);
-                    if (et > res_err_tl) res_err_tl = et;
-                    if (eh > res_err_hw) res_err_hw = eh;
+                    if (!isfinite(et) || et > res_err_tl) res_err_tl = et;
+                    if (!isfinite(eh) || eh > res_err_hw) res_err_hw = eh;
                     if (mg > res_mag) res_mag = mg;
                 }
-                if (res_err_tl / (res_mag + 1e-6) > 5e-3 || res_err_tl > res_err_hw + 1e-2) {
+                if (!res_nonfinite && (!isfinite(res_err_tl) || !isfinite(res_err_hw)
+                    || res_err_tl / (res_mag + 1e-6) > 5e-3 || res_err_tl > res_err_hw + 1e-2)) {
                     fprintf(stderr, "ERROR: add_res=1 violation on (%u,%u): tl=%.3e hw=%.3e\n", M, K, res_err_tl, res_err_hw);
                     any_fail = 1;
                 }

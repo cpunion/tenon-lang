@@ -1692,12 +1692,14 @@ pub fn main() Int {
     ]
     let b = a
     a[0] = Order { id = 99, price = 999, qty = 99, side = 1 }
-    let cow_idx_ok = if b[0].id == 1 && a[0].id == 99 { 1 } else { 0 }
+    let cow_idx_ok = if b[0].id == 1 && b[1].id == 2 && b[1].price == 200 && b[1].qty == 20 && a[0].id == 99 && a[1].id == 2 && a[1].qty == 20 { 1 } else { 0 }
 
-    // 2. COW aliasing on push to shared flat POD list
+    // 2. COW aliasing on push to shared flat POD list (including growth across capacity!)
     let c = a
     a = push(a, bump_qty(a[1], 5))
-    let cow_push_ok = if len(c) == 2 && len(a) == 3 && a[2].qty == 25 { 1 } else { 0 }
+    a = push(a, Order { id = 4, price = 400, qty = 40, side = 0 })
+    a = push(a, Order { id = 5, price = 500, qty = 50, side = 1 })
+    let cow_push_ok = if len(c) == 2 && c[1].qty == 20 && len(a) == 5 && a[2].qty == 25 && a[4].price == 500 { 1 } else { 0 }
 
     // 3. list_filled + non-escaping stack `cur` + `__sret` `fill_order` & `bump_qty`
     var d List[Order] = list_filled(4, Order { id = 7, price = 70, qty = 12, side = 1 })
@@ -1764,17 +1766,220 @@ pub fn main() Int {
         "expected flat POD list calls in LLVM IR"
     );
     assert!(
-        ir.contains("@tenon_fn_fill_order__sret") && ir.contains("@tenon_fn_bump_qty__sret"),
-        "expected __sret POD companions in LLVM IR"
+        ir.contains("@tenon_fn.fill_order.sret") && ir.contains("@tenon_fn.bump_qty.sret"),
+        "expected collision-free sret POD companions in LLVM IR"
     );
     assert!(
-        ir.contains("@tenon_fn_maybe_val__opt_unboxed"),
-        "expected __opt_unboxed Option[Int] companion in LLVM IR"
+        ir.contains("@tenon_fn.maybe_val.opt_unboxed"),
+        "expected collision-free opt_unboxed Option[Int] companion in LLVM IR"
     );
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(
         run.status.success() && out.contains("main() => 111111") && out.contains("live_objects=0"),
         "value-layout test failed:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // P1-1: Execute the EXACT SAME LLVM IR linked against the freestanding bare-metal C runtime
+    // (`TENON_AOT_FREESTANDING_RT_C`) on host AND also run direct C assertions for flat POD push
+    // growth, 2-field COW preservation `(3, 4)`, empty-list promotion, and shared `pop_shrink`!
+    let fs_ll = std::env::temp_dir().join(format!("tenon_fs_val_layout_{}.ll", pid));
+    let fs_c = std::env::temp_dir().join(format!("tenon_fs_val_layout_{}.c", pid));
+    let fs_bin = std::env::temp_dir().join(format!("tenon_fs_val_layout_{}", pid));
+    // Strip the native `define i32 @main()` wrapper from the emitted IR so our freestanding host
+    // harness supplies `int main()` and calls `@tenon_fn_main()` directly.
+    let ir_no_main = match ir.find("define i32 @main(") {
+        Some(pos) => &ir[..pos],
+        None => &ir,
+    };
+    fs::write(&fs_ll, ir_no_main).expect("write freestanding test IR");
+    let fs_driver = format!(
+        "{}\n\
+         #include <stdio.h>\n\
+         extern int64_t tenon_fn_main(void);\n\
+         int main(void) {{\n\
+             int64_t init2[2] = {{ 1, 2 }};\n\
+             int64_t rec2[2] = {{ 3, 4 }};\n\
+             int64_t rec3[2] = {{ 5, 6 }};\n\
+             int64_t lp = tenon_flat_pod_list_filled(1, 16, init2);\n\
+             lp = tenon_flat_pod_list_push(lp, 16, rec2);\n\
+             if (tenon_rc_get_len(lp) != 2) {{ fprintf(stderr, \"push len=%lld\\n\", (long long)tenon_rc_get_len(lp)); return 2; }}\n\
+             tenon_rc_inc(lp);\n\
+             int64_t clone = tenon_rc_ensure_unique(lp);\n\
+             TenonObj* co = (TenonObj*)(uintptr_t)clone;\n\
+             if (co->fields[0] != 1 || co->fields[1] != 2 || co->fields[2] != 3 || co->fields[3] != 4) {{\n\
+                 fprintf(stderr, \"cow fields=(%lld,%lld,%lld,%lld)\\n\", (long long)co->fields[0], (long long)co->fields[1], (long long)co->fields[2], (long long)co->fields[3]);\n\
+                 return 3;\n\
+             }}\n\
+             co->fields[2] = 77; co->fields[3] = 88;\n\
+             TenonObj* orig = (TenonObj*)(uintptr_t)lp;\n\
+             if (orig->fields[2] != 3 || orig->fields[3] != 4) {{ fprintf(stderr, \"cow mutated orig\\n\"); return 4; }}\n\
+             clone = tenon_flat_pod_list_push(clone, 16, rec3);\n\
+             if (tenon_rc_get_len(clone) != 3) {{ fprintf(stderr, \"grow push len\\n\"); return 5; }}\n\
+             int64_t popped = tenon_list_pop_shrink(clone);\n\
+             if (tenon_rc_get_len(popped) != 2) {{ fprintf(stderr, \"pop len\\n\"); return 6; }}\n\
+             tenon_rc_dec(popped);\n\
+             tenon_rc_dec(lp);\n\
+             int64_t r = tenon_fn_main();\n\
+             printf(\"fs_main() => %lld, live=%lld\\n\", (long long)r, (long long)g_tn_live);\n\
+             return (r == 111111 && g_tn_live == 0) ? 0 : 1;\n\
+         }}\n",
+        crate::targets::TENON_AOT_FREESTANDING_RT_C
+    );
+    fs::write(&fs_c, fs_driver).expect("write freestanding test C driver");
+    let link = Command::new("clang")
+        .args([
+            "-O2",
+            "-DTENON_EMBEDDED_HEAP_BYTES=524288",
+            "-Wno-override-module",
+            fs_ll.to_str().unwrap(),
+            fs_c.to_str().unwrap(),
+            "-o",
+            fs_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("clang compile freestanding test");
+    assert!(
+        link.status.success(),
+        "freestanding compile/link failed:\nstderr={}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let fs_run = Command::new(&fs_bin).output().expect("run freestanding test");
+    let _ = fs::remove_file(&fs_ll);
+    let _ = fs::remove_file(&fs_c);
+    let _ = fs::remove_file(&fs_bin);
+    let fs_out = String::from_utf8_lossy(&fs_run.stdout);
+    assert!(
+        fs_run.status.success() && fs_out.contains("fs_main() => 111111, live=0"),
+        "freestanding value-layout test failed:\nstdout={}\nstderr={}",
+        fs_out,
+        String::from_utf8_lossy(&fs_run.stderr)
+    );
+}
+
+#[test]
+fn llvm_aot_specialized_entries_preserve_preemptible_and_avoid_symbol_collisions() {
+    let src = r#"
+pub record Pair {
+    a Int
+    b Int
+}
+
+@preemptible
+pub fn spin_pair(n Int) Pair {
+    var i = 0
+    var acc = 0
+    while i < n {
+        acc += i
+        i += 1
+    }
+    Pair { a = acc, b = i }
+}
+
+@preemptible
+pub fn spin_opt(n Int) Option[Int] {
+    var i = 0
+    var acc = 0
+    while i < n {
+        acc += 2
+        i += 1
+    }
+    if acc > 0 {
+        return Some(acc)
+    }
+    None
+}
+
+// P2-1 collision check: valid user functions named `make__sret` and `pick__opt_unboxed`
+// alongside `make() Pair` and `pick() Option[Int]`!
+pub fn make() Pair {
+    Pair { a = 1, b = 2 }
+}
+
+pub fn make__sret() Int {
+    4
+}
+
+pub fn pick() Option[Int] {
+    Some(5)
+}
+
+pub fn pick__opt_unboxed() Int {
+    9
+}
+
+pub fn main() Int {
+    let p = spin_pair(5)
+    let ov = match spin_opt(4) {
+        Some(v) => v
+        None => 0
+    }
+    let m = make()
+    let pk = match pick() {
+        Some(v) => v
+        None => 0
+    }
+    p.a + p.b + ov + m.a + m.b + make__sret() + pk + pick__opt_unboxed()
+}
+"#;
+    let prog = parse(src).expect("parse preemptible/collision test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // Expected: spin_pair(5)=(10,5) -> 15, spin_opt(4)=8, make()=(1,2) -> 3,
+    // make__sret()=4, pick()=5, pick__opt_unboxed()=9 => 15 + 8 + 3 + 4 + 5 + 9 = 44.
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 44);
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_preempt_col_{}", pid));
+    let ir_path = std::env::temp_dir().join(format!("tenon_preempt_col_{}.ll", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        emit_ll_path: Some(ir_path.clone()),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let ir = fs::read_to_string(&ir_path).unwrap();
+    let _ = fs::remove_file(&ir_path);
+
+    let extract_fn_body = |header: &str| -> String {
+        let start = ir
+            .find(header)
+            .unwrap_or_else(|| panic!("missing `{}` in LLVM IR", header));
+        let rest = &ir[start..];
+        let end = rest.find("\n}\n").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let sret_body = extract_fn_body("define internal void @tenon_fn.spin_pair.sret(");
+    assert!(
+        sret_body.contains("call void @tenon_sched_preempt_point()"),
+        "P1-3 regression: `@preemptible` sret specialization lost `tenon_sched_preempt_point()`:\n{}",
+        sret_body
+    );
+    let opt_body = extract_fn_body("define internal { i1, i64 } @tenon_fn.spin_opt.opt_unboxed(");
+    assert!(
+        opt_body.contains("call void @tenon_sched_preempt_point()"),
+        "P1-3 regression: `@preemptible` opt_unboxed specialization lost `tenon_sched_preempt_point()`:\n{}",
+        opt_body
+    );
+    let main_body = extract_fn_body("define i64 @tenon_fn_main(");
+    assert!(
+        main_body.contains("call void @tenon_fn.spin_pair.sret(")
+            && main_body.contains("call { i1, i64 } @tenon_fn.spin_opt.opt_unboxed("),
+        "expected main to invoke specialized sret and opt_unboxed entries:\n{}",
+        main_body
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    // `TENON_AOT_MAIN_TEST_C` prints stats only when `tot_allocs > 0 || tot_live != 0` and exits 2
+    // if `tot_live != 0`. Passing with no stats line confirms `allocs == 0 && live_objects == 0`!
+    assert!(
+        run.status.success()
+            && out.contains("main() => 44")
+            && (!out.contains("Perceus/Async stats:") || out.contains("live_objects=0")),
+        "preemptible/collision test failed:\nstdout={}\nstderr={}",
         out,
         String::from_utf8_lossy(&run.stderr)
     );

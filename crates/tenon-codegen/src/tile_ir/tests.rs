@@ -750,3 +750,48 @@ fn tile_ir_generated_metal_q4_0_gemv_header_is_byte_exact() {
     assert!(expected.contains("simd_sum("));
     assert!(expected.contains("fma(float(d)"));
 }
+
+#[test]
+fn tile_ir_q4_0_gemv_config_normalizes_host_and_kernel_consistently() {
+    let raw = emit_metal::TileQ4GemvConfig {
+        rows_per_sg: 9,
+        sgs_per_tg: 2,
+        unroll_k: 5,
+    };
+    let norm = raw.normalized();
+    assert_eq!(norm.rows_per_sg, 8);
+    assert_eq!(norm.sgs_per_tg, 2);
+    assert_eq!(norm.unroll_k, 2);
+    assert_eq!(raw.rows_per_tg(), 16);
+    assert_eq!(raw.threads_per_tg(), 64);
+
+    let hdr = emit_metal::emit_tile_q4_0_gemv_objc_header("tenon_tile_gemv_q4_0", raw);
+    assert!(
+        hdr.contains("static const uint32_t kTenonTileQ4GemvRowsPerTg = 16u;"),
+        "host rows_per_tg must match clamped kernel rows_per_tg (16):\n{}",
+        hdr
+    );
+    assert!(
+        hdr.contains("static const uint32_t kTenonTileQ4GemvThreadsPerTg = 64u;"),
+        "host threads_per_tg must match clamped kernel threads_per_tg (64):\n{}",
+        hdr
+    );
+    assert!(
+        hdr.contains("rows_per_sg=8, sgs_per_tg=2, unroll_k=2, rows_per_tg=16, tptg=64"),
+        "kernel schedule comment must agree with host constants:\n{}",
+        hdr
+    );
+    assert!(
+        hdr.contains("uint row0 = (tgid * 2u + sg) * 8u;"),
+        "kernel row stride must use clamped rows_per_sg=8:\n{}",
+        hdr
+    );
+
+    let zero_cfg = emit_metal::TileQ4GemvConfig {
+        rows_per_sg: 0,
+        sgs_per_tg: 0,
+        unroll_k: 0,
+    };
+    assert_eq!(zero_cfg.rows_per_tg(), 1);
+    assert_eq!(zero_cfg.threads_per_tg(), 32);
+}

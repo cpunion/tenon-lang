@@ -42,8 +42,8 @@
 use crate::smt::{SmtOutcome, SmtSort, encode_smt_tdiv, encode_smt_tmod, smt_ident, solve_raw_smtlib};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tenon_mir::{
-    BlockId, MirFunction, MirInst, MirProgram, MirTerminator, MirType, MirVal, lower_program_to_mir,
-    verify::terminator_edges, verify_mir_fn,
+    BlockId, MirFunction, MirInst, MirLoopInfo, MirProgram, MirTerminator, MirType, MirVal,
+    eval::MirValue, lower_program_to_mir, verify::terminator_edges, verify_mir_fn,
 };
 use tenon_syntax::*;
 
@@ -374,6 +374,65 @@ fn check_expr_milestone2_subset(
     }
 }
 
+fn expr_has_loop_spec(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) | ExprKind::Unsafe(b) => block_has_loop_spec(b),
+        ExprKind::If { cond, then_block, else_branch } => {
+            expr_has_loop_spec(cond)
+                || block_has_loop_spec(then_block)
+                || else_branch.as_deref().is_some_and(expr_has_loop_spec)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_loop_spec(scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(expr_has_loop_spec) || expr_has_loop_spec(&a.body)
+                })
+        }
+        ExprKind::Binary { left, right, .. } => {
+            expr_has_loop_spec(left) || expr_has_loop_spec(right)
+        }
+        ExprKind::Unary { expr: operand, .. } => expr_has_loop_spec(operand),
+        _ => false,
+    }
+}
+
+fn block_has_loop_spec(blk: &Block) -> bool {
+    for st in &blk.stmts {
+        match st {
+            Stmt::While { cond, invariants, decreases, body, .. } => {
+                if !invariants.is_empty()
+                    || decreases.is_some()
+                    || expr_has_loop_spec(cond)
+                    || block_has_loop_spec(body)
+                {
+                    return true;
+                }
+            }
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Expr { expr: value, .. }
+            | Stmt::Return { value: Some(value), .. } => {
+                if expr_has_loop_spec(value) {
+                    return true;
+                }
+            }
+            Stmt::For { iter, body, .. } => {
+                if expr_has_loop_spec(iter) || block_has_loop_spec(body) {
+                    return true;
+                }
+            }
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+                if block_has_loop_spec(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    blk.tail.as_deref().is_some_and(expr_has_loop_spec)
+}
+
 /// Verifies all eligible functions in `program` via the base-MIR CFG pipeline.
 pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
     let mir: MirProgram = lower_program_to_mir(program);
@@ -399,7 +458,10 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
         let Some(fdecl) = decl_map.get(&mf.name).copied() else {
             continue;
         };
-        if fdecl.ensures.is_empty() && !has_return_refinement(fdecl, &type_aliases) {
+        if fdecl.ensures.is_empty()
+            && !has_return_refinement(fdecl, &type_aliases)
+            && !block_has_loop_spec(&fdecl.body)
+        {
             continue;
         }
         let outcome = verify_single_fn_via_mir(fdecl, mf, &type_aliases, &global_consts);
@@ -836,6 +898,957 @@ fn clean_mir_model(raw: BTreeMap<String, String>) -> BTreeMap<String, String> {
     out
 }
 
+fn parse_smt_model_val(raw: &str, sort: SmtSort) -> Option<MirValue> {
+    let t = raw.trim();
+    match sort {
+        SmtSort::Bool => match t {
+            "true" => Some(MirValue::Bool(true)),
+            "false" => Some(MirValue::Bool(false)),
+            _ => None,
+        },
+        SmtSort::Int => {
+            if let Ok(n) = t.parse::<i64>() {
+                return Some(MirValue::Int(n));
+            }
+            if let Some(inner) = t.strip_prefix("(- ").and_then(|s| s.strip_suffix(')')) {
+                let mag = inner.trim().parse::<i128>().ok()?;
+                let v = -mag;
+                if v >= i64::MIN as i128 && v <= i64::MAX as i128 {
+                    return Some(MirValue::Int(v as i64));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn format_mir_value(v: &MirValue) -> String {
+    match v {
+        MirValue::Int(n) => n.to_string(),
+        MirValue::Bool(b) => b.to_string(),
+        MirValue::Float(f) => f.to_string(),
+        MirValue::Text(s) => s.clone(),
+        MirValue::Unit => "()".to_string(),
+    }
+}
+
+fn extract_concrete_params(
+    fdecl: &FnDecl,
+    param_sorts: &BTreeMap<String, SmtSort>,
+    raw_model: &BTreeMap<String, String>,
+) -> Option<(Vec<MirValue>, BTreeMap<String, MirValue>)> {
+    let mut args = Vec::with_capacity(fdecl.params.len());
+    let mut by_name = BTreeMap::new();
+    for p in &fdecl.params {
+        let sort = *param_sorts.get(&p.name)?;
+        let sym = format!("__mir_param_{}", smt_ident(&p.name));
+        let val = if let Some(raw) = raw_model.get(&sym).or_else(|| raw_model.get(&p.name)) {
+            parse_smt_model_val(raw, sort)?
+        } else {
+            match sort {
+                SmtSort::Int => MirValue::Int(0),
+                SmtSort::Bool => MirValue::Bool(false),
+                _ => return None,
+            }
+        };
+        by_name.insert(p.name.clone(), val.clone());
+        args.push(val);
+    }
+    Some((args, by_name))
+}
+
+#[derive(Clone, Copy)]
+enum ConcreteScope<'a> {
+    FnContract {
+        params: &'a BTreeMap<String, MirValue>,
+        global_consts: &'a BTreeMap<String, &'a ConstDecl>,
+        result_val: Option<&'a MirValue>,
+        self_val: Option<&'a MirValue>,
+    },
+    AliasDecl {
+        global_consts: &'a BTreeMap<String, &'a ConstDecl>,
+        self_val: &'a MirValue,
+    },
+    LoopSpec {
+        entry_var_map: &'a BTreeMap<String, String>,
+        locals: &'a BTreeMap<String, MirValue>,
+        global_consts: &'a BTreeMap<String, &'a ConstDecl>,
+    },
+}
+
+fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<MirValue> {
+    match &expr.kind {
+        ExprKind::Int(n) => Some(MirValue::Int(*n)),
+        ExprKind::Bool(b) => Some(MirValue::Bool(*b)),
+        ExprKind::Ident(name) => match scope {
+            ConcreteScope::FnContract {
+                params,
+                global_consts,
+                result_val,
+                self_val,
+            } => {
+                if name == "result" {
+                    return result_val.cloned();
+                }
+                if name == "self" {
+                    if let Some(sv) = self_val {
+                        return Some((*sv).clone());
+                    }
+                }
+                if let Some(v) = params.get(name) {
+                    return Some(v.clone());
+                }
+                if let Some(c) = global_consts.get(name) {
+                    return eval_contract_expr_concrete(
+                        &c.value,
+                        ConcreteScope::FnContract {
+                            params: &BTreeMap::new(),
+                            global_consts,
+                            result_val: None,
+                            self_val: None,
+                        },
+                    );
+                }
+                None
+            }
+            ConcreteScope::AliasDecl { global_consts, self_val } => {
+                if name == "self" {
+                    return Some(self_val.clone());
+                }
+                if let Some(c) = global_consts.get(name) {
+                    return eval_contract_expr_concrete(
+                        &c.value,
+                        ConcreteScope::AliasDecl {
+                            global_consts,
+                            self_val,
+                        },
+                    );
+                }
+                None
+            }
+            ConcreteScope::LoopSpec {
+                entry_var_map,
+                locals,
+                global_consts,
+            } => {
+                if let Some(slot) = entry_var_map.get(name) {
+                    return locals.get(slot).cloned();
+                }
+                if let Some(c) = global_consts.get(name) {
+                    return eval_contract_expr_concrete(
+                        &c.value,
+                        ConcreteScope::FnContract {
+                            params: &BTreeMap::new(),
+                            global_consts,
+                            result_val: None,
+                            self_val: None,
+                        },
+                    );
+                }
+                None
+            }
+        },
+        ExprKind::Unary { op, expr: operand } => {
+            let v = eval_contract_expr_concrete(operand, scope)?;
+            match (op, v) {
+                (UnOp::Neg, MirValue::Int(n)) => Some(MirValue::Int(n.wrapping_neg())),
+                (UnOp::Not, MirValue::Bool(b)) => Some(MirValue::Bool(!b)),
+                _ => None,
+            }
+        }
+        ExprKind::Binary { op, left, right } => match op {
+            BinOp::And => {
+                let l = eval_contract_expr_concrete(left, scope)?.as_bool().ok()?;
+                if !l {
+                    return Some(MirValue::Bool(false));
+                }
+                let r = eval_contract_expr_concrete(right, scope)?.as_bool().ok()?;
+                Some(MirValue::Bool(r))
+            }
+            BinOp::Or => {
+                let l = eval_contract_expr_concrete(left, scope)?.as_bool().ok()?;
+                if l {
+                    return Some(MirValue::Bool(true));
+                }
+                let r = eval_contract_expr_concrete(right, scope)?.as_bool().ok()?;
+                Some(MirValue::Bool(r))
+            }
+            BinOp::Implies => {
+                let l = eval_contract_expr_concrete(left, scope)?.as_bool().ok()?;
+                if !l {
+                    return Some(MirValue::Bool(true));
+                }
+                let r = eval_contract_expr_concrete(right, scope)?.as_bool().ok()?;
+                Some(MirValue::Bool(r))
+            }
+            _ => {
+                let lv = eval_contract_expr_concrete(left, scope)?;
+                let rv = eval_contract_expr_concrete(right, scope)?;
+                match (op, lv, rv) {
+                    (BinOp::Add, MirValue::Int(a), MirValue::Int(b)) => {
+                        Some(MirValue::Int(a.wrapping_add(b)))
+                    }
+                    (BinOp::Sub, MirValue::Int(a), MirValue::Int(b)) => {
+                        Some(MirValue::Int(a.wrapping_sub(b)))
+                    }
+                    (BinOp::Mul, MirValue::Int(a), MirValue::Int(b)) => {
+                        Some(MirValue::Int(a.wrapping_mul(b)))
+                    }
+                    (BinOp::Div, MirValue::Int(a), MirValue::Int(b)) => {
+                        if b == 0 || (a == i64::MIN && b == -1) {
+                            None
+                        } else {
+                            Some(MirValue::Int(a / b))
+                        }
+                    }
+                    (BinOp::Mod, MirValue::Int(a), MirValue::Int(b)) => {
+                        if b == 0 || (a == i64::MIN && b == -1) {
+                            None
+                        } else {
+                            Some(MirValue::Int(a % b))
+                        }
+                    }
+                    (BinOp::Eq, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a == b)),
+                    (BinOp::Eq, MirValue::Bool(a), MirValue::Bool(b)) => Some(MirValue::Bool(a == b)),
+                    (BinOp::Ne, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a != b)),
+                    (BinOp::Ne, MirValue::Bool(a), MirValue::Bool(b)) => Some(MirValue::Bool(a != b)),
+                    (BinOp::Lt, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a < b)),
+                    (BinOp::Le, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a <= b)),
+                    (BinOp::Gt, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a > b)),
+                    (BinOp::Ge, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a >= b)),
+                    _ => None,
+                }
+            }
+        },
+        ExprKind::If { cond, then_block, else_branch } => {
+            if !then_block.stmts.is_empty() {
+                return None;
+            }
+            let c = eval_contract_expr_concrete(cond, scope)?.as_bool().ok()?;
+            if c {
+                eval_contract_expr_concrete(then_block.tail.as_deref()?, scope)
+            } else {
+                eval_contract_expr_concrete(else_branch.as_deref()?, scope)
+            }
+        }
+        ExprKind::Block(b) if b.stmts.is_empty() => {
+            eval_contract_expr_concrete(b.tail.as_deref()?, scope)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+enum ConcreteTraceOutcome {
+    Returned(MirValue),
+    DivFault,
+    LoopBaseFailed { loop_idx: usize, inv_idx: usize },
+    DecreasesNonNegFailed { loop_idx: usize },
+    DecreasesStrictFailed { loop_idx: usize },
+    LoopStepFailed { loop_idx: usize, inv_idx: usize },
+    Aborted,
+}
+
+/// Executes a Milestone-2 MIR function concretely with loop-specification monitoring so any
+/// reported `MirVerifyOutcome::Refuted` counterexample on a loop-bearing function is confirmed
+/// to correspond to an actual reachable execution (never an unreachable widened loop state).
+fn run_concrete_mir_trace(
+    mf: &MirFunction,
+    loop_by_hdr: &BTreeMap<usize, usize>,
+    args: &[MirValue],
+    global_consts: &BTreeMap<String, &ConstDecl>,
+    max_steps: usize,
+) -> ConcreteTraceOutcome {
+    if mf.params.len() != args.len() {
+        return ConcreteTraceOutcome::Aborted;
+    }
+    let mut locals: BTreeMap<String, MirValue> = BTreeMap::new();
+    for ((pname, _), aval) in mf.params.iter().zip(args.iter()) {
+        locals.insert(pname.clone(), aval.clone());
+    }
+    let mut vals: BTreeMap<MirVal, MirValue> = BTreeMap::new();
+    let mut cur_bb = 0usize;
+    let mut prev_bb: Option<usize> = None;
+    let mut active_loop_dec: Option<(usize, i64)> = None;
+    let mut steps = 0usize;
+
+    loop {
+        if steps >= max_steps {
+            return ConcreteTraceOutcome::Aborted;
+        }
+        steps += 1;
+
+        if let Some(&loop_idx) = loop_by_hdr.get(&cur_bb) {
+            let lp = &mf.loops[loop_idx];
+            let is_backedge = prev_bb.is_some_and(|p| {
+                lp.loop_blocks.contains(&BlockId(p as u32))
+            });
+            let lscope = ConcreteScope::LoopSpec {
+                entry_var_map: &lp.entry_var_map,
+                locals: &locals,
+                global_consts,
+            };
+            if !is_backedge {
+                for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+                    match eval_contract_expr_concrete(inv_expr, lscope) {
+                        Some(MirValue::Bool(true)) => {}
+                        Some(MirValue::Bool(false)) => {
+                            return ConcreteTraceOutcome::LoopBaseFailed { loop_idx, inv_idx };
+                        }
+                        _ => return ConcreteTraceOutcome::Aborted,
+                    }
+                }
+            } else {
+                if let Some((al, prev_dec)) = active_loop_dec {
+                    if al == loop_idx {
+                        if prev_dec < 0 {
+                            return ConcreteTraceOutcome::DecreasesNonNegFailed { loop_idx };
+                        }
+                        let Some(dec_expr) = &lp.decreases else {
+                            return ConcreteTraceOutcome::Aborted;
+                        };
+                        let Some(MirValue::Int(post_dec)) =
+                            eval_contract_expr_concrete(dec_expr, lscope)
+                        else {
+                            return ConcreteTraceOutcome::Aborted;
+                        };
+                        if !(post_dec < prev_dec) {
+                            return ConcreteTraceOutcome::DecreasesStrictFailed { loop_idx };
+                        }
+                    }
+                }
+                for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
+                    match eval_contract_expr_concrete(inv_expr, lscope) {
+                        Some(MirValue::Bool(true)) => {}
+                        Some(MirValue::Bool(false)) => {
+                            return ConcreteTraceOutcome::LoopStepFailed { loop_idx, inv_idx };
+                        }
+                        _ => return ConcreteTraceOutcome::Aborted,
+                    }
+                }
+            }
+            if let Some(dec_expr) = &lp.decreases {
+                match eval_contract_expr_concrete(dec_expr, lscope) {
+                    Some(MirValue::Int(d)) => active_loop_dec = Some((loop_idx, d)),
+                    _ => active_loop_dec = None,
+                }
+            }
+        }
+
+        let Some(bb) = mf.blocks.get(cur_bb) else {
+            return ConcreteTraceOutcome::Aborted;
+        };
+        for inst in &bb.insts {
+            match inst {
+                MirInst::ConstInt { dst, val } => {
+                    vals.insert(*dst, MirValue::Int(*val));
+                }
+                MirInst::ConstBool { dst, val } => {
+                    vals.insert(*dst, MirValue::Bool(*val));
+                }
+                MirInst::ConstUnit { dst } => {
+                    vals.insert(*dst, MirValue::Unit);
+                }
+                MirInst::RcMove { .. } => {}
+                MirInst::LoadLocal { dst, name, .. } => {
+                    let Some(v) = locals.get(name).cloned() else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    vals.insert(*dst, v);
+                }
+                MirInst::StoreLocal { name, val } => {
+                    let Some(v) = vals.get(val).cloned() else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    locals.insert(name.clone(), v);
+                }
+                MirInst::UnaryOp { dst, op, operand, .. } => {
+                    let Some(ov) = vals.get(operand).cloned() else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    let res = match (op.as_str(), ov) {
+                        ("Neg", MirValue::Int(n)) => MirValue::Int(n.wrapping_neg()),
+                        ("Not", MirValue::Bool(b)) => MirValue::Bool(!b),
+                        _ => return ConcreteTraceOutcome::Aborted,
+                    };
+                    vals.insert(*dst, res);
+                }
+                MirInst::BinOp { dst, op, lhs, rhs, .. } => {
+                    let (Some(lv), Some(rv)) = (vals.get(lhs).cloned(), vals.get(rhs).cloned()) else {
+                        return ConcreteTraceOutcome::Aborted;
+                    };
+                    let res = match (op.as_str(), lv, rv) {
+                        ("Add", MirValue::Int(a), MirValue::Int(b)) => MirValue::Int(a.wrapping_add(b)),
+                        ("Sub", MirValue::Int(a), MirValue::Int(b)) => MirValue::Int(a.wrapping_sub(b)),
+                        ("Mul", MirValue::Int(a), MirValue::Int(b)) => MirValue::Int(a.wrapping_mul(b)),
+                        ("Div", MirValue::Int(a), MirValue::Int(b)) => {
+                            if b == 0 || (a == i64::MIN && b == -1) {
+                                return ConcreteTraceOutcome::DivFault;
+                            }
+                            MirValue::Int(a / b)
+                        }
+                        ("Mod", MirValue::Int(a), MirValue::Int(b)) => {
+                            if b == 0 || (a == i64::MIN && b == -1) {
+                                return ConcreteTraceOutcome::DivFault;
+                            }
+                            MirValue::Int(a % b)
+                        }
+                        ("Eq", MirValue::Int(a), MirValue::Int(b)) => MirValue::Bool(a == b),
+                        ("Eq", MirValue::Bool(a), MirValue::Bool(b)) => MirValue::Bool(a == b),
+                        ("Ne", MirValue::Int(a), MirValue::Int(b)) => MirValue::Bool(a != b),
+                        ("Ne", MirValue::Bool(a), MirValue::Bool(b)) => MirValue::Bool(a != b),
+                        ("Lt", MirValue::Int(a), MirValue::Int(b)) => MirValue::Bool(a < b),
+                        ("Le", MirValue::Int(a), MirValue::Int(b)) => MirValue::Bool(a <= b),
+                        ("Gt", MirValue::Int(a), MirValue::Int(b)) => MirValue::Bool(a > b),
+                        ("Ge", MirValue::Int(a), MirValue::Int(b)) => MirValue::Bool(a >= b),
+                        ("And", MirValue::Bool(a), MirValue::Bool(b)) => MirValue::Bool(a && b),
+                        ("Or", MirValue::Bool(a), MirValue::Bool(b)) => MirValue::Bool(a || b),
+                        ("Implies", MirValue::Bool(a), MirValue::Bool(b)) => MirValue::Bool(!a || b),
+                        _ => return ConcreteTraceOutcome::Aborted,
+                    };
+                    vals.insert(*dst, res);
+                }
+                _ => return ConcreteTraceOutcome::Aborted,
+            }
+        }
+
+        let (next_bb, next_args) = match &bb.term {
+            MirTerminator::Jump { target, args } => (*target, args.as_slice()),
+            MirTerminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                let Some(MirValue::Bool(b)) = vals.get(cond) else {
+                    return ConcreteTraceOutcome::Aborted;
+                };
+                if *b {
+                    (*then_bb, then_args.as_slice())
+                } else {
+                    (*else_bb, else_args.as_slice())
+                }
+            }
+            MirTerminator::Return(rv) => {
+                let ret = match rv {
+                    Some(v) => match vals.get(v).cloned() {
+                        Some(x) => x,
+                        None => return ConcreteTraceOutcome::Aborted,
+                    },
+                    None => MirValue::Unit,
+                };
+                return ConcreteTraceOutcome::Returned(ret);
+            }
+            MirTerminator::Unreachable => return ConcreteTraceOutcome::Aborted,
+        };
+        let Some(tbb) = mf.blocks.get(next_bb.0 as usize) else {
+            return ConcreteTraceOutcome::Aborted;
+        };
+        if tbb.params.len() != next_args.len() {
+            return ConcreteTraceOutcome::Aborted;
+        }
+        let mut bound = Vec::with_capacity(next_args.len());
+        for (bp, av) in tbb.params.iter().zip(next_args.iter()) {
+            let Some(v) = vals.get(av).cloned() else {
+                return ConcreteTraceOutcome::Aborted;
+            };
+            bound.push((bp.val, v));
+        }
+        for (dst, v) in bound {
+            vals.insert(dst, v);
+        }
+        prev_bb = Some(cur_bb);
+        cur_bb = next_bb.0 as usize;
+    }
+}
+
+fn concrete_entry_preconditions_hold(
+    fdecl: &FnDecl,
+    param_map: &BTreeMap<String, MirValue>,
+    alias_param_preds: &[(String, Expr)],
+    inline_param_preds: &[(String, Expr)],
+    global_consts: &BTreeMap<String, &ConstDecl>,
+) -> bool {
+    let mut param_by_sym: BTreeMap<String, &MirValue> = BTreeMap::new();
+    for p in &fdecl.params {
+        let sym = format!("__mir_param_{}", smt_ident(&p.name));
+        if let Some(v) = param_map.get(&p.name) {
+            param_by_sym.insert(sym, v);
+        }
+    }
+    for (psym, pred) in alias_param_preds {
+        let Some(sv) = param_by_sym.get(psym) else {
+            return false;
+        };
+        if eval_contract_expr_concrete(
+            pred,
+            ConcreteScope::AliasDecl {
+                global_consts,
+                self_val: sv,
+            },
+        ) != Some(MirValue::Bool(true))
+        {
+            return false;
+        }
+    }
+    for (psym, pred) in inline_param_preds {
+        let Some(sv) = param_by_sym.get(psym) else {
+            return false;
+        };
+        if eval_contract_expr_concrete(
+            pred,
+            ConcreteScope::FnContract {
+                params: param_map,
+                global_consts,
+                result_val: None,
+                self_val: Some(sv),
+            },
+        ) != Some(MirValue::Bool(true))
+        {
+            return false;
+        }
+    }
+    for req in &fdecl.requires {
+        if eval_contract_expr_concrete(
+            req,
+            ConcreteScope::FnContract {
+                params: param_map,
+                global_consts,
+                result_val: None,
+                self_val: None,
+            },
+        ) != Some(MirValue::Bool(true))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn concrete_param_counterexample(
+    param_map: &BTreeMap<String, MirValue>,
+    actual_ret: Option<&MirValue>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in param_map {
+        out.insert(k.clone(), format_mir_value(v));
+    }
+    if let Some(rv) = actual_ret {
+        out.insert("result".to_string(), format_mir_value(rv));
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+enum ConcreteGoalCheck<'a> {
+    DivSafety,
+    LoopBase { loop_idx: usize, inv_idx: usize },
+    DecreasesNonNeg { loop_idx: usize },
+    DecreasesStrict { loop_idx: usize },
+    LoopStep { loop_idx: usize, inv_idx: usize },
+    Ensures(&'a Expr),
+    ReturnAliasPred(&'a Expr),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_or_unknown_with_loops(
+    clause: String,
+    raw_model: BTreeMap<String, String>,
+    check: ConcreteGoalCheck<'_>,
+    fdecl: &FnDecl,
+    mf: &MirFunction,
+    loop_by_hdr: &BTreeMap<usize, usize>,
+    param_sorts: &BTreeMap<String, SmtSort>,
+    alias_param_preds: &[(String, Expr)],
+    inline_param_preds: &[(String, Expr)],
+    global_consts: &BTreeMap<String, &ConstDecl>,
+) -> MirVerifyOutcome {
+    let Some((args, param_map)) = extract_concrete_params(fdecl, param_sorts, &raw_model) else {
+        return MirVerifyOutcome::Unknown(format!(
+            "{} could not be proved from loop invariant (concrete input extraction failed)",
+            clause
+        ));
+    };
+    if !concrete_entry_preconditions_hold(
+        fdecl,
+        &param_map,
+        alias_param_preds,
+        inline_param_preds,
+        global_consts,
+    ) {
+        return MirVerifyOutcome::Unknown(format!(
+            "{} could not be proved from loop invariant (model does not satisfy entry preconditions)",
+            clause
+        ));
+    }
+    let trace = run_concrete_mir_trace(mf, loop_by_hdr, &args, global_consts, 200_000);
+    match (check, trace) {
+        (ConcreteGoalCheck::DivSafety, ConcreteTraceOutcome::DivFault) => {
+            MirVerifyOutcome::Refuted {
+                clause,
+                counterexample: concrete_param_counterexample(&param_map, None),
+            }
+        }
+        (
+            ConcreteGoalCheck::LoopBase { loop_idx, inv_idx },
+            ConcreteTraceOutcome::LoopBaseFailed {
+                loop_idx: fl,
+                inv_idx: fi,
+            },
+        ) if fl == loop_idx && fi == inv_idx => MirVerifyOutcome::Refuted {
+            clause,
+            counterexample: concrete_param_counterexample(&param_map, None),
+        },
+        (
+            ConcreteGoalCheck::DecreasesNonNeg { loop_idx },
+            ConcreteTraceOutcome::DecreasesNonNegFailed { loop_idx: fl },
+        ) if fl == loop_idx => MirVerifyOutcome::Refuted {
+            clause,
+            counterexample: concrete_param_counterexample(&param_map, None),
+        },
+        (
+            ConcreteGoalCheck::DecreasesStrict { loop_idx },
+            ConcreteTraceOutcome::DecreasesStrictFailed { loop_idx: fl },
+        ) if fl == loop_idx => MirVerifyOutcome::Refuted {
+            clause,
+            counterexample: concrete_param_counterexample(&param_map, None),
+        },
+        (
+            ConcreteGoalCheck::LoopStep { loop_idx, inv_idx },
+            ConcreteTraceOutcome::LoopStepFailed {
+                loop_idx: fl,
+                inv_idx: fi,
+            },
+        ) if fl == loop_idx && fi == inv_idx => MirVerifyOutcome::Refuted {
+            clause,
+            counterexample: concrete_param_counterexample(&param_map, None),
+        },
+        (ConcreteGoalCheck::Ensures(expr), ConcreteTraceOutcome::Returned(actual_ret)) => {
+            let scope = ConcreteScope::FnContract {
+                params: &param_map,
+                global_consts,
+                result_val: Some(&actual_ret),
+                self_val: None,
+            };
+            if eval_contract_expr_concrete(expr, scope) == Some(MirValue::Bool(false)) {
+                MirVerifyOutcome::Refuted {
+                    clause,
+                    counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
+                }
+            } else {
+                MirVerifyOutcome::Unknown(format!(
+                    "{} could not be proved from loop invariant (concrete execution satisfied contract)",
+                    clause
+                ))
+            }
+        }
+        (ConcreteGoalCheck::ReturnAliasPred(pred), ConcreteTraceOutcome::Returned(actual_ret)) => {
+            let scope = ConcreteScope::AliasDecl {
+                global_consts,
+                self_val: &actual_ret,
+            };
+            if eval_contract_expr_concrete(pred, scope) == Some(MirValue::Bool(false)) {
+                MirVerifyOutcome::Refuted {
+                    clause,
+                    counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
+                }
+            } else {
+                MirVerifyOutcome::Unknown(format!(
+                    "{} could not be proved from loop invariant (concrete execution satisfied refinement)",
+                    clause
+                ))
+            }
+        }
+        _ => MirVerifyOutcome::Unknown(format!(
+            "{} could not be proved from loop invariant (solver model not confirmed on concrete execution)",
+            clause
+        )),
+    }
+}
+
+/// Symbolically evaluates a `while` loop's pure `cond_blocks` DAG on `entry_locals` under
+/// `entry_rc`, returning `(enter_rc, zero_exit_rc)`:
+/// - `enter_rc` holds iff control enters the loop body for iteration 1 (`entry_rc && cond(entry)`).
+/// - `zero_exit_rc` holds iff control skips the loop in 0 iterations (`entry_rc && !cond(entry)`),
+///   preserving exact `entry_locals` on the exit edge!
+#[allow(clippy::too_many_arguments)]
+fn eval_loop_entry_cond_smt(
+    mf: &MirFunction,
+    lp: &MirLoopInfo,
+    loop_idx: usize,
+    topo: &[usize],
+    entry_rc: &str,
+    entry_locals: &BTreeMap<String, String>,
+    outer_val_smt: &BTreeMap<MirVal, String>,
+    outer_val_sorts: &BTreeMap<MirVal, (&'static str, SmtSort)>,
+    local_sorts: &BTreeMap<String, (&'static str, SmtSort)>,
+    decls: &mut Vec<String>,
+    assertions: &mut Vec<String>,
+    div_checks: &mut Vec<(String, String, String)>,
+    mul_overflow_checks: &mut Vec<(String, String, String)>,
+    has_nonlinear: &mut bool,
+) -> Result<(String, String), String> {
+    let hdr_idx = lp.hdr_bb.0 as usize;
+    let body_idx = lp.body_bb.map(|b| b.0 as usize);
+    let exit_idx = lp.exit_bb.map(|b| b.0 as usize);
+    let cond_topo: Vec<usize> = topo
+        .iter()
+        .copied()
+        .filter(|&bi| lp.cond_blocks.contains(&BlockId(bi as u32)))
+        .collect();
+    if cond_topo.is_empty() || cond_topo[0] != hdr_idx {
+        return Err("malformed loop condition CFG".into());
+    }
+
+    let mut sub_incoming: BTreeMap<usize, Vec<IncomingEdge>> = BTreeMap::new();
+    let mut sub_val_smt: BTreeMap<MirVal, String> = outer_val_smt.clone();
+    let mut sub_val_sorts: BTreeMap<MirVal, (&'static str, SmtSort)> = outer_val_sorts.clone();
+    let mut sub_local_sorts: BTreeMap<String, (&'static str, SmtSort)> = local_sorts.clone();
+    let mut enter_conds: Vec<String> = Vec::new();
+    let mut zero_exit_conds: Vec<String> = Vec::new();
+    let mut sub_merge_counter = 0usize;
+
+    for &bi in &cond_topo {
+        let bb = &mf.blocks[bi];
+        let (rc, mut cur_locals) = if bi == hdr_idx {
+            (entry_rc.to_string(), entry_locals.clone())
+        } else {
+            let Some(edges) = sub_incoming.get(&bi) else {
+                continue;
+            };
+            if edges.is_empty() {
+                continue;
+            }
+            let rc_sym = format!("__mir_le_{}_rc_{}", loop_idx, bi);
+            let rc_expr = if edges.len() == 1 {
+                edges[0].edge_cond.clone()
+            } else {
+                let parts: Vec<&str> = edges.iter().map(|e| e.edge_cond.as_str()).collect();
+                format!("(or {})", parts.join(" "))
+            };
+            decls.push(format!("(declare-const {} Bool)", rc_sym));
+            assertions.push(format!("(assert (= {} {}))", rc_sym, rc_expr));
+
+            for (pi, bp) in bb.params.iter().enumerate() {
+                let (smt_ty, sort) = mir_ty_to_smt_sort(bp.ty)?;
+                let vsym = format!("__mir_le_{}_v_{}", loop_idx, bp.val.0);
+                decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                let pairs: Vec<(&str, &str)> = edges
+                    .iter()
+                    .map(|e| (e.edge_cond.as_str(), e.args[pi].as_str()))
+                    .collect();
+                let merged = build_ite_chain(&pairs);
+                assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", vsym, merged)));
+                sub_val_smt.insert(bp.val, vsym);
+                sub_val_sorts.insert(bp.val, (smt_ty, sort));
+            }
+
+            let mut common_slots: BTreeSet<String> = BTreeSet::new();
+            for e in edges {
+                for k in e.locals.keys() {
+                    common_slots.insert(k.clone());
+                }
+            }
+            let mut merged_locals = BTreeMap::new();
+            for slot in common_slots {
+                if !edges.iter().all(|e| e.locals.contains_key(&slot)) {
+                    continue;
+                }
+                let first_val = &edges[0].locals[&slot];
+                if edges.iter().all(|e| &e.locals[&slot] == first_val) {
+                    merged_locals.insert(slot, first_val.clone());
+                } else {
+                    let Some(&(smt_ty, _)) = sub_local_sorts.get(&slot) else {
+                        return Err(format!("local slot `{}` has unsupported MIR type", slot));
+                    };
+                    let msym = format!("__mir_le_{}_slot_{}_{}", loop_idx, bi, sub_merge_counter);
+                    sub_merge_counter += 1;
+                    decls.push(format!("(declare-const {} {})", msym, smt_ty));
+                    let pairs: Vec<(&str, &str)> = edges
+                        .iter()
+                        .map(|e| (e.edge_cond.as_str(), e.locals[&slot].as_str()))
+                        .collect();
+                    let merged = build_ite_chain(&pairs);
+                    assertions.push(assert_under_cond(&rc_sym, &format!("(= {} {})", msym, merged)));
+                    merged_locals.insert(slot, msym);
+                }
+            }
+            (rc_sym, merged_locals)
+        };
+
+        for inst in &bb.insts {
+            match inst {
+                MirInst::ConstInt { dst, val } => {
+                    let lit = if *val < 0 {
+                        format!("(- {})", -(*val as i128))
+                    } else {
+                        val.to_string()
+                    };
+                    sub_val_smt.insert(*dst, lit);
+                    sub_val_sorts.insert(*dst, ("Int", SmtSort::Int));
+                }
+                MirInst::ConstBool { dst, val } => {
+                    sub_val_smt.insert(*dst, if *val { "true".into() } else { "false".into() });
+                    sub_val_sorts.insert(*dst, ("Bool", SmtSort::Bool));
+                }
+                MirInst::ConstUnit { .. } | MirInst::RcMove { .. } => {}
+                MirInst::Unsupported { reason, .. } => return Err(reason.clone()),
+                MirInst::LoadLocal { dst, name, ty, .. } => {
+                    let Some(cur) = cur_locals.get(name).cloned() else {
+                        return Err(format!("load of uninitialized/external local `{}` in loop cond", name));
+                    };
+                    let pair = mir_ty_to_smt_sort(*ty)?;
+                    sub_val_smt.insert(*dst, cur);
+                    sub_val_sorts.insert(*dst, pair);
+                }
+                MirInst::StoreLocal { name, val } => {
+                    let Some(v) = sub_val_smt.get(val).cloned() else {
+                        return Err(format!("store of unsupported value %{} in loop cond", val.0));
+                    };
+                    if let Some(&pair) = sub_val_sorts.get(val) {
+                        sub_local_sorts.entry(name.clone()).or_insert(pair);
+                    }
+                    cur_locals.insert(name.clone(), v);
+                }
+                MirInst::UnaryOp { dst, op, operand, ty } => {
+                    let Some(ov) = sub_val_smt.get(operand) else {
+                        return Err("missing unary operand in loop cond".into());
+                    };
+                    let (smt_ty, sort) = mir_ty_to_smt_sort(*ty)?;
+                    let expr_s = match op.as_str() {
+                        "Neg" => encode_wrap64_neg(ov),
+                        "Not" => format!("(not {})", ov),
+                        other => return Err(format!("unary op `{}` not supported in loop cond", other)),
+                    };
+                    let vsym = format!("__mir_le_{}_v_{}", loop_idx, dst.0);
+                    decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                    assertions.push(assert_under_cond(&rc, &format!("(= {} {})", vsym, expr_s)));
+                    sub_val_smt.insert(*dst, vsym);
+                    sub_val_sorts.insert(*dst, (smt_ty, sort));
+                }
+                MirInst::BinOp { dst, op, lhs, rhs, ty, .. } => {
+                    let (Some(lv), Some(rv)) = (sub_val_smt.get(lhs), sub_val_smt.get(rhs)) else {
+                        return Err("missing binop operand in loop cond".into());
+                    };
+                    let (smt_ty, sort) = mir_ty_to_smt_sort(*ty)?;
+                    let expr_s = match op.as_str() {
+                        "Add" => encode_wrap64_add(lv, rv),
+                        "Sub" => encode_wrap64_sub(lv, rv),
+                        "Mul" => {
+                            *has_nonlinear = true;
+                            mul_overflow_checks.push((rc.clone(), lv.clone(), rv.clone()));
+                            format!("(* {} {})", lv, rv)
+                        }
+                        "Div" => {
+                            *has_nonlinear = true;
+                            div_checks.push((rc.clone(), lv.clone(), rv.clone()));
+                            encode_smt_tdiv(lv, rv)
+                        }
+                        "Mod" => {
+                            *has_nonlinear = true;
+                            div_checks.push((rc.clone(), lv.clone(), rv.clone()));
+                            encode_smt_tmod(lv, rv)
+                        }
+                        "Eq" => format!("(= {} {})", lv, rv),
+                        "Ne" => format!("(not (= {} {}))", lv, rv),
+                        "Lt" => format!("(< {} {})", lv, rv),
+                        "Le" => format!("(<= {} {})", lv, rv),
+                        "Gt" => format!("(> {} {})", lv, rv),
+                        "Ge" => format!("(>= {} {})", lv, rv),
+                        "And" => format!("(and {} {})", lv, rv),
+                        "Or" => format!("(or {} {})", lv, rv),
+                        "Implies" => format!("(=> {} {})", lv, rv),
+                        other => return Err(format!("binary op `{}` not supported in loop cond", other)),
+                    };
+                    let vsym = format!("__mir_le_{}_v_{}", loop_idx, dst.0);
+                    decls.push(format!("(declare-const {} {})", vsym, smt_ty));
+                    assertions.push(assert_under_cond(&rc, &format!("(= {} {})", vsym, expr_s)));
+                    sub_val_smt.insert(*dst, vsym);
+                    sub_val_sorts.insert(*dst, (smt_ty, sort));
+                }
+                other => {
+                    return Err(format!("MIR instruction `{:?}` not supported in loop cond", other));
+                }
+            }
+        }
+
+        let mut dispatch_edge = |target: BlockId, edge_cond: String, args: &[MirVal], locs: BTreeMap<String, String>| -> Result<(), String> {
+            let ti = target.0 as usize;
+            if Some(ti) == body_idx {
+                enter_conds.push(edge_cond);
+                Ok(())
+            } else if Some(ti) == exit_idx {
+                zero_exit_conds.push(edge_cond);
+                Ok(())
+            } else if lp.cond_blocks.contains(&target) {
+                let mut eargs = Vec::with_capacity(args.len());
+                for a in args {
+                    let s = sub_val_smt
+                        .get(a)
+                        .cloned()
+                        .ok_or_else(|| format!("missing edge arg %{} in loop cond", a.0))?;
+                    eargs.push(s);
+                }
+                sub_incoming.entry(ti).or_default().push(IncomingEdge {
+                    edge_cond,
+                    args: eargs,
+                    locals: locs,
+                });
+                Ok(())
+            } else {
+                Err("loop condition transfers control outside loop header/body/exit".into())
+            }
+        };
+
+        match &bb.term {
+            MirTerminator::Jump { target, args } => {
+                dispatch_edge(*target, rc, args, cur_locals)?;
+            }
+            MirTerminator::Branch {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                let cs = sub_val_smt
+                    .get(cond)
+                    .cloned()
+                    .ok_or_else(|| "missing branch cond in loop cond".to_string())?;
+                let then_cond = conjoin_cond(&rc, &cs);
+                let else_cond = conjoin_cond(&rc, &format!("(not {})", cs));
+                dispatch_edge(*then_bb, then_cond, then_args, cur_locals.clone())?;
+                dispatch_edge(*else_bb, else_cond, else_args, cur_locals)?;
+            }
+            MirTerminator::Return(_) | MirTerminator::Unreachable => {
+                return Err("loop condition exits function prematurely".into());
+            }
+        }
+    }
+
+    let enter_sym = format!("__mir_lenter_{}", loop_idx);
+    let enter_expr = match enter_conds.len() {
+        0 => "false".to_string(),
+        1 => enter_conds[0].clone(),
+        _ => format!("(or {})", enter_conds.join(" ")),
+    };
+    decls.push(format!("(declare-const {} Bool)", enter_sym));
+    assertions.push(format!("(assert (= {} {}))", enter_sym, enter_expr));
+
+    let zero_sym = format!("__mir_lzero_{}", loop_idx);
+    let zero_expr = match zero_exit_conds.len() {
+        0 => "false".to_string(),
+        1 => zero_exit_conds[0].clone(),
+        _ => format!("(or {})", zero_exit_conds.join(" ")),
+    };
+    decls.push(format!("(declare-const {} Bool)", zero_sym));
+    assertions.push(format!("(assert (= {} {}))", zero_sym, zero_expr));
+
+    Ok((enter_sym, zero_sym))
+}
+
 fn discharge_div_checks(
     prefix: &str,
     checks: &[(String, String, String)],
@@ -1039,10 +2052,11 @@ fn verify_single_fn_via_mir(
     let mut loop_states: Vec<Option<LoopIterState>> = (0..mf.loops.len()).map(|_| None).collect();
     let mut loop_backedges: Vec<LoopBackedge> = Vec::new();
     let mut merge_sym_counter = 0usize;
+    let mut saw_any_loop = false;
 
     for &bi in &topo {
         let bb = &mf.blocks[bi];
-        let (reach_cond, mut cur_locals) = if bi == 0 {
+        let (mut reach_cond, mut cur_locals) = if bi == 0 {
             ("true".to_string(), init_locals.clone())
         } else {
             let edges = &incoming[bi];
@@ -1115,13 +2129,18 @@ fn verify_single_fn_via_mir(
         };
 
         // 4a. Inductive loop header entry:
-        //     1. Verify base-case invariants BEFORE assuming `entry_rc => inv(iter_locals)`
+        //     1. Verify base-case invariants BEFORE assuming `enter_rc => inv(iter_locals)`
         //        (conservative extension guarantee: `invariant false` can NEVER prove itself!).
-        //     2. Havoc all modified outer lexical slots to fresh bounded `[i64::MIN, i64::MAX]` / `Bool` symbols.
-        //     3. Assume `entry_rc => inv(iter_locals)` and pre-encode `decreases(iter_locals)`.
+        //     2. Evaluate pure `cond_blocks` on exact `entry_locals` under `entry_rc` to split:
+        //        - 0-iteration exit edge (`entry_rc && !cond(entry_locals)`) preserving exact `entry_locals`!
+        //        - >=1-iteration entry guard (`enter_rc = entry_rc && cond(entry_locals)`).
+        //     3. Havoc all modified outer lexical slots under `enter_rc` to fresh bounded
+        //        `[i64::MIN, i64::MAX]` / `Bool` symbols (`iter_locals`).
+        //     4. Assume `enter_rc => inv(iter_locals)` and pre-encode `decreases(iter_locals)`.
         if let Some(&loop_idx) = loop_by_hdr.get(&bi) {
             let lp = &mf.loops[loop_idx];
             let entry_locals = cur_locals;
+            let entry_rc = reach_cond;
             let pre_loop_prefix = build_smt_prefix(&decls, &assertions, None);
 
             // Step A: Base-case invariant proof under ONLY assertions accumulated BEFORE this loop!
@@ -1136,7 +2155,7 @@ fn verify_single_fn_via_mir(
                     inv_expr,
                     scope,
                     type_aliases,
-                    &reach_cond,
+                    &entry_rc,
                     &mut inv_acc,
                 ) {
                     Ok(s) => s,
@@ -1155,6 +2174,22 @@ fn verify_single_fn_via_mir(
                     &label,
                     &model_vars,
                 ) {
+                    if saw_any_loop {
+                        if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                            return confirm_or_unknown_with_loops(
+                                clause,
+                                counterexample,
+                                ConcreteGoalCheck::DivSafety,
+                                fdecl,
+                                mf,
+                                &loop_by_hdr,
+                                &param_sorts,
+                                &alias_param_preds,
+                                &inline_param_preds,
+                                global_consts,
+                            );
+                        }
+                    }
                     return fail;
                 }
                 if let Some(fail) = discharge_mul_checks(
@@ -1167,19 +2202,63 @@ fn verify_single_fn_via_mir(
                     return fail;
                 }
                 let mut bscript = pre_loop_prefix.clone();
-                if reach_cond != "true" {
-                    bscript.push_str(&format!("(assert {})\n", reach_cond));
+                if entry_rc != "true" {
+                    bscript.push_str(&format!("(assert {})\n", entry_rc));
                 }
                 bscript.push_str(&format!("(assert (not {}))\n(check-sat)\n", inv_smt));
                 match solve_mir_smt(&bscript, &model_vars, has_nonlinear || inv_acc.has_nonlinear) {
                     SmtOutcome::Proved => {}
                     SmtOutcome::Counterexample(m) => {
+                        if saw_any_loop {
+                            return confirm_or_unknown_with_loops(
+                                label,
+                                m,
+                                ConcreteGoalCheck::LoopBase { loop_idx, inv_idx },
+                                fdecl,
+                                mf,
+                                &loop_by_hdr,
+                                &param_sorts,
+                                &alias_param_preds,
+                                &inline_param_preds,
+                                global_consts,
+                            );
+                        }
                         return MirVerifyOutcome::Refuted {
                             clause: label,
                             counterexample: clean_mir_model(m),
                         };
                     }
                     SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
+                }
+            }
+
+            // Step A2: Split 0-iteration path (preserving exact `entry_locals`!) from >=1-iteration path.
+            let (enter_rc, zero_exit_rc) = match eval_loop_entry_cond_smt(
+                mf,
+                lp,
+                loop_idx,
+                &topo,
+                &entry_rc,
+                &entry_locals,
+                &val_smt,
+                &val_sort_map,
+                &local_sorts,
+                &mut decls,
+                &mut assertions,
+                &mut div_checks,
+                &mut mul_overflow_checks,
+                &mut has_nonlinear,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => return MirVerifyOutcome::Unsupported(e),
+            };
+            if let Some(exit_bb) = lp.exit_bb {
+                if (exit_bb.0 as usize) < incoming.len() && zero_exit_rc != "false" {
+                    incoming[exit_bb.0 as usize].push(IncomingEdge {
+                        edge_cond: zero_exit_rc,
+                        args: Vec::new(),
+                        locals: entry_locals.clone(),
+                    });
                 }
             }
 
@@ -1216,8 +2295,8 @@ fn verify_single_fn_via_mir(
                 iter_locals.insert(slot.clone(), isym);
             }
 
-            // Step C: Assume `entry_rc => inv(iter_locals)` sequentially (checking arithmetic safety
-            //         inside each invariant clause before asserting it!).
+            // Step C: Assume `enter_rc => inv(iter_locals)` sequentially (only when the loop actually
+            //         enters iteration >= 1; 0-iteration exits already carried exact `entry_locals`!).
             for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
                 let mut inv_iter_acc = ContractEncodeAcc::default();
                 let scope = ContractScope::LoopSpec {
@@ -1229,7 +2308,7 @@ fn verify_single_fn_via_mir(
                     inv_expr,
                     scope,
                     type_aliases,
-                    &reach_cond,
+                    &enter_rc,
                     &mut inv_iter_acc,
                 ) {
                     Ok(s) => s,
@@ -1253,6 +2332,20 @@ fn verify_single_fn_via_mir(
                         &label,
                         &model_vars,
                     ) {
+                        if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                            return confirm_or_unknown_with_loops(
+                                clause,
+                                counterexample,
+                                ConcreteGoalCheck::DivSafety,
+                                fdecl,
+                                mf,
+                                &loop_by_hdr,
+                                &param_sorts,
+                                &alias_param_preds,
+                                &inline_param_preds,
+                                global_consts,
+                            );
+                        }
                         return fail;
                     }
                     if let Some(fail) = discharge_mul_checks(
@@ -1265,7 +2358,7 @@ fn verify_single_fn_via_mir(
                         return fail;
                     }
                 }
-                assertions.push(assert_under_cond(&reach_cond, &inv_iter_smt));
+                assertions.push(assert_under_cond(&enter_rc, &inv_iter_smt));
             }
 
             // Step D: Pre-encode `decreases(iter_locals)` for termination checks on backedges.
@@ -1297,7 +2390,9 @@ fn verify_single_fn_via_mir(
                 dec_pre_smt,
                 dec_pre_acc,
             });
+            reach_cond = enter_rc;
             cur_locals = iter_locals;
+            saw_any_loop = true;
         }
 
         for inst in &bb.insts {
@@ -1529,9 +2624,26 @@ fn verify_single_fn_via_mir(
 
     // 5. Discharge division safety (`rhs != 0 && !(lhs == i64::MIN && rhs == -1)`) and
     //    64-bit signed multiplication no-overflow obligations BEFORE trusting arithmetic results.
+    let has_loops = !mf.loops.is_empty();
     let base_prefix = build_smt_prefix(&decls, &assertions, Some(ret_smt_ty));
 
     if let Some(fail) = discharge_div_checks(&base_prefix, &div_checks, None, "body", &model_vars) {
+        if has_loops {
+            if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                return confirm_or_unknown_with_loops(
+                    clause,
+                    counterexample,
+                    ConcreteGoalCheck::DivSafety,
+                    fdecl,
+                    mf,
+                    &loop_by_hdr,
+                    &param_sorts,
+                    &alias_param_preds,
+                    &inline_param_preds,
+                    global_consts,
+                );
+            }
+        }
         return fail;
     }
     if let Some(fail) =
@@ -1561,6 +2673,20 @@ fn verify_single_fn_via_mir(
             &dec_label,
             &model_vars,
         ) {
+            if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                return confirm_or_unknown_with_loops(
+                    clause,
+                    counterexample,
+                    ConcreteGoalCheck::DivSafety,
+                    fdecl,
+                    mf,
+                    &loop_by_hdr,
+                    &param_sorts,
+                    &alias_param_preds,
+                    &inline_param_preds,
+                    global_consts,
+                );
+            }
             return fail;
         }
         if let Some(fail) = discharge_mul_checks(
@@ -1583,10 +2709,20 @@ fn verify_single_fn_via_mir(
             match solve_mir_smt(&script, &model_vars, has_nonlinear || st.dec_pre_acc.has_nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    return MirVerifyOutcome::Refuted {
-                        clause: format!("{} non-negative check", dec_label),
-                        counterexample: clean_mir_model(m),
-                    };
+                    return confirm_or_unknown_with_loops(
+                        format!("{} non-negative check", dec_label),
+                        m,
+                        ConcreteGoalCheck::DecreasesNonNeg {
+                            loop_idx: be.loop_idx,
+                        },
+                        fdecl,
+                        mf,
+                        &loop_by_hdr,
+                        &param_sorts,
+                        &alias_param_preds,
+                        &inline_param_preds,
+                        global_consts,
+                    );
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
             }
@@ -1616,6 +2752,20 @@ fn verify_single_fn_via_mir(
             &dec_label,
             &model_vars,
         ) {
+            if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                return confirm_or_unknown_with_loops(
+                    clause,
+                    counterexample,
+                    ConcreteGoalCheck::DivSafety,
+                    fdecl,
+                    mf,
+                    &loop_by_hdr,
+                    &param_sorts,
+                    &alias_param_preds,
+                    &inline_param_preds,
+                    global_consts,
+                );
+            }
             return fail;
         }
         if let Some(fail) = discharge_mul_checks(
@@ -1643,10 +2793,20 @@ fn verify_single_fn_via_mir(
             ) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    return MirVerifyOutcome::Refuted {
-                        clause: format!("{} strict decrease check", dec_label),
-                        counterexample: clean_mir_model(m),
-                    };
+                    return confirm_or_unknown_with_loops(
+                        format!("{} strict decrease check", dec_label),
+                        m,
+                        ConcreteGoalCheck::DecreasesStrict {
+                            loop_idx: be.loop_idx,
+                        },
+                        fdecl,
+                        mf,
+                        &loop_by_hdr,
+                        &param_sorts,
+                        &alias_param_preds,
+                        &inline_param_preds,
+                        global_consts,
+                    );
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
             }
@@ -1678,6 +2838,20 @@ fn verify_single_fn_via_mir(
                 &inv_label,
                 &model_vars,
             ) {
+                if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                    return confirm_or_unknown_with_loops(
+                        clause,
+                        counterexample,
+                        ConcreteGoalCheck::DivSafety,
+                        fdecl,
+                        mf,
+                        &loop_by_hdr,
+                        &param_sorts,
+                        &alias_param_preds,
+                        &inline_param_preds,
+                        global_consts,
+                    );
+                }
                 return fail;
             }
             if let Some(fail) = discharge_mul_checks(
@@ -1697,10 +2871,21 @@ fn verify_single_fn_via_mir(
             match solve_mir_smt(&script, &model_vars, has_nonlinear || inv_post_acc.has_nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
-                    return MirVerifyOutcome::Refuted {
-                        clause: inv_label,
-                        counterexample: clean_mir_model(m),
-                    };
+                    return confirm_or_unknown_with_loops(
+                        inv_label,
+                        m,
+                        ConcreteGoalCheck::LoopStep {
+                            loop_idx: be.loop_idx,
+                            inv_idx,
+                        },
+                        fdecl,
+                        mf,
+                        &loop_by_hdr,
+                        &param_sorts,
+                        &alias_param_preds,
+                        &inline_param_preds,
+                        global_consts,
+                    );
                 }
                 SmtOutcome::Unknown(msg) => return MirVerifyOutcome::Unknown(msg),
             }
@@ -1712,15 +2897,16 @@ fn verify_single_fn_via_mir(
     let mut query_vars = model_vars.clone();
     query_vars.insert("__mir_result".into(), ret_sort);
 
-    struct EncodedGoal {
+    struct EncodedGoal<'a> {
         label: String,
         smt: String,
         mul_checks: Vec<(String, String, String)>,
         div_checks: Vec<(String, String, String)>,
         nonlinear: bool,
+        concrete_check: ConcreteGoalCheck<'a>,
     }
 
-    let mut goal_obligations: Vec<EncodedGoal> = Vec::new();
+    let mut goal_obligations: Vec<EncodedGoal<'_>> = Vec::new();
     for ens in &fdecl.ensures {
         let mut gacc = ContractEncodeAcc::default();
         let scope = ContractScope::FnContract {
@@ -1736,6 +2922,7 @@ fn verify_single_fn_via_mir(
                 mul_checks: gacc.mul_overflow_checks,
                 div_checks: gacc.div_checks,
                 nonlinear: has_nonlinear || gacc.has_nonlinear,
+                concrete_check: ConcreteGoalCheck::Ensures(ens),
             }),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
@@ -1754,6 +2941,7 @@ fn verify_single_fn_via_mir(
                 mul_checks: gacc.mul_overflow_checks,
                 div_checks: gacc.div_checks,
                 nonlinear: has_nonlinear || gacc.has_nonlinear,
+                concrete_check: ConcreteGoalCheck::ReturnAliasPred(rpred),
             }),
             Err(e) => return MirVerifyOutcome::Unsupported(e),
         }
@@ -1776,6 +2964,22 @@ fn verify_single_fn_via_mir(
                 &goal.label,
                 &query_vars,
             ) {
+                if has_loops {
+                    if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                        return confirm_or_unknown_with_loops(
+                            clause,
+                            counterexample,
+                            ConcreteGoalCheck::DivSafety,
+                            fdecl,
+                            mf,
+                            &loop_by_hdr,
+                            &param_sorts,
+                            &alias_param_preds,
+                            &inline_param_preds,
+                            global_consts,
+                        );
+                    }
+                }
                 return fail;
             }
             if let Some(fail) = discharge_mul_checks(
@@ -1793,6 +2997,20 @@ fn verify_single_fn_via_mir(
             match solve_mir_smt(&script, &query_vars, goal.nonlinear) {
                 SmtOutcome::Proved => {}
                 SmtOutcome::Counterexample(m) => {
+                    if has_loops {
+                        return confirm_or_unknown_with_loops(
+                            goal.label.clone(),
+                            m,
+                            goal.concrete_check,
+                            fdecl,
+                            mf,
+                            &loop_by_hdr,
+                            &param_sorts,
+                            &alias_param_preds,
+                            &inline_param_preds,
+                            global_consts,
+                        );
+                    }
                     return MirVerifyOutcome::Refuted {
                         clause: goal.label.clone(),
                         counterexample: clean_mir_model(m),

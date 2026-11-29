@@ -3561,8 +3561,8 @@ impl<'a> LlvmFnGen<'a> {
         let ret_tmp = match mode {
             DirectCallMode::Sret(_) => {
                 self.code.push_str(&format!(
-                    "  call void @tenon_fn_{}__sret({})\n",
-                    sanitize(fname),
+                    "  call void @{}({})\n",
+                    llvm_sret_symbol(fname),
                     avals.join(", ")
                 ));
                 "0".into()
@@ -3570,9 +3570,9 @@ impl<'a> LlvmFnGen<'a> {
             DirectCallMode::OptUnboxed => {
                 let res = self.fresh_tmp();
                 self.code.push_str(&format!(
-                    "  {} = call {{ i1, i64 }} @tenon_fn_{}__opt_unboxed({})\n",
+                    "  {} = call {{ i1, i64 }} @{}({})\n",
                     res,
-                    sanitize(fname),
+                    llvm_opt_unboxed_symbol(fname),
                     avals.join(", ")
                 ));
                 res
@@ -5072,8 +5072,7 @@ impl<'a> LlvmFnGen<'a> {
             .get(&f.name)
             .cloned()
             .unwrap_or_default();
-        self.cur_fn_preemptible = f.attrs.iter().any(|a| a.name == "preemptible")
-            || f.name.starts_with("__closure_");
+        self.cur_fn_preemptible = llvm_fn_is_preemptible(f);
         if f.attrs.iter().any(|a| a.name == "arena") {
             let am = self.fresh_tmp();
             self.code
@@ -5189,7 +5188,7 @@ impl<'a> LlvmFnGen<'a> {
             .get(&f.name)
             .cloned()
             .unwrap_or_default();
-        self.cur_fn_preemptible = false;
+        self.cur_fn_preemptible = llvm_fn_is_preemptible(f);
         self.active_arena_mark = None;
 
         let mut synth_stmts = f.body.stmts.clone();
@@ -5215,16 +5214,12 @@ impl<'a> LlvmFnGen<'a> {
             }
             self.code.push_str("  ret void\n");
         }
-        let inline_attr = if fn_is_small_non_recursive_leaf(f) {
-            " alwaysinline"
-        } else {
-            ""
-        };
+        let fn_attrs = llvm_specialized_fn_attrs(f);
         Ok(format!(
-            "define internal void @tenon_fn_{}__sret({}){} {{\nentry:\n{}{}}}\n",
-            sanitize(&f.name),
+            "define internal void @{}({}){} {{\nentry:\n{}{}}}\n",
+            llvm_sret_symbol(&f.name),
             param_list.join(", "),
-            inline_attr,
+            fn_attrs,
             self.entry_allocas,
             self.code
         ))
@@ -5264,7 +5259,7 @@ impl<'a> LlvmFnGen<'a> {
             .get(&f.name)
             .cloned()
             .unwrap_or_default();
-        self.cur_fn_preemptible = false;
+        self.cur_fn_preemptible = llvm_fn_is_preemptible(f);
         self.active_arena_mark = None;
 
         let mut synth_stmts = f.body.stmts.clone();
@@ -5284,16 +5279,12 @@ impl<'a> LlvmFnGen<'a> {
             self.code
                 .push_str("  ret { i1, i64 } { i1 false, i64 0 }\n");
         }
-        let inline_attr = if fn_is_small_non_recursive_leaf(f) {
-            " alwaysinline"
-        } else {
-            ""
-        };
+        let fn_attrs = llvm_specialized_fn_attrs(f);
         Ok(format!(
-            "define internal {{ i1, i64 }} @tenon_fn_{}__opt_unboxed({}){} {{\nentry:\n{}{}}}\n",
-            sanitize(&f.name),
+            "define internal {{ i1, i64 }} @{}({}){} {{\nentry:\n{}{}}}\n",
+            llvm_opt_unboxed_symbol(&f.name),
             param_list.join(", "),
-            inline_attr,
+            fn_attrs,
             self.entry_allocas,
             self.code
         ))
@@ -10435,6 +10426,48 @@ fn block_mentions_ident(name: &str, blk: &Block) -> bool {
         Stmt::Defer { body, .. } => block_mentions_ident(name, body),
         _ => false,
     }) || blk.tail.as_deref().is_some_and(|t| expr_mentions_ident(name, t))
+}
+
+fn llvm_sret_symbol(fname: &str) -> String {
+    // Dot-delimited LLVM IR symbol cannot collide with any Tenon source function
+    // (`tenon_fn_<sanitized>`) or C `extern fn` identifier.
+    format!("tenon_fn.{}.sret", sanitize(fname))
+}
+
+fn llvm_opt_unboxed_symbol(fname: &str) -> String {
+    format!("tenon_fn.{}.opt_unboxed", sanitize(fname))
+}
+
+fn llvm_fn_is_preemptible(f: &FnDecl) -> bool {
+    f.attrs.iter().any(|a| a.name == "preemptible") || f.name.starts_with("__closure_")
+}
+
+fn llvm_specialized_fn_attrs(f: &FnDecl) -> String {
+    let mut fn_attrs = String::new();
+    let mut has_explicit_inline = false;
+    let mut is_cold = false;
+    for attr in &f.attrs {
+        if attr.name == "inline" {
+            has_explicit_inline = true;
+            match attr.args.first().map(|a| &a.value.kind) {
+                Some(ExprKind::Ident(s) | ExprKind::Str(s)) if s == "always" => {
+                    fn_attrs.push_str(" alwaysinline");
+                }
+                Some(ExprKind::Ident(s) | ExprKind::Str(s)) if s == "never" => {
+                    fn_attrs.push_str(" noinline");
+                }
+                None => fn_attrs.push_str(" alwaysinline"),
+                _ => {}
+            }
+        } else if attr.name == "cold" {
+            is_cold = true;
+            fn_attrs.push_str(" cold");
+        }
+    }
+    if !has_explicit_inline && !is_cold && fn_is_small_non_recursive_leaf(f) {
+        fn_attrs.push_str(" alwaysinline");
+    }
+    fn_attrs
 }
 
 fn fn_is_small_non_recursive_leaf(f: &FnDecl) -> bool {
