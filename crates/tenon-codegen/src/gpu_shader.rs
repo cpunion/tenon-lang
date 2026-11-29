@@ -6,7 +6,7 @@
 //! into BOTH native Apple Silicon Metal Shading Language (`.metal`) AND portable WebGPU Shading
 //! Language (`.wgsl`), with real AST-level producer-consumer kernel fusion for `@gpu_graph`!
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tenon_syntax::*;
 use tenon_verify::VerifiedMir;
 
@@ -74,21 +74,84 @@ fn is_buffer_param(ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named { name, .. } if name == "List" || name == "Bytes")
 }
 
-/// Scans a block for `let/var name = gpu_shared_f32(N)` / `gpu_shared_f16(N)` declarations
-/// (used for WGSL module-level `var<workgroup>`). Returns `(name, len, is_f16)`.
+/// Scans a block (recursively) for `let/var name = gpu_shared_f32(N)` / `gpu_shared_f16(N)`
+/// declarations (used for WGSL module-level `var<workgroup>`). Returns `(name, len, is_f16)`.
 fn collect_shared_arrays(blk: &Block, out: &mut Vec<(String, i64, bool)>) {
+    fn collect_in_expr(e: &Expr, out: &mut Vec<(String, i64, bool)>) {
+        match &e.kind {
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                collect_shared_arrays(b, out);
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                collect_in_expr(cond, out);
+                collect_shared_arrays(then_block, out);
+                if let Some(eb) = else_branch {
+                    collect_in_expr(eb, out);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                collect_in_expr(scrutinee, out);
+                for a in arms {
+                    if let Some(g) = &a.guard {
+                        collect_in_expr(g, out);
+                    }
+                    collect_in_expr(&a.body, out);
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                collect_in_expr(left, out);
+                collect_in_expr(right, out);
+            }
+            ExprKind::Unary { expr, .. }
+            | ExprKind::Cast { expr, .. }
+            | ExprKind::Field { target: expr, .. } => collect_in_expr(expr, out),
+            ExprKind::Index { target, index } => {
+                collect_in_expr(target, out);
+                collect_in_expr(index, out);
+            }
+            ExprKind::Call { callee, args } => {
+                collect_in_expr(callee, out);
+                for a in args {
+                    collect_in_expr(&a.value, out);
+                }
+            }
+            _ => {}
+        }
+    }
     for stmt in &blk.stmts {
-        if let Stmt::Let { name, value, .. } = stmt {
-            if let ExprKind::Call { callee, args } = &value.kind {
-                if let ExprKind::Ident(s) = &callee.kind {
-                    if (s == "gpu_shared_f32" || s == "gpu_shared_f16") && args.len() == 1 {
-                        if let ExprKind::Int(sz) = &args[0].value.kind {
-                            out.push((name.clone(), (*sz).max(1), s == "gpu_shared_f16"));
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let ExprKind::Call { callee, args } = &value.kind {
+                    if let ExprKind::Ident(s) = &callee.kind {
+                        if (s == "gpu_shared_f32" || s == "gpu_shared_f16") && args.len() == 1 {
+                            if let ExprKind::Int(sz) = &args[0].value.kind {
+                                out.push((name.clone(), (*sz).max(1), s == "gpu_shared_f16"));
+                                continue;
+                            }
                         }
                     }
                 }
+                collect_in_expr(value, out);
             }
+            Stmt::Assign { target, value, .. } => {
+                collect_in_expr(target, out);
+                collect_in_expr(value, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_in_expr(cond, out);
+                collect_shared_arrays(body, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_in_expr(iter, out);
+                collect_shared_arrays(body, out);
+            }
+            Stmt::Expr { expr, .. } => collect_in_expr(expr, out),
+            Stmt::Return { value: Some(v), .. } => collect_in_expr(v, out),
+            _ => {}
         }
+    }
+    if let Some(tail) = &blk.tail {
+        collect_in_expr(tail, out);
     }
 }
 
@@ -101,19 +164,29 @@ fn block_uses_builtin(blk: &Block, names: &[&str]) -> bool {
                         return true;
                     }
                 }
-                args.iter().any(|a| expr_uses(&a.value, names))
+                expr_uses(callee, names) || args.iter().any(|a| expr_uses(&a.value, names))
             }
             ExprKind::Binary { left, right, .. } => expr_uses(left, names) || expr_uses(right, names),
             ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } | ExprKind::Field { target: expr, .. } => {
                 expr_uses(expr, names)
             }
             ExprKind::Index { target, index } => expr_uses(target, names) || expr_uses(index, names),
+            ExprKind::Range { start, end } => expr_uses(start, names) || expr_uses(end, names),
             ExprKind::If { cond, then_block, else_branch } => {
                 expr_uses(cond, names)
                     || block_uses_builtin(then_block, names)
                     || else_branch.as_deref().is_some_and(|eb| expr_uses(eb, names))
             }
-            ExprKind::Block(b) => block_uses_builtin(b, names),
+            ExprKind::Match { scrutinee, arms } => {
+                expr_uses(scrutinee, names)
+                    || arms.iter().any(|a| {
+                        a.guard.as_ref().is_some_and(|g| expr_uses(g, names))
+                            || expr_uses(&a.body, names)
+                    })
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                block_uses_builtin(b, names)
+            }
             _ => false,
         }
     }
@@ -134,6 +207,11 @@ fn block_uses_builtin(blk: &Block, names: &[&str]) -> bool {
                     return true;
                 }
             }
+            Stmt::For { iter, body, .. } => {
+                if expr_uses(iter, names) || block_uses_builtin(body, names) {
+                    return true;
+                }
+            }
             Stmt::Return { value: Some(v), .. } => {
                 if expr_uses(v, names) {
                     return true;
@@ -145,176 +223,940 @@ fn block_uses_builtin(blk: &Block, names: &[&str]) -> bool {
     blk.tail.as_deref().is_some_and(|e| expr_uses(e, names))
 }
 
-fn emit_expr_subst(
-    expr: &Expr,
-    target: ShaderTarget,
-    subst_idents: &BTreeMap<String, String>,
-    subst_buf_reads: &BTreeMap<String, String>,
-) -> String {
+/// Returns `true` if lowering `expr` requires emitting statements (e.g., block statements,
+/// statement-bearing `if`, `match`, or any subexpression containing one).
+fn expr_has_stmts(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Int(n) => format!("{}", n),
-        ExprKind::Float(f) => {
-            let s = format!("{}", f);
-            let with_dot = if s.contains('.') || s.contains('e') { s } else { format!("{}.0", s) };
-            match target {
-                ShaderTarget::Msl => format!("{}f", with_dot),
-                ShaderTarget::Wgsl => with_dot,
-            }
-        }
-        ExprKind::Bool(b) => if *b { "true".into() } else { "false".into() },
-        ExprKind::Ident(s) => subst_idents.get(s).cloned().unwrap_or_else(|| s.clone()),
-        ExprKind::Field { target: t, field } => {
-            format!("{}.{}", emit_expr_subst(t, target, subst_idents, subst_buf_reads), field)
-        }
-        ExprKind::Index { target: t, index } => {
-            if let ExprKind::Ident(bname) = &t.kind {
-                if let Some(rep) = subst_buf_reads.get(bname) {
-                    return rep.clone();
-                }
-            }
-            format!(
-                "{}[{}]",
-                emit_expr_subst(t, target, subst_idents, subst_buf_reads),
-                emit_expr_subst(index, target, subst_idents, subst_buf_reads)
-            )
-        }
-        ExprKind::Cast { expr: inner, ty } => {
-            let ct = map_type_name(ty, target);
-            match target {
-                ShaderTarget::Msl => format!("(({})({}))", ct, emit_expr_subst(inner, target, subst_idents, subst_buf_reads)),
-                ShaderTarget::Wgsl => format!("{}({})", ct, emit_expr_subst(inner, target, subst_idents, subst_buf_reads)),
-            }
-        }
-        ExprKind::Unary { op, expr: inner } => {
-            let sym = match op {
-                UnOp::Neg => "-",
-                UnOp::Not => "!",
-                UnOp::BitNot => "~",
-            };
-            format!("({}{})", sym, emit_expr_subst(inner, target, subst_idents, subst_buf_reads))
-        }
-        ExprKind::Binary { op, left, right } => {
-            let sym = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Div => "/",
-                BinOp::Mod => "%",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::And => "&&",
-                BinOp::Or => "||",
-                BinOp::BitAnd => "&",
-                BinOp::BitOr => "|",
-                BinOp::BitXor => "^",
-                BinOp::Shl => "<<",
-                BinOp::Shr => ">>",
-                _ => "+",
-            };
-            format!(
-                "({} {} {})",
-                emit_expr_subst(left, target, subst_idents, subst_buf_reads),
-                sym,
-                emit_expr_subst(right, target, subst_idents, subst_buf_reads)
-            )
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            !b.stmts.is_empty() || b.tail.as_deref().is_some_and(expr_has_stmts)
         }
         ExprKind::If { cond, then_block, else_branch } => {
-            let c = emit_expr_subst(cond, target, subst_idents, subst_buf_reads);
-            let t = then_block
-                .tail
-                .as_deref()
-                .map(|e| emit_expr_subst(e, target, subst_idents, subst_buf_reads))
-                .unwrap_or_else(|| "0".into());
-            let e = else_branch
-                .as_deref()
-                .map(|eb| match &eb.kind {
-                    ExprKind::Block(b) => b
-                        .tail
-                        .as_deref()
-                        .map(|x| emit_expr_subst(x, target, subst_idents, subst_buf_reads))
-                        .unwrap_or_else(|| "0".into()),
-                    _ => emit_expr_subst(eb, target, subst_idents, subst_buf_reads),
-                })
-                .unwrap_or_else(|| "0".into());
-            match target {
-                ShaderTarget::Msl => format!("(({}) ? ({}) : ({}))", c, t, e),
-                ShaderTarget::Wgsl => format!("select({}, {}, {})", e, t, c),
-            }
-        }
-        ExprKind::Call { callee, args } => {
-            if let ExprKind::Ident(fname) = &callee.kind {
-                let cast_i = if target == ShaderTarget::Msl { "(int)(" } else { "i32(" };
-                match fname.as_str() {
-                    "gpu_global_id_x" => return format!("{}gid.x)", cast_i),
-                    "gpu_global_id_y" => return format!("{}gid.y)", cast_i),
-                    "gpu_global_id_z" => return format!("{}gid.z)", cast_i),
-                    "gpu_local_id_x" => return format!("{}lid.x)", cast_i),
-                    "gpu_local_id_y" => return format!("{}lid.y)", cast_i),
-                    "gpu_group_id_x" => return format!("{}{}.x)", cast_i, if target == ShaderTarget::Msl { "tgid" } else { "wgid" }),
-                    "gpu_group_id_y" => return format!("{}{}.y)", cast_i, if target == ShaderTarget::Msl { "tgid" } else { "wgid" }),
-                    "gpu_barrier" => {
-                        return match target {
-                            ShaderTarget::Msl => "threadgroup_barrier(mem_flags::mem_threadgroup)".into(),
-                            ShaderTarget::Wgsl => "workgroupBarrier()".into(),
-                        };
-                    }
-                    "max" | "min" | "abs" | "sqrt" | "clamp" => {
-                        let av: Vec<String> = args
-                            .iter()
-                            .map(|a| emit_expr_subst(&a.value, target, subst_idents, subst_buf_reads))
-                            .collect();
-                        return format!("{}({})", fname, av.join(", "));
-                    }
-                    "gpu_exp" | "gpu_sqrt" | "gpu_rsqrt" | "gpu_cos" | "gpu_sin" | "gpu_pow" | "gpu_tanh" => {
-                        let av: Vec<String> = args
-                            .iter()
-                            .map(|a| emit_expr_subst(&a.value, target, subst_idents, subst_buf_reads))
-                            .collect();
-                        let fn_out = match (fname.as_str(), target) {
-                            ("gpu_exp", _) => "exp",
-                            ("gpu_sqrt", _) => "sqrt",
-                            ("gpu_rsqrt", ShaderTarget::Msl) => "rsqrt",
-                            ("gpu_rsqrt", ShaderTarget::Wgsl) => "inverseSqrt",
-                            ("gpu_cos", _) => "cos",
-                            ("gpu_sin", _) => "sin",
-                            ("gpu_pow", _) => "pow",
-                            ("gpu_tanh", _) => "tanh",
-                            _ => "exp",
-                        };
-                        return format!("{}({})", fn_out, av.join(", "));
-                    }
-                    _ => {}
+            expr_has_stmts(cond)
+                || !then_block.stmts.is_empty()
+                || then_block.tail.as_deref().is_some_and(expr_has_stmts)
+                || match else_branch.as_deref() {
+                    None => true,
+                    Some(eb) => match &eb.kind {
+                        ExprKind::Block(b) => {
+                            !b.stmts.is_empty() || b.tail.as_deref().is_some_and(expr_has_stmts)
+                        }
+                        _ => expr_has_stmts(eb),
+                    },
                 }
-            }
-            let av: Vec<String> = args
-                .iter()
-                .map(|a| emit_expr_subst(&a.value, target, subst_idents, subst_buf_reads))
-                .collect();
-            format!("{}({})", emit_expr_subst(callee, target, subst_idents, subst_buf_reads), av.join(", "))
         }
-        ExprKind::Block(b) => b
-            .tail
-            .as_deref()
-            .map(|e| emit_expr_subst(e, target, subst_idents, subst_buf_reads))
-            .unwrap_or_else(|| "0".into()),
-        _ => "0".into(),
+        ExprKind::Match { .. } => true,
+        ExprKind::Binary { left, right, .. } => expr_has_stmts(left) || expr_has_stmts(right),
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Field { target: inner, .. } => expr_has_stmts(inner),
+        ExprKind::Index { target, index } => expr_has_stmts(target) || expr_has_stmts(index),
+        ExprKind::Call { callee, args } => {
+            expr_has_stmts(callee) || args.iter().any(|a| expr_has_stmts(&a.value))
+        }
+        _ => false,
     }
 }
 
-fn emit_block_subst(
-    blk: &Block,
+fn is_pure_literal_expr(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_))
+}
+
+fn is_gpu_barrier_call(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::Ident(s) if s == "gpu_barrier")
+    )
+}
+
+fn zero_init_for_msl_type(cty: &str) -> Option<&'static str> {
+    match cty {
+        "int" => Some("0"),
+        "uint" => Some("0u"),
+        "float" => Some("0.0f"),
+        "half" => Some("((half)(0.0f))"),
+        "bfloat" => Some("((bfloat)(0.0f))"),
+        "bool" => Some("false"),
+        _ => None,
+    }
+}
+
+fn collect_gpu_struct_field_types(
+    program: &Program,
     target: ShaderTarget,
-    indent: usize,
-    subst_idents: &BTreeMap<String, String>,
-    subst_buf_reads: &BTreeMap<String, String>,
-    out: &mut String,
-) {
-    let pad = " ".repeat(indent);
-    for stmt in &blk.stmts {
+) -> BTreeMap<(String, String), String> {
+    let mut fields = BTreeMap::new();
+    for item in &program.items {
+        if let Item::Record(r) = item {
+            if tenon_syntax::has_gpu_struct(&r.attrs) {
+                for f in &r.fields {
+                    fields.insert((r.name.clone(), f.name.clone()), map_type_name(&f.ty, target));
+                }
+            }
+        }
+    }
+    fields
+}
+
+/// Stateful shader statement/expression lowering context shared across MSL, WGSL, CUDA, GLSL,
+/// and AST-fused kernels. Preserves full lexical scoping, block/if/match statements, shadowing,
+/// short-circuit `&&`/`||`, and left-to-right evaluation order.
+struct ShaderEmitCtx<'a> {
+    target: ShaderTarget,
+    subst_idents: &'a BTreeMap<String, String>,
+    subst_buf_reads: &'a BTreeMap<String, String>,
+    struct_fields: &'a BTreeMap<(String, String), String>,
+    var_types: BTreeMap<String, String>,
+    rename_env: BTreeMap<String, String>,
+    visible_names: BTreeSet<String>,
+    next_tmp: usize,
+    next_shadow: usize,
+}
+
+impl<'a> ShaderEmitCtx<'a> {
+    fn new(
+        target: ShaderTarget,
+        subst_idents: &'a BTreeMap<String, String>,
+        subst_buf_reads: &'a BTreeMap<String, String>,
+        struct_fields: &'a BTreeMap<(String, String), String>,
+        params: &[ParamDecl],
+    ) -> Self {
+        let mut var_types = BTreeMap::new();
+        let mut visible_names = BTreeSet::new();
+        for p in params {
+            var_types.insert(p.name.clone(), map_type_name(&p.ty, target));
+            visible_names.insert(p.name.clone());
+        }
+        for k in subst_idents.keys() {
+            visible_names.insert(k.clone());
+        }
+        Self {
+            target,
+            subst_idents,
+            subst_buf_reads,
+            struct_fields,
+            var_types,
+            rename_env: BTreeMap::new(),
+            visible_names,
+            next_tmp: 0,
+            next_shadow: 0,
+        }
+    }
+
+    fn fresh_tmp(&mut self, prefix: &str) -> String {
+        let id = self.next_tmp;
+        self.next_tmp += 1;
+        format!("__tn_{}_{}", prefix, id)
+    }
+
+    fn bind_local(&mut self, name: &str, cty: String) -> String {
+        let emit_name = if self.visible_names.contains(name) {
+            self.next_shadow += 1;
+            let mut candidate = format!("{}__s{}", name, self.next_shadow);
+            while self.visible_names.contains(&candidate) {
+                self.next_shadow += 1;
+                candidate = format!("{}__s{}", name, self.next_shadow);
+            }
+            candidate
+        } else {
+            name.to_string()
+        };
+        self.visible_names.insert(name.to_string());
+        self.visible_names.insert(emit_name.clone());
+        self.rename_env.insert(name.to_string(), emit_name.clone());
+        self.var_types.insert(name.to_string(), cty);
+        emit_name
+    }
+
+    fn resolve_ident(&self, name: &str) -> String {
+        if let Some(renamed) = self.rename_env.get(name) {
+            renamed.clone()
+        } else if let Some(sub) = self.subst_idents.get(name) {
+            sub.clone()
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn emit_temp_decl(&self, indent: usize, cty: &str, tmp: &str, out: &mut String) {
+        let pad = " ".repeat(indent);
+        match self.target {
+            ShaderTarget::Msl => {
+                if let Some(z) = zero_init_for_msl_type(cty) {
+                    out.push_str(&format!("{}{} {} = {};\n", pad, cty, tmp, z));
+                } else {
+                    out.push_str(&format!("{}{} {};\n", pad, cty, tmp));
+                }
+            }
+            ShaderTarget::Wgsl => {
+                out.push_str(&format!("{}var {}: {};\n", pad, tmp, cty));
+            }
+        }
+    }
+
+    fn emit_snapshot_const(&mut self, indent: usize, prefix: &str, cty: &str, val: &str, out: &mut String) -> String {
+        let pad = " ".repeat(indent);
+        let tmp = self.fresh_tmp(prefix);
+        match self.target {
+            ShaderTarget::Msl => out.push_str(&format!("{}const {} {} = {};\n", pad, cty, tmp, val)),
+            ShaderTarget::Wgsl => out.push_str(&format!("{}let {} = {};\n", pad, tmp, val)),
+        }
+        tmp
+    }
+
+    fn emit_discard(&self, indent: usize, expr_s: &str, out: &mut String) {
+        let pad = " ".repeat(indent);
+        match self.target {
+            ShaderTarget::Msl => out.push_str(&format!("{}(void)({});\n", pad, expr_s)),
+            ShaderTarget::Wgsl => out.push_str(&format!("{}_ = {};\n", pad, expr_s)),
+        }
+    }
+
+    fn infer_expr_type_with_env(&self, expr: &Expr, env: &BTreeMap<String, String>) -> String {
+        match &expr.kind {
+            ExprKind::Float(_) => map_gpu_scalar("Float32", self.target).into(),
+            ExprKind::Int(_) => map_gpu_scalar("Int32", self.target).into(),
+            ExprKind::Cast { ty, .. } => map_type_name(ty, self.target),
+            ExprKind::Bool(_) => "bool".into(),
+            ExprKind::Ident(s) => env
+                .get(s)
+                .cloned()
+                .unwrap_or_else(|| map_gpu_scalar("Int32", self.target).into()),
+            ExprKind::Unary { op, expr: inner } => {
+                if *op == UnOp::Not {
+                    "bool".into()
+                } else {
+                    self.infer_expr_type_with_env(inner, env)
+                }
+            }
+            ExprKind::Binary { op, left, right } => {
+                if matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                ) {
+                    "bool".into()
+                } else {
+                    let lt = self.infer_expr_type_with_env(left, env);
+                    let rt = self.infer_expr_type_with_env(right, env);
+                    if lt == "float" || lt == "f32" || rt == "float" || rt == "f32" {
+                        map_gpu_scalar("Float32", self.target).into()
+                    } else if lt == "half" || lt == "f16" || rt == "half" || rt == "f16" {
+                        map_gpu_scalar("Float16", self.target).into()
+                    } else if lt == "uint" || lt == "u32" || rt == "uint" || rt == "u32" {
+                        map_gpu_scalar("UInt32", self.target).into()
+                    } else {
+                        lt
+                    }
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(f) = &callee.kind {
+                    if matches!(f.as_str(), "max" | "min" | "abs" | "clamp") {
+                        if let Some(first) = args.first() {
+                            return self.infer_expr_type_with_env(&first.value, env);
+                        }
+                    }
+                    if matches!(
+                        f.as_str(),
+                        "gpu_exp"
+                            | "gpu_sqrt"
+                            | "gpu_rsqrt"
+                            | "gpu_cos"
+                            | "gpu_sin"
+                            | "gpu_pow"
+                            | "gpu_tanh"
+                            | "sqrt"
+                    ) {
+                        return map_gpu_scalar("Float32", self.target).into();
+                    }
+                }
+                map_gpu_scalar("Int32", self.target).into()
+            }
+            ExprKind::Index { target, .. } => {
+                if let ExprKind::Ident(bname) = &target.kind {
+                    if let Some(elem_ty) = env.get(bname) {
+                        return elem_ty.clone();
+                    }
+                }
+                map_gpu_scalar("Float32", self.target).into()
+            }
+            ExprKind::Field { target, field } => {
+                let rec_ty = self.infer_expr_type_with_env(target, env);
+                if let Some(fty) = self.struct_fields.get(&(rec_ty, field.clone())) {
+                    return fty.clone();
+                }
+                map_gpu_scalar("UInt32", self.target).into()
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                let mut child = env.clone();
+                for s in &b.stmts {
+                    if let Stmt::Let { name, ty, value, .. } = s {
+                        let cty = ty
+                            .as_ref()
+                            .map(|t| map_type_name(t, self.target))
+                            .unwrap_or_else(|| self.infer_expr_type_with_env(value, &child));
+                        child.insert(name.clone(), cty);
+                    }
+                }
+                if let Some(tail) = &b.tail {
+                    self.infer_expr_type_with_env(tail, &child)
+                } else {
+                    map_gpu_scalar("Int32", self.target).into()
+                }
+            }
+            ExprKind::If { then_block, else_branch, .. } => {
+                if let Some(tail) = &then_block.tail {
+                    let mut child = env.clone();
+                    for s in &then_block.stmts {
+                        if let Stmt::Let { name, ty, value, .. } = s {
+                            let cty = ty
+                                .as_ref()
+                                .map(|t| map_type_name(t, self.target))
+                                .unwrap_or_else(|| self.infer_expr_type_with_env(value, &child));
+                            child.insert(name.clone(), cty);
+                        }
+                    }
+                    self.infer_expr_type_with_env(tail, &child)
+                } else if let Some(eb) = else_branch {
+                    self.infer_expr_type_with_env(eb, env)
+                } else {
+                    map_gpu_scalar("Int32", self.target).into()
+                }
+            }
+            ExprKind::Match { arms, .. } => {
+                if let Some(arm) = arms.first() {
+                    self.infer_expr_type_with_env(&arm.body, env)
+                } else {
+                    map_gpu_scalar("Int32", self.target).into()
+                }
+            }
+            _ => map_gpu_scalar("Int32", self.target).into(),
+        }
+    }
+
+    fn infer_expr_type(&self, expr: &Expr) -> String {
+        self.infer_expr_type_with_env(expr, &self.var_types)
+    }
+
+    fn emit_pattern_cond(&self, pat: &Pattern, scrut: &str) -> Option<String> {
+        match pat {
+            Pattern::Wildcard(_) | Pattern::Ident(_, _) => None,
+            Pattern::Int(n, _) => Some(format!("({} == {})", scrut, n)),
+            Pattern::Bool(b, _) => {
+                Some(format!("({} == {})", scrut, if *b { "true" } else { "false" }))
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_expr(
+        &mut self,
+        expr: &Expr,
+        indent: usize,
+        expected_cty: Option<&str>,
+        out: &mut String,
+    ) -> String {
+        let pad = " ".repeat(indent);
+        match &expr.kind {
+            ExprKind::Int(n) => format!("{}", n),
+            ExprKind::Float(f) => {
+                let s = format!("{}", f);
+                let with_dot = if s.contains('.') || s.contains('e') {
+                    s
+                } else {
+                    format!("{}.0", s)
+                };
+                match self.target {
+                    ShaderTarget::Msl => format!("{}f", with_dot),
+                    ShaderTarget::Wgsl => with_dot,
+                }
+            }
+            ExprKind::Bool(b) => {
+                if *b {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            ExprKind::Ident(s) => self.resolve_ident(s),
+            ExprKind::Field { target: t, field } => {
+                let ts = self.emit_expr(t, indent, None, out);
+                format!("{}.{}", ts, field)
+            }
+            ExprKind::Index { target: t, index } => {
+                if let ExprKind::Ident(bname) = &t.kind {
+                    if !self.rename_env.contains_key(bname) {
+                        if let Some(rep) = self.subst_buf_reads.get(bname) {
+                            // Still evaluate index side effects if index has statements!
+                            if expr_has_stmts(index) {
+                                let is = self.emit_expr(index, indent, None, out);
+                                self.emit_discard(indent, &is, out);
+                            }
+                            return rep.clone();
+                        }
+                    }
+                }
+                let ts = self.emit_expr(t, indent, None, out);
+                let is = self.emit_expr(index, indent, None, out);
+                format!("{}[{}]", ts, is)
+            }
+            ExprKind::Cast { expr: inner, ty } => {
+                let ct = map_type_name(ty, self.target);
+                let ins = self.emit_expr(inner, indent, None, out);
+                match self.target {
+                    ShaderTarget::Msl => format!("(({})({}))", ct, ins),
+                    ShaderTarget::Wgsl => format!("{}({})", ct, ins),
+                }
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                let sym = match op {
+                    UnOp::Neg => "-",
+                    UnOp::Not => "!",
+                    UnOp::BitNot => "~",
+                };
+                let ins = self.emit_expr(inner, indent, expected_cty, out);
+                format!("({}{})", sym, ins)
+            }
+            ExprKind::Binary { op, left, right } => {
+                if matches!(op, BinOp::And | BinOp::Or) && expr_has_stmts(right) {
+                    let ls = self.emit_expr(left, indent, Some("bool"), out);
+                    let tmp = self.fresh_tmp("sc");
+                    let init_val = if *op == BinOp::And { "false" } else { "true" };
+                    match self.target {
+                        ShaderTarget::Msl => {
+                            out.push_str(&format!("{}bool {} = {};\n", pad, tmp, init_val));
+                        }
+                        ShaderTarget::Wgsl => {
+                            out.push_str(&format!("{}var {}: bool = {};\n", pad, tmp, init_val));
+                        }
+                    }
+                    let cond_s = if *op == BinOp::And {
+                        ls
+                    } else {
+                        format!("!({})", ls)
+                    };
+                    out.push_str(&format!("{}if ({}) {{\n", pad, cond_s));
+                    let rs = self.emit_expr(right, indent + 4, Some("bool"), out);
+                    out.push_str(&format!("{}    {} = {};\n", pad, tmp, rs));
+                    out.push_str(&format!("{}}}\n", pad));
+                    return tmp;
+                }
+                let mut ls = self.emit_expr(left, indent, None, out);
+                if expr_has_stmts(right) && !is_pure_literal_expr(left) {
+                    let lty = self.infer_expr_type(left);
+                    ls = self.emit_snapshot_const(indent, "lhs", &lty, &ls, out);
+                }
+                let rs = self.emit_expr(right, indent, None, out);
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div => "/",
+                    BinOp::Mod => "%",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::And => "&&",
+                    BinOp::Or => "||",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    _ => "+",
+                };
+                format!("({} {} {})", ls, sym, rs)
+            }
+            ExprKind::If { cond, then_block, else_branch } => {
+                if !expr_has_stmts(expr) {
+                    let c = self.emit_expr(cond, indent, Some("bool"), out);
+                    let t = then_block
+                        .tail
+                        .as_deref()
+                        .map(|e| self.emit_expr(e, indent, expected_cty, out))
+                        .unwrap_or_else(|| "0".into());
+                    let e = else_branch
+                        .as_deref()
+                        .map(|eb| match &eb.kind {
+                            ExprKind::Block(b) => b
+                                .tail
+                                .as_deref()
+                                .map(|x| self.emit_expr(x, indent, expected_cty, out))
+                                .unwrap_or_else(|| "0".into()),
+                            _ => self.emit_expr(eb, indent, expected_cty, out),
+                        })
+                        .unwrap_or_else(|| "0".into());
+                    return match self.target {
+                        ShaderTarget::Msl => format!("(({}) ? ({}) : ({}))", c, t, e),
+                        ShaderTarget::Wgsl => format!("select({}, {}, {})", e, t, c),
+                    };
+                }
+                let c = self.emit_expr(cond, indent, Some("bool"), out);
+                let cty = expected_cty
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.infer_expr_type(expr));
+                let tmp = self.fresh_tmp("if");
+                self.emit_temp_decl(indent, &cty, &tmp, out);
+                out.push_str(&format!("{}if ({}) {{\n", pad, c));
+                self.emit_block_value_into(then_block, indent + 4, &cty, &tmp, out);
+                if let Some(eb) = else_branch {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                    self.emit_expr_value_into(eb, indent + 4, &cty, &tmp, out);
+                }
+                out.push_str(&format!("{}}}\n", pad));
+                tmp
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let cty = expected_cty
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.infer_expr_type(expr));
+                let tmp = self.fresh_tmp("mres");
+                self.emit_temp_decl(indent, &cty, &tmp, out);
+                self.emit_match_body(scrutinee, arms, indent, Some((&cty, &tmp)), out);
+                tmp
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                if b.stmts.is_empty() {
+                    if let Some(tail) = &b.tail {
+                        return self.emit_expr(tail, indent, expected_cty, out);
+                    }
+                    return "0".into();
+                }
+                if b.tail.is_none() {
+                    out.push_str(&format!("{}{{\n", pad));
+                    self.emit_block_scoped(b, indent + 4, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                    return "0".into();
+                }
+                let cty = expected_cty
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.infer_expr_type(expr));
+                let tmp = self.fresh_tmp("blk");
+                self.emit_temp_decl(indent, &cty, &tmp, out);
+                out.push_str(&format!("{}{{\n", pad));
+                self.emit_block_value_into(b, indent + 4, &cty, &tmp, out);
+                out.push_str(&format!("{}}}\n", pad));
+                tmp
+            }
+            ExprKind::Call { callee, args } => {
+                let mut has_later_stmts = vec![false; args.len()];
+                let mut seen_stmt = false;
+                for i in (0..args.len()).rev() {
+                    has_later_stmts[i] = seen_stmt;
+                    if expr_has_stmts(&args[i].value) {
+                        seen_stmt = true;
+                    }
+                }
+                let eval_args = |ctx: &mut Self, out: &mut String| -> Vec<String> {
+                    let mut av = Vec::with_capacity(args.len());
+                    for (i, a) in args.iter().enumerate() {
+                        let mut s = ctx.emit_expr(&a.value, indent, None, out);
+                        if has_later_stmts[i] && !is_pure_literal_expr(&a.value) {
+                            let aty = ctx.infer_expr_type(&a.value);
+                            s = ctx.emit_snapshot_const(indent, "arg", &aty, &s, out);
+                        }
+                        av.push(s);
+                    }
+                    av
+                };
+                if let ExprKind::Ident(fname) = &callee.kind {
+                    let cast_i = if self.target == ShaderTarget::Msl {
+                        "(int)("
+                    } else {
+                        "i32("
+                    };
+                    match fname.as_str() {
+                        "gpu_global_id_x" => return format!("{}gid.x)", cast_i),
+                        "gpu_global_id_y" => return format!("{}gid.y)", cast_i),
+                        "gpu_global_id_z" => return format!("{}gid.z)", cast_i),
+                        "gpu_local_id_x" => return format!("{}lid.x)", cast_i),
+                        "gpu_local_id_y" => return format!("{}lid.y)", cast_i),
+                        "gpu_local_id_z" => return format!("{}lid.z)", cast_i),
+                        "gpu_group_id_x" => {
+                            return format!(
+                                "{}{}.x)",
+                                cast_i,
+                                if self.target == ShaderTarget::Msl { "tgid" } else { "wgid" }
+                            );
+                        }
+                        "gpu_group_id_y" => {
+                            return format!(
+                                "{}{}.y)",
+                                cast_i,
+                                if self.target == ShaderTarget::Msl { "tgid" } else { "wgid" }
+                            );
+                        }
+                        "gpu_group_id_z" => {
+                            return format!(
+                                "{}{}.z)",
+                                cast_i,
+                                if self.target == ShaderTarget::Msl { "tgid" } else { "wgid" }
+                            );
+                        }
+                        "gpu_barrier" => {
+                            return match self.target {
+                                ShaderTarget::Msl => {
+                                    "threadgroup_barrier(mem_flags::mem_threadgroup)".into()
+                                }
+                                ShaderTarget::Wgsl => "workgroupBarrier()".into(),
+                            };
+                        }
+                        "max" | "min" | "abs" | "sqrt" | "clamp" => {
+                            let av = eval_args(self, out);
+                            return format!("{}({})", fname, av.join(", "));
+                        }
+                        "gpu_exp" | "gpu_sqrt" | "gpu_rsqrt" | "gpu_cos" | "gpu_sin"
+                        | "gpu_pow" | "gpu_tanh" => {
+                            let av = eval_args(self, out);
+                            let fn_out = match (fname.as_str(), self.target) {
+                                ("gpu_exp", _) => "exp",
+                                ("gpu_sqrt", _) => "sqrt",
+                                ("gpu_rsqrt", ShaderTarget::Msl) => "rsqrt",
+                                ("gpu_rsqrt", ShaderTarget::Wgsl) => "inverseSqrt",
+                                ("gpu_cos", _) => "cos",
+                                ("gpu_sin", _) => "sin",
+                                ("gpu_pow", _) => "pow",
+                                ("gpu_tanh", _) => "tanh",
+                                _ => "exp",
+                            };
+                            return format!("{}({})", fn_out, av.join(", "));
+                        }
+                        _ => {}
+                    }
+                }
+                let callee_s = self.emit_expr(callee, indent, None, out);
+                let av = eval_args(self, out);
+                format!("{}({})", callee_s, av.join(", "))
+            }
+            _ => "0".into(),
+        }
+    }
+
+    fn emit_block_value_into(
+        &mut self,
+        blk: &Block,
+        indent: usize,
+        cty: &str,
+        dst: &str,
+        out: &mut String,
+    ) {
+        let saved_types = self.var_types.clone();
+        let saved_rename = self.rename_env.clone();
+        let saved_visible = self.visible_names.clone();
+        for stmt in &blk.stmts {
+            self.emit_stmt(stmt, indent, out);
+        }
+        if let Some(tail) = &blk.tail {
+            if is_gpu_barrier_call(tail) {
+                self.emit_expr_stmt(tail, indent, out);
+            } else {
+                let tv = self.emit_expr(tail, indent, Some(cty), out);
+                let pad = " ".repeat(indent);
+                out.push_str(&format!("{}{} = {};\n", pad, dst, tv));
+            }
+        }
+        self.var_types = saved_types;
+        self.rename_env = saved_rename;
+        self.visible_names = saved_visible;
+    }
+
+    fn emit_expr_value_into(
+        &mut self,
+        expr: &Expr,
+        indent: usize,
+        cty: &str,
+        dst: &str,
+        out: &mut String,
+    ) {
+        match &expr.kind {
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                self.emit_block_value_into(b, indent, cty, dst, out);
+            }
+            ExprKind::If { cond, then_block, else_branch } if expr_has_stmts(expr) => {
+                let pad = " ".repeat(indent);
+                let c = self.emit_expr(cond, indent, Some("bool"), out);
+                out.push_str(&format!("{}if ({}) {{\n", pad, c));
+                self.emit_block_value_into(then_block, indent + 4, cty, dst, out);
+                if let Some(eb) = else_branch {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                    self.emit_expr_value_into(eb, indent + 4, cty, dst, out);
+                }
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            _ => {
+                let ev = self.emit_expr(expr, indent, Some(cty), out);
+                let pad = " ".repeat(indent);
+                out.push_str(&format!("{}{} = {};\n", pad, dst, ev));
+            }
+        }
+    }
+
+    fn emit_match_body(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[MatchArm],
+        indent: usize,
+        result_dst: Option<(&str, &str)>,
+        out: &mut String,
+    ) {
+        if arms.is_empty() {
+            return;
+        }
+        let pad = " ".repeat(indent);
+        let scrut_val = self.emit_expr(scrutinee, indent, None, out);
+        let scrut_ty = self.infer_expr_type(scrutinee);
+        let stmp = self.emit_snapshot_const(indent, "match", &scrut_ty, &scrut_val, out);
+        let any_guard = arms.iter().any(|a| a.guard.is_some());
+
+        if any_guard {
+            let matched = self.fresh_tmp("matched");
+            match self.target {
+                ShaderTarget::Msl => out.push_str(&format!("{}bool {} = false;\n", pad, matched)),
+                ShaderTarget::Wgsl => {
+                    out.push_str(&format!("{}var {}: bool = false;\n", pad, matched))
+                }
+            }
+            for arm in arms {
+                let pat_conds: Vec<String> = arm
+                    .patterns
+                    .iter()
+                    .filter_map(|p| self.emit_pattern_cond(p, &stmp))
+                    .collect();
+                let is_catchall = arm
+                    .patterns
+                    .iter()
+                    .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
+                let cond_s = if is_catchall || pat_conds.is_empty() {
+                    format!("!({})", matched)
+                } else {
+                    format!("(!({}) && ({}))", matched, pat_conds.join(" || "))
+                };
+                out.push_str(&format!("{}if ({}) {{\n", pad, cond_s));
+                let saved_types = self.var_types.clone();
+                let saved_rename = self.rename_env.clone();
+                let saved_visible = self.visible_names.clone();
+                if let [Pattern::Ident(bname, _)] = arm.patterns.as_slice() {
+                    let emit_b = self.bind_local(bname, scrut_ty.clone());
+                    let inner_pad = " ".repeat(indent + 4);
+                    match self.target {
+                        ShaderTarget::Msl => {
+                            out.push_str(&format!(
+                                "{}const {} {} = {};\n",
+                                inner_pad, scrut_ty, emit_b, stmp
+                            ));
+                        }
+                        ShaderTarget::Wgsl => {
+                            out.push_str(&format!("{}let {} = {};\n", inner_pad, emit_b, stmp));
+                        }
+                    }
+                }
+                if let Some(g) = &arm.guard {
+                    let gs = self.emit_expr(g, indent + 4, Some("bool"), out);
+                    let inner_pad = " ".repeat(indent + 4);
+                    out.push_str(&format!("{}if ({}) {{\n", inner_pad, gs));
+                    out.push_str(&format!("{}    {} = true;\n", inner_pad, matched));
+                    if let Some((cty, dst)) = result_dst {
+                        self.emit_expr_value_into(&arm.body, indent + 8, cty, dst, out);
+                    } else {
+                        self.emit_expr_stmt(&arm.body, indent + 8, out);
+                    }
+                    out.push_str(&format!("{}}}\n", inner_pad));
+                } else {
+                    out.push_str(&format!("{}    {} = true;\n", pad, matched));
+                    if let Some((cty, dst)) = result_dst {
+                        self.emit_expr_value_into(&arm.body, indent + 4, cty, dst, out);
+                    } else {
+                        self.emit_expr_stmt(&arm.body, indent + 4, out);
+                    }
+                }
+                self.var_types = saved_types;
+                self.rename_env = saved_rename;
+                self.visible_names = saved_visible;
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            return;
+        }
+
+        let mut emitted_any = false;
+        for arm in arms {
+            let is_catchall = arm
+                .patterns
+                .iter()
+                .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)));
+            let pat_conds: Vec<String> = arm
+                .patterns
+                .iter()
+                .filter_map(|p| self.emit_pattern_cond(p, &stmp))
+                .collect();
+            if is_catchall || pat_conds.is_empty() {
+                if emitted_any {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                } else {
+                    out.push_str(&format!("{}{{\n", pad));
+                }
+            } else {
+                let cond_s = pat_conds.join(" || ");
+                if emitted_any {
+                    out.push_str(&format!("{}}} else if ({}) {{\n", pad, cond_s));
+                } else {
+                    out.push_str(&format!("{}if ({}) {{\n", pad, cond_s));
+                }
+            }
+            emitted_any = true;
+            let saved_types = self.var_types.clone();
+            let saved_rename = self.rename_env.clone();
+            let saved_visible = self.visible_names.clone();
+            if let [Pattern::Ident(bname, _)] = arm.patterns.as_slice() {
+                let emit_b = self.bind_local(bname, scrut_ty.clone());
+                let inner_pad = " ".repeat(indent + 4);
+                match self.target {
+                    ShaderTarget::Msl => {
+                        out.push_str(&format!(
+                            "{}const {} {} = {};\n",
+                            inner_pad, scrut_ty, emit_b, stmp
+                        ));
+                    }
+                    ShaderTarget::Wgsl => {
+                        out.push_str(&format!("{}let {} = {};\n", inner_pad, emit_b, stmp));
+                    }
+                }
+            }
+            if let Some((cty, dst)) = result_dst {
+                self.emit_expr_value_into(&arm.body, indent + 4, cty, dst, out);
+            } else {
+                self.emit_expr_stmt(&arm.body, indent + 4, out);
+            }
+            self.var_types = saved_types;
+            self.rename_env = saved_rename;
+            self.visible_names = saved_visible;
+            if is_catchall || pat_conds.is_empty() {
+                break;
+            }
+        }
+        if emitted_any {
+            out.push_str(&format!("{}}}\n", pad));
+        }
+    }
+
+    fn emit_if_stmt(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_branch: Option<&Expr>,
+        indent: usize,
+        out: &mut String,
+    ) {
+        let pad = " ".repeat(indent);
+        let c = self.emit_expr(cond, indent, Some("bool"), out);
+        out.push_str(&format!("{}if ({}) {{\n", pad, c));
+        self.emit_block_scoped(then_block, indent + 4, out);
+        self.emit_else_tail(else_branch, indent, out);
+    }
+
+    fn emit_else_tail(&mut self, else_branch: Option<&Expr>, indent: usize, out: &mut String) {
+        let pad = " ".repeat(indent);
+        if let Some(eb) = else_branch {
+            match &eb.kind {
+                ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                    self.emit_block_scoped(b, indent + 4, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                }
+                ExprKind::If {
+                    cond: ec,
+                    then_block: et,
+                    else_branch: ee,
+                } if !expr_has_stmts(ec) => {
+                    let c = self.emit_expr(ec, indent, Some("bool"), out);
+                    out.push_str(&format!("{}}} else if ({}) {{\n", pad, c));
+                    self.emit_block_scoped(et, indent + 4, out);
+                    self.emit_else_tail(ee.as_deref(), indent, out);
+                }
+                _ => {
+                    out.push_str(&format!("{}}} else {{\n", pad));
+                    self.emit_expr_stmt(eb, indent + 4, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                }
+            }
+        } else {
+            out.push_str(&format!("{}}}\n", pad));
+        }
+    }
+
+    fn emit_expr_stmt(&mut self, expr: &Expr, indent: usize, out: &mut String) {
+        let pad = " ".repeat(indent);
+        match &expr.kind {
+            ExprKind::If { cond, then_block, else_branch } => {
+                self.emit_if_stmt(cond, then_block, else_branch.as_deref(), indent, out);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.emit_match_body(scrutinee, arms, indent, None, out);
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                out.push_str(&format!("{}{{\n", pad));
+                self.emit_block_scoped(b, indent + 4, out);
+                out.push_str(&format!("{}}}\n", pad));
+            }
+            _ if is_gpu_barrier_call(expr) => match self.target {
+                ShaderTarget::Msl => {
+                    out.push_str(&format!("{}threadgroup_barrier(mem_flags::mem_threadgroup);\n", pad));
+                }
+                ShaderTarget::Wgsl => {
+                    out.push_str(&format!("{}workgroupBarrier();\n", pad));
+                }
+            },
+            _ => {
+                let s = self.emit_expr(expr, indent, None, out);
+                let is_value_builtin = matches!(
+                    &expr.kind,
+                    ExprKind::Call { callee, .. } if matches!(
+                        &callee.kind,
+                        ExprKind::Ident(f) if matches!(
+                            f.as_str(),
+                            "gpu_global_id_x"
+                                | "gpu_global_id_y"
+                                | "gpu_global_id_z"
+                                | "gpu_local_id_x"
+                                | "gpu_local_id_y"
+                                | "gpu_local_id_z"
+                                | "gpu_group_id_x"
+                                | "gpu_group_id_y"
+                                | "gpu_group_id_z"
+                                | "gpu_exp"
+                                | "gpu_sqrt"
+                                | "gpu_rsqrt"
+                                | "gpu_cos"
+                                | "gpu_sin"
+                                | "gpu_pow"
+                                | "gpu_tanh"
+                                | "max"
+                                | "min"
+                                | "abs"
+                                | "sqrt"
+                                | "clamp"
+                        )
+                    )
+                );
+                if matches!(&expr.kind, ExprKind::Call { .. }) && !is_value_builtin {
+                    out.push_str(&format!("{}{};\n", pad, s));
+                } else {
+                    self.emit_discard(indent, &s, out);
+                }
+            }
+        }
+    }
+
+    fn emit_stmt(&mut self, stmt: &Stmt, indent: usize, out: &mut String) {
+        let pad = " ".repeat(indent);
         match stmt {
             Stmt::Let { name, ty, value, is_mut, .. } => {
                 // `let tile = gpu_shared_f32(N)` / `gpu_shared_f16(N)` -> MSL `threadgroup float/half tile[N];`
@@ -322,8 +1164,14 @@ fn emit_block_subst(
                     if let ExprKind::Ident(s) = &callee.kind {
                         if (s == "gpu_shared_f32" || s == "gpu_shared_f16") && args.len() == 1 {
                             if let ExprKind::Int(sz) = &args[0].value.kind {
-                                if target == ShaderTarget::Msl {
-                                    let elem_t = if s == "gpu_shared_f16" { "half" } else { "float" };
+                                let elem_t = if s == "gpu_shared_f16" {
+                                    map_gpu_scalar("Float16", self.target)
+                                } else {
+                                    map_gpu_scalar("Float32", self.target)
+                                };
+                                self.var_types.insert(name.clone(), elem_t.to_string());
+                                self.visible_names.insert(name.clone());
+                                if self.target == ShaderTarget::Msl {
                                     out.push_str(&format!(
                                         "{}threadgroup {} {}[{}];\n",
                                         pad,
@@ -332,34 +1180,50 @@ fn emit_block_subst(
                                         (*sz).max(1)
                                     ));
                                 }
-                                continue;
+                                return;
                             }
                         }
                     }
                     if matches!(&callee.kind, ExprKind::Ident(s) if s == "gpu_barrier") {
-                        match target {
-                            ShaderTarget::Msl => out.push_str(&format!("{}threadgroup_barrier(mem_flags::mem_threadgroup);\n", pad)),
-                            ShaderTarget::Wgsl => out.push_str(&format!("{}workgroupBarrier();\n", pad)),
+                        match self.target {
+                            ShaderTarget::Msl => out.push_str(&format!(
+                                "{}threadgroup_barrier(mem_flags::mem_threadgroup);\n",
+                                pad
+                            )),
+                            ShaderTarget::Wgsl => {
+                                out.push_str(&format!("{}workgroupBarrier();\n", pad));
+                            }
                         }
-                        continue;
+                        return;
                     }
                 }
-                let rhs = emit_expr_subst(value, target, subst_idents, subst_buf_reads);
-                match target {
+                if name == "_" {
+                    self.emit_expr_stmt(value, indent, out);
+                    return;
+                }
+                let declared_cty = ty.as_ref().map(|t| map_type_name(t, self.target));
+                let rhs = self.emit_expr(value, indent, declared_cty.as_deref(), out);
+                let inferred_cty = declared_cty
+                    .clone()
+                    .unwrap_or_else(|| self.infer_expr_type(value));
+                let emit_name = self.bind_local(name, inferred_cty.clone());
+                match self.target {
                     ShaderTarget::Msl => {
-                        let cty = ty
-                            .as_ref()
-                            .map(|t| map_type_name(t, target))
-                            .unwrap_or_else(|| infer_shader_expr_type(value, target));
                         let qual = if *is_mut { "" } else { "const " };
-                        out.push_str(&format!("{}{}{} {} = {};\n", pad, qual, cty, name, rhs));
+                        out.push_str(&format!(
+                            "{}{}{} {} = {};\n",
+                            pad, qual, inferred_cty, emit_name, rhs
+                        ));
                     }
                     ShaderTarget::Wgsl => {
                         let kw = if *is_mut { "var" } else { "let" };
-                        if let Some(t) = ty {
-                            out.push_str(&format!("{}{} {}: {} = {};\n", pad, kw, name, map_type_name(t, target), rhs));
+                        if let Some(ct) = declared_cty {
+                            out.push_str(&format!(
+                                "{}{} {}: {} = {};\n",
+                                pad, kw, emit_name, ct, rhs
+                            ));
                         } else {
-                            out.push_str(&format!("{}{} {} = {};\n", pad, kw, name, rhs));
+                            out.push_str(&format!("{}{} {} = {};\n", pad, kw, emit_name, rhs));
                         }
                     }
                 }
@@ -377,59 +1241,77 @@ fn emit_block_subst(
                     AssignOp::ShlSet => "<<=",
                     AssignOp::ShrSet => ">>=",
                 };
-                out.push_str(&format!(
-                    "{}{} {} {};\n",
-                    pad,
-                    emit_expr_subst(lhs, target, subst_idents, subst_buf_reads),
-                    op_s,
-                    emit_expr_subst(value, target, subst_idents, subst_buf_reads)
-                ));
+                if let ExprKind::Index { target: arr, index } = &lhs.kind {
+                    let arr_s = self.emit_expr(arr, indent, None, out);
+                    let mut idx_s = self.emit_expr(index, indent, None, out);
+                    if expr_has_stmts(value) && !is_pure_literal_expr(index) {
+                        let ity = self.infer_expr_type(index);
+                        idx_s = self.emit_snapshot_const(indent, "idx", &ity, &idx_s, out);
+                    }
+                    let elem_ty = self.infer_expr_type(lhs);
+                    let val_s = self.emit_expr(value, indent, Some(&elem_ty), out);
+                    out.push_str(&format!("{}{}[{}] {} {};\n", pad, arr_s, idx_s, op_s, val_s));
+                } else {
+                    let lhs_ty = self.infer_expr_type(lhs);
+                    let lhs_s = self.emit_expr(lhs, indent, None, out);
+                    let val_s = self.emit_expr(value, indent, Some(&lhs_ty), out);
+                    out.push_str(&format!("{}{} {} {};\n", pad, lhs_s, op_s, val_s));
+                }
             }
             Stmt::While { cond, body, .. } => {
-                out.push_str(&format!(
-                    "{}while ({}) {{\n",
-                    pad,
-                    emit_expr_subst(cond, target, subst_idents, subst_buf_reads)
-                ));
-                emit_block_subst(body, target, indent + 4, subst_idents, subst_buf_reads, out);
-                out.push_str(&format!("{}}}\n", pad));
+                if !expr_has_stmts(cond) {
+                    let c = self.emit_expr(cond, indent, Some("bool"), out);
+                    out.push_str(&format!("{}while ({}) {{\n", pad, c));
+                    self.emit_block_scoped(body, indent + 4, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                } else {
+                    out.push_str(&format!("{}while (true) {{\n", pad));
+                    let c = self.emit_expr(cond, indent + 4, Some("bool"), out);
+                    out.push_str(&format!("{}    if (!({})) {{\n{}        break;\n{}    }}\n", pad, c, pad, pad));
+                    self.emit_block_scoped(body, indent + 4, out);
+                    out.push_str(&format!("{}}}\n", pad));
+                }
             }
-            Stmt::Expr { expr, .. } => {
-                if let ExprKind::If { cond, then_block, else_branch } = &expr.kind {
-                    out.push_str(&format!(
-                        "{}if ({}) {{\n",
-                        pad,
-                        emit_expr_subst(cond, target, subst_idents, subst_buf_reads)
-                    ));
-                    emit_block_subst(then_block, target, indent + 4, subst_idents, subst_buf_reads, out);
-                    if let Some(eb) = else_branch {
-                        out.push_str(&format!("{}}} else {{\n", pad));
-                        if let ExprKind::Block(b) = &eb.kind {
-                            emit_block_subst(b, target, indent + 4, subst_idents, subst_buf_reads, out);
-                        } else {
+            Stmt::For { binding, iter, body, .. } => {
+                if let (ForBinding::Ident(vname), ExprKind::Range { start, end }) =
+                    (binding, &iter.kind)
+                {
+                    let int_ty = map_gpu_scalar("Int32", self.target).to_string();
+                    let s_val = self.emit_expr(start, indent, Some(&int_ty), out);
+                    let e_val = self.emit_expr(end, indent, Some(&int_ty), out);
+                    let end_tmp = self.emit_snapshot_const(indent, "end", &int_ty, &e_val, out);
+                    let saved_types = self.var_types.clone();
+                    let saved_rename = self.rename_env.clone();
+                    let saved_visible = self.visible_names.clone();
+                    let emit_v = self.bind_local(vname, int_ty.clone());
+                    match self.target {
+                        ShaderTarget::Msl => {
                             out.push_str(&format!(
-                                "{}    {};\n",
-                                pad,
-                                emit_expr_subst(eb, target, subst_idents, subst_buf_reads)
+                                "{}for ({} {} = {}; {} < {}; {} += 1) {{\n",
+                                pad, int_ty, emit_v, s_val, emit_v, end_tmp, emit_v
+                            ));
+                        }
+                        ShaderTarget::Wgsl => {
+                            out.push_str(&format!(
+                                "{}for (var {}: {} = {}; {} < {}; {} += 1) {{\n",
+                                pad, emit_v, int_ty, s_val, emit_v, end_tmp, emit_v
                             ));
                         }
                     }
+                    self.emit_block_scoped(body, indent + 4, out);
                     out.push_str(&format!("{}}}\n", pad));
-                } else {
-                    out.push_str(&format!(
-                        "{}{};\n",
-                        pad,
-                        emit_expr_subst(expr, target, subst_idents, subst_buf_reads)
-                    ));
+                    self.var_types = saved_types;
+                    self.rename_env = saved_rename;
+                    self.visible_names = saved_visible;
                 }
+            }
+            Stmt::Expr { expr, .. } => {
+                self.emit_expr_stmt(expr, indent, out);
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    out.push_str(&format!(
-                        "{}return {};\n",
-                        pad,
-                        emit_expr_subst(v, target, subst_idents, subst_buf_reads)
-                    ));
+                    let vs = self.emit_expr(v, indent, None, out);
+                    out.push_str(&format!("{}return {};\n", pad, vs));
                 } else {
                     out.push_str(&format!("{}return;\n", pad));
                 }
@@ -439,68 +1321,29 @@ fn emit_block_subst(
             _ => {}
         }
     }
-    if let Some(tail) = &blk.tail {
-        if let ExprKind::If { cond, then_block, else_branch } = &tail.kind {
-            out.push_str(&format!(
-                "{}if ({}) {{\n",
-                pad,
-                emit_expr_subst(cond, target, subst_idents, subst_buf_reads)
-            ));
-            emit_block_subst(then_block, target, indent + 4, subst_idents, subst_buf_reads, out);
-            if let Some(eb) = else_branch {
-                out.push_str(&format!("{}}} else {{\n", pad));
-                if let ExprKind::Block(b) = &eb.kind {
-                    emit_block_subst(b, target, indent + 4, subst_idents, subst_buf_reads, out);
-                } else {
-                    out.push_str(&format!(
-                        "{}    {};\n",
-                        pad,
-                        emit_expr_subst(eb, target, subst_idents, subst_buf_reads)
-                    ));
-                }
-            }
-            out.push_str(&format!("{}}}\n", pad));
-        } else if let ExprKind::Block(b) = &tail.kind {
-            emit_block_subst(b, target, indent, subst_idents, subst_buf_reads, out);
-        }
-    }
-}
 
-fn infer_shader_expr_type(expr: &Expr, target: ShaderTarget) -> String {
-    match &expr.kind {
-        ExprKind::Float(_) => map_gpu_scalar("Float32", target).into(),
-        ExprKind::Cast { ty, .. } => map_type_name(ty, target),
-        ExprKind::Bool(_) => "bool".into(),
-        ExprKind::Binary { op, left, right } => {
-            if matches!(
-                op,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or
-            ) {
-                "bool".into()
-            } else {
-                let lt = infer_shader_expr_type(left, target);
-                let rt = infer_shader_expr_type(right, target);
-                if lt == "float" || lt == "f32" || rt == "float" || rt == "f32" {
-                    map_gpu_scalar("Float32", target).into()
-                } else {
-                    lt
-                }
-            }
+    fn emit_block_scoped(&mut self, blk: &Block, indent: usize, out: &mut String) {
+        let saved_types = self.var_types.clone();
+        let saved_rename = self.rename_env.clone();
+        let saved_visible = self.visible_names.clone();
+        for stmt in &blk.stmts {
+            self.emit_stmt(stmt, indent, out);
         }
-        ExprKind::Call { callee, .. } => {
-            if let ExprKind::Ident(f) = &callee.kind {
-                if matches!(
-                    f.as_str(),
-                    "gpu_exp" | "gpu_sqrt" | "gpu_rsqrt" | "gpu_cos" | "gpu_sin" | "gpu_pow" | "gpu_tanh" | "sqrt" | "abs" | "max" | "min" | "clamp"
-                ) {
-                    return map_gpu_scalar("Float32", target).into();
-                }
-            }
-            map_gpu_scalar("Int32", target).into()
+        if let Some(tail) = &blk.tail {
+            self.emit_expr_stmt(tail, indent, out);
         }
-        ExprKind::Index { .. } => map_gpu_scalar("Float32", target).into(),
-        ExprKind::Field { .. } => map_gpu_scalar("UInt32", target).into(),
-        _ => map_gpu_scalar("Int32", target).into(),
+        self.var_types = saved_types;
+        self.rename_env = saved_rename;
+        self.visible_names = saved_visible;
+    }
+
+    fn emit_block_inline(&mut self, blk: &Block, indent: usize, out: &mut String) {
+        for stmt in &blk.stmts {
+            self.emit_stmt(stmt, indent, out);
+        }
+        if let Some(tail) = &blk.tail {
+            self.emit_expr_stmt(tail, indent, out);
+        }
     }
 }
 
@@ -680,20 +1523,26 @@ fn emit_ast_fused_kernel(
             out.push_str(&pstrs.join(",\n"));
             out.push_str("\n) {\n    const int idx = (int)(gid.x);\n    if (idx < (int)(total)) {\n");
             let empty = BTreeMap::new();
+            let empty_fields = BTreeMap::new();
+            let mut ctx1 = ShaderEmitCtx::new(target, &k1_subst, &empty, &empty_fields, &k1.params);
+            ctx1.visible_names.insert("idx".into());
+            ctx1.visible_names.insert("__fused_tmp".into());
             for s in k1_pre {
-                let tmp_blk = Block { stmts: vec![s.clone()], tail: None, span: k1.span };
-                emit_block_subst(&tmp_blk, target, 8, &k1_subst, &empty, out);
+                ctx1.emit_stmt(s, 8, out);
             }
             let prod_expr = k1_rhs
-                .map(|e| emit_expr_subst(e, target, &k1_subst, &empty))
+                .map(|e| ctx1.emit_expr(e, 8, Some("float"), out))
                 .unwrap_or_else(|| "0.0f".into());
             out.push_str(&format!("        const float __fused_tmp = {};\n", prod_expr));
+            let mut ctx2 = ShaderEmitCtx::new(target, &k2_subst, &k2_buf_reads, &empty_fields, &k2.params);
+            ctx2.visible_names.extend(ctx1.visible_names);
+            ctx2.next_tmp = ctx1.next_tmp;
+            ctx2.next_shadow = ctx1.next_shadow;
             for s in k2_pre {
-                let tmp_blk = Block { stmts: vec![s.clone()], tail: None, span: k2.span };
-                emit_block_subst(&tmp_blk, target, 8, &k2_subst, &k2_buf_reads, out);
+                ctx2.emit_stmt(s, 8, out);
             }
             let cons_expr = k2_rhs
-                .map(|e| emit_expr_subst(e, target, &k2_subst, &k2_buf_reads))
+                .map(|e| ctx2.emit_expr(e, 8, Some("float"), out))
                 .unwrap_or_else(|| "__fused_tmp".into());
             out.push_str(&format!("        {}[idx] = {};\n    }}\n}}\n\n", out_nm, cons_expr));
         }
@@ -739,20 +1588,26 @@ fn emit_ast_fused_kernel(
                 fused_name, wgsl_total_nm
             ));
             let empty = BTreeMap::new();
+            let empty_fields = BTreeMap::new();
+            let mut ctx1 = ShaderEmitCtx::new(target, &wgsl_k1_subst, &empty, &empty_fields, &k1.params);
+            ctx1.visible_names.insert("idx".into());
+            ctx1.visible_names.insert("__fused_tmp".into());
             for s in k1_pre {
-                let tmp_blk = Block { stmts: vec![s.clone()], tail: None, span: k1.span };
-                emit_block_subst(&tmp_blk, target, 8, &wgsl_k1_subst, &empty, out);
+                ctx1.emit_stmt(s, 8, out);
             }
             let prod_expr = k1_rhs
-                .map(|e| emit_expr_subst(e, target, &wgsl_k1_subst, &empty))
+                .map(|e| ctx1.emit_expr(e, 8, Some("f32"), out))
                 .unwrap_or_else(|| "0.0".into());
             out.push_str(&format!("        let __fused_tmp: f32 = {};\n", prod_expr));
+            let mut ctx2 = ShaderEmitCtx::new(target, &wgsl_k2_subst, &k2_buf_reads, &empty_fields, &k2.params);
+            ctx2.visible_names.extend(ctx1.visible_names);
+            ctx2.next_tmp = ctx1.next_tmp;
+            ctx2.next_shadow = ctx1.next_shadow;
             for s in k2_pre {
-                let tmp_blk = Block { stmts: vec![s.clone()], tail: None, span: k2.span };
-                emit_block_subst(&tmp_blk, target, 8, &wgsl_k2_subst, &k2_buf_reads, out);
+                ctx2.emit_stmt(s, 8, out);
             }
             let cons_expr = k2_rhs
-                .map(|e| emit_expr_subst(e, target, &wgsl_k2_subst, &k2_buf_reads))
+                .map(|e| ctx2.emit_expr(e, 8, Some("f32"), out))
                 .unwrap_or_else(|| "__fused_tmp".into());
             out.push_str(&format!("        {}[idx] = {};\n    }}\n}}\n\n", wgsl_out_nm, cons_expr));
         }
@@ -860,6 +1715,10 @@ fn emit_ast_fused_chain(
             pstrs.push("    uint3 gid [[thread_position_in_grid]]".into());
             out.push_str(&pstrs.join(",\n"));
             out.push_str("\n) {\n    const int idx = (int)(gid.x);\n    if (idx < (int)(total)) {\n");
+            let empty_fields = BTreeMap::new();
+            let mut chain_visible: BTreeSet<String> = ["idx".to_string()].into_iter().collect();
+            let mut chain_next_tmp = 0usize;
+            let mut chain_next_shadow = 0usize;
             for (si, k) in stages.iter().enumerate() {
                 let (pre, rhs, iv) = extract_elementwise_stage(&k.body, &stage_out_bufs[si]);
                 let mut sub = stage_substs[si].clone();
@@ -870,15 +1729,23 @@ fn emit_ast_fused_chain(
                 if si > 0 {
                     reads.insert(stage_in_bufs[si].clone(), format!("__fused_tmp_{}", si - 1));
                 }
+                let mut ctx = ShaderEmitCtx::new(target, &sub, &reads, &empty_fields, &k.params);
+                ctx.visible_names.extend(chain_visible.iter().cloned());
+                ctx.next_tmp = chain_next_tmp;
+                ctx.next_shadow = chain_next_shadow;
                 for s in pre {
-                    let tmp_blk = Block { stmts: vec![s.clone()], tail: None, span: k.span };
-                    emit_block_subst(&tmp_blk, target, 8, &sub, &reads, out);
+                    ctx.emit_stmt(s, 8, out);
                 }
                 let expr_s = rhs
-                    .map(|e| emit_expr_subst(e, target, &sub, &reads))
+                    .map(|e| ctx.emit_expr(e, 8, Some("float"), out))
                     .unwrap_or_else(|| "0.0f".into());
+                chain_visible.extend(ctx.visible_names);
+                chain_next_tmp = ctx.next_tmp;
+                chain_next_shadow = ctx.next_shadow;
                 if si + 1 < stages.len() {
-                    out.push_str(&format!("        const float __fused_tmp_{} = {};\n", si, expr_s));
+                    let tmp_nm = format!("__fused_tmp_{}", si);
+                    chain_visible.insert(tmp_nm.clone());
+                    out.push_str(&format!("        const float {} = {};\n", tmp_nm, expr_s));
                 } else {
                     out.push_str(&format!("        {}[idx] = {};\n", out_nm, expr_s));
                 }
@@ -922,6 +1789,10 @@ fn emit_ast_fused_chain(
                 "@compute @workgroup_size(64, 1, 1)\nfn {}(@builtin(global_invocation_id) gid: vec3<u32>) {{\n    let idx = i32(gid.x);\n    if (idx < i32({})) {{\n",
                 fused_name, wgsl_total_nm
             ));
+            let empty_fields = BTreeMap::new();
+            let mut chain_visible: BTreeSet<String> = ["idx".to_string()].into_iter().collect();
+            let mut chain_next_tmp = 0usize;
+            let mut chain_next_shadow = 0usize;
             for (si, k) in stages.iter().enumerate() {
                 let (pre, rhs, iv) = extract_elementwise_stage(&k.body, &stage_out_bufs[si]);
                 let mut sub = wgsl_substs[si].clone();
@@ -932,15 +1803,23 @@ fn emit_ast_fused_chain(
                 if si > 0 {
                     reads.insert(stage_in_bufs[si].clone(), format!("__fused_tmp_{}", si - 1));
                 }
+                let mut ctx = ShaderEmitCtx::new(target, &sub, &reads, &empty_fields, &k.params);
+                ctx.visible_names.extend(chain_visible.iter().cloned());
+                ctx.next_tmp = chain_next_tmp;
+                ctx.next_shadow = chain_next_shadow;
                 for s in pre {
-                    let tmp_blk = Block { stmts: vec![s.clone()], tail: None, span: k.span };
-                    emit_block_subst(&tmp_blk, target, 8, &sub, &reads, out);
+                    ctx.emit_stmt(s, 8, out);
                 }
                 let expr_s = rhs
-                    .map(|e| emit_expr_subst(e, target, &sub, &reads))
+                    .map(|e| ctx.emit_expr(e, 8, Some("f32"), out))
                     .unwrap_or_else(|| "0.0".into());
+                chain_visible.extend(ctx.visible_names);
+                chain_next_tmp = ctx.next_tmp;
+                chain_next_shadow = ctx.next_shadow;
                 if si + 1 < stages.len() {
-                    out.push_str(&format!("        let __fused_tmp_{}: f32 = {};\n", si, expr_s));
+                    let tmp_nm = format!("__fused_tmp_{}", si);
+                    chain_visible.insert(tmp_nm.clone());
+                    out.push_str(&format!("        let {}: f32 = {};\n", tmp_nm, expr_s));
                 } else {
                     out.push_str(&format!("        {}[idx] = {};\n", wgsl_out_nm, expr_s));
                 }
@@ -1025,6 +1904,7 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
 
     let empty_reads = BTreeMap::new();
     let empty_id = BTreeMap::new();
+    let struct_fields = collect_gpu_struct_field_types(program, ShaderTarget::Msl);
     for item in &program.items {
         if let Item::Fn(f) = item {
             if !f.attrs.iter().any(|a| a.name == "kernel") {
@@ -1054,7 +1934,14 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
             out.push_str("    const uint3 lid = make_uint3(threadIdx.x, threadIdx.y, threadIdx.z);\n");
             out.push_str("    const uint3 tgid = make_uint3(blockIdx.x, blockIdx.y, blockIdx.z);\n");
             let mut body_s = String::new();
-            emit_block_subst(&f.body, ShaderTarget::Msl, 4, &empty_id, &empty_reads, &mut body_s);
+            let mut ctx = ShaderEmitCtx::new(
+                ShaderTarget::Msl,
+                &empty_id,
+                &empty_reads,
+                &struct_fields,
+                &f.params,
+            );
+            ctx.emit_block_inline(&f.body, 4, &mut body_s);
             let cuda_body = body_s
                 .replace("threadgroup half ", "__shared__ __half ")
                 .replace("threadgroup float ", "__shared__ float ")
@@ -1229,6 +2116,7 @@ pub fn emit_spirv_glsl(program: &Program, _verified: &VerifiedMir) -> String {
     }
     let empty_reads = BTreeMap::new();
     let empty_id = BTreeMap::new();
+    let struct_fields = collect_gpu_struct_field_types(program, ShaderTarget::Msl);
     for item in &program.items {
         if let Item::Fn(f) = item {
             if !f.attrs.iter().any(|a| a.name == "kernel") {
@@ -1270,7 +2158,14 @@ pub fn emit_spirv_glsl(program: &Program, _verified: &VerifiedMir) -> String {
             body.push_str("    uvec3 lid = gl_LocalInvocationID;\n");
             body.push_str("    uvec3 tgid = gl_WorkGroupID;\n");
             let mut kbody = String::new();
-            emit_block_subst(&f.body, ShaderTarget::Msl, 4, &empty_id, &empty_reads, &mut kbody);
+            let mut ctx = ShaderEmitCtx::new(
+                ShaderTarget::Msl,
+                &empty_id,
+                &empty_reads,
+                &struct_fields,
+                &f.params,
+            );
+            ctx.emit_block_inline(&f.body, 4, &mut kbody);
             let glsl_body = kbody
                 .lines()
                 .filter(|l| !l.trim_start().starts_with("threadgroup "))
@@ -1279,9 +2174,11 @@ pub fn emit_spirv_glsl(program: &Program, _verified: &VerifiedMir) -> String {
             let glsl_body = glsl_body
                 .replace("threadgroup_barrier(mem_flags::mem_threadgroup);", "barrier();")
                 .replace("rsqrt(", "inversesqrt(")
+                .replace("(void)(", "(")
                 .replace("((half)(", "float16_t(")
                 .replace("((float)(", "float(")
                 .replace("((int)(", "int(")
+                .replace("((uint)(", "uint(")
                 .replace("(int)(", "int(");
             if glsl_body.contains("float16_t") { uses_f16 = true; }
             body.push_str(&glsl_body);
@@ -1359,13 +2256,16 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
 
     // 2. Emit `@kernel` compute functions
     let empty_reads = BTreeMap::new();
+    let struct_fields = collect_gpu_struct_field_types(program, target);
     for item in &program.items {
         if let Item::Fn(f) = item {
             if !f.attrs.iter().any(|a| a.name == "kernel") {
                 continue;
             }
-            let uses_local = block_uses_builtin(&f.body, &["gpu_local_id_x", "gpu_local_id_y"]);
-            let uses_group = block_uses_builtin(&f.body, &["gpu_group_id_x", "gpu_group_id_y"]);
+            let uses_local =
+                block_uses_builtin(&f.body, &["gpu_local_id_x", "gpu_local_id_y", "gpu_local_id_z"]);
+            let uses_group =
+                block_uses_builtin(&f.body, &["gpu_group_id_x", "gpu_group_id_y", "gpu_group_id_z"]);
             let mut shared_arrs = Vec::new();
             collect_shared_arrays(&f.body, &mut shared_arrs);
 
@@ -1392,7 +2292,14 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     out.push_str(&pstrs.join(",\n"));
                     out.push_str("\n) {\n");
                     let empty_id = BTreeMap::new();
-                    emit_block_subst(&f.body, target, 4, &empty_id, &empty_reads, &mut out);
+                    let mut ctx = ShaderEmitCtx::new(
+                        target,
+                        &empty_id,
+                        &empty_reads,
+                        &struct_fields,
+                        &f.params,
+                    );
+                    ctx.emit_block_inline(&f.body, 4, &mut out);
                     out.push_str("}\n\n");
                 }
                 ShaderTarget::Wgsl => {
@@ -1432,7 +2339,14 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                         f.name,
                         bparams.join(", ")
                     ));
-                    emit_block_subst(&f.body, target, 4, &subst, &empty_reads, &mut out);
+                    let mut ctx = ShaderEmitCtx::new(
+                        target,
+                        &subst,
+                        &empty_reads,
+                        &struct_fields,
+                        &f.params,
+                    );
+                    ctx.emit_block_inline(&f.body, 4, &mut out);
                     out.push_str("}\n\n");
                 }
             }
@@ -2291,6 +3205,176 @@ pub fn mma_tile_f16(x List[Float16], inout out List[Float16], n UInt32) {
                 && shlo.contains("stablehlo.exponential"),
             "expected Google TPU StableHLO MLIR output:\n{}",
             shlo
+        );
+    }
+
+    #[test]
+    fn preserves_block_expr_statements_shadowing_and_mutations_across_backends() {
+        let src = r#"
+@kernel
+pub fn shadow_block_barrier(inout out List[Float32]) {
+    let lane = gpu_local_id_x() as Int
+    let v Int = {
+        let lane = 0
+        lane
+    }
+    if v == 0 {
+        let _ = gpu_barrier()
+    }
+    out[gpu_global_id_x()] = (v + lane) as Float32
+}
+
+@kernel
+pub fn block_outer_mutation(inout out List[Float32]) {
+    var x = 0
+    let v Int = {
+        x = 7
+        x
+    }
+    let y Int = x + {
+        x = 1
+        x
+    }
+    out[gpu_global_id_x()] = (v + y + x) as Float32
+}
+
+@kernel
+pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
+    var acc = 0
+    let chosen Int = if flag == (0 as UInt32) {
+        let tmp = 10
+        acc = tmp
+        tmp
+    } else if flag == (1 as UInt32) {
+        let tmp = 20
+        acc = tmp
+        tmp
+    } else {
+        30
+    }
+    let mval Int = match flag as Int {
+        0 => {
+            let k = 3
+            k
+        }
+        _ => {
+            let k = 4
+            k
+        }
+    }
+    for j in 0..3 {
+        acc += j
+    }
+    if flag == (0 as UInt32) {
+        acc += 1
+    } else if flag == (1 as UInt32) {
+        acc += 2
+    } else {
+        acc += 3
+    }
+    let cond_ok = (flag == (0 as UInt32)) && {
+        acc += 5
+        true
+    }
+    if cond_ok {
+        acc += 1
+    }
+    out[gpu_global_id_x()] = (chosen + mval + acc) as Float32
+}
+"#;
+        let prog = tenon_syntax::parse(src).expect("parse shader block expr tests");
+        let rep = tenon_verify::check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+        assert!(
+            rep.proofs
+                .iter()
+                .any(|p| p.obligation.contains("shadow_block_barrier") && p.obligation.contains("barrier-uniformity")),
+            "expected uniform barrier proof for shadow_block_barrier, got: {:?}",
+            rep.proofs
+        );
+
+        let msl = emit_msl(&prog, &rep.mir);
+        // 1. shadow_block_barrier MUST NOT drop `let lane = 0` or bind `v = lane`!
+        assert!(
+            !msl.contains("const int v = lane;"),
+            "MSL dropped inner block shadow and read outer `lane`:\n{}",
+            msl
+        );
+        assert!(
+            msl.contains("const int lane__s1 = 0;")
+                && msl.contains("__tn_blk_0 = lane__s1;")
+                && msl.contains("const int v = __tn_blk_0;")
+                && msl.contains("((float)((v + lane)))"),
+            "expected scoped block shadow temp in MSL:\n{}",
+            msl
+        );
+        // 2. block_outer_mutation MUST emit `x = 7;` AND snapshot `x` before `x = 1;`!
+        assert!(
+            msl.contains("x = 7;")
+                && msl.contains("const int __tn_lhs_")
+                && msl.contains("x = 1;"),
+            "expected outer mutation and LHS snapshot in MSL:\n{}",
+            msl
+        );
+        // 3. control_flow_exprs MUST preserve if/else-if/match/for/short-circuit statements!
+        assert!(
+            msl.contains("const int tmp = 10;")
+                && msl.contains("const int tmp = 20;")
+                && msl.contains("const int k = 3;")
+                && msl.contains("const int k = 4;")
+                && msl.contains("} else if (")
+                && msl.contains("for (int j = 0;")
+                && msl.contains("bool __tn_sc_")
+                && msl.contains("acc += 5;"),
+            "expected all statement-bearing control flow preserved in MSL:\n{}",
+            msl
+        );
+
+        let wgsl = emit_wgsl(&prog, &rep.mir);
+        assert!(
+            !wgsl.contains("let v: i32 = lane;"),
+            "WGSL dropped inner block shadow and read outer `lane`:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("let lane__s1 = 0;")
+                && wgsl.contains("__tn_blk_0 = lane__s1;")
+                && wgsl.contains("let v: i32 = __tn_blk_0;")
+                && wgsl.contains("f32((v + lane))"),
+            "expected scoped block shadow temp in WGSL:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("x = 7;")
+                && wgsl.contains("let __tn_lhs_")
+                && wgsl.contains("x = 1;"),
+            "expected outer mutation and LHS snapshot in WGSL:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("let tmp = 10;")
+                && wgsl.contains("let tmp = 20;")
+                && wgsl.contains("let k = 3;")
+                && wgsl.contains("let k = 4;")
+                && wgsl.contains("} else if (")
+                && wgsl.contains("for (var j: i32 = 0;")
+                && wgsl.contains("var __tn_sc_")
+                && wgsl.contains("acc += 5;"),
+            "expected all statement-bearing control flow preserved in WGSL:\n{}",
+            wgsl
+        );
+
+        let cuda = emit_cuda(&prog, &rep.mir);
+        assert!(
+            cuda.contains("const int lane__s1 = 0;") && cuda.contains("x = 7;"),
+            "expected CUDA backend to preserve block statements:\n{}",
+            cuda
+        );
+        let glsl = emit_spirv_glsl(&prog, &rep.mir);
+        assert!(
+            glsl.contains("const int lane__s1 = 0;") && glsl.contains("x = 7;"),
+            "expected SPIR-V GLSL backend to preserve block statements:\n{}",
+            glsl
         );
     }
 }

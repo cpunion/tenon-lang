@@ -7134,6 +7134,53 @@ pub fn bad_shadow_outer_zero(x List[Float32], inout out List[Float32]) {
 }
 "#,
             ),
+            (
+                "nested_block_unused_gid_no_varid_collision",
+                r#"
+@kernel
+pub fn bad_nested_block_write(inout out List[Float32]) {
+    let idx Int = {
+        let x = 0
+        let _ = {
+            let unused = gpu_global_id_x() as Int
+            unused
+        }
+        x
+    }
+    out[idx] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "nested_block_direct_unused_gid_no_varid_collision",
+                r#"
+@kernel
+pub fn bad_nested_block_write_direct(inout out List[Float32]) {
+    let idx Int = {
+        let x = 0
+        {
+            let unused = gpu_global_id_x() as Int
+            let _ = unused
+        }
+        x
+    }
+    out[idx] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "assign_index_eval_before_rhs_mutation",
+                r#"
+@kernel
+pub fn bad_assign_eval_order(inout out List[Float32]) {
+    var i = 0
+    out[i] = {
+        i = gpu_global_id_x() as Int
+        1.0 as Float32
+    }
+}
+"#,
+            ),
         ];
         for (name, src) in race_cases {
             let rep = check_program(&parse(src).unwrap_or_else(|e| panic!("parse {}: {}", name, e)));
@@ -7457,6 +7504,87 @@ pub fn block_expr_reads_outer_lane() {
 }
 "#,
             ),
+            (
+                "nested_block_unused_zero_no_varid_collision",
+                r#"
+@kernel
+pub fn bad_nested_block_barrier() {
+    let v Int = {
+        let x = gpu_local_id_x() as Int
+        {
+            let unused = 0
+            let _ = unused
+        }
+        x
+    }
+    if v == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "nested_block_let_unused_zero_no_varid_collision",
+                r#"
+@kernel
+pub fn bad_nested_block_let_barrier() {
+    let v Int = {
+        let x = gpu_local_id_x() as Int
+        let _ = {
+            let unused = 0
+            unused
+        }
+        x
+    }
+    if v == 0 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "opaque_diff_not_simplified_to_zero",
+                r#"
+@kernel
+pub fn bad_opaque_sub_barrier(a List[Float32]) {
+    let lane = gpu_local_id_x() as Int
+    let d = a[lane] - a[lane + 1]
+    if d == (0.0 as Float32) {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
+            (
+                "short_circuit_and_divergent_barrier",
+                r#"
+@kernel
+pub fn bad_short_circuit_barrier() {
+    let lane = gpu_local_id_x() as Int
+    let _ = (lane == 0) && {
+        let _ = gpu_barrier()
+        true
+    }
+}
+"#,
+            ),
+            (
+                "short_circuit_and_divergent_mutation",
+                r#"
+@kernel
+pub fn bad_short_circuit_mutation() {
+    let lane = gpu_local_id_x() as Int
+    var x = 0
+    let _ = (lane == 0) && {
+        x = 1
+        true
+    }
+    if x == 1 {
+        let _ = gpu_barrier()
+    }
+}
+"#,
+            ),
         ];
         for (name, src) in barrier_cases {
             let rep = check_program(&parse(src).unwrap_or_else(|e| panic!("parse {}: {}", name, e)));
@@ -7473,6 +7601,29 @@ pub fn block_expr_reads_outer_lane() {
                 rep.proofs
             );
         }
+
+        // 3b. Positive control: block expression shadowing `lane = 0` produces a uniform `v == 0`.
+        let uniform_shadow_block = r#"
+@kernel
+pub fn ok_shadow_block_expr(inout out List[Float32]) {
+    let lane = gpu_local_id_x() as Int
+    let v Int = {
+        let lane = 0
+        lane
+    }
+    if v == 0 {
+        let _ = gpu_barrier()
+    }
+    out[gpu_global_id_x()] = lane as Float32
+}
+"#;
+        let ok_sb = check_program(&parse(uniform_shadow_block).expect("parse ok_shadow_block_expr"));
+        assert!(
+            ok_sb.ok && ok_sb.proofs.iter().any(|p| p.obligation.contains("barrier-uniformity")),
+            "expected shadowed constant block expr to pass E0842 with barrier-uniformity proof, got diags={:?} proofs={:?}",
+            ok_sb.diagnostics,
+            ok_sb.proofs
+        );
 
         // 4. Unanalyzed callee inside `@kernel`: MUST NOT falsely claim `workgroup-uniform barriers`.
         let unproved_src = r#"
