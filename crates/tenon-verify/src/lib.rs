@@ -6163,4 +6163,283 @@ pub fn countdown_mutating_cond(n Int) Int
             tenon_mir::eval::MirValue::Int(0)
         );
     }
+
+    #[test]
+    fn mir_verify_round15_nested_loop_spec_discovery_and_spec_div_fault_confirmation() {
+        let src = r#"
+pub type BadDiv = Int where 1 / self > 0
+
+pub fn plain_helper(x Int) Int {
+    x + 1
+}
+
+// P2-1a: Standalone loop spec wrapped inside `(...) as Int` MUST enter report as Unsupported, NOT None!
+pub fn loop_spec_in_cast() Int {
+    ({
+        var i = 0
+        while i < 5
+            invariant false
+            decreases 5 - i
+        {
+            i = i + 1
+        }
+        i
+    }) as Int
+}
+
+// P2-1b: Standalone loop spec wrapped inside Tuple / Call / Assert MUST enter report as Unsupported!
+pub fn loop_spec_in_tuple() Int {
+    let t = ({
+        var i = 0
+        while i < 5
+            invariant false
+            decreases 5 - i
+        {
+            i = i + 1
+        }
+        i
+    }, 1)
+    t.0
+}
+
+pub fn loop_spec_in_call() Int {
+    plain_helper({
+        var i = 0
+        while i < 5
+            invariant false
+            decreases 5 - i
+        {
+            i = i + 1
+        }
+        i
+    })
+}
+
+pub fn loop_spec_in_assert() Int {
+    assert {
+        var i = 0
+        while i < 5
+            invariant false
+            decreases 5 - i
+        {
+            i = i + 1
+        }
+        i == 0
+    }
+    0
+}
+
+// P2-2a: Direct invariant div-by-zero -> Refuted
+pub fn inv_base_div_zero_direct() Int {
+    var i = 0
+    while i < 1
+        invariant 1 / i > 0
+        decreases 1 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P2-2b: Same invariant div-by-zero preceded by a 0-iteration `while false` -> MUST still be Refuted!
+pub fn inv_base_div_zero_after_zero_iter_loop() Int {
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 1
+    }
+    while i < 1
+        invariant 1 / i > 0
+        decreases 1 - i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P2-2c: Reachable loop-step invariant div-by-zero on backedge -> Refuted
+pub fn inv_step_div_zero_after_loop() Int {
+    var i = 1
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 2
+    }
+    while i > 0
+        invariant 1 / i >= 0
+        decreases i
+    {
+        i = i - 1
+    }
+    i
+}
+
+// P2-2d: Reachable `decreases` pre-state div-by-zero on backedge -> Refuted
+pub fn dec_pre_div_zero_after_loop() Int {
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 1
+    }
+    while i < 1
+        invariant true
+        decreases 1 / i
+    {
+        i = i + 1
+    }
+    i
+}
+
+// P2-2e: Reachable `decreases` post-state div-by-zero on backedge -> Refuted
+pub fn dec_post_div_zero_after_loop() Int {
+    var i = 1
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 2
+    }
+    while i > 0
+        invariant i >= 0
+        decreases 1 / i
+    {
+        i = i - 1
+    }
+    i
+}
+
+// P2-2f: Reachable `ensures` div-by-zero after loop -> Refuted (with concrete result=0)
+pub fn ensures_div_zero_after_loop() Int
+    ensures 1 / result > 0
+{
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 1
+    }
+    i
+}
+
+// P2-2g: Reachable return-type refinement div-by-zero after loop -> Refuted (with concrete result=0)
+pub fn ret_alias_div_zero_after_loop() BadDiv {
+    var i = 0
+    while false
+        invariant true
+        decreases 0
+    {
+        i = 1
+    }
+    i
+}
+
+// P2-2h: Unentered 0-iteration loop with `decreases 1 / i` at `i = 0` MUST stay Proved (no spurious DivFault)
+pub fn zero_iter_decreases_div_zero_stays_proved() Int
+    ensures result == 0
+{
+    var i = 0
+    while i > 0
+        invariant i >= 0
+        decreases 1 / i
+    {
+        i = i - 1
+    }
+    i
+}
+
+// P2-2i: Widened unreachable `i == 0` causes solver to flag `1 / i >= 0`, but concrete trace
+// keeps `i == 1` everywhere -> MUST stay Unknown (never false Refuted)!
+pub fn unreachable_widened_inv_div_zero_stays_unknown() Int {
+    var i = 1
+    var k = 0
+    while k < 5
+        invariant k >= 0 && k <= 5
+        decreases 5 - k
+    {
+        if k < 0 {
+            i = 0
+        }
+        k = k + 1
+    }
+    while k < 6
+        invariant 1 / i >= 0
+        decreases 6 - k
+    {
+        k = k + 1
+    }
+    i
+}
+"#;
+        let prog = parse(src).expect("parse round15 mir_verify suite");
+        let rep = verify_program_via_mir(&prog);
+
+        assert_eq!(rep.outcome_of("plain_helper"), None);
+
+        // P2-1: All wrapped standalone loop specs MUST enter the report as Unsupported (never None)
+        for fname in [
+            "loop_spec_in_cast",
+            "loop_spec_in_tuple",
+            "loop_spec_in_call",
+            "loop_spec_in_assert",
+        ] {
+            assert!(
+                matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Unsupported(_))),
+                "P2-1 regression: `{}` with nested loop spec must report Unsupported (not None), got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+
+        // P2-2: All reachable spec div-by-zero errors MUST report Refuted (never Unknown)
+        for fname in [
+            "inv_base_div_zero_direct",
+            "inv_base_div_zero_after_zero_iter_loop",
+            "inv_step_div_zero_after_loop",
+            "dec_pre_div_zero_after_loop",
+            "dec_post_div_zero_after_loop",
+        ] {
+            assert!(
+                matches!(rep.outcome_of(fname), Some(MirVerifyOutcome::Refuted { .. })),
+                "P2-2 regression: `{}` reachable spec div-by-zero must return Refuted, got {:?}",
+                fname,
+                rep.outcome_of(fname)
+            );
+        }
+        for fname in ["ensures_div_zero_after_loop", "ret_alias_div_zero_after_loop"] {
+            match rep.outcome_of(fname) {
+                Some(MirVerifyOutcome::Refuted { counterexample, .. }) => {
+                    assert_eq!(
+                        counterexample.get("result").map(|s| s.as_str()),
+                        Some("0"),
+                        "`{}` must report confirmed concrete result=0, got {:?}",
+                        fname,
+                        counterexample
+                    );
+                }
+                other => panic!(
+                    "P2-2 regression: `{}` must return Refuted with result=0, got {:?}",
+                    fname, other
+                ),
+            }
+        }
+        assert_eq!(
+            rep.outcome_of("zero_iter_decreases_div_zero_stays_proved"),
+            Some(&MirVerifyOutcome::Proved),
+            "0-iter loop with `decreases 1 / i` must stay Proved"
+        );
+        assert!(
+            matches!(
+                rep.outcome_of("unreachable_widened_inv_div_zero_stays_unknown"),
+                Some(MirVerifyOutcome::Unknown(_))
+            ),
+            "unreachable widened invariant div-by-zero must stay Unknown (not false Refuted), got {:?}",
+            rep.outcome_of("unreachable_widened_inv_div_zero_stays_unknown")
+        );
+    }
 }

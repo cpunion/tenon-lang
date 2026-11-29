@@ -1985,6 +1985,140 @@ pub fn main() Int {
     );
 }
 
+#[test]
+fn llvm_aot_freestanding_narrow_flat_list_int16_cow_within_default_32kib_heap() {
+    let src = r#"
+pub fn narrow_int16_cow() Int {
+    var a List[Int16] = list_filled(1024, 1 as Int16)
+    let b = a
+    a[0] = 2 as Int16
+    (a[0] as Int) + (b[0] as Int)
+}
+
+pub fn main() Int {
+    let r1 = narrow_int16_cow()
+
+    var c List[Int32] = list_filled(256, 10 as Int32)
+    let d = c
+    c[0] = 20 as Int32
+    let r2 = (c[0] as Int) + (d[0] as Int)
+
+    var e List[Int16] = []
+    e = push(e, 7 as Int16)
+    e = push(e, 8 as Int16)
+    let f = e
+    e[1] = 9 as Int16
+    let r3 = (e[0] as Int) + (e[1] as Int) + (f[1] as Int)
+
+    r1 * 10000 + r2 * 100 + r3
+}
+"#;
+    let prog = parse(src).expect("parse narrow flat list cow test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_narrow_cow_host_{}", pid));
+    let ir_path = std::env::temp_dir().join(format!("tenon_narrow_cow_host_{}.ll", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        emit_ll_path: Some(ir_path.clone()),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("host LLVM AOT compile/run");
+    let ir = fs::read_to_string(&ir_path).expect("read emitted LLVM IR");
+    let _ = fs::remove_file(&ir_path);
+    let out = String::from_utf8_lossy(&run.stdout);
+    // Expected: r1=3, r2=30, r3=7+9+8=24 => 33024
+    assert!(
+        run.status.success()
+            && out.contains("main() => 33024")
+            && out.contains("live_objects=0"),
+        "host narrow flat list COW failed:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        ir.contains("@tenon_flat_list_filled(i64 1024, i64 2, ptr"),
+        "expected 2-byte flat list allocation in LLVM IR"
+    );
+
+    // Link the EXACT same LLVM IR against the freestanding C runtime with its DEFAULT 32 KiB heap
+    // (no TENON_EMBEDDED_HEAP_BYTES override!). Previously hardcoded tag=18 caused COW to copy
+    // 1024 * 32 = 32 KiB and loop forever in OOM.
+    let fs_ll = std::env::temp_dir().join(format!("tenon_narrow_cow_fs_{}.ll", pid));
+    let fs_c = std::env::temp_dir().join(format!("tenon_narrow_cow_fs_{}.c", pid));
+    let fs_bin = std::env::temp_dir().join(format!("tenon_narrow_cow_fs_{}", pid));
+    fs::write(&fs_ll, &ir).expect("write freestanding narrow-cow LLVM IR");
+    let fs_driver = format!(
+        "#include <stdio.h>\n{}\n\
+         extern int64_t tenon_fn_main(void);\n\
+         int main(void) {{\n\
+             int16_t v16 = 1;\n\
+             int32_t v32 = 10;\n\
+             uint8_t v128[16] = {{ 0 }};\n\
+             uint8_t v256[32] = {{ 0 }};\n\
+             int64_t p2 = tenon_flat_list_filled(8, 2, &v16);\n\
+             int64_t p4 = tenon_flat_list_filled(8, 4, &v32);\n\
+             int64_t p16 = tenon_flat_list_filled(2, 16, v128);\n\
+             int64_t p32 = tenon_flat_list_filled(2, 32, v256);\n\
+             if (tenon_rc_get_tag(p2) != 20 || tenon_rc_get_tag(p4) != 19 ||\n\
+                 tenon_rc_get_tag(p16) != 17 || tenon_rc_get_tag(p32) != 18) {{\n\
+                 fprintf(stderr, \"bad tags: %lld %lld %lld %lld\\n\",\n\
+                     (long long)tenon_rc_get_tag(p2), (long long)tenon_rc_get_tag(p4),\n\
+                     (long long)tenon_rc_get_tag(p16), (long long)tenon_rc_get_tag(p32));\n\
+                 return 2;\n\
+             }}\n\
+             tenon_rc_dec(p2); tenon_rc_dec(p4); tenon_rc_dec(p16); tenon_rc_dec(p32);\n\
+             int64_t e4 = tenon_rc_alloc(4, 0);\n\
+             ((TenonObj*)(uintptr_t)e4)->len = 0;\n\
+             int64_t promoted = tenon_flat_list_push(e4, 2, &v16);\n\
+             if (tenon_rc_get_tag(promoted) != 20 || tenon_rc_get_len(promoted) != 1) {{\n\
+                 fprintf(stderr, \"bad empty promote tag=%lld len=%lld\\n\",\n\
+                     (long long)tenon_rc_get_tag(promoted), (long long)tenon_rc_get_len(promoted));\n\
+                 return 3;\n\
+             }}\n\
+             tenon_rc_dec(promoted);\n\
+             int64_t r_main = tenon_fn_main();\n\
+             printf(\"fs_main() => %lld, live=%lld, heap_used=%zu\\n\",\n\
+                 (long long)r_main, (long long)g_tn_live, g_tn_heap_off);\n\
+             return (r_main == 33024 && g_tn_live == 0 && g_tn_heap_off <= 32768) ? 0 : 1;\n\
+         }}\n",
+        crate::targets::TENON_AOT_FREESTANDING_RT_C
+    );
+    fs::write(&fs_c, fs_driver).expect("write freestanding narrow-cow C driver");
+    let link = Command::new("clang")
+        .args([
+            "-O2",
+            "-Wno-override-module",
+            fs_ll.to_str().unwrap(),
+            fs_c.to_str().unwrap(),
+            "-o",
+            fs_bin.to_str().unwrap(),
+        ])
+        .output()
+        .expect("clang compile freestanding narrow-cow test");
+    assert!(
+        link.status.success(),
+        "freestanding narrow-cow compile/link failed:\nstderr={}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+    let fs_run = Command::new(&fs_bin).output().expect("run freestanding narrow-cow test");
+    let _ = fs::remove_file(&fs_ll);
+    let _ = fs::remove_file(&fs_c);
+    let _ = fs::remove_file(&fs_bin);
+    let fs_out = String::from_utf8_lossy(&fs_run.stdout);
+    assert!(
+        fs_run.status.success()
+            && fs_out.contains("fs_main() => 33024, live=0"),
+        "freestanding narrow flat list COW failed (default 32 KiB heap):\nstdout={}\nstderr={}",
+        fs_out,
+        String::from_utf8_lossy(&fs_run.stderr)
+    );
+}
+
+
 
 
 

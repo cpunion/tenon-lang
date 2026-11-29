@@ -584,9 +584,10 @@ int64_t tenon_list_pop_shrink(int64_t ptr) {
 int64_t tenon_flat_list_filled(int64_t len, int64_t eb, const void* init_ptr) {
     int64_t n = len < 0 ? 0 : len;
     int64_t stride = eb <= 0 ? 8 : eb;
+    int64_t tag = (stride == 2) ? 20 : ((stride == 4) ? 19 : ((stride == 16) ? 17 : 18));
     int64_t words = (n * stride + 7) / 8;
-    if (words < 2) words = 2;
-    int64_t p = tenon_rc_alloc(18, words);
+    if (words < 4) words = 4;
+    int64_t p = tenon_rc_alloc(tag, words);
     TenonObj* obj = (TenonObj*)(uintptr_t)p;
     obj->len = n;
     uint8_t* dst = (uint8_t*)obj->fields;
@@ -597,8 +598,13 @@ int64_t tenon_flat_list_filled(int64_t len, int64_t eb, const void* init_ptr) {
 }
 int64_t tenon_flat_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
     int64_t stride = eb <= 0 ? 8 : eb;
+    int64_t tag = (stride == 2) ? 20 : ((stride == 4) ? 19 : ((stride == 16) ? 17 : 18));
     if (ptr == 0) return tenon_flat_list_filled(1, stride, val_ptr);
     TenonObj* obj = (TenonObj*)(uintptr_t)ptr;
+    if (obj->tag != tag && obj->len == 0) {
+        tenon_rc_dec(ptr);
+        return tenon_flat_list_filled(1, stride, val_ptr);
+    }
     int64_t old_len = obj->len;
     int64_t cap_elems = (obj->cap * 8) / stride;
     int shared = obj->rc > 1;
@@ -611,7 +617,7 @@ int64_t tenon_flat_list_push(int64_t ptr, int64_t eb, const void* val_ptr) {
     if (new_elems < old_len + 1) new_elems = old_len + 1;
     if (new_elems < 4) new_elems = 4;
     int64_t new_words = (new_elems * stride + 7) / 8;
-    int64_t fp = tenon_rc_alloc(obj->tag, new_words);
+    int64_t fp = tenon_rc_alloc(tag, new_words);
     TenonObj* fresh = (TenonObj*)(uintptr_t)fp;
     fresh->len = old_len + 1;
     if (old_len > 0) tn_fs_copy(fresh->fields, obj->fields, (size_t)(old_len * stride));

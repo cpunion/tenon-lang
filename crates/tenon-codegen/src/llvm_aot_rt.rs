@@ -1094,6 +1094,10 @@ int64_t tenon_flat_list_push(int64_t ptr, int64_t elem_bytes, const void* val_pt
         return tenon_flat_list_filled(1, elem_bytes, val_ptr);
     }
     TenonObj* obj = (TenonObj*)(uintptr_t)ptr;
+    if (obj->tag != tag && obj->len == 0) {
+        tenon_rc_dec(ptr);
+        return tenon_flat_list_filled(1, elem_bytes, val_ptr);
+    }
     int64_t old_len = obj->len;
     int64_t cap_elems = (obj->cap * 8) / elem_bytes;
 #ifdef TENON_THREAD_SAFE

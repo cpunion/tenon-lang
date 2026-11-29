@@ -376,11 +376,22 @@ fn check_expr_milestone2_subset(
 
 fn expr_has_loop_spec(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Block(b) | ExprKind::Unsafe(b) => block_has_loop_spec(b),
-        ExprKind::If { cond, then_block, else_branch } => {
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::Ident(_)
+        | ExprKind::TypeImplements { .. }
+        | ExprKind::UnitValue { .. } => false,
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => block_has_loop_spec(b),
+        ExprKind::If { cond, then_block, else_branch }
+        | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
             expr_has_loop_spec(cond)
                 || block_has_loop_spec(then_block)
                 || else_branch.as_deref().is_some_and(expr_has_loop_spec)
+        }
+        ExprKind::ComptimeFor { iter, body, .. } => {
+            expr_has_loop_spec(iter) || block_has_loop_spec(body)
         }
         ExprKind::Match { scrutinee, arms } => {
             expr_has_loop_spec(scrutinee)
@@ -391,43 +402,60 @@ fn expr_has_loop_spec(expr: &Expr) -> bool {
         ExprKind::Binary { left, right, .. } => {
             expr_has_loop_spec(left) || expr_has_loop_spec(right)
         }
-        ExprKind::Unary { expr: operand, .. } => expr_has_loop_spec(operand),
-        _ => false,
+        ExprKind::Unary { expr: operand, .. }
+        | ExprKind::GenericInst { expr: operand, .. }
+        | ExprKind::Field { target: operand, .. }
+        | ExprKind::TupleIndex { target: operand, .. }
+        | ExprKind::Try(operand)
+        | ExprKind::ArrayRepeat { value: operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::TryCast { expr: operand, .. }
+        | ExprKind::Await(operand)
+        | ExprKind::Old(operand)
+        | ExprKind::Lambda { body: operand, .. } => expr_has_loop_spec(operand),
+        ExprKind::Call { callee, args } => {
+            expr_has_loop_spec(callee) || args.iter().any(|a| expr_has_loop_spec(&a.value))
+        }
+        ExprKind::Index { target, index } => expr_has_loop_spec(target) || expr_has_loop_spec(index),
+        ExprKind::Range { start, end } => expr_has_loop_spec(start) || expr_has_loop_spec(end),
+        ExprKind::RecordLit { fields, .. } => fields.iter().any(|(_, e)| expr_has_loop_spec(e)),
+        ExprKind::Tuple(elems) | ExprKind::List(elems) | ExprKind::MacroCall { args: elems, .. } => {
+            elems.iter().any(expr_has_loop_spec)
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            expr_has_loop_spec(lo) || expr_has_loop_spec(hi) || expr_has_loop_spec(body)
+        }
+        ExprKind::Forall { guard, body, .. } => {
+            guard.as_deref().is_some_and(expr_has_loop_spec) || expr_has_loop_spec(body)
+        }
     }
 }
 
 fn block_has_loop_spec(blk: &Block) -> bool {
     for st in &blk.stmts {
-        match st {
+        let hit = match st {
             Stmt::While { cond, invariants, decreases, body, .. } => {
-                if !invariants.is_empty()
+                !invariants.is_empty()
                     || decreases.is_some()
                     || expr_has_loop_spec(cond)
                     || block_has_loop_spec(body)
-                {
-                    return true;
-                }
             }
             Stmt::Let { value, .. }
             | Stmt::LetTuple { value, .. }
-            | Stmt::Assign { value, .. }
             | Stmt::Expr { expr: value, .. }
-            | Stmt::Return { value: Some(value), .. } => {
-                if expr_has_loop_spec(value) {
-                    return true;
-                }
+            | Stmt::Assert { cond: value, .. } => expr_has_loop_spec(value),
+            Stmt::Assign { target, value, .. } => {
+                expr_has_loop_spec(target) || expr_has_loop_spec(value)
             }
-            Stmt::For { iter, body, .. } => {
-                if expr_has_loop_spec(iter) || block_has_loop_spec(body) {
-                    return true;
-                }
+            Stmt::Return { value, .. } => value.as_ref().is_some_and(expr_has_loop_spec),
+            Stmt::For { iter, body, .. } => expr_has_loop_spec(iter) || block_has_loop_spec(body),
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                block_has_loop_spec(body)
             }
-            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
-                if block_has_loop_spec(body) {
-                    return true;
-                }
-            }
-            _ => {}
+            Stmt::Break { .. } | Stmt::Continue { .. } => false,
+        };
+        if hit {
+            return true;
         }
     }
     blk.tail.as_deref().is_some_and(expr_has_loop_spec)
@@ -461,6 +489,11 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
         if fdecl.ensures.is_empty()
             && !has_return_refinement(fdecl, &type_aliases)
             && !block_has_loop_spec(&fdecl.body)
+            && !fdecl.requires.iter().any(expr_has_loop_spec)
+            && !fdecl
+                .params
+                .iter()
+                .any(|p| p.predicate.as_ref().is_some_and(expr_has_loop_spec))
         {
             continue;
         }
@@ -977,10 +1010,19 @@ enum ConcreteScope<'a> {
     },
 }
 
-fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<MirValue> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcreteEvalErr {
+    DivFault,
+    Unsupported,
+}
+
+fn eval_contract_expr_concrete(
+    expr: &Expr,
+    scope: ConcreteScope<'_>,
+) -> Result<MirValue, ConcreteEvalErr> {
     match &expr.kind {
-        ExprKind::Int(n) => Some(MirValue::Int(*n)),
-        ExprKind::Bool(b) => Some(MirValue::Bool(*b)),
+        ExprKind::Int(n) => Ok(MirValue::Int(*n)),
+        ExprKind::Bool(b) => Ok(MirValue::Bool(*b)),
         ExprKind::Ident(name) => match scope {
             ConcreteScope::FnContract {
                 params,
@@ -989,15 +1031,17 @@ fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<
                 self_val,
             } => {
                 if name == "result" {
-                    return result_val.cloned();
+                    if let Some(rv) = result_val {
+                        return Ok((*rv).clone());
+                    }
                 }
                 if name == "self" {
                     if let Some(sv) = self_val {
-                        return Some((*sv).clone());
+                        return Ok((*sv).clone());
                     }
                 }
                 if let Some(v) = params.get(name) {
-                    return Some(v.clone());
+                    return Ok(v.clone());
                 }
                 if let Some(c) = global_consts.get(name) {
                     return eval_contract_expr_concrete(
@@ -1010,11 +1054,11 @@ fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<
                         },
                     );
                 }
-                None
+                Err(ConcreteEvalErr::Unsupported)
             }
             ConcreteScope::AliasDecl { global_consts, self_val } => {
                 if name == "self" {
-                    return Some(self_val.clone());
+                    return Ok(self_val.clone());
                 }
                 if let Some(c) = global_consts.get(name) {
                     return eval_contract_expr_concrete(
@@ -1025,7 +1069,7 @@ fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<
                         },
                     );
                 }
-                None
+                Err(ConcreteEvalErr::Unsupported)
             }
             ConcreteScope::LoopSpec {
                 entry_var_map,
@@ -1033,7 +1077,7 @@ fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<
                 global_consts,
             } => {
                 if let Some(slot) = entry_var_map.get(name) {
-                    return locals.get(slot).cloned();
+                    return locals.get(slot).cloned().ok_or(ConcreteEvalErr::Unsupported);
                 }
                 if let Some(c) = global_consts.get(name) {
                     return eval_contract_expr_concrete(
@@ -1046,96 +1090,120 @@ fn eval_contract_expr_concrete(expr: &Expr, scope: ConcreteScope<'_>) -> Option<
                         },
                     );
                 }
-                None
+                Err(ConcreteEvalErr::Unsupported)
             }
         },
         ExprKind::Unary { op, expr: operand } => {
             let v = eval_contract_expr_concrete(operand, scope)?;
             match (op, v) {
-                (UnOp::Neg, MirValue::Int(n)) => Some(MirValue::Int(n.wrapping_neg())),
-                (UnOp::Not, MirValue::Bool(b)) => Some(MirValue::Bool(!b)),
-                _ => None,
+                (UnOp::Neg, MirValue::Int(n)) => Ok(MirValue::Int(n.wrapping_neg())),
+                (UnOp::Not, MirValue::Bool(b)) => Ok(MirValue::Bool(!b)),
+                _ => Err(ConcreteEvalErr::Unsupported),
             }
         }
         ExprKind::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = eval_contract_expr_concrete(left, scope)?.as_bool().ok()?;
+                let l = match eval_contract_expr_concrete(left, scope)? {
+                    MirValue::Bool(b) => b,
+                    _ => return Err(ConcreteEvalErr::Unsupported),
+                };
                 if !l {
-                    return Some(MirValue::Bool(false));
+                    return Ok(MirValue::Bool(false));
                 }
-                let r = eval_contract_expr_concrete(right, scope)?.as_bool().ok()?;
-                Some(MirValue::Bool(r))
+                let r = match eval_contract_expr_concrete(right, scope)? {
+                    MirValue::Bool(b) => b,
+                    _ => return Err(ConcreteEvalErr::Unsupported),
+                };
+                Ok(MirValue::Bool(r))
             }
             BinOp::Or => {
-                let l = eval_contract_expr_concrete(left, scope)?.as_bool().ok()?;
+                let l = match eval_contract_expr_concrete(left, scope)? {
+                    MirValue::Bool(b) => b,
+                    _ => return Err(ConcreteEvalErr::Unsupported),
+                };
                 if l {
-                    return Some(MirValue::Bool(true));
+                    return Ok(MirValue::Bool(true));
                 }
-                let r = eval_contract_expr_concrete(right, scope)?.as_bool().ok()?;
-                Some(MirValue::Bool(r))
+                let r = match eval_contract_expr_concrete(right, scope)? {
+                    MirValue::Bool(b) => b,
+                    _ => return Err(ConcreteEvalErr::Unsupported),
+                };
+                Ok(MirValue::Bool(r))
             }
             BinOp::Implies => {
-                let l = eval_contract_expr_concrete(left, scope)?.as_bool().ok()?;
+                let l = match eval_contract_expr_concrete(left, scope)? {
+                    MirValue::Bool(b) => b,
+                    _ => return Err(ConcreteEvalErr::Unsupported),
+                };
                 if !l {
-                    return Some(MirValue::Bool(true));
+                    return Ok(MirValue::Bool(true));
                 }
-                let r = eval_contract_expr_concrete(right, scope)?.as_bool().ok()?;
-                Some(MirValue::Bool(r))
+                let r = match eval_contract_expr_concrete(right, scope)? {
+                    MirValue::Bool(b) => b,
+                    _ => return Err(ConcreteEvalErr::Unsupported),
+                };
+                Ok(MirValue::Bool(r))
             }
             _ => {
                 let lv = eval_contract_expr_concrete(left, scope)?;
                 let rv = eval_contract_expr_concrete(right, scope)?;
                 match (op, lv, rv) {
                     (BinOp::Add, MirValue::Int(a), MirValue::Int(b)) => {
-                        Some(MirValue::Int(a.wrapping_add(b)))
+                        Ok(MirValue::Int(a.wrapping_add(b)))
                     }
                     (BinOp::Sub, MirValue::Int(a), MirValue::Int(b)) => {
-                        Some(MirValue::Int(a.wrapping_sub(b)))
+                        Ok(MirValue::Int(a.wrapping_sub(b)))
                     }
                     (BinOp::Mul, MirValue::Int(a), MirValue::Int(b)) => {
-                        Some(MirValue::Int(a.wrapping_mul(b)))
+                        Ok(MirValue::Int(a.wrapping_mul(b)))
                     }
                     (BinOp::Div, MirValue::Int(a), MirValue::Int(b)) => {
                         if b == 0 || (a == i64::MIN && b == -1) {
-                            None
+                            Err(ConcreteEvalErr::DivFault)
                         } else {
-                            Some(MirValue::Int(a / b))
+                            Ok(MirValue::Int(a / b))
                         }
                     }
                     (BinOp::Mod, MirValue::Int(a), MirValue::Int(b)) => {
                         if b == 0 || (a == i64::MIN && b == -1) {
-                            None
+                            Err(ConcreteEvalErr::DivFault)
                         } else {
-                            Some(MirValue::Int(a % b))
+                            Ok(MirValue::Int(a % b))
                         }
                     }
-                    (BinOp::Eq, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a == b)),
-                    (BinOp::Eq, MirValue::Bool(a), MirValue::Bool(b)) => Some(MirValue::Bool(a == b)),
-                    (BinOp::Ne, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a != b)),
-                    (BinOp::Ne, MirValue::Bool(a), MirValue::Bool(b)) => Some(MirValue::Bool(a != b)),
-                    (BinOp::Lt, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a < b)),
-                    (BinOp::Le, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a <= b)),
-                    (BinOp::Gt, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a > b)),
-                    (BinOp::Ge, MirValue::Int(a), MirValue::Int(b)) => Some(MirValue::Bool(a >= b)),
-                    _ => None,
+                    (BinOp::Eq, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a == b)),
+                    (BinOp::Eq, MirValue::Bool(a), MirValue::Bool(b)) => Ok(MirValue::Bool(a == b)),
+                    (BinOp::Ne, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a != b)),
+                    (BinOp::Ne, MirValue::Bool(a), MirValue::Bool(b)) => Ok(MirValue::Bool(a != b)),
+                    (BinOp::Lt, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a < b)),
+                    (BinOp::Le, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a <= b)),
+                    (BinOp::Gt, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a > b)),
+                    (BinOp::Ge, MirValue::Int(a), MirValue::Int(b)) => Ok(MirValue::Bool(a >= b)),
+                    _ => Err(ConcreteEvalErr::Unsupported),
                 }
             }
         },
         ExprKind::If { cond, then_block, else_branch } => {
             if !then_block.stmts.is_empty() {
-                return None;
+                return Err(ConcreteEvalErr::Unsupported);
             }
-            let c = eval_contract_expr_concrete(cond, scope)?.as_bool().ok()?;
+            let c = match eval_contract_expr_concrete(cond, scope)? {
+                MirValue::Bool(b) => b,
+                _ => return Err(ConcreteEvalErr::Unsupported),
+            };
             if c {
-                eval_contract_expr_concrete(then_block.tail.as_deref()?, scope)
+                let tail = then_block.tail.as_deref().ok_or(ConcreteEvalErr::Unsupported)?;
+                eval_contract_expr_concrete(tail, scope)
             } else {
-                eval_contract_expr_concrete(else_branch.as_deref()?, scope)
+                let eb = else_branch.as_deref().ok_or(ConcreteEvalErr::Unsupported)?;
+                eval_contract_expr_concrete(eb, scope)
             }
         }
         ExprKind::Block(b) if b.stmts.is_empty() => {
-            eval_contract_expr_concrete(b.tail.as_deref()?, scope)
+            let tail = b.tail.as_deref().ok_or(ConcreteEvalErr::Unsupported)?;
+            eval_contract_expr_concrete(tail, scope)
         }
-        _ => None,
+        _ => Err(ConcreteEvalErr::Unsupported),
     }
 }
 
@@ -1170,7 +1238,7 @@ fn run_concrete_mir_trace(
     let mut vals: BTreeMap<MirVal, MirValue> = BTreeMap::new();
     let mut cur_bb = 0usize;
     let mut prev_bb: Option<usize> = None;
-    let mut active_loop_dec: Option<(usize, i64)> = None;
+    let mut active_loop_dec: Option<(usize, Result<i64, ConcreteEvalErr>)> = None;
     let mut steps = 0usize;
 
     loop {
@@ -1192,26 +1260,40 @@ fn run_concrete_mir_trace(
             if !is_backedge {
                 for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
                     match eval_contract_expr_concrete(inv_expr, lscope) {
-                        Some(MirValue::Bool(true)) => {}
-                        Some(MirValue::Bool(false)) => {
+                        Ok(MirValue::Bool(true)) => {}
+                        Ok(MirValue::Bool(false)) => {
                             return ConcreteTraceOutcome::LoopBaseFailed { loop_idx, inv_idx };
+                        }
+                        Err(ConcreteEvalErr::DivFault) => {
+                            return ConcreteTraceOutcome::DivFault;
                         }
                         _ => return ConcreteTraceOutcome::Aborted,
                     }
                 }
             } else {
-                if let Some((al, prev_dec)) = active_loop_dec {
+                if let Some((al, prev_dec_res)) = active_loop_dec {
                     if al == loop_idx {
+                        let prev_dec = match prev_dec_res {
+                            Ok(d) => d,
+                            Err(ConcreteEvalErr::DivFault) => {
+                                return ConcreteTraceOutcome::DivFault;
+                            }
+                            Err(ConcreteEvalErr::Unsupported) => {
+                                return ConcreteTraceOutcome::Aborted;
+                            }
+                        };
                         if prev_dec < 0 {
                             return ConcreteTraceOutcome::DecreasesNonNegFailed { loop_idx };
                         }
                         let Some(dec_expr) = &lp.decreases else {
                             return ConcreteTraceOutcome::Aborted;
                         };
-                        let Some(MirValue::Int(post_dec)) =
-                            eval_contract_expr_concrete(dec_expr, lscope)
-                        else {
-                            return ConcreteTraceOutcome::Aborted;
+                        let post_dec = match eval_contract_expr_concrete(dec_expr, lscope) {
+                            Ok(MirValue::Int(d)) => d,
+                            Err(ConcreteEvalErr::DivFault) => {
+                                return ConcreteTraceOutcome::DivFault;
+                            }
+                            _ => return ConcreteTraceOutcome::Aborted,
                         };
                         if !(post_dec < prev_dec) {
                             return ConcreteTraceOutcome::DecreasesStrictFailed { loop_idx };
@@ -1220,19 +1302,26 @@ fn run_concrete_mir_trace(
                 }
                 for (inv_idx, inv_expr) in lp.invariants.iter().enumerate() {
                     match eval_contract_expr_concrete(inv_expr, lscope) {
-                        Some(MirValue::Bool(true)) => {}
-                        Some(MirValue::Bool(false)) => {
+                        Ok(MirValue::Bool(true)) => {}
+                        Ok(MirValue::Bool(false)) => {
                             return ConcreteTraceOutcome::LoopStepFailed { loop_idx, inv_idx };
+                        }
+                        Err(ConcreteEvalErr::DivFault) => {
+                            return ConcreteTraceOutcome::DivFault;
                         }
                         _ => return ConcreteTraceOutcome::Aborted,
                     }
                 }
             }
             if let Some(dec_expr) = &lp.decreases {
-                match eval_contract_expr_concrete(dec_expr, lscope) {
-                    Some(MirValue::Int(d)) => active_loop_dec = Some((loop_idx, d)),
-                    _ => active_loop_dec = None,
-                }
+                let dec_res = match eval_contract_expr_concrete(dec_expr, lscope) {
+                    Ok(MirValue::Int(d)) => Ok(d),
+                    Err(ConcreteEvalErr::DivFault) => Err(ConcreteEvalErr::DivFault),
+                    _ => Err(ConcreteEvalErr::Unsupported),
+                };
+                active_loop_dec = Some((loop_idx, dec_res));
+            } else {
+                active_loop_dec = None;
             }
         }
 
@@ -1364,13 +1453,20 @@ fn run_concrete_mir_trace(
     }
 }
 
-fn concrete_entry_preconditions_hold(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcretePrecondStatus {
+    Satisfied,
+    DivFault,
+    Violated,
+}
+
+fn concrete_entry_preconditions_status(
     fdecl: &FnDecl,
     param_map: &BTreeMap<String, MirValue>,
     alias_param_preds: &[(String, Expr)],
     inline_param_preds: &[(String, Expr)],
     global_consts: &BTreeMap<String, &ConstDecl>,
-) -> bool {
+) -> ConcretePrecondStatus {
     let mut param_by_sym: BTreeMap<String, &MirValue> = BTreeMap::new();
     for p in &fdecl.params {
         let sym = format!("__mir_param_{}", smt_ident(&p.name));
@@ -1378,26 +1474,28 @@ fn concrete_entry_preconditions_hold(
             param_by_sym.insert(sym, v);
         }
     }
+    let mut saw_div_fault = false;
     for (psym, pred) in alias_param_preds {
         let Some(sv) = param_by_sym.get(psym) else {
-            return false;
+            return ConcretePrecondStatus::Violated;
         };
-        if eval_contract_expr_concrete(
+        match eval_contract_expr_concrete(
             pred,
             ConcreteScope::AliasDecl {
                 global_consts,
                 self_val: sv,
             },
-        ) != Some(MirValue::Bool(true))
-        {
-            return false;
+        ) {
+            Ok(MirValue::Bool(true)) => {}
+            Err(ConcreteEvalErr::DivFault) => saw_div_fault = true,
+            _ => return ConcretePrecondStatus::Violated,
         }
     }
     for (psym, pred) in inline_param_preds {
         let Some(sv) = param_by_sym.get(psym) else {
-            return false;
+            return ConcretePrecondStatus::Violated;
         };
-        if eval_contract_expr_concrete(
+        match eval_contract_expr_concrete(
             pred,
             ConcreteScope::FnContract {
                 params: param_map,
@@ -1405,13 +1503,14 @@ fn concrete_entry_preconditions_hold(
                 result_val: None,
                 self_val: Some(sv),
             },
-        ) != Some(MirValue::Bool(true))
-        {
-            return false;
+        ) {
+            Ok(MirValue::Bool(true)) => {}
+            Err(ConcreteEvalErr::DivFault) => saw_div_fault = true,
+            _ => return ConcretePrecondStatus::Violated,
         }
     }
     for req in &fdecl.requires {
-        if eval_contract_expr_concrete(
+        match eval_contract_expr_concrete(
             req,
             ConcreteScope::FnContract {
                 params: param_map,
@@ -1419,12 +1518,17 @@ fn concrete_entry_preconditions_hold(
                 result_val: None,
                 self_val: None,
             },
-        ) != Some(MirValue::Bool(true))
-        {
-            return false;
+        ) {
+            Ok(MirValue::Bool(true)) => {}
+            Err(ConcreteEvalErr::DivFault) => saw_div_fault = true,
+            _ => return ConcretePrecondStatus::Violated,
         }
     }
-    true
+    if saw_div_fault {
+        ConcretePrecondStatus::DivFault
+    } else {
+        ConcretePrecondStatus::Satisfied
+    }
 }
 
 fn concrete_param_counterexample(
@@ -1444,6 +1548,8 @@ fn concrete_param_counterexample(
 #[derive(Clone, Copy)]
 enum ConcreteGoalCheck<'a> {
     DivSafety,
+    EnsuresDivSafety(&'a Expr),
+    ReturnAliasDivSafety(&'a Expr),
     LoopBase { loop_idx: usize, inv_idx: usize },
     DecreasesNonNeg { loop_idx: usize },
     DecreasesStrict { loop_idx: usize },
@@ -1471,17 +1577,32 @@ fn confirm_or_unknown_with_loops(
             clause
         ));
     };
-    if !concrete_entry_preconditions_hold(
+    match concrete_entry_preconditions_status(
         fdecl,
         &param_map,
         alias_param_preds,
         inline_param_preds,
         global_consts,
     ) {
-        return MirVerifyOutcome::Unknown(format!(
-            "{} could not be proved from loop invariant (model does not satisfy entry preconditions)",
-            clause
-        ));
+        ConcretePrecondStatus::Satisfied => {}
+        ConcretePrecondStatus::DivFault => {
+            if matches!(check, ConcreteGoalCheck::DivSafety) {
+                return MirVerifyOutcome::Refuted {
+                    clause,
+                    counterexample: concrete_param_counterexample(&param_map, None),
+                };
+            }
+            return MirVerifyOutcome::Unknown(format!(
+                "{} could not be proved from loop invariant (entry precondition division fault)",
+                clause
+            ));
+        }
+        ConcretePrecondStatus::Violated => {
+            return MirVerifyOutcome::Unknown(format!(
+                "{} could not be proved from loop invariant (model does not satisfy entry preconditions)",
+                clause
+            ));
+        }
     }
     let trace = run_concrete_mir_trace(mf, loop_by_hdr, &args, global_consts, 200_000);
     match (check, trace) {
@@ -1489,6 +1610,48 @@ fn confirm_or_unknown_with_loops(
             MirVerifyOutcome::Refuted {
                 clause,
                 counterexample: concrete_param_counterexample(&param_map, None),
+            }
+        }
+        (
+            ConcreteGoalCheck::EnsuresDivSafety(expr),
+            ConcreteTraceOutcome::Returned(actual_ret),
+        ) => {
+            let scope = ConcreteScope::FnContract {
+                params: &param_map,
+                global_consts,
+                result_val: Some(&actual_ret),
+                self_val: None,
+            };
+            if eval_contract_expr_concrete(expr, scope) == Err(ConcreteEvalErr::DivFault) {
+                MirVerifyOutcome::Refuted {
+                    clause,
+                    counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
+                }
+            } else {
+                MirVerifyOutcome::Unknown(format!(
+                    "{} could not be proved from loop invariant (concrete execution did not fault)",
+                    clause
+                ))
+            }
+        }
+        (
+            ConcreteGoalCheck::ReturnAliasDivSafety(pred),
+            ConcreteTraceOutcome::Returned(actual_ret),
+        ) => {
+            let scope = ConcreteScope::AliasDecl {
+                global_consts,
+                self_val: &actual_ret,
+            };
+            if eval_contract_expr_concrete(pred, scope) == Err(ConcreteEvalErr::DivFault) {
+                MirVerifyOutcome::Refuted {
+                    clause,
+                    counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
+                }
+            } else {
+                MirVerifyOutcome::Unknown(format!(
+                    "{} could not be proved from loop invariant (concrete execution did not fault)",
+                    clause
+                ))
             }
         }
         (
@@ -1532,7 +1695,7 @@ fn confirm_or_unknown_with_loops(
                 result_val: Some(&actual_ret),
                 self_val: None,
             };
-            if eval_contract_expr_concrete(expr, scope) == Some(MirValue::Bool(false)) {
+            if eval_contract_expr_concrete(expr, scope) == Ok(MirValue::Bool(false)) {
                 MirVerifyOutcome::Refuted {
                     clause,
                     counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
@@ -1549,7 +1712,7 @@ fn confirm_or_unknown_with_loops(
                 global_consts,
                 self_val: &actual_ret,
             };
-            if eval_contract_expr_concrete(pred, scope) == Some(MirValue::Bool(false)) {
+            if eval_contract_expr_concrete(pred, scope) == Ok(MirValue::Bool(false)) {
                 MirVerifyOutcome::Refuted {
                     clause,
                     counterexample: concrete_param_counterexample(&param_map, Some(&actual_ret)),
@@ -2966,10 +3129,17 @@ fn verify_single_fn_via_mir(
             ) {
                 if has_loops {
                     if let MirVerifyOutcome::Refuted { clause, counterexample } = fail {
+                        let div_check = match goal.concrete_check {
+                            ConcreteGoalCheck::Ensures(e) => ConcreteGoalCheck::EnsuresDivSafety(e),
+                            ConcreteGoalCheck::ReturnAliasPred(p) => {
+                                ConcreteGoalCheck::ReturnAliasDivSafety(p)
+                            }
+                            _ => ConcreteGoalCheck::DivSafety,
+                        };
                         return confirm_or_unknown_with_loops(
                             clause,
                             counterexample,
-                            ConcreteGoalCheck::DivSafety,
+                            div_check,
                             fdecl,
                             mf,
                             &loop_by_hdr,
