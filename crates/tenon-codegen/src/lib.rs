@@ -503,6 +503,7 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "gpu_sin", c_symbol: "tenon_gpu_sin", arity: 1, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
     CoreSyscallSpec { tenon_name: "gpu_pow", c_symbol: "tenon_gpu_pow", arity: 2, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
     CoreSyscallSpec { tenon_name: "gpu_tanh", c_symbol: "tenon_gpu_tanh", arity: 1, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
+    CoreSyscallSpec { tenon_name: "tg_host_unsupported", c_symbol: "tenon_tg_host_unsupported", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "text_cstr_ptr", c_symbol: "tenon_text_cstr_ptr", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "CStr" },
     CoreSyscallSpec { tenon_name: "cstr_to_text", c_symbol: "tenon_cstr_to_text", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     // 6. S2 Raw memory ops
@@ -912,6 +913,7 @@ impl JitProgram {
         jit_builder.symbol("tenon_gpu_barrier", systems::tenon_gpu_barrier as *const u8);
         jit_builder.symbol("tenon_gpu_shared_f32", systems::tenon_gpu_shared_f32 as *const u8);
         jit_builder.symbol("tenon_gpu_shared_f16", systems::tenon_gpu_shared_f16 as *const u8);
+        jit_builder.symbol("tenon_tg_host_unsupported", perceus::tenon_tg_host_unsupported as *const u8);
         jit_builder.symbol("tenon_gpu_exp", systems::tenon_gpu_exp as *const u8);
         jit_builder.symbol("tenon_gpu_sqrt", systems::tenon_gpu_sqrt as *const u8);
         jit_builder.symbol("tenon_gpu_rsqrt", systems::tenon_gpu_rsqrt as *const u8);
@@ -1011,13 +1013,25 @@ impl JitProgram {
         jit_builder.symbol("tenon_simd_u8x16_binop", systems::tenon_simd_u8x16_binop as *const u8);
         jit_builder.symbol("tenon_simd_u8x16_reduce_sum", systems::tenon_simd_u8x16_reduce_sum as *const u8);
 
-        // Register dynamic C `extern "C"` symbols via dlsym!
+        // Register dynamic C `extern "C"` symbols via dlsym / lazy `@link` dlopen!
         let mut extern_fns: BTreeMap<String, ExternFnDecl> = BTreeMap::new();
         let mut resolved_externs: BTreeSet<String> = BTreeSet::new();
         for item in &program.items {
             if let Item::ExternFn(ef) = item {
                 extern_fns.insert(ef.name.clone(), ef.clone());
-                if let Some(addr) = systems::lookup_c_symbol(&ef.name) {
+                let mut resolved_addr =
+                    systems::lookup_c_symbol_with_lib(&ef.name, ef.link_lib.as_deref());
+                if resolved_addr.is_none() {
+                    for lib in tenon_syntax::layout::extract_link_libs(&ef.attrs) {
+                        if let Some(addr) =
+                            systems::lookup_c_symbol_with_lib(&ef.name, Some(lib.as_str()))
+                        {
+                            resolved_addr = Some(addr);
+                            break;
+                        }
+                    }
+                }
+                if let Some(addr) = resolved_addr {
                     jit_builder.symbol(&ef.name, addr);
                     resolved_externs.insert(ef.name.clone());
                 }
@@ -1788,6 +1802,7 @@ impl JitProgram {
 
     pub fn call_0(&self, name: &str) -> Result<i64, String> {
         perceus::clear_assert_failed();
+        perceus::clear_runtime_error();
         let addr = *self
             .func_ptrs
             .get(name)
@@ -1795,6 +1810,9 @@ impl JitProgram {
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f();
+        if let Some(err) = perceus::last_runtime_error() {
+            return Err(err);
+        }
         let failed = perceus::last_assert_failed();
         if failed != 0 {
             return Err(format!("assertion failed at line {}", failed));
@@ -1804,6 +1822,7 @@ impl JitProgram {
 
     pub fn call_2(&self, name: &str, a: i64, b: i64) -> Result<i64, String> {
         perceus::clear_assert_failed();
+        perceus::clear_runtime_error();
         let addr = *self
             .func_ptrs
             .get(name)
@@ -1811,6 +1830,9 @@ impl JitProgram {
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f(a, b);
+        if let Some(err) = perceus::last_runtime_error() {
+            return Err(err);
+        }
         let failed = perceus::last_assert_failed();
         if failed != 0 {
             return Err(format!("assertion failed at line {}", failed));
@@ -6343,7 +6365,7 @@ pub fn main() Int {
         assert_eq!(jit.call_0("main").unwrap(), 37);
     }
 
-    static PERCEUS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static PERCEUS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn perceus_records_parse_mutate_cow_and_zero_leaks() {

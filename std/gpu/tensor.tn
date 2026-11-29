@@ -371,22 +371,60 @@ pub pure fn tensor2d_add_relu(a Tensor2D, b Tensor2D) Tensor2D
 // Pure shape-carrying ops verified by Z3 at compile time and lowered by Tenon's Tensor Dataflow
 // Compiler (`tensor_graph.rs`) into auto-fused StableHLO (TPU), CUDA (NVIDIA), and Metal (Apple)
 // with zero manual thread indices, zero manual SMEM, and automatic silicon-roofline scheduling!
+//
+// Host CPU execution status:
+//   - `tg_matmul`: IMPLEMENTED on CPU host for `Float32`, `Float`/`Float64`, `Float16`, `BFloat16`
+//     (FP64 accumulation rounded back to `DType`). Non-float/quantized DTypes fail explicitly.
+//   - All other `tg_*` primitives below currently have NO equivalent CPU host reference and
+//     fail explicitly via `tg_host_unsupported(...)` if invoked on the CPU host rather than
+//     returning placeholder tensors. Static `@gpu_graph` verification and GPU shader export
+//     continue to work normally.
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DType]
     requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_rmsnorm")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Implemented for Float32 / Float / Float64 / Float16 / BFloat16; non-float fails explicitly]
+/// Exact dense 2D matrix multiplication `C[M, N] = A[M, K] @ B[K, N]` (FP64 accumulation -> `DType`).
 pub pure fn tg_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
-    let out List[DType] = list_filled(a.rows * b.cols, a.data[0])
-    Tensor2D { rows = a.rows, cols = b.cols, data = out }
+    let m = a.rows
+    let k = a.cols
+    let n = b.cols
+    let total = m * n
+    var out List[DType] = list_filled(total, a.data[0])
+    comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        var i = 0
+        while i < m invariant len(out) == total {
+            var j = 0
+            while j < n invariant len(out) == total {
+                var acc Float = 0.0
+                var p = 0
+                while p < k {
+                    let av Float = a.data[i * k + p] as Float
+                    let bv Float = b.data[p * n + j] as Float
+                    acc = acc + av * bv
+                    p += 1
+                }
+                out[i * n + j] = acc as DType
+                j += 1
+            }
+            i += 1
+        }
+    } else {
+        let _ = tg_host_unsupported("tg_matmul")
+    }
+    Tensor2D { rows = m, cols = n, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Mixed-precision quantized matrix multiply (`Act[M, K, Float16/BFloat16] @ Weight[K, N, Int4/Q4_0/Q8_0/FP8] -> Act[M, N]`).
 /// Z3 statically proves inner contraction dimension equality (`a.cols == b.rows`); the `@gpu_graph` compiler
 /// automatically selects hardware-optimal packed superblocks (`SB8 uint4`), native TPU `i4`/`W4A8`, or FP8 TC!
@@ -394,18 +432,22 @@ pub pure fn tg_qmatmul[ActDType, WeightDType](a Tensor2D[ActDType], b Tensor2D[W
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
+    let _ = tg_host_unsupported("tg_qmatmul")
     let out List[ActDType] = list_filled(a.rows * b.cols, a.data[0])
     Tensor2D { rows = a.rows, cols = b.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Declarative Rotary Position Embedding (RoPE) shape-preserving transform inside `@gpu_graph`.
 pub pure fn tg_rope[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_rope")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Declarative Grouped-Query Attention (GQA) inside `@gpu_graph`:
 /// Z3 statically proves `q.rows == k.rows == v.rows`, `k.cols == v.cols`, and exact GQA head divisibility `q.cols % k.cols == 0`!
 /// Lowered automatically to Register FlashDecoding (CUDA), 4-SG Split-K FlashDecoding (Metal), or VMEM GQA (TPU StableHLO)!
@@ -414,105 +456,133 @@ pub pure fn tg_gqa_attention[DType](q Tensor2D[DType], k Tensor2D[DType], v Tens
     requires len(q.data) == q.rows * q.cols
     ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
+    let _ = tg_host_unsupported("tg_gqa_attention")
     Tensor2D { rows = q.rows, cols = q.cols, data = q.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_swiglu[DType](gate Tensor2D[DType], up Tensor2D[DType]) Tensor2D[DType]
     requires gate.rows == up.rows && gate.cols == up.cols && len(gate.data) == gate.rows * gate.cols
     ensures result.rows == gate.rows && result.cols == gate.cols && len(result.data) == gate.rows * gate.cols
 {
+    let _ = tg_host_unsupported("tg_swiglu")
     Tensor2D { rows = gate.rows, cols = gate.cols, data = gate.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
     ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
+    let _ = tg_host_unsupported("tg_add")
     Tensor2D { rows = a.rows, cols = a.cols, data = a.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_mul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
     ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
+    let _ = tg_host_unsupported("tg_mul")
     Tensor2D { rows = a.rows, cols = a.cols, data = a.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_silu[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_silu")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_relu[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_relu")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_gelu[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_gelu")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_sub[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
     ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
+    let _ = tg_host_unsupported("tg_sub")
     Tensor2D { rows = a.rows, cols = a.cols, data = a.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_scale[DType](x Tensor2D[DType], factor Float) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
     let _ = factor
+    let _ = tg_host_unsupported("tg_scale")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_layernorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DType]
     requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_layernorm")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_softmax[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_softmax")
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_transpose[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.cols && result.cols == x.rows && len(result.data) == x.rows * x.cols
 {
+    let _ = tg_host_unsupported("tg_transpose")
     Tensor2D { rows = x.cols, cols = x.rows, data = x.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 pub pure fn tg_conv2d[DType](x Tensor2D[DType], w Tensor2D[DType]) Tensor2D[DType]
     requires x.cols == w.rows && len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
     ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
+    let _ = tg_host_unsupported("tg_conv2d")
     let out List[DType] = list_filled(x.rows * w.cols, x.data[0])
     Tensor2D { rows = x.rows, cols = w.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Stage 3 First-Class Ragged-Batch MatMul (`valid_pct` real tokens packed without zero-padding).
 pub pure fn tg_ragged_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], valid_pct Int) Tensor2D[DType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let _ = valid_pct
+    let _ = tg_host_unsupported("tg_ragged_matmul")
     let out List[DType] = list_filled(a.rows * b.cols, a.data[0])
     Tensor2D { rows = a.rows, cols = b.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Stage 3 First-Class Structured Block-Sparse MatMul (`density_pct` non-zero `block_size x block_size` tiles).
 pub pure fn tg_block_sparse_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], density_pct Int, block_size Int) Tensor2D[DType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
@@ -520,19 +590,23 @@ pub pure fn tg_block_sparse_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], 
 {
     let _ = density_pct
     let _ = block_size
+    let _ = tg_host_unsupported("tg_block_sparse_matmul")
     let out List[DType] = list_filled(a.rows * b.cols, a.data[0])
     Tensor2D { rows = a.rows, cols = b.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Stage 3 First-Class Paged KV-Cache Attention inside `@gpu_graph`.
 pub pure fn tg_paged_attention[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
     requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
     requires len(q.data) == q.rows * q.cols
     ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
+    let _ = tg_host_unsupported("tg_paged_attention")
     Tensor2D { rows = q.rows, cols = q.cols, data = q.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Horizontal Weight-Packed 3-way QKV Projection (`X @ [Wq || Wk || Wv]` -> single wide `64x64` AMX GEMM when `horiz_pack` ON!).
 pub pure fn tg_qkv_proj[DType](
     x Tensor2D[DType],
@@ -545,10 +619,12 @@ pub pure fn tg_qkv_proj[DType](
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == wq.cols * 3 && len(result.data) == x.rows * wq.cols * 3
 {
+    let _ = tg_host_unsupported("tg_qkv_proj")
     let out List[DType] = list_filled(x.rows * wq.cols * 3, x.data[0])
     Tensor2D { rows = x.rows, cols = wq.cols * 3, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Zero-Copy Buffer-Donated Fused 128-bit AdamW Update (`param, grad, m, v` -> in-place update when `buffer_donation` ON!).
 pub pure fn tg_adamw_step[DType](
     param Tensor2D[DType],
@@ -562,9 +638,11 @@ pub pure fn tg_adamw_step[DType](
     requires len(param.data) == param.rows * param.cols
     ensures result.rows == param.rows && result.cols == param.cols && len(result.data) == param.rows * param.cols
 {
+    let _ = tg_host_unsupported("tg_adamw_step")
     Tensor2D { rows = param.rows, cols = param.cols, data = param.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Online Monoid Fused Cross-Entropy Loss + In-Place Backward `dlogits` (zero O(BT*V) probs scratch when `online_monoid` ON!).
 pub pure fn tg_cross_entropy[DType](
     logits Tensor2D[DType],
@@ -573,9 +651,11 @@ pub pure fn tg_cross_entropy[DType](
     requires logits.rows == targets.rows && targets.cols == 1 && len(logits.data) == logits.rows * logits.cols
     ensures result.rows == logits.rows && result.cols == logits.cols && len(result.data) == logits.rows * logits.cols
 {
+    let _ = tg_host_unsupported("tg_cross_entropy")
     Tensor2D { rows = logits.rows, cols = logits.cols, data = logits.data }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Auto Mixed-Precision Fused Single-Pass RMSNorm + Dynamic Quant W8A8/FP8 Contraction (`amp_dyn_quant`).
 pub pure fn tg_amp_matmul[DType](
     x Tensor2D[DType],
@@ -586,19 +666,23 @@ pub pure fn tg_amp_matmul[DType](
     requires len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
     ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
+    let _ = tg_host_unsupported("tg_amp_matmul")
     let out List[DType] = list_filled(x.rows * w.cols, x.data[0])
     Tensor2D { rows = x.rows, cols = w.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Symbolic Dynamic-Shape Multi-Version Bucketed MatMul (`M_actual` set at runtime with ZERO padding & ZERO JIT recompile!).
 pub pure fn tg_dyn_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
+    let _ = tg_host_unsupported("tg_dyn_matmul")
     let out List[DType] = list_filled(a.rows * b.cols, a.data[0])
     Tensor2D { rows = a.rows, cols = b.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// Zero-`im2col` Implicit GEMM 3x3 Conv2d (`x: [H*W, C_in]`, `w: [9*C_in, C_out]` -> `[H*W, C_out]`).
 pub pure fn tg_conv2d_3x3[DType](
     x Tensor2D[DType],
@@ -611,14 +695,17 @@ pub pure fn tg_conv2d_3x3[DType](
 {
     let _ = in_h
     let _ = in_w
+    let _ = tg_host_unsupported("tg_conv2d_3x3")
     let out List[DType] = list_filled(x.rows * w.cols, x.data[0])
     Tensor2D { rows = x.rows, cols = w.cols, data = out }
 }
 
+/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
 /// First-Class Associative Parallel Scan (`h_t = a_t * h_{t-1} + b_t` for Mamba/SSM/Linear-Attention, O(log L) parallel depth!).
 pub pure fn tg_scan[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
     ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
+    let _ = tg_host_unsupported("tg_scan")
     Tensor2D { rows = a.rows, cols = a.cols, data = a.data }
 }

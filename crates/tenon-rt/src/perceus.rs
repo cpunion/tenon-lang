@@ -1,5 +1,6 @@
 use std::alloc::{Layout, alloc, dealloc};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 pub const TAG_ERR: i64 = 0;
 pub const TAG_OK: i64 = 1;
@@ -32,6 +33,11 @@ static ASYNC_POLLS: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_SUSPENDS: AtomicUsize = AtomicUsize::new(0);
 static LAST_ASSERT_FAILED: AtomicI64 = AtomicI64::new(0);
 static LAST_PRINTED: AtomicI64 = AtomicI64::new(0);
+static ABORT_ON_HOST_ERROR: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static LAST_RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PerceusStats {
@@ -73,6 +79,44 @@ pub fn last_assert_failed() -> i64 {
 
 pub fn last_printed() -> i64 {
     LAST_PRINTED.load(Ordering::SeqCst)
+}
+
+pub fn set_abort_on_host_error(abort: bool) {
+    ABORT_ON_HOST_ERROR.store(abort, Ordering::SeqCst);
+}
+
+pub fn clear_runtime_error() {
+    LAST_RUNTIME_ERROR.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+pub fn last_runtime_error() -> Option<String> {
+    LAST_RUNTIME_ERROR.with(|slot| slot.borrow().clone())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_tg_host_unsupported(op_name: i64) -> i64 {
+    let name = read_text(op_name);
+    let msg = if name.is_empty() {
+        "GPU tensor primitive has no equivalent CPU host implementation (execute on GPU via shader export/dispatch, not host fallback)".to_string()
+    } else {
+        format!(
+            "GPU tensor primitive `{}` has no equivalent CPU host implementation (execute on GPU via shader export/dispatch, not host fallback)",
+            name
+        )
+    };
+    if ABORT_ON_HOST_ERROR.load(Ordering::SeqCst) {
+        eprintln!("TENON RUNTIME ERROR: {}", msg);
+        std::process::exit(1);
+    }
+    LAST_RUNTIME_ERROR.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(msg);
+        }
+    });
+    0
 }
 
 #[unsafe(no_mangle)]

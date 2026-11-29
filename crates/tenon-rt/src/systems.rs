@@ -32,11 +32,77 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: std::ffi::c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+#[cfg(unix)]
+static DLOPEN_CACHE: OnceLock<Mutex<BTreeMap<String, usize>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn dlopen_cached(lib_name: &str) -> Option<*mut c_void> {
+    let cache = DLOPEN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&addr) = guard.get(lib_name) {
+            return if addr == 0 { None } else { Some(addr as *mut c_void) };
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if lib_name.contains('/') || lib_name.contains(".so") || lib_name.contains(".dylib") {
+        candidates.push(lib_name.to_string());
+    } else {
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(format!("lib{}.dylib", lib_name));
+            candidates.push(format!("/usr/lib/lib{}.dylib", lib_name));
+            candidates.push(format!("/opt/homebrew/lib/lib{}.dylib", lib_name));
+            candidates.push(format!("/usr/local/lib/lib{}.dylib", lib_name));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            candidates.push(format!("lib{}.so", lib_name));
+            candidates.push(format!("lib{}.so.0", lib_name));
+            candidates.push(format!("lib{}.so.1", lib_name));
+            candidates.push(format!("lib{}.so.3", lib_name));
+            candidates.push(format!("lib{}.so.4", lib_name));
+            candidates.push(format!("lib{}.so.1.1", lib_name));
+            candidates.push(format!("lib{}.so.6", lib_name));
+        }
+    }
+    // RTLD_LAZY = 1 on both Linux and macOS; RTLD_LOCAL = 0 on Linux, 4 on macOS.
+    #[cfg(target_os = "macos")]
+    let flags: std::ffi::c_int = 0x1 | 0x4;
+    #[cfg(not(target_os = "macos"))]
+    let flags: std::ffi::c_int = 0x1;
+
+    let mut opened: *mut c_void = std::ptr::null_mut();
+    for cand in &candidates {
+        if let Ok(cpath) = CString::new(cand.as_str()) {
+            let h = unsafe { dlopen(cpath.as_ptr(), flags) };
+            if !h.is_null() {
+                opened = h;
+                break;
+            }
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(lib_name.to_string(), opened as usize);
+    }
+    if opened.is_null() {
+        None
+    } else {
+        Some(opened)
+    }
 }
 
 /// Resolve a C ABI symbol from the current process / loaded dynamic libraries (libc, libm, etc.).
 pub fn lookup_c_symbol(name: &str) -> Option<*const u8> {
+    lookup_c_symbol_with_lib(name, None)
+}
+
+/// Resolve a C ABI symbol, lazily `dlopen`-ing `@link("<lib>")` shared libraries when the symbol
+/// is not already linked into the host executable (e.g. `libsqlite3.so.0` on Linux CI).
+pub fn lookup_c_symbol_with_lib(name: &str, link_lib: Option<&str>) -> Option<*const u8> {
     #[cfg(unix)]
     {
         let cstr = CString::new(name).ok()?;
@@ -45,15 +111,27 @@ pub fn lookup_c_symbol(name: &str) -> Option<*const u8> {
         #[cfg(not(target_os = "macos"))]
         let rtld_default = std::ptr::null_mut();
         let ptr = unsafe { dlsym(rtld_default, cstr.as_ptr()) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(ptr as *const u8)
+        if !ptr.is_null() {
+            return Some(ptr as *const u8);
         }
+        let inferred = if link_lib.is_none() && name.starts_with("sqlite3_") {
+            Some("sqlite3")
+        } else {
+            link_lib
+        };
+        if let Some(lib) = inferred {
+            if let Some(handle) = dlopen_cached(lib) {
+                let p2 = unsafe { dlsym(handle, cstr.as_ptr()) };
+                if !p2.is_null() {
+                    return Some(p2 as *const u8);
+                }
+            }
+        }
+        None
     }
     #[cfg(not(unix))]
     {
-        let _ = name;
+        let _ = (name, link_lib);
         None
     }
 }

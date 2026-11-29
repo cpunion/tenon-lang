@@ -126,6 +126,17 @@ void tenon_rt_overflow_trap(int64_t line) {
     exit(1);
 }
 
+int64_t tenon_tg_host_unsupported(int64_t op_name_obj) {
+    TenonObj* s = (TenonObj*)(uintptr_t)op_name_obj;
+    if (s && s->len > 0) {
+        fprintf(stderr, "TENON RUNTIME ERROR: GPU tensor primitive `%.*s` has no equivalent CPU host implementation (execute on GPU via shader export/dispatch, not host fallback)\n", (int)s->len, (const char*)s->fields);
+    } else {
+        fprintf(stderr, "TENON RUNTIME ERROR: GPU tensor primitive has no equivalent CPU host implementation (execute on GPU via shader export/dispatch, not host fallback)\n");
+    }
+    exit(1);
+    return 0;
+}
+
 int64_t tenon_rt_print_int(int64_t v) {
     printf("%lld\n", (long long)v);
     return v;

@@ -121,3 +121,16 @@ test fn test_variadic_nd_tensor_and_verified_reshape() {
     let badded Tensor3D[2, 2, 2] = nd_broadcast_add_last(bc, bias1d, 4, 2)
     assert float_to_int(badded.data[0] as Float) == 11 && float_to_int(badded.data[1] as Float) == 22
 }
+
+test fn test_tg_matmul_exact_host_reference() {
+    let a1 Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
+    let b1 Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [3.0 as Float32])
+    let c1 Matrix[1, 1, Float32] = tg_matmul(a1, b1)
+    assert c1.rows == 1 && c1.cols == 1 && len(c1.data) == 1
+    assert float_to_int(c1.data[0] as Float) == 6
+
+    let ah Matrix[1, 1, Float16] = tensor2d_of(1, 1, [2.0 as Float16])
+    let bh Matrix[1, 1, Float16] = tensor2d_of(1, 1, [3.0 as Float16])
+    let ch Matrix[1, 1, Float16] = tg_matmul(ah, bh)
+    assert float_to_int(ch.data[0] as Float) == 6
+}

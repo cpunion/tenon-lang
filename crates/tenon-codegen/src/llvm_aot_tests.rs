@@ -3162,6 +3162,215 @@ pub fn main() Int {
     }
 }
 
+#[test]
+fn p0_tg_matmul_exact_and_unimplemented_tg_host_fail_closed_jit_and_aot() {
+    let root_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let pid = std::process::id();
+
+    // 1. Exact `tg_matmul([2], [3]) => 6` across Float32, Float, Float16, BFloat16 + 2x3 @ 3x2,
+    //    AND coexist with an unexecuted `@gpu_graph` using `tg_rmsnorm`/`tg_add` for shader export!
+    let ok_src = r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+
+@gpu_graph("tensor_dataflow")
+pub pure fn mm_1x1(a Matrix[1, 1, Float32], b Matrix[1, 1, Float32]) Matrix[1, 1, Float32] {
+    tg_matmul(a, b)
+}
+
+@gpu_graph("tensor_dataflow")
+pub pure fn gpu_only_norm_add(
+    x  Matrix[4, 4, Float16],
+    nw Matrix[1, 4, Float16],
+    b  Matrix[4, 4, Float16],
+) Matrix[4, 4, Float16] {
+    let h = tg_rmsnorm(x, nw)
+    tg_add(h, b)
+}
+
+pub fn main() Int {
+    // Core acceptance check: tg_matmul([2], [3]) == 6
+    let a1 Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
+    let b1 Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [3.0 as Float32])
+    let c1 Matrix[1, 1, Float32] = mm_1x1(a1, b1)
+    let r_f32 = float_to_int(c1.data[0] as Float)
+    assert r_f32 == 6
+
+    // Float64 / Float
+    let af Matrix[1, 1, Float] = tensor2d_of(1, 1, [2.0])
+    let bf Matrix[1, 1, Float] = tensor2d_of(1, 1, [3.0])
+    let cf Matrix[1, 1, Float] = tg_matmul(af, bf)
+    assert float_to_int(cf.data[0]) == 6
+
+    // Float16 & BFloat16
+    let ah Matrix[1, 1, Float16] = tensor2d_of(1, 1, [2.0 as Float16])
+    let bh Matrix[1, 1, Float16] = tensor2d_of(1, 1, [3.0 as Float16])
+    let ch Matrix[1, 1, Float16] = tg_matmul(ah, bh)
+    assert float_to_int(ch.data[0] as Float) == 6
+
+    let ab Matrix[1, 1, BFloat16] = tensor2d_of(1, 1, [2.0 as BFloat16])
+    let bb Matrix[1, 1, BFloat16] = tensor2d_of(1, 1, [3.0 as BFloat16])
+    let cb Matrix[1, 1, BFloat16] = tg_matmul(ab, bb)
+    assert float_to_int(cb.data[0] as Float) == 6
+
+    // 2x3 @ 3x2 = [[58, 64], [139, 154]]
+    let a23 Matrix[2, 3, Float32] = tensor2d_from_data(2, 3, [
+        1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
+        4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
+    ])
+    let b32 Matrix[3, 2, Float32] = tensor2d_from_data(3, 2, [
+        7.0 as Float32, 8.0 as Float32,
+        9.0 as Float32, 10.0 as Float32,
+        11.0 as Float32, 12.0 as Float32,
+    ])
+    let c22 Matrix[2, 2, Float32] = tg_matmul(a23, b32)
+    assert c22.rows == 2 && c22.cols == 2 && len(c22.data) == 4
+    assert float_to_int(c22.data[0] as Float) == 58
+    assert float_to_int(c22.data[1] as Float) == 64
+    assert float_to_int(c22.data[2] as Float) == 139
+    assert float_to_int(c22.data[3] as Float) == 154
+
+    r_f32
+}
+"#;
+    let entry_ok = root_dir
+        .join("target")
+        .join(format!("test_p0_tg_matmul_ok_{}.tn", pid));
+    fs::write(&entry_ok, ok_src).expect("write tg_matmul ok test");
+    let prog_ok = tenon_syntax::load_program_with_imports(&entry_ok).expect("load tg_matmul ok test");
+    let _ = fs::remove_file(&entry_ok);
+    let rep_ok = tenon_verify::check_program(&prog_ok);
+    assert!(rep_ok.ok, "tg_matmul ok verify failed: {:?}", rep_ok.diagnostics);
+
+    // Cranelift JIT check (zero leaks)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog_ok).expect("JIT compile tg_matmul ok");
+        assert_eq!(jit.call_0("main").expect("JIT run tg_matmul ok"), 6);
+        let st = crate::perceus::snapshot_stats();
+        assert_eq!(st.live_objects, 0, "JIT tg_matmul leaked objects: {:?}", st);
+    }
+
+    // LLVM AOT check (zero leaks)
+    let bin_ok = std::env::temp_dir().join(format!("tenon_p0_tg_matmul_ok_{}", pid));
+    let mut opts_ok = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts_ok.apply_verified_mir(&rep_ok.mir);
+    let (_art, run_ok) = compile_and_run_for_test(&prog_ok, &bin_ok, &opts_ok).expect("AOT tg_matmul ok");
+    let out_ok = String::from_utf8_lossy(&run_ok.stdout);
+    assert!(
+        run_ok.status.success() && out_ok.contains("main() => 6") && out_ok.contains("live_objects=0"),
+        "AOT tg_matmul ok failed:\nstdout={}\nstderr={}",
+        out_ok,
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+
+    // 2. Host execution of unimplemented `tg_*` primitives (and non-float `tg_matmul`) MUST fail
+    //    explicitly in BOTH Cranelift JIT and LLVM AOT — never silently returning placeholder data!
+    let fail_cases: &[(&str, &str)] = &[
+        (
+            "tg_rmsnorm",
+            r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let x Matrix[1, 2, Float32] = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
+    let nw Matrix[1, 2, Float32] = tensor2d_from_data(1, 2, [1.0 as Float32, 1.0 as Float32])
+    let y = tg_rmsnorm(x, nw)
+    float_to_int(y.data[0] as Float)
+}
+"#,
+        ),
+        (
+            "tg_qmatmul",
+            r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a Matrix[1, 1, Float16] = tensor2d_of(1, 1, [2.0 as Float16])
+    let b Matrix[1, 1, Q4_0] = tensor2d_of(1, 1, [3 as Q4_0])
+    let c = tg_qmatmul(a, b)
+    float_to_int(c.data[0] as Float)
+}
+"#,
+        ),
+        (
+            "tg_matmul",
+            r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a Matrix[1, 1, Q4_0] = tensor2d_of(1, 1, [2 as Q4_0])
+    let b Matrix[1, 1, Q4_0] = tensor2d_of(1, 1, [3 as Q4_0])
+    let c = tg_matmul(a, b)
+    c.data[0] as Int
+}
+"#,
+        ),
+    ];
+
+    for (op_name, src) in fail_cases {
+        let entry = root_dir
+            .join("target")
+            .join(format!("test_p0_tg_fail_{}_{}.tn", op_name, pid));
+        fs::write(&entry, src).expect("write tg fail test");
+        let prog = tenon_syntax::load_program_with_imports(&entry).expect("load tg fail test");
+        let _ = fs::remove_file(&entry);
+        let rep = tenon_verify::check_program(&prog);
+        assert!(
+            rep.ok,
+            "static verification for `{}` should pass so @gpu_graph shape proofs stay intact: {:?}",
+            op_name,
+            rep.diagnostics
+        );
+
+        // Cranelift JIT MUST return Err naming the primitive
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            crate::perceus::reset_stats();
+            let jit = crate::JitProgram::compile(&prog).expect("JIT compile tg fail test");
+            let err = jit
+                .call_0("main")
+                .expect_err(&format!("JIT host call to `{}` MUST fail explicitly", op_name));
+            assert!(
+                err.contains(op_name) && err.contains("no equivalent CPU host implementation"),
+                "unexpected JIT error for `{}`: {}",
+                op_name,
+                err
+            );
+            let st = crate::perceus::snapshot_stats();
+            assert_eq!(st.live_objects, 0, "JIT fail path for `{}` leaked: {:?}", op_name, st);
+        }
+
+        // LLVM AOT MUST exit non-zero with clear stderr naming the primitive
+        let bin = std::env::temp_dir().join(format!("tenon_p0_tg_fail_{}_{}", op_name, pid));
+        let mut opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        opts.apply_verified_mir(&rep.mir);
+        let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT compile tg fail test");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success()
+                && stderr.contains(op_name)
+                && stderr.contains("no equivalent CPU host implementation"),
+            "AOT host call to `{}` MUST exit non-zero with clear error:\nstatus={:?}\nstdout={}\nstderr={}",
+            op_name,
+            run.status,
+            String::from_utf8_lossy(&run.stdout),
+            stderr
+        );
+    }
+}
+
 
 
 

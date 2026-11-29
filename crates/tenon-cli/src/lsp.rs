@@ -1703,14 +1703,37 @@ impl LspServer {
                         ));
                     }
                     if f.attrs.iter().any(|a| a.name == "kernel") {
-                        let has_gpu_err = rep.diagnostics.iter().any(|d| {
-                            (d.code == "E0842" || d.code == "E0843")
+                        let has_barrier_err = rep.diagnostics.iter().any(|d| {
+                            d.code == "E0842"
                                 && d.span.start >= fn_start
                                 && d.span.start <= fn_end
                         });
-                        if !has_gpu_err {
-                            badges.push("⚡ @kernel: E0842 barrier-uniform · E0843 race-free (MSL + WGSL)".into());
-                        }
+                        let has_write_err = rep.diagnostics.iter().any(|d| {
+                            d.code == "E0843"
+                                && d.span.start >= fn_start
+                                && d.span.start <= fn_end
+                        });
+                        let has_write_proof = rep.proofs.iter().any(|p| {
+                            p.span.start >= fn_start
+                                && p.span.start <= fn_end
+                                && p.obligation.contains("disjoint-write")
+                        });
+                        let barrier_lbl = if has_barrier_err {
+                            "E0842 barrier-divergent"
+                        } else {
+                            "E0842 barrier-uniform"
+                        };
+                        let write_lbl = if has_write_err {
+                            "E0843 write-conflict"
+                        } else if has_write_proof {
+                            "E0843 write-disjoint proved"
+                        } else {
+                            "E0843 write-disjoint unproved"
+                        };
+                        badges.push(format!(
+                            "⚡ @kernel: {} · {} (MSL + WGSL)",
+                            barrier_lbl, write_lbl
+                        ));
                     }
                     if let Some(plan) = rep.mir.gpu_graphs.iter().find(|g| g.fn_name == f.name) {
                         let fused_summary = if plan.fusions.is_empty() {
@@ -3289,9 +3312,12 @@ pub pure fn bad_pos(x Int where self >= 0) Pos {
         assert!(
             lenses.iter().any(|l| {
                 let t = l["command"]["title"].as_str().unwrap_or("");
-                t.contains("@kernel") && t.contains("E0842") && t.contains("E0843")
+                t.contains("@kernel")
+                    && t.contains("E0842 barrier-uniform")
+                    && t.contains("E0843 write-disjoint unproved")
+                    && !t.contains("race-free")
             }),
-            "expected @kernel safety CodeLens, got {:?}",
+            "expected honest @kernel CodeLens without false race-free claim, got {:?}",
             lenses
         );
         assert!(

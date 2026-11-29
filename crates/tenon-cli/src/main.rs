@@ -548,7 +548,10 @@ fn cmd_run(args: &[String]) -> ExitCode {
         jit.compiled_fns.len(),
         jit.derived_parsers
     );
-    match jit.call_0("main") {
+    tenon_codegen::perceus::set_abort_on_host_error(true);
+    let call_res = jit.call_0("main");
+    tenon_codegen::perceus::set_abort_on_host_error(false);
+    match call_res {
         Ok(val) => {
             let st = tenon_codegen::perceus::snapshot_stats();
             println!("main() => {}", val);

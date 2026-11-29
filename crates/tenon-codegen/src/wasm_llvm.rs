@@ -580,6 +580,7 @@ int64_t tenon_gpu_wgid_y(void) { return 0; }
 int64_t tenon_gpu_barrier(void) { return 0; }
 int64_t tenon_gpu_shared_f32(int64_t n) { int64_t z = 0; return tenon_flat_list_filled(n, 4, &z); }
 int64_t tenon_gpu_shared_f16(int64_t n) { int64_t z = 0; return tenon_flat_list_filled(n, 2, &z); }
+int64_t tenon_tg_host_unsupported(int64_t op_name) { (void)op_name; __builtin_trap(); return 0; }
 int64_t tenon_gpu_exp(int64_t x) { return x; }
 int64_t tenon_gpu_sqrt(int64_t x) { return x; }
 int64_t tenon_gpu_rsqrt(int64_t x) { return x; }

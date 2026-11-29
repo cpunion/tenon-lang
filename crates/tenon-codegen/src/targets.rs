@@ -394,6 +394,7 @@ static void tn_fs_copy(void* dst, const void* src, size_t n) {
 
 void tenon_rt_assert_fail(int64_t line) { (void)line; for (;;) {} }
 void tenon_rt_overflow_trap(int64_t line) { (void)line; for (;;) {} }
+int64_t tenon_tg_host_unsupported(int64_t op_name) { (void)op_name; for (;;) {} }
 int64_t tenon_rt_print_int(int64_t v) { return v; }
 int64_t tenon_arena_enter(void) { return (int64_t)g_tn_heap_off; }
 void tenon_arena_exit(int64_t mark) {

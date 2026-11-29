@@ -6940,4 +6940,299 @@ pub fn caller_impure_unsupported(x Int) Int
             );
         }
     }
+
+    #[test]
+    fn p0_gpu_kernel_truthful_proofs_barriers_and_race_rejection() {
+        // 1. Legitimate kernels pass check_program and MUST NOT emit any false disjoint-write
+        //    race-freedom proof label (only separate barrier-uniformity check proof).
+        let ok_src = r#"
+@kernel("elementwise")
+pub pure fn ok_1d(x List[Float32], inout out List[Float32], n UInt32) {
+    let i = gpu_global_id_x()
+    if i < (n as Int) {
+        out[i] = x[i]
+    }
+}
+
+@kernel
+pub fn ok_2d_and_tiled(a List[Float32], inout c List[Float32], m UInt32, n UInt32) {
+    var tile = gpu_shared_f32(16)
+    let lx = gpu_local_id_x()
+    let ly = gpu_local_id_y()
+    let row = gpu_group_id_y() * 4 + ly
+    let col = gpu_group_id_x() * 4 + lx
+    tile[ly * 4 + lx] = a[row * (n as Int) + col]
+    let _ = gpu_barrier()
+    if row < (m as Int) && col < (n as Int) {
+        c[row * (n as Int) + col] = tile[ly * 4 + lx]
+    }
+}
+
+@kernel
+pub fn ok_uniform_return_and_group_barrier(inout out List[Float32], n UInt32) {
+    if (n as Int) == 0 {
+        return
+    }
+    if gpu_group_id_x() == 0 {
+        let _ = gpu_barrier()
+    }
+    var x = gpu_global_id_x()
+    x = 0
+    if x == 0 {
+        let _ = gpu_barrier()
+    }
+    let i = gpu_global_id_x()
+    out[i] = 1.0 as Float32
+}
+"#;
+        let ok_rep = check_program(&parse(ok_src).expect("parse ok gpu kernels"));
+        assert!(ok_rep.ok, "valid kernels should pass, got {:?}", ok_rep.diagnostics);
+        assert!(
+            !ok_rep.proofs.iter().any(|p| {
+                let o = p.obligation.to_lowercase();
+                o.contains("race-free") || o.contains("disjoint-write")
+            }),
+            "MUST NOT emit false disjoint-write / race-freedom proof label, got {:?}",
+            ok_rep.proofs
+        );
+        assert!(
+            ok_rep.proofs.iter().any(|p| p.obligation.contains("barrier-uniformity")),
+            "expected separate barrier-uniformity proof record, got {:?}",
+            ok_rep.proofs
+        );
+
+        // 2. E0843: Known non-injective, constant-reassigned, workgroup-local-only, and
+        //    cross-write-site colliding GPU writes MUST all be rejected!
+        let race_cases: &[(&str, &str)] = &[
+            (
+                "const_zero",
+                r#"
+@kernel
+pub fn bad_const(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[0] = x[i]
+}
+"#,
+            ),
+            (
+                "mod_two",
+                r#"
+@kernel
+pub fn bad_mod(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[i % 2] = x[i]
+}
+"#,
+            ),
+            (
+                "div_two",
+                r#"
+@kernel
+pub fn bad_div(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[i / 2] = x[i]
+}
+"#,
+            ),
+            (
+                "scaled_div_two",
+                r#"
+@kernel
+pub fn bad_scaled_div(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[(i / 2) * 2] = x[i]
+}
+"#,
+            ),
+            (
+                "zero_mul_i",
+                r#"
+@kernel
+pub fn bad_zero_mul(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[0 * i] = x[i]
+}
+"#,
+            ),
+            (
+                "i_minus_i",
+                r#"
+@kernel
+pub fn bad_sub_self(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[i - i] = x[i]
+}
+"#,
+            ),
+            (
+                "reassigned_to_const",
+                r#"
+@kernel
+pub fn bad_reassigned(x List[Float32], inout out List[Float32]) {
+    var i = gpu_global_id_x()
+    i = 0
+    out[i] = x[0]
+}
+"#,
+            ),
+            (
+                "local_id_cross_workgroup",
+                r#"
+@kernel
+pub fn bad_lid(x List[Float32], inout out List[Float32]) {
+    let lid = gpu_local_id_x()
+    out[lid] = x[lid]
+}
+"#,
+            ),
+            (
+                "cross_write_site_adjacent",
+                r#"
+@kernel
+pub fn bad_cross_site(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[i] = x[i]
+    out[i + 1] = x[i]
+}
+"#,
+            ),
+            (
+                "cross_write_site_scaled",
+                r#"
+@kernel
+pub fn bad_cross_scaled(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[i] = x[i]
+    out[2 * i] = x[i]
+}
+"#,
+            ),
+        ];
+        for (name, src) in race_cases {
+            let rep = check_program(&parse(src).unwrap_or_else(|e| panic!("parse {}: {}", name, e)));
+            assert!(
+                !rep.ok && rep.diagnostics.iter().any(|d| d.code == "E0843"),
+                "race case `{}` MUST be rejected with E0843, got {:?}",
+                name,
+                rep.diagnostics
+            );
+        }
+
+        // 3. E0842: Divergent barriers in `else if`, `match`, nested exprs, early `return`,
+        //    and loop-divergent `break`/`return` MUST all be rejected!
+        let barrier_cases: &[(&str, &str)] = &[
+            (
+                "else_if_barrier",
+                r#"
+@kernel
+pub fn bad_else_if(inout out List[Float32], n UInt32) {
+    let i = gpu_global_id_x()
+    if (n as Int) == 0 {
+        out[i] = 0.0 as Float32
+    } else if i < (n as Int) {
+        let _ = gpu_barrier()
+        out[i] = 1.0 as Float32
+    }
+}
+"#,
+            ),
+            (
+                "match_barrier",
+                r#"
+@kernel
+pub fn bad_match(inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    match i {
+        0 => {
+            let _ = gpu_barrier()
+        }
+        _ => {}
+    }
+    out[i] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "nested_expr_barrier",
+                r#"
+@kernel
+pub fn bad_nested(inout out List[Float32], n UInt32) {
+    let i = gpu_global_id_x()
+    let v Float32 = if i < (n as Int) {
+        let _ = gpu_barrier()
+        1.0 as Float32
+    } else {
+        0.0 as Float32
+    }
+    out[i] = v
+}
+"#,
+            ),
+            (
+                "after_divergent_early_return",
+                r#"
+@kernel
+pub fn bad_early_ret(inout out List[Float32], n UInt32) {
+    let i = gpu_global_id_x()
+    if i >= (n as Int) {
+        return
+    }
+    let _ = gpu_barrier()
+    out[i] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "loop_with_divergent_break",
+                r#"
+@kernel
+pub fn bad_loop_break(inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    var k = 0
+    while k < 4 {
+        let _ = gpu_barrier()
+        if i == k {
+            break
+        }
+        k += 1
+    }
+    out[i] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "loop_with_divergent_return",
+                r#"
+@kernel
+pub fn bad_loop_ret(inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    var k = 0
+    while k < 4 {
+        let _ = gpu_barrier()
+        if i == k {
+            return
+        }
+        k += 1
+    }
+    out[i] = 1.0 as Float32
+}
+"#,
+            ),
+        ];
+        for (name, src) in barrier_cases {
+            let rep = check_program(&parse(src).unwrap_or_else(|e| panic!("parse {}: {}", name, e)));
+            assert!(
+                !rep.ok && rep.diagnostics.iter().any(|d| d.code == "E0842"),
+                "barrier case `{}` MUST be rejected with E0842, got {:?}",
+                name,
+                rep.diagnostics
+            );
+            assert!(
+                !rep.proofs.iter().any(|p| p.obligation.contains("barrier-uniformity")),
+                "barrier case `{}` MUST NOT emit barrier-uniformity proof, got {:?}",
+                name,
+                rep.proofs
+            );
+        }
+    }
 }
