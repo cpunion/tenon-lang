@@ -7218,6 +7218,103 @@ pub fn bad_loop_ret(inout out List[Float32]) {
 }
 "#,
             ),
+            (
+                "multi_iter_two_backedge_loop_divergence",
+                r#"
+@kernel
+pub fn bad_two_backedge_loop(inout out List[Float32]) {
+    let lane = gpu_local_id_x()
+    var limit = 2
+    var next_limit = 2
+    var i = 0
+    while i < limit {
+        let _ = gpu_barrier()
+        limit = next_limit
+        next_limit = lane + 1
+        i += 1
+    }
+    out[gpu_global_id_x()] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "multi_iter_four_hop_chain_divergence",
+                r#"
+@kernel
+pub fn bad_four_hop_loop(inout out List[Float32]) {
+    let lane = gpu_local_id_x()
+    var a = 0
+    var b = 0
+    var c = 0
+    var d = 0
+    var k = 0
+    while k < 8 {
+        if a > 0 {
+            let _ = gpu_barrier()
+        }
+        a = b
+        b = c
+        c = d
+        d = lane
+        k += 1
+    }
+    out[gpu_global_id_x()] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "continue_backedge_divergence",
+                r#"
+@kernel
+pub fn bad_continue_backedge(inout out List[Float32]) {
+    let lane = gpu_local_id_x()
+    var x = 0
+    var k = 0
+    while k < 4 {
+        if x > 0 {
+            let _ = gpu_barrier()
+        }
+        if k == 1 {
+            x = lane
+            k += 1
+            continue
+        }
+        x = 0
+        k += 1
+    }
+    out[gpu_global_id_x()] = 1.0 as Float32
+}
+"#,
+            ),
+            (
+                "shared_mem_tainted_barrier",
+                r#"
+@kernel
+pub fn bad_shared_mem_taint(inout out List[Float32]) {
+    var tile = gpu_shared_f32(16)
+    let lane = gpu_local_id_x()
+    tile[0] = lane as Float32
+    if tile[0] > (0.0 as Float32) {
+        let _ = gpu_barrier()
+    }
+    out[gpu_global_id_x()] = tile[0]
+}
+"#,
+            ),
+            (
+                "unanalyzed_helper_cond_barrier",
+                r#"
+pure fn mystery(x Int) Int { x + 1 }
+
+@kernel
+pub fn bad_helper_cond_barrier(inout out List[Float32]) {
+    if mystery(0) > 0 {
+        let _ = gpu_barrier()
+    }
+    out[gpu_global_id_x()] = 1.0 as Float32
+}
+"#,
+            ),
         ];
         for (name, src) in barrier_cases {
             let rep = check_program(&parse(src).unwrap_or_else(|e| panic!("parse {}: {}", name, e)));
@@ -7234,5 +7331,25 @@ pub fn bad_loop_ret(inout out List[Float32]) {
                 rep.proofs
             );
         }
+
+        // 4. Unanalyzed callee inside `@kernel`: MUST NOT falsely claim `workgroup-uniform barriers`.
+        let unproved_src = r#"
+pure fn helper_scale(x Float32) Float32 { x * (2.0 as Float32) }
+
+@kernel
+pub fn unproved_helper_kernel(x List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    out[i] = helper_scale(x[i])
+}
+"#;
+        let unproved_rep = check_program(&parse(unproved_src).expect("parse unproved helper kernel"));
+        assert!(
+            !unproved_rep
+                .proofs
+                .iter()
+                .any(|p| p.obligation.contains("barrier-uniformity")),
+            "kernel with unanalyzed callee MUST NOT claim workgroup-uniform barriers, got {:?}",
+            unproved_rep.proofs
+        );
     }
 }

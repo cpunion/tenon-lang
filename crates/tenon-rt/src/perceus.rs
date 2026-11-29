@@ -1,6 +1,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub const TAG_ERR: i64 = 0;
 pub const TAG_OK: i64 = 1;
@@ -35,8 +36,70 @@ static LAST_ASSERT_FAILED: AtomicI64 = AtomicI64::new(0);
 static LAST_PRINTED: AtomicI64 = AtomicI64::new(0);
 static ABORT_ON_HOST_ERROR: AtomicBool = AtomicBool::new(false);
 
+/// Invocation-scoped host runtime error state shared across the root JIT thread
+/// and every `thread_spawn` / `task_spawn` worker spawned from it.
+pub struct JitExecState {
+    has_error: AtomicBool,
+    message: Mutex<Option<String>>,
+}
+
+impl JitExecState {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            has_error: AtomicBool::new(false),
+            message: Mutex::new(None),
+        })
+    }
+
+    pub fn set_error(&self, msg: String) {
+        if let Ok(mut guard) = self.message.lock() {
+            if guard.is_none() {
+                *guard = Some(msg);
+            }
+        }
+        self.has_error.store(true, Ordering::Release);
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.has_error.load(Ordering::Acquire)
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.message.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+pub type JitExecToken = Arc<JitExecState>;
+
 thread_local! {
     static LAST_RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ACTIVE_JIT_EXEC: RefCell<Option<JitExecToken>> = const { RefCell::new(None) };
+}
+
+pub struct ActiveJitExecGuard {
+    prev: Option<JitExecToken>,
+}
+
+impl Drop for ActiveJitExecGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_JIT_EXEC.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
+pub fn new_jit_exec() -> JitExecToken {
+    JitExecState::new()
+}
+
+pub fn enter_jit_exec(state: JitExecToken) -> ActiveJitExecGuard {
+    let prev = ACTIVE_JIT_EXEC.with(|slot| slot.borrow_mut().replace(state));
+    ActiveJitExecGuard { prev }
+}
+
+pub fn current_jit_exec() -> Option<JitExecToken> {
+    ACTIVE_JIT_EXEC.with(|slot| slot.borrow().clone())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -96,6 +159,20 @@ pub fn last_runtime_error() -> Option<String> {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tenon_rt_has_host_error() -> i64 {
+    let active_err = ACTIVE_JIT_EXEC.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|st| st.has_error())
+    });
+    if active_err {
+        return 1;
+    }
+    let tls_err = LAST_RUNTIME_ERROR.with(|slot| slot.borrow().is_some());
+    if tls_err { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tenon_tg_host_unsupported(op_name: i64) -> i64 {
     let name = read_text(op_name);
     let msg = if name.is_empty() {
@@ -110,12 +187,22 @@ pub extern "C" fn tenon_tg_host_unsupported(op_name: i64) -> i64 {
         eprintln!("TENON RUNTIME ERROR: {}", msg);
         std::process::exit(1);
     }
-    LAST_RUNTIME_ERROR.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        if guard.is_none() {
-            *guard = Some(msg);
+    let recorded_in_exec = ACTIVE_JIT_EXEC.with(|slot| {
+        if let Some(st) = slot.borrow().as_ref() {
+            st.set_error(msg.clone());
+            true
+        } else {
+            false
         }
     });
+    if !recorded_in_exec {
+        LAST_RUNTIME_ERROR.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(msg);
+            }
+        });
+    }
     0
 }
 
@@ -568,6 +655,10 @@ pub extern "C" fn tenon_async_block_on(frame: i64) -> i64 {
             let res = tenon_rc_get_field(frame, 2);
             tenon_rc_dec(frame);
             return res;
+        }
+        if tenon_rt_has_host_error() != 0 {
+            tenon_rc_dec(frame);
+            return 0;
         }
     }
 }

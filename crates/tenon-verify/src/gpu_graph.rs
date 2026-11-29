@@ -763,9 +763,64 @@ fn is_unit_stride_global_base(idx: &SymIdx) -> bool {
     }
 }
 
+fn is_known_safe_kernel_builtin(fname: &str) -> bool {
+    matches!(
+        fname,
+        "gpu_global_id_x"
+            | "gpu_global_id_y"
+            | "gpu_global_id_z"
+            | "gpu_local_id_x"
+            | "gpu_local_id_y"
+            | "gpu_local_id_z"
+            | "gpu_group_id_x"
+            | "gpu_group_id_y"
+            | "gpu_group_id_z"
+            | "gpu_barrier"
+            | "gpu_shared_f32"
+            | "gpu_shared_f16"
+            | "gpu_exp"
+            | "gpu_sqrt"
+            | "gpu_rsqrt"
+            | "gpu_cos"
+            | "gpu_sin"
+            | "gpu_pow"
+            | "gpu_tanh"
+            | "len"
+            | "int_to_float"
+            | "float_to_int"
+            | "clz"
+            | "ctz"
+            | "popcnt"
+            | "bswap16"
+            | "bswap32"
+            | "bswap64"
+            | "rotl64"
+            | "rotr64"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "float_is_nan"
+            | "is_finite"
+            | "float_bits"
+    )
+}
+
+fn root_ident_of_lvalue(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Field { target, .. }
+        | ExprKind::Index { target, .. }
+        | ExprKind::TupleIndex { target, .. } => root_ident_of_lvalue(target),
+        _ => None,
+    }
+}
+
 /// Returns `true` if `expr` may evaluate to different values for different threads inside the
 /// same workgroup (`gpu_global_id_*` / `gpu_local_id_*` or variables derived from them).
 /// Note: `gpu_group_id_*` is uniform across all threads within a single workgroup.
+/// Unknown/user function calls are treated conservatively as workgroup-varying.
 fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool {
     match &expr.kind {
         ExprKind::Ident(s) => wg_varying.contains(s),
@@ -782,9 +837,15 @@ fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool 
                 ) {
                     return true;
                 }
+                if !is_known_safe_kernel_builtin(fname) {
+                    // Unanalyzed callee may internally inspect thread coordinates.
+                    return true;
+                }
+            } else {
+                // Method or indirect call: cannot assume workgroup uniformity.
+                return true;
             }
-            expr_varies_in_workgroup(callee, wg_varying)
-                || args.iter().any(|a| expr_varies_in_workgroup(&a.value, wg_varying))
+            args.iter().any(|a| expr_varies_in_workgroup(&a.value, wg_varying))
         }
         ExprKind::Binary { left, right, .. } => {
             expr_varies_in_workgroup(left, wg_varying)
@@ -830,6 +891,10 @@ fn expr_varies_in_workgroup(expr: &Expr, wg_varying: &BTreeSet<String>) -> bool 
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
             block_tail_varies_in_wg(b, wg_varying)
         }
+        ExprKind::Lambda { .. }
+        | ExprKind::MacroCall { .. }
+        | ExprKind::ComptimeIf { .. }
+        | ExprKind::ComptimeFor { .. } => true,
         _ => false,
     }
 }
@@ -852,8 +917,8 @@ fn collect_mutated_vars_in_block(blk: &Block, out: &mut BTreeSet<String>) {
     for stmt in &blk.stmts {
         match stmt {
             Stmt::Assign { target, value, .. } => {
-                if let ExprKind::Ident(lhs) = &target.kind {
-                    out.insert(lhs.clone());
+                if let Some(root) = root_ident_of_lvalue(target) {
+                    out.insert(root);
                 }
                 collect_mutated_vars_in_expr(value, out);
             }
@@ -952,6 +1017,10 @@ struct KernelCheckState<'a> {
     loop_depth: usize,
     divergent_return: bool,
     divergent_loop_exit: bool,
+    emit_diags: bool,
+    continue_wgs: Vec<BTreeSet<String>>,
+    break_wgs: Vec<BTreeSet<String>>,
+    barrier_unproved_reasons: Vec<String>,
     barrier_diags: Vec<Diagnostic>,
     write_diags: Vec<Diagnostic>,
     write_sites: Vec<KernelWriteSite>,
@@ -960,6 +1029,9 @@ struct KernelCheckState<'a> {
 
 impl<'a> KernelCheckState<'a> {
     fn push_barrier_diag(&mut self, span: Span, reason: &str) {
+        if !self.emit_diags {
+            return;
+        }
         let key = ("E0842".to_string(), span.start, span.end);
         if !self.seen_diags.insert(key) {
             return;
@@ -979,6 +1051,9 @@ impl<'a> KernelCheckState<'a> {
     }
 
     fn push_write_diag(&mut self, span: Span, message: String, notes: Vec<String>) {
+        if !self.emit_diags {
+            return;
+        }
         let key = ("E0843".to_string(), span.start, span.end);
         if !self.seen_diags.insert(key) {
             return;
@@ -992,19 +1067,40 @@ impl<'a> KernelCheckState<'a> {
         });
     }
 
+    fn mark_barrier_unproved(&mut self, reason: String) {
+        if !self.barrier_unproved_reasons.contains(&reason) {
+            self.barrier_unproved_reasons.push(reason);
+        }
+    }
+
     fn check_expr(&mut self, expr: &Expr, in_divergent: bool) {
         let eff_div = in_divergent || self.divergent_return || self.divergent_loop_exit;
         match &expr.kind {
             ExprKind::Call { callee, args } => {
-                if matches!(&callee.kind, ExprKind::Ident(s) if s == "gpu_barrier") && eff_div {
-                    let reason = if self.divergent_return {
-                        "after thread-divergent early return"
-                    } else if self.divergent_loop_exit {
-                        "inside loop with thread-divergent `break`/`continue`"
-                    } else {
-                        "inside thread-dependent control flow"
-                    };
-                    self.push_barrier_diag(expr.span, reason);
+                match &callee.kind {
+                    ExprKind::Ident(fname) => {
+                        if fname == "gpu_barrier" && eff_div {
+                            let reason = if self.divergent_return {
+                                "after thread-divergent early return"
+                            } else if self.divergent_loop_exit {
+                                "inside loop with thread-divergent `break`/`continue`"
+                            } else {
+                                "inside thread-dependent control flow"
+                            };
+                            self.push_barrier_diag(expr.span, reason);
+                        } else if !is_known_safe_kernel_builtin(fname) {
+                            self.mark_barrier_unproved(format!(
+                                "unanalyzed call to `{}` at line {}",
+                                fname, expr.span.line
+                            ));
+                        }
+                    }
+                    _ => {
+                        self.mark_barrier_unproved(format!(
+                            "unanalyzed indirect/method call at line {}",
+                            expr.span.line
+                        ));
+                    }
                 }
                 self.check_expr(callee, in_divergent);
                 for a in args {
@@ -1136,9 +1232,14 @@ impl<'a> KernelCheckState<'a> {
             | ExprKind::TryCast { expr: inner, .. }
             | ExprKind::Field { target: inner, .. }
             | ExprKind::TupleIndex { target: inner, .. }
-            | ExprKind::Try(inner)
-            | ExprKind::Await(inner)
             | ExprKind::Old(inner) => {
+                self.check_expr(inner, in_divergent);
+            }
+            ExprKind::Try(inner) | ExprKind::Await(inner) => {
+                self.mark_barrier_unproved(format!(
+                    "unsupported control-flow expression at line {}",
+                    expr.span.line
+                ));
                 self.check_expr(inner, in_divergent);
             }
             ExprKind::Index { target, index } => {
@@ -1159,11 +1260,23 @@ impl<'a> KernelCheckState<'a> {
                     self.check_expr(v, in_divergent);
                 }
             }
+            ExprKind::Lambda { .. }
+            | ExprKind::MacroCall { .. }
+            | ExprKind::ComptimeIf { .. }
+            | ExprKind::ComptimeFor { .. } => {
+                self.mark_barrier_unproved(format!(
+                    "unsupported expression in `@kernel` barrier analysis at line {}",
+                    expr.span.line
+                ));
+            }
             _ => {}
         }
     }
 
     fn check_inout_write(&mut self, buf_name: &str, index: &Expr, span: Span) {
+        if !self.emit_diags {
+            return;
+        }
         let sidx = eval_sym_expr(index, &self.sym_env, 0);
         let (has_global, has_local) = sym_coord_presence(&sidx);
         if !has_global && !has_local {
@@ -1219,7 +1332,14 @@ impl<'a> KernelCheckState<'a> {
                 Stmt::Let { name, value, .. } => {
                     self.check_expr(value, in_divergent);
                     let sym_v = eval_sym_expr(value, &self.sym_env, 0);
-                    let varies = eff_div || expr_varies_in_workgroup(value, &self.wg_varying);
+                    let is_provably_const = matches!(sym_v, SymIdx::Const(_));
+                    let varies = if eff_div {
+                        true
+                    } else if is_provably_const {
+                        false
+                    } else {
+                        expr_varies_in_workgroup(value, &self.wg_varying)
+                    };
                     if varies {
                         self.wg_varying.insert(name.clone());
                     } else {
@@ -1266,14 +1386,16 @@ impl<'a> KernelCheckState<'a> {
                                 simplify_sym_binop(bop, prev, rhs_sym)
                             }
                         };
-                        let (hg, hl) = sym_coord_presence(&new_sym);
+                        let is_provably_const = matches!(new_sym, SymIdx::Const(_));
                         let rhs_varies = expr_varies_in_workgroup(value, &self.wg_varying);
                         let varies = if eff_div {
                             true
+                        } else if is_provably_const {
+                            false
                         } else if *op == AssignOp::Set {
-                            rhs_varies && (hg || hl)
+                            rhs_varies
                         } else {
-                            (self.wg_varying.contains(lhs) || rhs_varies) && (hg || hl)
+                            self.wg_varying.contains(lhs) || rhs_varies
                         };
                         if varies {
                             self.wg_varying.insert(lhs.clone());
@@ -1289,8 +1411,23 @@ impl<'a> KernelCheckState<'a> {
                                 self.check_inout_write(buf_name, index, *span);
                             }
                         }
+                        if eff_div
+                            || expr_varies_in_workgroup(index, &self.wg_varying)
+                            || expr_varies_in_workgroup(value, &self.wg_varying)
+                        {
+                            if let Some(root) = root_ident_of_lvalue(arr) {
+                                self.wg_varying.insert(root.clone());
+                                self.sym_env.remove(&root);
+                            }
+                        }
                     } else {
                         self.check_expr(target, in_divergent);
+                        if eff_div || expr_varies_in_workgroup(value, &self.wg_varying) {
+                            if let Some(root) = root_ident_of_lvalue(target) {
+                                self.wg_varying.insert(root.clone());
+                                self.sym_env.remove(&root);
+                            }
+                        }
                     }
                 }
                 Stmt::Return { value, .. } => {
@@ -1301,77 +1438,241 @@ impl<'a> KernelCheckState<'a> {
                         self.divergent_return = true;
                     }
                 }
-                Stmt::Break { .. } | Stmt::Continue { .. } => {
+                Stmt::Break { .. } => {
                     if eff_div && self.loop_depth > 0 {
                         self.divergent_loop_exit = true;
                     }
+                    if self.loop_depth > 0 {
+                        self.break_wgs.push(self.wg_varying.clone());
+                    }
                 }
-                Stmt::While { cond, body, .. } => {
-                    self.check_expr(cond, in_divergent);
+                Stmt::Continue { .. } => {
+                    if eff_div && self.loop_depth > 0 {
+                        self.divergent_loop_exit = true;
+                    }
+                    if self.loop_depth > 0 {
+                        self.continue_wgs.push(self.wg_varying.clone());
+                    }
+                }
+                Stmt::While { cond, body, span, .. } => {
                     let mut mutated = BTreeSet::new();
                     collect_mutated_vars_in_block(body, &mut mutated);
                     for v in &mutated {
                         self.sym_env.remove(v);
                     }
+                    let base_sym = self.sym_env.clone();
                     let saved_lexit = self.divergent_loop_exit;
-                    self.divergent_loop_exit = false;
-                    self.loop_depth += 1;
+                    let saved_emit = self.emit_diags;
+                    let saved_conts = std::mem::take(&mut self.continue_wgs);
+                    let saved_breaks = std::mem::take(&mut self.break_wgs);
 
-                    let cond_div = eff_div || expr_varies_in_workgroup(cond, &self.wg_varying);
-                    self.check_block(body, cond_div);
-                    let post_cond_div = cond_div
-                        || self.divergent_loop_exit
-                        || self.divergent_return
-                        || expr_varies_in_workgroup(cond, &self.wg_varying);
-                    if post_cond_div && !cond_div {
-                        // A divergent `break`/`continue`/`return` or loop-carried variable divergence
-                        // makes barriers anywhere in the loop body divergent on subsequent iterations.
-                        self.check_block(body, true);
+                    let max_iters = mutated.len().saturating_add(16);
+                    let mut header_wg = self.wg_varying.clone();
+                    let mut header_ret = self.divergent_return;
+                    let mut header_lexit = false;
+                    let mut header_loop_div =
+                        eff_div || expr_varies_in_workgroup(cond, &header_wg);
+                    let mut all_breaks: Vec<BTreeSet<String>> = Vec::new();
+                    let mut converged = false;
+
+                    self.loop_depth += 1;
+                    self.emit_diags = false;
+                    for _ in 0..max_iters {
+                        self.wg_varying = header_wg.clone();
+                        self.sym_env = base_sym.clone();
+                        self.divergent_return = header_ret;
+                        self.divergent_loop_exit = header_lexit;
+                        self.continue_wgs.clear();
+                        self.break_wgs.clear();
+
+                        self.check_expr(cond, header_loop_div);
+                        self.check_block(body, header_loop_div);
+
+                        let mut next_wg = header_wg.clone();
+                        next_wg.extend(self.wg_varying.iter().cloned());
+                        for cwg in &self.continue_wgs {
+                            next_wg.extend(cwg.iter().cloned());
+                        }
+                        let next_ret = header_ret || self.divergent_return;
+                        let next_lexit = header_lexit || self.divergent_loop_exit;
+                        let next_loop_div = header_loop_div
+                            || next_ret
+                            || next_lexit
+                            || expr_varies_in_workgroup(cond, &next_wg);
+
+                        if next_wg == header_wg
+                            && next_ret == header_ret
+                            && next_lexit == header_lexit
+                            && next_loop_div == header_loop_div
+                        {
+                            all_breaks = self.break_wgs.clone();
+                            converged = true;
+                            break;
+                        }
+                        header_wg = next_wg;
+                        header_ret = next_ret;
+                        header_lexit = next_lexit;
+                        header_loop_div = next_loop_div;
+                    }
+
+                    if !converged {
+                        self.mark_barrier_unproved(format!(
+                            "loop uniformity fixed point at line {} did not converge",
+                            span.line
+                        ));
+                        // Fail-closed: any barrier inside a non-converged loop cannot be confirmed uniform.
+                        header_loop_div = true;
+                    }
+
+                    // Final pass at fixed point to emit diagnostics & collect write sites.
+                    self.emit_diags = saved_emit;
+                    self.wg_varying = header_wg.clone();
+                    self.sym_env = base_sym.clone();
+                    self.divergent_return = header_ret;
+                    self.divergent_loop_exit = header_lexit;
+                    self.continue_wgs.clear();
+                    self.break_wgs.clear();
+                    if saved_emit {
+                        self.check_expr(cond, header_loop_div);
+                        self.check_block(body, header_loop_div);
+                        all_breaks = self.break_wgs.clone();
                     }
 
                     self.loop_depth -= 1;
-                    self.divergent_loop_exit = saved_lexit;
-                    for v in &mutated {
-                        self.sym_env.remove(v);
+                    let mut post_wg = header_wg;
+                    post_wg.extend(self.wg_varying.iter().cloned());
+                    for bwg in &all_breaks {
+                        post_wg.extend(bwg.iter().cloned());
                     }
+                    self.wg_varying = post_wg;
+                    self.divergent_return = header_ret || self.divergent_return;
+                    self.divergent_loop_exit = saved_lexit;
+                    self.continue_wgs = saved_conts;
+                    self.break_wgs = saved_breaks;
+                    self.sym_env = base_sym;
                 }
-                Stmt::For { binding, iter, body, .. } => {
+                Stmt::For { binding, iter, body, span } => {
                     self.check_expr(iter, in_divergent);
                     let mut mutated = BTreeSet::new();
                     collect_mutated_vars_in_block(body, &mut mutated);
-                    for v in &mutated {
-                        self.sym_env.remove(v);
-                    }
-                    let loop_div = eff_div || expr_varies_in_workgroup(iter, &self.wg_varying);
                     let bind_names: Vec<String> = match binding {
                         ForBinding::Ident(s) => vec![s.clone()],
                         ForBinding::Tuple(vs) => vs.clone(),
                     };
                     for b in &bind_names {
-                        if loop_div {
-                            self.wg_varying.insert(b.clone());
-                        } else {
-                            self.wg_varying.remove(b);
-                        }
-                        self.sym_env.remove(b);
+                        mutated.insert(b.clone());
                     }
-                    let saved_lexit = self.divergent_loop_exit;
-                    self.divergent_loop_exit = false;
-                    self.loop_depth += 1;
-
-                    self.check_block(body, loop_div);
-                    if (self.divergent_loop_exit || self.divergent_return) && !loop_div {
-                        self.check_block(body, true);
-                    }
-
-                    self.loop_depth -= 1;
-                    self.divergent_loop_exit = saved_lexit;
                     for v in &mutated {
                         self.sym_env.remove(v);
                     }
+                    let base_sym = self.sym_env.clone();
+                    let saved_lexit = self.divergent_loop_exit;
+                    let saved_emit = self.emit_diags;
+                    let saved_conts = std::mem::take(&mut self.continue_wgs);
+                    let saved_breaks = std::mem::take(&mut self.break_wgs);
+
+                    let max_iters = mutated.len().saturating_add(16);
+                    let iter_div = eff_div || expr_varies_in_workgroup(iter, &self.wg_varying);
+                    let mut header_wg = self.wg_varying.clone();
+                    for b in &bind_names {
+                        if iter_div {
+                            header_wg.insert(b.clone());
+                        } else {
+                            header_wg.remove(b);
+                        }
+                    }
+                    let mut header_ret = self.divergent_return;
+                    let mut header_lexit = false;
+                    let mut header_loop_div = iter_div;
+                    let mut all_breaks: Vec<BTreeSet<String>> = Vec::new();
+                    let mut converged = false;
+
+                    self.loop_depth += 1;
+                    self.emit_diags = false;
+                    for _ in 0..max_iters {
+                        self.wg_varying = header_wg.clone();
+                        self.sym_env = base_sym.clone();
+                        self.divergent_return = header_ret;
+                        self.divergent_loop_exit = header_lexit;
+                        self.continue_wgs.clear();
+                        self.break_wgs.clear();
+
+                        self.check_block(body, header_loop_div);
+
+                        let mut next_wg = header_wg.clone();
+                        next_wg.extend(self.wg_varying.iter().cloned());
+                        for cwg in &self.continue_wgs {
+                            next_wg.extend(cwg.iter().cloned());
+                        }
+                        let next_ret = header_ret || self.divergent_return;
+                        let next_lexit = header_lexit || self.divergent_loop_exit;
+                        let next_loop_div = header_loop_div
+                            || next_ret
+                            || next_lexit
+                            || expr_varies_in_workgroup(iter, &next_wg);
+                        if next_loop_div {
+                            for b in &bind_names {
+                                next_wg.insert(b.clone());
+                            }
+                        }
+
+                        if next_wg == header_wg
+                            && next_ret == header_ret
+                            && next_lexit == header_lexit
+                            && next_loop_div == header_loop_div
+                        {
+                            all_breaks = self.break_wgs.clone();
+                            converged = true;
+                            break;
+                        }
+                        header_wg = next_wg;
+                        header_ret = next_ret;
+                        header_lexit = next_lexit;
+                        header_loop_div = next_loop_div;
+                    }
+
+                    if !converged {
+                        self.mark_barrier_unproved(format!(
+                            "`for` loop uniformity fixed point at line {} did not converge",
+                            span.line
+                        ));
+                        header_loop_div = true;
+                    }
+
+                    self.emit_diags = saved_emit;
+                    self.wg_varying = header_wg.clone();
+                    self.sym_env = base_sym.clone();
+                    self.divergent_return = header_ret;
+                    self.divergent_loop_exit = header_lexit;
+                    self.continue_wgs.clear();
+                    self.break_wgs.clear();
+                    if saved_emit {
+                        self.check_block(body, header_loop_div);
+                        all_breaks = self.break_wgs.clone();
+                    }
+
+                    self.loop_depth -= 1;
+                    let mut post_wg = header_wg;
+                    post_wg.extend(self.wg_varying.iter().cloned());
+                    for bwg in &all_breaks {
+                        post_wg.extend(bwg.iter().cloned());
+                    }
+                    self.wg_varying = post_wg;
+                    self.divergent_return = header_ret || self.divergent_return;
+                    self.divergent_loop_exit = saved_lexit;
+                    self.continue_wgs = saved_conts;
+                    self.break_wgs = saved_breaks;
+                    self.sym_env = base_sym;
                 }
                 Stmt::Assert { cond, .. } => self.check_expr(cond, in_divergent),
-                Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => {
+                Stmt::Mutate { body, .. } => {
+                    self.check_block(body, in_divergent);
+                }
+                Stmt::Defer { body, span } => {
+                    self.mark_barrier_unproved(format!(
+                        "`defer` in `@kernel` at line {} is not analyzed for barrier uniformity",
+                        span.line
+                    ));
                     self.check_block(body, in_divergent);
                 }
                 Stmt::Ghost { .. } => {}
@@ -1466,6 +1767,10 @@ pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord
         loop_depth: 0,
         divergent_return: false,
         divergent_loop_exit: false,
+        emit_diags: true,
+        continue_wgs: Vec::new(),
+        break_wgs: Vec::new(),
+        barrier_unproved_reasons: Vec::new(),
         barrier_diags: Vec::new(),
         write_diags: Vec::new(),
         write_sites: Vec::new(),
@@ -1475,7 +1780,7 @@ pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord
     st.check_cross_site_conflicts();
 
     let mut proofs = Vec::new();
-    if st.barrier_diags.is_empty() {
+    if st.barrier_diags.is_empty() && st.barrier_unproved_reasons.is_empty() {
         proofs.push(ProofRecord {
             obligation: format!(
                 "@kernel barrier-uniformity check for `{}` (E0842: workgroup-uniform barriers)",

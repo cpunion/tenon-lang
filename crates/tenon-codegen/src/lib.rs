@@ -713,6 +713,7 @@ struct FnMeta {
 #[derive(Clone, Copy)]
 struct RtFuncs {
     assert_fail: FuncId,
+    has_host_error: FuncId,
     rc_alloc: FuncId,
     rc_set_rc_mask: FuncId,
     rc_inc: FuncId,
@@ -777,10 +778,80 @@ pub struct JitProgram {
     pub derived_parsers: Vec<String>,
 }
 
+fn program_calls_builtin(program: &Program, target: &str) -> bool {
+    fn in_block(blk: &Block, target: &str) -> bool {
+        blk.stmts.iter().any(|s| in_stmt(s, target))
+            || blk.tail.as_ref().is_some_and(|e| in_expr(e, target))
+    }
+    fn in_stmt(stmt: &Stmt, target: &str) -> bool {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::LetTuple { value, .. }
+            | Stmt::Expr { expr: value, .. }
+            | Stmt::Assert { cond: value, .. } => in_expr(value, target),
+            Stmt::Assign { target: lhs, value, .. } => in_expr(lhs, target) || in_expr(value, target),
+            Stmt::Return { value, .. } => value.as_ref().is_some_and(|e| in_expr(e, target)),
+            Stmt::While { cond, body, .. } => in_expr(cond, target) || in_block(body, target),
+            Stmt::For { iter, body, .. } => in_expr(iter, target) || in_block(body, target),
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } => in_block(body, target),
+            _ => false,
+        }
+    }
+    fn in_expr(expr: &Expr, target: &str) -> bool {
+        match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                if matches!(&callee.kind, ExprKind::Ident(s) if s == target) {
+                    return true;
+                }
+                in_expr(callee, target) || args.iter().any(|a| in_expr(&a.value, target))
+            }
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index { target: left, index: right }
+            | ExprKind::Range { start: left, end: right } => {
+                in_expr(left, target) || in_expr(right, target)
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::TryCast { expr: inner, .. }
+            | ExprKind::Field { target: inner, .. }
+            | ExprKind::TupleIndex { target: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner)
+            | ExprKind::Old(inner)
+            | ExprKind::ArrayRepeat { value: inner, .. } => in_expr(inner, target),
+            ExprKind::If { cond, then_block, else_branch }
+            | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
+                in_expr(cond, target)
+                    || in_block(then_block, target)
+                    || else_branch.as_deref().is_some_and(|e| in_expr(e, target))
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                in_expr(scrutinee, target)
+                    || arms.iter().any(|a| {
+                        a.guard.as_ref().is_some_and(|g| in_expr(g, target))
+                            || in_expr(&a.body, target)
+                    })
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => in_block(b, target),
+            ExprKind::Tuple(es) | ExprKind::List(es) | ExprKind::MacroCall { args: es, .. } => {
+                es.iter().any(|e| in_expr(e, target))
+            }
+            ExprKind::RecordLit { fields, .. } => fields.iter().any(|(_, v)| in_expr(v, target)),
+            ExprKind::Lambda { body, .. } => in_expr(body, target),
+            _ => false,
+        }
+    }
+    program.items.iter().any(|item| match item {
+        Item::Fn(f) if !f.is_ghost => in_block(&f.body, target),
+        _ => false,
+    })
+}
+
 impl JitProgram {
     pub fn compile(program: &Program) -> Result<Self, String> {
         let prepared = prepare_program_for_codegen(program);
         let program = &prepared.program;
+        let check_host_errors = program_calls_builtin(program, "tg_host_unsupported");
         let dyn_interfaces = &prepared.dyn_interfaces;
         let vtable_ifaces: BTreeMap<String, String> = prepared
             .vtables
@@ -814,6 +885,7 @@ impl JitProgram {
             jit_builder.memory_provider(Box::new(arena));
         }
         jit_builder.symbol("tenon_rt_assert_fail", tenon_rt_assert_fail as *const u8);
+        jit_builder.symbol("tenon_rt_has_host_error", perceus::tenon_rt_has_host_error as *const u8);
         jit_builder.symbol("tenon_rt_print_int", tenon_rt_print_int as *const u8);
         jit_builder.symbol("tenon_rc_alloc", tenon_rc_alloc as *const u8);
         jit_builder.symbol("tenon_rc_set_rc_mask", tenon_rc_set_rc_mask as *const u8);
@@ -1397,6 +1469,7 @@ impl JitProgram {
                     fn_returns_rc,
                     fn_ret_ty: f.ret_ty.clone(),
                     self_var: None,
+                    check_host_errors,
                     terminated: false,
                 };
                 let ret_val = lower.lower_block(&f.body, fn_returns_rc, f.ret_ty.as_ref())?;
@@ -1478,6 +1551,7 @@ impl JitProgram {
                     fn_returns_rc: true,
                     fn_ret_ty: None,
                     self_var: None,
+                    check_host_errors,
                     terminated: false,
                 };
 
@@ -1654,6 +1728,7 @@ impl JitProgram {
                     fn_returns_rc: false,
                     fn_ret_ty: None,
                     self_var: None,
+                    check_host_errors,
                     terminated: false,
                 };
 
@@ -1808,9 +1883,11 @@ impl JitProgram {
             .get(name)
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
+        let exec_state = perceus::new_jit_exec();
+        let _exec_guard = perceus::enter_jit_exec(exec_state.clone());
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f();
-        if let Some(err) = perceus::last_runtime_error() {
+        if let Some(err) = exec_state.take_error().or_else(perceus::last_runtime_error) {
             return Err(err);
         }
         let failed = perceus::last_assert_failed();
@@ -1828,9 +1905,11 @@ impl JitProgram {
             .get(name)
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
+        let exec_state = perceus::new_jit_exec();
+        let _exec_guard = perceus::enter_jit_exec(exec_state.clone());
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f(a, b);
-        if let Some(err) = perceus::last_runtime_error() {
+        if let Some(err) = exec_state.take_error().or_else(perceus::last_runtime_error) {
             return Err(err);
         }
         let failed = perceus::last_assert_failed();
@@ -1866,6 +1945,7 @@ fn declare_sig(
 fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
     Ok(RtFuncs {
         assert_fail: declare_sig(module, "tenon_rt_assert_fail", 1, false)?,
+        has_host_error: declare_sig(module, "tenon_rt_has_host_error", 0, true)?,
         rc_alloc: declare_sig(module, "tenon_rc_alloc", 2, true)?,
         rc_set_rc_mask: declare_sig(module, "tenon_rc_set_rc_mask", 2, false)?,
         rc_inc: declare_sig(module, "tenon_rc_inc", 1, true)?,
@@ -2090,6 +2170,7 @@ struct FnLower<'a, 'b> {
     fn_returns_rc: bool,
     fn_ret_ty: Option<TypeExpr>,
     self_var: Option<String>,
+    check_host_errors: bool,
     terminated: bool,
 }
 
@@ -2114,6 +2195,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
         let v = self.builder.declare_var(ty);
         self.vars.insert(name.to_string(), v);
         v
+    }
+
+    fn call_rt_0(&mut self, id: FuncId) -> Value {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        let call = self.builder.ins().call(callee, &[]);
+        self.builder.inst_results(call)[0]
     }
 
     fn call_rt_1(&mut self, id: FuncId, a: Value) -> Value {
@@ -2176,6 +2263,32 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 self.call_rt_1_void(self.rt.rc_dec, val);
             }
         }
+    }
+
+    /// Immediately unwinds out of the current JIT frame (cleaning up all live RC temps and locals
+    /// so `live_objects == 0`) whenever a host runtime error (e.g. `tg_host_unsupported`) has been
+    /// recorded on this thread or any worker thread sharing this invocation's `JitExecState`.
+    fn emit_check_host_error_abort(&mut self, ret: Value, ret_is_rc: bool) {
+        if !self.check_host_errors {
+            return;
+        }
+        let has_err = self.call_rt_0(self.rt.has_host_error);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let is_err = self.builder.ins().icmp(IntCC::NotEqual, has_err, zero);
+        let abort_blk = self.builder.create_block();
+        let ok_blk = self.builder.create_block();
+        self.builder.ins().brif(is_err, abort_blk, &[], ok_blk, &[]);
+        self.builder.switch_to_block(abort_blk);
+        self.builder.seal_block(abort_blk);
+        if ret_is_rc {
+            self.call_rt_1_void(self.rt.rc_dec, ret);
+        }
+        self.emit_cleanup_temp_scopes_from(0);
+        self.emit_cleanup_scopes_from(0, None);
+        let ret_zero = self.builder.ins().iconst(types::I64, 0);
+        self.builder.ins().return_(&[ret_zero]);
+        self.builder.switch_to_block(ok_blk);
+        self.builder.seal_block(ok_blk);
     }
 
     fn find_owned_var_in_scopes(&self, var: Variable, from_depth: usize) -> bool {
@@ -5599,6 +5712,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             self.call_rt_3_void(self.rt.rc_set_field_raw, d_uniq, 0, updated);
                         }
                         self.flush_temps(&temps);
+                        self.emit_check_host_error_abort(ret, dm.returns_rc);
                         return Ok(ret);
                     }
                     Err(format!(
@@ -5705,6 +5819,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         let call = self.builder.ins().call_indirect(sig_ref, fn_ptr, &call_args);
                         let ret = self.builder.inst_results(call)[0];
                         self.flush_temps(&temps);
+                        let ret_is_rc = expected_ty.is_some_and(|t| self.type_is_rc(t))
+                            || self.expr_produces_rc(expr);
+                        self.emit_check_host_error_abort(ret, ret_is_rc);
                         return Ok(ret);
                     }
                     if fname == "__box_dyn" && args.len() == 3 {
@@ -6130,7 +6247,11 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         if self.terminated {
                             return Ok(fut);
                         }
-                        return Ok(self.call_rt_1(self.rt.async_block_on, fut));
+                        let res = self.call_rt_1(self.rt.async_block_on, fut);
+                        let ret_is_rc = expected_ty.is_some_and(|t| self.type_is_rc(t))
+                            || self.expr_produces_rc(expr);
+                        self.emit_check_host_error_abort(res, ret_is_rc);
+                        return Ok(res);
                     }
                     if let Some(&tag) = self.enum_tags.get(fname) {
                         if !self.func_ids.contains_key(fname) {
@@ -6268,6 +6389,24 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     for (uniq_obj, fidx, ss) in inout_field_writebacks {
                         let updated = self.builder.ins().stack_load(types::I64, ss, 0);
                         self.call_rt_3_void(self.rt.rc_set_field_raw, uniq_obj, fidx as i64, updated);
+                    }
+                    let may_trigger_host_error = matches!(
+                        fname.as_str(),
+                        "tg_host_unsupported"
+                            | "thread_join"
+                            | "task_join"
+                            | "chan_recv"
+                            | "mutex_lock"
+                            | "thread_sleep_ms"
+                            | "task_yield"
+                    ) || !CORE_SYSCALLS.iter().any(|s| s.tenon_name == fname.as_str());
+                    if may_trigger_host_error {
+                        let ret_is_rc = meta.as_ref().is_some_and(|m| m.returns_rc)
+                            || CORE_SYSCALLS
+                                .iter()
+                                .find(|s| s.tenon_name == fname.as_str())
+                                .is_some_and(|s| s.returns_rc);
+                        self.emit_check_host_error_abort(ret, ret_is_rc);
                     }
                     Ok(ret)
                 }

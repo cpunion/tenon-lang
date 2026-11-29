@@ -993,10 +993,12 @@ pub extern "C" fn tenon_thread_spawn(closure_ptr: i64) -> i64 {
     }
     let retained = tenon_rc_inc(closure_ptr);
     let jit_owner = current_jit_owner();
+    let jit_exec = crate::perceus::current_jit_exec();
     let handle = thread::spawn(move || {
-        // Keep the JIT arena mapped for the full duration of this OS thread
-        // (and propagate it to any nested `thread_spawn` / `task_spawn` calls).
+        // Keep the JIT arena mapped and propagate the invocation host-error context for the full
+        // duration of this OS thread (and any nested `thread_spawn` / `task_spawn` calls).
         let _jit_guard = jit_owner.map(enter_jit_owner);
+        let _exec_guard = jit_exec.map(crate::perceus::enter_jit_exec);
         let fn_addr = unsafe { *fields_ptr(retained as *mut ObjHeader) };
         let res = if fn_addr != 0 {
             let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(fn_addr as usize) };
@@ -1043,6 +1045,7 @@ pub extern "C" fn tenon_thread_hw_concurrency() -> i64 {
 struct JitTask {
     closure: i64,
     jit_owner: Mutex<Option<JitOwnerToken>>,
+    jit_exec: Mutex<Option<crate::perceus::JitExecToken>>,
     done: std::sync::atomic::AtomicBool,
     result: AtomicI64,
 }
@@ -1095,11 +1098,13 @@ fn ensure_jit_workers_started() {
 }
 
 fn run_jit_task(t: &JitTask) {
-    // Take ownership of the JIT arena token for the full duration of this task
-    // (propagating it to nested spawns and releasing it immediately after completion
+    // Take ownership of the JIT arena token & invocation host-error context for the full duration
+    // of this task (propagating both to nested spawns and releasing immediately after completion
     // even if the caller never joins the handle).
     let owner = t.jit_owner.lock().unwrap().take();
+    let exec = t.jit_exec.lock().unwrap().take();
     let _jit_guard = owner.map(enter_jit_owner);
+    let _exec_guard = exec.map(crate::perceus::enter_jit_exec);
     let cl = t.closure;
     let fn_addr = unsafe { *fields_ptr(cl as *mut ObjHeader) };
     let res = if fn_addr != 0 {
@@ -1109,8 +1114,9 @@ fn run_jit_task(t: &JitTask) {
         0
     };
     tenon_rc_dec(cl);
-    // Release the JIT arena token BEFORE signaling completion (`t.done = true`) so
-    // `tenon_sched_join` observes a deterministic happens-after edge with arena release.
+    // Release the JIT guards BEFORE signaling completion (`t.done = true`) so
+    // `tenon_sched_join` observes a deterministic happens-after edge with arena/error publication.
+    drop(_exec_guard);
     drop(_jit_guard);
     t.result.store(res, Ordering::Release);
     t.done.store(true, Ordering::Release);
@@ -1126,6 +1132,7 @@ pub extern "C" fn tenon_sched_spawn(closure_ptr: i64) -> i64 {
     let t = std::sync::Arc::new(JitTask {
         closure: tenon_rc_inc(closure_ptr),
         jit_owner: Mutex::new(current_jit_owner()),
+        jit_exec: Mutex::new(crate::perceus::current_jit_exec()),
         done: std::sync::atomic::AtomicBool::new(false),
         result: AtomicI64::new(0),
     });
@@ -1486,6 +1493,7 @@ pub extern "C" fn tenon_chan_recv(ch: i64) -> i64 {
         let inner = &*(*fp as *const TenonChannelInner);
         let is_rc = *fp.add(1) != 0;
         let mut g = inner.state.lock().unwrap();
+        let in_jit = crate::perceus::current_jit_exec().is_some();
         loop {
             if let Some(v) = g.0.pop_front() {
                 return make_option_val(Some(v), is_rc);
@@ -1493,7 +1501,18 @@ pub extern "C" fn tenon_chan_recv(ch: i64) -> i64 {
             if g.1 {
                 return make_option_val(None, is_rc);
             }
-            g = inner.cv.wait(g).unwrap();
+            if in_jit {
+                if crate::perceus::tenon_rt_has_host_error() != 0 {
+                    return 0;
+                }
+                let (guard, _) = inner
+                    .cv
+                    .wait_timeout(g, Duration::from_millis(5))
+                    .unwrap();
+                g = guard;
+            } else {
+                g = inner.cv.wait(g).unwrap();
+            }
         }
     }
 }

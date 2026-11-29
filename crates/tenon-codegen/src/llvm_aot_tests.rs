@@ -3369,6 +3369,156 @@ pub fn main() Int {
             stderr
         );
     }
+
+    // 3. Same-thread JIT (including `tenon test` non-abort mode): MUST stop immediately after
+    //    `tg_host_unsupported` without ever reading/printing the placeholder value!
+    let stop_same_thread_src = r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
+    let nw Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [1.0 as Float32])
+    let y = tg_rmsnorm(x, nw)
+    let _ = print_int(999111)
+    let v = float_to_int(y.data[0] as Float)
+    let _ = print_int(v)
+    v
+}
+"#;
+    let entry_st = root_dir
+        .join("target")
+        .join(format!("test_p0_tg_stop_same_thread_{}.tn", pid));
+    fs::write(&entry_st, stop_same_thread_src).expect("write same-thread stop test");
+    let prog_st = tenon_syntax::load_program_with_imports(&entry_st).expect("load same-thread stop test");
+    let _ = fs::remove_file(&entry_st);
+    let rep_st = tenon_verify::check_program(&prog_st);
+    assert!(rep_st.ok, "same-thread stop verify failed: {:?}", rep_st.diagnostics);
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perceus::reset_stats();
+        let _ = crate::perceus::tenon_rt_print_int(0);
+        let jit = crate::JitProgram::compile(&prog_st).expect("JIT compile same-thread stop");
+        let err = jit
+            .call_0("main")
+            .expect_err("same-thread tg_rmsnorm MUST fail");
+        assert!(
+            err.contains("tg_rmsnorm") && err.contains("no equivalent CPU host implementation"),
+            "unexpected same-thread error: {}",
+            err
+        );
+        assert_eq!(
+            crate::JitProgram::last_printed(),
+            0,
+            "same-thread JIT MUST abort immediately before printing placeholder value"
+        );
+        let st = crate::perceus::snapshot_stats();
+        assert_eq!(st.live_objects, 0, "same-thread JIT abort leaked objects: {:?}", st);
+    }
+
+    // 4. Worker thread (`thread_spawn` + `thread_join`) AND M:N task (`task_spawn` + `task_join`):
+    //    worker calling `tg_rmsnorm([2])` MUST abort immediately without handing placeholder `2`
+    //    back to parent, and parent MUST observably fail in BOTH JIT and LLVM AOT!
+    let worker_cases: &[(&str, &str)] = &[
+        (
+            "thread_spawn",
+            r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let tid = thread_spawn(|| {
+        let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
+        let nw Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [1.0 as Float32])
+        let y = tg_rmsnorm(x, nw)
+        let _ = print_int(777111)
+        float_to_int(y.data[0] as Float)
+    })
+    let res = thread_join(tid)
+    let _ = print_int(888111)
+    assert res == 2
+    res
+}
+"#,
+        ),
+        (
+            "task_spawn",
+            r#"
+import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let h = task_spawn(|| {
+        let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
+        let nw Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [1.0 as Float32])
+        let y = tg_rmsnorm(x, nw)
+        let _ = print_int(777222)
+        float_to_int(y.data[0] as Float)
+    })
+    let res = task_join(h)
+    let _ = print_int(888222)
+    assert res == 2
+    res
+}
+"#,
+        ),
+    ];
+
+    for (kind, src) in worker_cases {
+        let entry = root_dir
+            .join("target")
+            .join(format!("test_p0_tg_worker_{}_{}.tn", kind, pid));
+        fs::write(&entry, src).expect("write worker fail test");
+        let prog = tenon_syntax::load_program_with_imports(&entry).expect("load worker fail test");
+        let _ = fs::remove_file(&entry);
+        let rep = tenon_verify::check_program(&prog);
+        assert!(rep.ok, "worker `{}` verify failed: {:?}", kind, rep.diagnostics);
+
+        // Cranelift JIT: worker error MUST propagate to caller, neither worker nor parent prints
+        // post-error markers, and `live_objects == 0`!
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            crate::perceus::reset_stats();
+            let _ = crate::perceus::tenon_rt_print_int(0);
+            let jit = crate::JitProgram::compile(&prog).expect("JIT compile worker fail test");
+            let err = jit
+                .call_0("main")
+                .expect_err(&format!("JIT `{}` worker calling tg_rmsnorm MUST fail", kind));
+            assert!(
+                err.contains("tg_rmsnorm") && err.contains("no equivalent CPU host implementation"),
+                "unexpected JIT `{}` worker error: {}",
+                kind,
+                err
+            );
+            assert_eq!(
+                crate::JitProgram::last_printed(),
+                0,
+                "JIT `{}` MUST NOT execute print after tg_rmsnorm in worker or parent",
+                kind
+            );
+            let st = crate::perceus::snapshot_stats();
+            assert_eq!(st.live_objects, 0, "JIT `{}` worker abort leaked: {:?}", kind, st);
+        }
+
+        // LLVM AOT: worker error MUST exit non-zero without printing post-error markers!
+        let bin = std::env::temp_dir().join(format!("tenon_p0_tg_worker_{}_{}", kind, pid));
+        let mut opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        opts.apply_verified_mir(&rep.mir);
+        let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT compile worker fail test");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            !run.status.success()
+                && stderr.contains("tg_rmsnorm")
+                && !stdout.contains("777")
+                && !stdout.contains("888"),
+            "AOT `{}` worker calling tg_rmsnorm MUST fail immediately:\nstatus={:?}\nstdout={}\nstderr={}",
+            kind,
+            run.status,
+            stdout,
+            stderr
+        );
+    }
 }
 
 

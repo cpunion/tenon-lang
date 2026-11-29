@@ -133,6 +133,7 @@ int64_t tenon_tg_host_unsupported(int64_t op_name_obj) {
     } else {
         fprintf(stderr, "TENON RUNTIME ERROR: GPU tensor primitive has no equivalent CPU host implementation (execute on GPU via shader export/dispatch, not host fallback)\n");
     }
+    fflush(stderr);
     exit(1);
     return 0;
 }
