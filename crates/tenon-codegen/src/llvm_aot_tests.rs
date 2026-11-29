@@ -2412,6 +2412,133 @@ pub fn main() Int {
     );
 }
 
+#[test]
+fn jit_and_aot_early_return_in_assign_rhs_and_call_args_zero_leaks() {
+    let src = r#"
+pub record Buf {
+    xs List[Int]
+    raw Bytes
+}
+
+pub fn ret_in_field_push() Int {
+    var b = Buf { xs = [1, 2], raw = bytes_new(0) }
+    b.xs = push(b.xs, { return 7; 9 })
+    99
+}
+
+pub fn ret_in_field_assign() Int {
+    var b = Buf { xs = [1, 2], raw = bytes_new(0) }
+    b.xs = { return 11; [9] }
+    99
+}
+
+pub fn ret_in_ident_push() Int {
+    var xs = [1, 2]
+    xs = push(xs, { return 13; 9 })
+    99
+}
+
+pub fn ret_in_field_cow() Int {
+    var b = Buf { xs = [], raw = bytes_new(0) }
+    b.raw = bytes_push(b.raw, 65)
+    b.raw = bytes_push(b.raw, { return 17; 66 })
+    99
+}
+
+pub fn ret_in_index_assign() Int {
+    var xs = [1, 2, 3]
+    xs[0] = { return 19; 99 }
+    99
+}
+
+pub fn ret_in_index_expr() Int {
+    var xs = [1, 2, 3]
+    xs[{ return 23; 0 }] = 99
+    99
+}
+
+pub fn ret_in_conditional_push(early Bool) Int {
+    var b = Buf { xs = [1, 2], raw = bytes_new(0) }
+    b.xs = push(b.xs, {
+        if early {
+            return 29
+        }
+        9
+    })
+    len(b.xs) * 10 + b.xs[2]
+}
+
+pub fn ret_in_list_and_record_ctor() Int {
+    let _xs = [[1, 2], { return 31; [3] }]
+    99
+}
+
+pub fn ret_in_nested_return() Int {
+    return { return 37; 1 }
+}
+
+pub fn break_in_field_push_loop() Int {
+    var b = Buf { xs = [1, 2], raw = bytes_new(0) }
+    var i = 0
+    while i < 3 {
+        b.xs = push(b.xs, {
+            if i == 1 {
+                break
+            }
+            40
+        })
+        i += 1
+    }
+    // Iteration 0 pushes 40 -> b.xs = [1, 2, 40]; Iteration 1 breaks before push!
+    assert len(b.xs) == 3 && b.xs[2] == 40
+    b.xs[2]
+}
+
+pub fn main() Int {
+    // 7 + 11 + 13 + 17 + 19 + 23 + 29 + 39 + 31 + 37 + 40 = 266
+    var acc = 0
+    acc += ret_in_field_push()
+    acc += ret_in_field_assign()
+    acc += ret_in_ident_push()
+    acc += ret_in_field_cow()
+    acc += ret_in_index_assign()
+    acc += ret_in_index_expr()
+    acc += ret_in_conditional_push(true)
+    acc += ret_in_conditional_push(false)
+    acc += ret_in_list_and_record_ctor()
+    acc += ret_in_nested_return()
+    acc += break_in_field_push_loop()
+    acc
+}
+"#;
+    let prog = parse(src).expect("parse early-return codegen test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT: must compile cleanly and return 266
+    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    assert_eq!(jit.call_0("main").expect("JIT main"), 266);
+
+    // 2. LLVM AOT: must emit valid IR, compile at -O2, return 266, and leak 0 RC objects!
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_early_ret_rhs_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_art, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT compile/run");
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && out.contains("main() => 266")
+            && out.contains("live_objects=0"),
+        "early-return in assign/call RHS failed in LLVM AOT:\nstdout={}\nstderr={}",
+        out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 
 
 

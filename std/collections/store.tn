@@ -121,14 +121,16 @@ impl[T] Store[T] {
     }
 
     pub fn clear(inout self) {
-        let ei List[T] = []
-        let eg List[Int] = []
-        let ea List[Bool] = []
-        let ef List[Int] = []
-        self.items = ei
-        self.gens = eg
-        self.alive = ea
-        self.free_list = ef
+        let n = len(self.alive)
+        var i = 0
+        while i < n {
+            if self.alive[i] {
+                self.alive[i] = false
+                self.gens[i] = self.gens[i] + 1
+                self.free_list = push(self.free_list, i)
+            }
+            i += 1
+        }
         self.count = 0
     }
 }
