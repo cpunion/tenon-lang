@@ -1971,11 +1971,8 @@ fn solve_mir_smt(script: &str, vars: &BTreeMap<String, SmtSort>, has_nonlinear: 
     if !has_nonlinear {
         return first;
     }
-    if let SmtOutcome::Unknown(_) = first {
-        if let Some(prefix) = script.trim_end().strip_suffix("(check-sat)") {
-            let tactic_script = format!("{}(check-sat-using (then simplify solve-eqs smt))\n", prefix);
-            return solve_raw_smtlib(&tactic_script, vars);
-        }
+    if matches!(first, SmtOutcome::Unknown(_)) && let Some(retry) = crate::smt::simplified_z3_check(script) {
+        return solve_raw_smtlib(&retry, vars);
     }
     first
 }

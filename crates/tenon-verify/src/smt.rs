@@ -79,6 +79,53 @@ pub struct ProofAuditReport {
     pub failed: Vec<String>,
 }
 
+const Z3_SIMPLIFIED_CHECK: &str = "(check-sat-using (then simplify solve-eqs smt))";
+
+/// Change only the final solver command. Assertions and the resource limit stay intact.
+pub(crate) fn simplified_z3_check(script: &str) -> Option<String> {
+    script
+        .trim_end()
+        .strip_suffix("(check-sat)")
+        .map(|prefix| format!("{prefix}{Z3_SIMPLIFIED_CHECK}\n"))
+}
+
+// Only remove standalone Z3 tuning commands with an unsigned integer value.
+// Assertions, check-sat commands and every other byte retain their original order.
+fn without_z3_tuning(input: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(input).ok()?;
+    let clean: String = text.split_inclusive('\n').filter(|line| {
+        let Some(command) = line.trim().strip_prefix("(set-option ").and_then(|s| s.strip_suffix(')')) else { return true };
+        let mut args = command.split_ascii_whitespace();
+        !matches!((args.next(), args.next(), args.next()), (Some(":timeout" | ":rlimit" | ":smt.random_seed"), Some(value), None) if value.parse::<u64>().is_ok())
+    }).collect();
+    (clean.len() != input.len()).then(|| clean.into_bytes())
+}
+
+fn replay_certificate(
+    solver: &str,
+    is_cvc5: bool,
+    bytes: &[u8],
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new(solver);
+    if is_cvc5 {
+        cmd.args(["--lang=smt2", "--tlimit=30000"]);
+    } else {
+        cmd.arg("-in");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(bytes));
+        let output = child.wait_with_output()?;
+        writer.join().unwrap()?;
+        Ok(output)
+    })
+}
+
 /// Independently audits exported SMT-LIB2 proof certificates in `dir` (M4 TCB minimization):
 /// 1. Validates SHA-256 integrity of every `.smt2` file against `proof_manifest.json`.
 /// 2. Invokes standalone external solver (`z3`, `cvc5`, or `auto`) on every `.smt2` file
@@ -106,9 +153,17 @@ pub fn verify_proof_certificates_dir(
         return Err("proof manifest count mismatch".into());
     }
     let chosen_solver = if solver == "auto" {
-        if Command::new("z3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        if Command::new("z3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
             "z3"
-        } else if Command::new("cvc5").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        } else if Command::new("cvc5")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
             "cvc5"
         } else {
             return Err("no supported SMT solver (`z3` or `cvc5`) found in PATH".into());
@@ -124,20 +179,29 @@ pub fn verify_proof_certificates_dir(
             .get("file")
             .and_then(|f| f.as_str())
             .unwrap_or("<missing>");
-        if std::path::Path::new(fname).file_name().and_then(|s| s.to_str()) != Some(fname)
-            || entry["expected"].as_str() != Some("unsat") {
+        if std::path::Path::new(fname)
+            .file_name()
+            .and_then(|s| s.to_str())
+            != Some(fname)
+            || entry["expected"].as_str() != Some("unsat")
+        {
             failed.push(format!("invalid certificate entry: {fname}"));
             continue;
         }
         let bytes = match std::fs::read(dir.join(fname)) {
             Ok(bytes) => bytes,
-            Err(e) => { failed.push(format!("{fname}: {e}")); continue }
+            Err(e) => {
+                failed.push(format!("{fname}: {e}"));
+                continue;
+            }
         };
         let digest = entry["sha256"].as_str().unwrap_or("");
         let valid = if legacy {
             // v1 identified the original solver query and added a deterministic replay header.
             let index = entry["index"].as_u64().unwrap_or(0);
-            let header = format!("; Tenon Independent SMT-LIB2 Proof Certificate #{index}\n; SHA-256: {digest}\n; Verify independently: z3 <file.smt2>  (expected: unsat)\n");
+            let header = format!(
+                "; Tenon Independent SMT-LIB2 Proof Certificate #{index}\n; SHA-256: {digest}\n; Verify independently: z3 <file.smt2>  (expected: unsat)\n"
+            );
             bytes.strip_prefix(header.as_bytes()).is_some_and(|body| {
                 let hash = Sha256::new().chain_update(body);
                 format!("{:x}", hash.clone().finalize()) == digest
@@ -150,19 +214,34 @@ pub fn verify_proof_certificates_dir(
             failed.push(format!("{fname}: SHA-256 mismatch"));
             continue;
         }
-        let mut cmd = Command::new(chosen_solver);
-        if chosen_solver == "cvc5" { cmd.arg("--lang=smt2"); } else { cmd.arg("-in"); }
-        // Replay exactly the bytes we hashed, including if the file changes concurrently.
-        let output = (|| -> std::io::Result<_> {
-            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-            let mut stdin = child.stdin.take().unwrap();
-            std::thread::scope(|scope| {
-                let writer = scope.spawn(move || stdin.write_all(&bytes));
-                let output = child.wait_with_output()?;
-                writer.join().unwrap()?;
-                Ok(output)
-            })
-        })();
+        let is_cvc5 = std::path::Path::new(chosen_solver)
+            .file_stem()
+            .is_some_and(|s| s == "cvc5");
+        // Replay the exact bytes already checked against the manifest. cvc5 reports
+        // Z3-only options on stdout. If present, isolate their effect by replaying
+        // from the same immutable bytes and still require a single clean unsat.
+        let output = replay_certificate(chosen_solver, is_cvc5, &bytes).and_then(|out| {
+            if !is_cvc5
+                && out.status.success()
+                && out.stdout.trim_ascii() == b"unknown"
+                && let Ok(script) = std::str::from_utf8(&bytes)
+                && let Some(retry) = simplified_z3_check(script)
+            {
+                return replay_certificate(chosen_solver, false, retry.as_bytes());
+            }
+            if is_cvc5 && out.status.success() {
+                let output = String::from_utf8_lossy(&out.stdout);
+                let mut lines = output.trim().lines().rev();
+                if lines.next() == Some("unsat")
+                    && lines.clone().next().is_some()
+                    && lines.all(|line| line == "unsupported")
+                    && let Some(portable) = without_z3_tuning(&bytes)
+                {
+                    return replay_certificate(chosen_solver, true, &portable);
+                }
+            }
+            Ok(out)
+        });
         match output {
             Ok(out) => {
                 let first = String::from_utf8_lossy(&out.stdout)
@@ -184,7 +263,10 @@ pub fn verify_proof_certificates_dir(
                 }
             }
             Err(e) => {
-                failed.push(format!("{}: failed to invoke `{}`: {}", fname, chosen_solver, e));
+                failed.push(format!(
+                    "{}: failed to invoke `{}`: {}",
+                    fname, chosen_solver, e
+                ));
             }
         }
     }
@@ -203,11 +285,16 @@ fn maybe_record_proved_cert(hash: &str, script: &str) {
         if let Some(list) = guard.as_mut() {
             let idx = list.len() + 1;
             // Standalone certificate omits `(get-model)` so offline `z3 file.smt2` returns clean `unsat` (exit 0)
+            let query = script.trim_end().strip_suffix("(get-model)").unwrap_or(script);
+            let portable = match query.trim_end().strip_suffix(Z3_SIMPLIFIED_CHECK) {
+                Some(prefix) => format!("{prefix}(check-sat)\n"),
+                None => query.to_owned(),
+            };
             let cert_script = format!(
                 "; Tenon Independent SMT-LIB2 Proof Certificate #{}\n; SHA-256: {}\n; Verify independently: z3 <file.smt2>  (expected: unsat)\n{}",
                 idx,
                 hash,
-                script.replace("(get-model)\n", "")
+                portable
             );
             list.push(ExportedProofCert {
                 index: idx,
@@ -992,7 +1079,13 @@ impl SmtQuery {
             return hit;
         }
 
-        let outcome = run_z3(&script, &self.vars);
+        let mut outcome = run_z3(&script, &self.vars);
+        // Older Z3 versions can exhaust their nonlinear budget on products of
+        // provably equal tensor dimensions. Use the same tactic as MIR.
+        if matches!(outcome, SmtOutcome::Unknown(_)) && script.contains("(* ")
+            && let Some(retry) = simplified_z3_check(&script) {
+            outcome = run_z3(&retry, &self.vars);
+        }
         if outcome == SmtOutcome::Proved {
             maybe_record_proved_cert(&hash, &script);
         }

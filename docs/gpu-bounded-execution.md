@@ -23,7 +23,7 @@ The generated WebGPU host's `dispatch` takes **workgroup counts**. Each count ti
 
 The standard Metal bridge reads the same manifest from the emitted MSL. `tn_metal_dispatch_compute4` takes global thread counts. `tn_metal_dispatch_threadgroups4` takes group counts and threads per group. Both check whole-buffer lengths, exclusive bindings and geometry before encoding a command. Scalar entry predicates, unsupported layouts, or a fused entry without a matching bounded proof prevent managed bounded dispatch. Raw driver calls made directly by the application are outside this contract.
 
-Export certificates with `tenon check --emit-proofs DIR FILE` and replay them with `tenon verify-proofs DIR --solver z3`. The v2 manifest hashes the exact bytes supplied to the solver. The auditor also supports v1 query hashes. A digest mismatch or an answer other than a single successful `unsat` fails the audit. The manifest must come from a trusted build.
+Export certificates with `tenon check --emit-proofs DIR FILE` and replay them with `tenon verify-proofs DIR --solver z3`. The v2 manifest hashes the exact bytes supplied to the solver. The auditor also supports v1 query hashes. When cvc5 reports an unsupported Z3 resource or seed option, the auditor replays the obligations again with only those tuning lines removed and requires a clean result. If default Z3 returns `unknown`, the auditor can retry its final check using equality elimination on the same assertions. A digest mismatch or failure to obtain a single successful `unsat` fails the audit. The manifest must come from a trusted build.
 
 ## Automatic hosted Float32 execution
 

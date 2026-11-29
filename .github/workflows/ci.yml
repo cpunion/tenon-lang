@@ -31,7 +31,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y z3 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev
+          sudo apt-get install -y z3 cvc5 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev
 
       - name: Install Z3 & LLVM (macOS)
         if: runner.os == 'macOS'
@@ -45,6 +45,14 @@ jobs:
 
       - name: Build release tenon binary
         run: cargo build --release --bin tenon
+
+      - name: Replay bounded proof certificates with Z3 and cvc5
+        if: runner.os == 'Linux'
+        run: |
+          proofs="$RUNNER_TEMP/dispatch-proofs"
+          ./target/release/tenon check --emit-proofs "$proofs" tests/gpu/bounded_copy.tn
+          ./target/release/tenon verify-proofs "$proofs" --solver z3
+          ./target/release/tenon verify-proofs "$proofs" --solver cvc5
 
       - name: Install software Vulkan for differential shader execution
         if: runner.os == 'Linux'
