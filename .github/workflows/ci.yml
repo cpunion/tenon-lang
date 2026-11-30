@@ -198,3 +198,19 @@ jobs:
           clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
           /tmp/rocm-self-test
           rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o
+
+  rocm-hiprtc:
+    name: Compile ROCm kernels with HIPRTC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile CDNA and RDNA code objects
+        run: |
+          docker run --rm \
+            --volume "$GITHUB_WORKSPACE:/tenon:ro" --workdir /tenon \
+            --env CC=/opt/rocm/llvm/bin/clang \
+            rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054 \
+            bash tests/gpu/rocm_compile.sh
