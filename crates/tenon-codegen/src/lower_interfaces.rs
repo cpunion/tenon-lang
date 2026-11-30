@@ -5248,7 +5248,7 @@ fn collect_free_vars_expr(expr: &Expr, bound: &BTreeSet<String>, free: &mut BTre
     }
 }
 
-pub fn prepare_program_for_codegen(program: &Program) -> PreparedProgram {
+pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram, String> {
     let mut expanded = program.clone();
     // Idempotent check: expand `@derive` if the caller used `parse(...)` directly instead of `load_program_with_imports`
     let existing_impl_keys: BTreeSet<(String, String)> = expanded
@@ -5278,7 +5278,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> PreparedProgram {
         expand_derives(&mut expanded);
     }
     crate::linear_graph::lower(&mut expanded);
-    crate::gpu_shader::inline_embedded_gpu_shaders(&mut expanded);
+    crate::gpu_shader::inline_embedded_gpu_shaders(&mut expanded)?;
 
     let layout = LayoutEngine::from_program(&expanded);
     let comptime_ctx = ComptimeContext::from_program(&expanded);
@@ -5642,7 +5642,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> PreparedProgram {
         final_items = out_items;
     }
 
-    PreparedProgram {
+    Ok(PreparedProgram {
         program: Program {
             items: final_items,
             source_files: expanded.source_files,
@@ -5653,5 +5653,5 @@ pub fn prepare_program_for_codegen(program: &Program) -> PreparedProgram {
         },
         vtables,
         dyn_interfaces: ctx.dyn_interfaces,
-    }
+    })
 }

@@ -1187,7 +1187,7 @@ pub fn emit_llvm_ir_with_build_options(
     let last_use_move_spans = &opts.last_use_move_spans;
     let checked_overflow = opts.checked_overflow;
     let target_triple = opts.target_triple.as_deref();
-    let prepared = prepare_program_for_codegen(program);
+    let prepared = prepare_program_for_codegen(program)?;
     let program = &prepared.program;
     let layout_engine = LayoutEngine::from_program(program);
     let vtable_ifaces: BTreeMap<String, String> = prepared

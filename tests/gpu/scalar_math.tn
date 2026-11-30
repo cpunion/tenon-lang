@@ -1,0 +1,17 @@
+// Exercise the Float32 scalar ABI with function arguments, including on Wasm.
+pub fn close32(x Float32, expected Float) Bool {
+    let d = (x as Float) - expected
+    d >= -0.000002 && d <= 0.000002
+}
+
+pub fn check_math(x Float32, y Float32) Int {
+    if !close32(gpu_sqrt(x), 3.0) || !close32(gpu_rsqrt(x), 0.3333333333333333) { return 1 }
+    if !close32(gpu_exp(y), 1.6487212707001282) { return 2 }
+    if !close32(gpu_cos(y), 0.8775825618903728) || !close32(gpu_sin(y), 0.4794255386042030) { return 3 }
+    if !close32(gpu_pow(x, y), 3.0) || !close32(gpu_tanh(y), 0.4621171572600098) { return 4 }
+    if !float_is_nan(gpu_sqrt(-x) as Float) || !float_is_nan(gpu_pow(-x, y) as Float) { return 5 }
+    if !close32(gpu_pow(-x, 2.0 as Float32), 81.0) { return 6 }
+    0
+}
+
+pub fn main() Int { check_math(9.0 as Float32, 0.5 as Float32) }

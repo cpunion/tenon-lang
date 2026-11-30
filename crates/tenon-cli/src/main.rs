@@ -2454,8 +2454,14 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let mlir = tenon_codegen::gpu_shader::emit_stablehlo(&prog, &report.mir);
-        let _ = fs::write(p, &mlir);
+        let mlir = match tenon_codegen::gpu_shader::emit_stablehlo(&prog, &report.mir) {
+            Ok(mlir) => mlir,
+            Err(error) => { eprintln!("{error}"); return ExitCode::from(1); }
+        };
+        if let Err(error) = fs::write(p, &mlir) {
+            eprintln!("could not write StableHLO to {}: {error}", p.display());
+            return ExitCode::from(1);
+        }
         println!("Emitted Google TPU / XLA StableHLO MLIR ({} bytes) -> `{}`", mlir.len(), p.display());
     }
     if let Some(p) = &emit_webgpu {

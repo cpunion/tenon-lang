@@ -1,0 +1,16 @@
+// 2^24 is the first positive Float32 for which adding one rounds back to itself.
+pub fn accum(x Float32) Float32 {
+    var y Float32 = x
+    y += 1.0
+    return (y - x) * (2.0 as Float32)
+}
+
+pub fn main() Int {
+    let integer = 16777217
+    let narrow = integer as Float32
+    if (narrow as Float) != 16777216.0 { return 1 }
+    if accum(narrow) != (0.0 as Float32) { return 2 }
+    let f = if narrow > (0.0 as Float32) { -narrow } else { narrow }
+    if (f / (2.0 as Float32)) as Int != -8388608 { return 3 }
+    0
+}

@@ -1,0 +1,8 @@
+@kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 2, group_y = 1, group_z = 1)
+pub fn difference(a List[Float32], b List[Float32], inout out List[Float32]) {
+    let i = gpu_global_id_x()
+    let delta = b[i] - a[i]
+    out[i] = delta * b[i]
+}
+
+pub fn main() Int { 0 }
