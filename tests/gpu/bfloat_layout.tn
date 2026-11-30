@@ -1,0 +1,6 @@
+@kernel
+pub fn widen(input List[BFloat16], inout output List[Float32]) {
+    let i = gpu_global_id_x()
+    if i < 4 { output[i] = input[i] as Float32 }
+}
+pub fn main() Int { 0 }

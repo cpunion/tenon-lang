@@ -93,6 +93,7 @@ jobs:
             clang -O2 -fobjc-arc tests/gpu/managed_metal.m std/gpu/metal/metal_shim.m -framework Metal -framework Foundation -o "$RUNNER_TEMP/managed"
             "$RUNNER_TEMP/managed" "$RUNNER_TEMP/bounded.metal" || test "$?" -eq 77
             ./target/release/tenon build tests/gpu/metal_qkv.tn -o "$RUNNER_TEMP/qkv" --emit-msl "$RUNNER_TEMP/qkv.metal"
+            python3 tests/gpu/dense_stages.py --metal
             swift tests/gpu/metal_qkv.swift "$RUNNER_TEMP/qkv.metal" || test "$?" -eq 77
           fi
 
@@ -107,6 +108,7 @@ jobs:
           export PATH="$RUNNER_TEMP/iree/bin:$PATH"
           drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
+          python3 tests/gpu/dense_stages.py --iree
           bash tests/gpu/check_cross_target.sh
           bash tests/targets/check_riscv64.sh
           bash tests/targets/check_freestanding.sh

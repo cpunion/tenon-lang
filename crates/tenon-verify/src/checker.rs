@@ -87,6 +87,23 @@ fn generic_ty(name: &str, args: Vec<TypeExpr>) -> TypeExpr {
 pub fn check_program(program: &Program) -> CheckReport {
     let mut ctx = CheckerCtx::new(program);
     ctx.check_all(program);
+    let mut f64_graphs = BTreeSet::new();
+    for item in &program.items {
+        match item {
+            Item::Record(r) if tenon_syntax::has_gpu_struct(&r.attrs) => {
+                if r.fields.iter().any(|f| ctx.kernel_type_uses_scalar(&f.ty, ScalarKind::BF16, &mut BTreeSet::new())) {
+                    ctx.bf16_shader_items.insert(r.name.clone());
+                }
+            }
+            Item::Fn(f) if crate::gpu_graph::has_gpu_graph_attr(&f.attrs) => {
+                if f.params.iter().map(|p| &p.ty).chain(f.ret_ty.iter()).any(|ty|
+                    ctx.kernel_type_uses_scalar(ty, ScalarKind::F64, &mut BTreeSet::new())) {
+                    f64_graphs.insert(f.name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
 
     // Run Protocol Constraint Solver if any distributed views/streams/subscribers exist
     let manifest = match solve_distributed_manifest(program) {
@@ -124,6 +141,8 @@ pub fn check_program(program: &Program) -> CheckReport {
         arena_verified_fns: ctx.arena_verified_fns,
         checkfree_verified_fns: ctx.checkfree_verified_fns,
         gpu_graphs: ctx.gpu_graphs,
+        bf16_shader_items: Some(ctx.bf16_shader_items),
+        f64_graphs,
         fn_summaries: ctx.fn_summaries,
     };
 
@@ -714,6 +733,7 @@ struct CheckerCtx {
     non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
+    bf16_shader_items: BTreeSet<String>,
     fn_summaries: BTreeMap<String, MirFnSummary>,
     proofs: Vec<ProofRecord>,
     diagnostics: Vec<Diagnostic>,
@@ -1144,6 +1164,7 @@ impl CheckerCtx {
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
+            bf16_shader_items: BTreeSet::new(),
             fn_summaries: BTreeMap::new(),
             proofs: Vec::new(),
             diagnostics: Vec::new(),
@@ -2089,39 +2110,42 @@ impl CheckerCtx {
     }
 
     // Raw kernels currently share a 32-bit floating-point shader ABI across all exporters.
-    fn kernel_type_uses_f64(&self, ty: &TypeExpr, records: &mut BTreeSet<String>) -> bool {
+    fn kernel_type_uses_scalar(&self, ty: &TypeExpr, kind: ScalarKind, records: &mut BTreeSet<String>) -> bool {
         match self.resolve_base_type(ty) {
             TypeExpr::Named { name, args, .. } => {
-                if ScalarKind::from_name(&name) == Some(ScalarKind::F64) {
+                if ScalarKind::from_name(&name) == Some(kind) {
                     return true;
                 }
                 if let Some(record) = self.records.get(&name) {
                     if !records.insert(name.clone()) {
-                        return args.iter().any(|arg| self.kernel_type_uses_f64(arg, records));
+                        return args.iter().any(|arg| self.kernel_type_uses_scalar(arg, kind, records));
                     }
                     let (bindings, _) = resolve_type_args(
                         &record.type_params, &record.type_param_defaults, None, &args,
                     );
                     let wide = record.fields.iter().any(|field| {
-                        self.kernel_type_uses_f64(&instantiate_type_expr(&field.ty, &bindings), records)
+                        self.kernel_type_uses_scalar(&instantiate_type_expr(&field.ty, &bindings), kind, records)
                     });
                     records.remove(&name);
                     wide
                 } else {
-                    args.iter().any(|arg| self.kernel_type_uses_f64(arg, records))
+                    args.iter().any(|arg| self.kernel_type_uses_scalar(arg, kind, records))
                 }
             }
-            TypeExpr::Array { elem, .. } => self.kernel_type_uses_f64(&elem, records),
+            TypeExpr::Array { elem, .. } => self.kernel_type_uses_scalar(&elem, kind, records),
             TypeExpr::Tuple(parts, _) | TypeExpr::Dyn { args: parts, .. } =>
-                parts.iter().any(|part| self.kernel_type_uses_f64(part, records)),
+                parts.iter().any(|part| self.kernel_type_uses_scalar(part, kind, records)),
             TypeExpr::Fn { params, ret, .. } =>
-                params.iter().any(|p| self.kernel_type_uses_f64(p, records)) ||
-                    ret.as_ref().is_some_and(|r| self.kernel_type_uses_f64(r, records)),
+                params.iter().any(|p| self.kernel_type_uses_scalar(p, kind, records)) ||
+                    ret.as_ref().is_some_and(|r| self.kernel_type_uses_scalar(r, kind, records)),
         }
     }
 
-    fn check_kernel_precision(&mut self, ty: &TypeExpr, span: Span) {
-        if self.kernel_type_uses_f64(ty, &mut BTreeSet::new()) {
+    fn check_kernel_precision(&mut self, kernel: &FnDecl, ty: &TypeExpr, span: Span) {
+        if self.kernel_type_uses_scalar(ty, ScalarKind::BF16, &mut BTreeSet::new()) {
+            self.bf16_shader_items.insert(kernel.name.clone());
+        }
+        if self.kernel_type_uses_scalar(ty, ScalarKind::F64, &mut BTreeSet::new()) {
             self.diagnostics.push(Diagnostic {
                 code: "E0844".into(),
                 message: format!("portable @kernel cannot preserve Float64 precision in `{}`", ty.display_name()),
@@ -4377,8 +4401,8 @@ impl CheckerCtx {
                 self.diagnostics.extend(lin_diags);
             }
             if crate::gpu_graph::has_kernel_attr(&f.attrs) {
-                for p in &f.params { self.check_kernel_precision(&p.ty, p.span); }
-                if let Some(ret) = &f.ret_ty { self.check_kernel_precision(ret, f.span); }
+                for p in &f.params { self.check_kernel_precision(f, &p.ty, p.span); }
+                if let Some(ret) = &f.ret_ty { self.check_kernel_precision(f, ret, f.span); }
                 let (k_diags, k_proofs) = crate::gpu_graph::verify_gpu_kernel_safety(f);
                 self.diagnostics.extend(k_diags);
                 self.proofs.extend(k_proofs);
@@ -5104,7 +5128,7 @@ impl CheckerCtx {
                     };
 
                     if self.diagnostics.len() == errors_before_value && crate::gpu_graph::has_kernel_attr(&cur_fn.attrs) {
-                        self.check_kernel_precision(&effective_ty, *span);
+                        self.check_kernel_precision(cur_fn, &effective_ty, *span);
                     }
 
                     // Discard binding `let _ = expr`: never declare `_` (reserved SMT-LIB2 keyword!).
@@ -7295,14 +7319,14 @@ impl CheckerCtx {
         if crate::gpu_graph::has_kernel_attr(&cur_fn.attrs) {
             match &expr.kind {
                 ExprKind::Cast { ty, .. } | ExprKind::TryCast { ty, .. } =>
-                    self.check_kernel_precision(ty, expr.span),
+                    self.check_kernel_precision(cur_fn, ty, expr.span),
                 ExprKind::Ident(name) if !var_types.contains_key(name) => {
                     let ty = self.infer_expr_type(expr, var_types);
-                    self.check_kernel_precision(&ty, expr.span);
+                    self.check_kernel_precision(cur_fn, &ty, expr.span);
                 }
                 ExprKind::Call { .. } => {
                     let ty = self.infer_expr_type(expr, var_types);
-                    self.check_kernel_precision(&ty, expr.span);
+                    self.check_kernel_precision(cur_fn, &ty, expr.span);
                 }
                 ExprKind::Binary { left, right, .. } => {
                     // A bare literal can take the other operand's narrow type. Two
@@ -7313,9 +7337,9 @@ impl CheckerCtx {
                     let rk = self.scalar_kind_of_ty(&rt);
                     let narrow = |k: ScalarKind| k.is_float() && k != ScalarKind::F64;
                     if lk == Some(ScalarKind::F64) && !rk.is_some_and(narrow) {
-                        self.check_kernel_precision(&lt, expr.span);
+                        self.check_kernel_precision(cur_fn, &lt, expr.span);
                     } else if rk == Some(ScalarKind::F64) && !lk.is_some_and(narrow) {
-                        self.check_kernel_precision(&rt, expr.span);
+                        self.check_kernel_precision(cur_fn, &rt, expr.span);
                     }
                 }
                 _ => {}

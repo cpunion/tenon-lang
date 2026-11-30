@@ -541,8 +541,20 @@ pub fn emit_metal_graph_and_plan(cg: &CompiledUniversalGraph) -> (String, String
                     name, tgx, args.join(",")
                 ));
             }
-            TileStage::AttentionStage { name, q, k, v, seq, q_dim, kv_dim, dtype, causal, online_tiled, use_mma, out, naive_scores_scratch, .. } => {
-                let head_dim = 64usize.min(*kv_dim);
+            TileStage::Rotary { name, x, rows, cols, dtype, out } => {
+                use crate::tensor_graph::dense::{rope_shader, Target};
+                msl.push_str(&rope_shader(Target::Metal, name, *rows, *cols, dtype.msl_ty()));
+                plan.push_str(&format!("DISPATCH|{name}|tg={},1,1|th=256,1,1|smem=0|args={x},{out}\n", (rows * cols).div_ceil(256)));
+            }
+            TileStage::AttentionStage { name, q, k, v, seq, q_dim, kv_dim, dtype, causal, online_tiled, use_mma, out, naive_scores_scratch, fused_rope, .. } => {
+                use crate::tensor_graph::dense::{head_width, Attention, Target};
+                let head_dim = head_width(*kv_dim);
+                if *fused_rope || head_dim != 64 {
+                    msl.push_str(&Attention { name, seq: *seq, query: *q_dim, kv: *kv_dim,
+                        ty: dtype.msl_ty(), rope: *fused_rope, causal: *causal }.shader(Target::Metal, false));
+                    plan.push_str(&format!("DISPATCH|{name}|tg={seq},{},1|th=32,1,1|smem=0|args={q},{k},{v},{out}\n", q_dim / head_dim));
+                    continue;
+                }
                 let n_heads = (*q_dim / head_dim).max(1);
                 let n_kv = (*kv_dim / head_dim).max(1);
                 let can_mma_fa = *online_tiled

@@ -12,6 +12,8 @@
 //!      % traffic saved by fusion, theoretical $T_{\min}$ on Apple M4 Max, NVIDIA RTX 4090, TPU v5e-1)
 //!   6. Unified code generation to **Google TPU StableHLO MLIR**, **NVIDIA CUDA C++**, and **Apple Metal MSL**!
 
+pub(crate) mod dense;
+use dense::{Attention, Target};
 use std::collections::BTreeMap;
 use tenon_syntax::*;
 
@@ -305,12 +307,10 @@ fn extract_matrix_shape(ty: &TypeExpr) -> Option<MatrixShape> {
     for arg in &args[2..] {
         if let Some((kn, val_ty)) = arg.as_named_arg() {
             if kn == "DType" {
-                if let Some(dt) = parse_dtype_type(val_ty) {
-                    dtype = dt;
-                }
+                dtype = parse_dtype_type(val_ty)?;
             }
-        } else if let Some(dt) = parse_dtype_type(arg) {
-            dtype = dt;
+        } else {
+            dtype = parse_dtype_type(arg)?;
         }
     }
     Some(MatrixShape { rows, cols, dtype })
@@ -385,7 +385,7 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
                     let sq = *shapes.get(&q)?;
                     let sk = *shapes.get(&k)?;
                     let sv = *shapes.get(&v)?;
-                    if sq.rows != sk.rows || sk.rows != sv.rows || sk.cols != sv.cols || sk.cols == 0 || sq.cols % sk.cols != 0 {
+                    if sq.cols == 0 || sq.dtype != sk.dtype || sk.dtype != sv.dtype || sq.rows != sk.rows || sk.rows != sv.rows || sk.cols != sv.cols || sk.cols == 0 || sq.cols % sk.cols != 0 {
                         return None;
                     }
                     shapes.insert(out_var.clone(), sq);
@@ -400,6 +400,7 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
                     let gate = arg_ident(args, 0)?;
                     let up = arg_ident(args, 1)?;
                     let sg = *shapes.get(&gate)?;
+                    if sg != *shapes.get(&up)? { return None; }
                     shapes.insert(out_var.clone(), sg);
                     Some(DataflowNode { id, out_var, op: DataflowOp::SwiGlu { gate, up }, out_shape: sg })
                 }
@@ -576,7 +577,9 @@ fn fuse_tensor_dataflow(nodes: &[DataflowNode], shapes: &BTreeMap<String, Matrix
                 for k in (u_idx + 1)..nodes.len() {
                     if !consumed[k] {
                         if let DataflowOp::SwiGlu { gate, up } = &nodes[k].op {
-                            if (gate == &g_var && up == &u_var) || (gate == &u_var && up == &g_var) {
+                            if ((gate == &g_var && up == &u_var) || (gate == &u_var && up == &g_var))
+                                && matches!((&nodes[g_idx].op, &nodes[u_idx].op), (DataflowOp::MatMul { weight_dtype: a, .. }, DataflowOp::MatMul { weight_dtype: b, .. }) if a == b)
+                                && use_count.get(gate) == Some(&1) && use_count.get(up) == Some(&1) {
                                 swi_idx = Some(k);
                                 break;
                             }
@@ -584,6 +587,8 @@ fn fuse_tensor_dataflow(nodes: &[DataflowNode], shapes: &BTreeMap<String, Matrix
                     }
                 }
                 if let Some(sk) = swi_idx {
+                    let DataflowOp::SwiGlu { gate, .. } = &nodes[sk].op else { unreachable!() };
+                    let (g_idx, u_idx) = if gate == &g_var { (g_idx, u_idx) } else { (u_idx, g_idx) };
                     let (
                         DataflowOp::MatMul { b: wg, weight_dtype: wdt, .. },
                         DataflowOp::MatMul { b: wu, .. },
@@ -650,7 +655,7 @@ fn fuse_tensor_dataflow(nodes: &[DataflowNode], shapes: &BTreeMap<String, Matrix
                         } else if let DataflowOp::GqaAttention { q, k, v, q_dim, kv_dim } = &nodes[j].op {
                             if q == rq_var {
                                 if let Some((_, _, ref rk_var)) = paired_k {
-                                    if k == rk_var {
+                                    if k == rk_var && dense::head_width(*q_dim) == dense::head_width(*kv_dim) {
                                         attn_idx = Some((j, v.clone(), *q_dim, *kv_dim));
                                         break;
                                     }
@@ -1105,55 +1110,11 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                     }
                 }
             }
-            FusedStage::FusedGqaAttention { q, k, v, out_var, seq, q_dim, kv_dim, dtype, .. } => {
-                let et = dtype.mlir_ty();
-                let group = q_dim / kv_dim;
-                let (kb, vb) = if group > 1 {
-                    // Zero-copy GQA K/V broadcast repeat from [S, kv_dim] -> [S, q_dim] inside VMEM!
-                    let kr = fresh("kr");
-                    let vr = fresh("vr");
-                    let kparts: Vec<String> = (0..group).map(|_| format!("%{}", k)).collect();
-                    let vparts: Vec<String> = (0..group).map(|_| format!("%{}", v)).collect();
-                    let ktypes: Vec<String> = (0..group).map(|_| format!("tensor<{}x{}x{}>", seq, kv_dim, et)).collect();
-                    out.push_str(&format!("    {} = stablehlo.concatenate {}, dim = 1 : ({}) -> tensor<{}x{}x{}>\n", kr, kparts.join(", "), ktypes.join(", "), seq, q_dim, et));
-                    out.push_str(&format!("    {} = stablehlo.concatenate {}, dim = 1 : ({}) -> tensor<{}x{}x{}>\n", vr, vparts.join(", "), ktypes.join(", "), seq, q_dim, et));
-                    (kr, vr)
-                } else {
-                    (format!("%{}", k), format!("%{}", v))
-                };
-                let sc0 = fresh("sc0");
-                let c_sc = fresh("csc");
-                let sc = fresh("sc");
-                let c_ni = fresh("cni");
-                let smx = fresh("smx");
-                let smxb = fresh("smxb");
-                let sd = fresh("sd");
-                let se = fresh("se");
-                let ss = fresh("ss");
-                let ssb = fresh("ssb");
-                let pr = fresh("pr");
-                let prt = fresh("prt");
-                let ctxf = fresh("ctxf");
-                let inv_sq = 1.0 / (*q_dim as f64).sqrt();
-                out.push_str(&format!("    {} = stablehlo.dot_general %{}, {}, contracting_dims = [1] x [1] : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", sc0, q, kb, seq, q_dim, et, seq, q_dim, et, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.constant dense<{:.10}> : tensor<{}x{}xf32>\n", c_sc, inv_sq, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", sc, sc0, c_sc, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.constant dense<-1.0e30> : tensor<f32>\n", c_ni));
-                out.push_str(&format!("    {} = stablehlo.reduce({} init: {}) applies stablehlo.maximum across dimensions = [1] : (tensor<{}x{}xf32>, tensor<f32>) -> tensor<{}xf32>\n", smx, sc, c_ni, seq, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", smxb, smx, seq, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.subtract {}, {} : tensor<{}x{}xf32>\n", sd, sc, smxb, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.exponential {} : tensor<{}x{}xf32>\n", se, sd, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.reduce({} init: %c0_f32) applies stablehlo.add across dimensions = [1] : (tensor<{}x{}xf32>, tensor<f32>) -> tensor<{}xf32>\n", ss, se, seq, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", ssb, ss, seq, seq, seq));
-                out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}x{}xf32>\n", pr, se, ssb, seq, seq));
-                if *dtype == TensorDType::Float32 {
-                    out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}xf32>, tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n", ctxf, pr, vb, seq, seq, seq, q_dim, seq, q_dim));
-                    out.push_str(&format!("    %{} = stablehlo.reshape {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n", out_var, ctxf, seq, q_dim, seq, q_dim));
-                } else {
-                    out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", prt, pr, seq, seq, seq, seq, et));
-                    out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", ctxf, prt, vb, seq, seq, et, seq, q_dim, et, seq, q_dim));
-                    out.push_str(&format!("    %{} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", out_var, ctxf, seq, q_dim, seq, q_dim, et));
-                }
+            FusedStage::FusedGqaAttention { q, k, v, out_var, seq, q_dim, kv_dim, dtype, fused_rope } => {
+                let prefix = fresh("attention");
+                out.push_str(&Attention { name: "", seq: *seq, query: *q_dim, kv: *kv_dim,
+                    ty: dtype.mlir_ty(), rope: *fused_rope, causal: true }
+                    .stablehlo(q, k, v, out_var, prefix.trim_start_matches('%')));
             }
             FusedStage::FusedRmsNormGateUpSwiGlu { x, nw, w_gate, w_up, out_var, seq, in_dim, d_ff, dtype, weight_dtype } => {
                 let et = dtype.mlir_ty();
@@ -1174,7 +1135,13 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                     "    {} = stablehlo.concatenate %{}, %{}, dim = 1 : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n",
                     w_gu, w_gate, w_up, in_dim, d_ff, wet, in_dim, d_ff, wet, in_dim, dff2, wet
                 ));
-                let gu = emit_w_dot_f32(&mut out, &h, &w_gu, *seq, *in_dim, dff2, *dtype, *weight_dtype, &mut fresh);
+                let mut gu = emit_w_dot_f32(&mut out, &h, &w_gu, *seq, *in_dim, dff2, *dtype, *weight_dtype, &mut fresh);
+                if et != "f32" {
+                    let rounded = fresh("gu_round");
+                    let wide = fresh("gu_wide");
+                    out.push_str(&format!("    {rounded} = stablehlo.convert {gu} : (tensor<{seq}x{dff2}xf32>) -> tensor<{seq}x{dff2}x{et}>\n    {wide} = stablehlo.convert {rounded} : (tensor<{seq}x{dff2}x{et}>) -> tensor<{seq}x{dff2}xf32>\n"));
+                    gu = wide;
+                }
                 out.push_str(&format!(
                     "    {} = stablehlo.slice {} [0:{}, 0:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
                     gf, gu, seq, d_ff, seq, dff2, seq, d_ff
@@ -1259,6 +1226,10 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                 let sh = node.out_shape;
                 let ty = format!("tensor<{}x{}x{}>", sh.rows, sh.cols, sh.dtype.mlir_ty());
                 match &node.op {
+                    DataflowOp::Rope { x } => {
+                        let prefix = fresh("rotary");
+                        out.push_str(&dense::rope_hlo(x, &node.out_var, sh.rows, sh.cols, sh.dtype.mlir_ty(), prefix.trim_start_matches('%')));
+                    }
                     DataflowOp::Add { a, b } => {
                         let rhs = hlo_add_operand(g, &mut out, b, sh.rows, sh.cols, sh.dtype, &mut fresh);
                         out.push_str(&format!("    %{} = stablehlo.add %{}, {} : {}\n",node.out_var,a,rhs,ty));
@@ -1287,6 +1258,11 @@ fn emit_elementwise_stage(g: &CompiledTensorGraph, node: &DataflowNode, idx: usi
     let shape = node.out_shape;
     if shape.dtype.is_quantized_weight() {
         return String::new();
+    }
+    if matches!(&node.op, DataflowOp::Rope { .. }) {
+        let name = format!("{}_stage{idx}_rope", g.fn_name);
+        let (target, ty) = if metal { (Target::Metal, shape.dtype.msl_ty()) } else { (Target::Cuda, shape.dtype.cuda_ty()) };
+        return dense::rope_shader(target, &name, shape.rows, shape.cols, ty);
     }
     let (op, rhs, expression) = match &node.op {
         DataflowOp::Relu { .. } => ("relu", false, "((float)x[i] > 0.0f ? (float)x[i] : 0.0f)".to_string()),
@@ -1387,143 +1363,14 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
                 ));
             }
             FusedStage::FusedGqaAttention { seq, q_dim, kv_dim, fused_rope, dtype, .. } => {
-                let ct = dtype.cuda_ty();
-                let group = q_dim / kv_dim;
-                out.push_str(&format!(
-                    "// Stage {idx}: Auto-Fused {rope}GQA Register FlashDecoding [{seq}x{q_dim}, kv={kv_dim}, group={group}]\n\
-                     extern \"C\" __global__ void {fn_name}_stage{idx}_gqa_flash_decode(\n\
-                         const {ct}* __restrict__ q, const {ct}* __restrict__ k_cache,\n\
-                         const {ct}* __restrict__ v_cache, {ct}* __restrict__ ctx, uint32_t pos\n\
-                     ) {{\n\
-                         uint32_t h = blockIdx.x, lane = threadIdx.x & 31u;\n\
-                         uint32_t kv_h = h / {group}u;\n\
-                         float m_run = -1e30f, l_run = 0.0f, acc = 0.0f;\n\
-                         float qv = (float)__ldg(&q[h * 64u + lane]);\n\
-                         for (uint32_t t = 0; t <= pos; t++) {{\n\
-                             float dot = qv * (float)__ldg(&k_cache[(size_t)kv_h * 4096u + t * 64u + lane]);\n\
-                             for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);\n\
-                             float sc = __shfl_sync(0xFFFFFFFFu, dot, 0) * 0.125f;\n\
-                             float mn = fmaxf(m_run, sc), al = __expf(m_run - mn), wt = __expf(sc - mn);\n\
-                             l_run = l_run * al + wt; m_run = mn;\n\
-                             acc = fmaf(acc, al, wt * (float)__ldg(&v_cache[(size_t)kv_h * 4096u + t * 64u + lane]));\n\
-                         }}\n\
-                         ctx[h * 64u + lane] = ({ct})(acc / fmaxf(l_run, 1e-12f));\n\
-                     }}\n\n",
-                    rope = if *fused_rope { "RoPE + " } else { "" },
-                    fn_name = g.fn_name,
-                ));
+                let name = format!("{}_stage{idx}_gqa_flash_decode", g.fn_name);
+                out.push_str(&Attention { name: &name, seq: *seq, query: *q_dim, kv: *kv_dim,
+                    ty: dtype.cuda_ty(), rope: *fused_rope, causal: true }.shader(Target::Cuda, true));
             }
             FusedStage::FusedRmsNormGateUpSwiGlu { seq, in_dim, d_ff, dtype, weight_dtype, .. } => {
-                let ct = dtype.cuda_ty();
-                let wt = weight_dtype.cuda_ty();
-                let to_f = |e: &str| match dtype {
-                    TensorDType::Float16 => format!("__half2float({})", e),
-                    TensorDType::BFloat16 => format!("__bfloat162float({})", e),
-                    _ => format!("(float)({})", e),
-                };
-                let w_to_f = |e: &str| match weight_dtype {
-                    TensorDType::Float16 => format!("__half2float({})", e),
-                    TensorDType::BFloat16 => format!("__bfloat162float({})", e),
-                    _ => format!("(float)({})", e),
-                };
-                let from_f = |e: &str| match dtype {
-                    TensorDType::Float16 => format!("__float2half({})", e),
-                    TensorDType::BFloat16 => format!("__float2bfloat16({})", e),
-                    _ => format!("({})({})", ct, e),
-                };
-                if *seq < 16 {
-                    out.push_str(&format!(
-                        "// Stage {idx}: Auto-Fused Warp-Cooperative SMEM RMSNorm + Horizontal Gate||Up + SwiGLU [{seq}x{in_dim} -> {seq}x{d_ff}]\n\
-                         // Target Layout: {layout}\n\
-                         extern \"C\" __global__ void {fn_name}_stage{idx}_fused_norm_swiglu(\n\
-                             const {ct}* __restrict__ x, const {ct}* __restrict__ nw,\n\
-                             const {wt}* __restrict__ w_gate, const {wt}* __restrict__ w_up,\n\
-                             {ct}* __restrict__ out\n\
-                         ) {{\n\
-                             extern __shared__ float sx[];\n\
-                             __shared__ float s_w[4];\n\
-                             uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n\
-                             uint32_t row = blockIdx.y;\n\
-                             uint32_t col = blockIdx.x * 4u + wid;\n\
-                             const uint32_t D = {in_dim}u, F = {d_ff}u;\n\
-                             float ss = 0.0f;\n\
-                             for (uint32_t k = threadIdx.x; k < D; k += blockDim.x) {{\n\
-                                 float v = {lx}; sx[k] = v; ss = fmaf(v, v, ss);\n\
-                             }}\n\
-                             for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFu, ss, off);\n\
-                             if (lane == 0) s_w[wid] = ss;\n\
-                             __syncthreads();\n\
-                             if (wid == 0) {{\n\
-                                 float tot = (lane < 4u) ? s_w[lane] : 0.0f;\n\
-                                 for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xFFFFFFFFu, tot, off);\n\
-                                 if (lane == 0) s_w[0] = rsqrtf(tot / (float)D + 1e-5f);\n\
-                             }}\n\
-                             __syncthreads();\n\
-                             float inv = s_w[0];\n\
-                             for (uint32_t k = threadIdx.x; k < D; k += blockDim.x) sx[k] = sx[k] * inv * {lnw};\n\
-                             __syncthreads();\n\
-                             if (col < F) {{\n\
-                                 float g = 0.0f, u = 0.0f;\n\
-                                 for (uint32_t k = lane; k < D; k += 32u) {{\n\
-                                     float hv = sx[k];\n\
-                                     g = fmaf(hv, {lwg}, g);\n\
-                                     u = fmaf(hv, {lwu}, u);\n\
-                                 }}\n\
-                                 for (int off = 16; off > 0; off >>= 1) {{\n\
-                                     g += __shfl_down_sync(0xFFFFFFFFu, g, off);\n\
-                                     u += __shfl_down_sync(0xFFFFFFFFu, u, off);\n\
-                                 }}\n\
-                                 if (lane == 0) out[row * F + col] = {sout};\n\
-                             }}\n\
-                         }}\n\n",
-                        layout = weight_dtype.target_layout_desc(),
-                        fn_name = g.fn_name,
-                        lx = to_f("__ldg(&x[row * D + k])"),
-                        lnw = to_f("__ldg(&nw[k])"),
-                        lwg = w_to_f("__ldg(&w_gate[k * F + col])"),
-                        lwu = w_to_f("__ldg(&w_up[k * F + col])"),
-                        sout = from_f("(g / (1.0f + expf(-g))) * u"),
-                    ));
-                } else {
-                    out.push_str(&format!(
-                        "// Stage {idx}: Auto-Fused On-Chip SMEM RMSNorm + Horizontal Gate||Up + SwiGLU [{seq}x{in_dim} -> {seq}x{d_ff}]\n\
-                         // Target Layout: {layout}\n\
-                         extern \"C\" __global__ void {fn_name}_stage{idx}_fused_norm_swiglu(\n\
-                             const {ct}* __restrict__ x, const {ct}* __restrict__ nw,\n\
-                             const {wt}* __restrict__ w_gate, const {wt}* __restrict__ w_up,\n\
-                             {ct}* __restrict__ out\n\
-                         ) {{\n\
-                             extern __shared__ float sx[];\n\
-                             uint32_t row = blockIdx.y;\n\
-                             uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;\n\
-                             const uint32_t D = {in_dim}u, F = {d_ff}u;\n\
-                             float ss = 0.0f;\n\
-                             for (uint32_t k = threadIdx.x; k < D; k += blockDim.x) {{\n\
-                                 float v = {lx}; sx[k] = v; ss += v * v;\n\
-                             }}\n\
-                             __shared__ float s_inv;\n\
-                             for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xFFFFFFFFu, ss, off);\n\
-                             if (threadIdx.x == 0) s_inv = rsqrtf(ss / (float)D + 1e-5f);\n\
-                             __syncthreads();\n\
-                             if (col < F) {{\n\
-                                 float g = 0.0f, u = 0.0f;\n\
-                                 for (uint32_t k = 0; k < D; k++) {{\n\
-                                     float hv = sx[k] * s_inv * {lnw};\n\
-                                     g = fmaf(hv, {lwg}, g);\n\
-                                     u = fmaf(hv, {lwu}, u);\n\
-                                 }}\n\
-                                 out[row * F + col] = {sout};\n\
-                             }}\n\
-                         }}\n\n",
-                        layout = weight_dtype.target_layout_desc(),
-                        fn_name = g.fn_name,
-                        lx = to_f("x[row * D + k]"),
-                        lnw = to_f("nw[k]"),
-                        lwg = w_to_f("w_gate[k * F + col]"),
-                        lwu = w_to_f("w_up[k * F + col]"),
-                        sout = from_f("(g / (1.0f + expf(-g))) * u"),
-                    ));
-                }
+                let name = format!("{}_stage{idx}_fused_norm_swiglu", g.fn_name);
+                out.push_str(&dense::swiglu(Target::Cuda, &name, *seq, *in_dim, *d_ff,
+                    dtype.cuda_ty(), weight_dtype.cuda_ty()));
             }
             FusedStage::MatMulEpilogue { seq, k, n, residual, dtype, weight_dtype, .. } => {
                 let ct = dtype.cuda_ty();
@@ -1634,62 +1481,14 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
                 ));
             }
             FusedStage::FusedGqaAttention { seq, q_dim, kv_dim, fused_rope, dtype, .. } => {
-                let mt = dtype.msl_ty();
-                let group = q_dim / kv_dim;
-                out.push_str(&format!(
-                    "// Stage {idx}: Auto-Fused {rope}4-SG Split-K GQA FlashDecoding [{seq}x{q_dim}, kv={kv_dim}, group={group}]\n\
-                     kernel void {fn_name}_stage{idx}_gqa_flash_decode(\n\
-                         device const {mt}* q [[buffer(0)]], device const {mt}* k_cache [[buffer(1)]],\n\
-                         device const {mt}* v_cache [[buffer(2)]], device {mt}* ctx [[buffer(3)]],\n\
-                         constant uint& pos [[buffer(4)]],\n\
-                         uint h [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]\n\
-                     ) {{\n\
-                         uint kv_h = h / {group}u;\n\
-                         float qv = (float)q[h * 64u + lane], m_run = -1e30f, l_run = 0.0f, acc = 0.0f;\n\
-                         for (uint t = 0; t <= pos; t++) {{\n\
-                             float sc = simd_sum(qv * (float)k_cache[kv_h * 4096u + t * 64u + lane]) * 0.125f;\n\
-                             float mn = max(m_run, sc), al = exp(m_run - mn), wt = exp(sc - mn);\n\
-                             l_run = l_run * al + wt; m_run = mn;\n\
-                             acc = fma(acc, al, wt * (float)v_cache[kv_h * 4096u + t * 64u + lane]);\n\
-                         }}\n\
-                         ctx[h * 64u + lane] = ({mt})(acc / max(l_run, 1e-12f));\n\
-                     }}\n\n",
-                    rope = if *fused_rope { "RoPE + " } else { "" },
-                    fn_name = g.fn_name,
-                ));
+                let name = format!("{}_stage{idx}_gqa_flash_decode", g.fn_name);
+                out.push_str(&Attention { name: &name, seq: *seq, query: *q_dim, kv: *kv_dim,
+                    ty: dtype.msl_ty(), rope: *fused_rope, causal: true }.shader(Target::Metal, true));
             }
             FusedStage::FusedRmsNormGateUpSwiGlu { seq, in_dim, d_ff, dtype, weight_dtype, .. } => {
-                let mt = dtype.msl_ty();
-                let wt = weight_dtype.msl_ty();
-                out.push_str(&format!(
-                    "// Stage {idx}: Auto-Fused Threadgroup SRAM RMSNorm + Horizontal Gate||Up + SwiGLU [{seq}x{in_dim} -> {seq}x{d_ff}]\n\
-                     // Target Layout: {layout}\n\
-                     kernel void {fn_name}_stage{idx}_fused_norm_swiglu(\n\
-                         device const {mt}* x [[buffer(0)]], device const {mt}* nw [[buffer(1)]],\n\
-                         device const {wt}* w_gate [[buffer(2)]], device const {wt}* w_up [[buffer(3)]],\n\
-                         device {mt}* out [[buffer(4)]], threadgroup float* sx [[threadgroup(0)]],\n\
-                         uint2 gid [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]], uint tgsz [[threads_per_threadgroup]]\n\
-                     ) {{\n\
-                         const uint D = {in_dim}u, F = {d_ff}u;\n\
-                         uint row = gid.y, col = gid.x;\n\
-                         float ss = 0.0f;\n\
-                         for (uint k = lid; k < D; k += tgsz) {{ float v = (float)x[row * D + k]; sx[k] = v; ss += v * v; }}\n\
-                         ss = simd_sum(ss);\n\
-                         threadgroup_barrier(mem_flags::mem_threadgroup);\n\
-                         float inv = rsqrt(ss / (float)D + 1e-5f);\n\
-                         if (col < F) {{\n\
-                             float g = 0.0f, u = 0.0f;\n\
-                             for (uint k = 0; k < D; k++) {{\n\
-                                 float hv = sx[k] * inv * (float)nw[k];\n\
-                                 g = fma(hv, (float)w_gate[k * F + col], g);\n\
-                                 u = fma(hv, (float)w_up[k * F + col], u);\n\
-                             }}\n\
-                             out[row * F + col] = ({mt})((g / (1.0f + exp(-g))) * u);\n\
-                         }}\n\
-                     }}\n\n",
-                    layout = weight_dtype.target_layout_desc(),
-                    fn_name = g.fn_name
-                ));
+                let name = format!("{}_stage{idx}_fused_norm_swiglu", g.fn_name);
+                out.push_str(&dense::swiglu(Target::Metal, &name, *seq, *in_dim, *d_ff,
+                    dtype.msl_ty(), weight_dtype.msl_ty()));
             }
             FusedStage::MatMulEpilogue { seq, k, n, residual, dtype, weight_dtype, .. } => {
                 let mt = dtype.msl_ty();

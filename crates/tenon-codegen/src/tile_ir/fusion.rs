@@ -143,6 +143,7 @@ pub enum TileStage {
         /// Facility #12 (`streaming_cache`): 64B full-cacheline 4x128-bit streaming burst / CUDA `__ldcs`/`__stcs`.
         streaming_cache: bool,
     },
+    Rotary { name: String, x: String, rows: usize, cols: usize, dtype: IrDType, out: String },
     /// General Attention: either single-pass **Tiled Online-Softmax FlashAttention** (`online_tiled=true`,
     /// ZERO O(S^2) HBM!) or naive 3-stage $O(S^2)$ materialization (`online_tiled=false` for ablation!).
     AttentionStage {
@@ -1033,12 +1034,12 @@ pub fn lower_to_tile_stages(
                     for j in (i + 1)..g.nodes.len() {
                         if consumed[j] { continue; }
                         match &g.nodes[j].op {
-                            IrOp::Rope { x: k_in } if k_pair.is_none() => {
+                            IrOp::Rope { x: k_in } if k_pair.is_none() && use_count.get(&g.nodes[j].out) == Some(&1) => {
                                 k_pair = Some((j, k_in.clone(), g.nodes[j].out.clone()));
                             }
                             IrOp::Attention { q, k, v, q_dim, kv_dim, causal, paged } if q == rq_var => {
                                 if let Some((_, _, ref rk_var)) = k_pair {
-                                    if k == rk_var {
+                                    if k == rk_var && crate::tensor_graph::dense::head_width(*q_dim) == crate::tensor_graph::dense::head_width(*kv_dim) {
                                         attn_match = Some((j, v.clone(), *q_dim, *kv_dim, *causal, *paged));
                                         break;
                                     }
@@ -1075,17 +1076,8 @@ pub fn lower_to_tile_stages(
                 }
                 if !fused_attn {
                     consumed[i] = true;
-                    stages.push(TileStage::Elementwise {
-                        stage_id,
-                        name: format!("{}_s{}_rope", g.fn_name, stage_id),
-                        inputs: vec![q_in.clone()],
-                        ops: vec![ElemOp::Scale { scale_bits: 1.0f32.to_bits() }],
-                        numel: node.desc.numel(),
-                        dtype: node.desc.dtype,
-                        out: node.out.clone(),
-                        vectorized: cfg.tile_mma,
-                        streaming_cache: false,
-                    });
+                    stages.push(TileStage::Rotary { name: format!("{}_s{}_rope", g.fn_name, stage_id), x: q_in.clone(),
+                        rows: node.desc.rows(), cols: node.desc.cols(), dtype: node.desc.dtype, out: node.out.clone() });
                 }
             }
             IrOp::Attention { q, k, v, q_dim, kv_dim, causal, paged } => {
@@ -1201,17 +1193,8 @@ pub fn lower_to_tile_stages(
             }
             IrOp::Rope { x } => {
                 consumed[i] = true;
-                stages.push(TileStage::Elementwise {
-                    stage_id,
-                    name: format!("{}_s{}_rope", g.fn_name, stage_id),
-                    inputs: vec![x.clone()],
-                    ops: vec![ElemOp::Scale { scale_bits: 1.0f32.to_bits() }],
-                    numel: node.desc.numel(),
-                    dtype: node.desc.dtype,
-                    out: node.out.clone(),
-                    vectorized: cfg.tile_mma,
-                    streaming_cache: false,
-                });
+                stages.push(TileStage::Rotary { name: format!("{}_s{}_rope", g.fn_name, stage_id), x: x.clone(),
+                        rows: node.desc.rows(), cols: node.desc.cols(), dtype: node.desc.dtype, out: node.out.clone() });
             }
             IrOp::Transpose { x } => {
                 consumed[i] = true;
@@ -1665,6 +1648,7 @@ pub fn collect_stage_io(st: &TileStage, ins: &mut Vec<String>, outs: &mut Vec<St
             }
             outs.push(out.clone());
         }
+        TileStage::Rotary { x, out, .. } => { ins.push(x.clone()); outs.push(out.clone()); }
         TileStage::Elementwise { inputs, out, .. } => {
             ins.extend(inputs.iter().cloned());
             outs.push(out.clone());
@@ -1762,7 +1746,7 @@ pub fn estimate_fused_bytes(stages: &[TileStage]) -> f64 {
             TileStage::Elementwise { inputs, numel, dtype, .. } => {
                 total += ((inputs.len() + 1) * *numel) as f64 * dtype.bytes_f64();
             }
-            TileStage::TransposeStage { rows, cols, dtype, .. } => {
+            TileStage::Rotary { rows, cols, dtype, .. } | TileStage::TransposeStage { rows, cols, dtype, .. } => {
                 total += 2.0 * (*rows * *cols) as f64 * dtype.bytes_f64();
             }
             TileStage::CollectiveStage { numel, dtype, .. } => {

@@ -2408,6 +2408,12 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
         let _ = fs::write(p, tenon_mir::format_mir(&ssa_mir));
         println!("Emitted Tenon SSA/CFG MIR -> `{}`", p.display());
     }
+    if [&emit_msl, &emit_cuda, &emit_stablehlo, &emit_wgsl, &emit_webgpu, &emit_spirv_glsl].iter().any(|p| p.is_some()) {
+        if let Err(error) = tenon_codegen::gpu_shader::validate_graph_export_precision(&report.mir) {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    }
     if let Some(p) = &emit_msl {
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
@@ -2424,8 +2430,11 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let wgsl = tenon_codegen::gpu_shader::emit_wgsl(&prog, &report.mir);
-        let _ = fs::write(p, &wgsl);
+        let wgsl = match tenon_codegen::gpu_shader::emit_wgsl(&prog, &report.mir) {
+            Ok(source) => source,
+            Err(error) => { eprintln!("{error}"); return ExitCode::from(1); }
+        };
+        if let Err(error) = fs::write(p, &wgsl) { eprintln!("{}: {error}", p.display()); return ExitCode::from(1); }
         println!("Emitted WebGPU WGSL ({} bytes) -> `{}`", wgsl.len(), p.display());
     }
     if let Some(p) = &emit_cuda {
@@ -2470,8 +2479,11 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        let mjs = tenon_codegen::gpu_shader::emit_webgpu_host_mjs(&prog, &report.mir);
-        let _ = fs::write(p, &mjs);
+        let mjs = match tenon_codegen::gpu_shader::emit_webgpu_host_mjs(&prog, &report.mir) {
+            Ok(source) => source,
+            Err(error) => { eprintln!("{error}"); return ExitCode::from(1); }
+        };
+        if let Err(error) = fs::write(p, &mjs) { eprintln!("{}: {error}", p.display()); return ExitCode::from(1); }
         println!("Emitted Browser WebGPU ESM Host ({} bytes) -> `{}`", mjs.len(), p.display());
     }
     if opts.resolved_target.as_ref().is_some_and(|t| t.is_wasm()) {
