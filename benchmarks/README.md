@@ -47,6 +47,24 @@ clang -O2 -Wall -Wextra benchmarks/gpu/rocm_smoke.c \
 
 The program runs the ROCm backend self-test and checks every output element of a rectangular FP16 GEMM. It exits with a nonzero status if the device is missing, the architecture differs, dispatch fails, or an output differs from the CPU reference.
 
+### Compile the ROCm kernels offline
+
+On Linux with HIPRTC installed, the following check compiles the embedded kernel suite for each target. Set `ROCM_PATH` to the SDK directory if it differs from `/opt/rocm`.
+
+```sh
+rocm=${ROCM_PATH:-/opt/rocm}
+clang -O2 -Wall -Wextra -I"$rocm/include" tests/gpu/rocm_compile.c \
+  tests/gpu/rocm_kernel_source.c -L"$rocm/lib" -Wl,-rpath,"$rocm/lib" \
+  -lhiprtc -ldl -lm -o /tmp/tenon-rocm-compile
+for arch in gfx900 gfx942 gfx1100 gfx1200; do
+  /tmp/tenon-rocm-compile "$arch" > "/tmp/tenon-$arch.hsaco" || exit 1
+  count=$(readelf --wide --dyn-syms "/tmp/tenon-$arch.hsaco" | grep -c '\.kd$')
+  test "$count" -eq 16 || exit 1
+done
+```
+
+HIPRTC from ROCm 6.4.4 produced code objects containing all 16 kernel entries for these four targets. The on-device smoke test above checks numerical results on the installed GPU.
+
 ## Recorded CPU baseline on Apple M4 Max
 
 | Language | Toolchain |

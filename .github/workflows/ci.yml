@@ -195,4 +195,6 @@ jobs:
         run: |
           clang -O2 -Wall -Wextra -c std/gpu/vulkan/vulkan_shim.c -o /tmp/vulkan_shim.o
           clang -O2 -Wall -Wextra -c std/gpu/window/glfw_vulkan_window.c -o /tmp/glfw_win.o
+          clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
+          /tmp/rocm-self-test
           rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o

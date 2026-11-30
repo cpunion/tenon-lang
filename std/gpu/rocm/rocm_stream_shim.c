@@ -8,7 +8,7 @@
 //       * Native Wave64 `v_mfma_f32_16x16x16_f16` (`__builtin_amdgcn_mfma_f32_16x16x16f16`) FP16 GEMM
 //       * 192 GB HBM3 full-residency detection (`vram_bytes >= 160 GiB`)
 //   - RDNA3/4 (RX 7900 XTX `gfx1100` / RX 9070 `gfx1200`):
-//       * Native Wave32 `__builtin_amdgcn_sdot4` quantized GEMV/GEMM (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `MXFP4`)
+//       * Native Wave32 packed integer dot products in quantized GEMV/GEMM (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `MXFP4`)
 //   - Full LLM Operator Suite:
 //       * RMSNorm, Online Q8_1 Quantization, Q4_0/Q4_K/Q6_K/Q8_0/MXFP4 GEMV, MFMA Q4_0 & FP16 GEMM,
 //         Fused RoPE+Paged KV (FP16 & Q8_0), Paged FlashAttention-2 Decode & Prefill (GQA + SWA + softcap + learn_sinks),
@@ -129,11 +129,6 @@ static const char* kTenonRocmHipSrc =
 "#else\n"
 "#  define TN_HIP_HAS_MFMA_F16 0\n"
 "#endif\n"
-"#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1011__) || defined(__gfx1012__) || defined(__gfx1030__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1200__) || defined(__gfx1201__)\n"
-"#  define TN_HIP_HAS_SDOT4 1\n"
-"#else\n"
-"#  define TN_HIP_HAS_SDOT4 0\n"
-"#endif\n"
 "\n"
 "typedef float tn_f32x4 __attribute__((ext_vector_type(4)));\n"
 "typedef int   tn_i32x4 __attribute__((ext_vector_type(4)));\n"
@@ -142,7 +137,9 @@ static const char* kTenonRocmHipSrc =
 "#endif\n"
 "\n"
 "__device__ __forceinline__ int tn_sdot4(int a, int b, int c) {\n"
-"#if TN_HIP_HAS_SDOT4\n"
+"#if __has_builtin(__builtin_amdgcn_sudot4)\n"
+"    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);\n"
+"#elif __has_builtin(__builtin_amdgcn_sdot4)\n"
 "    return __builtin_amdgcn_sdot4(a, b, c, false);\n"
 "#else\n"
 "    int s = c;\n"
@@ -1317,16 +1314,16 @@ int64_t tn_rocm_flash_attn_paged(
                                         g_rocm.compute_stream, args, NULL) == 0 ? 1 : 0;
 }
 
-// End-to-end AMD GPU self-test: verifies Q4_0 dot/sdot4, RMSNorm, SwiGLU, and Q4_0 GEMM (MFMA on CDNA3) against CPU FP32
+// Check signed Q4 dot products, RMSNorm and SwiGLU against host results.
 int64_t tn_rocm_self_test(void) {
-    if (!tn_rocm_init() || !g_rocm.k_q4_test || !g_rocm.hipMalloc || !g_rocm.hipModuleLaunchKernel) return 0;
-    const uint32_t M = 64u, NB = 16u;
-    uint8_t* h_w = (uint8_t*)malloc((size_t)M * NB * 16u);
-    int8_t*  h_x = (int8_t*)malloc((size_t)NB * 32u);
-    float*   h_wd = (float*)malloc((size_t)M * NB * 4u);
-    float*   h_xd = (float*)malloc((size_t)NB * 4u);
-    float*   h_y = (float*)calloc(M, sizeof(float));
-    float*   h_ref = (float*)calloc(M, sizeof(float));
+    if (!tn_rocm_init() || !g_rocm.k_q4_test || !g_rocm.k_rmsnorm || !g_rocm.k_swiglu ||
+        !g_rocm.hipMalloc || !g_rocm.hipFree || !g_rocm.hipModuleLaunchKernel ||
+        !g_rocm.hipMemcpyHtoDAsync || !g_rocm.hipMemcpyDtoHAsync ||
+        !g_rocm.hipStreamCreate || !g_rocm.hipStreamDestroy || !g_rocm.hipStreamSynchronize) return 0;
+    enum { M = 64, NB = 16 };
+    uint8_t h_w[M * NB * 16];
+    int8_t h_x[NB * 32];
+    float h_wd[M * NB], h_xd[NB], h_y[M], h_ref[M];
     for (uint32_t i = 0; i < M * NB * 16u; i++) h_w[i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
     for (uint32_t i = 0; i < NB * 32u; i++) h_x[i] = (int8_t)(((int)(i * 17u) % 23) - 11);
     for (uint32_t i = 0; i < M * NB; i++) h_wd[i] = 0.01f * (float)((i % 7u) + 1u);
@@ -1343,6 +1340,7 @@ int64_t tn_rocm_self_test(void) {
             acc += (float)s * h_wd[r * NB + b] * h_xd[b];
         }
         h_ref[r] = acc;
+        h_y[r] = NAN;
     }
     void *d_w = NULL, *d_x = NULL, *d_wd = NULL, *d_xd = NULL, *d_y = NULL;
     hipStream_t st = NULL;
@@ -1353,20 +1351,19 @@ int64_t tn_rocm_self_test(void) {
         g_rocm.hipMalloc(&d_xd, (size_t)NB * 4u) == 0 &&
         g_rocm.hipMalloc(&d_y, (size_t)M * 4u) == 0 &&
         g_rocm.hipStreamCreate(&st) == 0) {
-        g_rocm.hipMemcpyHtoDAsync(d_w, h_w, (size_t)M * NB * 16u, st);
-        g_rocm.hipMemcpyHtoDAsync(d_x, h_x, (size_t)NB * 32u, st);
-        g_rocm.hipMemcpyHtoDAsync(d_wd, h_wd, (size_t)M * NB * 4u, st);
-        g_rocm.hipMemcpyHtoDAsync(d_xd, h_xd, (size_t)NB * 4u, st);
         uint32_t om = M, nb = NB;
         void* args[] = { &d_w, &d_x, &d_wd, &d_xd, &d_y, &om, &nb };
         uint32_t wsz = (uint32_t)(g_rocm.warp_size == 32 ? 32 : 64);
-        g_rocm.hipModuleLaunchKernel(g_rocm.k_q4_test, M, 1, 1, wsz, 1, 1, 0, st, args, NULL);
-        g_rocm.hipMemcpyDtoHAsync(h_y, d_y, (size_t)M * 4u, st);
-        g_rocm.hipStreamSynchronize(st);
-        ok = 1;
-        for (uint32_t r = 0; r < M; r++) {
-            float diff = fabsf(h_y[r] - h_ref[r]);
-            if (diff > 1e-3f) { ok = 0; break; }
+        ok = g_rocm.hipMemcpyHtoDAsync(d_w, h_w, sizeof(h_w), st) == 0 &&
+             g_rocm.hipMemcpyHtoDAsync(d_x, h_x, sizeof(h_x), st) == 0 &&
+             g_rocm.hipMemcpyHtoDAsync(d_wd, h_wd, sizeof(h_wd), st) == 0 &&
+             g_rocm.hipMemcpyHtoDAsync(d_xd, h_xd, sizeof(h_xd), st) == 0 &&
+             g_rocm.hipMemcpyHtoDAsync(d_y, h_y, sizeof(h_y), st) == 0 &&
+             g_rocm.hipModuleLaunchKernel(g_rocm.k_q4_test, M, 1, 1, wsz, 1, 1, 0, st, args, NULL) == 0 &&
+             g_rocm.hipMemcpyDtoHAsync(h_y, d_y, sizeof(h_y), st) == 0;
+        if (g_rocm.hipStreamSynchronize(st) != 0) ok = 0;
+        for (uint32_t r = 0; ok && r < M; r++) {
+            ok = fabsf(h_y[r] - h_ref[r]) <= 1e-3f;
         }
     }
     if (st) g_rocm.hipStreamDestroy(st);
@@ -1375,43 +1372,40 @@ int64_t tn_rocm_self_test(void) {
     if (d_wd) g_rocm.hipFree(d_wd);
     if (d_xd) g_rocm.hipFree(d_xd);
     if (d_y) g_rocm.hipFree(d_y);
-    free(h_w); free(h_x); free(h_wd); free(h_xd); free(h_y); free(h_ref);
+    if (!ok) return 0;
 
-    // Also verify RMSNorm + SwiGLU + Q4_0 MFMA/sdot4 GEMM kernels if loaded
-    if (ok && g_rocm.k_rmsnorm && g_rocm.k_swiglu) {
-        const uint32_t H = 128u;
-        float hx[128], hw[128], hy[128];
-        for (uint32_t i = 0; i < H; i++) {
-            hx[i] = 0.25f * sinf((float)i * 0.31f);
-            hw[i] = 0.8f + 0.1f * cosf((float)i * 0.17f);
-        }
-        float ss = 0.0f;
-        for (uint32_t i = 0; i < H; i++) ss += hx[i] * hx[i];
-        float inv = 1.0f / sqrtf(ss / (float)H + 1e-5f);
-        int64_t dx = tn_rocm_alloc((int64_t)sizeof(hx));
-        int64_t dw = tn_rocm_alloc((int64_t)sizeof(hw));
-        int64_t dy = tn_rocm_alloc((int64_t)sizeof(hy));
-        if (dx && dw && dy) {
-            tn_rocm_htod(dx, (int64_t)(uintptr_t)hx, (int64_t)sizeof(hx));
-            tn_rocm_htod(dw, (int64_t)(uintptr_t)hw, (int64_t)sizeof(hw));
-            tn_rocm_rmsnorm(dx, dw, dy, 1, H, 1e-5);
-            tn_rocm_dtoh((int64_t)(uintptr_t)hy, dy, (int64_t)sizeof(hy));
-            for (uint32_t i = 0; i < H; i++) {
-                float ref = hx[i] * inv * hw[i];
-                if (fabsf(hy[i] - ref) > 1e-4f) { ok = 0; break; }
-            }
-            if (ok) {
-                tn_rocm_swiglu(dx, dw, dy, H, 0);
-                tn_rocm_dtoh((int64_t)(uintptr_t)hy, dy, (int64_t)sizeof(hy));
-                for (uint32_t i = 0; i < H; i++) {
-                    float ref = (hx[i] / (1.0f + expf(-hx[i]))) * hw[i];
-                    if (fabsf(hy[i] - ref) > 1e-4f) { ok = 0; break; }
-                }
-            }
-        }
-        if (dx) tn_rocm_free(dx);
-        if (dw) tn_rocm_free(dw);
-        if (dy) tn_rocm_free(dy);
+    enum { H = 128 };
+    float hx[H], hw[H], hy[H], unwritten[H];
+    float ss = 0.0f;
+    for (uint32_t i = 0; i < H; i++) {
+        hx[i] = 0.25f * sinf((float)i * 0.31f);
+        hw[i] = 0.8f + 0.1f * cosf((float)i * 0.17f);
+        unwritten[i] = NAN;
+        ss += hx[i] * hx[i];
     }
+    float inv = 1.0f / sqrtf(ss / (float)H + 1e-5f);
+    int64_t dx = tn_rocm_alloc(sizeof(hx));
+    int64_t dw = tn_rocm_alloc(sizeof(hw));
+    int64_t dy = tn_rocm_alloc(sizeof(hy));
+    ok = dx && dw && dy &&
+         tn_rocm_htod(dx, (intptr_t)hx, sizeof(hx)) &&
+         tn_rocm_htod(dw, (intptr_t)hw, sizeof(hw)) &&
+         tn_rocm_htod(dy, (intptr_t)unwritten, sizeof(hy)) &&
+         tn_rocm_rmsnorm(dx, dw, dy, 1, H, 1e-5) &&
+         tn_rocm_dtoh((intptr_t)hy, dy, sizeof(hy));
+    for (uint32_t i = 0; ok && i < H; i++) {
+        ok = fabsf(hy[i] - hx[i] * inv * hw[i]) <= 1e-4f;
+    }
+    ok = ok && tn_rocm_htod(dy, (intptr_t)unwritten, sizeof(hy)) &&
+         tn_rocm_swiglu(dx, dw, dy, H, 0) &&
+         tn_rocm_dtoh((intptr_t)hy, dy, sizeof(hy));
+    for (uint32_t i = 0; ok && i < H; i++) {
+        float ref = (hx[i] / (1.0f + expf(-hx[i]))) * hw[i];
+        ok = fabsf(hy[i] - ref) <= 1e-4f;
+    }
+    if (!ok) (void)g_rocm.hipStreamSynchronize(g_rocm.compute_stream);
+    if (dx) tn_rocm_free(dx);
+    if (dw) tn_rocm_free(dw);
+    if (dy) tn_rocm_free(dy);
     return ok;
 }
