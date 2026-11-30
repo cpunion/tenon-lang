@@ -103,7 +103,9 @@ pure fn downgrade(cur OrderV2, mark Archive) OrderV1 {
 **验证器修复与验收。** 迁移验证器已重写为读取实际 AST 返回值的符号求值与 Z3 证明引擎（[evolve.rs](../../crates/tenon-verify/src/evolve.rs)），统一覆盖 `evolution` 块与普通 `pure fn` 入口（`verify_pure_migration_fns`）：
 - 按真实返回的归档载荷与 `down()` 的实际 `match` 模式/守卫/形参名求值，不再硬编码 `amount` 或把升级条件冒充归档存在性；
 - 省略恢复旧金额 `0` 的归档时，返回 `roundtrip_proved=false`、`safe_to_release=false` 并输出 Z3 反例 `amount = 0`；
-- 全字段检查 `Totality`（Law 1）、`Round-Trip`（Law 2）、新增字段 `retain`/`allow_loss` 覆盖（Law 3a）与 `reup` 合并保留（Law 3b），对不可编码谓词/表达式严格 fail-closed，且不允许 `WideningBackwardSafe` 绕过失败的显式透镜。物理保留的端到端读写与恢复仍需在存储适配器落地时补齐运行期用例。
+- 全字段检查 `Totality`（Law 1）、`Round-Trip`（Law 2）、新增字段 `retain`/`allow_loss` 覆盖（Law 3a）与 `reup` 合并保留（Law 3b），对不可编码谓词/表达式严格 fail-closed，且不允许 `WideningBackwardSafe` 绕过失败的显式透镜。允许字段丢失时，降级结果仍须满足完整 V1 约束。整数转换按目标位宽和符号求值；可建模的纯函数按调用路径检查前置条件和函数体。
+
+SQLite 订单回归使用导出的扩表 DDL 及示例中的 `up`、`down`、`reup` 函数体。每个版本重新打开同一个磁盘数据库，最后读回金额 5、备注 `vip`，并确认旧的零金额归档已清除。该记录覆盖单行、顺序写入的 SQLite 适配场景。[存储回归](../../crates/tenon-cli/tests/evolution_storage.rs)
 
 ---
 
