@@ -20,8 +20,8 @@ pub use db::{
     program_signature_hash,
 };
 pub use evolve::{
-    CompatVerdict, EvolutionLockEntry, EvolutionReport, append_evolution_lock, check_evolution,
-    emit_expand_contract_sql,
+    CompatVerdict, EvolutionLockEntry, EvolutionReport, LensVerification, append_evolution_lock,
+    check_evolution, emit_expand_contract_sql, verify_pure_migration_fns,
 };
 pub use gpu_graph::{GpuFusionPlan, GpuGraphNode, GpuGraphPlan};
 pub use mir::{MirFnSummary, VerifiedMir};

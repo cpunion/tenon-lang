@@ -854,15 +854,23 @@ fn cmd_evolve(args: &[String]) -> ExitCode {
             println!("    note: {}", n);
         }
         if let Some(lens) = &ent.lens_verified {
+            let reup_suffix = match lens.reup_proved {
+                Some(b) => format!(" reup={}", b),
+                None => String::new(),
+            };
             println!(
-                "    evolution lens {} ({} <-> {}): totality={} roundtrip={} retained={:?}",
+                "    evolution lens {} ({} <-> {}): totality={} roundtrip={}{} retained={:?}",
                 lens.entity,
                 lens.from_ver,
                 lens.to_ver,
                 lens.totality_proved,
                 lens.roundtrip_proved,
+                reup_suffix,
                 lens.retained_fields
             );
+            if !lens.counterexample.is_empty() {
+                println!("      counterexample: {:?}", lens.counterexample);
+            }
             for d in &lens.details {
                 println!("      * {}", d);
             }
