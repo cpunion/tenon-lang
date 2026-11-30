@@ -17,6 +17,7 @@
 // are verified at compile time via L0/Z3 contracts before execution.
 
 import "std/core/types.tn"
+import std.math.math.sqrt_float
 
 /// Quantized & low-precision dependent element DType markers for declarative `@gpu_graph` tensors.
 /// The compiler automatically lowers these to hardware-optimal packed layouts per target:
@@ -377,18 +378,68 @@ pub pure fn tensor2d_add_relu(a Tensor2D, b Tensor2D) Tensor2D
 //   - `tg_matmul`: IMPLEMENTED on CPU host for `Float32`, `Float`/`Float64`, `Float16`, `BFloat16`
 //     (FP64 accumulation rounded back to `DType`). Non-float/quantized DTypes fail explicitly.
 //   - `tg_add`, `tg_sub`, `tg_mul`, `tg_scale`, and `tg_relu` support dense floating-point tensors.
+//   - `tg_rmsnorm` implements row-wise weighted RMS normalization for dense floating-point tensors.
 //   - The remaining `tg_*` primitives currently have no equivalent CPU host reference and
 //     fail explicitly via `tg_host_unsupported(...)` if invoked on the CPU host rather than
 //     returning placeholder tensors. Static `@gpu_graph` verification and GPU shader export
 //     continue to work normally.
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
+/// Row-wise weighted RMS normalization with epsilon 1e-5. Accumulate narrow
+/// floating-point inputs in Float32 and Float64 inputs in Float64.
 pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DType]
     requires nw.rows == 1 && nw.cols == x.cols && len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
-    let _ = tg_host_unsupported("tg_rmsnorm")
-    Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
+    let count = x.rows * x.cols
+    var out List[DType] = list_filled(count, x.data[0])
+    comptime if (type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float32" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        if len(nw.data) != x.cols {
+            let _ = tg_host_unsupported("tg_rmsnorm: invalid weight length")
+            return x
+        }
+        var row = 0
+        while row < x.rows invariant len(out) == count {
+            let start = row * x.cols
+            var c = 0
+            var inv Float = 0.0
+            comptime if (type_name[DType]() == "Float" || type_name[DType]() == "Float64") {
+                var sum Float = 0.0
+                while c < x.cols {
+                    let v = x.data[start + c] as Float
+                    sum += v * v
+                    c += 1
+                }
+                let mean_square = sum / (x.cols as Float) + 0.00001
+                inv = 1.0 / rmsnorm_root(mean_square)
+            } else {
+                var sum Float32 = 0.0 as Float32
+                while c < x.cols {
+                    let v = x.data[start + c] as Float32
+                    sum += v * v
+                    c += 1
+                }
+                let mean_square = sum / (x.cols as Float32) + (0.00001 as Float32)
+                let root = rmsnorm_root(mean_square as Float) as Float32
+                inv = ((1.0 as Float32) / root) as Float
+            }
+            c = 0
+            while c < x.cols invariant len(out) == count {
+                comptime if (type_name[DType]() == "Float" || type_name[DType]() == "Float64") {
+                    out[start + c] = ((x.data[start + c] as Float) * inv * (nw.data[c] as Float)) as DType
+                } else {
+                    out[start + c] = ((x.data[start + c] as Float32) * (inv as Float32) * (nw.data[c] as Float32)) as DType
+                }
+                c += 1
+            }
+            row += 1
+        }
+    } else { let _ = tg_host_unsupported("tg_rmsnorm") }
+    Tensor2D { rows = x.rows, cols = x.cols, data = out }
+}
+
+// sqrt_float accepts finite inputs. An infinite sum gives inverse zero and a NaN sum propagates.
+pure fn rmsnorm_root(mean_square Float) Float {
+    if is_finite(mean_square) { sqrt_float(mean_square) } else { mean_square }
 }
 
 /// [Host CPU: Implemented for Float32 / Float / Float64 / Float16 / BFloat16; non-float fails explicitly]

@@ -3272,7 +3272,7 @@ pub fn main() Int {
         String::from_utf8_lossy(&run_ok.stderr)
     );
 
-    // 2. Host execution of unimplemented `tg_*` primitives (and non-float `tg_matmul`) MUST fail
+    // 2. Unsupported host operations, non-float inputs and malformed buffers MUST fail
     //    explicitly in BOTH Cranelift JIT and LLVM AOT — never silently returning placeholder data!
     let fail_cases: &[(&str, &str)] = &[
         (
@@ -3282,9 +3282,20 @@ import "std/core/types.tn"
 import "std/gpu/tensor.tn"
 pub fn main() Int {
     let x Matrix[1, 2, Float32] = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
-    let nw Matrix[1, 2, Float32] = tensor2d_from_data(1, 2, [1.0 as Float32, 1.0 as Float32])
+    let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32] }
     let y = tg_rmsnorm(x, nw)
     float_to_int(y.data[0] as Float)
+}
+"#,
+        ),
+        (
+            "tg_rmsnorm",
+            r#"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let x = tensor2d_of(1, 1, [2 as Q4_0])
+    let y = tg_rmsnorm(x, x)
+    y.rows
 }
 "#,
         ),
@@ -3434,7 +3445,7 @@ import "std/core/types.tn"
 import "std/gpu/tensor.tn"
 pub fn main() Int {
     let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-    let nw Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [1.0 as Float32])
+    let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
     let y = tg_rmsnorm(x, nw)
     let _ = print_int(999111)
     let v = float_to_int(y.data[0] as Float)
@@ -3473,7 +3484,7 @@ pub fn main() Int {
     }
 
     // 4. Worker thread (`thread_spawn` + `thread_join`) AND M:N task (`task_spawn` + `task_join`):
-    //    worker calling `tg_rmsnorm([2])` MUST abort immediately without handing placeholder `2`
+    //    worker calling RMSNorm with malformed weights MUST abort immediately without handing placeholder `2`
     //    back to parent, and parent MUST observably fail in BOTH JIT and LLVM AOT!
     let worker_cases: &[(&str, &str)] = &[
         (
@@ -3484,7 +3495,7 @@ import "std/gpu/tensor.tn"
 pub fn main() Int {
     let tid = thread_spawn(|| {
         let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-        let nw Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [1.0 as Float32])
+        let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
         let y = tg_rmsnorm(x, nw)
         let _ = print_int(777111)
         float_to_int(y.data[0] as Float)
@@ -3504,7 +3515,7 @@ import "std/gpu/tensor.tn"
 pub fn main() Int {
     let h = task_spawn(|| {
         let x Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [2.0 as Float32])
-        let nw Matrix[1, 1, Float32] = tensor2d_from_data(1, 1, [1.0 as Float32])
+        let nw Tensor2D[Float32] = Tensor2D { rows = 1, cols = 1, data = [1.0 as Float32, 1.0 as Float32] }
         let y = tg_rmsnorm(x, nw)
         let _ = print_int(777222)
         float_to_int(y.data[0] as Float)
