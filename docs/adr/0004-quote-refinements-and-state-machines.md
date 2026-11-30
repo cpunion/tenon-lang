@@ -116,4 +116,4 @@ pure fn replay[M StateMachine](initial M, events List[M.Event])
 
 quote 的片段接口定稿后，按第 1 节的绑定规则验收。领域语法迁移另作决定。
 
-用户可扩展的 `derive` 与普通属性的边界已记录在 [ADR-0005](0005-library-extension-boundaries.md)。GPU 运算的精度、执行后端与回退契约仍待讨论。
+用户可扩展的 `derive` 与普通属性的边界已记录在 [ADR-0005](0005-library-extension-boundaries.md)。按数值语义选择实现的方向已确认，具体契约和验收范围见[数值计算、神经网络与跨平台执行设计（审阅稿）](../numerics-and-ml-portability.md)。
