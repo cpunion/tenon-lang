@@ -26,9 +26,9 @@ pub struct MirFnSummary {
 /// Unified Verified Middle-End IR facts shared across Cranelift, LLVM AOT, Wasm, and LSP.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifiedMir {
-    /// GPU graphs requesting binary64. Host evaluation can still use these graphs.
+    /// GPU graphs and exported POD records requesting binary64. Host evaluation can still use these types.
     #[serde(default)]
-    pub f64_graphs: BTreeSet<String>,
+    pub f64_shader_items: BTreeSet<String>,
     /// Raw kernels and GPU records using BF16. None indicates unverified target types.
     #[serde(default)]
     pub bf16_shader_items: Option<BTreeSet<String>>,

@@ -73,6 +73,22 @@ def standalone():
                 expected=rotary(data,rows,cols,cols), entry='stage0_rope', groups=1, shared=0)
 
 
+def check_hlo(mlir, name, c, directory):
+    rows, cols = c["shape"]
+    vmfb = mlir.with_suffix('.vmfb')
+    subprocess.run(['iree-compile', mlir, '--iree-hal-target-backends=llvm-cpu', '--iree-llvmcpu-target-cpu=host', '-o', vmfb], check=True)
+    inputs = [f'--input={r}x{w}xf32='+' '.join(map(str, v)) for _, r, w, v in c['params']]
+    output = directory / (name + '.bin')
+    output.unlink(missing_ok=True)
+    subprocess.run(['iree-run-module', f'--module={vmfb}', '--device=local-task', '--function=main', *inputs,
+                    f'--output=+{output}'], check=True, stdout=subprocess.DEVNULL)
+    actual = struct.unpack(f'<{rows*cols}f', output.read_bytes())
+    for i, (x, y) in enumerate(zip(actual, c['expected'])):
+        if not math.isclose(x, y, rel_tol=2e-5, abs_tol=2e-5):
+            raise ValueError(f'IREE {name}[{i}] was {x}, expected {y}')
+    print(f'IREE {name}: {len(actual)} elements')
+
+
 def execute(directory, args):
     compiler = args.tenon.resolve()
     fixture = HERE / "bfloat_layout.tn"
@@ -102,19 +118,24 @@ def execute(directory, args):
         subprocess.run([args.tenon.resolve(), 'build', src, '-o', directory/'host', '--emit-msl', src.with_suffix('.metal'),
                         '--emit-cuda', src.with_suffix('.cu'), '--emit-stablehlo', mlir], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         if args.iree:
-            vmfb = src.with_suffix('.vmfb')
-            subprocess.run(['iree-compile', mlir, '--iree-hal-target-backends=llvm-cpu', '--iree-llvmcpu-target-cpu=host', '-o', vmfb], check=True)
-            inputs = [f'--input={r}x{w}xf32='+' '.join(map(str, v)) for _, r, w, v in c['params']]
-            output = directory / (name + '.bin')
-            subprocess.run(['iree-run-module', f'--module={vmfb}', '--device=local-task', '--function=main', *inputs,
-                            f'--output=+{output}'], check=True, stdout=subprocess.DEVNULL)
-            actual = struct.unpack(f'<{rows*cols}f', output.read_bytes())
-            for i, (x, y) in enumerate(zip(actual, c['expected'])):
-                if not math.isclose(x, y, rel_tol=2e-5, abs_tol=2e-5):
-                    raise ValueError(f'IREE {name}[{i}] was {x}, expected {y}')
-            print(f'IREE {name}: {len(actual)} elements')
+            check_hlo(mlir, name, c, directory)
         cases.append(dict(name=name, kind=c['kind'], rows=rows, cols=cols, inputs=[p[3] for p in c['params']],
                           expected=c['expected'], entry=name+'_'+c['entry'], groups=c['groups'], shared=c['shared']))
+        # Use the public embedding API so the dispatch plan and shader come from the same settings.
+        tile = "tile_" + name
+        exports = [("msl", "metal"), ("cuda", "cu"), ("plan", "plan"), ("stablehlo", "mlir")]
+        writes = [f'let _ = sys_write_file({json.dumps(str(directory/(tile+"."+ext)))}, gpu_embedded_{backend}_opt("none,+general_fusion"))' for backend, ext in exports]
+        embedded = directory / ("embed_" + name + ".tn")
+        embedded.write_text(src.read_text().replace("pub fn main() Int { 0 }", "pub fn main() Int {\n" + "\n".join(writes) + "\n0\n}"))
+        subprocess.run([compiler, "run", embedded], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        dispatch, = (line.split("|") for line in (directory/(tile+".plan")).read_text().splitlines() if line.startswith("DISPATCH|"))
+        launch = {key: value for key, value in (field.split("=", 1) for field in dispatch[2:])}
+        inputs = {p[0]: p[3] for p in c["params"]}
+        entry = dict(cases[-1], name=tile, entry=dispatch[1], inputs=[inputs[i] for i in launch["args"].split(",")[:-1]],
+                     grid=list(map(int, launch["tg"].split(","))), threads=int(launch["th"].split(",")[0]), shared=int(launch["smem"]))
+        cases.append(entry)
+        if args.iree:
+            check_hlo(directory/(tile+".mlir"), tile, c, directory)
     (directory/'dense.json').write_text(json.dumps(cases))
     if args.metal:
         result = subprocess.run(['swift', HERE/'dense_stages.swift', directory])

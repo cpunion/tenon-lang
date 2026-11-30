@@ -107,6 +107,10 @@ pub fn emit_universal_cuda(cg: &CompiledUniversalGraph) -> String {
     }
 
     for st in &cg.stages {
+        if let Some(g) = super::fusion::DenseGated::from_stage(st, cg) {
+            out.push_str(&g.shader(crate::tensor_graph::dense::Target::Cuda));
+            continue;
+        }
         match st {
             TileStage::Contraction {
                 name,
@@ -666,6 +670,11 @@ pub fn emit_universal_stablehlo(cg: &CompiledUniversalGraph) -> String {
     };
 
     for st in &cg.stages {
+        if let Some(g) = super::fusion::DenseGated::from_stage(st, cg) {
+            crate::tensor_graph::gated_hlo(&mut out, &mut fresh, g.x, g.norm, g.gate, g.up, g.output,
+                g.rows, g.features, g.cols, g.dtype, g.weight);
+            continue;
+        }
         match st {
             TileStage::Contraction {
                 a, b, trans_a, trans_b, m, k, n, act_dtype, weight_dtype, prologue, dual_b, dual_swiglu, epilogue, out: out_v, ..

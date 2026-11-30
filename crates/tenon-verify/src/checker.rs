@@ -87,10 +87,13 @@ fn generic_ty(name: &str, args: Vec<TypeExpr>) -> TypeExpr {
 pub fn check_program(program: &Program) -> CheckReport {
     let mut ctx = CheckerCtx::new(program);
     ctx.check_all(program);
-    let mut f64_graphs = BTreeSet::new();
+    let mut f64_shader_items = BTreeSet::new();
     for item in &program.items {
         match item {
             Item::Record(r) if tenon_syntax::has_gpu_struct(&r.attrs) => {
+                if r.fields.iter().any(|f| ctx.kernel_type_uses_scalar(&f.ty, ScalarKind::F64, &mut BTreeSet::new())) {
+                    f64_shader_items.insert(r.name.clone());
+                }
                 if r.fields.iter().any(|f| ctx.kernel_type_uses_scalar(&f.ty, ScalarKind::BF16, &mut BTreeSet::new())) {
                     ctx.bf16_shader_items.insert(r.name.clone());
                 }
@@ -98,7 +101,7 @@ pub fn check_program(program: &Program) -> CheckReport {
             Item::Fn(f) if crate::gpu_graph::has_gpu_graph_attr(&f.attrs) => {
                 if f.params.iter().map(|p| &p.ty).chain(f.ret_ty.iter()).any(|ty|
                     ctx.kernel_type_uses_scalar(ty, ScalarKind::F64, &mut BTreeSet::new())) {
-                    f64_graphs.insert(f.name.clone());
+                    f64_shader_items.insert(f.name.clone());
                 }
             }
             _ => {}
@@ -142,7 +145,7 @@ pub fn check_program(program: &Program) -> CheckReport {
         checkfree_verified_fns: ctx.checkfree_verified_fns,
         gpu_graphs: ctx.gpu_graphs,
         bf16_shader_items: Some(ctx.bf16_shader_items),
-        f64_graphs,
+        f64_shader_items,
         fn_summaries: ctx.fn_summaries,
     };
 
@@ -2123,11 +2126,11 @@ impl CheckerCtx {
                     let (bindings, _) = resolve_type_args(
                         &record.type_params, &record.type_param_defaults, None, &args,
                     );
-                    let wide = record.fields.iter().any(|field| {
+                    let contains = record.fields.iter().any(|field| {
                         self.kernel_type_uses_scalar(&instantiate_type_expr(&field.ty, &bindings), kind, records)
                     });
                     records.remove(&name);
-                    wide
+                    contains
                 } else {
                     args.iter().any(|arg| self.kernel_type_uses_scalar(arg, kind, records))
                 }

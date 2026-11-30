@@ -512,6 +512,7 @@ pub fn lower_to_tile_stages(
                     let n0 = g.nodes[first_j].desc.cols();
 
                     // Check 2-way Dual MatMul -> SwiGLU super-fusion (`g = h @ w_gate`, `u = h @ w_up`, `a = swiglu(g, u)`)
+                    let mut gate_weight = w0;
                     let mut dual_b = None;
                     let mut dual_swiglu = false;
                     let mut out_var = g.nodes[first_j].out.clone();
@@ -519,15 +520,15 @@ pub fn lower_to_tile_stages(
 
                     if mm_consumers.len() == 2 {
                         let second_j = mm_consumers[1];
-                        let IrOp::MatMul { b: w1, trans_b: tb1, .. } = &g.nodes[second_j].op else { unreachable!() };
-                        if *tb0 == *tb1 && g.nodes[second_j].desc.cols() == n0 {
+                        let IrOp::MatMul { b: w1, trans_b: tb1, weight_dtype: wdt1, .. } = &g.nodes[second_j].op else { unreachable!() };
+                        if tb0 == tb1 && wdt0 == wdt1 && g.nodes[second_j].desc.cols() == n0 {
                             let v0 = &g.nodes[first_j].out;
                             let v1 = &g.nodes[second_j].out;
                             let mut swi_idx = None;
                             for sk in (second_j + 1)..g.nodes.len() {
                                 if !consumed[sk] {
                                     if let IrOp::Binary { op: ElemOp::SwiGlu, a: sa, b: sb } = &g.nodes[sk].op {
-                                        if (sa == v0 && sb == v1) || (sa == v1 && sb == v0) {
+                                        if ((sa == v0 && sb == v1) || (sa == v1 && sb == v0)) && use_count.get(sa) == Some(&1) && use_count.get(sb) == Some(&1) {
                                             swi_idx = Some(sk);
                                             break;
                                         }
@@ -539,7 +540,10 @@ pub fn lower_to_tile_stages(
                                 consumed[first_j] = true;
                                 consumed[second_j] = true;
                                 consumed[sk] = true;
-                                dual_b = Some(w1.clone());
+                                let IrOp::Binary { a: gate, .. } = &g.nodes[sk].op else { unreachable!() };
+                                let (first, second) = if gate == v0 { (w0, w1) } else { (w1, w0) };
+                                gate_weight = first;
+                                dual_b = Some(second.clone());
                                 dual_swiglu = true;
                                 out_var = g.nodes[sk].out.clone();
                             }
@@ -559,13 +563,13 @@ pub fn lower_to_tile_stages(
                     }
 
                     // Absorb any trailing single-use epilogue ops on `out_var`!
-                    let (epilogue, final_out) = if extra_siblings.is_empty() {
+                    let (epilogue, final_out) = if extra_siblings.is_empty() && !dual_swiglu {
                         absorb_epilogue_chain(g, &mut consumed, &use_count, &output_set, out_var)
                     } else {
                         (Vec::new(), out_var)
                     };
 
-                    let (eff_wdt, wlayout) = resolve_weight_layout(w0, m, k, n0, *wdt0, *tb0);
+                    let (eff_wdt, wlayout) = resolve_weight_layout(gate_weight, m, k, n0, *wdt0, *tb0);
                     if let Some(ref wb) = dual_b {
                         let _ = resolve_weight_layout(wb, m, k, n0, *wdt0, *tb0);
                     }
@@ -587,7 +591,7 @@ pub fn lower_to_tile_stages(
                         stage_id,
                         name: format!("{}_s{}_fused_norm_mm", g.fn_name, stage_id),
                         a: x.clone(),
-                        b: w0.clone(),
+                        b: gate_weight.clone(),
                         trans_a: false,
                         trans_b: *tb0,
                         m,
@@ -1821,5 +1825,35 @@ fn bump_node_uses(op: &IrOp, uses: &mut BTreeMap<String, usize>) {
             b(k);
             b(v);
         }
+    }
+}
+
+/// Dense RMSNorm + two projections + SwiGLU with the declared tensor layout.
+pub(super) struct DenseGated<'a> {
+    pub name: &'a str, pub x: &'a str, pub norm: &'a str, pub gate: &'a str, pub up: &'a str, pub output: &'a str,
+    pub rows: usize, pub features: usize, pub cols: usize, pub dtype: crate::tensor_graph::TensorDType,
+    pub weight: crate::tensor_graph::TensorDType, gate_nk: bool, up_nk: bool,
+}
+
+impl<'a> DenseGated<'a> {
+    pub fn from_stage(stage: &'a TileStage, graph: &CompiledUniversalGraph) -> Option<Self> {
+        use crate::tensor_graph::TensorDType;
+        let TileStage::Contraction { name, m, k, n, b, out, act_dtype, weight_dtype, dual_b: Some(up),
+            prologue: Some(norm), dual_swiglu: true, trans_a: false, trans_b: false, epilogue, extra_siblings, .. } = stage else { return None; };
+        if norm.kind != ReduceOp::RmsNorm || !epilogue.is_empty() || !extra_siblings.is_empty() { return None; }
+        let dtype = |dt| match dt {
+            IrDType::F32 => Some(TensorDType::Float32), IrDType::F16 => Some(TensorDType::Float16),
+            IrDType::BF16 => Some(TensorDType::BFloat16), _ => None
+        };
+        let nk = |name: &str| graph.input_repacks.iter().any(|(p, l)| p == name && *l == LayoutTag::ColMajorNK);
+        Some(Self { name, x: &norm.x, norm: &norm.weight, gate: b, up, output: out, rows: *m, features: *k, cols: *n,
+            dtype: dtype(*act_dtype)?, weight: dtype(*weight_dtype)?, gate_nk: nk(b), up_nk: nk(up) })
+    }
+
+    pub fn shader(&self, target: crate::tensor_graph::dense::Target) -> String {
+        use crate::tensor_graph::dense::{swiglu, Target};
+        let (dt, wt) = if target == Target::Metal { (self.dtype.msl_ty(), self.weight.msl_ty()) }
+            else { (self.dtype.cuda_ty(), self.weight.cuda_ty()) };
+        swiglu(target, self.name, self.rows, self.features, self.cols, dt, wt, self.gate_nk, self.up_nk)
     }
 }

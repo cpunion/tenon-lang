@@ -5,6 +5,7 @@ struct Fixture: Decodable {
     let name, kind, entry: String
     let inputs: [[Float]], expected: [Float]
     let rows, cols, groups, shared: Int
+    let grid: [Int]?, threads: Int?
 }
 
 guard let device = MTLCreateSystemDefaultDevice() else { print("Metal device unavailable"); exit(77) }
@@ -19,21 +20,23 @@ for test in cases {
     let lib = try device.makeLibrary(source: source, options: nil)
     let pipeline = try device.makeComputePipelineState(function: lib.makeFunction(name: test.entry)!)
     let inputs = test.inputs.map(buffer)
-    for threads in [pipeline.threadExecutionWidth, pipeline.threadExecutionWidth + 5, 4 * pipeline.threadExecutionWidth] {
-        for pos in (test.kind == "attention" ? [0, 1, test.rows] : [0]) {
+    let groupSizes = test.threads.map { [$0] } ?? [pipeline.threadExecutionWidth, pipeline.threadExecutionWidth + 5, 4 * pipeline.threadExecutionWidth]
+    for threads in groupSizes {
+        for pos in (test.kind == "attention" && test.grid == nil ? [0, 1, test.rows] : [0]) {
             let count = test.expected.count
             let output = buffer(Array(repeating: Float.nan, count: count + 512))
             let cmd = queue.makeCommandBuffer()!, enc = cmd.makeComputeCommandEncoder()!
             enc.setComputePipelineState(pipeline)
             for (i, b) in (inputs + [output]).enumerated() { enc.setBuffer(b, offset: 0, index: i) }
             if test.shared > 0 { enc.setThreadgroupMemoryLength((test.shared + 15) / 16 * 16, index: 0) }
-            if test.kind == "attention" {
+            if test.kind == "attention" && test.grid == nil {
                 var p = UInt32(pos)
                 enc.setBytes(&p, length: 4, index: 4)
             }
             let nx = test.kind == "rope" ? (count + threads - 1) / threads : test.groups
             let ny = test.kind == "rope" ? 1 : (pos == 0 ? test.rows + 1 : 1)
-            enc.dispatchThreadgroups(MTLSize(width: nx + 1, height: ny, depth: 1), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+            let grid = test.grid ?? [nx + 1, ny, 1]
+            enc.dispatchThreadgroups(MTLSize(width: grid[0], height: grid[1], depth: grid[2]), threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
             enc.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
             if let err = cmd.error { throw err }
             let data = output.contents().assumingMemoryBound(to: Float.self)
@@ -49,7 +52,7 @@ for test in cases {
             }
         }
     }
-    print("\(device.name): \(test.name), \(test.expected.count) elements at three group sizes")
+    print("\(device.name): \(test.name), \(test.expected.count) elements at \(groupSizes) threads")
 }
 
 

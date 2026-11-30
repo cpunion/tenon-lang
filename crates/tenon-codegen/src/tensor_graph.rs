@@ -471,7 +471,7 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
             None => continue,
         };
 
-        let stages = fuse_tensor_dataflow(&raw_nodes, &shapes);
+        let stages = fuse_tensor_dataflow(&raw_nodes, &shapes, &return_var);
         let roofline = compute_roofline(&params, &raw_nodes, &stages, &shapes);
         graphs.push(CompiledTensorGraph {
             fn_name: f.name.clone(),
@@ -487,8 +487,9 @@ pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
 }
 
 /// Compiler Pass 2: Automatic Horizontal (QKV 3-way & Gate||Up 2-way) + Vertical On-Chip SRAM + RoPE/GQA + Epilogue Fusion!
-fn fuse_tensor_dataflow(nodes: &[DataflowNode], shapes: &BTreeMap<String, MatrixShape>) -> Vec<FusedStage> {
+fn fuse_tensor_dataflow(nodes: &[DataflowNode], shapes: &BTreeMap<String, MatrixShape>, returned: &str) -> Vec<FusedStage> {
     let mut use_count: BTreeMap<String, usize> = BTreeMap::new();
+    *use_count.entry(returned.to_owned()).or_default() += 1;
     for n in nodes {
         match &n.op {
             DataflowOp::RmsNorm { x, w } => { *use_count.entry(x.clone()).or_default() += 1; *use_count.entry(w.clone()).or_default() += 1; }
@@ -935,6 +936,157 @@ fn compute_roofline(
     }
 }
 
+fn emit_rmsnorm_mlir(out: &mut String, x: &str, nw: &str, seq: usize, d: usize, dt: TensorDType, fresh: &mut dyn FnMut(&str) -> String) -> String {
+    let et = dt.mlir_ty();
+    let inv_d = 1.0 / (d as f64);
+    let c_inv = fresh("invd");
+    let c_eps = fresh("eps");
+    out.push_str(&format!("    {} = stablehlo.constant dense<{:.10}> : tensor<{}xf32>\n", c_inv, inv_d, seq));
+    out.push_str(&format!("    {} = stablehlo.constant dense<1.0e-5> : tensor<{}xf32>\n", c_eps, seq));
+    let xf = if dt == TensorDType::Float32 {
+        format!("%{}", x)
+    } else {
+        let t = fresh("xf");
+        out.push_str(&format!("    {} = stablehlo.convert %{} : (tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", t, x, seq, d, et, seq, d));
+        t
+    };
+    let xsq = fresh("xsq");
+    let ss = fresh("ss");
+    let mean = fresh("mean");
+    let v = fresh("var");
+    let inv = fresh("inv");
+    let invb = fresh("invb");
+    let nw1d = fresh("nw1d");
+    let nwf = fresh("nwf");
+    let nwb = fresh("nwb");
+    let xn = fresh("xn");
+    let xnw = fresh("xnw");
+    out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", xsq, xf, xf, seq, d));
+    out.push_str(&format!("    {} = stablehlo.reduce({} init: %c0_f32) applies stablehlo.add across dimensions = [1] : (tensor<{}x{}xf32>, tensor<f32>) -> tensor<{}xf32>\n", ss, xsq, seq, d, seq));
+    out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}xf32>\n", mean, ss, c_inv, seq));
+    out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}xf32>\n", v, mean, c_eps, seq));
+    out.push_str(&format!("    {} = stablehlo.rsqrt {} : tensor<{}xf32>\n", inv, v, seq));
+    out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", invb, inv, seq, seq, d));
+    out.push_str(&format!("    {} = stablehlo.reshape %{} : (tensor<1x{}x{}>) -> tensor<{}x{}>\n", nw1d, nw, d, et, d, et));
+    if dt == TensorDType::Float32 {
+        out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [1] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", nwb, nw1d, d, seq, d));
+    } else {
+        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}>) -> tensor<{}xf32>\n", nwf, nw1d, d, et, d));
+        out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [1] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", nwb, nwf, d, seq, d));
+    }
+    out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", xn, xf, invb, seq, d));
+    out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", xnw, xn, nwb, seq, d));
+    if dt == TensorDType::Float32 {
+        xnw
+    } else {
+        let xb = fresh("xnb");
+        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", xb, xnw, seq, d, seq, d, et));
+        xb
+    }
+}
+
+fn emit_w_dot_f32(out: &mut String, a_var: &str, w_var: &str, seq: usize, k: usize, n: usize, act_dt: TensorDType, w_dt: TensorDType, fresh: &mut dyn FnMut(&str) -> String) -> String {
+    let aet = act_dt.mlir_ty();
+    let wet = w_dt.mlir_ty();
+    let res = fresh("dot");
+    if w_dt.is_4bit() {
+        // Auto W4A8 INT8 MXU lowering on TPU v5e-1 (394 TOPS vs 197T BF16, zero VPU float unpack!):
+        //   1. Dynamic per-row INT8 quant on activation `a` -> `a_i8` + `a_scale`
+        //   2. Pure integer sign-extension `i4 -> i8` on weights `w`
+        //   3. Hardware 394 TOPS INT8 MXU `dot_general(a_i8, w_i8) -> i32` -> `f32 * a_scale`!
+        let af = if act_dt == TensorDType::Float32 { a_var.to_string() } else {
+            let t = fresh("af");
+            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", t, a_var, seq, k, aet, seq, k));
+            t
+        };
+        let c_neg = fresh("cneg");
+        let c_127 = fresh("c127");
+        let c_eps = fresh("ceps");
+        let aabs = fresh("aabs");
+        let amax = fresh("amax");
+        let amax_s = fresh("amaxs");
+        let inv_s = fresh("invs");
+        let inv_sb = fresh("invsb");
+        let a_sc = fresh("asc");
+        let a_i8 = fresh("ai8");
+        let w_i8 = fresh("wi8");
+        let acc_i32 = fresh("acci32");
+        let acc_f32 = fresh("accf32");
+        let sc_f = fresh("scf");
+        let sc_b = fresh("scb");
+        out.push_str(&format!("    {} = stablehlo.constant dense<0.0> : tensor<f32>\n", c_neg));
+        out.push_str(&format!("    {} = stablehlo.constant dense<127.0> : tensor<{}xf32>\n", c_127, seq));
+        out.push_str(&format!("    {} = stablehlo.constant dense<1.0e-6> : tensor<{}xf32>\n", c_eps, seq));
+        out.push_str(&format!("    {} = stablehlo.abs {} : tensor<{}x{}xf32>\n", aabs, af, seq, k));
+        out.push_str(&format!("    {} = stablehlo.reduce({} init: {}) applies stablehlo.maximum across dimensions = [1] : (tensor<{}x{}xf32>, tensor<f32>) -> tensor<{}xf32>\n", amax, aabs, c_neg, seq, k, seq));
+        out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}xf32>\n", amax_s, amax, c_eps, seq));
+        out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}xf32>\n", inv_s, c_127, amax_s, seq));
+        out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", inv_sb, inv_s, seq, seq, k));
+        out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", a_sc, af, inv_sb, seq, k));
+        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xi8>\n", a_i8, a_sc, seq, k, seq, k));
+        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}xi8>\n", w_i8, w_var, k, n, wet, k, n));
+        out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}xi8>, tensor<{}x{}xi8>) -> tensor<{}x{}xi32>\n", acc_i32, a_i8, w_i8, seq, k, k, n, seq, n));
+        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xi32>) -> tensor<{}x{}xf32>\n", acc_f32, acc_i32, seq, n, seq, n));
+        out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}xf32>\n", sc_f, amax_s, c_127, seq));
+        out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", sc_b, sc_f, seq, seq, n));
+        out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", res, acc_f32, sc_b, seq, n));
+    } else if w_dt != act_dt {
+        let w_cast = fresh("wcast");
+        out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n", w_cast, w_var, k, n, wet, k, n, aet));
+        out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", res, a_var, w_cast, seq, k, aet, k, n, aet, seq, n));
+    } else {
+        out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", res, a_var, w_var, seq, k, aet, k, n, aet, seq, n));
+    }
+    res
+}
+
+pub(crate) fn gated_hlo(out: &mut String, fresh: &mut dyn FnMut(&str)->String, x: &str, nw: &str, w_gate: &str, w_up: &str, out_var: &str, seq: usize, in_dim: usize, d_ff: usize, dtype: TensorDType, weight_dtype: TensorDType) {
+let et = dtype.mlir_ty();
+let wet = weight_dtype.mlir_ty();
+let h = emit_rmsnorm_mlir(out, x, nw, seq, in_dim, dtype, fresh);
+let w_gu = fresh("wgu");
+let gf = fresh("gate");
+let uf = fresh("up");
+let ng = fresh("ng");
+let eg = fresh("eg");
+let c1 = fresh("c1");
+let den = fresh("den");
+let silu = fresh("silu");
+let act = fresh("act");
+let dff2 = d_ff * 2;
+// True Horizontal MXU Weight Fusion: concat(w_gate, w_up) -> ONE wide systolic dot_general -> VMEM slice!
+out.push_str(&format!(
+    "    {} = stablehlo.concatenate %{}, %{}, dim = 1 : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n",
+    w_gu, w_gate, w_up, in_dim, d_ff, wet, in_dim, d_ff, wet, in_dim, dff2, wet
+));
+let mut gu = emit_w_dot_f32(out, &h, &w_gu, seq, in_dim, dff2, dtype, weight_dtype, fresh);
+if et != "f32" {
+    let rounded = fresh("gu_round");
+    let wide = fresh("gu_wide");
+    out.push_str(&format!("    {rounded} = stablehlo.convert {gu} : (tensor<{seq}x{dff2}xf32>) -> tensor<{seq}x{dff2}x{et}>\n    {wide} = stablehlo.convert {rounded} : (tensor<{seq}x{dff2}x{et}>) -> tensor<{seq}x{dff2}xf32>\n"));
+    gu = wide;
+}
+out.push_str(&format!(
+    "    {} = stablehlo.slice {} [0:{}, 0:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
+    gf, gu, seq, d_ff, seq, dff2, seq, d_ff
+));
+out.push_str(&format!(
+    "    {} = stablehlo.slice {} [0:{}, {}:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
+    uf, gu, seq, d_ff, dff2, seq, dff2, seq, d_ff
+));
+out.push_str(&format!("    {} = stablehlo.constant dense<1.0> : tensor<{}x{}xf32>\n", c1, seq, d_ff));
+out.push_str(&format!("    {} = stablehlo.negate {} : tensor<{}x{}xf32>\n", ng, gf, seq, d_ff));
+out.push_str(&format!("    {} = stablehlo.exponential {} : tensor<{}x{}xf32>\n", eg, ng, seq, d_ff));
+out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}x{}xf32>\n", den, c1, eg, seq, d_ff));
+out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}x{}xf32>\n", silu, gf, den, seq, d_ff));
+out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", act, silu, uf, seq, d_ff));
+if dtype == TensorDType::Float32 {
+    out.push_str(&format!("    %{} = stablehlo.reshape {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n", out_var, act, seq, d_ff, seq, d_ff));
+} else {
+    out.push_str(&format!("    %{} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", out_var, act, seq, d_ff, seq, d_ff, et));
+}
+}
+
 /// Compiler Pass 4A: Emits directly executable **Google Cloud TPU / XLA StableHLO MLIR** from a
 /// declarative dependent-typed `@gpu_graph` function (zero hand-written MLIR by the user!).
 pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
@@ -978,110 +1130,6 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
         format!("%{}_{}", pfx, tmp_seq)
     };
 
-    let emit_rmsnorm_mlir = |out: &mut String, x: &str, nw: &str, seq: usize, d: usize, dt: TensorDType, fresh: &mut dyn FnMut(&str) -> String| -> String {
-        let et = dt.mlir_ty();
-        let inv_d = 1.0 / (d as f64);
-        let c_inv = fresh("invd");
-        let c_eps = fresh("eps");
-        out.push_str(&format!("    {} = stablehlo.constant dense<{:.10}> : tensor<{}xf32>\n", c_inv, inv_d, seq));
-        out.push_str(&format!("    {} = stablehlo.constant dense<1.0e-5> : tensor<{}xf32>\n", c_eps, seq));
-        let xf = if dt == TensorDType::Float32 {
-            format!("%{}", x)
-        } else {
-            let t = fresh("xf");
-            out.push_str(&format!("    {} = stablehlo.convert %{} : (tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", t, x, seq, d, et, seq, d));
-            t
-        };
-        let xsq = fresh("xsq");
-        let ss = fresh("ss");
-        let mean = fresh("mean");
-        let v = fresh("var");
-        let inv = fresh("inv");
-        let invb = fresh("invb");
-        let nw1d = fresh("nw1d");
-        let nwf = fresh("nwf");
-        let nwb = fresh("nwb");
-        let xn = fresh("xn");
-        let xnw = fresh("xnw");
-        out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", xsq, xf, xf, seq, d));
-        out.push_str(&format!("    {} = stablehlo.reduce({} init: %c0_f32) applies stablehlo.add across dimensions = [1] : (tensor<{}x{}xf32>, tensor<f32>) -> tensor<{}xf32>\n", ss, xsq, seq, d, seq));
-        out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}xf32>\n", mean, ss, c_inv, seq));
-        out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}xf32>\n", v, mean, c_eps, seq));
-        out.push_str(&format!("    {} = stablehlo.rsqrt {} : tensor<{}xf32>\n", inv, v, seq));
-        out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", invb, inv, seq, seq, d));
-        out.push_str(&format!("    {} = stablehlo.reshape %{} : (tensor<1x{}x{}>) -> tensor<{}x{}>\n", nw1d, nw, d, et, d, et));
-        if dt == TensorDType::Float32 {
-            out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [1] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", nwb, nw1d, d, seq, d));
-        } else {
-            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}>) -> tensor<{}xf32>\n", nwf, nw1d, d, et, d));
-            out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [1] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", nwb, nwf, d, seq, d));
-        }
-        out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", xn, xf, invb, seq, d));
-        out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", xnw, xn, nwb, seq, d));
-        if dt == TensorDType::Float32 {
-            xnw
-        } else {
-            let xb = fresh("xnb");
-            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", xb, xnw, seq, d, seq, d, et));
-            xb
-        }
-    };
-
-    let emit_w_dot_f32 = |out: &mut String, a_var: &str, w_var: &str, seq: usize, k: usize, n: usize, act_dt: TensorDType, w_dt: TensorDType, fresh: &mut dyn FnMut(&str) -> String| -> String {
-        let aet = act_dt.mlir_ty();
-        let wet = w_dt.mlir_ty();
-        let res = fresh("dot");
-        if w_dt.is_4bit() {
-            // Auto W4A8 INT8 MXU lowering on TPU v5e-1 (394 TOPS vs 197T BF16, zero VPU float unpack!):
-            //   1. Dynamic per-row INT8 quant on activation `a` -> `a_i8` + `a_scale`
-            //   2. Pure integer sign-extension `i4 -> i8` on weights `w`
-            //   3. Hardware 394 TOPS INT8 MXU `dot_general(a_i8, w_i8) -> i32` -> `f32 * a_scale`!
-            let af = if act_dt == TensorDType::Float32 { a_var.to_string() } else {
-                let t = fresh("af");
-                out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", t, a_var, seq, k, aet, seq, k));
-                t
-            };
-            let c_neg = fresh("cneg");
-            let c_127 = fresh("c127");
-            let c_eps = fresh("ceps");
-            let aabs = fresh("aabs");
-            let amax = fresh("amax");
-            let amax_s = fresh("amaxs");
-            let inv_s = fresh("invs");
-            let inv_sb = fresh("invsb");
-            let a_sc = fresh("asc");
-            let a_i8 = fresh("ai8");
-            let w_i8 = fresh("wi8");
-            let acc_i32 = fresh("acci32");
-            let acc_f32 = fresh("accf32");
-            let sc_f = fresh("scf");
-            let sc_b = fresh("scb");
-            out.push_str(&format!("    {} = stablehlo.constant dense<0.0> : tensor<f32>\n", c_neg));
-            out.push_str(&format!("    {} = stablehlo.constant dense<127.0> : tensor<{}xf32>\n", c_127, seq));
-            out.push_str(&format!("    {} = stablehlo.constant dense<1.0e-6> : tensor<{}xf32>\n", c_eps, seq));
-            out.push_str(&format!("    {} = stablehlo.abs {} : tensor<{}x{}xf32>\n", aabs, af, seq, k));
-            out.push_str(&format!("    {} = stablehlo.reduce({} init: {}) applies stablehlo.maximum across dimensions = [1] : (tensor<{}x{}xf32>, tensor<f32>) -> tensor<{}xf32>\n", amax, aabs, c_neg, seq, k, seq));
-            out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}xf32>\n", amax_s, amax, c_eps, seq));
-            out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}xf32>\n", inv_s, c_127, amax_s, seq));
-            out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", inv_sb, inv_s, seq, seq, k));
-            out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", a_sc, af, inv_sb, seq, k));
-            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xi8>\n", a_i8, a_sc, seq, k, seq, k));
-            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}xi8>\n", w_i8, w_var, k, n, wet, k, n));
-            out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}xi8>, tensor<{}x{}xi8>) -> tensor<{}x{}xi32>\n", acc_i32, a_i8, w_i8, seq, k, k, n, seq, n));
-            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}xi32>) -> tensor<{}x{}xf32>\n", acc_f32, acc_i32, seq, n, seq, n));
-            out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}xf32>\n", sc_f, amax_s, c_127, seq));
-            out.push_str(&format!("    {} = stablehlo.broadcast_in_dim {}, dims = [0] : (tensor<{}xf32>) -> tensor<{}x{}xf32>\n", sc_b, sc_f, seq, seq, n));
-            out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", res, acc_f32, sc_b, seq, n));
-        } else if w_dt != act_dt {
-            let w_cast = fresh("wcast");
-            out.push_str(&format!("    {} = stablehlo.convert {} : (tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n", w_cast, w_var, k, n, wet, k, n, aet));
-            out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", res, a_var, w_cast, seq, k, aet, k, n, aet, seq, n));
-        } else {
-            out.push_str(&format!("    {} = stablehlo.dot_general {}, {}, contracting_dims = [1] x [0] : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}xf32>\n", res, a_var, w_var, seq, k, aet, k, n, aet, seq, n));
-        }
-        res
-    };
-
     for st in &g.stages {
         match st {
             FusedStage::FusedRmsNormQkv { x, nw, w_q, w_k, w_v, out_q, out_k, out_v, seq, in_dim, q_dim, kv_dim, dtype, weight_dtype } => {
@@ -1117,50 +1165,7 @@ pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
                     .stablehlo(q, k, v, out_var, prefix.trim_start_matches('%')));
             }
             FusedStage::FusedRmsNormGateUpSwiGlu { x, nw, w_gate, w_up, out_var, seq, in_dim, d_ff, dtype, weight_dtype } => {
-                let et = dtype.mlir_ty();
-                let wet = weight_dtype.mlir_ty();
-                let h = emit_rmsnorm_mlir(&mut out, x, nw, *seq, *in_dim, *dtype, &mut fresh);
-                let w_gu = fresh("wgu");
-                let gf = fresh("gate");
-                let uf = fresh("up");
-                let ng = fresh("ng");
-                let eg = fresh("eg");
-                let c1 = fresh("c1");
-                let den = fresh("den");
-                let silu = fresh("silu");
-                let act = fresh("act");
-                let dff2 = d_ff * 2;
-                // True Horizontal MXU Weight Fusion: concat(w_gate, w_up) -> ONE wide systolic dot_general -> VMEM slice!
-                out.push_str(&format!(
-                    "    {} = stablehlo.concatenate %{}, %{}, dim = 1 : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n",
-                    w_gu, w_gate, w_up, in_dim, d_ff, wet, in_dim, d_ff, wet, in_dim, dff2, wet
-                ));
-                let mut gu = emit_w_dot_f32(&mut out, &h, &w_gu, *seq, *in_dim, dff2, *dtype, *weight_dtype, &mut fresh);
-                if et != "f32" {
-                    let rounded = fresh("gu_round");
-                    let wide = fresh("gu_wide");
-                    out.push_str(&format!("    {rounded} = stablehlo.convert {gu} : (tensor<{seq}x{dff2}xf32>) -> tensor<{seq}x{dff2}x{et}>\n    {wide} = stablehlo.convert {rounded} : (tensor<{seq}x{dff2}x{et}>) -> tensor<{seq}x{dff2}xf32>\n"));
-                    gu = wide;
-                }
-                out.push_str(&format!(
-                    "    {} = stablehlo.slice {} [0:{}, 0:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
-                    gf, gu, seq, d_ff, seq, dff2, seq, d_ff
-                ));
-                out.push_str(&format!(
-                    "    {} = stablehlo.slice {} [0:{}, {}:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
-                    uf, gu, seq, d_ff, dff2, seq, dff2, seq, d_ff
-                ));
-                out.push_str(&format!("    {} = stablehlo.constant dense<1.0> : tensor<{}x{}xf32>\n", c1, seq, d_ff));
-                out.push_str(&format!("    {} = stablehlo.negate {} : tensor<{}x{}xf32>\n", ng, gf, seq, d_ff));
-                out.push_str(&format!("    {} = stablehlo.exponential {} : tensor<{}x{}xf32>\n", eg, ng, seq, d_ff));
-                out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}x{}xf32>\n", den, c1, eg, seq, d_ff));
-                out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}x{}xf32>\n", silu, gf, den, seq, d_ff));
-                out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", act, silu, uf, seq, d_ff));
-                if *dtype == TensorDType::Float32 {
-                    out.push_str(&format!("    %{} = stablehlo.reshape {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n", out_var, act, seq, d_ff, seq, d_ff));
-                } else {
-                    out.push_str(&format!("    %{} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", out_var, act, seq, d_ff, seq, d_ff, et));
-                }
+                gated_hlo(&mut out, &mut fresh, x, nw, w_gate, w_up, out_var, *seq, *in_dim, *d_ff, *dtype, *weight_dtype);
             }
             FusedStage::FusedRmsNormMatMul { x, nw, w, out_var, seq, in_dim, out_dim, dtype, weight_dtype } => {
                 let et = dtype.mlir_ty();
@@ -1370,7 +1375,7 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
             FusedStage::FusedRmsNormGateUpSwiGlu { seq, in_dim, d_ff, dtype, weight_dtype, .. } => {
                 let name = format!("{}_stage{idx}_fused_norm_swiglu", g.fn_name);
                 out.push_str(&dense::swiglu(Target::Cuda, &name, *seq, *in_dim, *d_ff,
-                    dtype.cuda_ty(), weight_dtype.cuda_ty()));
+                    dtype.cuda_ty(), weight_dtype.cuda_ty(), false, false));
             }
             FusedStage::MatMulEpilogue { seq, k, n, residual, dtype, weight_dtype, .. } => {
                 let ct = dtype.cuda_ty();
@@ -1488,7 +1493,7 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
             FusedStage::FusedRmsNormGateUpSwiGlu { seq, in_dim, d_ff, dtype, weight_dtype, .. } => {
                 let name = format!("{}_stage{idx}_fused_norm_swiglu", g.fn_name);
                 out.push_str(&dense::swiglu(Target::Metal, &name, *seq, *in_dim, *d_ff,
-                    dtype.msl_ty(), weight_dtype.msl_ty()));
+                    dtype.msl_ty(), weight_dtype.msl_ty(), false, false));
             }
             FusedStage::MatMulEpilogue { seq, k, n, residual, dtype, weight_dtype, .. } => {
                 let mt = dtype.msl_ty();

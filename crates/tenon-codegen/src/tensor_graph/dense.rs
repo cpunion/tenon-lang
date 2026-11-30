@@ -170,7 +170,7 @@ impl Attention<'_> {
     }
 }
 
-pub(super) fn swiglu(
+pub(crate) fn swiglu(
     target: Target,
     name: &str,
     rows: usize,
@@ -178,7 +178,12 @@ pub(super) fn swiglu(
     cols: usize,
     ty: &str,
     wt: &str,
+    gate_nk: bool,
+    up_nk: bool,
 ) -> String {
+    let offset = |nk| if nk { "col * (size_t)D + k" } else { "k * (size_t)F + col" };
+    let gate_idx = offset(gate_nk);
+    let up_idx = offset(up_nk);
     let metal = target == Target::Metal;
     let mut out = if metal {
         format!("kernel void {name}(device const {ty}* x [[buffer(0)]], device const {ty}* nw [[buffer(1)]],
@@ -245,9 +250,8 @@ pub(super) fn swiglu(
     if (col >= F) return;
     float g = 0.0f, u = 0.0f;
     for (unsigned k = 0; k < D; ++k) {{
-        {index} i = ({index})k * F + col;
-        g = {fma}(sx[k], (float)gate[i], g);
-        u = {fma}(sx[k], (float)up[i], u);
+        g = {fma}(sx[k], (float)gate[{gate_idx}], g);
+        u = {fma}(sx[k], (float)up[{up_idx}], u);
     }}
     g = (float)({ty})g; u = (float)({ty})u;
     out[({index})row * F + col] = ({ty})((g / (1.0f + {exp}(-g))) * u);

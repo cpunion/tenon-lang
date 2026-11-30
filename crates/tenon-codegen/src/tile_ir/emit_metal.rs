@@ -230,6 +230,12 @@ pub fn emit_metal_graph_and_plan(cg: &CompiledUniversalGraph) -> (String, String
 
     // Emit each TileStage -> MSL kernel(s) + Plan dispatch directive(s)
     for st in &cg.stages {
+        if let Some(g) = super::fusion::DenseGated::from_stage(st, cg) {
+            msl.push_str(&g.shader(crate::tensor_graph::dense::Target::Metal));
+            plan.push_str(&format!("DISPATCH|{}|tg={},{},1|th=128,1,1|smem={}|args={},{},{},{},{}\n",
+                g.name, g.cols.div_ceil(128), g.rows, (g.features * 4).next_multiple_of(16), g.x, g.norm, g.gate, g.up, g.output));
+            continue;
+        }
         match st {
             TileStage::Contraction {
                 stage_id,
@@ -549,7 +555,8 @@ pub fn emit_metal_graph_and_plan(cg: &CompiledUniversalGraph) -> (String, String
             TileStage::AttentionStage { name, q, k, v, seq, q_dim, kv_dim, dtype, causal, online_tiled, use_mma, out, naive_scores_scratch, fused_rope, .. } => {
                 use crate::tensor_graph::dense::{head_width, Attention, Target};
                 let head_dim = head_width(*kv_dim);
-                if *fused_rope || head_dim != 64 {
+                // The 64-wide tiled path loads K/V as eight binary16 words per uint4.
+                if *fused_rope || head_dim != 64 || *dtype != IrDType::F16 {
                     msl.push_str(&Attention { name, seq: *seq, query: *q_dim, kv: *kv_dim,
                         ty: dtype.msl_ty(), rope: *fused_rope, causal: *causal }.shader(Target::Metal, false));
                     plan.push_str(&format!("DISPATCH|{name}|tg={seq},{},1|th=32,1,1|smem=0|args={q},{k},{v},{out}\n", q_dim / head_dim));
