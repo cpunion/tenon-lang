@@ -28,7 +28,7 @@
     <header class="guide-intro syntax-intro">
       <h1>Syntax reference</h1>
       <p>Explore the forms you can write in Tenon, from everyday expressions to GPU kernels and protocol models.</p>
-      <p class="reference-note">Checked against <a href="https://github.com/cpunion/tenon-lang/tree/1605c1a1a7e8985e722f045d71d25bb47b118532">compiler 1605c1a</a>. Examples include short fragments. Each section links to its grammar or implementation. <a href="#quote">Hygienic quote</a> and the other <a href="#review">open design decisions</a> are proposals.</p>
+      <p class="reference-note">Checked against <a href="https://github.com/cpunion/tenon-lang/tree/1605c1a1a7e8985e722f045d71d25bb47b118532">compiler 1605c1a</a>. Examples include short fragments. Each section links to its grammar or implementation. <a href="#quote">Hygienic quote</a> and <a href="#review">related designs under review</a> describe future language behavior.</p>
     </header>
     <nav class="syntax-index" aria-label="Reference sections">
       <h2>In this reference</h2>
@@ -40,7 +40,7 @@
         <a href="#metaprogramming">Metaprogramming today</a>
         <a href="#systems">Systems and GPU programming</a>
         <a href="#domains">Domain-specific declarations</a>
-        <a href="#review">Open design decisions</a>
+        <a href="#review">Language design review</a>
       </div>
     </nav>
     <article class="guide-article">
@@ -302,7 +302,8 @@ subscriber Feed(id Text) { … }</code></pre>
         <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/protocols/fenced_lease.tn">Protocol and locking example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-verify/src/modelcheck.rs#L342">State explorer</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/evolution/order_v2.tn">Evolution example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/dast_mini/app.tn">Reactive example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="review">
-        <h2 id="review">Open design decisions</h2>
+        <h2 id="review">Language design review</h2>
+        <p>Agreed semantics, pending syntax choices and example programs are recorded in the <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md" hreflang="zh">language design decision record (中文)</a>.</p>
         <div class="syntax-entry" id="quote">
           <h3><a href="#quote">Proposal · hygienic quote and splice</a></h3>
           <pre><code>// Design sketch only
@@ -325,9 +326,9 @@ quote expr { let tmp = 1; unquote(x) + tmp }</code></pre>
           <p>Try a single state-machine definition as an enum plus transition function for application code and a quoted declaration for model checking. Compare reachable states, counterexamples and source locations. Apply the same test to evolution and reactive views before choosing any syntax to retire. Backend layout, solver meaning and hardware effects need explicit compiler interfaces even if a macro generates their input.</p>
         </div>
         <div class="syntax-entry" id="review-bounds">
-          <h3><a href="#review-bounds">Which generic constraints belong in interfaces?</a></h3>
+          <h3><a href="#review-bounds">How should numeric refinement bounds work?</a></h3>
 
-          <p>Decide whether NonNegative[T] requires a standard interface for ordering and zero, how literals resolve at T, and which numeric types participate. Check the bound on aliases, fields, arguments and returns. A useful negative test is NonNegative[Bool]. Decide duplicate-implementation and associated-type rules alongside this change.</p>
+          <p>The agreed design constrains <code>NonNegative[T]</code> with <code>Zero + PartialOrd</code>. The literal zero resolves at T. A Bool instantiation should report a missing Zero implementation. Compatibility for existing unparameterized uses and verifier contracts for user-defined comparisons remain open.</p>
         </div>
         <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/comptime.rs#L946">Current macro expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/ast.rs">Current AST</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L1018">Current alias representation</a></p>
       </section>

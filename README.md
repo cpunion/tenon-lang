@@ -80,6 +80,7 @@ Tenon is under active development. The examples above run from source. Check the
 
 - [Verification design](docs/03-formal-verification-engine.md) and [type system notes](docs/02-type-system-and-refinements.md)
 - [Standard library](std/) and [architecture decisions](docs/adr/)
+- [Language design review: hygienic quote, generic refinements and transition coverage](docs/adr/0004-quote-refinements-and-state-machines.md)
 - [Benchmark commands and reports](benchmarks/)
 - [Historical project overview](https://github.com/cpunion/tenon-lang/blob/62f6de461c13ed27adf5409c4a36d72b9e3a491c/README.md), including the original design notes and validation record
 
