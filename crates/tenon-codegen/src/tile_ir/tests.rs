@@ -795,3 +795,31 @@ fn tile_ir_q4_0_gemv_config_normalizes_host_and_kernel_consistently() {
     assert_eq!(zero_cfg.rows_per_tg(), 1);
     assert_eq!(zero_cfg.threads_per_tg(), 32);
 }
+
+#[test]
+fn scale_uses_the_signed_literal_and_declines_an_unrepresented_factor() {
+    let program = tenon_syntax::parse(r#"
+@gpu_graph
+pub fn negative(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
+    tg_scale(x, -0.000000001)
+}
+@gpu_graph
+pub fn unsupported_tail(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
+    let h = tg_relu(x)
+    tg_scale(h, x.cols as Float)
+}
+@gpu_graph
+pub fn unsupported_binding(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
+    let h = tg_scale(x, x.cols as Float)
+    tg_mul(x, h)
+}
+"#).unwrap();
+    let graphs = compile_universal_graphs(&program, GpuOptConfig::none());
+    assert_eq!(graphs.len(), 1);
+    assert_eq!(graphs[0].graph.fn_name, "negative");
+    assert!(matches!(&graphs[0].graph.nodes[0].op,
+        IrOp::Unary { op: ElemOp::Scale { scale_bits }, .. }
+            if *scale_bits == (-1e-9_f32).to_bits()));
+    let (msl, _) = emit_metal::emit_metal_graph_and_plan(&graphs[0]);
+    assert!(msl.contains(&format!("as_type<float>(0x{:08x}u)", (-1e-9_f32).to_bits())));
+}

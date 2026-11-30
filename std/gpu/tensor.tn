@@ -376,7 +376,7 @@ pub pure fn tensor2d_add_relu(a Tensor2D, b Tensor2D) Tensor2D
 // Host CPU execution status:
 //   - `tg_matmul`: IMPLEMENTED on CPU host for `Float32`, `Float`/`Float64`, `Float16`, `BFloat16`
 //     (FP64 accumulation rounded back to `DType`). Non-float/quantized DTypes fail explicitly.
-//   - `tg_add` and `tg_relu` implement dense floating-point addition and ReLU.
+//   - `tg_add`, `tg_sub`, `tg_mul`, `tg_scale`, and `tg_relu` support dense floating-point tensors.
 //   - The remaining `tg_*` primitives currently have no equivalent CPU host reference and
 //     fail explicitly via `tg_host_unsupported(...)` if invoked on the CPU host rather than
 //     returning placeholder tensors. Static `@gpu_graph` verification and GPU shader export
@@ -493,13 +493,25 @@ pub pure fn tg_add[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     Tensor2D { rows = a.rows, cols = a.cols, data = data }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
+/// Dense floating-point CPU reference for elementwise multiplication.
 pub pure fn tg_mul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
     ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
-    let _ = tg_host_unsupported("tg_mul")
-    Tensor2D { rows = a.rows, cols = a.cols, data = a.data }
+    let count = a.rows * a.cols
+    var data List[DType] = list_filled(count, a.data[0])
+    comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        if len(b.data) != count {
+            let _ = tg_host_unsupported("tg_mul: invalid input length")
+            return a
+        }
+        var i = 0
+        while i < count invariant len(data) == count {
+            data[i] = ((a.data[i] as Float) * (b.data[i] as Float)) as DType
+            i += 1
+        }
+    } else { let _ = tg_host_unsupported("tg_mul") }
+    Tensor2D { rows = a.rows, cols = a.cols, data = data }
 }
 
 /// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
@@ -538,23 +550,52 @@ pub pure fn tg_gelu[DType](x Tensor2D[DType]) Tensor2D[DType]
     Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
+/// Dense floating-point CPU reference for elementwise subtraction.
 pub pure fn tg_sub[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DType]
     requires a.rows == b.rows && a.cols == b.cols && len(a.data) == a.rows * a.cols
     ensures result.rows == a.rows && result.cols == a.cols && len(result.data) == a.rows * a.cols
 {
-    let _ = tg_host_unsupported("tg_sub")
-    Tensor2D { rows = a.rows, cols = a.cols, data = a.data }
+    let count = a.rows * a.cols
+    var data List[DType] = list_filled(count, a.data[0])
+    comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        if len(b.data) != count {
+            let _ = tg_host_unsupported("tg_sub: invalid input length")
+            return a
+        }
+        var i = 0
+        while i < count invariant len(data) == count {
+            data[i] = ((a.data[i] as Float) - (b.data[i] as Float)) as DType
+            i += 1
+        }
+    } else { let _ = tg_host_unsupported("tg_sub") }
+    Tensor2D { rows = a.rows, cols = a.cols, data = data }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
+/// Dense floating-point CPU reference for elementwise scaling. Float64 tensors retain the full scalar precision.
+/// For narrower tensors, the factor uses the Float32 representation carried by Tile-IR.
 pub pure fn tg_scale[DType](x Tensor2D[DType], factor Float) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
-    let _ = factor
-    let _ = tg_host_unsupported("tg_scale")
-    Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
+    let count = x.rows * x.cols
+    var data List[DType] = list_filled(count, x.data[0])
+    comptime if (type_name[DType]() == "Float" || type_name[DType]() == "Float64") {
+        var i = 0
+        while i < count invariant len(data) == count {
+            data[i] = ((x.data[i] as Float) * factor) as DType
+            i += 1
+        }
+    } else {
+        comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+            let scale = factor as Float32
+            var i = 0
+            while i < count invariant len(data) == count {
+                data[i] = ((x.data[i] as Float32) * scale) as DType
+                i += 1
+            }
+        } else { let _ = tg_host_unsupported("tg_scale") }
+    }
+    Tensor2D { rows = x.rows, cols = x.cols, data = data }
 }
 
 /// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
