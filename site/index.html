@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Tenon is an open-source systems programming language with refinement types, function contracts, and compile-time verification.">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Tenon — A systems language with checkable contracts</title>
+  <link rel="icon" href="./mark.png" type="image/png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="container topbar" aria-label="Main navigation">
+      <a class="brand" href="./" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="nav-links">
+        <a href="#language">Language</a>
+        <a href="./guide/">Get started</a>
+        <a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="container hero-inner">
+        <div class="hero-copy">
+          <p class="eyebrow">A systems programming language</p>
+          <h1>Write constraints.<br>Check them<br><em>before runtime.</em></h1>
+          <p class="hero-summary">Tenon brings refinement types and function contracts into systems programming. Describe what makes a value valid, then verify, run, and compile the same source.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="./guide/">Get started</a>
+            <a class="button button-secondary" href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/percent.tn">View example</a>
+          </div>
+          <p class="hero-meta">MIT licensed <span aria-hidden="true"></span> Built from source</p>
+        </div>
+
+        <div class="demo" data-demo>
+          <div class="demo-header">
+            <span class="file-name"><span class="file-mark" aria-hidden="true"></span>percent.tn</span>
+            <button class="copy-button" type="button" data-copy="percent-source" hidden>Copy code</button>
+          </div>
+          <div class="demo-source" id="percent-panel" role="region" aria-label="Tenon percentage example">
+            <pre><code id="percent-source"><span class="kw">type</span> <span class="ty">Percent</span> = <span class="ty">Int</span> <span class="kw">where</span> <span class="num">0</span> &lt;= <span class="kw">self</span> &amp;&amp; <span class="kw">self</span> &lt;= <span class="num">100</span>
+
+<span class="kw">pure fn</span> <span class="fn">remaining</span>(used <span class="ty">Percent</span>) <span class="ty">Percent</span> {
+    <span class="num">100</span> - used
+}
+
+<span class="kw">pub fn</span> <span class="fn">main</span>() <span class="ty">Int</span> {
+    <span class="kw">let</span> _ = print_int(remaining(<span class="num" data-demo-value>42</span>))
+    <span class="num">0</span>
+}</code></pre>
+          </div>
+          <div class="demo-result">
+            <div class="demo-result-bar">
+              <code><span class="prompt" aria-hidden="true">$</span> tenon check percent.tn</code>
+              <div class="switcher" role="group" aria-label="Example input" hidden data-demo-switch>
+                <button type="button" aria-pressed="true" data-input="42">Valid</button>
+                <button type="button" aria-pressed="false" data-input="120">Out of range</button>
+              </div>
+            </div>
+            <div class="result-output" aria-live="polite">
+              <p data-demo-pass><strong>PASS</strong> <span>2 checks proved. Run it to print <code>58</code>.</span></p>
+              <p data-demo-fail hidden><strong>E0410</strong> <span>Argument <code>used</code> violates <code>Percent</code>. <code>120 &lt;= 100</code> is false.</span></p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section language-section" id="language">
+      <div class="container">
+        <div class="section-intro">
+          <h2>From a type to a tested program</h2>
+          <p>Start with a property you want to hold. Tenon checks it at the places where your code depends on it.</p>
+        </div>
+        <div class="language-grid">
+          <article>
+            <code class="language-token">where</code>
+            <h3>Describe valid values</h3>
+            <p>Refine a base type with a predicate. Use the resulting type in parameters, return values, and record fields.</p>
+          </article>
+          <article>
+            <code class="language-token">requires · ensures</code>
+            <h3>State a function contract</h3>
+            <p>Write down what a caller must provide and what the function returns. The checker reports obligations it cannot prove.</p>
+          </article>
+          <article>
+            <code class="language-token">check · run · build</code>
+            <h3>Choose how to execute</h3>
+            <p>Check a file on its own, run it with the Cranelift JIT, or compile a native executable with LLVM.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section examples-section" id="examples">
+      <div class="container examples-layout">
+        <div class="section-intro">
+          <h2>Read the source</h2>
+          <p>These examples are small enough to follow and complete enough to run from the repository.</p>
+        </div>
+        <div class="example-links">
+          <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/date_and_odd.tn">
+            <span><strong>Validate a calendar date</strong><span>Use a record invariant to relate the day, month, and year.</span></span>
+            <span class="link-kind">.tn source</span>
+          </a>
+          <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/gpu/linear_relu.tn">
+            <span><strong>Verify a tensor graph</strong><span>Check matrix dimensions and run a dense layer with ReLU.</span></span>
+            <span class="link-kind">.tn source</span>
+          </a>
+          <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/protocols/fenced_lease.tn">
+            <span><strong>Model a fenced lease</strong><span>Check an invariant across a protocol's state transitions.</span></span>
+            <span class="link-kind">.tn source</span>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <section class="section start-section">
+      <div class="container start-inner">
+        <div>
+          <h2>Verify your first file</h2>
+          <p>Build Tenon on Linux or macOS, run the example, and see how the checker responds to an invalid value.</p>
+        </div>
+        <a class="button button-primary" href="./guide/">Open the guide</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <span>Open source under the MIT License.</span>
+      <a href="https://github.com/cpunion/tenon-lang">GitHub repository</a>
+    </div>
+  </footer>
+</body>
+</html>

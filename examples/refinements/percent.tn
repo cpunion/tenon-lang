@@ -1,0 +1,15 @@
+type Percent = Int where 0 <= self && self <= 100
+
+pure fn remaining(used Percent) Percent {
+    100 - used
+}
+
+pub fn main() Int {
+    let _ = print_int(remaining(42))
+    0
+}
+
+test fn remaining_at_the_boundaries() {
+    assert remaining(0) == 100
+    assert remaining(100) == 0
+}

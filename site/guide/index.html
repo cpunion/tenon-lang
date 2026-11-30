@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Build Tenon from source and verify, run, and test your first program.">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Get started — Tenon</title>
+  <link rel="icon" href="../mark.png" type="image/png">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="container topbar" aria-label="Main navigation">
+      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="nav-links">
+        <a href="../#language">Language</a>
+        <a href="./" aria-current="page">Get started</a>
+        <a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main" class="container guide-layout">
+    <aside class="guide-aside">
+      <nav aria-label="On this page">
+        <h2>On this page</h2>
+        <a href="#prerequisites">Install prerequisites</a>
+        <a href="#build">Build Tenon</a>
+        <a href="#verify">Check and run</a>
+        <a href="#diagnostic">Read a diagnostic</a>
+        <a href="#native">Build a native executable</a>
+        <a href="#next">Keep exploring</a>
+      </nav>
+    </aside>
+
+    <article class="guide-article">
+      <div class="guide-intro">
+        <h1>Get started</h1>
+        <p>Build the Tenon compiler and run a program whose type describes a range of valid values.</p>
+      </div>
+
+      <section id="prerequisites" class="guide-section">
+        <h2>Install prerequisites</h2>
+        <p>Install <a href="https://rustup.rs/">stable Rust with rustup</a>. The main CI builds run on Linux x86-64 and macOS on Apple Silicon. Use the commands for your system, then check that <code>z3</code> and <code>clang</code> are on your <code>PATH</code>.</p>
+        <div class="platform-grid">
+          <div class="command-card">
+            <div class="command-header"><span>Ubuntu</span><button type="button" class="copy-button" data-copy="install-ubuntu" hidden>Copy</button></div>
+          <pre><code id="install-ubuntu">sudo apt-get update
+sudo apt-get install -y z3 clang llvm \
+  libsqlite3-dev libssl-dev \
+  libcurl4-openssl-dev</code></pre>
+          </div>
+          <div class="command-card">
+            <div class="command-header"><span>macOS with Homebrew</span><button type="button" class="copy-button" data-copy="install-macos" hidden>Copy</button></div>
+          <pre><code id="install-macos">brew install z3 llvm
+llvm_bin="$(brew --prefix llvm)/bin"
+export PATH="$llvm_bin:$PATH"</code></pre>
+          </div>
+        </div>
+      </section>
+
+      <section id="build" class="guide-section">
+        <h2>Build Tenon</h2>
+        <div class="command-card">
+          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="build-cli" hidden>Copy</button></div>
+          <pre><code id="build-cli">git clone https://github.com/cpunion/tenon-lang.git
+cd tenon-lang
+cargo build --release --bin tenon</code></pre>
+        </div>
+        <p>Run the remaining commands from the repository root.</p>
+      </section>
+
+      <section id="verify" class="guide-section">
+        <h2>Check and run a program</h2>
+        <p>Open <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/percent.tn"><code>examples/refinements/percent.tn</code></a>. Its <code>Percent</code> type constrains an integer to the range from 0 through 100. Tenon checks that <code>42</code> can enter <code>remaining</code> and that the subtraction always returns a value within the same range.</p>
+        <div class="command-card">
+          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="check-run" hidden>Copy</button></div>
+          <pre><code id="check-run">./target/release/tenon check examples/refinements/percent.tn
+./target/release/tenon run examples/refinements/percent.tn
+./target/release/tenon test examples/refinements/percent.tn</code></pre>
+        </div>
+        <p><code>check</code> proves two obligations. <code>run</code> executes the program and prints <code>58</code>. <code>test</code> runs the boundary test in the same file.</p>
+      </section>
+
+      <section id="diagnostic" class="guide-section">
+        <h2>Read a diagnostic</h2>
+        <p>Make a copy of the example with <code>remaining(120)</code> as the call. The command below keeps the original file intact.</p>
+        <div class="command-card">
+          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="check-invalid" hidden>Copy</button></div>
+          <pre><code id="check-invalid">work=$(mktemp -d)
+sed 's/remaining(42)/remaining(120)/' examples/refinements/percent.tn &gt; "$work/percent.tn"
+./target/release/tenon check "$work/percent.tn"</code></pre>
+        </div>
+        <div class="diagnostic-note">
+          <code>E0410</code>
+          <p>The argument <code>used</code> violates <code>Percent</code>. The diagnostic points at the call and explains that <code>120 &lt;= 100</code> is false.</p>
+        </div>
+      </section>
+
+      <section id="native" class="guide-section">
+        <h2>Build a native executable</h2>
+        <p><code>build</code> runs verification before compiling with LLVM. The executable prints the same result.</p>
+        <div class="command-card">
+          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="build-native" hidden>Copy</button></div>
+          <pre><code id="build-native">work=$(mktemp -d)
+./target/release/tenon build examples/refinements/percent.tn -o "$work/percent"
+"$work/percent"</code></pre>
+        </div>
+      </section>
+
+      <section id="next" class="guide-section">
+        <h2>Keep exploring</h2>
+        <ul class="guide-links">
+          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/date_and_odd.tn">Write function contracts and record invariants</a></li>
+          <li><a href="https://github.com/cpunion/tenon-lang/tree/main/examples/modules_demo">Organize code into packages and tests</a></li>
+          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/gpu-bounded-execution.md">Read the GPU execution guide</a></li>
+          <li><a href="https://github.com/cpunion/tenon-lang/tree/main/editors/vscode">Set up the VS Code extension</a></li>
+        </ul>
+        <p>Tenon is under active development. Use <code>./target/release/tenon --help</code> to see the commands supported by your build.</p>
+      </section>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <span>Open source under the MIT License.</span>
+      <a href="https://github.com/cpunion/tenon-lang">GitHub repository</a>
+    </div>
+  </footer>
+</body>
+</html>
