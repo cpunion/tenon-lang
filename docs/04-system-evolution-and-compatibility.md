@@ -79,6 +79,8 @@
 
 ## 4. 一等双向演化透镜（Verified Bidirectional Evolution Lenses）
 
+下例使用继续兼容的 `evolution` 块。已确认的新入口设计允许用普通纯函数实现迁移，显式登记版本与承诺。当前验证范围和订单回滚反例见 [ADR-0002](adr/0002-interfaces-comptime-and-stdlib.md#migration-functions)。
+
 ```tenon
 evolution Order: v1 <-> v2
     policy {
