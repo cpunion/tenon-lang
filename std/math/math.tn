@@ -2,6 +2,7 @@
 // Verified Integer, Bitwise, Floating-Point & Basic Statistics Utilities (100% pure Tenon).
 
 import "std/core/types.tn"
+import "std/math/sqrt.tn"
 
 pub const PI Float = 3.141592653589793
 pub const TAU Float = 6.283185307179586
@@ -193,30 +194,11 @@ pub pure fn rad_to_deg(rad Float) Float {
     rad * (180.0 / PI)
 }
 
-/// Pure-Tenon IEEE-754 Newton-Raphson square root (`x <= 0.0` returns `0.0`).
+/// Pure-Tenon Newton-Raphson square root. Nonpositive or nonfinite inputs give zero.
 @no_heap_alloc
 pub pure fn sqrt_float(x Float) Float {
-    if x <= 0.0 || !is_finite(x) {
-        return 0.0
-    }
-    // Scale into [0.25, 4.0) for rapid quadratic convergence across full IEEE-754 exponent range
-    var scaled = x
-    var shift = 1.0
-    while scaled >= 4.0 {
-        scaled = scaled * 0.25
-        shift = shift * 2.0
-    }
-    while scaled < 0.25 {
-        scaled = scaled * 4.0
-        shift = shift * 0.5
-    }
-    var g = 0.5 * (scaled + 1.0)
-    var i = 0
-    while i < 8 {
-        g = 0.5 * (g + scaled / g)
-        i += 1
-    }
-    g * shift
+    if !is_finite(x) { return 0.0 }
+    sqrt_nonnegative_float(x)
 }
 
 @no_heap_alloc

@@ -104,7 +104,7 @@ jobs:
         env:
           TENON_PRINT_STATS: "1"
         run: |
-          for fixture in linear_precision host_elementwise; do
+          for fixture in linear_precision host_elementwise host_rmsnorm; do
             source_file="tests/gpu/$fixture.tn"
             ./target/release/tenon run "$source_file" | tee "$RUNNER_TEMP/$fixture-jit.log"
             ./target/release/tenon build "$source_file" --opt O2 -o "$RUNNER_TEMP/$fixture"
