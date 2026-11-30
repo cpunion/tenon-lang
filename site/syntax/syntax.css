@@ -1,0 +1,37 @@
+.syntax-layout {
+  display: grid;
+  grid-template-columns: minmax(10rem, 13rem) minmax(0, 49rem);
+  gap: clamp(2rem, 6vw, 6rem);
+  row-gap: 0;
+  padding-block: clamp(2.5rem, 6vw, 5rem);
+}
+.syntax-intro, .syntax-layout article { grid-column: 2; }
+.syntax-intro .reference-note { font-size: 1rem; max-width: 68ch; }
+.syntax-index { grid-column: 1; grid-row: 1 / span 2; align-self: start; position: sticky; top: 1.4rem; }
+.syntax-index h2 { font-size: 1rem; margin: .3rem 0 .75rem; }
+.syntax-index div { display: grid; gap: .55rem; }
+.syntax-index a { color: var(--muted); font-size: .94rem; text-decoration: none; }
+.syntax-index a:hover, .syntax-entry h3 a:hover { color: var(--accent-dark); text-decoration: underline; }
+.reference-note { margin-top: 1.4rem; color: var(--muted); max-width: 68ch; }
+.reference-note a { color: var(--accent-dark); }
+.syntax-entry { margin-block: 1.65rem; }
+.syntax-entry h3 { font-size: 1.12rem; }
+.syntax-entry h3 a { color: var(--ink); text-decoration: none; }
+.syntax-entry:target h3 a, .syntax-layout h2:target { text-decoration: underline; text-decoration-color: var(--accent); }
+.syntax-entry pre {
+  margin-top: .65rem;
+  padding: .75rem 1rem;
+  border-left: 2px solid var(--line);
+  background: var(--white);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: .9rem;
+}
+.guide-section .reference-sources { font-size: .88rem; line-height: 1.9; }
+@media (max-width: 54rem) {
+  .syntax-layout { display: flex; flex-direction: column; gap: 0; }
+  .syntax-index { display: contents; }
+  .syntax-index h2 { margin-top: 1.75rem; }
+  .syntax-index div { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+  .syntax-index a { text-decoration: underline; }
+}

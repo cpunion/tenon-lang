@@ -304,6 +304,7 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 }
 
 @media (max-width: 22rem) {
+  .topbar { flex-wrap: wrap; gap: .35rem 1rem; padding-block: .55rem; }
   .container { width: calc(100% - 1.65rem); }
   .nav-links { gap: .45rem; }
   .nav-repo { border-color: transparent; padding-inline: 0; }
