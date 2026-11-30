@@ -92,6 +92,8 @@ jobs:
             ./target/release/tenon build tests/gpu/bounded_copy.tn -o "$RUNNER_TEMP/bounded" --emit-msl "$RUNNER_TEMP/bounded.metal"
             clang -O2 -fobjc-arc tests/gpu/managed_metal.m std/gpu/metal/metal_shim.m -framework Metal -framework Foundation -o "$RUNNER_TEMP/managed"
             "$RUNNER_TEMP/managed" "$RUNNER_TEMP/bounded.metal" || test "$?" -eq 77
+            ./target/release/tenon build tests/gpu/metal_qkv.tn -o "$RUNNER_TEMP/qkv" --emit-msl "$RUNNER_TEMP/qkv.metal"
+            swift tests/gpu/metal_qkv.swift "$RUNNER_TEMP/qkv.metal" || test "$?" -eq 77
           fi
 
       - name: Execute one- and two-layer graphs through Cranelift and LLVM
