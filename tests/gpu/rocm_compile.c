@@ -1,4 +1,5 @@
 // Compile Tenon's embedded kernel suite for one AMD architecture without a GPU.
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <amd_comgr/amd_comgr.h>
@@ -14,13 +15,31 @@ int main(int argc, char **argv) {
     }
     char isa[192];
     int isa_length = snprintf(isa, sizeof isa, "amdgcn-amd-amdhsa--%s", argv[1]);
+    // HIPRTC ships with Comgr. Load its target metadata API without adding a
+    // link requirement to callers that already build this test with -lhiprtc.
+    void *comgr = dlopen("libamd_comgr.so", RTLD_NOW | RTLD_LOCAL);
+    if (!comgr) {
+        fprintf(stderr, "Cannot load AMD Comgr: %s\n", dlerror());
+        return 1;
+    }
+    amd_comgr_status_t (*get_metadata)(const char *, amd_comgr_metadata_node_t *) =
+        dlsym(comgr, "amd_comgr_get_isa_metadata");
+    amd_comgr_status_t (*destroy_metadata)(amd_comgr_metadata_node_t) =
+        dlsym(comgr, "amd_comgr_destroy_metadata");
+    if (!get_metadata || !destroy_metadata) {
+        fputs("AMD Comgr target metadata API is unavailable\n", stderr);
+        dlclose(comgr);
+        return 1;
+    }
     amd_comgr_metadata_node_t metadata;
     if (isa_length < 0 || (size_t)isa_length >= sizeof isa ||
-        amd_comgr_get_isa_metadata(isa, &metadata) != AMD_COMGR_STATUS_SUCCESS) {
+        get_metadata(isa, &metadata) != AMD_COMGR_STATUS_SUCCESS) {
         fprintf(stderr, "Unsupported AMD GPU target: %s\n", argv[1]);
+        dlclose(comgr);
         return 2;
     }
-    amd_comgr_destroy_metadata(metadata);
+    destroy_metadata(metadata);
+    dlclose(comgr);
 
     char target[128];
     int length = snprintf(target, sizeof target, "--offload-arch=%s", argv[1]);
