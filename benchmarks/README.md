@@ -23,6 +23,7 @@ python3 benchmarks/run.py --only 04_hashmap 05_json
 构建编译器并先运行测试，再预热该 checkout 的验证缓存。
 
 ```bash
+cargo generate-lockfile
 cargo test --locked --workspace
 cargo build --locked --release --bin tenon
 sh benchmarks/codspeed/check.sh cold
