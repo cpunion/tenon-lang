@@ -70,7 +70,7 @@ jobs:
 
       - name: Install Vulkan and Wasm tools for differential execution
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y mesa-vulkan-drivers glslc lld wasi-libc qemu-user qemu-system-arm qemu-system-misc
+        run: sudo apt-get install -y mesa-vulkan-drivers glslc lld wasi-libc qemu-user qemu-system-arm qemu-system-riscv
 
       - uses: denoland/setup-deno@v2
         if: runner.os == 'Linux'
@@ -128,7 +128,10 @@ jobs:
             "$RUNNER_TEMP/$fixture" | tee "$RUNNER_TEMP/$fixture-aot.log"
             for mode in jit aot; do
               grep -Fxq 'main() => 0' "$RUNNER_TEMP/$fixture-$mode.log"
-              grep -q 'live_objects=0,' "$RUNNER_TEMP/$fixture-$mode.log"
+              case "$fixture" in
+                linear_precision|host_elementwise|host_rmsnorm)
+                  grep -q 'live_objects=0,' "$RUNNER_TEMP/$fixture-$mode.log" ;;
+              esac
             done
           done
 

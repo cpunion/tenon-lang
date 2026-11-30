@@ -30,8 +30,13 @@ run_wasm "$tmp/sqrt.wasm"
 "$tenon" build tests/gpu/pointwise_sub.tn -o "$tmp/host" \
     --emit-spirv-glsl "$tmp/pointwise.comp" --emit-stablehlo "$tmp/pointwise.mlir"
 glslc -fshader-stage=compute -mfmt=c "$tmp/pointwise.comp" -o "$tmp/pointwise.spv.inc"
-cc -O2 -I"$tmp" tests/gpu/pointwise_vulkan.c -lm -ldl -o "$tmp/vulkan"
-"$tmp/vulkan"
+cc -g -O2 -I"$tmp" tests/gpu/pointwise_vulkan.c -lm -ldl -o "$tmp/vulkan"
+if ! "$tmp/vulkan"; then
+    if command -v gdb >/dev/null; then
+        gdb --batch -ex run -ex bt --args "$tmp/vulkan" >&2 || true
+    fi
+    exit 1
+fi
 iree-compile "$tmp/pointwise.mlir" --iree-hal-target-backends=llvm-cpu \
     --iree-llvmcpu-target-cpu=host -o "$tmp/pointwise.vmfb"
 iree-run-module --module="$tmp/pointwise.vmfb" --device=local-task --function=difference \

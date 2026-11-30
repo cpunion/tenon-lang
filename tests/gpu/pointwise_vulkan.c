@@ -10,6 +10,7 @@ int main(void) {
         fprintf(stderr, "Vulkan compute is unavailable\n");
         return 1;
     }
+    fprintf(stderr, "%s initialized with %d pipelines\n", g_vk.device_name, g_vk.pipelines_ready);
     TnVkPipe pipe = {0};
     if (!tn_vk_build_pipe(&pipe, shader, sizeof(shader), 3, 0)) return 1;
     enum { count = 8, capacity = 256 };
