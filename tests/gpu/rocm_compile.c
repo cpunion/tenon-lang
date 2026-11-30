@@ -1,6 +1,7 @@
 // Compile Tenon's embedded kernel suite for one AMD architecture without a GPU.
 #include <stdio.h>
 #include <stdlib.h>
+#include <amd_comgr/amd_comgr.h>
 #define __HIP_PLATFORM_AMD__ 1
 #include <hip/hiprtc.h>
 
@@ -11,6 +12,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s gfx-architecture\n", argv[0]);
         return 2;
     }
+    char isa[192];
+    int isa_length = snprintf(isa, sizeof isa, "amdgcn-amd-amdhsa--%s", argv[1]);
+    amd_comgr_metadata_node_t metadata;
+    if (isa_length < 0 || (size_t)isa_length >= sizeof isa ||
+        amd_comgr_get_isa_metadata(isa, &metadata) != AMD_COMGR_STATUS_SUCCESS) {
+        fprintf(stderr, "Unsupported AMD GPU target: %s\n", argv[1]);
+        return 2;
+    }
+    amd_comgr_destroy_metadata(metadata);
+
     char target[128];
     int length = snprintf(target, sizeof target, "--offload-arch=%s", argv[1]);
     if (length < 0 || (size_t)length >= sizeof target) return 2;
