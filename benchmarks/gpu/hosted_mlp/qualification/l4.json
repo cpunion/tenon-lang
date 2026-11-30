@@ -1,0 +1,52 @@
+{
+  "revision": "95b454fd0a466bb28503ca46e2a0b9c35020912b",
+  "gpu": "NVIDIA L4, 615.71.09, 8.9",
+  "archive_sha256": "0134c238f2794b9710f725ec227c6007b11beb3452bbfc338689c214409c4f46",
+  "utc": "2026-11-30T03:08:20.820358+00:00",
+  "rebuilt_on_device": false,
+  "tests": {
+    "linear_relu_jit": {
+      "backend": "cuda",
+      "source_sha256": "75485dc20478465367a9accfacc6b3a42a350259f38a2db7da83fe74f4f8e57e",
+      "output": "Verified (270 proofs) & JIT-compiled 49 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\n2\nmain() => 0\nPerceus/Async stats: allocs=54, unique_reuse_hits=48, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "linear_relu_aot": {
+      "backend": "cuda",
+      "source_sha256": "75485dc20478465367a9accfacc6b3a42a350259f38a2db7da83fe74f4f8e57e",
+      "output": "2\nmain() => 0\nPerceus/Async stats: allocs=43, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "two_layer_mlp_jit": {
+      "backend": "cuda",
+      "source_sha256": "7c74d2ffa4882a84cec519fc6e5029ffdda84b82f2fa86b1521227ec56f00ed9",
+      "output": "Verified (285 proofs) & JIT-compiled 49 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\n2\nmain() => 0\nPerceus/Async stats: allocs=62, unique_reuse_hits=78, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "two_layer_mlp_aot": {
+      "backend": "cuda",
+      "source_sha256": "7c74d2ffa4882a84cec519fc6e5029ffdda84b82f2fa86b1521227ec56f00ed9",
+      "output": "2\nmain() => 0\nPerceus/Async stats: allocs=51, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "eight_shapes_jit": {
+      "backend": "cuda",
+      "source_sha256": "a51f1c0d7cf0a6d9949a6a24e985fb67fa406cfe0c2587aff62de3ec6d92a2af",
+      "output": "Verified (438 proofs) & JIT-compiled 57 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\nmain() => 0\nPerceus/Async stats: allocs=248, unique_reuse_hits=710, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "eight_shapes_aot": {
+      "backend": "cuda",
+      "source_sha256": "a51f1c0d7cf0a6d9949a6a24e985fb67fa406cfe0c2587aff62de3ec6d92a2af",
+      "output": "main() => 0\nPerceus/Async stats: allocs=208, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "precision_jit": {
+      "backend": "cuda",
+      "source_sha256": "97f2b50519c8acf1a3e0b956a0dffbde24cc29485705ee2ae8dc0ee57746d883",
+      "output": "Verified (302 proofs) & JIT-compiled 49 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\nmain() => 0\nPerceus/Async stats: allocs=66, unique_reuse_hits=222, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "precision_aot": {
+      "backend": "cuda",
+      "source_sha256": "97f2b50519c8acf1a3e0b956a0dffbde24cc29485705ee2ae8dc0ee57746d883",
+      "output": "main() => 0\nPerceus/Async stats: allocs=57, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    }
+  },
+  "benchmark_binary_sha256": "571215e9acefba57375e9d18ca660d3874503d7fcd8644a20a7a30f845297360",
+  "benchmark_runner_sha256": "a22440551fb524cbc8f475ec05574648c7af8deacb34c5f32907d9354136259d",
+  "benchmark_cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz"
+}
