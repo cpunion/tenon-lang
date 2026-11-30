@@ -68,11 +68,28 @@ The same benchmark ran on a Google Colab Tesla T4 (compute capability 7.5, NVIDI
 
 For both depths, 64 was the first sampled width with faster warm CUDA execution on this VM. CPU won the cold comparison at every sampled width (4, 16, 32, 64, 128 and 256). These measurements apply to the recorded VM and workload. [All T4 samples](../benchmarks/gpu/hosted_mlp/results_colab_t4.json)
 
+## NVIDIA RTX PRO 6000 Blackwell Server Edition timing
+
+On a second Colab VM, the same Tenon revision ran with an AMD EPYC 9B45 host and an RTX PRO 6000 Blackwell Server Edition (compute capability 12.0, driver 580.82.07). The VM ran the prebuilt Linux AOT benchmark binary. The runner used the same sizes, process rotation, timing boundaries and output checks as the T4 run.
+
+| Layers | Square size | Cold CPU / CUDA (ms) | Warm CPU / CUDA (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 64 | 0.089 / 118.866 | 0.083 / 0.114 |
+| 1 | 128 | 0.844 / 120.171 | 0.817 / 0.160 |
+| 1 | 256 | 13.815 / 123.036 | 13.717 / 0.304 |
+| 2 | 64 | 0.178 / 119.996 | 0.166 / 0.135 |
+| 2 | 128 | 1.711 / 120.393 | 1.667 / 0.197 |
+| 2 | 256 | 27.914 / 120.821 | 27.412 / 0.369 |
+
+The first sampled width with faster warm CUDA execution was 128 for one layer and 64 for two. CPU won the cold comparison at all six widths. The CPU and GPU measurements both change with the VM, so these thresholds describe each host and workload together. [All Blackwell samples](../benchmarks/gpu/hosted_mlp/results_colab_blackwell.json)
+
+Colab twice substituted a T4 for the requested L4. Ada (SM 8.9) has a PTX assembly check and still awaits a physical execution result.
+
 ## Differential checks
 
 `python3 tests/gpu/differential.py --webgpu --require-metal` runs ten seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/tenon-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
 
-Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. Both programs passed on physical M4 Max and Tesla T4. On T4, the standard suite rebuilt the AOT examples on the VM with Clang 20.1.2. Eight additional seeded shapes checked both bias layouts against independent expected values, and a precision fixture exercised FP32 cancellation and subnormal inputs. Both JIT and AOT passed those fixtures with CUDA selected and zero live Tenon objects. The receipt includes the raw outputs and fixture digests. [T4 qualification receipt](../benchmarks/gpu/hosted_mlp/qualification/tesla_t4.json)
+Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. Both programs passed on physical M4 Max, Tesla T4 and RTX PRO 6000 Blackwell Server Edition. On T4, the standard suite rebuilt the AOT examples on the VM with Clang 20.1.2. Eight additional seeded shapes checked both bias layouts against independent expected values, and a precision fixture exercised FP32 cancellation and subnormal inputs. Both JIT and AOT passed those fixtures with CUDA selected and zero live Tenon objects. Blackwell ran the same fixtures through the JIT and executed the prebuilt Linux AOT binaries. Its eight executions also reported zero live objects. The receipts include raw outputs and fixture digests. [T4 receipt](../benchmarks/gpu/hosted_mlp/qualification/tesla_t4.json) · [Blackwell receipt](../benchmarks/gpu/hosted_mlp/qualification/blackwell.json)
 
 To reproduce the additional cases from the repository root on a CUDA host, use a release CLI on `PATH` and compare both JIT and AOT outputs with the receipt:
 
