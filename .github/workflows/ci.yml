@@ -100,12 +100,20 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then expected=cpu; else expected=auto; fi
           python3 tests/gpu/check_mlp.py --expect "$expected"
 
-      - name: Compare rectangular Float32 graph with CPU under cancellation
+      - name: Check tensor reference results in JIT and LLVM AOT
+        env:
+          TENON_PRINT_STATS: "1"
         run: |
-          ./target/release/tenon run tests/gpu/linear_precision.tn | tee "$RUNNER_TEMP/precision-jit"
-          grep -q 'main() => 0' "$RUNNER_TEMP/precision-jit"
-          ./target/release/tenon build tests/gpu/linear_precision.tn --opt O2 -o "$RUNNER_TEMP/precision"
-          TENON_PRINT_STATS=1 "$RUNNER_TEMP/precision"
+          for fixture in linear_precision host_elementwise; do
+            source_file="tests/gpu/$fixture.tn"
+            ./target/release/tenon run "$source_file" | tee "$RUNNER_TEMP/$fixture-jit.log"
+            ./target/release/tenon build "$source_file" --opt O2 -o "$RUNNER_TEMP/$fixture"
+            "$RUNNER_TEMP/$fixture" | tee "$RUNNER_TEMP/$fixture-aot.log"
+            for mode in jit aot; do
+              grep -Fxq 'main() => 0' "$RUNNER_TEMP/$fixture-$mode.log"
+              grep -q 'live_objects=0,' "$RUNNER_TEMP/$fixture-$mode.log"
+            done
+          done
 
       - name: Check unique and shared snapshot clone counts
         run: python3 benchmarks/snapshots/run.py --rounds 1

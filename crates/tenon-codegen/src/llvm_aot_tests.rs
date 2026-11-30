@@ -3314,6 +3314,63 @@ pub fn main() Int {
 }
 "#,
         ),
+        (
+            "tg_mul",
+            r#"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a = tensor2d_of(1, 1, [2 as Q4_0])
+    let y = tg_mul(a, a)
+    y.rows
+}
+"#,
+        ),
+        (
+            "tg_sub",
+            r#"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a = tensor2d_of(1, 1, [2 as Q4_0])
+    let y = tg_sub(a, a)
+    y.rows
+}
+"#,
+        ),
+        (
+            "tg_scale",
+            r#"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a = tensor2d_of(1, 1, [2 as Q4_0])
+    let y = tg_scale(a, 2.0)
+    y.rows
+}
+"#,
+        ),
+        (
+            "tg_mul",
+            r#"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
+    let b Tensor2D[Float32] = Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32] }
+    let y = tg_mul(a, b)
+    y.rows
+}
+"#,
+        ),
+        (
+            "tg_sub",
+            r#"
+import "std/gpu/tensor.tn"
+pub fn main() Int {
+    let a = tensor2d_from_data(1, 2, [1.0 as Float32, 2.0 as Float32])
+    let b Tensor2D[Float32] = Tensor2D { rows = 1, cols = 2, data = [1.0 as Float32, 2.0 as Float32, 3.0 as Float32] }
+    let y = tg_sub(a, b)
+    y.rows
+}
+"#,
+        ),
     ];
 
     for (op_name, src) in fail_cases {

@@ -1170,10 +1170,11 @@ fn call_arg_int(args: &[CallArg], idx: usize) -> Option<usize> {
     }
 }
 
-fn call_arg_float(args: &[CallArg], idx: usize) -> Option<f32> {
-    match &args.get(idx)?.value.kind {
+fn float_literal(expr: &Expr) -> Option<f32> {
+    match &expr.kind {
         ExprKind::Float(v) => Some(*v as f32),
         ExprKind::Int(v) => Some(*v as f32),
+        ExprKind::Unary { op: UnOp::Neg, expr } => Some(-float_literal(expr)?),
         _ => None,
     }
 }
@@ -1209,7 +1210,8 @@ pub fn compile_universal_graphs(program: &Program, config: GpuOptConfig) -> Vec<
             continue;
         }
 
-        let parse_stmt_op = |expr: &Expr, out_var: &str, g: &mut TensorIrGraph| -> bool {
+        let mut unsupported_scale = false;
+        let mut parse_stmt_op = |expr: &Expr, out_var: &str, g: &mut TensorIrGraph| -> bool {
             let ExprKind::Call { callee, args } = &expr.kind else { return false };
             let ExprKind::Ident(cname) = &callee.kind else { return false };
             match cname.as_str() {
@@ -1334,9 +1336,13 @@ pub fn compile_universal_graphs(program: &Program, config: GpuOptConfig) -> Vec<
                     true
                 }
                 "tg_scale" | "scale" if args.len() >= 2 => {
+                    let Some(sf) = float_literal(&args[1].value) else {
+                        // Exporting an earlier stage here would drop the scale entirely.
+                        unsupported_scale = true;
+                        return false;
+                    };
                     let Some(x) = call_arg_ident(args, 0) else { return false };
                     let Some(sx) = g.tensors.get(&x).cloned() else { return false };
-                    let sf = call_arg_float(args, 1).unwrap_or(1.0);
                     g.push_node(out_var.to_string(), IrOp::Unary { op: ElemOp::Scale { scale_bits: sf.to_bits() }, x }, sx, false);
                     true
                 }
@@ -1434,7 +1440,7 @@ pub fn compile_universal_graphs(program: &Program, config: GpuOptConfig) -> Vec<
                 _ => {}
             }
         }
-        if g.nodes.is_empty() || !g.tensors.contains_key(&ret_var) {
+        if unsupported_scale || g.nodes.is_empty() || !g.tensors.contains_key(&ret_var) {
             continue;
         }
         g.outputs.push(ret_var);

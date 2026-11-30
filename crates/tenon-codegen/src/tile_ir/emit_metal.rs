@@ -1011,7 +1011,7 @@ fn emit_epilogue_params_and_code(
                 bi += 1;
             }
             EpilogueOp::Scale(s) => {
-                code.push_str(&format!("{val_var} *= {:.8}f; ", s));
+                code.push_str(&format!("{val_var} *= as_type<float>(0x{:08x}u); ", s.to_bits()));
             }
         }
     }
@@ -2369,7 +2369,7 @@ fn emit_msl_elementwise_streaming(
                 ElemOp::Silu => s.push_str(&format!("{vname} = {vname} / (1.0f + exp(-{vname})); ")),
                 ElemOp::Gelu => s.push_str(&format!("{vname} = 0.5f * {vname} * (1.0f + tanh(0.7978845608f * ({vname} + 0.044715f * {vname} * {vname} * {vname}))); ")),
                 ElemOp::Relu => s.push_str(&format!("{vname} = max({vname}, float4(0.0f)); ")),
-                ElemOp::Scale { scale_bits } => s.push_str(&format!("{vname} *= {:.8}f; ", f32::from_bits(*scale_bits))),
+                ElemOp::Scale { scale_bits } => s.push_str(&format!("{vname} *= as_type<float>(0x{scale_bits:08x}u); ")),
                 _ => {}
             }
         }
@@ -2425,7 +2425,7 @@ fn emit_msl_elementwise(
             ElemOp::Silu => body.push_str("v = v / (1.0f + exp(-v)); "),
             ElemOp::Gelu => body.push_str("v = 0.5f * v * (1.0f + tanh(0.7978845608f * (v + 0.044715f * v * v * v))); "),
             ElemOp::Relu => body.push_str("v = max(v, 0.0f); "),
-            ElemOp::Scale { scale_bits } => body.push_str(&format!("v *= {:.8}f; ", f32::from_bits(*scale_bits))),
+            ElemOp::Scale { scale_bits } => body.push_str(&format!("v *= as_type<float>(0x{scale_bits:08x}u); ")),
             _ => {}
         }
     }
