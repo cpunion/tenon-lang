@@ -70,7 +70,7 @@ jobs:
 
       - name: Install Vulkan and Wasm tools for differential execution
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y mesa-vulkan-drivers glslc lld wasi-libc qemu-user
+        run: sudo apt-get install -y mesa-vulkan-drivers glslc lld wasi-libc qemu-user qemu-system-arm qemu-system-misc
 
       - uses: denoland/setup-deno@v2
         if: runner.os == 'Linux'
@@ -108,7 +108,8 @@ jobs:
           drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
           bash tests/gpu/check_cross_target.sh
-          bash tests/gpu/check_riscv64.sh
+          bash tests/targets/check_riscv64.sh
+          bash tests/targets/check_freestanding.sh
 
       - name: Execute one- and two-layer graphs through Cranelift and LLVM
         shell: bash
