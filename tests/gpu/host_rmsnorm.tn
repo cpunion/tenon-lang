@@ -1,11 +1,15 @@
 import "std/gpu/tensor.tn"
 
+// A tensor client can use its own math function names.
+pub fn gcd(a Int, b Int) Int { a + b }
+
 pure fn near(got Float, want Float, tolerance Float) Bool {
     let difference = got - want
     difference >= -tolerance && difference <= tolerance
 }
 
 pub fn main() Int {
+    if gcd(3, 4) != 7 { return 11 }
     let x = tensor2d_from_data(4, 3, [3.0 as Float32, 4.0 as Float32, 0.0 as Float32,
                                        -1.0 as Float32, 2.0 as Float32, -2.0 as Float32,
                                        0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
