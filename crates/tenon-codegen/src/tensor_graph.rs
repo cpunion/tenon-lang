@@ -1570,17 +1570,34 @@ pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
                 let qkv_cols = q_dim + 2 * kv_dim;
                 out.push_str(&format!(
                     "// Stage {idx}: Auto-Fused Horizontal 3-Way QKV + RMSNorm [{seq}x{in_dim} -> {qkv_cols}] ({layout})\n\
+                     // Dispatch sequence rows along group.y. Each SIMD group projects one column.\n\
+                     // w_qkv stores contiguous input features per output column (Q, K, then V).\n\
                      kernel void {fn_name}_stage{idx}_fused_norm_qkv(\n\
                          device const {mt}* x [[buffer(0)]], device const {mt}* nw [[buffer(1)]],\n\
                          device const {wt}* w_qkv [[buffer(2)]], device {mt}* qkv_out [[buffer(3)]],\n\
-                         uint tgid [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]\n\
+                         uint3 group [[threadgroup_position_in_grid]], uint3 tg_size [[threads_per_threadgroup]],\n\
+                         uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],\n\
+                         uint width [[threads_per_simdgroup]]\n\
                      ) {{\n\
-                         uint row = tgid * 4u + sg;\n\
-                         if (row >= {qkv_cols}u) return;\n\
+                         uint threads = tg_size.x * tg_size.y * tg_size.z;\n\
+                         uint groups = (threads + width - 1u) / width;\n\
+                         uint row = group.y, col = group.x * groups + sg;\n\
+                         if (row >= {seq}u || col >= {qkv_cols}u || group.z != 0u) return;\n\
+                         uint stride = min(width, threads - sg * width);\n\
+                         ulong x_base = (ulong)row * {in_dim}u, w_base = (ulong)col * {in_dim}u;\n\
+                         float ss = 0.0f;\n\
+                         for (uint k = lane; k < {in_dim}u; k += stride) {{\n\
+                             float v = (float)x[x_base + k];\n\
+                             ss = fma(v, v, ss);\n\
+                         }}\n\
+                         float inv = rsqrt(simd_sum(ss) / (float){in_dim}u + 1e-5f);\n\
                          float acc = 0.0f;\n\
-                         for (uint k = lane; k < {in_dim}u; k += 32u) acc = fma((float)x[k] * (float)nw[k], (float)w_qkv[row * {in_dim}u + k], acc);\n\
+                         for (uint k = lane; k < {in_dim}u; k += stride) {{\n\
+                             {mt} h = ({mt})((float)x[x_base + k] * inv * (float)nw[k]);\n\
+                             acc = fma((float)h, (float)w_qkv[w_base + k], acc);\n\
+                         }}\n\
                          acc = simd_sum(acc);\n\
-                         if (lane == 0) qkv_out[row] = ({mt})acc;\n\
+                         if (lane == 0) qkv_out[(ulong)row * {qkv_cols}u + col] = ({mt})acc;\n\
                      }}\n\n",
                     layout = weight_dtype.target_layout_desc(),
                     fn_name = g.fn_name,
