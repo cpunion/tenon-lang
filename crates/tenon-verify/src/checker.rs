@@ -2088,6 +2088,50 @@ impl CheckerCtx {
         ty.clone()
     }
 
+    // Raw kernels currently share a 32-bit floating-point shader ABI across all exporters.
+    fn kernel_type_uses_f64(&self, ty: &TypeExpr, records: &mut BTreeSet<String>) -> bool {
+        match self.resolve_base_type(ty) {
+            TypeExpr::Named { name, args, .. } => {
+                if ScalarKind::from_name(&name) == Some(ScalarKind::F64) {
+                    return true;
+                }
+                if let Some(record) = self.records.get(&name) {
+                    if !records.insert(name.clone()) {
+                        return args.iter().any(|arg| self.kernel_type_uses_f64(arg, records));
+                    }
+                    let (bindings, _) = resolve_type_args(
+                        &record.type_params, &record.type_param_defaults, None, &args,
+                    );
+                    let wide = record.fields.iter().any(|field| {
+                        self.kernel_type_uses_f64(&instantiate_type_expr(&field.ty, &bindings), records)
+                    });
+                    records.remove(&name);
+                    wide
+                } else {
+                    args.iter().any(|arg| self.kernel_type_uses_f64(arg, records))
+                }
+            }
+            TypeExpr::Array { elem, .. } => self.kernel_type_uses_f64(&elem, records),
+            TypeExpr::Tuple(parts, _) | TypeExpr::Dyn { args: parts, .. } =>
+                parts.iter().any(|part| self.kernel_type_uses_f64(part, records)),
+            TypeExpr::Fn { params, ret, .. } =>
+                params.iter().any(|p| self.kernel_type_uses_f64(p, records)) ||
+                    ret.as_ref().is_some_and(|r| self.kernel_type_uses_f64(r, records)),
+        }
+    }
+
+    fn check_kernel_precision(&mut self, ty: &TypeExpr, span: Span) {
+        if self.kernel_type_uses_f64(ty, &mut BTreeSet::new()) {
+            self.diagnostics.push(Diagnostic {
+                code: "E0844".into(),
+                message: format!("portable @kernel cannot preserve Float64 precision in `{}`", ty.display_name()),
+                notes: vec!["use Float32 operands for a single-precision kernel, or perform the Float64 operation on the host".into()],
+                span,
+                counterexample: BTreeMap::new(),
+            });
+        }
+    }
+
     fn scalar_kind_of_name(&self, name: &str) -> Option<ScalarKind> {
         if let Some(sk) = ScalarKind::from_name(name) {
             return Some(sk);
@@ -4333,6 +4377,8 @@ impl CheckerCtx {
                 self.diagnostics.extend(lin_diags);
             }
             if crate::gpu_graph::has_kernel_attr(&f.attrs) {
+                for p in &f.params { self.check_kernel_precision(&p.ty, p.span); }
+                if let Some(ret) = &f.ret_ty { self.check_kernel_precision(ret, f.span); }
                 let (k_diags, k_proofs) = crate::gpu_graph::verify_gpu_kernel_safety(f);
                 self.diagnostics.extend(k_diags);
                 self.proofs.extend(k_proofs);
@@ -4969,6 +5015,7 @@ impl CheckerCtx {
                     is_mut,
                     span,
                 } => {
+                    let errors_before_value = self.diagnostics.len();
                     let call_ret_sym = if let ExprKind::Lambda { params, ret_ty, body } = &value.kind {
                         self.check_lambda(
                             params,
@@ -5055,6 +5102,10 @@ impl CheckerCtx {
                     } else {
                         inferred
                     };
+
+                    if self.diagnostics.len() == errors_before_value && crate::gpu_graph::has_kernel_attr(&cur_fn.attrs) {
+                        self.check_kernel_precision(&effective_ty, *span);
+                    }
 
                     // Discard binding `let _ = expr`: never declare `_` (reserved SMT-LIB2 keyword!).
                     // Call postconditions were already instantiated ONCE with a fresh isolated
@@ -7241,6 +7292,35 @@ impl CheckerCtx {
         active_mutate: &Option<String>,
         saw_return: &mut bool,
     ) {
+        if crate::gpu_graph::has_kernel_attr(&cur_fn.attrs) {
+            match &expr.kind {
+                ExprKind::Cast { ty, .. } | ExprKind::TryCast { ty, .. } =>
+                    self.check_kernel_precision(ty, expr.span),
+                ExprKind::Ident(name) if !var_types.contains_key(name) => {
+                    let ty = self.infer_expr_type(expr, var_types);
+                    self.check_kernel_precision(&ty, expr.span);
+                }
+                ExprKind::Call { .. } => {
+                    let ty = self.infer_expr_type(expr, var_types);
+                    self.check_kernel_precision(&ty, expr.span);
+                }
+                ExprKind::Binary { left, right, .. } => {
+                    // A bare literal can take the other operand's narrow type. Two
+                    // uncontextualized Float operands require binary64 arithmetic.
+                    let lt = self.infer_expr_type(left, var_types);
+                    let rt = self.infer_expr_type(right, var_types);
+                    let lk = self.scalar_kind_of_ty(&lt);
+                    let rk = self.scalar_kind_of_ty(&rt);
+                    let narrow = |k: ScalarKind| k.is_float() && k != ScalarKind::F64;
+                    if lk == Some(ScalarKind::F64) && !rk.is_some_and(narrow) {
+                        self.check_kernel_precision(&lt, expr.span);
+                    } else if rk == Some(ScalarKind::F64) && !lk.is_some_and(narrow) {
+                        self.check_kernel_precision(&rt, expr.span);
+                    }
+                }
+                _ => {}
+            }
+        }
         match &expr.kind {
             ExprKind::Binary { op, left, right } => {
                 self.check_expr(
