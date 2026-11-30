@@ -132,6 +132,11 @@ impl Attention<'_> {
                 }
                 dot = __shfl_sync(mask, dot, 0);"
         };
+        let pair_kernel = if metal && rope && d == 64 && ty == "float" {
+            include_str!("rope64.metal").replace("KEY_LIMIT", &limit).replace("KV_STRIDE", &format!("{kv}u"))
+        } else {
+            String::new()
+        };
         let max = if metal { "max" } else { "fmaxf" };
         writeln!(
             out,
@@ -139,7 +144,7 @@ impl Attention<'_> {
     const unsigned D = {d}u;
     {index} qb = ({index})row * {query}u + head * D;
     unsigned kv_offset = (head / {ratio}u) * D;
-    for (unsigned tile = 0; tile < D; tile += 2u * active) {{
+{pair_kernel}    for (unsigned tile = 0; tile < D; tile += 2u * active) {{
         unsigned a = tile + lane, b = a + active;
         float acc_a = 0.0f, acc_b = 0.0f, mass = 0.0f, maximum = 0.0f;
         for (unsigned t = 0; t < {limit}; ++t) {{
