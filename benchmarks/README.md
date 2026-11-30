@@ -49,21 +49,13 @@ The program runs the ROCm backend self-test and checks every output element of a
 
 ### Compile the ROCm kernels offline
 
-On Linux with HIPRTC installed, the following check compiles the embedded kernel suite for each target. Set `ROCM_PATH` to the SDK directory if it differs from `/opt/rocm`.
+On Linux with HIPRTC, a C compiler, and `readelf` installed, run the same check used by CI. Set `ROCM_PATH` if the SDK is installed outside `/opt/rocm` and set `CC` to select a C compiler.
 
 ```sh
-rocm=${ROCM_PATH:-/opt/rocm}
-clang -O2 -Wall -Wextra -I"$rocm/include" tests/gpu/rocm_compile.c \
-  tests/gpu/rocm_kernel_source.c -L"$rocm/lib" -Wl,-rpath,"$rocm/lib" \
-  -lhiprtc -ldl -lm -o /tmp/tenon-rocm-compile
-for arch in gfx900 gfx942 gfx1100 gfx1200; do
-  /tmp/tenon-rocm-compile "$arch" > "/tmp/tenon-$arch.hsaco" || exit 1
-  count=$(readelf --wide --dyn-syms "/tmp/tenon-$arch.hsaco" | grep -c '\.kd$')
-  test "$count" -eq 16 || exit 1
-done
+bash tests/gpu/rocm_compile.sh
 ```
 
-HIPRTC from ROCm 6.4.4 produced code objects containing all 16 kernel entries for these four targets. The on-device smoke test above checks numerical results on the installed GPU.
+The check compiles the embedded HIP source for `gfx900`, `gfx942`, `gfx1100`, and `gfx1200` and checks each code object for all 16 kernel entries. CI uses ROCm 7.2.4 on a CPU runner. The on-device smoke test above checks numerical results on the installed GPU.
 
 ## Recorded CPU baseline on Apple M4 Max
 
