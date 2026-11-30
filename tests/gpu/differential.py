@@ -46,6 +46,33 @@ def numeric(output):
     return [int(s) for s in output.splitlines() if re.fullmatch(r"-?\d+", s)]
 
 
+def precision_cases(tenon, directory):
+    # All four integers are exactly representable as binary64. In binary32
+    # the spacing above 2**24 is two and the midpoints round to even.
+    entries = []
+    for ty, expected in [("Float64", [0, 1, 2, 3]), ("Float32", [0, 0, 2, 4])]:
+        body = f"let x = (16777216 + lane) as {ty}; let base = 16777216 as {ty}; (x - base) as Int"
+        source = directory / f"precision_{ty}.tn"
+        host = f"pub fn scalar(lane Int) Int {{ {body} }}\npub fn main() Int {{ for i in 0..4 {{ let _ = print_int(scalar(i)) }}; 0 }}"
+        source.write_text(host)
+        binary = directory / f"host_{ty}"
+        run([tenon, "build", source, "-o", binary, "--opt", "O2"])
+        for cmd in ([tenon, "run", source], [binary]):
+            if numeric(run(cmd)) != expected:
+                raise AssertionError(f"{ty} host precision: {cmd}")
+        source.write_text("@kernel\npub fn probe(inout out List[Float32]) { let lane = gpu_global_id_x(); "
+                          + f"if lane < 4 {{ out[lane] = ({{ {body} }}) as Float32 }} }}\n" + host)
+        targets = ["--emit-msl", source.with_suffix(".metal"), "--emit-wgsl", source.with_suffix(".wgsl")]
+        if ty == "Float64":
+            rejected = subprocess.run([tenon, "build", source, "-o", binary, *targets], cwd=ROOT, capture_output=True, text=True)
+            if rejected.returncode == 0 or "E0844" not in rejected.stdout + rejected.stderr or any(p.exists() for p in targets[1::2]):
+                raise AssertionError("Float64 raw shader export must fail with E0844 before writing a shader")
+        else:
+            run([tenon, "build", source, "-o", binary, *targets])
+            entries.append(dict(key=source.stem, expected=expected))
+    return entries
+
+
 def generate(tenon, directory, seed, only):
     entries = []
     for name, body, expected in cases(seed):
@@ -112,6 +139,8 @@ def main():
         directory.mkdir(parents=True, exist_ok=True)
         rows = [row for seed in opts.seed or [17, 53]
                 for row in generate(opts.tenon.resolve(), directory, seed, opts.case)]
+        if not opts.case:
+            rows.extend(precision_cases(opts.tenon.resolve(), directory))
         (directory / "cases.json").write_text(json.dumps(rows))
         if opts.webgpu:
             print(run(["deno", "run", "--unstable-webgpu", "--allow-read", HERE / "readout.js", directory]), end="")

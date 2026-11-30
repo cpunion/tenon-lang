@@ -107,6 +107,10 @@ pub fn emit_universal_cuda(cg: &CompiledUniversalGraph) -> String {
     }
 
     for st in &cg.stages {
+        if let Some(g) = super::fusion::DenseGated::from_stage(st, cg) {
+            out.push_str(&g.shader(crate::tensor_graph::dense::Target::Cuda));
+            continue;
+        }
         match st {
             TileStage::Contraction {
                 name,
@@ -253,51 +257,14 @@ pub fn emit_universal_cuda(cg: &CompiledUniversalGraph) -> String {
                     ));
                 }
             }
-            TileStage::AttentionStage { name, seq, q_dim, kv_dim, online_tiled, causal, dtype, .. } => {
-                let ct = dtype.cuda_ty();
-                let head_dim = 64usize.min(*kv_dim);
-                let n_heads = (*q_dim / head_dim).max(1);
-                let n_kv = (*kv_dim / head_dim).max(1);
-                let grp = (n_heads / n_kv).max(1);
-                let scale = 1.0f32 / (head_dim as f32).sqrt();
-                let lim_expr = if *causal { "row + 1u" } else { "SEQ" };
-                let mode = if *online_tiled { "Tiled Online-Softmax FlashAttention-2 (ZERO O(S^2) HBM)" } else { "Naive Materialized O(S^2) Attention" };
-                out.push_str(&format!(
-                    "// [{mode}] {name} [S={seq}, q_dim={q_dim}, kv_dim={kv_dim}, D={head_dim}]\n\
-                     extern \"C\" __global__ void {name}(const {ct}* __restrict__ Q, const {ct}* __restrict__ K, const {ct}* __restrict__ V, {ct}* __restrict__ O) {{\n\
-                     \tconst uint32_t SEQ = {seq}u, D = {head_dim}u, QS = {q_dim}u, KVS = {kv_dim}u;\n\
-                     \tuint32_t row = blockIdx.x, h = blockIdx.y, kv_h = h / {grp}u, lane = threadIdx.x & 31u;\n\
-                     \tif (row >= SEQ || threadIdx.x >= 32u) return;\n\
-                     \t__shared__ float sK[32][{head_dim}];\n\
-                     \t__shared__ float sV[32][{head_dim}];\n\
-                     \tfloat q0 = (float)Q[(size_t)row * QS + h * D + lane * 2u];\n\
-                     \tfloat q1 = (float)Q[(size_t)row * QS + h * D + lane * 2u + 1u];\n\
-                     \tfloat o0 = 0.0f, o1 = 0.0f, m_run = -1e30f, l_run = 0.0f;\n\
-                     \tuint32_t lim = {lim_expr};\n\
-                     \tfor (uint32_t kb = 0; kb < lim; kb += 32u) {{\n\
-                     \t\tfor (uint32_t t = 0; t < 32u; t++) {{\n\
-                     \t\t\tuint32_t gk = kb + t;\n\
-                     \t\t\tsK[t][lane * 2u]      = (gk < lim) ? (float)K[(size_t)gk * KVS + kv_h * D + lane * 2u] : 0.0f;\n\
-                     \t\t\tsK[t][lane * 2u + 1u] = (gk < lim) ? (float)K[(size_t)gk * KVS + kv_h * D + lane * 2u + 1u] : 0.0f;\n\
-                     \t\t\tsV[t][lane * 2u]      = (gk < lim) ? (float)V[(size_t)gk * KVS + kv_h * D + lane * 2u] : 0.0f;\n\
-                     \t\t\tsV[t][lane * 2u + 1u] = (gk < lim) ? (float)V[(size_t)gk * KVS + kv_h * D + lane * 2u + 1u] : 0.0f;\n\
-                     \t\t}}\n\
-                     \t\t__syncwarp();\n\
-                     \t\tfor (uint32_t t = 0; t < 32u && (kb + t) < lim; t++) {{\n\
-                     \t\t\tfloat dot = fmaf(q0, sK[t][lane * 2u], q1 * sK[t][lane * 2u + 1u]);\n\
-                     \t\t\tfor (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);\n\
-                     \t\t\tfloat sc = dot * {scale:.8}f;\n\
-                     \t\t\tfloat mn = fmaxf(m_run, sc), al = expf(m_run - mn), wt = expf(sc - mn);\n\
-                     \t\t\tl_run = fmaf(l_run, al, wt); m_run = mn;\n\
-                     \t\t\to0 = fmaf(o0, al, wt * sV[t][lane * 2u]);\n\
-                     \t\t\to1 = fmaf(o1, al, wt * sV[t][lane * 2u + 1u]);\n\
-                     \t\t}}\n\
-                     \t}}\n\
-                     \tfloat inv = 1.0f / fmaxf(l_run, 1e-12f);\n\
-                     \tO[(size_t)row * QS + h * D + lane * 2u]      = ({ct})(o0 * inv);\n\
-                     \tO[(size_t)row * QS + h * D + lane * 2u + 1u] = ({ct})(o1 * inv);\n\
-                     }}\n\n"
-                ));
+            TileStage::Rotary { name, rows, cols, dtype, .. } => {
+                use crate::tensor_graph::dense::{rope_shader, Target};
+                out.push_str(&rope_shader(Target::Cuda, name, *rows, *cols, dtype.cuda_ty()));
+            }
+            TileStage::AttentionStage { name, seq, q_dim, kv_dim, causal, fused_rope, dtype, .. } => {
+                use crate::tensor_graph::dense::{Attention, Target};
+                out.push_str(&Attention { name, seq: *seq, query: *q_dim, kv: *kv_dim,
+                    ty: dtype.cuda_ty(), rope: *fused_rope, causal: *causal }.shader(Target::Cuda, false));
             }
             TileStage::CollectiveStage { name, kind, numel, devices, dtype, .. } => {
                 let ct = dtype.cuda_ty();
@@ -703,6 +670,11 @@ pub fn emit_universal_stablehlo(cg: &CompiledUniversalGraph) -> String {
     };
 
     for st in &cg.stages {
+        if let Some(g) = super::fusion::DenseGated::from_stage(st, cg) {
+            crate::tensor_graph::gated_hlo(&mut out, &mut fresh, g.x, g.norm, g.gate, g.up, g.output,
+                g.rows, g.features, g.cols, g.dtype, g.weight);
+            continue;
+        }
         match st {
             TileStage::Contraction {
                 a, b, trans_a, trans_b, m, k, n, act_dtype, weight_dtype, prologue, dual_b, dual_swiglu, epilogue, out: out_v, ..
@@ -783,14 +755,16 @@ pub fn emit_universal_stablehlo(cg: &CompiledUniversalGraph) -> String {
                     out.push_str(&format!("    %{} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", out_v, cur, m, n, m, n, aet));
                 }
             }
-            TileStage::AttentionStage { q, seq, q_dim, dtype, online_tiled, out: out_v, .. } => {
-                let et = dtype.mlir_ty();
-                let kind = if *online_tiled { "Tiled Online-Softmax FlashAttention (ZERO O(S^2) HBM)" } else { "Naive O(S^2) Attention" };
-                out.push_str(&format!(
-                    "    // {kind}\n\
-                     \t%{} = stablehlo.reshape %{} : (tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n",
-                    out_v, q, seq, q_dim, et, seq, q_dim, et
-                ));
+            TileStage::Rotary { x, rows, cols, dtype, out: dst, .. } => {
+                let prefix = fresh("rotary");
+                out.push_str(&crate::tensor_graph::dense::rope_hlo(x, dst, *rows, *cols, dtype.mlir_ty(), prefix.trim_start_matches('%')));
+            }
+            TileStage::AttentionStage { q, k, v, seq, q_dim, kv_dim, causal, fused_rope, dtype, out: dst, .. } => {
+                use crate::tensor_graph::dense::Attention;
+                let prefix = fresh("attention");
+                out.push_str(&Attention { name: "", seq: *seq, query: *q_dim, kv: *kv_dim,
+                    ty: dtype.mlir_ty(), rope: *fused_rope, causal: *causal }
+                    .stablehlo(q, k, v, dst, prefix.trim_start_matches('%')));
             }
             TileStage::CollectiveStage { kind, x, devices, dtype, out: out_v, .. } => {
                 let td = &cg.graph.tensors[out_v];

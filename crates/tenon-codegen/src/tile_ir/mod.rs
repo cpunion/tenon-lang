@@ -1126,12 +1126,12 @@ pub fn extract_tensor_desc(ty: &TypeExpr) -> Option<TensorDesc> {
     for arg in args {
         if let Some((kn, val_ty)) = arg.as_named_arg() {
             if kn == "DType" {
-                if let Some(dt) = parse_ir_dtype(val_ty) {
-                    dtype = dt;
-                }
+                dtype = parse_ir_dtype(val_ty)?;
             }
         } else if let Some(dt) = parse_ir_dtype(arg) {
             dtype = dt;
+        } else if matches!(arg, TypeExpr::Named { name, .. } if matches!(name.as_str(), "Float" | "Float64" | "F64")) {
+            return None;
         } else if let Some(d) = parse_dim_expr(arg) {
             dims.push(d);
         }
@@ -1278,7 +1278,7 @@ pub fn compile_universal_graphs(program: &Program, config: GpuOptConfig) -> Vec<
                 "tg_gqa_attention" | "gqa_attention" | "tg_attention" | "tg_paged_attention" if args.len() >= 3 => {
                     let (Some(q), Some(k), Some(v)) = (call_arg_ident(args, 0), call_arg_ident(args, 1), call_arg_ident(args, 2)) else { return false };
                     let (Some(sq), Some(sk), Some(sv)) = (g.tensors.get(&q).cloned(), g.tensors.get(&k).cloned(), g.tensors.get(&v).cloned()) else { return false };
-                    if sq.rows() != sk.rows() || sk.rows() != sv.rows() || sk.cols() != sv.cols() || sk.cols() == 0 || sq.cols() % sk.cols() != 0 {
+                    if sq.cols() == 0 || sq.dtype != sk.dtype || sk.dtype != sv.dtype || sq.rows() != sk.rows() || sk.rows() != sv.rows() || sk.cols() != sv.cols() || sk.cols() == 0 || sq.cols() % sk.cols() != 0 {
                         return false;
                     }
                     let paged = cname == "tg_paged_attention";
