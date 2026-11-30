@@ -1040,51 +1040,55 @@ fn emit_w_dot_f32(out: &mut String, a_var: &str, w_var: &str, seq: usize, k: usi
     res
 }
 
-pub(crate) fn gated_hlo(out: &mut String, fresh: &mut dyn FnMut(&str)->String, x: &str, nw: &str, w_gate: &str, w_up: &str, out_var: &str, seq: usize, in_dim: usize, d_ff: usize, dtype: TensorDType, weight_dtype: TensorDType) {
-let et = dtype.mlir_ty();
-let wet = weight_dtype.mlir_ty();
-let h = emit_rmsnorm_mlir(out, x, nw, seq, in_dim, dtype, fresh);
-let w_gu = fresh("wgu");
-let gf = fresh("gate");
-let uf = fresh("up");
-let ng = fresh("ng");
-let eg = fresh("eg");
-let c1 = fresh("c1");
-let den = fresh("den");
-let silu = fresh("silu");
-let act = fresh("act");
-let dff2 = d_ff * 2;
-// True Horizontal MXU Weight Fusion: concat(w_gate, w_up) -> ONE wide systolic dot_general -> VMEM slice!
-out.push_str(&format!(
-    "    {} = stablehlo.concatenate %{}, %{}, dim = 1 : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n",
-    w_gu, w_gate, w_up, in_dim, d_ff, wet, in_dim, d_ff, wet, in_dim, dff2, wet
-));
-let mut gu = emit_w_dot_f32(out, &h, &w_gu, seq, in_dim, dff2, dtype, weight_dtype, fresh);
-if et != "f32" {
-    let rounded = fresh("gu_round");
-    let wide = fresh("gu_wide");
-    out.push_str(&format!("    {rounded} = stablehlo.convert {gu} : (tensor<{seq}x{dff2}xf32>) -> tensor<{seq}x{dff2}x{et}>\n    {wide} = stablehlo.convert {rounded} : (tensor<{seq}x{dff2}x{et}>) -> tensor<{seq}x{dff2}xf32>\n"));
-    gu = wide;
-}
-out.push_str(&format!(
-    "    {} = stablehlo.slice {} [0:{}, 0:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
-    gf, gu, seq, d_ff, seq, dff2, seq, d_ff
-));
-out.push_str(&format!(
-    "    {} = stablehlo.slice {} [0:{}, {}:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
-    uf, gu, seq, d_ff, dff2, seq, dff2, seq, d_ff
-));
-out.push_str(&format!("    {} = stablehlo.constant dense<1.0> : tensor<{}x{}xf32>\n", c1, seq, d_ff));
-out.push_str(&format!("    {} = stablehlo.negate {} : tensor<{}x{}xf32>\n", ng, gf, seq, d_ff));
-out.push_str(&format!("    {} = stablehlo.exponential {} : tensor<{}x{}xf32>\n", eg, ng, seq, d_ff));
-out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}x{}xf32>\n", den, c1, eg, seq, d_ff));
-out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}x{}xf32>\n", silu, gf, den, seq, d_ff));
-out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", act, silu, uf, seq, d_ff));
-if dtype == TensorDType::Float32 {
-    out.push_str(&format!("    %{} = stablehlo.reshape {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n", out_var, act, seq, d_ff, seq, d_ff));
-} else {
-    out.push_str(&format!("    %{} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", out_var, act, seq, d_ff, seq, d_ff, et));
-}
+pub(crate) fn gated_hlo(
+    out: &mut String, fresh: &mut dyn FnMut(&str) -> String, x: &str, nw: &str,
+    w_gate: &str, w_up: &str, out_var: &str, seq: usize, in_dim: usize, d_ff: usize,
+    dtype: TensorDType, weight_dtype: TensorDType,
+) {
+    let et = dtype.mlir_ty();
+    let wet = weight_dtype.mlir_ty();
+    let h = emit_rmsnorm_mlir(out, x, nw, seq, in_dim, dtype, fresh);
+    let w_gu = fresh("wgu");
+    let gf = fresh("gate");
+    let uf = fresh("up");
+    let ng = fresh("ng");
+    let eg = fresh("eg");
+    let c1 = fresh("c1");
+    let den = fresh("den");
+    let silu = fresh("silu");
+    let act = fresh("act");
+    let dff2 = d_ff * 2;
+    // True Horizontal MXU Weight Fusion: concat(w_gate, w_up) -> ONE wide systolic dot_general -> VMEM slice!
+    out.push_str(&format!(
+        "    {} = stablehlo.concatenate %{}, %{}, dim = 1 : (tensor<{}x{}x{}>, tensor<{}x{}x{}>) -> tensor<{}x{}x{}>\n",
+        w_gu, w_gate, w_up, in_dim, d_ff, wet, in_dim, d_ff, wet, in_dim, dff2, wet
+    ));
+    let mut gu = emit_w_dot_f32(out, &h, &w_gu, seq, in_dim, dff2, dtype, weight_dtype, fresh);
+    if et != "f32" {
+        let rounded = fresh("gu_round");
+        let wide = fresh("gu_wide");
+        out.push_str(&format!("    {rounded} = stablehlo.convert {gu} : (tensor<{seq}x{dff2}xf32>) -> tensor<{seq}x{dff2}x{et}>\n    {wide} = stablehlo.convert {rounded} : (tensor<{seq}x{dff2}x{et}>) -> tensor<{seq}x{dff2}xf32>\n"));
+        gu = wide;
+    }
+    out.push_str(&format!(
+        "    {} = stablehlo.slice {} [0:{}, 0:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
+        gf, gu, seq, d_ff, seq, dff2, seq, d_ff
+    ));
+    out.push_str(&format!(
+        "    {} = stablehlo.slice {} [0:{}, {}:{}] : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n",
+        uf, gu, seq, d_ff, dff2, seq, dff2, seq, d_ff
+    ));
+    out.push_str(&format!("    {} = stablehlo.constant dense<1.0> : tensor<{}x{}xf32>\n", c1, seq, d_ff));
+    out.push_str(&format!("    {} = stablehlo.negate {} : tensor<{}x{}xf32>\n", ng, gf, seq, d_ff));
+    out.push_str(&format!("    {} = stablehlo.exponential {} : tensor<{}x{}xf32>\n", eg, ng, seq, d_ff));
+    out.push_str(&format!("    {} = stablehlo.add {}, {} : tensor<{}x{}xf32>\n", den, c1, eg, seq, d_ff));
+    out.push_str(&format!("    {} = stablehlo.divide {}, {} : tensor<{}x{}xf32>\n", silu, gf, den, seq, d_ff));
+    out.push_str(&format!("    {} = stablehlo.multiply {}, {} : tensor<{}x{}xf32>\n", act, silu, uf, seq, d_ff));
+    if dtype == TensorDType::Float32 {
+        out.push_str(&format!("    %{} = stablehlo.reshape {} : (tensor<{}x{}xf32>) -> tensor<{}x{}xf32>\n", out_var, act, seq, d_ff, seq, d_ff));
+    } else {
+        out.push_str(&format!("    %{} = stablehlo.convert {} : (tensor<{}x{}xf32>) -> tensor<{}x{}x{}>\n", out_var, act, seq, d_ff, seq, d_ff, et));
+    }
 }
 
 /// Compiler Pass 4A: Emits directly executable **Google Cloud TPU / XLA StableHLO MLIR** from a

@@ -100,9 +100,8 @@ def execute(directory, args):
     graph = HERE/"binary64_graph.tn"
     for cmd in [[compiler, "run", graph], [compiler, "build", graph, "-o", directory/"wide"], [directory/"wide"]]:
         result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
-        if cmd[1:2] == ["build"]:
-            result.check_returncode()
-        elif "main() => 1" not in result.stdout and not (len(cmd) == 1 and result.returncode == 1):
+        result.check_returncode()
+        if cmd[1:2] != ["build"] and "main() => 1" not in result.stdout.splitlines():
             raise AssertionError(f"Float64 host graph: {result.stdout} {result.stderr}")
     for opt in ["--emit-cuda", "--emit-msl", "--emit-stablehlo", "--emit-wgsl", "--emit-webgpu"]:
         rejected = subprocess.run([compiler, "build", graph, "-o", directory/"wide", opt, directory/"wide.shader"], cwd=ROOT, capture_output=True, text=True)

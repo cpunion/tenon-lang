@@ -86,6 +86,9 @@ jobs:
             export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
             python3 tests/gpu/differential.py --webgpu
             ./target/release/tenon build tests/gpu/bounded_copy.tn -o "$RUNNER_TEMP/bounded" --emit-webgpu "$RUNNER_TEMP/bounded.mjs"
+            sed -e 's/BFloat16/Float16/g' -e 's/i < 4/i < 9/' tests/gpu/bfloat_layout.tn > "$RUNNER_TEMP/half.tn"
+            ./target/release/tenon build "$RUNNER_TEMP/half.tn" -o "$RUNNER_TEMP/half" --emit-webgpu "$RUNNER_TEMP/half.mjs"
+            deno run --unstable-webgpu --allow-read tests/gpu/webgpu_half.js "file://$RUNNER_TEMP/half.mjs"
             deno run --unstable-webgpu --allow-read tests/gpu/managed_dispatch.js "file://$RUNNER_TEMP/bounded.mjs"
           else
             python3 tests/gpu/differential.py

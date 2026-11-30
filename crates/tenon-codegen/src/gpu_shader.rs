@@ -2377,6 +2377,7 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> Result
     out.push_str(&format!("const dispatchContracts = new Map(Object.entries({}));\n", serde_json::to_string(&contracts).unwrap()));
     out.push_str(
         r#"export async function createTenonWebGpu(existingDevice = null) {
+  const needsF16 = TENON_WGSL.split("\n").includes("enable f16;");
   let device = existingDevice;
   if (!device) {
     if (typeof navigator === "undefined" || !navigator.gpu) {
@@ -2384,8 +2385,10 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> Result
     }
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) throw new Error("No WebGPU GPUAdapter found");
-    device = await adapter.requestDevice();
+    if (needsF16 && !adapter.features.has("shader-f16")) throw new Error("Tenon shader requires WebGPU feature shader-f16");
+    device = await adapter.requestDevice({requiredFeatures: needsF16 ? ["shader-f16"] : []});
   }
+  if (needsF16 && !device.features.has("shader-f16")) throw new Error("Tenon shader requires WebGPU device feature shader-f16");
   const module = device.createShaderModule({ code: TENON_WGSL });
   const pipelines = new Map();
   function getPipeline(entryPoint) {
@@ -2398,7 +2401,7 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> Result
     return pipelines.get(entryPoint);
   }
   function makeBuffer(typedArr, usage) {
-    const buf = device.createBuffer({ size: Math.max(16, typedArr.byteLength), usage, mappedAtCreation: true });
+    const buf = device.createBuffer({ size: Math.max(16, Math.ceil(typedArr.byteLength / 4) * 4), usage, mappedAtCreation: true });
     new Uint8Array(buf.getMappedRange()).set(new Uint8Array(typedArr.buffer, typedArr.byteOffset, typedArr.byteLength));
     buf.unmap();
     return buf;
