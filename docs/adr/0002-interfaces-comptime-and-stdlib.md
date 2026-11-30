@@ -64,7 +64,38 @@ impl Tool for ShellTool {
 - **以版本对 `(v1, v2)` 为演化依据**，记录定义本身保持 100% 纯净可读，无需在每个字段上写 `@field(N)`；
 - `@evolve` 参数可选，缺省即以记录名作为实体 ID；
 - 同名字段默认按字段名对齐，`tenon evolve check` 同时检查 **字段类型变更**（如 `Text -> Int64`、`Int64 -> Option[Int64]`）、**精化范围收窄/放宽**、**新增/删除字段**；
-- 跨版本字段改类型、改范围、改名或拆分，统一收敛到独立的 `evolution T: v1 <-> v2 { up / down }` 双向透镜中声明并交由 Z3 证明（`@from("old")` 与 `@field(N)` 仅作为可选辅助）。
+- `@from("old")` 与 `@field(N)` 可辅助识别改名或具有稳定编号的字段。需要转换数据时，采用下述入口。
+
+<a id="migration-functions"></a>
+
+### 迁移用普通纯函数，显式登记版本与承诺
+
+**2026-11-30 确认的设计方向。** 作者用普通 `pure fn` 实现转换，并显式登记实体、起止版本、对应函数及此次发布承诺的性质。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容。两个入口应依据同一套规则检查实际迁移逻辑。登记的具体写法和各类发布默认要求的承诺仍待定稿。
+
+例如，旧版订单允许金额为 0，新版要求金额大于 0。下面是可运行的普通函数片段，`OrderV1` 和 `OrderV2` 各有一个满足相应约束的 `amount` 字段。两个旧订单的金额 0 和 1 升级后都是 1，归档枚举保留回滚所需的区别。
+
+```tenon
+enum Archive { WasZero, Unchanged }
+
+pure fn upgrade(old OrderV1) (OrderV2, Archive) {
+    if old.amount == 0 {
+        (OrderV2 { amount = 1 }, WasZero)
+    } else {
+        (OrderV2 { amount = old.amount }, Unchanged)
+    }
+}
+
+pure fn downgrade(cur OrderV2, mark Archive) OrderV1 {
+    match mark {
+        WasZero if cur.amount == 1 => OrderV1 { amount = 0 }
+        _ => OrderV1 { amount = cur.amount }
+    }
+}
+```
+
+若登记“全部旧值可升级”，验证器需要验证每个合法旧值均能完成转换并满足新版约束。若还登记“原样回滚”，则对每个旧值 `x`，取函数实际返回的 `(y, archive) = upgrade(x)`，验证 `downgrade(y, archive) == x`。新版有额外字段时，还需规定降级期间怎样保存该字段，以及旧版继续写入后再次升级能读回什么。[现有版本对示例](../../examples/evolution/order_v2.tn)
+
+**基线与验收。** 在 `aa34847`，普通函数示例在 JIT 和 LLVM AOT 上均可区分旧金额 0 和 1，升级后金额改为 5 再降级也保留 5。独立测试现有 `evolution` 订单示例时，省略恢复旧金额 0 的归档，`tenon evolve check` 仍报告 `roundtrip_proved=true` 和 `safe_to_release=true`。当前提取器把升级条件当作归档存在的条件。新旧入口的验收都应包含这个反例，并核对实际归档内容与所有承诺恢复的字段。当前对新增 `note` 的检查核对 `retain` 或 `allow_loss` 声明，物理保留还需存储适配器的读写与恢复用例。[基线验证器](https://github.com/cpunion/tenon-lang/blob/aa34847a7e6623e64960ee1ec58c547cf6a8fb2c/crates/tenon-verify/src/evolve.rs#L347-L516)
 
 ---
 
