@@ -33,6 +33,18 @@ codspeed run --mode walltime
 
 每次 cold 运行从空目录开始。warm 使用 `target/codspeed/warm` 下的独立缓存，计时前确认第二次运行显示 `cache=HIT`。两个基准都测量 CLI 的完整执行时间，包括启动、导入与校验。
 
+## ROCm 单卡验证
+
+在目标 GPU 主机上记录设备型号、驱动和 ROCm 版本，然后构建并执行 smoke test。
+以下命令要求可见设备为 MI300X 对应的 `gfx942`。验证 Radeon 时传入该设备的实际目标架构。
+
+```bash
+clang -O2 -Wall -Wextra benchmarks/gpu/rocm_smoke.c std/gpu/rocm/rocm_stream_shim.c -ldl -lm -o /tmp/tenon-rocm-smoke
+/tmp/tenon-rocm-smoke gfx942
+```
+
+测试要求 ROCm 后端实际加载并运行，同时校验矩形 FP16 GEMM 的每个输出元素。它会在设备缺失、架构不符、调用失败或输出不符时返回非零状态。
+
 ## 基准环境与实测基线（Apple M4 Max, darwin/arm64）
 
 - **C**: `Homebrew clang 22.1.8` (`clang -O3`)
