@@ -46,6 +46,20 @@ jobs:
       - name: Build release tenon binary
         run: cargo build --release --bin tenon
 
+      - name: Check the CodSpeed verification benchmarks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          z3 --version
+          cold=$(sh benchmarks/codspeed/check.sh cold)
+          sh benchmarks/codspeed/check.sh warm >/dev/null
+          warm=$(sh benchmarks/codspeed/check.sh warm)
+          cold_summary=$(sed -n '1p' <<< "$cold")
+          warm_summary=$(sed -n '1p' <<< "$warm")
+          printf '%s\n' "$cold_summary" "$warm_summary"
+          [[ "$cold_summary" == *"cache=MISS)" ]]
+          [[ "$warm_summary" == *"cache=HIT)" ]]
+
       - name: Replay bounded proof certificates with Z3 and cvc5
         if: runner.os == 'Linux'
         run: |

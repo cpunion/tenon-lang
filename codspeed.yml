@@ -1,0 +1,7 @@
+$schema: https://raw.githubusercontent.com/CodSpeedHQ/codspeed/refs/heads/main/schemas/codspeed.schema.json
+
+benchmarks:
+  - name: tenon check stdlib (cold proof cache)
+    exec: sh benchmarks/codspeed/check.sh cold
+  - name: tenon check stdlib (warm proof cache)
+    exec: sh benchmarks/codspeed/check.sh warm

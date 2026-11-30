@@ -17,6 +17,22 @@ python3 benchmarks/run.py --only 04_hashmap 05_json
 
 > 说明：`cargo test --workspace` 亦内置 `benchmarks_tenon_compile_and_verify_regression` 自动测试，确保每次修改编译器或 `std/` 时，所有 `benchmarks/tenon/*.tn` 均通过解析、导入与 L0/L1 静态证明。
 
+## CodSpeed 验证延迟
+
+在 Linux 上安装 Z3，记录 `z3 --version`，并在基线与候选版本使用同一版本。
+构建编译器并先运行测试，再预热该 checkout 的验证缓存。
+
+```bash
+cargo test --locked --workspace
+cargo build --locked --release --bin tenon
+sh benchmarks/codspeed/check.sh cold
+sh benchmarks/codspeed/check.sh warm
+sh benchmarks/codspeed/check.sh warm
+codspeed run --mode walltime
+```
+
+每次 cold 运行从空目录开始。warm 使用 `target/codspeed/warm` 下的独立缓存，计时前确认第二次运行显示 `cache=HIT`。两个基准都测量 CLI 的完整执行时间，包括启动、导入与校验。
+
 ## 基准环境与实测基线（Apple M4 Max, darwin/arm64）
 
 - **C**: `Homebrew clang 22.1.8` (`clang -O3`)
