@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A source-linked inventory of Tenon syntax, compiler attributes and open design decisions for hygienic macros and type constraints.">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Syntax reference — Tenon</title>
+  <link rel="icon" href="../mark.png" type="image/png">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./syntax.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="container topbar" aria-label="Main navigation">
+      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="nav-links">
+        <a href="../#language">Language</a>
+        <a href="./" aria-current="page">Syntax</a>
+        <a href="../guide/">Get started</a>
+        <a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main id="main" class="container syntax-layout">
+    <header class="guide-intro syntax-intro">
+      <h1>Syntax reference</h1>
+      <p>Explore the forms you can write in Tenon, from everyday expressions to GPU kernels and protocol models.</p>
+      <p class="reference-note">Checked against <a href="https://github.com/cpunion/tenon-lang/tree/1605c1a1a7e8985e722f045d71d25bb47b118532">compiler 1605c1a</a>. Examples include short fragments. Each section links to its grammar or implementation. <a href="#quote">Hygienic quote</a> and the other <a href="#review">open design decisions</a> are proposals.</p>
+    </header>
+    <nav class="syntax-index" aria-label="Reference sections">
+      <h2>In this reference</h2>
+      <div>
+        <a href="#notation">Source notation</a>
+        <a href="#declarations">Declarations and types</a>
+        <a href="#expressions">Expressions and control flow</a>
+        <a href="#verification">Contracts and verification</a>
+        <a href="#metaprogramming">Metaprogramming today</a>
+        <a href="#systems">Systems and GPU programming</a>
+        <a href="#domains">Domain-specific declarations</a>
+        <a href="#review">Open design decisions</a>
+      </div>
+    </nav>
+    <article class="guide-article">
+      <section class="guide-section" aria-labelledby="notation">
+        <h2 id="notation">Source notation</h2>
+        <div class="syntax-entry" id="names">
+          <h3><a href="#names">Names and separators</a></h3>
+          <pre><code>order_id   _   Int32   vec.Vec2</code></pre>
+          <p>Identifiers begin with an ASCII letter or underscore. Digits can follow. Several keywords are contextual in name positions. Newlines and semicolons separate statements. For example, <code>let _ = f()</code> discards a result. A final expression supplies the value of a block. Use <code>//</code> for line comments and <code>/* … */</code> for block comments.</p>
+        </div>
+        <div class="syntax-entry" id="literals">
+          <h3><a href="#literals">Numbers, booleans and units</a></h3>
+          <pre><code>1_000   0xFF   0b1010   0o755   1.25e-3   true   false</code></pre>
+          <p>The integer-literal unit suffixes are <code>B KiB MiB GiB</code>, <code>ms s m</code> and <code>items turns batches frames</code>. They occur in resource and pacing declarations, for example <code>33 ms</code>.</p>
+        </div>
+        <div class="syntax-entry" id="strings">
+          <h3><a href="#strings">Text and interpolation</a></h3>
+          <pre><code>"hello"    f"qty={qty}"    """multi-line text"""</code></pre>
+          <p>Double-quoted strings accept escapes. Triple-quoted text can span lines and is dedented. An f-string embeds expressions and desugars to text construction. A generated string containing Tenon source remains text until a generator asks the compiler to parse it.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/lexer.rs">Lexer</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2297">Block parser</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="declarations">
+        <h2 id="declarations">Declarations and types</h2>
+        <div class="syntax-entry" id="imports">
+          <h3><a href="#imports">Modules and visibility</a></h3>
+          <pre><code>import "std/core/types.tn"
+import mathlib.vec as v
+import std.text.text.*
+import demo.util.strings.{tag_label, shout as loud}</code></pre>
+          <p>Import a source file, package, wildcard or selected names. Use a dotted qualifier for names from a package. File imports also accept an alias. A declaration can expose a public name with <code>pub</code>. Package layout and dependency resolution come from tenon.toml.</p>
+        </div>
+        <div class="syntax-entry" id="const">
+          <h3><a href="#const">Constants and type names</a></h3>
+          <pre><code>pub const MAGIC UInt32 = 0xFF
+type Count = Int
+distinct type UserId = Int</code></pre>
+          <p>Constants have an explicit type. Aliases can carry predicates. The parser records the distinct modifier separately. Types can be qualified or versioned, for example <code>vec.Vec2</code> and <code>Order@v2</code>.</p>
+        </div>
+        <div class="syntax-entry" id="types">
+          <h3><a href="#types">Type constructors</a></h3>
+          <pre><code>List[Int]    Option[Int]    Result[Int, Text]
+(Int, Text)    fn(Int) Bool    dyn Display
+[UInt8; 16]    Array[UInt8, 16]</code></pre>
+          <p>Square brackets apply types and integer dimensions. Parentheses form tuple types. A fixed array has a literal length. Function types can omit the result. Integer widths, signedness and floating formats are named types. Backend precision rules apply separately.</p>
+        </div>
+        <div class="syntax-entry" id="records">
+          <h3><a href="#records">Records, fields and methods</a></h3>
+          <pre><code>record Point { x Int, y Int = 0 }
+Point { x = 3, y = 4 }</code></pre>
+          <p>Fields have names and types, optional defaults, attributes and inline where predicates. A record can contain methods, a record-wide where predicate, named invariants and groups of fields under <code>@axis(...)</code>. Field access uses a dot.</p>
+        </div>
+        <div class="syntax-entry" id="enums">
+          <h3><a href="#enums">Enums and payloads</a></h3>
+          <pre><code>enum Event { Tick, Count(Int), Pair(Int, Text) }</code></pre>
+          <p>Variants may have no payload, tuple payloads or named fields in braces. A variant declaration can carry a where predicate. Constructors and patterns are used with match. Option and Result use this vocabulary.</p>
+        </div>
+        <div class="syntax-entry" id="generic">
+          <h3><a href="#generic">Generic parameters and arguments</a></h3>
+          <pre><code>impl[K Hash + Eq, V] Map[K, V] { … }
+type Tensor[...Shape Int, DType = Float32] = …</code></pre>
+          <p>The grammar admits type parameters, interface bounds joined by +, integer parameters, comptime parameters, a variadic shape and defaults. Type arguments may include integer literals and named arguments such as DType = Float32. The forms and retained bounds depend on the enclosing declaration. In particular, the generic-parameter parser consumes an inline where predicate without storing it.</p>
+        </div>
+        <div class="syntax-entry" id="functions">
+          <h3><a href="#functions">Functions, parameters and effects</a></h3>
+          <pre><code>pub pure fn double(x Int) Int { x + x }
+fn bump(inout x Int) { x += 1 }</code></pre>
+          <p>The test runner discovers <code>test fn</code> declarations. Functions may be private or public, generic, pure, async, test, unsafe, comptime or ghost. The return type follows the parameter list, for example <code>fn f(x Int) Bool</code>. Parameters can be inout, comptime or refined inline. An effect list follows a slash. A generic function can declare <code>[effect E]</code>. The parser accepts a slash clause in function types but discards its effect names from the function-type AST.</p>
+        </div>
+        <div class="syntax-entry" id="interfaces">
+          <h3><a href="#interfaces">Interfaces, implementations and dynamic dispatch</a></h3>
+          <pre><code>interface OrdKey { pure fn key(self) Int }
+impl OrdKey for Int { pure fn key(self) Int { self } }</code></pre>
+          <p>Interfaces may declare associated types, generic methods, contracts and default method bodies. Implementations can supply associated types and methods or add inherent methods to a type. An interface writes <code>type Item</code> and an implementation writes <code>type Item = Int</code>. Receiver forms include self and inout self. Generic bounds select implementations statically. A dyn interface type permits dynamic calls. At this revision a duplicate implementation can pass checking and fail during code generation, and a missing unused associated type can pass checking.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L272">Item grammar</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2080">Type grammar</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.tn">Package example</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="expressions">
+        <h2 id="expressions">Expressions and control flow</h2>
+        <div class="syntax-entry" id="bindings">
+          <h3><a href="#bindings">Bindings, assignment and mutation</a></h3>
+          <pre><code>let (x, y) = pair
+var n Int = 0
+xs[i] = n
+mutate order { order.qty = order.qty - filled }</code></pre>
+          <p>let and var bind names or tuples, with optional type annotations. Assignment targets include names, fields and indices. Compound forms are +=, -=, *=, /=, &amp;=, |=, ^=, &lt;&lt;= and &gt;&gt;=. A mutate block groups changes to a named value for invariant checking.</p>
+        </div>
+        <div class="syntax-entry" id="operators">
+          <h3><a href="#operators">Operators</a></h3>
+          <pre><code>-x  !p  ~bits
+a * b  a / b  a % b  a + b  a - b  s ++ t
+x &lt;&lt; k  x &gt;&gt; k  a &amp; b  a ^ b  a | b
+a == b  a != b  a &lt; b  a &lt;= b  a &gt; b  a &gt;= b
+p &amp;&amp; q  p || q  p =&gt; q</code></pre>
+          <p>++ concatenates text. Boolean conjunction and disjunction short-circuit. In predicate expressions =&gt; means implication. The parser also accepts prefix move and returns the operand expression unchanged.</p>
+        </div>
+        <div class="syntax-entry" id="value-forms">
+          <h3><a href="#value-forms">Construction, projection and indexing</a></h3>
+          <pre><code>()    (x,)    (x, y)    pair.0
+[]    [a, b]    [0; 16]    xs[i]
+Point { x = a, y = b }.x</code></pre>
+          <p>Use parentheses for grouping or tuples. A bracketed sequence builds a list, and a semicolon with a literal count repeats an element for a fixed array. Qualified and versioned record constructors use the same brace form.</p>
+        </div>
+        <div class="syntax-entry" id="calls">
+          <h3><a href="#calls">Calls, closures and propagation</a></h3>
+          <pre><code>f(x, y)    f(key = v)    f[Int](x)
+obj.method(x)    Factory[Int].new()
+|x Int| x + 1    || 42    parse(input)?</code></pre>
+          <p>Calls accept positional or named arguments. A dot selects a field or method and can continue on a new line. Closures can have typed or inferred parameters. A postfix question mark propagates a failure from a supported result or option context.</p>
+        </div>
+        <div class="syntax-entry" id="casts">
+          <h3><a href="#casts">Conversions</a></h3>
+          <pre><code>x as Int32    x as? Percent    refine_cast[Percent](x)</code></pre>
+          <p>as and as? are operators. The fallible refinement cast produces a Result. refine_cast is a compiler-recognized call whose result type depends on the source and target refinement relationship.</p>
+        </div>
+        <div class="syntax-entry" id="branches">
+          <h3><a href="#branches">Branches, blocks and patterns</a></h3>
+          <pre><code>if p { a } else if q { b } else { c }
+match value { Some(x) if x &gt; 0 =&gt; x, _ =&gt; 0 }</code></pre>
+          <p>Blocks have local scope and can yield a value. Match arms accept alternatives with | and guards with if. Patterns include wildcard, binding, signed integer, boolean, string, tuple and qualified or unqualified enum constructors with nested payload patterns.</p>
+        </div>
+        <div class="syntax-entry" id="loops">
+          <h3><a href="#loops">Iteration and exits</a></h3>
+          <pre><code>while i &lt; n { i += 1 }
+for i in 0..n { … }
+for (key, value) in pairs { … }</code></pre>
+          <p>Ranges use two dots with an exclusive upper bound. For can bind a name or tuple. break and continue transfer loop control. return can carry a value. defer schedules a block at scope exit.</p>
+        </div>
+        <div class="syntax-entry" id="async">
+          <h3><a href="#async">Async functions and suspension</a></h3>
+          <pre><code>async fn fetch(seed Int) Int { await yield_val(seed) }
+await task    task.await</code></pre>
+          <p>Both await forms produce the same AST node. Futures, executors, block_on and synchronization primitives are calls or types in the runtime and standard library.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2401">Statements</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2582">Expressions and precedence</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L3653">Patterns</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.tn">Executable examples</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="verification">
+        <h2 id="verification">Contracts and verification</h2>
+        <div class="syntax-entry" id="nonnegative">
+          <h3><a href="#nonnegative">Refinement aliases and numeric constraints</a></h3>
+          <pre><code>type NonNegative[T] = T where self &gt;= 0
+pub fn value() NonNegative[Int] { 3 }</code></pre>
+          <p>This spelling already works for Int and Float64 examples. The verifier rejects a returned −1 for Int. The alias alone does not restrict T to numeric types. A Bool instantiation passed checking in a probe. The parser also discards interface bounds written on an alias parameter. Function bounds such as [T Marked] are checked at calls. A sound numeric bound for this example needs a decision about ordering, zero and which types can supply both.</p>
+        </div>
+        <div class="syntax-entry" id="contracts">
+          <h3><a href="#contracts">Predicates, preconditions and postconditions</a></h3>
+          <pre><code>fn bump(inout x Int) ensures x == old(x) + 1 { x += 1 }</code></pre>
+          <p>Use where with self on an alias, field or parameter. Functions and interface methods accept requires and ensures clauses, such as <code>requires len(xs) &gt; 0</code>. result names the returned value and old(expr) refers to the entry state in a contract. assert introduces a local obligation.</p>
+        </div>
+        <div class="syntax-entry" id="loop-spec">
+          <h3><a href="#loop-spec">Loop contracts</a></h3>
+          <pre><code>while i &lt; n
+    invariant 0 &lt;= i &amp;&amp; i &lt;= n
+    decreases n - i
+{ i += 1 }</code></pre>
+          <p>A while header can carry invariants and a decreasing measure. Proof results depend on the expression fragment and solver. A function that parses can still yield an unknown or unsupported verification result.</p>
+        </div>
+        <div class="syntax-entry" id="logic">
+          <h3><a href="#logic">Quantifiers and proof-only code</a></h3>
+          <pre><code>forall i in 0..n: p(i)
+exists i in 0..n: p(i)
+forall x Int where x &gt; 0 =&gt; q(x)</code></pre>
+          <p>The range forms bind one index. The typed universal form accepts multiple binders and an optional guard. lemma declarations, ghost fn and ghost blocks express proof steps. The parser also accepts the single-statement forms <code>ghost let</code> and <code>ghost assert</code>.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/refinements/advanced_verification.tn">Contract examples</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L1018">Alias parser</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/core/ops.tn">Standard interfaces</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="metaprogramming">
+        <h2 id="metaprogramming">Metaprogramming today</h2>
+        <div class="syntax-entry" id="comptime">
+          <h3><a href="#comptime">Compile-time evaluation and reflection</a></h3>
+          <pre><code>comptime { ct_fib(8) }
+comptime if T implements Display { … } else { … }
+comptime for f in fields_of[Point]() { … }</code></pre>
+          <p>Use comptime fn, blocks, conditionals and iteration. A comptime if may also compare types and select a branch during specialization. Reflection is exposed through calls such as type_name, type_kind, fields_of, field_names, field_count and is_subtype. These calls inspect compiler-defined metadata.</p>
+        </div>
+        <div class="syntax-entry" id="macro">
+          <h3><a href="#macro">Expression macros and name capture</a></h3>
+          <pre><code>pub macro add_one(x) { { let tmp = 1; x + tmp } }
+pub fn main() Int { let tmp = 40; add_one!(tmp) }</code></pre>
+          <p>A declarative macro accepts expression arguments and substitutes AST nodes by parameter name. An arrow body such as macro inc(x) =&gt; x + 1 is also accepted. In the complete two-line program above, JIT and LLVM AOT both return 2. Rename the internal tmp to temporary and both return 41. The macro-local binding can capture the caller’s argument.</p>
+        </div>
+        <div class="syntax-entry" id="generators">
+          <h3><a href="#generators">Generating expressions and declarations</a></h3>
+          <pre><code>comptime fn answer() Text { "pub fn generated() Int { 42 }" }
+answer!()</code></pre>
+          <p>At item scope a generator or comptime block can return Text or a list of source strings. The compiler parses those strings as declarations. In expressions, a typed generator can inspect argument TypeInfo and return a source template such as "$0 + 1". The expander substitutes printed argument text and reparses the expression. Repeating a placeholder can evaluate the argument more than once.</p>
+        </div>
+        <div class="syntax-entry" id="attributes">
+          <h3><a href="#attributes">Attributes and derivation</a></h3>
+          <pre><code>pub attr get(path Text)
+@get("/orders")
+@derive(Eq, Hash, ToJson, FromJson, JsonSchema)</code></pre>
+          <p>The three lines above illustrate separate annotation forms. The attribute grammar accepts @name with optional positional or named arguments. A user-declared attribute supplies metadata. The standard web library declares get, post, put, delete, patch, ws and sse this way. The compiler supplies the implementations of derive. Record derives include Eq, Hash and JsonSchema. Records and enums have JSON derives with the Serialize and Deserialize aliases. Attributes such as @rename, @tag and @skip_if_none customize serialization. Reflection and routing consume designated attributes.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L390">Macro syntax</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/comptime.rs#L391">Expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.tn">Working generators</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/derive.rs#L202">Built-in derives</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="systems">
+        <h2 id="systems">Systems and GPU programming</h2>
+        <div class="syntax-entry" id="abi">
+          <h3><a href="#abi">Foreign calls, layout and unsafe operations</a></h3>
+          <pre><code>extern "C" { fn strlen(s CStr) USize }
+bitfield Flags : UInt16 { enabled : 1 }
+union Word { f Float32, u UInt32 }</code></pre>
+          <p>Extern functions can be declared singly or in a block. The C signature grammar accepts inout and trailing variadic arguments (...). unsafe fn and unsafe blocks mark low-level operations. @link, @c_src and @export control linkage and export. @repr(C), @packed and @align configure layouts. Raw pointers, volatile access, size_of, align_of, offset_of and SIMD operations use types or calls.</p>
+        </div>
+        <div class="syntax-entry" id="resources">
+          <h3><a href="#resources">Resources, scheduling and target attributes</a></h3>
+          <pre><code>@linear    @arena    @fip    @no_heap_alloc    @checkfree
+@preemptible    @cfg(target_arch = "aarch64")
+@inline(always)    @cold</code></pre>
+          <p>These are attributes on declarations. Their consumers check resource usage, control allocation, insert preemption points, select target code or pass optimization hints to a backend. Changing a hint and changing a verifier obligation have different observable effects.</p>
+        </div>
+        <div class="syntax-entry" id="kernel">
+          <h3><a href="#kernel">Raw GPU kernels</a></h3>
+          <pre><code>@kernel(grid_x = 8, grid_y = 2, grid_z = 1)
+pub fn clear(inout out List[Float32]) {
+    out[gpu_global_id_y() * 8 + gpu_global_id_x()] = 0.0 as Float32
+}</code></pre>
+          <p>@kernel marks ordinary functions for shader lowering. @gpu_struct describes shader data. Thread coordinates and gpu_barrier are calls. E0842 checks barrier participation. With explicit bounds, E0843 checks pairs of writes to one buffer across invocations. Unbounded grids retain a precheck. The proof scope excludes read/write races. A portable raw kernel requesting Float64 is rejected with E0844.</p>
+        </div>
+        <div class="syntax-entry" id="gpu-graph">
+          <h3><a href="#gpu-graph">Tensor graphs and execution</a></h3>
+          <pre><code>@gpu_graph("tensor_dataflow")</code></pre>
+          <p>A graph attribute selects a compiler-recognized graph form. Matrix dimensions use existing generic syntax. tg_* operators are calls with per-operator CPU and shader support. The hosted runtime recognizes particular one- and two-layer Float32 graph shapes and offers Metal, CUDA and CPU policies with execution traces. Source export, hardware execution and numerical agreement are separate milestones for each target.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.tn">Systems example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/gpu-bounded-execution.md">Kernel proof scope</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/cross-target-semantics.md">Target evidence</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/gpu/runtime.tn">Hosted graph runtime</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="domains">
+        <h2 id="domains">Domain-specific declarations</h2>
+        <div class="syntax-entry" id="protocol">
+          <h3><a href="#protocol">Protocols and state machines</a></h3>
+          <pre><code>protocol state_machine Counter {
+    state { n Int = 0 }
+    action One when n == 0 { n = 1 }
+    laws { invariant Small: n &lt; 2 }
+}</code></pre>
+          <p>The protocol grammar admits a protocol kind, generic parameters, satisfies, laws and fault_model. A state machine has named initial state, guarded actions, fault actions and named invariants. tenon modelcheck explores transitions. At this revision an unsupported call on an assignment RHS can be skipped, and the 50,000-state cutoff can still yield PASS. Treat these outcomes as incomplete evidence. For application state, an enum and a match already express a transition function.</p>
+        </div>
+        <div class="syntax-entry" id="locks">
+          <h3><a href="#locks">Lock orders</a></h3>
+          <pre><code>lock_lattice KernelLocks { SessionLock &lt; StorageTxnLock &lt; ReceiptLock }
+@acquires("SessionLock", "StorageTxnLock")</code></pre>
+          <p>A lattice declaration names a lock order. The verifier consumes acquisition annotations. Removing the surface syntax would still require a way to pass orders and acquisitions to the checker.</p>
+        </div>
+        <div class="syntax-entry" id="evolution">
+          <h3><a href="#evolution">Schema evolution</a></h3>
+          <pre><code>evolution Order: v1 &lt;-&gt; v2
+…
+Order@v2 { amount = 1, note = None }</code></pre>
+          <p>An evolution declaration describes versions, a policy block, archive data, up/down functions and retain or allow_loss clauses. Records can carry @evolve, @field, @axis and capability annotations. The version suffix also appears on types and literals. Migrations and loss checks need both versions as input.</p>
+        </div>
+        <div class="syntax-entry" id="reactive">
+          <h3><a href="#reactive">Streams, views and subscribers</a></h3>
+          <pre><code>stream Events(id Text) Text { … }
+reactive view Timeline(id Text) { … }
+subscriber Feed(id Text) { … }</code></pre>
+          <p>A stream carries parameters, an item type and named properties. A view (optionally reactive) can have a from source, bounds, local bindings and output. A subscriber can bind a view and declare pacing and local_storage. Dotted keys and unit literals express policies. @partition, @reconciled, @sync_view, @client_binding and @channel_binding supply related metadata.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/protocols/fenced_lease.tn">Protocol and locking example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-verify/src/modelcheck.rs#L342">State explorer</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/evolution/order_v2.tn">Evolution example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/dast_mini/app.tn">Reactive example</a></p>
+      </section>
+      <section class="guide-section" aria-labelledby="review">
+        <h2 id="review">Open design decisions</h2>
+        <div class="syntax-entry" id="quote">
+          <h3><a href="#quote">Proposal · hygienic quote and splice</a></h3>
+          <pre><code>// Design sketch only
+quote expr { let tmp = 1; unquote(x) + tmp }</code></pre>
+          <p>quote would return an expression syntax node. unquote(x) would insert the caller’s node and preserve its binding. For the add_one!(tmp) example above, the required result is 41 even when both scopes contain tmp. The current grammar has no built-in quote, unquote or syntax-list splice. The spelling shown here is open for review.</p>
+        </div>
+        <div class="syntax-entry" id="quote-contract">
+          <h3><a href="#quote-contract">Which fragments and guarantees should quote support?</a></h3>
+
+          <p>Start with expression and declaration fragments so the same mechanism can implement add_one! and emit a protocol declaration. Decide whether type, pattern and statement fragments should follow. A single-node splice must match its context. A list splice needs a list position. Give introduced bindings fresh identities and keep definition-site helpers distinct from caller names. Intentional capture should require an explicit operation.</p>
+        </div>
+        <div class="syntax-entry" id="quote-tests">
+          <h3><a href="#quote-tests">What would qualify a quote implementation?</a></h3>
+
+          <p>Check nested quotes and splices, caller shadowing, same-named helpers across modules, and diagnostics at both call and definition sites. A macro that binds an effectful argument once must evaluate it once on JIT and AOT. Reject an expression spliced into a type position, verify contracts on generated declarations, and bound expansion depth and size. These are acceptance cases for a future implementation.</p>
+        </div>
+        <div class="syntax-entry" id="review-dsl">
+          <h3><a href="#review-dsl">Which domain syntax can move to libraries?</a></h3>
+
+          <p>Try a single state-machine definition as an enum plus transition function for application code and a quoted declaration for model checking. Compare reachable states, counterexamples and source locations. Apply the same test to evolution and reactive views before choosing any syntax to retire. Backend layout, solver meaning and hardware effects need explicit compiler interfaces even if a macro generates their input.</p>
+        </div>
+        <div class="syntax-entry" id="review-bounds">
+          <h3><a href="#review-bounds">Which generic constraints belong in interfaces?</a></h3>
+
+          <p>Decide whether NonNegative[T] requires a standard interface for ordering and zero, how literals resolve at T, and which numeric types participate. Check the bound on aliases, fields, arguments and returns. A useful negative test is NonNegative[Bool]. Decide duplicate-implementation and associated-type rules alongside this change.</p>
+        </div>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/comptime.rs#L946">Current macro expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/ast.rs">Current AST</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L1018">Current alias representation</a></p>
+      </section>
+    </article>
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <span>Open source under the MIT License.</span>
+      <a href="https://github.com/cpunion/tenon-lang">GitHub repository</a>
+    </div>
+  </footer>
+</body>
+</html>
