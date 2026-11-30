@@ -6970,6 +6970,26 @@ pub fn caller_impure_unsupported(x Int) Int
     }
 
     #[test]
+    fn portable_kernel_rejects_binary64_storage_and_intermediates() {
+        let fixtures = [
+            ("", "inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = (((16777216 + i) as Float64) - 16777216.0) as Float32"),
+            ("", "inout out List[Float32]", "let x = 16777217.0; out[gpu_global_id_x()] = x as Float32"),
+            ("", "inout out List[Float32]", "out[gpu_global_id_x()] = (16777217.0 - 16777216.0) as Float32"),
+            ("", "inout out List[Float32]", "let v Float64 = 2.0; out[gpu_global_id_x()] = v as Float32"),
+            ("type Wide = Float", "input List[Wide], inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = input[i] as Float32"),
+            ("@gpu_struct(\"std430\")\npub record Cell { value Float64 }", "input List[Cell], inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = input[i].value as Float32"),
+        ];
+        for (declarations, params, body) in fixtures {
+            let src = format!("{declarations}\n@kernel\npub fn probe({params}) {{ {body} }}");
+            let report = check_program(&parse(&src).unwrap());
+            assert!(report.diagnostics.iter().any(|d| d.code == "E0844" && d.message.contains("Float64")), "{src}: {:?}", report.diagnostics);
+        }
+        let src = "@kernel\npub fn probe(input List[Float32], inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = input[i] + 1.0 }\npub fn host(x Float64) Float64 { x + 1.0 }";
+        let report = check_program(&parse(src).unwrap());
+        assert!(report.ok, "{:?}", report.diagnostics);
+    }
+
+    #[test]
     fn p0_gpu_kernel_truthful_proofs_barriers_and_race_rejection() {
         // 1. Legitimate kernels pass check_program and MUST NOT emit any false disjoint-write
         //    race-freedom proof label (only separate barrier-uniformity check proof).
