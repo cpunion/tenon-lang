@@ -59,6 +59,14 @@ pub struct CapabilityCheckResult {
     pub compatible: bool,
 }
 
+#[derive(Clone, Copy)]
+struct TypeDefs<'a> {
+    pure_fns: &'a BTreeMap<String, FnDecl>,
+    aliases: &'a BTreeMap<String, TypeAliasDecl>,
+    enums: &'a BTreeMap<String, EnumDecl>,
+    records: &'a BTreeMap<String, RecordDecl>,
+}
+
 /// Compare two program revisions (`v1` deployed basis vs `v2` candidate) using SMT compatibility deduction.
 pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
     let v1_hash = receipt_hash(v1);
@@ -68,8 +76,23 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
     let v2_pure = collect_pure_fns(v2);
     let v1_aliases = collect_type_aliases(v1);
     let v2_aliases = collect_type_aliases(v2);
+    let v1_enums = collect_enums(v1);
     let v2_enums = collect_enums(v2);
+    let v1_records = collect_all_records(v1);
     let v2_records = collect_all_records(v2);
+
+    let v1_defs = TypeDefs {
+        pure_fns: &v1_pure,
+        aliases: &v1_aliases,
+        enums: &v1_enums,
+        records: &v1_records,
+    };
+    let v2_defs = TypeDefs {
+        pure_fns: &v2_pure,
+        aliases: &v2_aliases,
+        enums: &v2_enums,
+        records: &v2_records,
+    };
 
     let v1_entities = collect_evolve_records(v1);
     let v2_entities = collect_evolve_records(v2);
@@ -100,12 +123,8 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
             eid,
             rec1,
             rec2,
-            &v1_pure,
-            &v2_pure,
-            &v1_aliases,
-            &v2_aliases,
-            &v2_enums,
-            &v2_records,
+            v1_defs,
+            v2_defs,
             v2_evolutions.get(&rec2.name),
         );
         // If an explicit `evolution` lens is declared, release safety ALWAYS requires that lens
@@ -177,6 +196,25 @@ pub fn verify_pure_migration_fns(
     };
     let aliases = collect_type_aliases(program);
     let enums = collect_enums(program);
+    let defs = TypeDefs {
+        pure_fns: &pure_fns,
+        aliases: &aliases,
+        enums: &enums,
+        records: &records,
+    };
+
+    // Validate exact function signatures before running the solver.
+    validate_lens_signatures(
+        rec1,
+        rec2,
+        None,
+        None,
+        up_fn,
+        down_fn,
+        reup_fn,
+        retain_fields,
+        allow_loss_fields,
+    )?;
 
     let f1_map = index_fields_by_identity(rec1);
     let f2_map = index_fields_by_identity(rec2);
@@ -190,14 +228,12 @@ pub fn verify_pure_migration_fns(
         v2_record_name,
         v1_record_name,
         v2_record_name,
+        None,
+        None,
         rec1,
         rec2,
-        &pure_fns,
-        &pure_fns,
-        &aliases,
-        &aliases,
-        &enums,
-        &records,
+        defs,
+        defs,
         &[],
         Some(up_fn),
         Some(down_fn),
@@ -208,18 +244,355 @@ pub fn verify_pure_migration_fns(
     ))
 }
 
+fn types_equal_exact(a: &TypeExpr, b: &TypeExpr) -> bool {
+    match (a, b) {
+        (
+            TypeExpr::Named {
+                name: na,
+                version: va,
+                args: aa,
+                ..
+            },
+            TypeExpr::Named {
+                name: nb,
+                version: vb,
+                args: ab,
+                ..
+            },
+        ) => {
+            let same_name = if na == nb {
+                true
+            } else if aa.is_empty() && ab.is_empty() && va.is_none() && vb.is_none() {
+                matches!(
+                    (ScalarKind::from_name(na), ScalarKind::from_name(nb)),
+                    (Some(ka), Some(kb)) if ka == kb
+                )
+            } else {
+                false
+            };
+            same_name
+                && va == vb
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab.iter()).all(|(x, y)| types_equal_exact(x, y))
+        }
+        (TypeExpr::Tuple(aa, _), TypeExpr::Tuple(ab, _)) => {
+            aa.len() == ab.len() && aa.iter().zip(ab.iter()).all(|(x, y)| types_equal_exact(x, y))
+        }
+        (
+            TypeExpr::Array {
+                elem: ea, len: la, ..
+            },
+            TypeExpr::Array {
+                elem: eb, len: lb, ..
+            },
+        ) => la == lb && types_equal_exact(ea, eb),
+        (
+            TypeExpr::Dyn {
+                interface: ia,
+                args: aa,
+                ..
+            },
+            TypeExpr::Dyn {
+                interface: ib,
+                args: ab,
+                ..
+            },
+        ) => {
+            ia == ib
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab.iter()).all(|(x, y)| types_equal_exact(x, y))
+        }
+        (
+            TypeExpr::Fn {
+                params: pa,
+                ret: ra,
+                ..
+            },
+            TypeExpr::Fn {
+                params: pb,
+                ret: rb,
+                ..
+            },
+        ) => {
+            pa.len() == pb.len()
+                && pa.iter().zip(pb.iter()).all(|(x, y)| types_equal_exact(x, y))
+                && match (ra, rb) {
+                    (Some(x), Some(y)) => types_equal_exact(x, y),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn expect_record_type(
+    ty: &TypeExpr,
+    rec_name: &str,
+    expected_ver: Option<&str>,
+    role: &str,
+) -> Result<(), String> {
+    let TypeExpr::Named {
+        name,
+        version,
+        args,
+        ..
+    } = ty
+    else {
+        return Err(format!(
+            "{role}: expected record type `{rec_name}`, found `{}`",
+            ty.display_name()
+        ));
+    };
+    if !args.is_empty() || name != rec_name {
+        return Err(format!(
+            "{role}: expected record type `{rec_name}`, found `{}`",
+            ty.display_name()
+        ));
+    }
+    if let (Some(found_ver), Some(want_ver)) = (version.as_deref(), expected_ver) {
+        if found_ver != want_ver {
+            return Err(format!(
+                "{role}: expected `{rec_name}@{want_ver}`, found `{rec_name}@{found_ver}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn extract_up_return_types<'a>(
+    ret_ty: &'a TypeExpr,
+    rec2_name: &str,
+    v2_ver: Option<&str>,
+    role: &str,
+) -> Result<Option<&'a TypeExpr>, String> {
+    if let TypeExpr::Tuple(elems, _) = ret_ty {
+        if elems.len() != 2 {
+            return Err(format!(
+                "{role}: expected `{rec2_name}` or `({rec2_name}, Archive)`, found `{}`",
+                ret_ty.display_name()
+            ));
+        }
+        expect_record_type(&elems[0], rec2_name, v2_ver, role)?;
+        Ok(Some(&elems[1]))
+    } else {
+        expect_record_type(ret_ty, rec2_name, v2_ver, role)?;
+        Ok(None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_lens_signatures<'a>(
+    rec1: &RecordDecl,
+    rec2: &RecordDecl,
+    v1_ver: Option<&str>,
+    v2_ver: Option<&str>,
+    up_fn: &'a FnDecl,
+    down_fn: &FnDecl,
+    reup_fn: Option<&FnDecl>,
+    retain_fields: &[String],
+    allow_loss_fields: &[String],
+) -> Result<Option<&'a TypeExpr>, String> {
+    for (label, f) in [("up", up_fn), ("down", down_fn)] {
+        if !f.type_params.is_empty() || f.is_async {
+            return Err(format!(
+                "{label} (`{}`): generic or async migration functions are unsupported",
+                f.name
+            ));
+        }
+        if f.params.iter().any(|p| p.is_inout) {
+            return Err(format!(
+                "{label} (`{}`): `inout` parameters are unsupported",
+                f.name
+            ));
+        }
+    }
+
+    if up_fn.params.len() != 1 {
+        return Err(format!(
+            "up (`{}`): expected 1 parameter of type `{}`, found {}",
+            up_fn.name,
+            rec1.name,
+            up_fn.params.len()
+        ));
+    }
+    expect_record_type(
+        &up_fn.params[0].ty,
+        &rec1.name,
+        v1_ver,
+        &format!("up (`{}`) parameter `{}`", up_fn.name, up_fn.params[0].name),
+    )?;
+    let up_ret = up_fn
+        .ret_ty
+        .as_ref()
+        .ok_or_else(|| format!("up (`{}`): missing return type", up_fn.name))?;
+    let archive_ty = extract_up_return_types(
+        up_ret,
+        &rec2.name,
+        v2_ver,
+        &format!("up (`{}`) return type", up_fn.name),
+    )?;
+
+    let expected_down_arity = if archive_ty.is_some() { 2 } else { 1 };
+    if down_fn.params.len() != expected_down_arity {
+        return Err(format!(
+            "down (`{}`): expected {} parameter(s), found {}",
+            down_fn.name,
+            expected_down_arity,
+            down_fn.params.len()
+        ));
+    }
+    expect_record_type(
+        &down_fn.params[0].ty,
+        &rec2.name,
+        v2_ver,
+        &format!(
+            "down (`{}`) parameter `{}`",
+            down_fn.name, down_fn.params[0].name
+        ),
+    )?;
+    if let Some(arch_ty) = archive_ty {
+        if !types_equal_exact(&down_fn.params[1].ty, arch_ty) {
+            return Err(format!(
+                "down (`{}`) archive parameter `{}`: expected `{}`, found `{}`",
+                down_fn.name,
+                down_fn.params[1].name,
+                arch_ty.display_name(),
+                down_fn.params[1].ty.display_name()
+            ));
+        }
+    }
+    let down_ret = down_fn
+        .ret_ty
+        .as_ref()
+        .ok_or_else(|| format!("down (`{}`): missing return type", down_fn.name))?;
+    expect_record_type(
+        down_ret,
+        &rec1.name,
+        v1_ver,
+        &format!("down (`{}`) return type", down_fn.name),
+    )?;
+
+    if let Some(reup) = reup_fn {
+        if !reup.type_params.is_empty() || reup.is_async {
+            return Err(format!(
+                "reup (`{}`): generic or async migration functions are unsupported",
+                reup.name
+            ));
+        }
+        if reup.params.iter().any(|p| p.is_inout) {
+            return Err(format!(
+                "reup (`{}`): `inout` parameters are unsupported",
+                reup.name
+            ));
+        }
+        if reup.params.is_empty() {
+            return Err(format!(
+                "reup (`{}`): expected first parameter of type `{}`",
+                reup.name, rec1.name
+            ));
+        }
+        expect_record_type(
+            &reup.params[0].ty,
+            &rec1.name,
+            v1_ver,
+            &format!("reup (`{}`) parameter `{}`", reup.name, reup.params[0].name),
+        )?;
+        let reup_ret = reup
+            .ret_ty
+            .as_ref()
+            .ok_or_else(|| format!("reup (`{}`): missing return type", reup.name))?;
+        let reup_arch_ty = extract_up_return_types(
+            reup_ret,
+            &rec2.name,
+            v2_ver,
+            &format!("reup (`{}`) return type", reup.name),
+        )?;
+        match (archive_ty, reup_arch_ty) {
+            (Some(a), Some(b)) if types_equal_exact(a, b) => {}
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "reup (`{}`) archive return type does not match up (`{}`)",
+                    reup.name, up_fn.name
+                ));
+            }
+        }
+        let mut remaining_retained: Vec<&String> = retain_fields
+            .iter()
+            .filter(|rf| !allow_loss_fields.contains(rf))
+            .collect();
+        let mut saw_prev_arch = false;
+        for p in reup.params.iter().skip(1) {
+            let named_pos = remaining_retained
+                .iter()
+                .position(|rf| p.name == **rf || p.name == format!("retained_{rf}"));
+            let field_matches = |rf: &str| {
+                rec2.fields
+                    .iter()
+                    .any(|f| f.name == rf && types_equal_exact(&f.ty, &p.ty))
+            };
+            if let Some(pos) = named_pos {
+                let rf = remaining_retained[pos];
+                if !field_matches(rf) {
+                    return Err(format!(
+                        "reup (`{}`) retained parameter `{}`: type `{}` does not match `{}.{}`",
+                        reup.name,
+                        p.name,
+                        p.ty.display_name(),
+                        rec2.name,
+                        rf
+                    ));
+                }
+                remaining_retained.remove(pos);
+            } else if archive_ty.is_some_and(|at| types_equal_exact(&p.ty, at)) && !saw_prev_arch {
+                saw_prev_arch = true;
+            } else {
+                let mut candidates = remaining_retained
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rf)| field_matches(rf));
+                let first = candidates.next().map(|(pos, _)| pos);
+                if candidates.next().is_some() {
+                    return Err(format!(
+                        "reup (`{}`) parameter `{}` is ambiguous; name it `retained_<field>`",
+                        reup.name, p.name
+                    ));
+                }
+                if let Some(pos) = first {
+                    remaining_retained.remove(pos);
+                } else {
+                    return Err(format!(
+                        "reup (`{}`) unexpected parameter `{}` of type `{}`",
+                        reup.name,
+                        p.name,
+                        p.ty.display_name()
+                    ));
+                }
+            }
+        }
+        if let Some(missing) = remaining_retained.first() {
+            return Err(format!(
+                "reup (`{}`): missing retained input parameter for `{}`",
+                reup.name, missing
+            ));
+        }
+    }
+
+    Ok(archive_ty)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarSort {
     Int(ScalarKind),
     Text,
-    Opaque,
     Bool,
 }
 
 impl ScalarSort {
     fn to_smt(self) -> SmtSort {
         match self {
-            ScalarSort::Int(_) | ScalarSort::Text | ScalarSort::Opaque => SmtSort::Int,
+            ScalarSort::Int(_) | ScalarSort::Text => SmtSort::Int,
             ScalarSort::Bool => SmtSort::Bool,
         }
     }
@@ -229,42 +602,61 @@ fn field_scalar_sort(
     ty: &TypeExpr,
     aliases: &BTreeMap<String, TypeAliasDecl>,
 ) -> Result<ScalarSort, String> {
-    let base = resolve_alias_base(ty, aliases);
-    let name = base.display_name();
+    let base = resolve_alias_base(ty, aliases)?;
+    let TypeExpr::Named { name, args, .. } = base else {
+        return Err(format!(
+            "unmodeled scalar type `{}` in evolution verifier",
+            ty.display_name()
+        ));
+    };
+    if !args.is_empty() {
+        return Err(format!(
+            "unmodeled generic scalar type `{}` in evolution verifier",
+            ty.display_name()
+        ));
+    }
     if name == "Bool" {
         Ok(ScalarSort::Bool)
-    } else if let Some(k) = ScalarKind::from_name(&name).filter(|k| k.is_int()) {
+    } else if let Some(k) = ScalarKind::from_name(name).filter(|k| k.is_int()) {
         Ok(ScalarSort::Int(k))
     } else if name == "Text" {
         Ok(ScalarSort::Text)
-    } else if ScalarKind::from_name(&name).is_some_and(|k| k.is_float()) {
+    } else if ScalarKind::from_name(name).is_some_and(|k| k.is_float()) {
         Err(format!(
             "floating-point field type `{}` is not yet supported in evolution lens SMT",
             name
         ))
     } else {
-        // Opaque discrete scalar domain (e.g. distinct ID / String-like type)
-        Ok(ScalarSort::Opaque)
+        Err(format!(
+            "unmodeled type `{}` in evolution verifier",
+            ty.display_name()
+        ))
     }
 }
 
 fn resolve_alias_base<'a>(
     ty: &'a TypeExpr,
     aliases: &'a BTreeMap<String, TypeAliasDecl>,
-) -> &'a TypeExpr {
+) -> Result<&'a TypeExpr, String> {
     let mut cur = ty;
     let mut seen = BTreeSet::new();
     while let TypeExpr::Named { name, args, .. } = cur {
-        if !args.is_empty() || !seen.insert(name.as_str()) {
-            break;
-        }
         if let Some(ta) = aliases.get(name) {
+            if !args.is_empty() {
+                return Err(format!(
+                    "generic type alias `{}` is not supported in evolution verifier",
+                    cur.display_name()
+                ));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(format!("recursive type alias `{}`", name));
+            }
             cur = &ta.base;
         } else {
             break;
         }
     }
-    cur
+    Ok(cur)
 }
 
 // A leading 1 byte makes this encoding injective, including for strings starting with NUL.
@@ -285,7 +677,7 @@ fn int_domain(kind: ScalarKind, term: &str) -> String {
 }
 
 fn is_option_type(ty: &TypeExpr) -> bool {
-    matches!(ty, TypeExpr::Named { name, .. } if name == "Option")
+    matches!(ty, TypeExpr::Named { name, args, .. } if name == "Option" && args.len() == 1)
 }
 
 fn option_inner_type(ty: &TypeExpr) -> Option<&TypeExpr> {
@@ -295,62 +687,111 @@ fn option_inner_type(ty: &TypeExpr) -> Option<&TypeExpr> {
     }
 }
 
-fn encode_record_predicates(
-    rec: &RecordDecl,
-    field_terms: &BTreeMap<String, String>,
-    pure_scope: &BTreeMap<String, FnDecl>,
-    aliases: &BTreeMap<String, TypeAliasDecl>,
-) -> Result<String, String> {
-    let enums = BTreeMap::new();
-    let records = BTreeMap::new();
-    let mut eval = LensEval::new(pure_scope, &enums, &records, &[], aliases);
-    let mut env = BTreeMap::new();
-    for f in &rec.fields {
-        let term = field_terms
-            .get(&f.name)
-            .ok_or_else(|| format!("missing field `{}`", f.name))?;
-        let sort = field_scalar_sort(&f.ty, aliases)?;
-        // Constructed types need their full payload to participate in predicates.
-        // The term map contains only their tag; leave such references unsupported.
-        if sort != ScalarSort::Opaque {
-            env.insert(
-                f.name.clone(),
-                SymVal::Scalar {
-                    sort,
-                    term: term.clone(),
-                },
-            );
+fn result_inner_types(ty: &TypeExpr) -> Option<(&TypeExpr, &TypeExpr)> {
+    match ty {
+        TypeExpr::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
+            Some((&args[0], &args[1]))
         }
+        _ => None,
     }
-    for f in &rec.fields {
-        if let Some(value) = env.get(&f.name).cloned() {
-            eval.require_type(&f.ty, &value, &env)?;
-            if let Some(pred) = &f.predicate {
-                let mut local = env.clone();
-                local.insert("self".into(), value);
-                let test = LensEval::expect_bool(&eval.eval_expr(pred, &local)?)?;
-                eval.require(test);
+}
+
+/// Checks whether two field types from V1 and V2 share a compatible structural carrier
+/// so they can be compared directly on a union symbolic domain without a lens.
+///
+/// Refinements (type aliases, enum variant additions/deletions) are intentionally allowed
+/// here so Z3 can distinguish `HotfixCompatible`, `WideningBackwardSafe`, and `NarrowingBreaking`
+/// with concrete counterexamples (e.g. deleted enum variant `Legacy`).
+/// Machine integer width changes (`Int64` vs `Int8`), distinct scalar sorts, nested record field
+/// additions/removals, or mismatched shared enum variant payload shapes are rejected as breaking.
+fn types_structurally_compatible(
+    ty1: &TypeExpr,
+    v1_defs: TypeDefs<'_>,
+    ty2: &TypeExpr,
+    v2_defs: TypeDefs<'_>,
+    visiting: &mut BTreeSet<(String, String)>,
+) -> bool {
+    let Ok(b1) = resolve_alias_base(ty1, v1_defs.aliases) else {
+        return false;
+    };
+    let Ok(b2) = resolve_alias_base(ty2, v2_defs.aliases) else {
+        return false;
+    };
+    match (b1, b2) {
+        (TypeExpr::Tuple(a, _), TypeExpr::Tuple(b, _)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|(x, y)| types_structurally_compatible(x, v1_defs, y, v2_defs, visiting))
+        }
+        (
+            TypeExpr::Named {
+                name: n1, args: a1, ..
+            },
+            TypeExpr::Named {
+                name: n2, args: a2, ..
+            },
+        ) => {
+            if n1 == "Option" && n2 == "Option" && a1.len() == 1 && a2.len() == 1 {
+                return types_structurally_compatible(&a1[0], v1_defs, &a2[0], v2_defs, visiting);
             }
-        } else if f.predicate.is_some() || aliases.contains_key(&f.ty.display_name()) {
-            return Err(format!("unmodeled refined field `{}`", f.name));
+            if n1 == "Result" && n2 == "Result" && a1.len() == 2 && a2.len() == 2 {
+                return types_structurally_compatible(&a1[0], v1_defs, &a2[0], v2_defs, visiting)
+                    && types_structurally_compatible(&a1[1], v1_defs, &a2[1], v2_defs, visiting);
+            }
+            if !a1.is_empty() || !a2.is_empty() {
+                return false;
+            }
+            if n1 == "Bool" && n2 == "Bool" {
+                return true;
+            }
+            if n1 == "Text" && n2 == "Text" {
+                return true;
+            }
+            if let (Some(k1), Some(k2)) = (ScalarKind::from_name(n1), ScalarKind::from_name(n2)) {
+                return k1.is_int() && k1 == k2;
+            }
+            if n1 != n2 {
+                return false;
+            }
+            let key = (n1.clone(), n2.clone());
+            if !visiting.insert(key.clone()) {
+                return false;
+            }
+            let ok = if let (Some(e1), Some(e2)) = (v1_defs.enums.get(n1), v2_defs.enums.get(n2)) {
+                let v2_variants: BTreeMap<&str, _> =
+                    e2.variants.iter().map(|v| (v.name.as_str(), v)).collect();
+                e1.variants.iter().all(|v1| match v2_variants.get(v1.name.as_str()) {
+                    None => true,
+                    Some(v2) => {
+                        v1.fields.len() == v2.fields.len()
+                            && v1.fields.iter().zip(v2.fields.iter()).all(|(f1, f2)| {
+                                types_structurally_compatible(
+                                    &f1.ty, v1_defs, &f2.ty, v2_defs, visiting,
+                                )
+                            })
+                    }
+                })
+            } else if let (Some(r1), Some(r2)) = (v1_defs.records.get(n1), v2_defs.records.get(n2))
+            {
+                let f1_map = index_fields_by_identity(r1);
+                let f2_map = index_fields_by_identity(r2);
+                f1_map.len() == f2_map.len()
+                    && f1_map.iter().all(|(slot, f1)| {
+                        f2_map.get(slot).is_some_and(|f2| {
+                            types_structurally_compatible(
+                                &f1.ty, v1_defs, &f2.ty, v2_defs, visiting,
+                            )
+                        })
+                    })
+            } else {
+                false
+            };
+            visiting.remove(&key);
+            ok
         }
+        _ => false,
     }
-    env.insert(
-        "self".into(),
-        SymVal::Record {
-            name: rec.name.clone(),
-            fields: env.clone(),
-        },
-    );
-    for pred in rec
-        .where_clauses
-        .iter()
-        .chain(rec.invariants.iter().map(|inv| &inv.expr))
-    {
-        let test = LensEval::expect_bool(&eval.eval_expr(pred, &env)?)?;
-        eval.require(test);
-    }
-    Ok(conjoin(&eval.safety_obligations))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,12 +799,8 @@ fn compare_record_versions(
     eid: &str,
     rec1: &RecordDecl,
     rec2: &RecordDecl,
-    v1_pure: &BTreeMap<String, FnDecl>,
-    v2_pure: &BTreeMap<String, FnDecl>,
-    v1_aliases: &BTreeMap<String, TypeAliasDecl>,
-    v2_aliases: &BTreeMap<String, TypeAliasDecl>,
-    v2_enums: &BTreeMap<String, EnumDecl>,
-    v2_records: &BTreeMap<String, RecordDecl>,
+    v1_defs: TypeDefs<'_>,
+    v2_defs: TypeDefs<'_>,
     evo_lens: Option<&EvolutionDecl>,
 ) -> EntityCompatReport {
     let f1_map = index_fields_by_identity(rec1);
@@ -377,7 +814,10 @@ fn compare_record_versions(
     for (slot, f2) in &f2_map {
         if !f1_map.contains_key(slot) {
             added_all.push(f2.name.clone());
-            if f2.default.is_some() || is_option_type(&f2.ty) {
+            let f2_is_option = resolve_alias_base(&f2.ty, v2_defs.aliases)
+                .map(is_option_type)
+                .unwrap_or(false);
+            if f2.default.is_some() || f2_is_option {
                 added_optional.push(f2.name.clone());
                 notes.push(format!(
                     "field `{}` added with default/Option: backward-compatible, mark `retain_on_downgrade`",
@@ -406,9 +846,13 @@ fn compare_record_versions(
                 ));
             }
             Some(f2) => {
-                let t1 = normalize_base_type_name(&f1.ty, v1_aliases);
-                let t2 = normalize_base_type_name(&f2.ty, v2_aliases);
-                if t1 != t2 {
+                if !types_structurally_compatible(
+                    &f1.ty,
+                    v1_defs,
+                    &f2.ty,
+                    v2_defs,
+                    &mut BTreeSet::new(),
+                ) {
                     breaking_schema_changes.push(format!(
                         "field `{}` changed type from `{}` to `{}`",
                         f1.name,
@@ -426,159 +870,163 @@ fn compare_record_versions(
         }
     }
 
-    // Build shared variable declarations & exact field substitution maps for P1 and P2.
-    let mut shared_vars: BTreeMap<String, SmtSort> = BTreeMap::new();
-    let mut v1_field_terms: BTreeMap<String, String> = BTreeMap::new();
-    let mut v2_field_terms: BTreeMap<String, String> = BTreeMap::new();
-    let mut encode_err: Option<String> = None;
-
-    for (slot, f1) in &f1_map {
-        let var = f1.name.clone();
-        let sort = match field_scalar_sort(&f1.ty, v1_aliases) {
-            Ok(s) => s.to_smt(),
-            Err(e) => {
-                encode_err.get_or_insert(e);
-                SmtSort::Int
-            }
-        };
-        shared_vars.insert(var.clone(), sort);
-        v1_field_terms.insert(f1.name.clone(), var.clone());
-        if let Some(f2) = f2_map.get(slot) {
-            v2_field_terms.insert(f2.name.clone(), var);
-        }
-    }
-    // Include newly added v2 fields so v2 predicates over added fields are encoded (not dropped!).
-    // When an added field has a default value, use that default term in the upgrade check.
-    let mut v2_up_field_terms = v2_field_terms.clone();
-    let mut defaults = LensEval::new(v2_pure, v2_enums, v2_records, &[], v2_aliases);
-    for (slot, f2) in &f2_map {
-        if !f1_map.contains_key(slot) {
-            let mut var = format!("v2_added__{}", f2.name);
-            while shared_vars.contains_key(&var) {
-                var.push('_');
-            }
-            let sort = if is_option_type(&f2.ty) {
-                SmtSort::Int
-            } else {
-                match field_scalar_sort(&f2.ty, v2_aliases) {
-                    Ok(s) => s.to_smt(),
-                    Err(e) => {
-                        encode_err.get_or_insert(e);
-                        SmtSort::Int
-                    }
-                }
-            };
-            shared_vars.insert(var.clone(), sort);
-            v2_field_terms.insert(f2.name.clone(), var.clone());
-            if let Some(def) = &f2.default {
-                match defaults.eval_expr(def, &BTreeMap::new()) {
-                    Ok(SymVal::Scalar { term, .. }) | Ok(SymVal::Enum { tag: term, .. }) => {
-                        v2_up_field_terms.insert(f2.name.clone(), term);
-                    }
-                    Ok(_) => {
-                        encode_err
-                            .get_or_insert_with(|| format!("unsupported default for {}", f2.name));
-                    }
-                    Err(e) => {
-                        encode_err.get_or_insert(e);
-                    }
-                }
-            } else {
-                v2_up_field_terms.insert(f2.name.clone(), var);
-            }
-        }
-    }
-
-    let p1_res = encode_record_predicates(rec1, &v1_field_terms, v1_pure, v1_aliases);
-    let p2_up_res = encode_record_predicates(rec2, &v2_up_field_terms, v2_pure, v2_aliases);
-    let p2_res = encode_record_predicates(rec2, &v2_field_terms, v2_pure, v2_aliases);
-
-    let (upgrade_safe, downgrade_safe, counterexample, residual_domain, verdict) = match (
-        encode_err, p1_res, p2_up_res, p2_res,
-    ) {
-        (Some(err), _, _, _)
-        | (None, Err(err), _, _)
-        | (None, _, Err(err), _)
-        | (None, _, _, Err(err)) => {
-            notes.push(format!("SMT unencodable predicate (Fail-Closed): {}", err));
+    let (upgrade_safe, downgrade_safe, counterexample, residual_domain, verdict) =
+        if !breaking_schema_changes.is_empty() {
             (
                 false,
                 false,
                 BTreeMap::new(),
-                Some(format!("unencodable predicate: {}", err)),
+                Some(breaking_schema_changes.join("; ")),
                 CompatVerdict::DivergentBreaking,
             )
-        }
-        (None, Ok(p1), Ok(p2_up), Ok(p2)) => {
-            let mut q_up = SmtQuery::new(BTreeMap::new());
-            for (v, s) in &shared_vars {
-                q_up.vars.insert(v.clone(), *s);
-            }
-            q_up.premises.push(p1.clone());
-            defaults.safety_obligations.push(p2_up);
-            q_up.goal = conjoin(&defaults.safety_obligations);
-            let up_res = q_up.solve();
+        } else {
+            let mut cmp_eval = LensEval::new(v1_defs.enums, v2_defs.enums, &[]);
+            let build_res = (|| -> Result<_, String> {
+                let mut v1_fields = BTreeMap::new();
+                let mut v2_fields = BTreeMap::new();
+                let mut v2_up_fields = BTreeMap::new();
 
-            let mut q_down = SmtQuery::new(BTreeMap::new());
-            for (v, s) in &shared_vars {
-                q_down.vars.insert(v.clone(), *s);
-            }
-            q_down.premises.push(p2.clone());
-            q_down.goal = p1.clone();
-            let down_res = q_down.solve();
+                for (slot, f1) in &f1_map {
+                    let f2 = f2_map
+                        .get(slot)
+                        .ok_or_else(|| format!("missing field `{}` in v2", f1.name))?;
+                    let sym = cmp_eval.fresh_sym_for_union_type(
+                        &f1.ty, v1_defs, &f2.ty, v2_defs,
+                    )?;
+                    v1_fields.insert(f1.name.clone(), sym.clone());
+                    v2_fields.insert(f2.name.clone(), sym.clone());
+                    v2_up_fields.insert(f2.name.clone(), sym);
+                }
 
-            let up_ok = matches!(up_res, SmtOutcome::Proved) && breaking_schema_changes.is_empty();
-            let down_ok = matches!(down_res, SmtOutcome::Proved)
-                && added_optional.is_empty()
-                && breaking_schema_changes.is_empty();
-
-            let mut ce_out = BTreeMap::new();
-            let mut res_dom = None;
-            let verdict = if !breaking_schema_changes.is_empty() {
-                res_dom = Some(breaking_schema_changes.join("; "));
-                CompatVerdict::DivergentBreaking
-            } else {
-                match (&up_res, &down_res) {
-                    (SmtOutcome::Proved, SmtOutcome::Proved) if added_optional.is_empty() => {
-                        notes.push(
-                            "SMT proved P_v1 <=> P_v2: zero-downtime HotfixCompatible".into(),
-                        );
-                        CompatVerdict::HotfixCompatible
+                // Include newly added v2 fields so v2 predicates & nested refinements over added
+                // fields are encoded (never silently dropped).
+                let mut default_obligations = Vec::new();
+                for (slot, f2) in &f2_map {
+                    if !f1_map.contains_key(slot) {
+                        let any_v2 = cmp_eval.fresh_sym_for_type(&f2.ty, v2_defs)?;
+                        v2_fields.insert(f2.name.clone(), any_v2.clone());
+                        if let Some(def) = &f2.default {
+                            let saved = std::mem::take(&mut cmp_eval.safety_obligations);
+                            let def_val = cmp_eval.eval_expr(def, &BTreeMap::new(), v2_defs)?;
+                            default_obligations
+                                .extend(std::mem::replace(&mut cmp_eval.safety_obligations, saved));
+                            v2_up_fields.insert(f2.name.clone(), def_val);
+                        } else if resolve_alias_base(&f2.ty, v2_defs.aliases)
+                            .map(is_option_type)
+                            .unwrap_or(false)
+                        {
+                            let none_tag = cmp_eval.tag_of("None");
+                            let mut possible_tags = BTreeSet::new();
+                            possible_tags.insert(none_tag);
+                            v2_up_fields.insert(
+                                f2.name.clone(),
+                                SymVal::Enum {
+                                    tag: none_tag.to_string(),
+                                    possible_tags,
+                                    payloads: BTreeMap::new(),
+                                },
+                            );
+                        } else {
+                            v2_up_fields.insert(f2.name.clone(), any_v2);
+                        }
                     }
-                    (SmtOutcome::Proved, _) => {
-                        if let SmtOutcome::Counterexample(ce) = down_res {
-                            ce_out = ce;
+                }
+
+                let v1_rec = SymVal::Record {
+                    name: rec1.name.clone(),
+                    fields: v1_fields,
+                };
+                let v2_up_rec = SymVal::Record {
+                    name: rec2.name.clone(),
+                    fields: v2_up_fields,
+                };
+                let v2_rec = SymVal::Record {
+                    name: rec2.name.clone(),
+                    fields: v2_fields,
+                };
+
+                let p1 = cmp_eval
+                    .collect_obligations(|e| e.check_record_value(rec1, &v1_rec, v1_defs))?;
+                let p2_up = cmp_eval
+                    .collect_obligations(|e| e.check_record_value(rec2, &v2_up_rec, v2_defs))?;
+                let p2 = cmp_eval
+                    .collect_obligations(|e| e.check_record_value(rec2, &v2_rec, v2_defs))?;
+                default_obligations.push(p2_up);
+                Ok((v1_rec, v2_rec, p1, conjoin(&default_obligations), p2))
+            })();
+
+            match build_res {
+                Err(err) => {
+                    notes.push(format!("SMT unencodable predicate (Fail-Closed): {}", err));
+                    (
+                        false,
+                        false,
+                        BTreeMap::new(),
+                        Some(format!("unencodable predicate: {}", err)),
+                        CompatVerdict::DivergentBreaking,
+                    )
+                }
+                Ok((v1_rec, v2_rec, p1, p2_up_goal, p2)) => {
+                    let mut q_up = SmtQuery::new(BTreeMap::new());
+                    q_up.vars = cmp_eval.vars.clone();
+                    q_up.premises.extend(cmp_eval.extra_premises.clone());
+                    q_up.premises.push(p1.clone());
+                    q_up.goal = p2_up_goal;
+                    let up_res = q_up.solve();
+
+                    let mut q_down = SmtQuery::new(BTreeMap::new());
+                    q_down.vars = cmp_eval.vars.clone();
+                    q_down.premises.extend(cmp_eval.extra_premises.clone());
+                    q_down.premises.push(p2.clone());
+                    q_down.goal = p1.clone();
+                    let down_res = q_down.solve();
+
+                    let up_ok = matches!(up_res, SmtOutcome::Proved);
+                    let down_ok = matches!(down_res, SmtOutcome::Proved) && added_optional.is_empty();
+
+                    let mut ce_out = BTreeMap::new();
+                    let mut res_dom = None;
+                    let verdict = match (&up_res, &down_res) {
+                        (SmtOutcome::Proved, SmtOutcome::Proved) if added_optional.is_empty() => {
                             notes.push(
+                                "SMT proved P_v1 <=> P_v2: zero-downtime HotfixCompatible".into(),
+                            );
+                            CompatVerdict::HotfixCompatible
+                        }
+                        (SmtOutcome::Proved, _) => {
+                            if let SmtOutcome::Counterexample(ce) = down_res {
+                                ce_out = cmp_eval.format_record_counterexample(&ce, &v2_rec);
+                                notes.push(
                                     "upgrade is safe (P_v1 => P_v2), but downgrade/rolling old-reads-new has counterexample"
                                         .into(),
                                 );
+                            }
+                            CompatVerdict::WideningBackwardSafe
                         }
-                        CompatVerdict::WideningBackwardSafe
-                    }
-                    (SmtOutcome::Counterexample(ce), SmtOutcome::Proved) => {
-                        ce_out = ce.clone();
-                        res_dom = Some(format!("(and {} (not {}))", p1, p2));
-                        notes.push(
+                        (SmtOutcome::Counterexample(ce), SmtOutcome::Proved) => {
+                            ce_out = cmp_eval.format_record_counterexample(&ce, &v1_rec);
+                            res_dom = Some(format!("(and {} (not {}))", p1, p2));
+                            notes.push(
                                 "BREAKING narrowing: P_v1 ⇏ P_v2; requires verified evolution lens covering residual domain Δ"
                                     .into(),
                             );
-                        CompatVerdict::NarrowingBreaking
-                    }
-                    (SmtOutcome::Counterexample(ce), _) => {
-                        ce_out = ce.clone();
-                        res_dom = Some(format!("(and {} (not {}))", p1, p2));
-                        notes.push("BREAKING divergent predicate change".into());
-                        CompatVerdict::DivergentBreaking
-                    }
-                    (SmtOutcome::Unknown(msg), _) => {
-                        notes.push(format!("SMT unknown (Fail-Closed): {}", msg));
-                        CompatVerdict::DivergentBreaking
-                    }
+                            CompatVerdict::NarrowingBreaking
+                        }
+                        (SmtOutcome::Counterexample(ce), _) => {
+                            ce_out = cmp_eval.format_record_counterexample(&ce, &v1_rec);
+                            res_dom = Some(format!("(and {} (not {}))", p1, p2));
+                            notes.push("BREAKING divergent predicate change".into());
+                            CompatVerdict::DivergentBreaking
+                        }
+                        (SmtOutcome::Unknown(msg), _) => {
+                            notes.push(format!("SMT unknown (Fail-Closed): {}", msg));
+                            CompatVerdict::DivergentBreaking
+                        }
+                    };
+                    (up_ok, down_ok, ce_out, res_dom, verdict)
                 }
-            };
-            (up_ok, down_ok, ce_out, res_dom, verdict)
-        }
-    };
+            }
+        };
 
     // If a bidirectional `evolution` lens is declared in v2, statically prove Laws 1, 2, and 3!
     let lens_verified = evo_lens.map(|lens| {
@@ -586,14 +1034,12 @@ fn compare_record_versions(
             &lens.entity,
             &lens.from_ver,
             &lens.to_ver,
+            Some(&lens.from_ver),
+            Some(&lens.to_ver),
             rec1,
             rec2,
-            v1_pure,
-            v2_pure,
-            v1_aliases,
-            v2_aliases,
-            v2_enums,
-            v2_records,
+            v1_defs,
+            v2_defs,
             &lens.archives,
             lens.up.as_ref(),
             lens.down.as_ref(),
@@ -644,41 +1090,45 @@ enum SymVal {
     Tuple(Vec<SymVal>),
 }
 
-struct LensEval<'a> {
+struct LensEval {
     vars: BTreeMap<String, SmtSort>,
     extra_premises: Vec<String>,
-    /// Division/modulo non-zero proof obligations collected under current branch path condition.
+    /// Safety and refinement proof obligations collected under current branch path condition.
     safety_obligations: Vec<String>,
     path_cond: String,
     variant_tags: BTreeMap<String, i64>,
+    tag_names: BTreeMap<i64, String>,
     next_tag: i64,
-    pure_scope: &'a BTreeMap<String, FnDecl>,
     active_helpers: BTreeSet<String>,
-    enums: &'a BTreeMap<String, EnumDecl>,
-    records: &'a BTreeMap<String, RecordDecl>,
+    /// All declared enum names and their variant names across V1 and V2 (for constructor lookup).
+    known_enum_variants: BTreeMap<String, BTreeSet<String>>,
     archives: BTreeMap<String, RecordDecl>,
-    aliases: &'a BTreeMap<String, TypeAliasDecl>,
 }
 
-impl<'a> LensEval<'a> {
+impl LensEval {
     fn new(
-        pure_scope: &'a BTreeMap<String, FnDecl>,
-        enums: &'a BTreeMap<String, EnumDecl>,
-        records: &'a BTreeMap<String, RecordDecl>,
+        v1_enums: &BTreeMap<String, EnumDecl>,
+        v2_enums: &BTreeMap<String, EnumDecl>,
         archive_decls: &[RecordDecl],
-        aliases: &'a BTreeMap<String, TypeAliasDecl>,
     ) -> Self {
         let mut variant_tags = BTreeMap::new();
-        variant_tags.insert("None".into(), 0);
-        variant_tags.insert("Some".into(), 1);
-        variant_tags.insert("Err".into(), 2);
-        variant_tags.insert("Ok".into(), 3);
+        let mut tag_names = BTreeMap::new();
+        for (name, tag) in [("None", 0), ("Some", 1), ("Err", 2), ("Ok", 3)] {
+            variant_tags.insert(name.to_string(), tag);
+            tag_names.insert(tag, name.to_string());
+        }
         let mut next_tag = 4i64;
-        for ed in enums.values() {
-            for v in &ed.variants {
-                if !variant_tags.contains_key(&v.name) {
-                    variant_tags.insert(v.name.clone(), next_tag);
-                    next_tag += 1;
+        let mut known_enum_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for enums in [v1_enums, v2_enums] {
+            for (ename, ed) in enums {
+                let entry = known_enum_variants.entry(ename.clone()).or_default();
+                for v in &ed.variants {
+                    entry.insert(v.name.clone());
+                    if !variant_tags.contains_key(&v.name) {
+                        variant_tags.insert(v.name.clone(), next_tag);
+                        tag_names.insert(next_tag, v.name.clone());
+                        next_tag += 1;
+                    }
                 }
             }
         }
@@ -692,13 +1142,11 @@ impl<'a> LensEval<'a> {
             safety_obligations: Vec::new(),
             path_cond: "true".into(),
             variant_tags,
+            tag_names,
             next_tag,
-            pure_scope,
             active_helpers: BTreeSet::new(),
-            enums,
-            records,
+            known_enum_variants,
             archives,
-            aliases,
         }
     }
 
@@ -710,6 +1158,7 @@ impl<'a> LensEval<'a> {
             let t = self.next_tag;
             self.next_tag += 1;
             self.variant_tags.insert(short.to_string(), t);
+            self.tag_names.insert(t, short.to_string());
             t
         }
     }
@@ -721,12 +1170,105 @@ impl<'a> LensEval<'a> {
         name
     }
 
+    fn ensure_type_modeled(
+        &self,
+        ty: &TypeExpr,
+        defs: TypeDefs<'_>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        let base = resolve_alias_base(ty, defs.aliases)?;
+        match base {
+            TypeExpr::Tuple(elems, _) => {
+                for e in elems {
+                    self.ensure_type_modeled(e, defs, visiting)?;
+                }
+                Ok(())
+            }
+            TypeExpr::Named { name, args, .. } => {
+                if name == "Option" && args.len() == 1 {
+                    return self.ensure_type_modeled(&args[0], defs, visiting);
+                }
+                if name == "Result" && args.len() == 2 {
+                    self.ensure_type_modeled(&args[0], defs, visiting)?;
+                    return self.ensure_type_modeled(&args[1], defs, visiting);
+                }
+                if !args.is_empty() {
+                    return Err(format!(
+                        "unmodeled generic type `{}` in evolution verifier",
+                        base.display_name()
+                    ));
+                }
+                if name == "Bool"
+                    || name == "Text"
+                    || ScalarKind::from_name(name).is_some_and(|k| k.is_int())
+                {
+                    return Ok(());
+                }
+                if ScalarKind::from_name(name).is_some_and(|k| k.is_float()) {
+                    return Err(format!(
+                        "floating-point field type `{}` is not yet supported in evolution lens SMT",
+                        name
+                    ));
+                }
+                if !visiting.insert(name.clone()) {
+                    return Err(format!(
+                        "recursive type `{}` is not supported in evolution verifier",
+                        name
+                    ));
+                }
+                let res = if let Some(arch) = self.archives.get(name) {
+                    arch.fields
+                        .iter()
+                        .try_for_each(|f| self.ensure_type_modeled(&f.ty, defs, visiting))
+                } else if let Some(rec) = defs.records.get(name) {
+                    rec.fields
+                        .iter()
+                        .try_for_each(|f| self.ensure_type_modeled(&f.ty, defs, visiting))
+                } else if let Some(ed) = defs.enums.get(name) {
+                    ed.variants.iter().try_for_each(|v| {
+                        v.fields
+                            .iter()
+                            .try_for_each(|pf| self.ensure_type_modeled(&pf.ty, defs, visiting))
+                    })
+                } else {
+                    Err(format!(
+                        "unmodeled type `{}` in evolution verifier",
+                        base.display_name()
+                    ))
+                };
+                visiting.remove(name);
+                res
+            }
+            _ => Err(format!(
+                "unmodeled type `{}` in evolution verifier",
+                base.display_name()
+            )),
+        }
+    }
+
     fn fresh_sym_for_type(
         &mut self,
         ty: &TypeExpr,
-        aliases: &BTreeMap<String, TypeAliasDecl>,
+        defs: TypeDefs<'_>,
     ) -> Result<SymVal, String> {
-        if let Some(inner) = option_inner_type(ty) {
+        self.fresh_sym_for_type_inner(ty, defs, &mut BTreeSet::new())
+    }
+
+    fn fresh_sym_for_type_inner(
+        &mut self,
+        ty: &TypeExpr,
+        defs: TypeDefs<'_>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<SymVal, String> {
+        let base = resolve_alias_base(ty, defs.aliases)?;
+        if let TypeExpr::Tuple(elems, _) = base {
+            let mut vals = Vec::with_capacity(elems.len());
+            for e in elems {
+                vals.push(self.fresh_sym_for_type_inner(e, defs, visiting)?);
+            }
+            return Ok(SymVal::Tuple(vals));
+        }
+        if let Some(inner) = option_inner_type(base) {
             let tag_var = self.fresh_var(SmtSort::Int);
             let none_tag = self.tag_of("None");
             let some_tag = self.tag_of("Some");
@@ -734,7 +1276,7 @@ impl<'a> LensEval<'a> {
                 "(or (= {} {}) (= {} {}))",
                 tag_var, none_tag, tag_var, some_tag
             ));
-            let inner_val = self.fresh_sym_for_type(inner, aliases)?;
+            let inner_val = self.fresh_sym_for_type_inner(inner, defs, visiting)?;
             let mut possible_tags = BTreeSet::new();
             possible_tags.insert(none_tag);
             possible_tags.insert(some_tag);
@@ -746,16 +1288,50 @@ impl<'a> LensEval<'a> {
                 payloads,
             });
         }
-        let base = resolve_alias_base(ty, aliases);
+        if let Some((ok_ty, err_ty)) = result_inner_types(base) {
+            let tag_var = self.fresh_var(SmtSort::Int);
+            let ok_tag = self.tag_of("Ok");
+            let err_tag = self.tag_of("Err");
+            self.extra_premises.push(format!(
+                "(or (= {} {}) (= {} {}))",
+                tag_var, ok_tag, tag_var, err_tag
+            ));
+            let ok_val = self.fresh_sym_for_type_inner(ok_ty, defs, visiting)?;
+            let err_val = self.fresh_sym_for_type_inner(err_ty, defs, visiting)?;
+            let mut possible_tags = BTreeSet::new();
+            possible_tags.insert(ok_tag);
+            possible_tags.insert(err_tag);
+            let mut payloads = BTreeMap::new();
+            payloads.insert("Ok".into(), vec![ok_val]);
+            payloads.insert("Err".into(), vec![err_val]);
+            return Ok(SymVal::Enum {
+                tag: tag_var,
+                possible_tags,
+                payloads,
+            });
+        }
         if let TypeExpr::Named { name, args, .. } = base {
             if args.is_empty() {
                 if let Some(arch) = self.archives.get(name).cloned() {
-                    return self.fresh_sym_for_record(&arch, aliases);
+                    if !visiting.insert(name.clone()) {
+                        return Err(format!("recursive archive type `{name}` is unsupported"));
+                    }
+                    let res = self.fresh_sym_for_record_inner(&arch, defs, visiting);
+                    visiting.remove(name);
+                    return res;
                 }
-                if let Some(rec) = self.records.get(name).cloned() {
-                    return self.fresh_sym_for_record(&rec, aliases);
+                if let Some(rec) = defs.records.get(name).cloned() {
+                    if !visiting.insert(name.clone()) {
+                        return Err(format!("recursive record type `{name}` is unsupported"));
+                    }
+                    let res = self.fresh_sym_for_record_inner(&rec, defs, visiting);
+                    visiting.remove(name);
+                    return res;
                 }
-                if let Some(ed) = self.enums.get(name).cloned() {
+                if let Some(ed) = defs.enums.get(name).cloned() {
+                    if !visiting.insert(name.clone()) {
+                        return Err(format!("recursive enum type `{name}` is unsupported"));
+                    }
                     let tag_var = self.fresh_var(SmtSort::Int);
                     let mut possible_tags = BTreeSet::new();
                     let mut tag_disj = Vec::new();
@@ -767,12 +1343,17 @@ impl<'a> LensEval<'a> {
                         if !v.fields.is_empty() {
                             let mut pvals = Vec::new();
                             for pf in &v.fields {
-                                pvals.push(self.fresh_sym_for_type(&pf.ty, aliases)?);
+                                pvals.push(self.fresh_sym_for_type_inner(&pf.ty, defs, visiting)?);
                             }
                             payloads.insert(v.name.clone(), pvals);
                         }
                     }
-                    if !tag_disj.is_empty() {
+                    visiting.remove(name);
+                    if tag_disj.is_empty() {
+                        self.extra_premises.push("false".into());
+                    } else if tag_disj.len() == 1 {
+                        self.extra_premises.push(tag_disj.remove(0));
+                    } else {
                         self.extra_premises
                             .push(format!("(or {})", tag_disj.join(" ")));
                     }
@@ -784,7 +1365,7 @@ impl<'a> LensEval<'a> {
                 }
             }
         }
-        let sort = field_scalar_sort(ty, aliases)?;
+        let sort = field_scalar_sort(ty, defs.aliases)?;
         let term = self.fresh_var(sort.to_smt());
         if let ScalarSort::Int(kind) = sort {
             self.extra_premises.push(int_domain(kind, &term));
@@ -792,20 +1373,599 @@ impl<'a> LensEval<'a> {
         Ok(SymVal::Scalar { sort, term })
     }
 
+    /// Constructs a symbolic value over the union domain of two structurally compatible types
+    /// from V1 and V2 (e.g. an enum where V2 deleted or added variants, or an Option whose
+    /// payload alias narrowed from `Int64` to `Positive`).
+    fn fresh_sym_for_union_type(
+        &mut self,
+        ty1: &TypeExpr,
+        v1_defs: TypeDefs<'_>,
+        ty2: &TypeExpr,
+        v2_defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
+        self.fresh_sym_for_union_type_inner(ty1, v1_defs, ty2, v2_defs, &mut BTreeSet::new())
+    }
+
+    fn fresh_sym_for_union_type_inner(
+        &mut self,
+        ty1: &TypeExpr,
+        v1_defs: TypeDefs<'_>,
+        ty2: &TypeExpr,
+        v2_defs: TypeDefs<'_>,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<SymVal, String> {
+        let b1 = resolve_alias_base(ty1, v1_defs.aliases)?;
+        let b2 = resolve_alias_base(ty2, v2_defs.aliases)?;
+        if let (TypeExpr::Tuple(a, _), TypeExpr::Tuple(b, _)) = (b1, b2) {
+            let mut vals = Vec::with_capacity(a.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                vals.push(self.fresh_sym_for_union_type_inner(x, v1_defs, y, v2_defs, visiting)?);
+            }
+            return Ok(SymVal::Tuple(vals));
+        }
+        if let (Some(i1), Some(i2)) = (option_inner_type(b1), option_inner_type(b2)) {
+            let tag_var = self.fresh_var(SmtSort::Int);
+            let none_tag = self.tag_of("None");
+            let some_tag = self.tag_of("Some");
+            self.extra_premises.push(format!(
+                "(or (= {} {}) (= {} {}))",
+                tag_var, none_tag, tag_var, some_tag
+            ));
+            let inner_val =
+                self.fresh_sym_for_union_type_inner(i1, v1_defs, i2, v2_defs, visiting)?;
+            let mut possible_tags = BTreeSet::new();
+            possible_tags.insert(none_tag);
+            possible_tags.insert(some_tag);
+            let mut payloads = BTreeMap::new();
+            payloads.insert("Some".into(), vec![inner_val]);
+            return Ok(SymVal::Enum {
+                tag: tag_var,
+                possible_tags,
+                payloads,
+            });
+        }
+        if let (Some((ok1, err1)), Some((ok2, err2))) =
+            (result_inner_types(b1), result_inner_types(b2))
+        {
+            let tag_var = self.fresh_var(SmtSort::Int);
+            let ok_tag = self.tag_of("Ok");
+            let err_tag = self.tag_of("Err");
+            self.extra_premises.push(format!(
+                "(or (= {} {}) (= {} {}))",
+                tag_var, ok_tag, tag_var, err_tag
+            ));
+            let ok_val =
+                self.fresh_sym_for_union_type_inner(ok1, v1_defs, ok2, v2_defs, visiting)?;
+            let err_val =
+                self.fresh_sym_for_union_type_inner(err1, v1_defs, err2, v2_defs, visiting)?;
+            let mut possible_tags = BTreeSet::new();
+            possible_tags.insert(ok_tag);
+            possible_tags.insert(err_tag);
+            let mut payloads = BTreeMap::new();
+            payloads.insert("Ok".into(), vec![ok_val]);
+            payloads.insert("Err".into(), vec![err_val]);
+            return Ok(SymVal::Enum {
+                tag: tag_var,
+                possible_tags,
+                payloads,
+            });
+        }
+        if let (
+            TypeExpr::Named {
+                name: n1, args: a1, ..
+            },
+            TypeExpr::Named {
+                name: n2, args: a2, ..
+            },
+        ) = (b1, b2)
+        {
+            if a1.is_empty() && a2.is_empty() && n1 == n2 {
+                if let (Some(e1), Some(e2)) = (v1_defs.enums.get(n1), v2_defs.enums.get(n2)) {
+                    if !visiting.insert(n1.clone()) {
+                        return Err(format!("recursive enum type `{n1}` is unsupported"));
+                    }
+                    let tag_var = self.fresh_var(SmtSort::Int);
+                    let mut possible_tags = BTreeSet::new();
+                    let mut tag_disj = Vec::new();
+                    let mut payloads = BTreeMap::new();
+                    let v2_map: BTreeMap<&str, _> =
+                        e2.variants.iter().map(|v| (v.name.as_str(), v)).collect();
+                    let mut seen_vnames = BTreeSet::new();
+                    for v1 in &e1.variants {
+                        seen_vnames.insert(v1.name.clone());
+                        let t = self.tag_of(&v1.name);
+                        possible_tags.insert(t);
+                        tag_disj.push(format!("(= {} {})", tag_var, t));
+                        if !v1.fields.is_empty() {
+                            let mut pvals = Vec::new();
+                            if let Some(v2) = v2_map.get(v1.name.as_str()) {
+                                for (pf1, pf2) in v1.fields.iter().zip(v2.fields.iter()) {
+                                    pvals.push(self.fresh_sym_for_union_type_inner(
+                                        &pf1.ty, v1_defs, &pf2.ty, v2_defs, visiting,
+                                    )?);
+                                }
+                            } else {
+                                for pf1 in &v1.fields {
+                                    pvals.push(
+                                        self.fresh_sym_for_type_inner(&pf1.ty, v1_defs, visiting)?,
+                                    );
+                                }
+                            }
+                            payloads.insert(v1.name.clone(), pvals);
+                        }
+                    }
+                    for v2 in &e2.variants {
+                        if seen_vnames.contains(&v2.name) {
+                            continue;
+                        }
+                        let t = self.tag_of(&v2.name);
+                        possible_tags.insert(t);
+                        tag_disj.push(format!("(= {} {})", tag_var, t));
+                        if !v2.fields.is_empty() {
+                            let mut pvals = Vec::new();
+                            for pf2 in &v2.fields {
+                                pvals.push(
+                                    self.fresh_sym_for_type_inner(&pf2.ty, v2_defs, visiting)?,
+                                );
+                            }
+                            payloads.insert(v2.name.clone(), pvals);
+                        }
+                    }
+                    visiting.remove(n1);
+                    if tag_disj.is_empty() {
+                        self.extra_premises.push("false".into());
+                    } else if tag_disj.len() == 1 {
+                        self.extra_premises.push(tag_disj.remove(0));
+                    } else {
+                        self.extra_premises
+                            .push(format!("(or {})", tag_disj.join(" ")));
+                    }
+                    return Ok(SymVal::Enum {
+                        tag: tag_var,
+                        possible_tags,
+                        payloads,
+                    });
+                }
+                if let (Some(r1), Some(r2)) = (v1_defs.records.get(n1), v2_defs.records.get(n2)) {
+                    if !visiting.insert(n1.clone()) {
+                        return Err(format!("recursive record type `{n1}` is unsupported"));
+                    }
+                    let f1_map = index_fields_by_identity(r1);
+                    let f2_map = index_fields_by_identity(r2);
+                    let mut fields = BTreeMap::new();
+                    for (slot, f1) in &f1_map {
+                        let f2 = f2_map
+                            .get(slot)
+                            .ok_or_else(|| format!("missing nested field `{}`", f1.name))?;
+                        let fv = self.fresh_sym_for_union_type_inner(
+                            &f1.ty, v1_defs, &f2.ty, v2_defs, visiting,
+                        )?;
+                        fields.insert(f1.name.clone(), fv);
+                    }
+                    visiting.remove(n1);
+                    return Ok(SymVal::Record {
+                        name: r1.name.clone(),
+                        fields,
+                    });
+                }
+            }
+        }
+        self.fresh_sym_for_type_inner(ty1, v1_defs, visiting)
+    }
+
     fn fresh_sym_for_record(
         &mut self,
         rec: &RecordDecl,
-        aliases: &BTreeMap<String, TypeAliasDecl>,
+        defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
+        self.fresh_sym_for_record_inner(rec, defs, &mut BTreeSet::new())
+    }
+
+    fn fresh_sym_for_record_inner(
+        &mut self,
+        rec: &RecordDecl,
+        defs: TypeDefs<'_>,
+        visiting: &mut BTreeSet<String>,
     ) -> Result<SymVal, String> {
         let mut fields = BTreeMap::new();
         for f in &rec.fields {
-            let fv = self.fresh_sym_for_type(&f.ty, aliases)?;
+            let fv = self.fresh_sym_for_type_inner(&f.ty, defs, visiting)?;
             fields.insert(f.name.clone(), fv);
         }
         Ok(SymVal::Record {
             name: rec.name.clone(),
             fields,
         })
+    }
+
+    /// Runs `f` with a fresh obligation buffer and returns the conjunction of all obligations
+    /// emitted, restoring the outer `safety_obligations` and `path_cond`.
+    fn collect_obligations<F>(&mut self, f: F) -> Result<String, String>
+    where
+        F: FnOnce(&mut Self) -> Result<(), String>,
+    {
+        let saved_obligations = std::mem::take(&mut self.safety_obligations);
+        let saved_pc = std::mem::replace(&mut self.path_cond, "true".into());
+        let res = f(self);
+        let collected = std::mem::replace(&mut self.safety_obligations, saved_obligations);
+        self.path_cond = saved_pc;
+        res?;
+        Ok(conjoin(&collected))
+    }
+
+    /// Recursively checks that `val` inhabits `ty` under `defs`:
+    /// - Enforces all transitive `type` alias refinement predicates
+    /// - Enforces integer bit-width domain bounds
+    /// - Enforces `Option` / `Result` / user `enum` tag membership (from `defs.enums`!)
+    ///   AND recursively validates every active variant's payload types & field predicates
+    /// - Enforces nested `record` / `archive` / `tuple` refinements
+    /// - Fails closed on any unmodeled type or unmodeled payload type
+    fn check_value_against_type(
+        &mut self,
+        ty: &TypeExpr,
+        val: &SymVal,
+        defs: TypeDefs<'_>,
+        env: &BTreeMap<String, SymVal>,
+    ) -> Result<(), String> {
+        // 1. Validate transitive type alias predicates (`type Positive = Int64 where self > 0`)
+        let mut cur = ty;
+        let mut seen = BTreeSet::new();
+        while let TypeExpr::Named { name, args, .. } = cur {
+            if let Some(alias) = defs.aliases.get(name) {
+                if !args.is_empty() {
+                    return Err(format!(
+                        "generic type alias `{}` is not supported in evolution verifier",
+                        cur.display_name()
+                    ));
+                }
+                if !seen.insert(alias.name.as_str()) {
+                    return Err(format!("recursive type alias `{}`", alias.name));
+                }
+                if let Some(pred) = &alias.predicate {
+                    let mut inner = env.clone();
+                    inner.insert("self".into(), val.clone());
+                    let test = Self::expect_bool(&self.eval_expr(pred, &inner, defs)?)?;
+                    self.require(test);
+                }
+                cur = &alias.base;
+            } else {
+                break;
+            }
+        }
+
+        // 2. Validate underlying structural type and all nested payloads
+        match cur {
+            TypeExpr::Tuple(elem_tys, _) => {
+                let SymVal::Tuple(elems) = val else {
+                    return Err(format!(
+                        "expected tuple `{}` in evolution verifier",
+                        cur.display_name()
+                    ));
+                };
+                if elems.len() != elem_tys.len() {
+                    return Err(format!(
+                        "tuple arity mismatch for `{}`",
+                        cur.display_name()
+                    ));
+                }
+                for (et, ev) in elem_tys.iter().zip(elems.iter()) {
+                    self.check_value_against_type(et, ev, defs, env)?;
+                }
+                Ok(())
+            }
+            TypeExpr::Named { name, args, .. } if name == "Option" && args.len() == 1 => {
+                // Fail closed even on `None` if the inner payload type cannot be modeled.
+                self.ensure_type_modeled(&args[0], defs, &mut BTreeSet::new())?;
+                let SymVal::Enum {
+                    tag,
+                    possible_tags,
+                    payloads,
+                } = val
+                else {
+                    return Err(format!("expected `{}` enum value", cur.display_name()));
+                };
+                let none_tag = self.tag_of("None");
+                let some_tag = self.tag_of("Some");
+                self.require(format!(
+                    "(or (= {} {}) (= {} {}))",
+                    tag, none_tag, tag, some_tag
+                ));
+                if possible_tags.contains(&some_tag) {
+                    let Some(pvals) = payloads.get("Some") else {
+                        return Err("`Option::Some` value is missing its payload".into());
+                    };
+                    if pvals.len() != 1 {
+                        return Err("`Option::Some` payload arity mismatch".into());
+                    }
+                    let saved_pc = self.path_cond.clone();
+                    self.path_cond =
+                        conjoin(&[saved_pc.clone(), format!("(= {} {})", tag, some_tag)]);
+                    let res = self.check_value_against_type(&args[0], &pvals[0], defs, env);
+                    self.path_cond = saved_pc;
+                    res?;
+                }
+                Ok(())
+            }
+            TypeExpr::Named { name, args, .. } if name == "Result" && args.len() == 2 => {
+                self.ensure_type_modeled(&args[0], defs, &mut BTreeSet::new())?;
+                self.ensure_type_modeled(&args[1], defs, &mut BTreeSet::new())?;
+                let SymVal::Enum {
+                    tag,
+                    possible_tags,
+                    payloads,
+                } = val
+                else {
+                    return Err(format!("expected `{}` enum value", cur.display_name()));
+                };
+                let ok_tag = self.tag_of("Ok");
+                let err_tag = self.tag_of("Err");
+                self.require(format!(
+                    "(or (= {} {}) (= {} {}))",
+                    tag, ok_tag, tag, err_tag
+                ));
+                if possible_tags.contains(&ok_tag) {
+                    let Some(pvals) = payloads.get("Ok") else {
+                        return Err("`Result::Ok` value is missing its payload".into());
+                    };
+                    if pvals.len() != 1 {
+                        return Err("`Result::Ok` payload arity mismatch".into());
+                    }
+                    let saved_pc = self.path_cond.clone();
+                    self.path_cond =
+                        conjoin(&[saved_pc.clone(), format!("(= {} {})", tag, ok_tag)]);
+                    let res = self.check_value_against_type(&args[0], &pvals[0], defs, env);
+                    self.path_cond = saved_pc;
+                    res?;
+                }
+                if possible_tags.contains(&err_tag) {
+                    let Some(pvals) = payloads.get("Err") else {
+                        return Err("`Result::Err` value is missing its payload".into());
+                    };
+                    if pvals.len() != 1 {
+                        return Err("`Result::Err` payload arity mismatch".into());
+                    }
+                    let saved_pc = self.path_cond.clone();
+                    self.path_cond =
+                        conjoin(&[saved_pc.clone(), format!("(= {} {})", tag, err_tag)]);
+                    let res = self.check_value_against_type(&args[1], &pvals[0], defs, env);
+                    self.path_cond = saved_pc;
+                    res?;
+                }
+                Ok(())
+            }
+            TypeExpr::Named { name, args, .. } if args.is_empty() => {
+                if name == "Bool" {
+                    return match val {
+                        SymVal::Scalar {
+                            sort: ScalarSort::Bool,
+                            ..
+                        } => Ok(()),
+                        _ => Err("expected `Bool` value".into()),
+                    };
+                }
+                if name == "Text" {
+                    return match val {
+                        SymVal::Scalar {
+                            sort: ScalarSort::Text,
+                            ..
+                        } => Ok(()),
+                        _ => Err("expected `Text` value".into()),
+                    };
+                }
+                if let Some(kind) = ScalarKind::from_name(name).filter(|k| k.is_int()) {
+                    return match val {
+                        SymVal::Scalar {
+                            sort: ScalarSort::Int(_),
+                            term,
+                        } => {
+                            self.require(int_domain(kind, term));
+                            Ok(())
+                        }
+                        _ => Err(format!("expected `{}` integer value", name)),
+                    };
+                }
+                if ScalarKind::from_name(name).is_some_and(|k| k.is_float()) {
+                    return Err(format!(
+                        "floating-point field type `{}` is not yet supported in evolution lens SMT",
+                        name
+                    ));
+                }
+                if let Some(arch) = self.archives.get(name).cloned() {
+                    return self.check_record_value(&arch, val, defs);
+                }
+                if let Some(rec) = defs.records.get(name).cloned() {
+                    return self.check_record_value(&rec, val, defs);
+                }
+                if let Some(ed) = defs.enums.get(name).cloned() {
+                    let SymVal::Enum {
+                        tag,
+                        possible_tags,
+                        payloads,
+                    } = val
+                    else {
+                        return Err(format!("expected enum `{}` value", name));
+                    };
+                    let mut tag_disj = Vec::new();
+                    for v in &ed.variants {
+                        let vt = self.tag_of(&v.name);
+                        tag_disj.push(format!("(= {} {})", tag, vt));
+                        for pf in &v.fields {
+                            self.ensure_type_modeled(&pf.ty, defs, &mut BTreeSet::new())?;
+                        }
+                        if possible_tags.contains(&vt) {
+                            if v.fields.is_empty() {
+                                if payloads.get(&v.name).is_some_and(|p| !p.is_empty()) {
+                                    return Err(format!(
+                                        "enum variant `{}.{}` takes no payload",
+                                        name, v.name
+                                    ));
+                                }
+                            } else {
+                                let Some(pvals) = payloads.get(&v.name) else {
+                                    return Err(format!(
+                                        "enum variant `{}.{}` is missing payload",
+                                        name, v.name
+                                    ));
+                                };
+                                if pvals.len() != v.fields.len() {
+                                    return Err(format!(
+                                        "enum variant `{}.{}` payload arity mismatch",
+                                        name, v.name
+                                    ));
+                                }
+                                let saved_pc = self.path_cond.clone();
+                                self.path_cond =
+                                    conjoin(&[saved_pc.clone(), format!("(= {} {})", tag, vt)]);
+                                let mut v_env = env.clone();
+                                for (pf, pv) in v.fields.iter().zip(pvals.iter()) {
+                                    v_env.insert(pf.name.clone(), pv.clone());
+                                }
+                                let check_res = (|| -> Result<(), String> {
+                                    for (pf, pv) in v.fields.iter().zip(pvals.iter()) {
+                                        self.check_value_against_type(&pf.ty, pv, defs, &v_env)?;
+                                        if let Some(pred) = &pf.predicate {
+                                            let mut local = v_env.clone();
+                                            local.insert("self".into(), pv.clone());
+                                            let test = Self::expect_bool(
+                                                &self.eval_expr(pred, &local, defs)?,
+                                            )?;
+                                            self.require(test);
+                                        }
+                                    }
+                                    Ok(())
+                                })();
+                                self.path_cond = saved_pc;
+                                check_res?;
+                            }
+                        }
+                    }
+                    if tag_disj.is_empty() {
+                        self.require("false".into());
+                    } else if tag_disj.len() == 1 {
+                        self.require(tag_disj.remove(0));
+                    } else {
+                        self.require(format!("(or {})", tag_disj.join(" ")));
+                    }
+                    return Ok(());
+                }
+                Err(format!(
+                    "unmodeled type `{}` in evolution verifier",
+                    cur.display_name()
+                ))
+            }
+            _ => Err(format!(
+                "unmodeled type `{}` in evolution verifier",
+                cur.display_name()
+            )),
+        }
+    }
+
+    fn check_record_value(
+        &mut self,
+        rec: &RecordDecl,
+        val: &SymVal,
+        defs: TypeDefs<'_>,
+    ) -> Result<(), String> {
+        let SymVal::Record { name, fields } = val else {
+            return Err(format!("expected record value for `{}`", rec.name));
+        };
+        if name != &rec.name {
+            return Err(format!(
+                "expected record `{}`, found `{}`",
+                rec.name, name
+            ));
+        }
+        let mut env = BTreeMap::new();
+        for f in &rec.fields {
+            let fv = fields.get(&f.name).ok_or_else(|| {
+                format!(
+                    "constructed record `{}` is missing required field `{}`",
+                    rec.name, f.name
+                )
+            })?;
+            env.insert(f.name.clone(), fv.clone());
+        }
+        for f in &rec.fields {
+            let fv = env[&f.name].clone();
+            self.check_value_against_type(&f.ty, &fv, defs, &env)?;
+            if let Some(pred) = &f.predicate {
+                let mut local = env.clone();
+                local.insert("self".into(), fv);
+                let test = Self::expect_bool(&self.eval_expr(pred, &local, defs)?)?;
+                self.require(test);
+            }
+        }
+        env.insert("self".into(), val.clone());
+        for pred in rec
+            .where_clauses
+            .iter()
+            .chain(rec.invariants.iter().map(|inv| &inv.expr))
+        {
+            let test = Self::expect_bool(&self.eval_expr(pred, &env, defs)?)?;
+            self.require(test);
+        }
+        Ok(())
+    }
+
+    fn format_sym_val(&self, ce: &BTreeMap<String, String>, val: &SymVal) -> Option<String> {
+        match val {
+            SymVal::Scalar { term, .. } => ce.get(term).cloned(),
+            SymVal::Enum { tag, payloads, .. } => {
+                let raw = ce.get(tag).map(|s| s.as_str()).unwrap_or(tag.as_str());
+                let tag_num: i64 = raw.trim().parse().ok()?;
+                if let Some(vname) = self.tag_names.get(&tag_num) {
+                    if let Some(pvals) = payloads.get(vname) {
+                        if !pvals.is_empty() {
+                            let formatted: Vec<String> = pvals
+                                .iter()
+                                .map(|pv| {
+                                    self.format_sym_val(ce, pv)
+                                        .unwrap_or_else(|| "?".into())
+                                })
+                                .collect();
+                            return Some(format!("{}({})", vname, formatted.join(", ")));
+                        }
+                    }
+                    Some(vname.clone())
+                } else {
+                    Some(raw.to_string())
+                }
+            }
+            SymVal::Record { fields, .. } => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .filter_map(|(k, v)| self.format_sym_val(ce, v).map(|fv| format!("{k} = {fv}")))
+                    .collect();
+                Some(format!("{{ {} }}", parts.join(", ")))
+            }
+            SymVal::Tuple(elems) => {
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|e| {
+                        self.format_sym_val(ce, e)
+                            .unwrap_or_else(|| "?".into())
+                    })
+                    .collect();
+                Some(format!("({})", parts.join(", ")))
+            }
+        }
+    }
+
+    fn format_record_counterexample(
+        &self,
+        ce: &BTreeMap<String, String>,
+        rec_val: &SymVal,
+    ) -> BTreeMap<String, String> {
+        let SymVal::Record { fields, .. } = rec_val else {
+            return BTreeMap::new();
+        };
+        fields
+            .iter()
+            .filter_map(|(fname, fval)| {
+                self.format_sym_val(ce, fval)
+                    .map(|rendered| (fname.clone(), rendered))
+            })
+            .collect()
     }
 
     fn sym_eq(&mut self, a: &SymVal, b: &SymVal) -> Result<String, String> {
@@ -1012,6 +2172,7 @@ impl<'a> LensEval<'a> {
         &mut self,
         blk: &Block,
         env: &BTreeMap<String, SymVal>,
+        defs: TypeDefs<'_>,
     ) -> Result<SymVal, String> {
         let mut local_env = env.clone();
         for stmt in &blk.stmts {
@@ -1023,11 +2184,11 @@ impl<'a> LensEval<'a> {
                     is_mut: false,
                     ..
                 } => {
-                    let mut v = self.eval_expr(value, &local_env)?;
+                    let mut v = self.eval_expr(value, &local_env, defs)?;
                     if let Some(ty) = ty {
-                        self.require_type(ty, &v, &local_env)?;
+                        self.check_value_against_type(ty, &v, defs, &local_env)?;
                         if let SymVal::Scalar { sort, .. } = &mut v {
-                            *sort = field_scalar_sort(ty, self.aliases)?;
+                            *sort = field_scalar_sort(ty, defs.aliases)?;
                         }
                     }
                     local_env.insert(name.clone(), v);
@@ -1039,7 +2200,7 @@ impl<'a> LensEval<'a> {
                     is_mut: false,
                     ..
                 } => {
-                    let v = self.eval_expr(value, &local_env)?;
+                    let v = self.eval_expr(value, &local_env, defs)?;
                     let SymVal::Tuple(elems) = v else {
                         return Err("let-tuple destructuring requires tuple value".into());
                     };
@@ -1062,7 +2223,7 @@ impl<'a> LensEval<'a> {
             .tail
             .as_deref()
             .ok_or_else(|| "migration lens block must end with a value expression".to_string())?;
-        self.eval_expr(tail, &local_env)
+        self.eval_expr(tail, &local_env, defs)
     }
 
     fn expect_bool(v: &SymVal) -> Result<String, String> {
@@ -1105,48 +2266,12 @@ impl<'a> LensEval<'a> {
             .push(format!("(=> {} {condition})", self.path_cond));
     }
 
-    fn require_type(
+    fn eval_entry(
         &mut self,
-        ty: &TypeExpr,
-        value: &SymVal,
+        f: &FnDecl,
         env: &BTreeMap<String, SymVal>,
-    ) -> Result<(), String> {
-        let sort = field_scalar_sort(ty, self.aliases)?;
-        match (sort, value) {
-            (
-                ScalarSort::Int(kind),
-                SymVal::Scalar {
-                    sort: ScalarSort::Int(_),
-                    term,
-                },
-            ) => self.require(int_domain(kind, term)),
-            (actual, SymVal::Scalar { sort: given, .. })
-                if actual == *given && actual != ScalarSort::Opaque => {}
-            _ => {
-                return Err(format!(
-                    "unsupported migration helper type `{}`",
-                    ty.display_name()
-                ));
-            }
-        }
-        let mut inner = env.clone();
-        inner.insert("self".into(), value.clone());
-        let mut current = ty;
-        let mut seen = BTreeSet::new();
-        while let Some(alias) = self.aliases.get(&current.display_name()) {
-            if !seen.insert(&alias.name) {
-                return Err("recursive refinement alias".into());
-            }
-            if let Some(pred) = &alias.predicate {
-                let test = Self::expect_bool(&self.eval_expr(pred, &inner)?)?;
-                self.require(test);
-            }
-            current = &alias.base;
-        }
-        Ok(())
-    }
-
-    fn eval_entry(&mut self, f: &FnDecl, env: &BTreeMap<String, SymVal>) -> Result<SymVal, String> {
+        defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
         if env.len() != f.params.len() {
             return Err(format!(
                 "unexpected arity for migration function `{}`",
@@ -1160,41 +2285,52 @@ impl<'a> LensEval<'a> {
             if let Some(pred) = &p.predicate {
                 let mut scope = env.clone();
                 scope.insert("self".into(), env[&p.name].clone());
-                let ok = Self::expect_bool(&self.eval_expr(pred, &scope)?)?;
+                let ok = Self::expect_bool(&self.eval_expr(pred, &scope, defs)?)?;
                 self.require(ok);
             }
         }
         for pred in &f.requires {
-            let ok = Self::expect_bool(&self.eval_expr(pred, env)?)?;
+            let ok = Self::expect_bool(&self.eval_expr(pred, env, defs)?)?;
             self.require(ok);
         }
-        let value = self.eval_block(&f.body, env)?;
+        let value = self.eval_block(&f.body, env, defs)?;
         if !f.ensures.is_empty() {
             let mut scope = env.clone();
             scope.insert("result".into(), value.clone());
             for post in &f.ensures {
-                let ok = Self::expect_bool(&self.eval_expr(post, &scope)?)?;
+                let ok = Self::expect_bool(&self.eval_expr(post, &scope, defs)?)?;
                 self.require(ok);
             }
         }
         Ok(value)
     }
 
-    fn eval_helper(&mut self, f: &FnDecl, env: BTreeMap<String, SymVal>) -> Result<SymVal, String> {
+    fn eval_helper(
+        &mut self,
+        f: &FnDecl,
+        env: BTreeMap<String, SymVal>,
+        defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
         for p in &f.params {
             let value = env.get(&p.name).ok_or("missing helper argument")?;
-            self.require_type(&p.ty, value, &env)?;
+            self.check_value_against_type(&p.ty, value, defs, &env)?;
         }
-        let value = self.eval_entry(f, &env)?;
-        self.require_type(
+        let value = self.eval_entry(f, &env, defs)?;
+        self.check_value_against_type(
             f.ret_ty.as_ref().ok_or("expected helper return type")?,
             &value,
+            defs,
             &env,
         )?;
         Ok(value)
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &BTreeMap<String, SymVal>) -> Result<SymVal, String> {
+    fn eval_expr(
+        &mut self,
+        expr: &Expr,
+        env: &BTreeMap<String, SymVal>,
+        defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
         match &expr.kind {
             ExprKind::Int(n) => {
                 let term = if *n < 0 {
@@ -1232,20 +2368,28 @@ impl<'a> LensEval<'a> {
                 Err(format!("unresolved identifier `{}` in migration lens", s))
             }
             ExprKind::Field { target, field } => {
-                // Qualified zero-arg enum constructor like `Archive.WasZero`
+                // Qualified zero-arg enum constructor like `Mode.Legacy` or `Archive.WasZero`
                 if let ExprKind::Ident(ename) = &target.kind {
-                    if !env.contains_key(ename) && self.enums.contains_key(ename) {
-                        let t = self.tag_of(field);
-                        let mut possible_tags = BTreeSet::new();
-                        possible_tags.insert(t);
-                        return Ok(SymVal::Enum {
-                            tag: t.to_string(),
-                            possible_tags,
-                            payloads: BTreeMap::new(),
-                        });
+                    if !env.contains_key(ename) {
+                        if let Some(variants) = self.known_enum_variants.get(ename) {
+                            if !variants.contains(field) {
+                                return Err(format!(
+                                    "enum `{}` has no variant `{}`",
+                                    ename, field
+                                ));
+                            }
+                            let t = self.tag_of(field);
+                            let mut possible_tags = BTreeSet::new();
+                            possible_tags.insert(t);
+                            return Ok(SymVal::Enum {
+                                tag: t.to_string(),
+                                possible_tags,
+                                payloads: BTreeMap::new(),
+                            });
+                        }
                     }
                 }
-                let tv = self.eval_expr(target, env)?;
+                let tv = self.eval_expr(target, env, defs)?;
                 match tv {
                     SymVal::Record { name, fields } => fields
                         .get(field)
@@ -1255,7 +2399,7 @@ impl<'a> LensEval<'a> {
                 }
             }
             ExprKind::TupleIndex { target, index } => {
-                let tv = self.eval_expr(target, env)?;
+                let tv = self.eval_expr(target, env, defs)?;
                 match tv {
                     SymVal::Tuple(elems) => elems
                         .get(*index)
@@ -1267,14 +2411,14 @@ impl<'a> LensEval<'a> {
             ExprKind::Tuple(elems) => {
                 let mut out = Vec::with_capacity(elems.len());
                 for e in elems {
-                    out.push(self.eval_expr(e, env)?);
+                    out.push(self.eval_expr(e, env, defs)?);
                 }
                 Ok(SymVal::Tuple(out))
             }
             ExprKind::RecordLit { name, fields, .. } => {
                 let mut fvals = BTreeMap::new();
                 for (fname, fexpr) in fields {
-                    fvals.insert(fname.clone(), self.eval_expr(fexpr, env)?);
+                    fvals.insert(fname.clone(), self.eval_expr(fexpr, env, defs)?);
                 }
                 Ok(SymVal::Record {
                     name: name.clone(),
@@ -1286,7 +2430,13 @@ impl<'a> LensEval<'a> {
                     ExprKind::Ident(s) => s.as_str(),
                     ExprKind::Field { target, field } => {
                         if let ExprKind::Ident(ename) = &target.kind {
-                            if self.enums.contains_key(ename) {
+                            if let Some(variants) = self.known_enum_variants.get(ename) {
+                                if !variants.contains(field) {
+                                    return Err(format!(
+                                        "enum `{}` has no variant `{}`",
+                                        ename, field
+                                    ));
+                                }
                                 field.as_str()
                             } else {
                                 return Err("unsupported method call in migration lens".into());
@@ -1307,7 +2457,7 @@ impl<'a> LensEval<'a> {
                     let t = self.tag_of(cname);
                     let mut pvals = Vec::with_capacity(args.len());
                     for a in args {
-                        pvals.push(self.eval_expr(&a.value, env)?);
+                        pvals.push(self.eval_expr(&a.value, env, defs)?);
                     }
                     let mut possible_tags = BTreeSet::new();
                     possible_tags.insert(t);
@@ -1322,7 +2472,7 @@ impl<'a> LensEval<'a> {
                     });
                 }
 
-                if let Some(helper) = self.pure_scope.get(cname) {
+                if let Some(helper) = defs.pure_fns.get(cname) {
                     if helper.params.len() != args.len()
                         || !helper.type_params.is_empty()
                         || helper.is_async
@@ -1344,7 +2494,7 @@ impl<'a> LensEval<'a> {
                         } else {
                             &helper.params[index]
                         };
-                        let value = self.eval_expr(&arg.value, env)?;
+                        let value = self.eval_expr(&arg.value, env, defs)?;
                         if param.is_inout || bindings.insert(param.name.clone(), value).is_some() {
                             return Err(format!("unsupported argument binding for `{cname}`"));
                         }
@@ -1352,7 +2502,7 @@ impl<'a> LensEval<'a> {
                     if !self.active_helpers.insert(cname.to_owned()) {
                         return Err(format!("recursive migration helper `{cname}`"));
                     }
-                    let result = self.eval_helper(helper, bindings);
+                    let result = self.eval_helper(helper, bindings, defs);
                     self.active_helpers.remove(cname);
                     return result;
                 }
@@ -1363,7 +2513,7 @@ impl<'a> LensEval<'a> {
                 ))
             }
             ExprKind::Unary { op, expr: inner } => {
-                let iv = self.eval_expr(inner, env)?;
+                let iv = self.eval_expr(inner, env, defs)?;
                 match op {
                     UnOp::Neg => {
                         let t = Self::expect_int(&iv)?;
@@ -1380,7 +2530,7 @@ impl<'a> LensEval<'a> {
                 }
             }
             ExprKind::Binary { op, left, right } => {
-                let lv = self.eval_expr(left, env)?;
+                let lv = self.eval_expr(left, env, defs)?;
                 let saved = self.path_cond.clone();
                 if matches!(op, BinOp::And | BinOp::Or) {
                     let left = Self::expect_bool(&lv)?;
@@ -1391,7 +2541,7 @@ impl<'a> LensEval<'a> {
                     };
                     self.path_cond = conjoin(&[saved.clone(), gate]);
                 }
-                let rv = self.eval_expr(right, env)?;
+                let rv = self.eval_expr(right, env, defs)?;
                 self.path_cond = saved;
                 match op {
                     BinOp::Eq => {
@@ -1468,8 +2618,8 @@ impl<'a> LensEval<'a> {
                 }
             }
             ExprKind::Cast { expr: inner, ty } => {
-                let iv = self.eval_expr(inner, env)?;
-                let ScalarSort::Int(kind) = field_scalar_sort(ty, self.aliases)? else {
+                let iv = self.eval_expr(inner, env, defs)?;
+                let ScalarSort::Int(kind) = field_scalar_sort(ty, defs.aliases)? else {
                     return Err(format!(
                         "unsupported migration cast to `{}`",
                         ty.display_name()
@@ -1488,16 +2638,16 @@ impl<'a> LensEval<'a> {
                     sort: ScalarSort::Int(kind),
                     term,
                 };
-                self.require_type(ty, &value, env)?;
+                self.check_value_against_type(ty, &value, defs, env)?;
                 Ok(value)
             }
-            ExprKind::Block(b) => self.eval_block(b, env),
+            ExprKind::Block(b) => self.eval_block(b, env, defs),
             ExprKind::If {
                 cond,
                 then_block,
                 else_branch,
             } => {
-                let cv = self.eval_expr(cond, env)?;
+                let cv = self.eval_expr(cond, env, defs)?;
                 let c_smt = Self::expect_bool(&cv)?;
                 let Some(else_expr) = else_branch.as_deref() else {
                     return Err(
@@ -1506,15 +2656,15 @@ impl<'a> LensEval<'a> {
                 };
                 let saved_pc = self.path_cond.clone();
                 self.path_cond = conjoin(&[saved_pc.clone(), c_smt.clone()]);
-                let tv = self.eval_block(then_block, env)?;
+                let tv = self.eval_block(then_block, env, defs)?;
                 self.path_cond = conjoin(&[saved_pc.clone(), format!("(not {})", c_smt)]);
-                let ev = self.eval_expr(else_expr, env)?;
+                let ev = self.eval_expr(else_expr, env, defs)?;
                 self.path_cond = saved_pc;
                 self.merge_sym(&c_smt, tv, ev)
             }
             ExprKind::Match { scrutinee, arms } => {
-                let sv = self.eval_expr(scrutinee, env)?;
-                self.eval_match(&sv, arms, env)
+                let sv = self.eval_expr(scrutinee, env, defs)?;
+                self.eval_match(&sv, arms, env, defs)
             }
             _ => Err(format!(
                 "unsupported expression in migration lens at line {}",
@@ -1683,6 +2833,7 @@ impl<'a> LensEval<'a> {
         sv: &SymVal,
         arms: &[MatchArm],
         env: &BTreeMap<String, SymVal>,
+        defs: TypeDefs<'_>,
     ) -> Result<SymVal, String> {
         let mut reachable_arms: Vec<(String, SymVal)> = Vec::new();
         let mut covered_unconditionally = false;
@@ -1722,7 +2873,7 @@ impl<'a> LensEval<'a> {
                 };
                 self.path_cond = conjoin(&[remaining.clone(), pat_cond.clone()]);
                 let full_cond = if let Some(g) = &arm.guard {
-                    let gv = self.eval_expr(g, env)?;
+                    let gv = self.eval_expr(g, env, defs)?;
                     let g_smt = Self::expect_bool(&gv)?;
                     if pat_cond == "true" {
                         g_smt
@@ -1734,7 +2885,7 @@ impl<'a> LensEval<'a> {
                 };
                 self.path_cond = conjoin(&[remaining.clone(), full_cond.clone()]);
                 remaining = conjoin(&[remaining, format!("(not {full_cond})")]);
-                let val = self.eval_expr(&arm.body, env)?;
+                let val = self.eval_expr(&arm.body, env, defs)?;
                 if full_cond == "true" {
                     covered_unconditionally = true;
                 }
@@ -1751,7 +2902,7 @@ impl<'a> LensEval<'a> {
             arm_env.extend(binds);
             self.path_cond = conjoin(&[remaining.clone(), pat_cond.clone()]);
             let full_cond = if let Some(g) = &arm.guard {
-                let gv = self.eval_expr(g, &arm_env)?;
+                let gv = self.eval_expr(g, &arm_env, defs)?;
                 let g_smt = Self::expect_bool(&gv)?;
                 if pat_cond == "true" {
                     g_smt
@@ -1766,7 +2917,7 @@ impl<'a> LensEval<'a> {
             }
             self.path_cond = conjoin(&[remaining.clone(), full_cond.clone()]);
             remaining = conjoin(&[remaining, format!("(not {full_cond})")]);
-            let val = self.eval_expr(&arm.body, &arm_env)?;
+            let val = self.eval_expr(&arm.body, &arm_env, defs)?;
             if full_cond == "true" {
                 covered_unconditionally = true;
             }
@@ -1782,7 +2933,12 @@ impl<'a> LensEval<'a> {
                 .iter()
                 .map(|(cond, _)| cond.as_str())
                 .collect();
-            self.require(format!("(or {})", cases.join(" ")));
+            let exhaust = if cases.len() == 1 {
+                cases[0].to_string()
+            } else {
+                format!("(or {})", cases.join(" "))
+            };
+            self.require(exhaust);
         }
 
         // Fold reachable arms from back to front: (ite cond_0 val_0 (ite cond_1 val_1 ... last_val))
@@ -1792,83 +2948,6 @@ impl<'a> LensEval<'a> {
             acc = self.merge_sym(&cond, val, acc)?;
         }
         Ok(acc)
-    }
-
-    fn extract_scalar_field_terms(rec_val: &SymVal, rec_decl: &RecordDecl) -> Result<BTreeMap<String, String>, String> {
-        let SymVal::Record { name, fields } = rec_val else {
-            return Err(format!("expected record value for `{}`", rec_decl.name));
-        };
-        let mut out = BTreeMap::new();
-        for f in &rec_decl.fields {
-            let fv = fields.get(&f.name).ok_or_else(|| {
-                format!(
-                    "constructed record `{}` is missing required field `{}`",
-                    name, f.name
-                )
-            })?;
-            match fv {
-                SymVal::Scalar { term, .. } => {
-                    out.insert(f.name.clone(), term.clone());
-                }
-                SymVal::Enum { tag, .. } => {
-                    out.insert(f.name.clone(), tag.clone());
-                }
-                _ => {
-                    return Err(format!(
-                        "unsupported nested field value for `{}.{}`",
-                        rec_decl.name, f.name
-                    ));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Encodes archive invariants (e.g. `archive LegacyZero { original_amount Int64 where self == 0 }`)
-    /// whenever an archive record variant is active on `arch_val`.
-    fn encode_archive_invariants(
-        &mut self,
-        arch_val: &SymVal,
-        pure_scope: &BTreeMap<String, FnDecl>,
-
-        aliases: &BTreeMap<String, TypeAliasDecl>,
-    ) -> Result<String, String> {
-        match arch_val {
-            SymVal::Record { name, .. } => {
-                if let Some(adecl) = self
-                    .archives
-                    .get(name)
-                    .or_else(|| self.records.get(name))
-                    .cloned()
-                {
-                    let fterms = Self::extract_scalar_field_terms(arch_val, &adecl)?;
-                    encode_record_predicates(&adecl, &fterms, pure_scope, aliases)
-                } else {
-                    Ok("true".into())
-                }
-            }
-            SymVal::Enum {
-                tag,
-                possible_tags,
-                payloads,
-            } => {
-                let mut clauses = Vec::new();
-                for (vname, pvals) in payloads {
-                    let vt = self.tag_of(vname);
-                    if !possible_tags.contains(&vt) {
-                        continue;
-                    }
-                    for pv in pvals {
-                        let sub = self.encode_archive_invariants(pv, pure_scope, aliases)?;
-                        if sub != "true" {
-                            clauses.push(format!("(=> (= {} {}) {})", tag, vt, sub));
-                        }
-                    }
-                }
-                Ok(conjoin(&clauses))
-            }
-            _ => Ok("true".into()),
-        }
     }
 }
 
@@ -1894,30 +2973,17 @@ fn split_up_result(val: SymVal) -> Result<(SymVal, Option<SymVal>), String> {
     }
 }
 
-fn filter_counterexample_to_fields(
-    ce: &BTreeMap<String, String>,
-    terms: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    terms
-        .iter()
-        .filter_map(|(field, symbol)| ce.get(symbol).map(|value| (field.clone(), value.clone())))
-        .collect()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn verify_lens_core(
     entity: &str,
     from_ver: &str,
     to_ver: &str,
+    v1_ver: Option<&str>,
+    v2_ver: Option<&str>,
     rec1: &RecordDecl,
     rec2: &RecordDecl,
-    v1_pure: &BTreeMap<String, FnDecl>,
-    v2_pure: &BTreeMap<String, FnDecl>,
-
-    v1_aliases: &BTreeMap<String, TypeAliasDecl>,
-    v2_aliases: &BTreeMap<String, TypeAliasDecl>,
-    v2_enums: &BTreeMap<String, EnumDecl>,
-    v2_records: &BTreeMap<String, RecordDecl>,
+    v1_defs: TypeDefs<'_>,
+    v2_defs: TypeDefs<'_>,
     archive_decls: &[RecordDecl],
     up_fn: Option<&FnDecl>,
     down_fn: Option<&FnDecl>,
@@ -1932,199 +2998,150 @@ fn verify_lens_core(
     let mut reup_proved: Option<bool> = None;
     let mut counterexample = BTreeMap::new();
 
-    let Some(up_decl) = up_fn else {
-        details.push("Law 1 FAILED: evolution lens is missing `up` function".into());
-        return LensVerification {
-            entity: entity.to_string(),
-            from_ver: from_ver.to_string(),
-            to_ver: to_ver.to_string(),
-            totality_proved: false,
-            roundtrip_proved: false,
-            reup_proved: None,
-            counterexample,
-            retained_fields: retain_fields.to_vec(),
-            allow_loss_fields: allow_loss_fields.to_vec(),
-            details,
-        };
+    let fail_lens = |details: Vec<String>, reup_status: Option<bool>| LensVerification {
+        entity: entity.to_string(),
+        from_ver: from_ver.to_string(),
+        to_ver: to_ver.to_string(),
+        totality_proved: false,
+        roundtrip_proved: false,
+        reup_proved: reup_status,
+        counterexample: BTreeMap::new(),
+        retained_fields: retain_fields.to_vec(),
+        allow_loss_fields: allow_loss_fields.to_vec(),
+        details,
     };
 
-    if up_decl.params.is_empty() {
-        details.push("Law 1 FAILED: `up` must take at least one parameter (old record)".into());
-        return LensVerification {
-            entity: entity.to_string(),
-            from_ver: from_ver.to_string(),
-            to_ver: to_ver.to_string(),
-            totality_proved: false,
-            roundtrip_proved: false,
-            reup_proved: None,
-            counterexample,
-            retained_fields: retain_fields.to_vec(),
-            allow_loss_fields: allow_loss_fields.to_vec(),
-            details,
-        };
-    }
+    let Some(up_decl) = up_fn else {
+        details.push("Law 1 FAILED: evolution lens is missing `up` function".into());
+        return fail_lens(details, reup_fn.map(|_| false));
+    };
 
-    let mut eval = LensEval::new(v2_pure, v2_enums, v2_records, archive_decls, v2_aliases);
+    // Validate exact signatures before running Z3.
+    let archive_ty: Option<&TypeExpr> = if let Some(down_decl) = down_fn {
+        match validate_lens_signatures(
+            rec1,
+            rec2,
+            v1_ver,
+            v2_ver,
+            up_decl,
+            down_decl,
+            reup_fn,
+            retain_fields,
+            allow_loss_fields,
+        ) {
+            Ok(at) => at,
+            Err(msg) => {
+                details.push(format!("Signature check FAILED: {msg}"));
+                return fail_lens(details, reup_fn.map(|_| false));
+            }
+        }
+    } else {
+        if up_decl.params.len() != 1 {
+            details.push(format!(
+                "Signature check FAILED: `up` expected 1 parameter of type `{}`, found {}",
+                rec1.name,
+                up_decl.params.len()
+            ));
+            return fail_lens(details, reup_fn.map(|_| false));
+        }
+        if let Err(msg) = expect_record_type(
+            &up_decl.params[0].ty,
+            &rec1.name,
+            v1_ver,
+            &format!("up (`{}`) parameter `{}`", up_decl.name, up_decl.params[0].name),
+        ) {
+            details.push(format!("Signature check FAILED: {msg}"));
+            return fail_lens(details, reup_fn.map(|_| false));
+        }
+        match up_decl
+            .ret_ty
+            .as_ref()
+            .ok_or_else(|| format!("up (`{}`): missing return type", up_decl.name))
+            .and_then(|rt| {
+                extract_up_return_types(
+                    rt,
+                    &rec2.name,
+                    v2_ver,
+                    &format!("up (`{}`) return type", up_decl.name),
+                )
+            }) {
+            Ok(at) => at,
+            Err(msg) => {
+                details.push(format!("Signature check FAILED: {msg}"));
+                return fail_lens(details, reup_fn.map(|_| false));
+            }
+        }
+    };
 
-    // 1. Construct symbolic input `old ∈ V1` and encode `P_v1(old)`
-    let old_sym = match eval.fresh_sym_for_record(rec1, v1_aliases) {
+    let mut eval = LensEval::new(v1_defs.enums, v2_defs.enums, archive_decls);
+
+    // 1. Construct symbolic input `old ∈ V1` using V1's OWN type definitions (`v1_defs`)!
+    let old_sym = match eval.fresh_sym_for_record(rec1, v1_defs) {
         Ok(v) => v,
         Err(e) => {
             details.push(format!("Law 1 UNKNOWN (Fail-Closed): {}", e));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
+            return fail_lens(details, reup_fn.map(|_| false));
         }
     };
-    let old_terms = match LensEval::extract_scalar_field_terms(&old_sym, rec1) {
-        Ok(t) => t,
-        Err(e) => {
-            details.push(format!("Law 1 UNKNOWN (Fail-Closed): {}", e));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
-        }
-    };
-    let p1_old = match encode_record_predicates(rec1, &old_terms, v1_pure, v1_aliases) {
+    let p1_old = match eval.collect_obligations(|e| e.check_record_value(rec1, &old_sym, v1_defs)) {
         Ok(p) => p,
         Err(e) => {
             details.push(format!("Law 1 UNKNOWN (Fail-Closed): {}", e));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
+            return fail_lens(details, reup_fn.map(|_| false));
         }
     };
 
     // 2. Symbolically execute `up(old)` reading actual returned `(v2_rec, archive)`
     let mut up_env = BTreeMap::new();
     up_env.insert(up_decl.params[0].name.clone(), old_sym.clone());
-    let up_raw = match eval.eval_entry(up_decl, &up_env) {
+    let up_raw = match eval.eval_entry(up_decl, &up_env, v2_defs) {
         Ok(v) => v,
         Err(e) => {
             details.push(format!(
                 "Law 1 UNKNOWN (Fail-Closed) evaluating `up`: {}",
                 e
             ));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
+            return fail_lens(details, reup_fn.map(|_| false));
         }
     };
     let (up_v2_rec, up_arch_opt) = match split_up_result(up_raw) {
         Ok(pair) => pair,
         Err(e) => {
             details.push(format!("Law 1 FAILED: {}", e));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
+            return fail_lens(details, reup_fn.map(|_| false));
         }
     };
 
     // 3. Law 1 (Totality & Target Validity): ∀x ∈ V1. P_v2(up(x).0) ∧ ArchiveValid(up(x).1)
-    let up_v2_terms = match LensEval::extract_scalar_field_terms(&up_v2_rec, rec2) {
-        Ok(t) => t,
-        Err(e) => {
-            details.push(format!("Law 1 FAILED: {}", e));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
-        }
-    };
-    let p2_up = match encode_record_predicates(rec2, &up_v2_terms, v2_pure, v2_aliases) {
+    let p2_up = match eval.collect_obligations(|e| e.check_record_value(rec2, &up_v2_rec, v2_defs))
+    {
         Ok(p) => p,
         Err(e) => {
             details.push(format!("Law 1 UNKNOWN (Fail-Closed): {}", e));
-            return LensVerification {
-                entity: entity.to_string(),
-                from_ver: from_ver.to_string(),
-                to_ver: to_ver.to_string(),
-                totality_proved: false,
-                roundtrip_proved: false,
-                reup_proved: None,
-                counterexample,
-                retained_fields: retain_fields.to_vec(),
-                allow_loss_fields: allow_loss_fields.to_vec(),
-                details,
-            };
+            return fail_lens(details, reup_fn.map(|_| false));
         }
     };
-    let arch_inv = match &up_arch_opt {
-        Some(av) => match eval.encode_archive_invariants(av, v2_pure, v2_aliases) {
+    let arch_inv = match (archive_ty, &up_arch_opt) {
+        (Some(arch_ty), Some(av)) => match eval
+            .collect_obligations(|e| e.check_value_against_type(arch_ty, av, v2_defs, &BTreeMap::new()))
+        {
             Ok(p) => p,
             Err(e) => {
                 details.push(format!(
                     "Law 1 UNKNOWN (Fail-Closed) archive invariant: {}",
                     e
                 ));
-                return LensVerification {
-                    entity: entity.to_string(),
-                    from_ver: from_ver.to_string(),
-                    to_ver: to_ver.to_string(),
-                    totality_proved: false,
-                    roundtrip_proved: false,
-                    reup_proved: None,
-                    counterexample,
-                    retained_fields: retain_fields.to_vec(),
-                    allow_loss_fields: allow_loss_fields.to_vec(),
-                    details,
-                };
+                return fail_lens(details, reup_fn.map(|_| false));
             }
         },
-        None => "true".into(),
+        (None, None) => "true".into(),
+        _ => {
+            details.push(
+                "Law 1 FAILED: `up` returned value shape does not match declared archive type"
+                    .into(),
+            );
+            return fail_lens(details, reup_fn.map(|_| false));
+        }
     };
 
     let mut q1_clauses = vec![p2_up, arch_inv];
@@ -2141,7 +3158,7 @@ fn verify_lens_core(
                 .push("Law 1 (Totality & Target Validity) PROVED by Z3: ∀x∈V1. up(x) ∈ V2".into());
         }
         SmtOutcome::Counterexample(ce) => {
-            let clean = filter_counterexample_to_fields(&ce, &old_terms);
+            let clean = eval.format_record_counterexample(&ce, &old_sym);
             details.push(format!("Law 1 FAILED: counterexample {:?}", clean));
             counterexample = clean;
         }
@@ -2150,107 +3167,102 @@ fn verify_lens_core(
 
     // 4. Law 2 (Round-Trip / PutGet): ∀x ∈ V1. down(up(x).0, up(x).1) == x (all non-allow_loss V1 fields!)
     if let Some(down_decl) = down_fn {
-        if down_decl.params.is_empty() {
-            details.push("Law 2 FAILED: `down` must take at least one parameter".into());
-        } else {
-            let mut down_env = BTreeMap::new();
-            down_env.insert(down_decl.params[0].name.clone(), up_v2_rec.clone());
-            if down_decl.params.len() >= 2 {
-                let arch_arg = match &up_arch_opt {
-                    Some(av) => av.clone(),
-                    None => {
-                        let none_tag = eval.tag_of("None");
-                        let mut possible_tags = BTreeSet::new();
-                        possible_tags.insert(none_tag);
-                        SymVal::Enum {
-                            tag: none_tag.to_string(),
-                            possible_tags,
-                            payloads: BTreeMap::new(),
-                        }
+        let mut down_env = BTreeMap::new();
+        down_env.insert(down_decl.params[0].name.clone(), up_v2_rec.clone());
+        if down_decl.params.len() >= 2 {
+            let arch_arg = match &up_arch_opt {
+                Some(av) => av.clone(),
+                None => {
+                    let none_tag = eval.tag_of("None");
+                    let mut possible_tags = BTreeSet::new();
+                    possible_tags.insert(none_tag);
+                    SymVal::Enum {
+                        tag: none_tag.to_string(),
+                        possible_tags,
+                        payloads: BTreeMap::new(),
                     }
-                };
-                down_env.insert(down_decl.params[1].name.clone(), arch_arg);
-            }
-            match eval.eval_entry(down_decl, &down_env) {
-                Ok(down_v1_rec) => {
-                    // Verify ALL fields of V1 (except those explicitly in `allow_loss_fields`) round-trip identically!
-                    let eq_res = (|| -> Result<String, String> {
-                        let SymVal::Record {
-                            fields: down_fields,
-                            ..
-                        } = &down_v1_rec
-                        else {
-                            return Err("`down` must return a V1 record value".into());
+                }
+            };
+            down_env.insert(down_decl.params[1].name.clone(), arch_arg);
+        }
+        match eval.eval_entry(down_decl, &down_env, v2_defs) {
+            Ok(down_v1_rec) => {
+                // Verify ALL fields of V1 (except those explicitly in `allow_loss_fields`) round-trip identically!
+                let eq_res = (|| -> Result<String, String> {
+                    let SymVal::Record {
+                        fields: down_fields,
+                        ..
+                    } = &down_v1_rec
+                    else {
+                        return Err("`down` must return a V1 record value".into());
+                    };
+                    let SymVal::Record {
+                        fields: old_fields, ..
+                    } = &old_sym
+                    else {
+                        unreachable!();
+                    };
+                    let mut field_eqs = vec![eval
+                        .collect_obligations(|e| e.check_record_value(rec1, &down_v1_rec, v1_defs))?];
+                    for f in &rec1.fields {
+                        let Some(df) = down_fields.get(&f.name) else {
+                            return Err(format!(
+                                "`down` result is missing V1 field `{}`",
+                                f.name
+                            ));
                         };
-                        let SymVal::Record {
-                            fields: old_fields, ..
-                        } = &old_sym
-                        else {
-                            unreachable!();
-                        };
-                        let terms = LensEval::extract_scalar_field_terms(&down_v1_rec, rec1)?;
-                        let mut field_eqs =
-                            vec![encode_record_predicates(rec1, &terms, v1_pure, v1_aliases)?];
-                        for f in &rec1.fields {
-                            let Some(df) = down_fields.get(&f.name) else {
-                                return Err(format!(
-                                    "`down` result is missing V1 field `{}`",
-                                    f.name
-                                ));
-                            };
-                            if allow_loss_fields.contains(&f.name) {
-                                continue;
-                            }
-                            let of = old_fields.get(&f.name).unwrap();
-                            let eq = eval.sym_eq(df, of)?;
-                            field_eqs.push(eq);
+                        if allow_loss_fields.contains(&f.name) {
+                            continue;
                         }
-                        Ok(conjoin(&field_eqs))
-                    })();
+                        let of = old_fields.get(&f.name).unwrap();
+                        let eq = eval.sym_eq(df, of)?;
+                        field_eqs.push(eq);
+                    }
+                    Ok(conjoin(&field_eqs))
+                })();
 
-                    match eq_res {
-                        Ok(goal_smt) => {
-                            let mut q2_clauses = vec![goal_smt];
-                            q2_clauses.extend(eval.safety_obligations.clone());
-                            let mut q2 = SmtQuery::new(BTreeMap::new());
-                            q2.vars = eval.vars.clone();
-                            q2.premises.push(p1_old.clone());
-                            q2.premises.extend(eval.extra_premises.clone());
-                            q2.goal = conjoin(&q2_clauses);
-                            match q2.solve() {
-                                SmtOutcome::Proved => {
-                                    roundtrip_proved = true;
-                                    details.push(
-                                        "Law 2 (Round-Trip / PutGet) PROVED by Z3: ∀x∈V1. down(up(x)) == x"
-                                            .into(),
-                                    );
-                                }
-                                SmtOutcome::Counterexample(ce) => {
-                                    let clean = filter_counterexample_to_fields(&ce, &old_terms);
-                                    details.push(format!(
-                                        "Law 2 FAILED (lossy rollback): counterexample {:?}",
-                                        clean
-                                    ));
-                                    if counterexample.is_empty() {
-                                        counterexample = clean;
-                                    }
-                                }
-                                SmtOutcome::Unknown(u) => {
-                                    details.push(format!("Law 2 UNKNOWN (Fail-Closed): {}", u));
+                match eq_res {
+                    Ok(goal_smt) => {
+                        let mut q2_clauses = vec![goal_smt];
+                        q2_clauses.extend(eval.safety_obligations.clone());
+                        let mut q2 = SmtQuery::new(BTreeMap::new());
+                        q2.vars = eval.vars.clone();
+                        q2.premises.push(p1_old.clone());
+                        q2.premises.extend(eval.extra_premises.clone());
+                        q2.goal = conjoin(&q2_clauses);
+                        match q2.solve() {
+                            SmtOutcome::Proved => {
+                                roundtrip_proved = true;
+                                details.push(
+                                    "Law 2 (Round-Trip / PutGet) PROVED by Z3: ∀x∈V1. down(up(x)) == x"
+                                        .into(),
+                                );
+                            }
+                            SmtOutcome::Counterexample(ce) => {
+                                let clean = eval.format_record_counterexample(&ce, &old_sym);
+                                details.push(format!(
+                                    "Law 2 FAILED (lossy rollback): counterexample {:?}",
+                                    clean
+                                ));
+                                if counterexample.is_empty() {
+                                    counterexample = clean;
                                 }
                             }
-                        }
-                        Err(e) => {
-                            details.push(format!("Law 2 FAILED: {}", e));
+                            SmtOutcome::Unknown(u) => {
+                                details.push(format!("Law 2 UNKNOWN (Fail-Closed): {}", u));
+                            }
                         }
                     }
+                    Err(e) => {
+                        details.push(format!("Law 2 FAILED: {}", e));
+                    }
                 }
-                Err(e) => {
-                    details.push(format!(
-                        "Law 2 UNKNOWN (Fail-Closed) evaluating `down`: {}",
-                        e
-                    ));
-                }
+            }
+            Err(e) => {
+                details.push(format!(
+                    "Law 2 UNKNOWN (Fail-Closed) evaluating `down`: {}",
+                    e
+                ));
             }
         }
     } else {
@@ -2260,36 +3272,36 @@ fn verify_lens_core(
     // A real V2 writer can produce values outside up(V1). Check the V1
     // domain independently on every valid V2 row and well-formed archive.
     if roundtrip_proved && let Some(down) = down_fn {
-        let mut arbitrary = LensEval::new(v2_pure, v2_enums, v2_records, archive_decls, v2_aliases);
+        let mut arbitrary = LensEval::new(v1_defs.enums, v2_defs.enums, archive_decls);
         let result = (|| -> Result<_, String> {
-            let row = arbitrary.fresh_sym_for_record(rec2, v2_aliases)?;
-            let terms = LensEval::extract_scalar_field_terms(&row, rec2)?;
-            let mut args = BTreeMap::from([(down.params[0].name.clone(), row)]);
+            let row = arbitrary.fresh_sym_for_record(rec2, v2_defs)?;
+            let mut args = BTreeMap::from([(down.params[0].name.clone(), row.clone())]);
             let mut q = SmtQuery::new(BTreeMap::new());
             q.premises
-                .push(encode_record_predicates(rec2, &terms, v2_pure, v2_aliases)?);
+                .push(arbitrary.collect_obligations(|e| e.check_record_value(rec2, &row, v2_defs))?);
             if let Some(p) = down.params.get(1) {
-                let archive = arbitrary.fresh_sym_for_type(&p.ty, v2_aliases)?;
-                q.premises
-                    .push(arbitrary.encode_archive_invariants(&archive, v2_pure, v2_aliases)?);
+                let archive = arbitrary.fresh_sym_for_type(&p.ty, v2_defs)?;
+                q.premises.push(arbitrary.collect_obligations(|e| {
+                    e.check_value_against_type(&p.ty, &archive, v2_defs, &BTreeMap::new())
+                })?);
                 args.insert(p.name.clone(), archive);
             }
-            let output = arbitrary.eval_entry(down, &args)?;
-            let output_terms = LensEval::extract_scalar_field_terms(&output, rec1)?;
-            let domain = encode_record_predicates(rec1, &output_terms, v1_pure, v1_aliases)?;
+            let output = arbitrary.eval_entry(down, &args, v2_defs)?;
+            let domain =
+                arbitrary.collect_obligations(|e| e.check_record_value(rec1, &output, v1_defs))?;
             arbitrary.safety_obligations.push(domain);
             q.goal = conjoin(&arbitrary.safety_obligations);
-            q.vars = arbitrary.vars;
-            q.premises.extend(arbitrary.extra_premises);
-            Ok((q.solve(), terms))
+            q.vars = arbitrary.vars.clone();
+            q.premises.extend(arbitrary.extra_premises.clone());
+            Ok((q.solve(), row))
         })();
         match result {
             Ok((SmtOutcome::Proved, _)) => {
                 details.push("Downgrade target validity PROVED for V2 inputs".into())
             }
-            Ok((SmtOutcome::Counterexample(ce), terms)) => {
+            Ok((SmtOutcome::Counterexample(ce), row)) => {
                 roundtrip_proved = false;
-                let clean = filter_counterexample_to_fields(&ce, &terms);
+                let clean = arbitrary.format_record_counterexample(&ce, &row);
                 details.push(format!("Downgrade target validity FAILED: {clean:?}"));
                 if counterexample.is_empty() {
                     counterexample = clean;
@@ -2324,14 +3336,11 @@ fn verify_lens_core(
         let (ok, ce_opt, msg) = verify_reup_law(
             reup_decl,
             down_fn,
+            archive_ty,
             rec1,
             rec2,
-            v1_pure,
-            v2_pure,
-            v1_aliases,
-            v2_aliases,
-            v2_enums,
-            v2_records,
+            v1_defs,
+            v2_defs,
             archive_decls,
             retain_fields,
             allow_loss_fields,
@@ -2373,15 +3382,11 @@ fn verify_lens_core(
 fn verify_reup_law(
     reup_decl: &FnDecl,
     down_fn: Option<&FnDecl>,
+    archive_ty: Option<&TypeExpr>,
     rec1: &RecordDecl,
     rec2: &RecordDecl,
-    v1_pure: &BTreeMap<String, FnDecl>,
-    v2_pure: &BTreeMap<String, FnDecl>,
-
-    v1_aliases: &BTreeMap<String, TypeAliasDecl>,
-    v2_aliases: &BTreeMap<String, TypeAliasDecl>,
-    v2_enums: &BTreeMap<String, EnumDecl>,
-    v2_records: &BTreeMap<String, RecordDecl>,
+    v1_defs: TypeDefs<'_>,
+    v2_defs: TypeDefs<'_>,
     archive_decls: &[RecordDecl],
     retain_fields: &[String],
     allow_loss_fields: &[String],
@@ -2392,22 +3397,15 @@ fn verify_reup_law(
         return (false, None, details);
     }
 
-    let mut eval = LensEval::new(v2_pure, v2_enums, v2_records, archive_decls, v2_aliases);
-    let cur_sym = match eval.fresh_sym_for_record(rec1, v1_aliases) {
+    let mut eval = LensEval::new(v1_defs.enums, v2_defs.enums, archive_decls);
+    let cur_sym = match eval.fresh_sym_for_record(rec1, v1_defs) {
         Ok(v) => v,
         Err(e) => {
             details.push(format!("Law 3b UNKNOWN (Fail-Closed): {}", e));
             return (false, None, details);
         }
     };
-    let cur_terms = match LensEval::extract_scalar_field_terms(&cur_sym, rec1) {
-        Ok(t) => t,
-        Err(e) => {
-            details.push(format!("Law 3b UNKNOWN (Fail-Closed): {}", e));
-            return (false, None, details);
-        }
-    };
-    let p1_cur = match encode_record_predicates(rec1, &cur_terms, v1_pure, v1_aliases) {
+    let p1_cur = match eval.collect_obligations(|e| e.check_record_value(rec1, &cur_sym, v1_defs)) {
         Ok(p) => p,
         Err(e) => {
             details.push(format!("Law 3b UNKNOWN (Fail-Closed): {}", e));
@@ -2420,34 +3418,39 @@ fn verify_reup_law(
 
     // Bind retained field params & optional prev_arch param by matching names / types.
     let mut retained_bindings: BTreeMap<String, SymVal> = BTreeMap::new();
-    let mut retained_unassigned: Vec<String> = retain_fields.to_vec();
+    let mut retained_unassigned: Vec<String> = retain_fields
+        .iter()
+        .filter(|rf| !allow_loss_fields.contains(rf))
+        .cloned()
+        .collect();
     for p in reup_decl.params.iter().skip(1) {
-        let pv = match eval.fresh_sym_for_type(&p.ty, v2_aliases) {
+        let pv = match eval.fresh_sym_for_type(&p.ty, v2_defs) {
             Ok(v) => v,
             Err(e) => {
                 details.push(format!("Law 3b UNKNOWN (Fail-Closed): {}", e));
                 return (false, None, details);
             }
         };
-        // Check if this param carries an archive invariant premise
-        match eval.encode_archive_invariants(&pv, v2_pure, v2_aliases) {
-            Ok(ainv) => eval.extra_premises.push(ainv),
+        // Enforce V2 domain & nested refinements for retained/archive input premises.
+        match eval
+            .collect_obligations(|e| e.check_value_against_type(&p.ty, &pv, v2_defs, &BTreeMap::new()))
+        {
+            Ok(pinv) => eval.extra_premises.push(pinv),
             Err(e) => {
                 return (
                     false,
                     None,
-                    vec![format!("Law 3b UNKNOWN checking archive input: {e}")],
+                    vec![format!("Law 3b UNKNOWN checking input `{}`: {e}", p.name)],
                 );
             }
         }
-        // Match param to a retained field name: exact `f`, `retained_<f>`, or first remaining retained field of matching type
         let named = retained_unassigned
             .iter()
             .position(|rf| p.name == *rf || p.name == format!("retained_{rf}"));
         let compatible = |rf: &String| {
             rec2.fields
                 .iter()
-                .any(|f| f.name == *rf && f.ty.display_name() == p.ty.display_name())
+                .any(|f| f.name == *rf && types_equal_exact(&f.ty, &p.ty))
         };
         let matched = match named {
             Some(pos) if compatible(&retained_unassigned[pos]) => Some(pos),
@@ -2459,31 +3462,51 @@ fn verify_reup_law(
                 );
             }
             None => {
-                let mut candidates = retained_unassigned
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| compatible(f));
-                let first = candidates.next().map(|(pos, _)| pos);
-                if candidates.next().is_some() {
-                    return (
-                        false,
-                        None,
-                        vec![format!(
-                            "Law 3b: ambiguous retained input {}; use retained_<field>",
-                            p.name
-                        )],
-                    );
+                if archive_ty.is_some_and(|at| types_equal_exact(&p.ty, at))
+                    && !retained_unassigned.iter().any(compatible)
+                {
+                    None
+                } else {
+                    let mut candidates = retained_unassigned
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| compatible(f));
+                    let first = candidates.next().map(|(pos, _)| pos);
+                    if candidates.next().is_some() {
+                        return (
+                            false,
+                            None,
+                            vec![format!(
+                                "Law 3b: ambiguous retained input {}; use retained_<field>",
+                                p.name
+                            )],
+                        );
+                    }
+                    first
                 }
-                first
             }
         };
         if let Some(pos) = matched {
-            retained_bindings.insert(retained_unassigned.remove(pos), pv.clone());
+            let rf_name = retained_unassigned.remove(pos);
+            if let Some(f2) = rec2.fields.iter().find(|f| f.name == rf_name) {
+                if let Some(pred) = &f2.predicate {
+                    let mut local = BTreeMap::new();
+                    local.insert("self".into(), pv.clone());
+                    if let Ok(ok_prem) = eval.collect_obligations(|e| {
+                        let test = LensEval::expect_bool(&e.eval_expr(pred, &local, v2_defs)?)?;
+                        e.require(test);
+                        Ok(())
+                    }) {
+                        eval.extra_premises.push(ok_prem);
+                    }
+                }
+            }
+            retained_bindings.insert(rf_name, pv.clone());
         }
         reup_env.insert(p.name.clone(), pv);
     }
 
-    let reup_raw = match eval.eval_entry(reup_decl, &reup_env) {
+    let reup_raw = match eval.eval_entry(reup_decl, &reup_env, v2_defs) {
         Ok(v) => v,
         Err(e) => {
             details.push(format!(
@@ -2502,22 +3525,18 @@ fn verify_reup_law(
     };
 
     // 1. Target validity of `reup` output + archive invariant
-    let reup_v2_terms = match LensEval::extract_scalar_field_terms(&reup_v2_rec, rec2) {
-        Ok(t) => t,
-        Err(e) => {
-            details.push(format!("Law 3b FAILED: {}", e));
-            return (false, None, details);
-        }
-    };
-    let p2_reup = match encode_record_predicates(rec2, &reup_v2_terms, v2_pure, v2_aliases) {
-        Ok(p) => p,
-        Err(e) => {
-            details.push(format!("Law 3b UNKNOWN (Fail-Closed): {}", e));
-            return (false, None, details);
-        }
-    };
-    let arch_inv = match &reup_arch_opt {
-        Some(av) => match eval.encode_archive_invariants(av, v2_pure, v2_aliases) {
+    let p2_reup =
+        match eval.collect_obligations(|e| e.check_record_value(rec2, &reup_v2_rec, v2_defs)) {
+            Ok(p) => p,
+            Err(e) => {
+                details.push(format!("Law 3b UNKNOWN (Fail-Closed): {}", e));
+                return (false, None, details);
+            }
+        };
+    let arch_inv = match (archive_ty, &reup_arch_opt) {
+        (Some(arch_ty), Some(av)) => match eval
+            .collect_obligations(|e| e.check_value_against_type(arch_ty, av, v2_defs, &BTreeMap::new()))
+        {
             Ok(p) => p,
             Err(e) => {
                 details.push(format!(
@@ -2527,7 +3546,14 @@ fn verify_reup_law(
                 return (false, None, details);
             }
         },
-        None => "true".into(),
+        (None, None) => "true".into(),
+        _ => {
+            details.push(
+                "Law 3b FAILED: `reup` returned value shape does not match declared archive type"
+                    .into(),
+            );
+            return (false, None, details);
+        }
     };
 
     let mut goal_clauses = vec![p2_reup, arch_inv];
@@ -2575,7 +3601,7 @@ fn verify_reup_law(
     //    (e.g. v1 mutated `amount` to `5 > 0`), `reup` must preserve the v1 write in V2!
     let f1_map = index_fields_by_identity(rec1);
     let f2_map = index_fields_by_identity(rec2);
-    let mut cur_as_v2_terms = reup_v2_terms.clone();
+    let mut cur_as_v2_fields = reup_fields.clone();
     let mut shared_eqs = Vec::new();
     let SymVal::Record {
         fields: cur_fields, ..
@@ -2585,20 +3611,28 @@ fn verify_reup_law(
     };
     for (slot, f1) in &f1_map {
         if let Some(f2) = f2_map.get(slot) {
-            if let Some(t) = cur_terms.get(&f1.name) {
-                cur_as_v2_terms.insert(f2.name.clone(), t.clone());
+            if !types_structurally_compatible(
+                &f1.ty,
+                v1_defs,
+                &f2.ty,
+                v2_defs,
+                &mut BTreeSet::new(),
+            ) {
+                continue;
             }
-            if !allow_loss_fields.contains(&f1.name) {
-                if let (Some(cf), Some(rf)) = (cur_fields.get(&f1.name), reup_fields.get(&f2.name))
-                {
-                    match eval.sym_eq(rf, cf) {
-                        Ok(eq) => shared_eqs.push(eq),
-                        Err(e) => {
-                            return (
-                                false,
-                                None,
-                                vec![format!("Law 3b UNKNOWN comparing shared field: {e}")],
-                            );
+            if let Some(cf) = cur_fields.get(&f1.name) {
+                cur_as_v2_fields.insert(f2.name.clone(), cf.clone());
+                if !allow_loss_fields.contains(&f1.name) {
+                    if let Some(rf) = reup_fields.get(&f2.name) {
+                        match eval.sym_eq(rf, cf) {
+                            Ok(eq) => shared_eqs.push(eq),
+                            Err(e) => {
+                                return (
+                                    false,
+                                    None,
+                                    vec![format!("Law 3b UNKNOWN comparing shared field: {e}")],
+                                );
+                            }
                         }
                     }
                 }
@@ -2606,7 +3640,11 @@ fn verify_reup_law(
         }
     }
     if !shared_eqs.is_empty() {
-        match encode_record_predicates(rec2, &cur_as_v2_terms, v2_pure, v2_aliases) {
+        let cur_as_v2_rec = SymVal::Record {
+            name: rec2.name.clone(),
+            fields: cur_as_v2_fields,
+        };
+        match eval.collect_obligations(|e| e.check_record_value(rec2, &cur_as_v2_rec, v2_defs)) {
             Ok(p2) => goal_clauses.push(format!("(=> {} {})", p2, conjoin(&shared_eqs))),
             Err(e) => {
                 return (
@@ -2639,13 +3677,10 @@ fn verify_reup_law(
                 };
                 down_env.insert(down_decl.params[1].name.clone(), arch_arg);
             }
-            match eval.eval_entry(down_decl, &down_env) {
+            match eval.eval_entry(down_decl, &down_env, v2_defs) {
                 Ok(value @ SymVal::Record { .. }) => {
-                    let domain =
-                        LensEval::extract_scalar_field_terms(&value, rec1).and_then(|terms| {
-                            encode_record_predicates(rec1, &terms, v1_pure, v1_aliases)
-                        });
-                    match domain {
+                    match eval.collect_obligations(|e| e.check_record_value(rec1, &value, v1_defs))
+                    {
                         Ok(p1) => goal_clauses.push(p1),
                         Err(e) => {
                             return (
@@ -2700,11 +3735,11 @@ fn verify_reup_law(
         }
     }
 
-    goal_clauses.extend(eval.safety_obligations);
+    goal_clauses.extend(eval.safety_obligations.clone());
     let mut q3 = SmtQuery::new(BTreeMap::new());
     q3.vars = eval.vars.clone();
     q3.premises.push(p1_cur);
-    q3.premises.extend(eval.extra_premises);
+    q3.premises.extend(eval.extra_premises.clone());
     q3.goal = conjoin(&goal_clauses);
     match q3.solve() {
         SmtOutcome::Proved => {
@@ -2715,7 +3750,7 @@ fn verify_reup_law(
             (true, None, details)
         }
         SmtOutcome::Counterexample(ce) => {
-            let clean = filter_counterexample_to_fields(&ce, &cur_terms);
+            let clean = eval.format_record_counterexample(&ce, &cur_sym);
             details.push(format!(
                 "Law 3b FAILED (reup violates v2 invariant, drops retained field, or clobbers v1 write): counterexample {:?}",
                 clean
@@ -2769,15 +3804,6 @@ fn check_capabilities(v1: &Program, v2: &Program) -> Vec<CapabilityCheckResult> 
         });
     }
     out
-}
-
-fn normalize_base_type_name(ty: &TypeExpr, aliases: &BTreeMap<String, TypeAliasDecl>) -> String {
-    let base = resolve_alias_base(ty, aliases);
-    let name = base.display_name();
-    if let Some(kind) = ScalarKind::from_name(&name) {
-        return kind.canonical_name().into();
-    }
-    name
 }
 
 fn index_fields_by_identity(rec: &RecordDecl) -> BTreeMap<String, FieldDecl> {
@@ -3951,5 +4977,457 @@ evolution Order: v1 <-> v2 {
         .unwrap();
         let rep_nf = check_evolution(&v1, &v2_none_first);
         assert!(rep_nf.safe_to_release, "valid None-first match in down() must pass: {:?}", rep_nf);
+    }
+
+    #[test]
+    fn p0_1_deleted_enum_variant_rejected_with_and_without_lens() {
+        let v1 = parse(
+            r#"
+pub enum Mode {
+    Legacy,
+    Current,
+}
+
+@evolve("cfg.Item")
+pub record Item {
+    @field(1) mode Mode
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Without a lens, deleting `Legacy` MUST be `NarrowingBreaking` (NOT `HotfixCompatible`)
+        //    and report `mode = Legacy` as the counterexample.
+        let v2_no_lens = parse(
+            r#"
+pub enum Mode {
+    Current,
+}
+
+@evolve("cfg.Item")
+pub record Item {
+    @field(1) mode Mode
+}
+"#,
+        )
+        .unwrap();
+        let rep_no_lens = check_evolution(&v1, &v2_no_lens);
+        assert!(
+            !rep_no_lens.safe_to_release,
+            "deleting enum variant without lens must block release: {:?}",
+            rep_no_lens
+        );
+        let ent = &rep_no_lens.entities[0];
+        assert_eq!(ent.verdict, CompatVerdict::NarrowingBreaking, "{:?}", ent);
+        assert!(!ent.upgrade_safe);
+        assert_eq!(
+            ent.counterexample.get("mode").map(String::as_str),
+            Some("Legacy"),
+            "counterexample must identify removed V1 variant `Legacy`: {:?}",
+            ent.counterexample
+        );
+
+        // 2. With a lossy lens where both `up` and `down` always return `Current`:
+        //    MUST reject release and report `mode = Legacy` cannot round-trip.
+        let v2_lossy_lens = parse(
+            r#"
+pub enum Mode {
+    Current,
+}
+
+@evolve("cfg.Item")
+pub record Item {
+    @field(1) mode Mode
+}
+
+evolution Item: v1 <-> v2 {
+    up(old Item@v1) Item@v2 {
+        Item@v2 { mode = Mode.Current }
+    }
+
+    down(new Item@v2) Item@v1 {
+        Item@v1 { mode = Mode.Current }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rep_lossy = check_evolution(&v1, &v2_lossy_lens);
+        assert!(
+            !rep_lossy.safe_to_release,
+            "lossy enum lens must block release: {:?}",
+            rep_lossy
+        );
+        let lens_lossy = rep_lossy.entities[0].lens_verified.as_ref().unwrap();
+        assert!(lens_lossy.totality_proved, "{:?}", lens_lossy);
+        assert!(
+            !lens_lossy.roundtrip_proved,
+            "roundtrip must fail when `Legacy` collapses to `Current`: {:?}",
+            lens_lossy
+        );
+        assert_eq!(
+            lens_lossy.counterexample.get("mode").map(String::as_str),
+            Some("Legacy"),
+            "counterexample must point to unrecoverable `Legacy`: {:?}",
+            lens_lossy
+        );
+
+        // 3. `up` returning the deleted variant `Legacy` in V2 MUST fail Law 1 (totality).
+        let v2_illegal_up = parse(
+            r#"
+pub enum Mode {
+    Current,
+}
+
+@evolve("cfg.Item")
+pub record Item {
+    @field(1) mode Mode
+}
+
+evolution Item: v1 <-> v2 {
+    up(old Item@v1) Item@v2 {
+        Item@v2 { mode = old.mode }
+    }
+
+    down(new Item@v2) Item@v1 {
+        Item@v1 { mode = new.mode }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rep_illegal = check_evolution(&v1, &v2_illegal_up);
+        assert!(!rep_illegal.safe_to_release);
+        let lens_illegal = rep_illegal.entities[0].lens_verified.as_ref().unwrap();
+        assert!(
+            !lens_illegal.totality_proved,
+            "passing deleted variant `Legacy` into V2 must fail Law 1: {:?}",
+            lens_illegal
+        );
+        assert_eq!(
+            lens_illegal.counterexample.get("mode").map(String::as_str),
+            Some("Legacy")
+        );
+
+        // 4. Positive control: archiving `Legacy` and restoring `Mode.Legacy` on `down` MUST pass!
+        let v2_archived = parse(
+            r#"
+pub enum Mode {
+    Current,
+}
+
+@evolve("cfg.Item")
+pub record Item {
+    @field(1) mode Mode
+}
+
+evolution Item: v1 <-> v2 {
+    archive WasLegacy {
+        preserved Bool where self == true
+    }
+
+    up(old Item@v1) (Item@v2, Option[WasLegacy]) {
+        match old.mode {
+            Legacy => (Item@v2 { mode = Mode.Current }, Some(WasLegacy { preserved = true }))
+            Current => (Item@v2 { mode = Mode.Current }, None)
+        }
+    }
+
+    down(new Item@v2, arch Option[WasLegacy]) Item@v1 {
+        match arch {
+            Some(_) => Item@v1 { mode = Mode.Legacy }
+            None => Item@v1 { mode = new.mode }
+        }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rep_ok = check_evolution(&v1, &v2_archived);
+        assert!(
+            rep_ok.safe_to_release,
+            "archive-preserving enum migration must pass: {:?}",
+            rep_ok
+        );
+        let lens_ok = rep_ok.entities[0].lens_verified.as_ref().unwrap();
+        assert!(lens_ok.totality_proved && lens_ok.roundtrip_proved, "{:?}", lens_ok);
+    }
+
+    #[test]
+    fn p0_2_nested_refinements_in_option_and_unmodeled_payloads() {
+        let v1 = parse(
+            r#"
+@evolve("cfg.Box")
+pub record Box {
+    @field(1) id Int64 where self >= 0
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |x_expr: &str| {
+            parse(&format!(
+                r#"
+pub type Positive = Int64 where self > 0
+
+@evolve("cfg.Box")
+pub record Box {{
+    @field(1) id Int64 where self >= 0
+    @field(2) x  Option[Positive] = None
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(old Box@v1) Box@v2 {{
+        Box@v2 {{ id = old.id, x = {x_expr} }}
+    }}
+
+    down(new Box@v2) Box@v1
+        retain(new.x)
+    {{
+        Box@v1 {{ id = new.id }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // `Some(0)` violates `Positive = Int64 where self > 0` -> MUST reject!
+        let rep_zero = check_evolution(&v1, &make_v2("Some(0)"));
+        assert!(
+            !rep_zero.safe_to_release,
+            "Some(0) for Option[Positive] must be rejected: {:?}",
+            rep_zero
+        );
+        let lens_zero = rep_zero.entities[0].lens_verified.as_ref().unwrap();
+        assert!(
+            !lens_zero.totality_proved,
+            "Some(0) must fail totality: {:?}",
+            lens_zero
+        );
+
+        // `Some(1)` satisfies `Positive` -> MUST pass!
+        let rep_one = check_evolution(&v1, &make_v2("Some(1)"));
+        assert!(
+            rep_one.safe_to_release,
+            "Some(1) for Option[Positive] must pass: {:?}",
+            rep_one
+        );
+        let lens_one = rep_one.entities[0].lens_verified.as_ref().unwrap();
+        assert!(lens_one.totality_proved && lens_one.roundtrip_proved);
+
+        // `None` satisfies `Option[Positive]` -> MUST pass!
+        let rep_none = check_evolution(&v1, &make_v2("None"));
+        assert!(
+            rep_none.safe_to_release,
+            "None for Option[Positive] must pass: {:?}",
+            rep_none
+        );
+        let lens_none = rep_none.entities[0].lens_verified.as_ref().unwrap();
+        assert!(lens_none.totality_proved && lens_none.roundtrip_proved);
+
+        // Unmodeled payload (`Option[Float64]` and `Option[List[Int64]]`) MUST fail closed!
+        for unmodeled_ty in ["Option[Float64]", "Option[List[Int64]]"] {
+            let v2_unmodeled = parse(&format!(
+                r#"
+@evolve("cfg.Box")
+pub record Box {{
+    @field(1) id Int64 where self >= 0
+    @field(2) x  {unmodeled_ty} = None
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(old Box@v1) Box@v2 {{
+        Box@v2 {{ id = old.id, x = None }}
+    }}
+
+    down(new Box@v2) Box@v1
+        retain(new.x)
+    {{
+        Box@v1 {{ id = new.id }}
+    }}
+}}
+"#
+            ))
+            .unwrap();
+            let rep_unm = check_evolution(&v1, &v2_unmodeled);
+            assert!(
+                !rep_unm.safe_to_release,
+                "unmodeled payload `{unmodeled_ty}` must fail closed: {:?}",
+                rep_unm
+            );
+            let lens_unm = rep_unm.entities[0].lens_verified.as_ref().unwrap();
+            assert!(
+                !lens_unm.totality_proved,
+                "unmodeled payload `{unmodeled_ty}` must return unproved: {:?}",
+                lens_unm
+            );
+        }
+
+        // Without lens: narrowing `Option[Int64]` -> `Option[Positive]` MUST be `NarrowingBreaking`!
+        let v1_opt = parse(
+            r#"
+@evolve("cfg.Opt")
+pub record Opt {
+    @field(1) x Option[Int64]
+}
+"#,
+        )
+        .unwrap();
+        let v2_opt = parse(
+            r#"
+pub type Positive = Int64 where self > 0
+@evolve("cfg.Opt")
+pub record Opt {
+    @field(1) x Option[Positive]
+}
+"#,
+        )
+        .unwrap();
+        let rep_opt = check_evolution(&v1_opt, &v2_opt);
+        assert!(!rep_opt.safe_to_release, "{:?}", rep_opt);
+        assert_eq!(rep_opt.entities[0].verdict, CompatVerdict::NarrowingBreaking);
+    }
+
+    #[test]
+    fn p1_3_signature_mismatch_rejected_before_solving() {
+        // Exact reviewer reproducer: `up(o Other)` where `Other.value >= 5` registered as `V1 -> V2`
+        // where `V1.value >= 0` MUST return Err before invoking Z3!
+        let prog_wrong_up_param = parse(
+            r#"
+pub record V1 {
+    value Int64 where self >= 0
+}
+pub record Other {
+    value Int64 where self >= 5
+}
+pub record V2 {
+    value Int64 where self >= 5
+}
+
+pub pure fn up(o Other) V2 {
+    V2 { value = o.value }
+}
+
+pub pure fn down(n V2) V1 {
+    V1 { value = n.value }
+}
+"#,
+        )
+        .unwrap();
+        let err = verify_pure_migration_fns(
+            &prog_wrong_up_param,
+            "V1",
+            "V2",
+            "up",
+            "down",
+            None,
+            &[],
+            &[],
+        )
+        .expect_err("registering up(o Other) as V1 -> V2 must fail signature validation");
+        assert!(
+            err.contains("V1") && err.contains("Other"),
+            "unexpected error: {err}"
+        );
+
+        // Mismatched `down` return type and mismatched archive type MUST also return Err!
+        let prog_wrong_archive = parse(
+            r#"
+pub record V1 { value Int64 where self >= 0 }
+pub record V2 { value Int64 where self > 0 }
+pub record ArchA { orig Int64 }
+pub record ArchB { orig Int64 }
+
+pub pure fn up(o V1) (V2, Option[ArchA]) {
+    if o.value == 0 {
+        (V2 { value = 1 }, Some(ArchA { orig = 0 }))
+    } else {
+        (V2 { value = o.value }, None)
+    }
+}
+
+pub pure fn down(n V2, a Option[ArchB]) V1 {
+    V1 { value = n.value }
+}
+"#,
+        )
+        .unwrap();
+        let err_arch = verify_pure_migration_fns(
+            &prog_wrong_archive,
+            "V1",
+            "V2",
+            "up",
+            "down",
+            None,
+            &[],
+            &[],
+        )
+        .expect_err("mismatched archive type between up and down must fail before solving");
+        assert!(
+            err_arch.contains("ArchA") && err_arch.contains("ArchB"),
+            "unexpected error: {err_arch}"
+        );
+
+        // Wrong `reup` parameter type MUST also return Err!
+        let prog_wrong_reup = parse(
+            r#"
+pub record V1 { value Int64 }
+pub record Other { value Int64 where self >= 5 }
+pub record V2 { value Int64 note Option[Text] }
+
+pub pure fn up(o V1) V2 {
+    V2 { value = o.value, note = None }
+}
+pub pure fn down(n V2) V1 {
+    V1 { value = n.value }
+}
+pub pure fn reup(cur Other, retained_note Option[Text]) V2 {
+    V2 { value = cur.value, note = retained_note }
+}
+"#,
+        )
+        .unwrap();
+        let err_reup = verify_pure_migration_fns(
+            &prog_wrong_reup,
+            "V1",
+            "V2",
+            "up",
+            "down",
+            Some("reup"),
+            &["note".into()],
+            &[],
+        )
+        .expect_err("wrong reup first parameter type must fail before solving");
+        assert!(
+            err_reup.contains("V1") && err_reup.contains("Other"),
+            "unexpected error: {err_reup}"
+        );
+
+        // Evolution block with wrong parameter type (`up(old Other)`) MUST also fail cleanly!
+        let v1_evo = parse("@evolve(\"E\") pub record E { value Int64 where self >= 0 }").unwrap();
+        let v2_evo_bad_sig = parse(
+            r#"
+pub record Other { value Int64 where self >= 5 }
+@evolve("E") pub record E { value Int64 where self >= 5 }
+evolution E: v1 <-> v2 {
+    up(old Other) E@v2 { E@v2 { value = old.value } }
+    down(new E@v2) E@v1 { E@v1 { value = new.value } }
+}
+"#,
+        )
+        .unwrap();
+        let rep_bad_sig = check_evolution(&v1_evo, &v2_evo_bad_sig);
+        assert!(!rep_bad_sig.safe_to_release);
+        let lens_bad = rep_bad_sig.entities[0].lens_verified.as_ref().unwrap();
+        assert!(!lens_bad.totality_proved && !lens_bad.roundtrip_proved);
+        assert!(
+            lens_bad
+                .details
+                .iter()
+                .any(|d| d.contains("Signature check FAILED")),
+            "{:?}",
+            lens_bad.details
+        );
     }
 }
