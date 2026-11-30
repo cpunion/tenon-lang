@@ -53,8 +53,37 @@ These are end-to-end LLVM AOT `-O3` medians on Apple M4 Max, including host pack
 
 128 was the first sampled width with faster warm GPU execution for either depth. CPU won the cold comparison at all six sampled widths from 4 to 256. The runtime exposes the choice through its policy. Applications can use the cold and warm results for their expected number of calls. [All raw samples](../benchmarks/gpu/hosted_mlp/results_m4_max.json) and [benchmark runner](../benchmarks/gpu/hosted_mlp/run.py).
 
+## NVIDIA Tesla T4 timing
+
+The same benchmark ran on a Google Colab Tesla T4 (compute capability 7.5, NVIDIA driver 580.82.07) and its Intel Xeon 2.00 GHz host. These are end-to-end milliseconds at revision `95b454f`. The benchmark alternated CPU and CUDA order over five rounds and checked all outputs after each call. The CUDA column includes host packing, transfers and readback. Cold also includes initializing the CUDA runtime in a fresh process.
+
+| Layers | Square size | Cold CPU / CUDA (ms) | Warm CPU / CUDA (ms) |
+| ---: | ---: | ---: | ---: |
+| 1 | 64 | 0.265 / 153.222 | 0.251 / 0.219 |
+| 1 | 128 | 2.597 / 153.626 | 2.431 / 0.419 |
+| 1 | 256 | 22.083 / 158.668 | 21.152 / 0.981 |
+| 2 | 64 | 0.572 / 154.849 | 0.533 / 0.272 |
+| 2 | 128 | 5.376 / 156.581 | 5.062 / 0.512 |
+| 2 | 256 | 43.113 / 171.800 | 42.220 / 1.200 |
+
+For both depths, 64 was the first sampled width with faster warm CUDA execution on this VM. CPU won the cold comparison at every sampled width (4, 16, 32, 64, 128 and 256). These measurements apply to the recorded VM and workload. [All T4 samples](../benchmarks/gpu/hosted_mlp/results_colab_t4.json)
+
 ## Differential checks
 
 `python3 tests/gpu/differential.py --webgpu --require-metal` runs ten seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/tenon-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
 
-Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. For this milestone Metal has physical M4 Max measurements. The CUDA PTX has been assembled for SM 8.9. Physical NVIDIA results are pending.
+Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. Both programs passed on physical M4 Max and Tesla T4. On T4, the standard suite rebuilt the AOT examples on the VM with Clang 20.1.2. Eight additional seeded shapes checked both bias layouts against independent expected values, and a precision fixture exercised FP32 cancellation and subnormal inputs. Both JIT and AOT passed those fixtures with CUDA selected and zero live Tenon objects. The receipt includes the raw outputs and fixture digests. [T4 qualification receipt](../benchmarks/gpu/hosted_mlp/qualification/tesla_t4.json)
+
+To reproduce the additional cases from the repository root on a CUDA host, use a release CLI on `PATH` and compare both JIT and AOT outputs with the receipt:
+
+```sh
+work=$(mktemp -d)
+python3 benchmarks/gpu/hosted_mlp/qualification/rectangular.py > "$work/eight_shapes.tn"
+cp benchmarks/gpu/hosted_mlp/qualification/precision.tn "$work/precision.tn"
+export TENON_PRINT_STATS=1 TENON_NO_CACHE=1 TENON_NO_DISK_CACHE=1
+for case in eight_shapes precision; do
+    tenon run "$work/$case.tn"
+    tenon build "$work/$case.tn" --opt O2 -o "$work/$case"
+    "$work/$case"
+done
+```

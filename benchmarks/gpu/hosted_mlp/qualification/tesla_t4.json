@@ -1,0 +1,47 @@
+{
+  "revision": "95b454fd0a466bb28503ca46e2a0b9c35020912b",
+  "archive_sha256": "67470a6952ca13bc88abfbb0ddc38bd0cbd9a51f5984ad74130b1ececac7c256",
+  "gpu": "Tesla T4, 580.82.07, 7.5",
+  "utc": "2026-11-30T00:52:41.025997+00:00",
+  "tests": {
+    "linear_relu_jit": {
+      "backend": "cuda",
+      "output": "Verified (270 proofs) & JIT-compiled 49 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\n2\nmain() => 0\nPerceus/Async stats: allocs=54, unique_reuse_hits=48, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "linear_relu_aot": {
+      "backend": "cuda",
+      "output": "2\nmain() => 0\nPerceus/Async stats: allocs=43, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "two_layer_mlp_jit": {
+      "backend": "cuda",
+      "output": "Verified (285 proofs) & JIT-compiled 49 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\n2\nmain() => 0\nPerceus/Async stats: allocs=62, unique_reuse_hits=78, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "two_layer_mlp_aot": {
+      "backend": "cuda",
+      "output": "2\nmain() => 0\nPerceus/Async stats: allocs=51, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "eight_shapes_jit": {
+      "backend": "cuda",
+      "source_sha256": "a51f1c0d7cf0a6d9949a6a24e985fb67fa406cfe0c2587aff62de3ec6d92a2af",
+      "output": "Verified (438 proofs) & JIT-compiled 57 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\nmain() => 0\nPerceus/Async stats: allocs=248, unique_reuse_hits=710, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "eight_shapes_aot": {
+      "backend": "cuda",
+      "source_sha256": "a51f1c0d7cf0a6d9949a6a24e985fb67fa406cfe0c2587aff62de3ec6d92a2af",
+      "output": "main() => 0\nPerceus/Async stats: allocs=208, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "precision_jit": {
+      "backend": "cuda",
+      "source_sha256": "97f2b50519c8acf1a3e0b956a0dffbde24cc29485705ee2ae8dc0ee57746d883",
+      "output": "Verified (302 proofs) & JIT-compiled 49 function(s) (derived parsers: [\"ExecTrace__parse\", \"GraphExecution__parse\", \"NdTensor__Float16__parse\", \"NdTensor__Float32__parse\", \"SliceRange__parse\", \"Tensor2D__BFloat16__parse\", \"Tensor2D__Float16__parse\", \"Tensor2D__Float32__parse\"]) -> executing main()...\nmain() => 0\nPerceus/Async stats: allocs=66, unique_reuse_hits=222, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    },
+    "precision_aot": {
+      "backend": "cuda",
+      "source_sha256": "97f2b50519c8acf1a3e0b956a0dffbde24cc29485705ee2ae8dc0ee57746d883",
+      "output": "main() => 0\nPerceus/Async stats: allocs=57, unique_reuse_hits=0, cow_clones=0, live_objects=0, async_polls=0, async_suspends=0"
+    }
+  },
+  "runtime_clang": "Ubuntu clang version 20.1.2 (0ubuntu1~24.04.3)",
+  "on_device_build": "LLVM AOT Built `/content/tenon-95b454f/qualification/examples/gpu/linear_relu.tn` -> `/tmp/tmp7bmqhieg/linear_relu` (57024 bytes native binary, 159506 bytes LLVM IR, opt=-O2, debug=false, 270 proofs verified, 35 bounds checks eliminated, 37 overflow-free ops)\nLLVM AOT Built `/content/tenon-95b454f/qualification/examples/gpu/two_layer_mlp.tn` -> `/tmp/tmp7bmqhieg/two_layer_mlp` (57056 bytes native binary, 160348 bytes LLVM IR, opt=-O2, debug=false, 285 proofs verified, 35 bounds checks eliminated, 37 overflow-free ops)\nlinear_relu JIT: cuda; numerical oracle, strict policy and RC passed\nlinear_relu AOT: cuda; numerical oracle, strict policy and RC passed\ntwo_layer_mlp JIT: cuda; numerical oracle, strict policy and RC passed\ntwo_layer_mlp AOT: cuda; numerical oracle, strict policy and RC passed",
+  "rebuilt_on_device": true
+}
