@@ -10,6 +10,7 @@ use tenon_syntax::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WasmTy {
     I64,
+    F32,
     F64,
 }
 
@@ -18,18 +19,34 @@ impl WasmTy {
         match self {
             WasmTy::I64 => 0x7E,
             WasmTy::F64 => 0x7C,
+            WasmTy::F32 => 0x7D,
         }
+    }
+}
+
+// Single-instruction scalar conversions in the MVP instruction set.
+fn conversion(from: WasmTy, to: WasmTy) -> Option<u8> {
+    use WasmTy::*;
+    match (from, to) {
+        (F64, F32) => Some(0xB6),
+        (F32, F64) => Some(0xBB),
+        (I64, F32) => Some(0xB4),
+        (I64, F64) => Some(0xB9),
+        (F32, I64) => Some(0xAE),
+        (F64, I64) => Some(0xB0),
+        _ => None,
     }
 }
 
 struct FnSigWasm {
     idx: u32,
+    params: Vec<WasmTy>,
     ret: Option<WasmTy>,
 }
 
 /// Compiles all scalar/numeric concrete functions in `program` into a standalone `.wasm` binary.
 pub fn compile_program_to_wasm(program: &Program) -> Result<Vec<u8>, String> {
-    let prepared = prepare_program_for_codegen(program);
+    let prepared = prepare_program_for_codegen(program)?;
     let mut alias_bases: BTreeMap<String, TypeExpr> = BTreeMap::new();
     for item in &prepared.program.items {
         if let Item::TypeAlias(ta) = item {
@@ -62,6 +79,7 @@ pub fn compile_program_to_wasm(program: &Program) -> Result<Vec<u8>, String> {
             f.name.clone(),
             FnSigWasm {
                 idx: idx as u32,
+                params: params.clone(),
                 ret,
             },
         );
@@ -151,7 +169,8 @@ fn resolve_alias_base<'a>(ty: &'a TypeExpr, aliases: &'a BTreeMap<String, TypeEx
 
 fn ty_to_wasm(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> WasmTy {
     match resolve_alias_base(ty, aliases) {
-        TypeExpr::Named { name, .. } if matches!(name.as_str(), "Float" | "Float64" | "Float32") => {
+        TypeExpr::Named { name, .. } if name == "Float32" => WasmTy::F32,
+        TypeExpr::Named { name, .. } if matches!(name.as_str(), "Float" | "Float64") => {
             WasmTy::F64
         }
         _ => WasmTy::I64,
@@ -160,6 +179,7 @@ fn ty_to_wasm(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> WasmTy {
 
 struct WasmFnEmitter<'a> {
     sigs: &'a BTreeMap<String, FnSigWasm>,
+    return_ty: Option<WasmTy>,
     aliases: &'a BTreeMap<String, TypeExpr>,
     locals: BTreeMap<String, (u32, WasmTy)>,
     extra_locals: Vec<WasmTy>,
@@ -171,6 +191,12 @@ struct WasmFnEmitter<'a> {
 }
 
 impl<'a> WasmFnEmitter<'a> {
+    fn emit_as(&mut self, value: &Expr, ty: WasmTy) -> Result<(), String> {
+        let actual = self.emit_expr(value)?;
+        self.code.extend(conversion(actual, ty));
+        Ok(())
+    }
+
     fn alloc_temp(&mut self, ty: WasmTy) -> u32 {
         let idx = self.next_local;
         self.next_local += 1;
@@ -266,6 +292,7 @@ impl<'a> WasmFnEmitter<'a> {
                 let t_ty = self.emit_block_branch(then_block, has_else)?;
                 let mut both_diverge = false;
                 let final_ty = if let Some(eb) = else_branch {
+                    let then_end = self.code.len();
                     self.code.push(0x05); // else
                     let e_ty = match &eb.kind {
                         ExprKind::Block(b) | ExprKind::Unsafe(b) => self.emit_block_branch(b, true)?,
@@ -275,6 +302,13 @@ impl<'a> WasmFnEmitter<'a> {
                         (Some(a), Some(b)) if a == b => {
                             self.code[if_ty_pos] = a.byte();
                             Some(a)
+                        }
+                        (Some(WasmTy::F32), Some(WasmTy::F64)) | (Some(WasmTy::F64), Some(WasmTy::F32)) => {
+                            // Keep the wider branch intact. The consumer can narrow the joined result.
+                            if t_ty == Some(WasmTy::F32) { self.code.insert(then_end, 0xBB); }
+                            if e_ty == Some(WasmTy::F32) { self.code.push(0xBB); }
+                            self.code[if_ty_pos] = WasmTy::F64.byte();
+                            Some(WasmTy::F64)
                         }
                         (Some(a), None) => {
                             self.code[if_ty_pos] = a.byte();
@@ -328,6 +362,7 @@ impl<'a> WasmFnEmitter<'a> {
                 if name == "_" {
                     self.code.push(0x1A); // drop
                 } else {
+                    self.code.extend(conversion(vty, target_ty));
                     let idx = self.alloc_local(name, target_ty);
                     self.code.push(0x21); // local.set
                     push_uleb(&mut self.code, idx);
@@ -341,11 +376,11 @@ impl<'a> WasmFnEmitter<'a> {
                     return Err(format!("unknown local `{}` in wasm32 assign", vname));
                 };
                 if *op == AssignOp::Set {
-                    let _ = self.emit_expr(value)?;
+                    self.emit_as(value, vty)?;
                 } else {
                     self.code.push(0x20); // local.get
                     push_uleb(&mut self.code, idx);
-                    let _ = self.emit_expr(value)?;
+                    self.emit_as(value, vty)?;
                     match (vty, op) {
                         (WasmTy::I64, AssignOp::AddSet) => self.code.push(0x7C), // i64.add
                         (WasmTy::I64, AssignOp::SubSet) => self.code.push(0x7D), // i64.sub
@@ -356,6 +391,10 @@ impl<'a> WasmFnEmitter<'a> {
                         (WasmTy::I64, AssignOp::BitXorSet) => self.code.push(0x85), // i64.xor
                         (WasmTy::I64, AssignOp::ShlSet) => self.code.push(0x86), // i64.shl
                         (WasmTy::I64, AssignOp::ShrSet) => self.code.push(0x88), // i64.shr_u
+                        (WasmTy::F32, AssignOp::AddSet) => self.code.push(0x92),
+                        (WasmTy::F32, AssignOp::SubSet) => self.code.push(0x93),
+                        (WasmTy::F32, AssignOp::MulSet) => self.code.push(0x94),
+                        (WasmTy::F32, AssignOp::DivSet) => self.code.push(0x95),
                         (WasmTy::F64, AssignOp::AddSet) => self.code.push(0xA0), // f64.add
                         (WasmTy::F64, AssignOp::SubSet) => self.code.push(0xA1), // f64.sub
                         (WasmTy::F64, AssignOp::MulSet) => self.code.push(0xA2), // f64.mul
@@ -368,7 +407,8 @@ impl<'a> WasmFnEmitter<'a> {
             }
             Stmt::Return { value, .. } => {
                 if let Some(v) = value {
-                    let _ = self.emit_expr(v)?;
+                    let ty = self.return_ty.ok_or("value returned from a void wasm32 function")?;
+                    self.emit_as(v, ty)?;
                 }
                 self.code.push(0x0F); // return
             }
@@ -424,7 +464,10 @@ impl<'a> WasmFnEmitter<'a> {
                 let _ = self.emit_expr(expr)?;
                 self.code.push(0x1A); // drop
             }
-            Stmt::Ghost { .. } | Stmt::Defer { .. } | Stmt::LetTuple { .. } | Stmt::For { .. } | Stmt::Mutate { .. } => {}
+            Stmt::Ghost { .. } => {}
+            Stmt::Defer { .. } | Stmt::LetTuple { .. } | Stmt::For { .. } | Stmt::Mutate { .. } => {
+                return Err("unsupported executable statement in the standalone Wasm MVP backend".into());
+            }
         }
         Ok(())
     }
@@ -467,6 +510,10 @@ impl<'a> WasmFnEmitter<'a> {
                         push_uleb(&mut self.code, tmp);
                         self.code.push(0x7D); // i64.sub
                         Ok(WasmTy::I64)
+                    }
+                    (WasmTy::F32, UnOp::Neg) => {
+                        self.code.push(0x8C); // f32.neg
+                        Ok(WasmTy::F32)
                     }
                     (WasmTy::F64, UnOp::Neg) => {
                         self.code.push(0x9A); // f64.neg
@@ -518,8 +565,17 @@ impl<'a> WasmFnEmitter<'a> {
                     return Ok(WasmTy::I64);
                 }
                 let lt = self.emit_expr(left)?;
-                let _rt = self.emit_expr(right)?;
-                match (lt, op) {
+                let left_end = self.code.len();
+                let rt = self.emit_expr(right)?;
+                let op_ty = if lt == WasmTy::F32 || rt == WasmTy::F32 {
+                    // Native codegen evaluates mixed Float32 operations in Float32.
+                    if let Some(insn) = conversion(lt, WasmTy::F32) {
+                        self.code.insert(left_end, insn);
+                    }
+                    self.code.extend(conversion(rt, WasmTy::F32));
+                    WasmTy::F32
+                } else { lt };
+                match (op_ty, op) {
                     (WasmTy::I64, BinOp::Add) => { self.code.push(0x7C); Ok(WasmTy::I64) }
                     (WasmTy::I64, BinOp::Sub) => { self.code.push(0x7D); Ok(WasmTy::I64) }
                     (WasmTy::I64, BinOp::Mul) => { self.code.push(0x7E); Ok(WasmTy::I64) }
@@ -536,6 +592,16 @@ impl<'a> WasmFnEmitter<'a> {
                     (WasmTy::I64, BinOp::Gt) => { self.code.extend_from_slice(&[0x55, 0xAD]); Ok(WasmTy::I64) }
                     (WasmTy::I64, BinOp::Le) => { self.code.extend_from_slice(&[0x57, 0xAD]); Ok(WasmTy::I64) }
                     (WasmTy::I64, BinOp::Ge) => { self.code.extend_from_slice(&[0x59, 0xAD]); Ok(WasmTy::I64) }
+                    (WasmTy::F32, BinOp::Add) => { self.code.push(0x92); Ok(WasmTy::F32) }
+                    (WasmTy::F32, BinOp::Sub) => { self.code.push(0x93); Ok(WasmTy::F32) }
+                    (WasmTy::F32, BinOp::Mul) => { self.code.push(0x94); Ok(WasmTy::F32) }
+                    (WasmTy::F32, BinOp::Div) => { self.code.push(0x95); Ok(WasmTy::F32) }
+                    (WasmTy::F32, BinOp::Eq) => { self.code.extend_from_slice(&[0x5B, 0xAD]); Ok(WasmTy::I64) }
+                    (WasmTy::F32, BinOp::Ne) => { self.code.extend_from_slice(&[0x5C, 0xAD]); Ok(WasmTy::I64) }
+                    (WasmTy::F32, BinOp::Lt) => { self.code.extend_from_slice(&[0x5D, 0xAD]); Ok(WasmTy::I64) }
+                    (WasmTy::F32, BinOp::Gt) => { self.code.extend_from_slice(&[0x5E, 0xAD]); Ok(WasmTy::I64) }
+                    (WasmTy::F32, BinOp::Le) => { self.code.extend_from_slice(&[0x5F, 0xAD]); Ok(WasmTy::I64) }
+                    (WasmTy::F32, BinOp::Ge) => { self.code.extend_from_slice(&[0x60, 0xAD]); Ok(WasmTy::I64) }
                     (WasmTy::F64, BinOp::Add) => { self.code.push(0xA0); Ok(WasmTy::F64) }
                     (WasmTy::F64, BinOp::Sub) => { self.code.push(0xA1); Ok(WasmTy::F64) }
                     (WasmTy::F64, BinOp::Mul) => { self.code.push(0xA2); Ok(WasmTy::F64) }
@@ -552,11 +618,7 @@ impl<'a> WasmFnEmitter<'a> {
             ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
                 let src = self.emit_expr(inner)?;
                 let dst = ty_to_wasm(ty, self.aliases);
-                match (src, dst) {
-                    (WasmTy::I64, WasmTy::F64) => self.code.push(0xB9), // f64.convert_i64_s
-                    (WasmTy::F64, WasmTy::I64) => self.code.push(0xB0), // i64.trunc_f64_s
-                    _ => {}
-                }
+                self.code.extend(conversion(src, dst));
                 Ok(dst)
             }
             ExprKind::If { .. } | ExprKind::Block(_) | ExprKind::Unsafe(_) => {
@@ -566,12 +628,15 @@ impl<'a> WasmFnEmitter<'a> {
                 let ExprKind::Ident(fname) = &callee.kind else {
                     return Err("indirect calls not yet supported in general wasm32 MVP".into());
                 };
-                for a in args {
-                    let _ = self.emit_expr(&a.value)?;
-                }
                 let Some(sig) = self.sigs.get(fname) else {
                     return Err(format!("unknown wasm32 function `{}`", fname));
                 };
+                if sig.params.len() != args.len() {
+                    return Err(format!("wrong argument count for wasm32 function `{fname}`"));
+                }
+                for (arg, ty) in args.iter().zip(&sig.params) {
+                    self.emit_as(&arg.value, *ty)?;
+                }
                 self.code.push(0x10); // call
                 push_uleb(&mut self.code, sig.idx);
                 if let Some(rt) = sig.ret {
@@ -596,8 +661,10 @@ fn compile_wasm_fn(
     for (i, p) in f.params.iter().enumerate() {
         locals.insert(p.name.clone(), (i as u32, ty_to_wasm(&p.ty, aliases)));
     }
+    let return_ty = f.ret_ty.as_ref().map(|ty| ty_to_wasm(ty, aliases));
     let mut emitter = WasmFnEmitter {
         sigs,
+        return_ty,
         aliases,
         locals,
         extra_locals: Vec::new(),
@@ -607,7 +674,9 @@ fn compile_wasm_fn(
         loop_depths: Vec::new(),
     };
     let want_ret = f.ret_ty.is_some();
-    let _ = emitter.emit_block_branch(&f.body, want_ret)?;
+    if let (Some(from), Some(to)) = (emitter.emit_block_branch(&f.body, want_ret)?, return_ty) {
+        emitter.code.extend(conversion(from, to));
+    }
     emitter.code.push(0x0B); // end function
 
     let mut body = Vec::new();

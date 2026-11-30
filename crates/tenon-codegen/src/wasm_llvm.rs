@@ -581,13 +581,23 @@ int64_t tenon_gpu_barrier(void) { return 0; }
 int64_t tenon_gpu_shared_f32(int64_t n) { int64_t z = 0; return tenon_flat_list_filled(n, 4, &z); }
 int64_t tenon_gpu_shared_f16(int64_t n) { int64_t z = 0; return tenon_flat_list_filled(n, 2, &z); }
 int64_t tenon_tg_host_unsupported(int64_t op_name) { (void)op_name; __builtin_trap(); return 0; }
-int64_t tenon_gpu_exp(int64_t x) { return x; }
-int64_t tenon_gpu_sqrt(int64_t x) { return x; }
-int64_t tenon_gpu_rsqrt(int64_t x) { return x; }
-int64_t tenon_gpu_cos(int64_t x) { return x; }
-int64_t tenon_gpu_sin(int64_t x) { return x; }
-int64_t tenon_gpu_pow(int64_t a, int64_t b) { (void)b; return a; }
-int64_t tenon_gpu_tanh(int64_t x) { return x; }
+/* GPU scalar intrinsics use the Float32 bit ABI on every host. */
+extern float expf(float), cosf(float), sinf(float), powf(float, float), tanhf(float);
+static inline float tn_f32_arg(int64_t bits) {
+    union { uint32_t bits; float value; } u = { .bits = (uint32_t)bits };
+    return u.value;
+}
+static inline int64_t tn_f32_result(float value) {
+    union { uint32_t bits; float value; } u = { .value = value };
+    return u.bits;
+}
+int64_t tenon_gpu_exp(int64_t x) { return tn_f32_result(expf(tn_f32_arg(x))); }
+int64_t tenon_gpu_sqrt(int64_t x) { return tn_f32_result(__builtin_sqrtf(tn_f32_arg(x))); }
+int64_t tenon_gpu_rsqrt(int64_t x) { return tn_f32_result(1.0f / __builtin_sqrtf(tn_f32_arg(x))); }
+int64_t tenon_gpu_cos(int64_t x) { return tn_f32_result(cosf(tn_f32_arg(x))); }
+int64_t tenon_gpu_sin(int64_t x) { return tn_f32_result(sinf(tn_f32_arg(x))); }
+int64_t tenon_gpu_pow(int64_t a, int64_t b) { return tn_f32_result(powf(tn_f32_arg(a), tn_f32_arg(b))); }
+int64_t tenon_gpu_tanh(int64_t x) { return tn_f32_result(tanhf(tn_f32_arg(x))); }
 int64_t tenon_float_bits(int64_t bits) {
     union { double d; int64_t i; } u;
     u.i = bits;
@@ -658,7 +668,7 @@ pub fn compile_program_to_wasm32_llvm(
         .replace("call i32 @memcmp(ptr %ba, ptr %bb, i64 %la)", "call i32 @tenon_memcmp_i64(ptr %ba, ptr %bb, i64 %la)");
 
     // Collect exported `pub fn`s and `main` so C wrappers can re-export them with Wasm `export_name`.
-    let prepared = prepare_program_for_codegen(program);
+    let prepared = prepare_program_for_codegen(program)?;
     let mut exports_c = String::new();
     for item in &prepared.program.items {
         if let Item::Fn(f) = item {
@@ -758,6 +768,7 @@ pub fn compile_program_to_wasm32_llvm(
         let built = Command::new("clang")
             .arg("--target=wasm32-unknown-unknown")
             .arg(&opt_flag)
+            .arg("-fno-math-errno")
             .arg("-c")
             .arg(&rt_c_path)
             .arg("-o")
@@ -776,9 +787,22 @@ pub fn compile_program_to_wasm32_llvm(
         wasm_rt_cache.clone()
     };
 
-    let clang_out = Command::new("clang")
-        .arg("--target=wasm32-unknown-unknown")
-        .arg(&opt_flag)
+    // The Wasm instruction set implements sqrt directly. Link only the required
+    // math routines from a Wasm libc archive for the transcendental operations.
+    let needs_libm = ["exp", "cos", "sin", "pow", "tanh"].iter().any(|op| {
+        ir.contains(&format!("call i64 @tenon_gpu_{op}("))
+    });
+    let mut clang = Command::new("clang");
+    if needs_libm {
+        clang.arg("--target=wasm32-wasi");
+        if let Some(sysroot) = std::env::var_os("WASI_SYSROOT") {
+            clang.arg("--sysroot").arg(sysroot);
+        }
+    } else {
+        clang.arg("--target=wasm32-unknown-unknown");
+    }
+    clang.arg(&opt_flag)
+        .arg("-fno-math-errno")
         .arg("-nostdlib")
         .arg("-Wl,--no-entry")
         .arg("-Wl,--export-dynamic")
@@ -787,8 +811,11 @@ pub fn compile_program_to_wasm32_llvm(
         .arg("-Wno-override-module")
         .arg(&ll_path)
         .arg(&rt_obj_arg)
-        .arg(&exports_c_path)
-        .arg("-o")
+        .arg(&exports_c_path);
+    if needs_libm {
+        clang.args(["-static", "-lm", "-lc"]);
+    }
+    let clang_out = clang.arg("-o")
         .arg(output_wasm)
         .output()
         .map_err(|e| format!("failed to invoke clang wasm32: {}", e))?;
@@ -796,7 +823,8 @@ pub fn compile_program_to_wasm32_llvm(
     let _ = fs::remove_dir_all(&tmp_dir);
     if !clang_out.status.success() {
         return Err(format!(
-            "clang wasm32 link failed:\n{}",
+            "clang wasm32 link failed:{}\n{}",
+            if needs_libm { " scalar math needs a Wasm libc/libm sysroot (WASI_SYSROOT)" } else { "" },
             String::from_utf8_lossy(&clang_out.stderr)
         ));
     }

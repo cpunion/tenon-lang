@@ -100,7 +100,7 @@ For both depths, 64 was the first sampled width where warm CUDA was faster on th
 
 ## Differential checks
 
-`python3 tests/gpu/differential.py --webgpu --require-metal` runs ten seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/tenon-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
+`python3 tests/gpu/differential.py --webgpu --require-metal` runs fourteen seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/tenon-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
 
 Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. Both programs passed on physical M4 Max, Tesla T4, L4 and RTX PRO 6000 Blackwell Server Edition. On T4, the standard suite rebuilt the AOT examples on the VM with Clang 20.1.2. Eight additional seeded shapes checked both bias layouts against independent expected values, and a precision fixture exercised FP32 cancellation and subnormal inputs. Both JIT and AOT passed those fixtures with CUDA selected and zero live Tenon objects. L4 and Blackwell each ran all four fixtures through the JIT and the prebuilt Linux AOT binaries. All eight executions on each GPU reported CUDA and zero live objects. The receipts include raw outputs and fixture digests. [T4 receipt](../benchmarks/gpu/hosted_mlp/qualification/tesla_t4.json) · [L4 receipt](../benchmarks/gpu/hosted_mlp/qualification/l4.json) · [Blackwell receipt](../benchmarks/gpu/hosted_mlp/qualification/blackwell.json)
 
@@ -117,3 +117,5 @@ for case in eight_shapes precision; do
     "$work/$case"
 done
 ```
+
+The cross-target audit records executable coverage for Wasm, SPIR-V, StableHLO and RISC-V alongside the device measurements. [Cross-target semantics and timing](cross-target-semantics.md)

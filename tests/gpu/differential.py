@@ -19,6 +19,9 @@ def cases(seed):
     shift = rng.randint(1, 3)
     big = 16777216
     return [
+        ("signed_div_rem", "let n = lane - 3; let hits = (n / 2) * 8 + n % 2", [-9, -8, -1, 0]),
+        ("short_circuit", f"var n = lane; let taken = lane < 2 && {{ n += {k}; true }}; let hits = if taken {{ n + 1 }} else {{ n }}",
+         [i + k + 1 if i < 2 else i for i in range(LANES)]),
         ("shadow", f"var x = lane; let y = {{ let x = {k}; x + 1 }}; let hits = x + y",
          [i + k + 1 for i in range(LANES)]),
         ("guard", f"var x = 0; var hits = 0; match 0 {{ _ if {{ x = lane + {k}; false }} => {{}} _ => {{ hits = x }} }}",

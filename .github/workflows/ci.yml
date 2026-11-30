@@ -68,9 +68,9 @@ jobs:
           ./target/release/tenon verify-proofs "$proofs" --solver z3
           ./target/release/tenon verify-proofs "$proofs" --solver cvc5
 
-      - name: Install software Vulkan for differential shader execution
+      - name: Install Vulkan and Wasm tools for differential execution
         if: runner.os == 'Linux'
-        run: sudo apt-get install -y mesa-vulkan-drivers
+        run: sudo apt-get install -y mesa-vulkan-drivers glslc lld wasi-libc qemu-user qemu-system-arm qemu-system-riscv
 
       - uses: denoland/setup-deno@v2
         if: runner.os == 'Linux'
@@ -96,6 +96,21 @@ jobs:
             swift tests/gpu/metal_qkv.swift "$RUNNER_TEMP/qkv.metal" || test "$?" -eq 77
           fi
 
+      - name: Execute Wasm, Vulkan and StableHLO regressions
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          WASI_SYSROOT: /usr
+        run: |
+          python3 -m venv "$RUNNER_TEMP/iree"
+          "$RUNNER_TEMP/iree/bin/pip" install iree-base-compiler==3.14.0 iree-base-runtime==3.14.0
+          export PATH="$RUNNER_TEMP/iree/bin:$PATH"
+          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
+          bash tests/gpu/check_cross_target.sh
+          bash tests/targets/check_riscv64.sh
+          bash tests/targets/check_freestanding.sh
+
       - name: Execute one- and two-layer graphs through Cranelift and LLVM
         shell: bash
         run: |
@@ -106,14 +121,17 @@ jobs:
         env:
           TENON_PRINT_STATS: "1"
         run: |
-          for fixture in linear_precision host_elementwise host_rmsnorm; do
+          for fixture in linear_precision host_elementwise host_rmsnorm scalar_math wasm_precision; do
             source_file="tests/gpu/$fixture.tn"
             ./target/release/tenon run "$source_file" | tee "$RUNNER_TEMP/$fixture-jit.log"
             ./target/release/tenon build "$source_file" --opt O2 -o "$RUNNER_TEMP/$fixture"
             "$RUNNER_TEMP/$fixture" | tee "$RUNNER_TEMP/$fixture-aot.log"
             for mode in jit aot; do
               grep -Fxq 'main() => 0' "$RUNNER_TEMP/$fixture-$mode.log"
-              grep -q 'live_objects=0,' "$RUNNER_TEMP/$fixture-$mode.log"
+              case "$fixture" in
+                linear_precision|host_elementwise|host_rmsnorm)
+                  grep -q 'live_objects=0,' "$RUNNER_TEMP/$fixture-$mode.log" ;;
+              esac
             done
           done
 

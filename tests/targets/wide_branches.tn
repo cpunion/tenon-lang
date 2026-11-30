@@ -1,0 +1,15 @@
+pub fn wide_branch(x Int, n Int) Int {
+    var y = x
+    var i = 0
+    while i < n {
+        let z = { let x = 3; x + i }
+        if i == 1 { y -= z } else { y += z }
+        i += 1
+    }
+    y
+}
+pub fn main() Int {
+    if wide_branch(68719476736, 3) != 68719476740 { return 1 }
+    if wide_branch(-68719476736, 2) != -68719476737 { return 2 }
+    0
+}

@@ -850,7 +850,7 @@ fn program_calls_builtin(program: &Program, target: &str) -> bool {
 
 impl JitProgram {
     pub fn compile(program: &Program) -> Result<Self, String> {
-        let prepared = prepare_program_for_codegen(program);
+        let prepared = prepare_program_for_codegen(program)?;
         let program = &prepared.program;
         let check_host_errors = program_calls_builtin(program, "tg_host_unsupported");
         let dyn_interfaces = &prepared.dyn_interfaces;

@@ -1337,20 +1337,50 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
                 out.push_str(&format!(
                     "// Stage {idx}: Auto-Fused Horizontal 3-Way QKV + RMSNorm [{seq}x{in_dim} -> Q:{q_dim}, K:{kv_dim}, V:{kv_dim}]\n\
                      // Target Layout: {layout}\n\
+                     // grid.y selects the token row, one warp projects one packed Q/K/V column.\n\
                      extern \"C\" __global__ void {fn_name}_stage{idx}_fused_norm_qkv(\n\
                          const {ct}* __restrict__ x, const {ct}* __restrict__ nw,\n\
-                         const {wt}* __restrict__ w_qkv, {ct}* __restrict__ qkv_out, float inv_rms\n\
+                         const {wt}* __restrict__ w_qkv, {ct}* __restrict__ qkv_out, float /* reserved legacy argument */\n\
                      ) {{\n\
-                         uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n\
-                         uint32_t row = blockIdx.x * 4u + wid;\n\
-                         if (row >= {qkv_cols}u) return;\n\
-                         float acc = 0.0f;\n\
-                         for (uint32_t k = lane; k < {in_dim}u; k += 32u) {{\n\
-                             float xv = (float)__ldg(&x[k]) * inv_rms * (float)__ldg(&nw[k]);\n\
-                             acc = fmaf(xv, (float)__ldg(&w_qkv[(size_t)row * {in_dim}u + k]), acc);\n\
+                         const uint32_t row = blockIdx.y, d = {in_dim}u;\n\
+                         if (row >= {seq}u || blockIdx.z != 0u) return;\n\
+                         const uint32_t tid = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);\n\
+                         const uint32_t threads = blockDim.x * blockDim.y * blockDim.z;\n\
+                         const uint32_t warp = tid / 32u, lane = tid % 32u, warps = (threads + 31u) / 32u;\n\
+                         const uint32_t active = min(32u, threads - warp * 32u);\n\
+                         const uint32_t mask = __activemask();\n\
+                         const uint32_t col = blockIdx.x * warps + warp;\n\
+                         __shared__ float sums[32];\n\
+                         __shared__ float inverse;\n\
+                         const size_t base = (size_t)row * d;\n\
+                         float ss = 0.0f;\n\
+                         for (uint32_t k = tid; k < d; k += threads) {{\n\
+                             float v = (float)x[base + k];\n\
+                             ss = fmaf(v, v, ss);\n\
                          }}\n\
-                         for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);\n\
-                         if (lane == 0) qkv_out[row] = ({ct})acc;\n\
+                         for (uint32_t off = 16; off > 0; off >>= 1) {{\n\
+                             float other = __shfl_down_sync(mask, ss, off);\n\
+                             if (lane + off < active) ss += other;\n\
+                         }}\n\
+                         if (lane == 0) sums[warp] = ss;\n\
+                         __syncthreads();\n\
+                         if (tid == 0) {{\n\
+                             float total = 0.0f;\n\
+                             for (uint32_t w = 0; w < warps; ++w) total += sums[w];\n\
+                             inverse = rsqrtf(total / (float)d + 1e-5f);\n\
+                         }}\n\
+                         __syncthreads();\n\
+                         if (col >= {qkv_cols}u) return;\n\
+                         float acc = 0.0f;\n\
+                         for (uint32_t k = lane; k < d; k += active) {{\n\
+                             {ct} h = ({ct})((float)x[base + k] * inverse * (float)nw[k]);\n\
+                             acc = fmaf((float)h, (float)w_qkv[(size_t)col * d + k], acc);\n\
+                         }}\n\
+                         for (uint32_t off = 16; off > 0; off >>= 1) {{\n\
+                             float other = __shfl_down_sync(mask, acc, off);\n\
+                             if (lane + off < active) acc += other;\n\
+                         }}\n\
+                         if (lane == 0) qkv_out[(size_t)row * {qkv_cols}u + col] = ({ct})acc;\n\
                      }}\n\n",
                     layout = weight_dtype.target_layout_desc(),
                     fn_name = g.fn_name,

@@ -65,6 +65,11 @@ typedef void   (*TnPFN_vkVoidFunction)(void);
 #define TN_VK_STYPE_CMD_POOL_CI         39u
 #define TN_VK_STYPE_CMD_BUF_ALLOC       40u
 #define TN_VK_STYPE_CMD_BUF_BEGIN       42u
+#define TN_VK_STYPE_FEATURES_2          1000059000u
+#define TN_VK_STYPE_PROPERTIES_2        1000059001u
+#define TN_VK_STYPE_SUBGROUP_PROPS      1000094000u
+#define TN_VK_STYPE_COOP_SHAPE          1000506001u
+#define TN_VK_STYPE_COOP_PROPS          1000506002u
 #define TN_VK_STYPE_FEAT_INT_DOT        1000280000u
 #define TN_VK_STYPE_FEAT_COOP_MAT       1000506000u
 #define TN_VK_STYPE_FEAT_16BIT_STOR     1000083000u
@@ -98,6 +103,17 @@ typedef struct {
     uint32_t apiVersion; uint32_t driverVersion; uint32_t vendorID; uint32_t deviceID; uint32_t deviceType;
     char deviceName[256]; uint8_t pipelineCacheUUID[16]; uint8_t limits_and_sparse[1024];
 } TnVkPhysDevProps;
+typedef struct { uint32_t sType; void* pNext; TnVkPhysDevProps properties; } TnVkProps2;
+typedef struct { uint32_t sType; void* pNext; uint32_t features[55]; } TnVkFeatures2;
+typedef struct {
+    uint32_t sType; void* pNext;
+    uint32_t subgroupSize, supportedStages, supportedOperations, quadOperationsInAllStages;
+} TnVkSubgroupProps;
+typedef struct { uint32_t sType; void* pNext; uint32_t supportedStages; } TnVkCoopProps;
+typedef struct {
+    uint32_t sType; void* pNext;
+    uint32_t m, n, k, aType, bType, cType, resultType, saturatingAccumulation, scope;
+} TnVkCoopShape;
 typedef struct { char extensionName[256]; uint32_t specVersion; } TnVkExtProps;
 typedef struct {
     uint32_t queueFlags; uint32_t queueCount; uint32_t timestampValidBits; uint32_t minImageTransferGranularity[3];
@@ -330,6 +346,40 @@ static void* tn_vk_load_dev_sym(const char* name) {
     if (!p && g_vk.vkGetInstanceProcAddr && g_vk.inst) p = (void*)g_vk.vkGetInstanceProcAddr(g_vk.inst, name);
     if (!p && g_vk.lib) p = TN_VK_DLSYM(g_vk.lib, name);
     return p;
+}
+
+// The shipped SPIR-V uses one 32-lane subgroup and a specific nonsaturating
+// 16x16x16 FP16 * FP16 + FP32 operation. Drivers enumerate each supported tile.
+static int tn_vk_supports_coop_kernel(void) {
+    typedef void (*GetProps)(TnVkPhysicalDevice, TnVkProps2*);
+    typedef int (*GetShapes)(TnVkPhysicalDevice, uint32_t*, TnVkCoopShape*);
+    GetProps get_props = (GetProps)g_vk.vkGetInstanceProcAddr(g_vk.inst, "vkGetPhysicalDeviceProperties2");
+    GetShapes get_shapes = (GetShapes)g_vk.vkGetInstanceProcAddr(g_vk.inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (!get_props || !get_shapes) return 0;
+    TnVkCoopProps cooperative = { TN_VK_STYPE_COOP_PROPS, NULL, 0 };
+    TnVkSubgroupProps subgroup = { .sType = TN_VK_STYPE_SUBGROUP_PROPS, .pNext = &cooperative };
+    TnVkProps2 props = { .sType = TN_VK_STYPE_PROPERTIES_2, .pNext = &subgroup };
+    get_props(g_vk.phys, &props);
+    if (subgroup.subgroupSize != 32 || !(cooperative.supportedStages & TN_VK_STAGE_COMPUTE_BIT)) return 0;
+    uint32_t count = 0;
+    if (get_shapes(g_vk.phys, &count, NULL) != 0 || !count) return 0;
+    TnVkCoopShape* shapes = (TnVkCoopShape*)calloc(count, sizeof(*shapes));
+    if (!shapes) return 0;
+    for (uint32_t i = 0; i < count; ++i) shapes[i].sType = TN_VK_STYPE_COOP_SHAPE;
+    int found = 0;
+    if (get_shapes(g_vk.phys, &count, shapes) == 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const TnVkCoopShape* s = &shapes[i];
+            // VkComponentTypeKHR FLOAT16=0, FLOAT32=1. VkScopeKHR SUBGROUP=3.
+            if (s->m == 16 && s->n == 16 && s->k == 16 && s->aType == 0 && s->bType == 0 &&
+                s->cType == 1 && s->resultType == 1 && !s->saturatingAccumulation && s->scope == 3) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(shapes);
+    return found;
 }
 
 static int tn_vk_find_mem_type(uint32_t type_bits, uint32_t req_flags, uint32_t pref_flags) {
@@ -602,6 +652,28 @@ int64_t tn_vk_init(void) {
     TnVkFeat16Bit   f_16b  = { TN_VK_STYPE_FEAT_16BIT_STOR, NULL, 1u, 0u, 0u, 0u };
     TnVkFeatF16I8   f_f16  = { TN_VK_STYPE_FEAT_F16_I8, NULL, 1u, 1u };
 
+    // Extension enumeration alone does not guarantee any optional feature bit.
+    typedef void (*GetFeatures)(TnVkPhysicalDevice, TnVkFeatures2*);
+    GetFeatures get_features = g_vk.vkGetInstanceProcAddr
+        ? (GetFeatures)g_vk.vkGetInstanceProcAddr(g_vk.inst, "vkGetPhysicalDeviceFeatures2") : NULL;
+    if (get_features) {
+        TnVkFeatures2 features = { .sType = TN_VK_STYPE_FEATURES_2 };
+        if (g_vk.has_int_dot) { f_dot.pNext = features.pNext; features.pNext = &f_dot; }
+        if (g_vk.has_coop_mat) { f_cm.pNext = features.pNext; features.pNext = &f_cm; }
+        if (has_16bit_ext) { f_16b.pNext = features.pNext; features.pNext = &f_16b; }
+        if (has_f16i8_ext) { f_f16.pNext = features.pNext; features.pNext = &f_f16; }
+        get_features(g_vk.phys, &features);
+        g_vk.has_int_dot = g_vk.has_int_dot && f_dot.shaderIntegerDotProduct;
+        g_vk.has_f16_storage = g_vk.has_f16_storage && f_16b.storageBuffer16BitAccess && f_f16.shaderFloat16;
+        g_vk.has_coop_mat = g_vk.has_coop_mat && f_cm.cooperativeMatrix && g_vk.has_f16_storage &&
+                            tn_vk_supports_coop_kernel();
+        f_cm.cooperativeMatrixRobustBufferAccess = 0;
+        f_16b.uniformAndStorageBuffer16BitAccess = f_16b.storagePushConstant16 = f_16b.storageInputOutput16 = 0;
+        f_f16.shaderInt8 = 0;
+    } else {
+        g_vk.has_int_dot = g_vk.has_coop_mat = g_vk.has_f16_storage = 0;
+    }
+
     if (g_vk.has_portability_subset) dev_exts[n_dev_exts++] = "VK_KHR_portability_subset";
     int is_vk13 = (((g_vk.api_version >> 22) & 0x7Fu) >= 1u && ((g_vk.api_version >> 12) & 0x3FFu) >= 3u) ? 1 : 0;
     if (is_vk13 && g_vk.has_int_dot) {
@@ -684,7 +756,8 @@ int64_t tn_vk_init(void) {
         if (tn_vk_build_pipe(&g_vk.pipe_fp16_coopmat, kSpv_fp16_gemm_coopmat, kSpv_fp16_gemm_coopmat_size, 3u, 12u)) n_pipes++;
     }
     g_vk.pipelines_ready = n_pipes;
-    g_vk.compute_ready   = (n_pipes >= 4) ? 1 : 0;
+    g_vk.compute_ready = g_vk.pipe_q4_gemv.pipe && g_vk.pipe_rmsnorm.pipe &&
+                         g_vk.pipe_swiglu.pipe && g_vk.pipe_flash_attn.pipe;
     return 1;
 }
 
@@ -895,7 +968,7 @@ int64_t tn_vk_self_test(void) {
     if (ok) {
         tn_vk_buf_read(by, (int64_t)(uintptr_t)h_y, (int64_t)((size_t)B * M * sizeof(float)));
         for (uint32_t i = 0; i < B * M; i++) {
-            if (fabsf(h_y[i] - h_ref[i]) > 1e-3f) { ok = 0; break; }
+            if (!(fabsf(h_y[i] - h_ref[i]) <= 1e-3f)) { ok = 0; break; }
         }
     }
     tn_vk_buf_free(bw); tn_vk_buf_free(bx); tn_vk_buf_free(by);
@@ -919,7 +992,7 @@ int64_t tn_vk_self_test(void) {
             float inv = 1.0f / sqrtf(ss / (float)H + 1e-5f);
             for (uint32_t i = 0; i < H; i++) {
                 float ref = rx[b * H + i] * inv * rw[i];
-                if (fabsf(ry[b * H + i] - ref) > 1e-4f) { ok = 0; break; }
+                if (!(fabsf(ry[b * H + i] - ref) <= 1e-4f)) { ok = 0; break; }
             }
         }
     }
@@ -929,7 +1002,7 @@ int64_t tn_vk_self_test(void) {
             tn_vk_buf_read(bry, (int64_t)(uintptr_t)ry, (int64_t)(H * sizeof(float)));
             for (uint32_t i = 0; i < H; i++) {
                 float ref = (rx[i] / (1.0f + expf(-rx[i]))) * rw[i];
-                if (fabsf(ry[i] - ref) > 1e-4f) { ok = 0; break; }
+                if (!(fabsf(ry[i] - ref) <= 1e-4f)) { ok = 0; break; }
             }
         }
     }
@@ -976,7 +1049,7 @@ int64_t tn_vk_self_test(void) {
                         uint32_t kvb = ((phys * PSZ + (t % PSZ)) * NKVH + kvh) * HD;
                         ref += (scores[t] / lsum) * fv[kvb + d];
                     }
-                    if (fabsf(fo[(tok * NQH + qh) * HD + d] - ref) > 1e-3f) { ok = 0; break; }
+                    if (!(fabsf(fo[(tok * NQH + qh) * HD + d] - ref) <= 1e-3f)) { ok = 0; break; }
                 }
             }
         }
@@ -999,7 +1072,7 @@ int64_t tn_vk_self_test(void) {
         if (ok) {
             tn_vk_buf_read(blo, (int64_t)(uintptr_t)lo, (int64_t)sizeof(lo));
             for (uint32_t d = 0; d < LHD; d++) {
-                if (fabsf(lo[d] - 1.0f) > 1e-4f) { ok = 0; break; }
+                if (!(fabsf(lo[d] - 1.0f) <= 1e-4f)) { ok = 0; break; }
             }
         }
         tn_vk_buf_free(blq); tn_vk_buf_free(blk); tn_vk_buf_free(blv); tn_vk_buf_free(blt); tn_vk_buf_free(blo);
@@ -1047,7 +1120,7 @@ int64_t tn_vk_self_test(void) {
                         }
                         ref += (float)si * wd * dxd[tok * DNB + b];
                     }
-                    if (fabsf(dy[tok * DM + r] - ref) > 1e-3f) { ok = 0; break; }
+                    if (!(fabsf(dy[tok * DM + r] - ref) <= 1e-3f)) { ok = 0; break; }
                 }
             }
         }
