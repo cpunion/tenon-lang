@@ -1,0 +1,388 @@
+// Tenon Standard Library — Layer 0: std/core/iter.tn
+// Language-coupled zero-cost lazy iterators built on ADR-0004 associated types (`type Item`).
+// All adapters (`TakeIter`, `SkipIter`, `MapIter`, `FilterIter`, `ZipIter`, `EnumerateIter`)
+// pull elements lazily one-by-one with ZERO intermediate `List` allocations and static
+// monomorphized dispatch.
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+
+/// Core lazy iterator protocol.
+pub interface Iterator {
+    type Item
+    pure fn next(inout self) Option[Self.Item]
+}
+
+// =========================================================================
+// Lazy Source Iterators
+// =========================================================================
+
+/// Lazy half-open integer range iterator `[cur, end)` with positive or negative `step`.
+pub record RangeIter {
+    cur  Int
+    end  Int
+    step Int
+}
+
+pub pure fn range_iter(start Int, end Int) RangeIter {
+    RangeIter { cur = start, end = end, step = 1 }
+}
+
+pub pure fn range_step_iter(start Int, end Int, step NonZero) RangeIter {
+    RangeIter { cur = start, end = end, step = step }
+}
+
+impl Iterator for RangeIter {
+    type Item = Int
+
+    pub pure fn next(inout self) Option[Int] {
+        if self.step > 0 {
+            if self.cur >= self.end {
+                return None
+            }
+        } else {
+            if self.cur <= self.end {
+                return None
+            }
+        }
+        let v = self.cur
+        self.cur = self.cur + self.step
+        Some(v)
+    }
+}
+
+/// Zero-copy index-cursor iterator over a `List[T]` (borrows via COW handle; zero element copies).
+pub record ListIter[T] {
+    data List[T]
+    idx  NonNegative
+}
+
+pub pure fn list_iter[T](xs List[T]) ListIter[T] {
+    ListIter { data = xs, idx = 0 }
+}
+
+impl[T] Iterator for ListIter[T] {
+    type Item = T
+
+    pub pure fn next(inout self) Option[T] {
+        if self.idx >= len(self.data) {
+            return None
+        }
+        let item = self.data[self.idx]
+        let next_idx = clamp_non_neg(self.idx + 1)
+        mutate self {
+            self.idx = next_idx
+        }
+        Some(item)
+    }
+}
+
+/// Zero-copy byte iterator over a `Bytes` buffer yielding `0..=255` without allocating a `List[Int]`.
+pub record BytesIter {
+    data Bytes
+    idx  NonNegative
+}
+
+pub pure fn bytes_iter(data Bytes) BytesIter {
+    BytesIter { data = data, idx = 0 }
+}
+
+impl Iterator for BytesIter {
+    type Item = Int
+
+    pub pure fn next(inout self) Option[Int] {
+        if self.idx >= bytes_len(self.data) {
+            return None
+        }
+        let b = bytes_get(self.data, self.idx) as Int
+        let next_idx = clamp_non_neg(self.idx + 1)
+        mutate self {
+            self.idx = next_idx
+        }
+        Some(b)
+    }
+}
+
+// =========================================================================
+// Composable Lazy Adapters (Zero Intermediate List Allocation)
+// =========================================================================
+
+/// Yields at most `remaining` items from `inner`.
+pub record TakeIter[I Iterator] {
+    inner     I
+    remaining NonNegative
+}
+
+pub pure fn take_iter[I Iterator](inner I, n NonNegative) TakeIter[I] {
+    TakeIter { inner = inner, remaining = n }
+}
+
+impl[I Iterator] Iterator for TakeIter[I] {
+    type Item = I.Item
+
+    pub pure fn next(inout self) Option[I.Item] {
+        if self.remaining == 0 {
+            return None
+        }
+        match self.inner.next() {
+            Some(v) => {
+                let next_rem = clamp_non_neg(self.remaining - 1)
+                mutate self {
+                    self.remaining = next_rem
+                }
+                Some(v)
+            }
+            None => {
+                mutate self {
+                    self.remaining = 0
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Skips the first `to_skip` items from `inner`, then yields all subsequent items.
+pub record SkipIter[I Iterator] {
+    inner   I
+    to_skip NonNegative
+}
+
+pub pure fn skip_iter[I Iterator](inner I, n NonNegative) SkipIter[I] {
+    SkipIter { inner = inner, to_skip = n }
+}
+
+impl[I Iterator] Iterator for SkipIter[I] {
+    type Item = I.Item
+
+    pub pure fn next(inout self) Option[I.Item] {
+        while self.to_skip > 0 {
+            match self.inner.next() {
+                Some(_) => {
+                    let next_skip = clamp_non_neg(self.to_skip - 1)
+                    mutate self {
+                        self.to_skip = next_skip
+                    }
+                }
+                None => {
+                    mutate self {
+                        self.to_skip = 0
+                    }
+                    return None
+                }
+            }
+        }
+        self.inner.next()
+    }
+}
+
+/// Lazily maps each item of `inner` through `f` without allocating an intermediate `List`.
+pub record MapIter[I Iterator, U] {
+    inner I
+    f     fn(I.Item) U
+}
+
+pub pure fn map_iter[I Iterator, U](inner I, f fn(I.Item) U) MapIter[I, U] {
+    MapIter { inner = inner, f = f }
+}
+
+impl[I Iterator, U] Iterator for MapIter[I, U] {
+    type Item = U
+
+    pub pure fn next(inout self) Option[U] {
+        match self.inner.next() {
+            Some(v) => {
+                let mapper = self.f
+                Some(mapper(v))
+            }
+            None => None
+        }
+    }
+}
+
+/// Lazily yields only items of `inner` satisfying `pred`.
+pub record FilterIter[I Iterator] {
+    inner I
+    pred  fn(I.Item) Bool
+}
+
+pub pure fn filter_iter[I Iterator](inner I, pred fn(I.Item) Bool) FilterIter[I] {
+    FilterIter { inner = inner, pred = pred }
+}
+
+impl[I Iterator] Iterator for FilterIter[I] {
+    type Item = I.Item
+
+    pub pure fn next(inout self) Option[I.Item] {
+        let p = self.pred
+        while true {
+            match self.inner.next() {
+                Some(v) => {
+                    if p(v) {
+                        return Some(v)
+                    }
+                }
+                None => {
+                    return None
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Lazily zips two iterators in lockstep until either terminates.
+pub record ZipIter[A Iterator, B Iterator] {
+    left  A
+    right B
+}
+
+pub pure fn zip_iter[A Iterator, B Iterator](left A, right B) ZipIter[A, B] {
+    ZipIter { left = left, right = right }
+}
+
+impl[A Iterator, B Iterator] Iterator for ZipIter[A, B] {
+    type Item = (A.Item, B.Item)
+
+    pub pure fn next(inout self) Option[(A.Item, B.Item)] {
+        match self.left.next() {
+            Some(a) => {
+                match self.right.next() {
+                    Some(b) => Some((a, b))
+                    None => None
+                }
+            }
+            None => None
+        }
+    }
+}
+
+/// Lazily pairs each item with its 0-based index `(index, item)`.
+pub record EnumerateIter[I Iterator] {
+    inner I
+    idx   NonNegative
+}
+
+pub pure fn enumerate_iter[I Iterator](inner I) EnumerateIter[I] {
+    EnumerateIter { inner = inner, idx = 0 }
+}
+
+impl[I Iterator] Iterator for EnumerateIter[I] {
+    type Item = (Int, I.Item)
+
+    pub pure fn next(inout self) Option[(Int, I.Item)] {
+        match self.inner.next() {
+            Some(v) => {
+                let i = self.idx
+                let next_idx = clamp_non_neg(self.idx + 1)
+                mutate self {
+                    self.idx = next_idx
+                }
+                Some((i, v))
+            }
+            None => None
+        }
+    }
+}
+
+// =========================================================================
+// Generic Consumers (Monomorphized over any `I Iterator`)
+// =========================================================================
+
+/// Left-folds all elements of `it` starting from `init` without materializing a `List`.
+pub pure fn iter_fold[I Iterator, Acc](inout it I, init Acc, f fn(Acc, I.Item) Acc) Acc {
+    var acc = init
+    while true {
+        match it.next() {
+            Some(v) => { acc = f(acc, v) }
+            None => { break }
+        }
+    }
+    acc
+}
+
+/// Collects all remaining items of `it` into a `List[I.Item]`.
+pub pure fn iter_collect[I Iterator](inout it I) List[I.Item] {
+    var out List[I.Item] = []
+    while true {
+        match it.next() {
+            Some(v) => { out = push(out, v) }
+            None => { break }
+        }
+    }
+    out
+}
+
+/// Counts remaining items in `it` without allocating.
+pub pure fn iter_count[I Iterator](inout it I) NonNegative {
+    var n = 0
+    while true {
+        match it.next() {
+            Some(_) => { n += 1 }
+            None => { break }
+        }
+    }
+    clamp_non_neg(n)
+}
+
+/// Short-circuiting existential predicate over `it`.
+pub pure fn iter_any[I Iterator](inout it I, pred fn(I.Item) Bool) Bool {
+    while true {
+        match it.next() {
+            Some(v) => {
+                if pred(v) {
+                    return true
+                }
+            }
+            None => { break }
+        }
+    }
+    false
+}
+
+/// Short-circuiting universal predicate over `it`.
+pub pure fn iter_all[I Iterator](inout it I, pred fn(I.Item) Bool) Bool {
+    while true {
+        match it.next() {
+            Some(v) => {
+                if !pred(v) {
+                    return false
+                }
+            }
+            None => { break }
+        }
+    }
+    true
+}
+
+/// Returns the first item satisfying `pred`, or `None`.
+pub pure fn iter_find[I Iterator](inout it I, pred fn(I.Item) Bool) Option[I.Item] {
+    while true {
+        match it.next() {
+            Some(v) => {
+                if pred(v) {
+                    return Some(v)
+                }
+            }
+            None => { break }
+        }
+    }
+    None
+}
+
+/// Advances `it` and returns the 0-based `n`-th item, or `None`.
+pub pure fn iter_nth[I Iterator](inout it I, n NonNegative) Option[I.Item] {
+    var i = 0
+    while true {
+        match it.next() {
+            Some(v) => {
+                if i == n {
+                    return Some(v)
+                }
+                i += 1
+            }
+            None => { break }
+        }
+    }
+    None
+}

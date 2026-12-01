@@ -480,8 +480,8 @@ struct LowerCtx {
     inherent_methods: BTreeMap<(String, String), String>,
     /// Interface impl methods: `(TypeName, method_name) -> Vec<(IfaceName, mangled_fn_name)>`
     impl_methods: BTreeMap<(String, String), Vec<(String, String)>>,
-    /// Associated type bindings: `(TypeName, assoc_name) -> concrete TypeExpr`
-    impl_assoc_types: BTreeMap<(String, String), TypeExpr>,
+    /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
+    impl_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
     /// Exact `(IfaceName, TypeName) -> vtable_sym_name`
     vtable_syms: BTreeMap<(String, String), String>,
     /// Generic function templates (not emitted directly; monomorphized on demand)
@@ -518,9 +518,13 @@ impl LowerCtx {
                 }
                 if args.is_empty() {
                     if let Some((head, assoc)) = name.split_once('.') {
-                        if let Some(aty) = self.impl_assoc_types.get(&(head.to_string(), assoc.to_string())) {
-                            cur = aty.clone();
-                            continue;
+                        if let Some((impl_tps, aty)) =
+                            self.impl_assoc_types.get(&(head.to_string(), assoc.to_string()))
+                        {
+                            if impl_tps.is_empty() {
+                                cur = aty.clone();
+                                continue;
+                            }
                         }
                     }
                     if let Some(base) = self.alias_bases.get(name) {
@@ -1415,6 +1419,61 @@ impl LowerCtx {
         None
     }
 
+    fn resolve_assoc_for_type(
+        &self,
+        concrete_ty: &TypeExpr,
+        assoc: &str,
+        depth: usize,
+    ) -> Option<TypeExpr> {
+        if depth > 8 {
+            return None;
+        }
+        let base = self.resolve_alias(concrete_ty);
+        let TypeExpr::Named { name, args, .. } = &base else {
+            return None;
+        };
+        let (impl_tps, raw_aty) = self.impl_assoc_types.get(&(name.clone(), assoc.to_string()))?;
+        if impl_tps.is_empty() {
+            return Some(raw_aty.clone());
+        }
+        let mut local_subst = BTreeMap::new();
+        for (tp, ta) in impl_tps.iter().zip(args.iter()) {
+            local_subst.insert(tp.clone(), ta.clone());
+        }
+        self.expand_assoc_projections_depth(&mut local_subst, depth + 1);
+        Some(subst_type(raw_aty, &local_subst))
+    }
+
+    fn expand_assoc_projections(&self, subst: &mut BTreeMap<String, TypeExpr>) {
+        self.expand_assoc_projections_depth(subst, 0);
+    }
+
+    fn expand_assoc_projections_depth(&self, subst: &mut BTreeMap<String, TypeExpr>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let base_bindings: Vec<(String, TypeExpr)> = subst
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let assoc_names: Vec<String> = self
+            .impl_assoc_types
+            .keys()
+            .map(|(_, a)| a.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (tp, concrete_ty) in base_bindings {
+            for assoc in &assoc_names {
+                if let Some(resolved) = self.resolve_assoc_for_type(&concrete_ty, assoc, depth + 1)
+                {
+                    subst.insert(format!("{tp}.{assoc}"), resolved);
+                }
+            }
+        }
+    }
+
     fn infer_generic_subst(
         &self,
         tmpl: &FnDecl,
@@ -1435,6 +1494,8 @@ impl LowerCtx {
                 self.unify_type_params(&p.ty, &aty, &tmpl.type_params, &mut subst);
             }
         }
+        // Expand associated type projections BEFORE lambda unification so unannotated lambdas get concrete `I.Item`!
+        self.expand_assoc_projections(&mut subst);
         // Pass 2: lambda arguments (using expected fn type with Pass-1 substitutions!)
         for (p, a) in tmpl.params.iter().zip(args.iter()) {
             if matches!(a.value.kind, ExprKind::Lambda { .. }) {
@@ -1443,17 +1504,7 @@ impl LowerCtx {
                 self.unify_type_params(&p.ty, &aty, &tmpl.type_params, &mut subst);
             }
         }
-        // Expand associated type projections `T.Assoc` for every concrete type parameter binding.
-        let base_bindings: Vec<(String, TypeExpr)> =
-            subst.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (tp, concrete_ty) in base_bindings {
-            let cname = type_head_name(&self.resolve_alias(&concrete_ty));
-            for ((tn, assoc), aty) in &self.impl_assoc_types {
-                if tn == &cname {
-                    subst.insert(format!("{tp}.{assoc}"), aty.clone());
-                }
-            }
-        }
+        self.expand_assoc_projections(&mut subst);
         subst
     }
 
@@ -4266,6 +4317,7 @@ impl LowerCtx {
                 for (tp, ta) in tmpl.type_params.iter().zip(resolved_args.iter()) {
                     subst.insert(tp.clone(), ta.clone());
                 }
+                self.expand_assoc_projections(&mut subst);
                 // Insert placeholder FIRST so recursive enums like `Tree[T]` don't infinite-loop!
                 let placeholder = EnumDecl {
                     attrs: tmpl.attrs.clone(),
@@ -4314,6 +4366,7 @@ impl LowerCtx {
                 for (tp, ta) in tmpl.type_params.iter().zip(resolved_args.iter()) {
                     subst.insert(tp.clone(), ta.clone());
                 }
+                self.expand_assoc_projections(&mut subst);
                 let placeholder = RecordDecl {
                     attrs: tmpl.attrs.clone(),
                     is_pub: tmpl.is_pub,
@@ -5459,8 +5512,10 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
             for (aname, aty) in &imp.assoc_bindings {
                 self_subst.insert(format!("Self.{aname}"), aty.clone());
                 self_subst.insert(format!("{tname}.{aname}"), aty.clone());
-                ctx.impl_assoc_types
-                    .insert((tname.clone(), aname.clone()), aty.clone());
+                ctx.impl_assoc_types.insert(
+                    (tname.clone(), aname.clone()),
+                    (imp.type_params.clone(), aty.clone()),
+                );
             }
 
             if let Some(iface_ty) = &imp.interface {

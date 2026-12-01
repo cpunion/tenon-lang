@@ -6341,3 +6341,161 @@ expr_m!()
         "expected fragment kind mismatch error, got: {err2}"
     );
 }
+
+#[test]
+fn stdlib_iterators_unicode_and_freestanding_profile() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/core/iter.tn"
+import "std/core/freestanding.tn"
+import "std/collections/deque.tn"
+import "std/text/unicode.tn"
+
+@no_heap_alloc
+pure fn embedded_crc_test() Int {
+    // IEEE 802.3 CRC-32 of ASCII "123456789" MUST equal 0xCBF43926 (3421780262)
+    var c = 4294967295
+    c = crc32_ieee_byte(c, 49)
+    c = crc32_ieee_byte(c, 50)
+    c = crc32_ieee_byte(c, 51)
+    c = crc32_ieee_byte(c, 52)
+    c = crc32_ieee_byte(c, 53)
+    c = crc32_ieee_byte(c, 54)
+    c = crc32_ieee_byte(c, 55)
+    c = crc32_ieee_byte(c, 56)
+    c = crc32_ieee_byte(c, 57)
+    (c ^ 4294967295) & 4294967295
+}
+
+@no_heap_alloc
+pure fn embedded_arena_and_q16_test() Int {
+    var cursor NonNegative = 0
+    let o1 = arena_alloc_offset(cursor, 64, 5, 4)
+    let o2 = arena_alloc_offset(cursor, 64, 16, 8)
+    let o3 = arena_alloc_offset(cursor, 64, 100, 8)
+    let q = q16_to_int_trunc(q16_mul(q16_from_int(6), q16_from_int(7)))
+    if o1 == 0 && o2 == 8 && o3 == -1 && arena_remaining(cursor, 64) == 40 && q == 42 {
+        100
+    } else {
+        0
+    }
+}
+
+pub fn main() Int {
+    // 1. Lazy zero-allocation iterator pipeline over RangeIter + Filter + Map + Skip + Take + Zip + Deque.iter()
+    // range 1..20 -> even: [2,4,6,8,10,12,14,16,18] -> *3: [6,12,18,24,30,...] -> skip 1: [12,18,24,...] -> take 3: [12,18,24]
+    let r = range_iter(1, 20)
+    let evens = filter_iter(r, |x| (x % 2) == 0)
+    let tripled = map_iter(evens, |x| x * 3)
+    let skipped = skip_iter(tripled, 1)
+    let taken = take_iter(skipped, 3)
+
+    var dq = Deque[Int].new()
+    dq.push_back(100)
+    dq.push_back(200)
+    dq.push_back(300)
+    dq.push_back(400)
+    let dq_it = dq.iter()
+
+    var zipped = zip_iter(taken, dq_it)
+    // Pairs: (12, 100), (18, 200), (24, 300) => sum(a + b) = 12+100 + 18+200 + 24+300 = 654
+    let pipe_sum = iter_fold(zipped, 0, |acc, pair| acc + pair.0 + pair.1)
+
+    // 2. Unicode SpecialCasing full case folding & uppercase
+    let fold_ok = utf8_eq_ignore_case("Straße", "STRASSE") &&
+        utf8_eq_ignore_case("ΌΣΟΣ", "όσος") &&
+        utf8_eq_ignore_case("ﬁle", "FILE")
+    let up_ok = match utf8_to_upper("straße") {
+        Ok(u) => u == "STRASSE"
+        Err(_) => false
+    }
+
+    // 3. UAX #29 Extended Grapheme Cluster segmentation:
+    //    - 'e' + U+0301 (combining acute) => 1 grapheme
+    //    - "a\r\nb" (CRLF stays single grapheme) => 3 graphemes
+    //    - 👨‍👩‍👧‍👦 (ZWJ family emoji: 7 codepoints) => 1 grapheme
+    //    - 🇺🇸🇨🇳 (4 regional indicators) => 2 graphemes
+    let e_acute = match utf8_from_chars([101, 769]) {
+        Ok(s) => s
+        Err(_) => ""
+    }
+    let g_comb = utf8_grapheme_count(e_acute).unwrap_or(0)
+    let g_crlf = utf8_grapheme_count("a\r\nb").unwrap_or(0)
+    let g_zwj  = utf8_grapheme_count("👨‍👩‍👧‍👦").unwrap_or(0)
+    let g_flag = utf8_grapheme_count("🇺🇸🇨🇳").unwrap_or(0)
+    let uax_ok = g_comb == 1 && g_crlf == 3 && g_zwj == 1 && g_flag == 2
+
+    // 4. Freestanding @no_heap_alloc CRC-32 + bump arena + Q16.16 + raw-pointer ring buffer
+    let crc_ok = embedded_crc_test() == 3421780262
+    let arena_score = embedded_arena_and_q16_test()
+    var raw = bytes_filled(8, 0)
+    let p = bytes_ptr(raw)
+    let mp = p as MutPtr[UInt8]
+    var rhead NonNegative = 0
+    var rtail NonNegative = 0
+    let p1 = ring_push_u8(mp, 8, rhead, rtail, 65)
+    let p2 = ring_push_u8(mp, 8, rhead, rtail, 66)
+    let b1 = ring_pop_u8(p, 8, rhead, rtail)
+    let b2 = ring_pop_u8(p, 8, rhead, rtail)
+    let b3 = ring_pop_u8(p, 8, rhead, rtail)
+    let ring_ok = p1 && p2 && b1 == 65 && b2 == 66 && b3 == -1
+
+    let bonus = if fold_ok && up_ok && uax_ok && crc_ok && ring_ok { 1000 } else { 0 }
+    // Expected: 654 + 100 + 1000 = 1754
+    pipe_sum + arena_score + bonus
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_stdlib_step8_{}.tn", pid));
+    fs::write(&entry, src).expect("write step8 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load step8 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step8 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for step8: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1754);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_stdlib_step8_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT step8");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success(), "AOT step8 exited non-zero");
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1754",
+        "LLVM AOT step8 output mismatch: {aot_out}"
+    );
+
+    // Negative control: violating `@no_heap_alloc` inside a freestanding embedded function must fail with E0701!
+    let bad_embed = tenon_syntax::parse(
+        r#"
+@no_heap_alloc
+pure fn bad_embedded(x Int) Int {
+    let heap_list = [x, x + 1]
+    heap_list[0]
+}
+"#,
+    )
+    .unwrap();
+    let bad_rep = tenon_verify::check_program(&bad_embed);
+    assert!(
+        !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0701"),
+        "expected E0701 @no_heap_alloc violation, got {:?}",
+        bad_rep.diagnostics
+    );
+}

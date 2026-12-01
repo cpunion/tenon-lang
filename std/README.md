@@ -14,7 +14,9 @@ The Tenon Standard Library follows a **layered, pure-Tenon-first, formally verif
 | Layer | Module | Primary Types & APIs | Status | Backing Representation |
 |---|---|---|---|---|
 | **L0 · Core** | `std/core/types.tn` | `NonNegative`, `Positive`, `UnitInterval`, `ByteVal`, `Percentage`, `Port`, `SliceRange`, `Ordering`, `clamp_int`, `abs_int`, `signum_int`, `min_int`, `max_int` | **Stable** | Refined scalars & POD records |
-| **L0 · Core** | `std/core/ops.tn` | `Eq`, `Ord`, `Hash`, `Display` (+ impls for `Int`/`Bool`/`Float`/`Text`); ergonomic methods on `List[T]`, `Option[T]`, `Result[T, E]` | **Stable** | Monomorphized static dispatch |
+| **L0 · Core** | `std/core/ops.tn` | `Eq`, `Ord`, `PartialOrd`, `Zero`, `Hash`, `Display`, `StateMachine`, `replay`, `NonNegativeOf[T Zero + PartialOrd]`; ergonomic methods on `List[T]`, `Option[T]`, `Result[T, E]` | **Stable** | Monomorphized static dispatch + associated types |
+| **L0 · Core** | `std/core/iter.tn` | `Iterator` (`type Item`), `RangeIter`, `ListIter`, `BytesIter`, lazy `TakeIter`/`SkipIter`/`MapIter`/`FilterIter`/`ZipIter`/`EnumerateIter`, `iter_fold`/`iter_collect`/`iter_count`/`iter_any`/`iter_all`/`iter_find`/`iter_nth` | **Stable** | Zero-intermediate-allocation monomorphized lazy adapters |
+| **L0 · Core** | `std/core/freestanding.tn` | `@no_heap_alloc` fixed-capacity ring buffer, aligned bump arena arithmetic, IEEE CRC-32 / CRC-16-CCITT, Q16.16 fixed-point | **Stable** | Strictly register/stack-only (`E0701`-verified for `rp2040`/`esp32c3`/bare-metal) |
 | **L1 · Collections** | `std/collections/map.tn` | `Map[K Hash + Eq, V]` (`new`, `with_capacity`, `with_seed`, `with_random_seed`, `set`, `insert`, `get`, `get_or`, `has`, `remove`, `keys`, `values`, `extend`, `retain`, `clear`) + `siphash13_bytes_raw` / `siphash13_text` | **Stable** | Compact 4B `List[Int32]` open-addressing + SoA + optional HashDoS keyed hashing |
 | **L1 · Collections** | `std/collections/set.tn` | `Set[T Hash + Eq]` (`new`, `with_capacity`, `with_seed`, `with_random_seed`, `insert`, `contains`, `remove`, `union_with`, `intersection`, `difference`, `is_subset`, `is_disjoint`, `items`) | **Stable** | Direct compact 4B `List[Int32]` hash set + optional HashDoS keyed hashing |
 | **L1 · Collections** | `std/collections/deque.tn` | `Deque[T]` (`push_front`, `push_back`, `pop_front`, `pop_back`, `front`, `back`, `get`, `get_or`, `set`, `rotate_left`, `rotate_right`, `to_list`) | **Stable** | Power-of-2 ring buffer (`& mask`, BCE-verified) |
@@ -29,7 +31,7 @@ The Tenon Standard Library follows a **layered, pure-Tenon-first, formally verif
 | **L1 · Numerics** | `std/math/math.tn` | `gcd`, `lcm`, `is_pow2`, `next_pow2`, `ilog2`, `ipow`, `div_ceil`, `div_floor`, `mod_euclid`, `midpoint`, `bit_count`, `leading_zeros`, `trailing_zeros`, `sqrt_float`, `floor_float`, `ceil_float`, `round_float`, `lerp`, `approx_eq`, `mean_float`, `variance_float` | **Stable** | Pure Tenon + hardware bit intrinsics (`clz`/`ctz`/`popcnt`) |
 | **L1 · Numerics** | `std/math/decimal.tn` | Fixed-point `Decimal` financial arithmetic | **Stable** | Scaled `Int` with Z3 overflow guards |
 | **L1 · Random** | `std/random/rng.tn` | `Rng` (`from_seed`, `next_int`, `next_non_neg`, `next_bool`, `next_bounded`, `range_int`, `next_float01`, `shuffle[T]`, `choose[T]`) | **Stable** | Deterministic SplitMix64 (non-crypto; use `std/crypto` for CSPRNG) |
-| **L1 · Text** | `std/text/text.tn`, `builder.tn`, `unicode.tn` | `Text` methods, `TextBuilder`, and RFC 3629 UTF-8 (`is_valid_utf8`, `utf8_next_char`, `utf8_char_count`, `utf8_chars`, `utf8_encode_char`, `utf8_from_chars`, `utf8_is_char_boundary`, `utf8_slice_chars`) | **Stable** | UTF-8 byte buffer + strict RFC 3629 scalar validation/codec |
+| **L1 · Text** | `std/text/text.tn`, `builder.tn`, `unicode.tn` | `Text` methods, `TextBuilder`, RFC 3629 UTF-8 codec, Unicode SpecialCasing full case folding (`utf8_case_fold`, `utf8_eq_ignore_case`, `utf8_to_upper`), UAX #29 extended grapheme cluster segmentation (`utf8_graphemes`, `utf8_grapheme_count`) | **Stable** | UTF-8 byte buffer + strict RFC 3629 / UAX #29 / SpecialCasing |
 | **L1 · Regex** | `std/regex/regex.tn` | Thompson NFA linear-time regex engine (`is_match`, `find`) | **Stable** | Pure Tenon NFA (immune to ReDoS) |
 | **L1 · SIMD** | `std/simd/simd.tn` | `Float32x4`, `Float64x4`, `Int32x4`, `Int64x4`, `UInt8x16` wrappers | **Stable** | Native LLVM SIMD vector registers |
 | **L2 · OS & Time** | `std/os/{env,fs,io,net,path,process,args}.tn` | `Path`, `SafeRelPath`, `CliArgs` (`parse_args`, `has_flag`, `get_opt`, `get_int_opt`, `positionals`), FS/Env/Process/IO | **Stable** | Pure lexical path & CLI parser + thin OS syscall layer |
@@ -60,8 +62,8 @@ The Tenon Standard Library follows a **layered, pure-Tenon-first, formally verif
 
 ---
 
-## Remaining Future Roadmap
+## Completed Roadmap Milestones (2026-12)
 
-- **Language-Coupled Zero-Cost Iterators (`std/core/iter.tn`)**: Once language-level associated types / generator-style borrowing lands, unify lazy `map`/`filter`/`take`/`zip`/`fold`/`collect` across `List`, `Deque`, `Map`, `Set`, `OrderedMap`, and `OrderedSet` without intermediate `List` allocations.
-- **Unicode Extended Tables**: Full Unicode case folding (SpecialCasing) and UAX #29 grapheme-cluster segmentation atop `std/text/unicode.tn`.
-- **Freestanding / Embedded Subset (`std/core` + `std/math` + `std/collections/bytes`)**: Formal `@no_heap_alloc` / bounded-arena profile for `rp2040` / `esp32c3` / bare-metal targets.
+- **Language-Coupled Zero-Cost Iterators (`std/core/iter.tn`)**: Implemented atop ADR-0004 generic associated types (`Iterator { type Item }`), providing lazy `take`/`skip`/`map`/`filter`/`zip`/`enumerate`/`fold`/`collect`/`any`/`all`/`find`/`nth` without intermediate `List` allocations, plus `Deque.iter()`.
+- **Unicode Extended Tables (`std/text/unicode.tn`)**: Implemented Unicode SpecialCasing full case folding (`ß` -> `"ss"`, `ﬁ` -> `"fi"`, Greek final sigma `ς` -> `σ`) and UAX #29 extended grapheme cluster segmentation (CRLF, combining marks, Hangul Jamo/syllables, regional indicator pairs, ZWJ emoji sequences).
+- **Freestanding / Embedded Profile (`std/core/freestanding.tn`)**: Implemented formal `@no_heap_alloc` ring buffer, bump arena offset allocator, CRC-16/CRC-32, and Q16.16 fixed-point arithmetic statically verified by Tenon's `E0701` checker.

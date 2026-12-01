@@ -755,7 +755,8 @@ struct CheckerCtx {
     inherent_methods: BTreeMap<(String, String), FnDecl>,
     interface_impls: BTreeMap<(String, String), ImplDecl>,
     impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>>,
-    type_assoc_types: BTreeMap<(String, String), TypeExpr>,
+    /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
+    type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
     pure_fns: BTreeMap<String, FnDecl>,
     smt_pure_fns: BTreeMap<String, FnDecl>,
     no_heap_fns: BTreeSet<String>,
@@ -967,7 +968,8 @@ impl CheckerCtx {
         let mut inherent_methods = BTreeMap::new();
         let mut interface_impls = BTreeMap::new();
         let mut impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>> = BTreeMap::new();
-        let mut type_assoc_types: BTreeMap<(String, String), TypeExpr> = BTreeMap::new();
+        let mut type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)> =
+            BTreeMap::new();
         let mut pure_fns = BTreeMap::new();
         let mut no_heap_fns = BTreeSet::new();
         let mut fip_fns = BTreeSet::new();
@@ -1045,7 +1047,10 @@ impl CheckerCtx {
             if let Item::Impl(imp) = item {
                 let tname = type_head_name(&imp.target_ty);
                 for (aname, aty) in &imp.assoc_bindings {
-                    type_assoc_types.insert((tname.clone(), aname.clone()), aty.clone());
+                    type_assoc_types.insert(
+                        (tname.clone(), aname.clone()),
+                        (imp.type_params.clone(), aty.clone()),
+                    );
                 }
                 if let Some(iface_ty) = &imp.interface {
                     let iname = type_head_name(iface_ty);
@@ -1053,7 +1058,25 @@ impl CheckerCtx {
                     let mut provided = BTreeSet::new();
                     for m in &imp.methods {
                         provided.insert(m.name.clone());
-                        let sub = subst_fn_with_assoc(m, &imp.target_ty, &imp.assoc_bindings);
+                        let mut sub = subst_fn_with_assoc(m, &imp.target_ty, &imp.assoc_bindings);
+                        let mut combined_tps = Vec::new();
+                        for tp in &imp.type_params {
+                            if !combined_tps.contains(tp) {
+                                combined_tps.push(tp.clone());
+                            }
+                        }
+                        for tp in &sub.type_params {
+                            if !combined_tps.contains(tp) {
+                                combined_tps.push(tp.clone());
+                            }
+                        }
+                        sub.type_params = combined_tps;
+                        for (tp, bs) in &imp.type_param_bounds {
+                            sub.type_param_bounds
+                                .entry(tp.clone())
+                                .or_default()
+                                .extend(bs.iter().cloned());
+                        }
                         impl_methods
                             .entry((tname.clone(), m.name.clone()))
                             .or_default()
@@ -1063,11 +1086,29 @@ impl CheckerCtx {
                     if let Some(idecl) = interfaces.get(&iname) {
                         for im in &idecl.methods {
                             if !provided.contains(&im.name) && im.default_body.is_some() {
-                                let sub = iface_method_to_fn_decl_with_assoc(
+                                let mut sub = iface_method_to_fn_decl_with_assoc(
                                     im,
                                     &imp.target_ty,
                                     &imp.assoc_bindings,
                                 );
+                                let mut combined_tps = Vec::new();
+                                for tp in &imp.type_params {
+                                    if !combined_tps.contains(tp) {
+                                        combined_tps.push(tp.clone());
+                                    }
+                                }
+                                for tp in &sub.type_params {
+                                    if !combined_tps.contains(tp) {
+                                        combined_tps.push(tp.clone());
+                                    }
+                                }
+                                sub.type_params = combined_tps;
+                                for (tp, bs) in &imp.type_param_bounds {
+                                    sub.type_param_bounds
+                                        .entry(tp.clone())
+                                        .or_default()
+                                        .extend(bs.iter().cloned());
+                                }
                                 impl_methods
                                     .entry((tname.clone(), im.name.clone()))
                                     .or_default()
@@ -1724,6 +1765,61 @@ impl CheckerCtx {
         }
     }
 
+    fn resolve_assoc_for_type(
+        &self,
+        concrete_ty: &TypeExpr,
+        assoc: &str,
+        depth: usize,
+    ) -> Option<TypeExpr> {
+        if depth > 8 {
+            return None;
+        }
+        let base = self.resolve_base_type(concrete_ty);
+        let TypeExpr::Named { name, args, .. } = &base else {
+            return None;
+        };
+        let (impl_tps, raw_aty) = self.type_assoc_types.get(&(name.clone(), assoc.to_string()))?;
+        if impl_tps.is_empty() {
+            return Some(raw_aty.clone());
+        }
+        let mut local_subst = BTreeMap::new();
+        for (tp, ta) in impl_tps.iter().zip(args.iter()) {
+            local_subst.insert(tp.clone(), ta.clone());
+        }
+        self.expand_assoc_projections_depth(&mut local_subst, depth + 1);
+        Some(subst_type_expr(raw_aty, &local_subst))
+    }
+
+    fn expand_assoc_projections(&self, subst: &mut BTreeMap<String, TypeExpr>) {
+        self.expand_assoc_projections_depth(subst, 0);
+    }
+
+    fn expand_assoc_projections_depth(&self, subst: &mut BTreeMap<String, TypeExpr>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let base_bindings: Vec<(String, TypeExpr)> = subst
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let assoc_names: Vec<String> = self
+            .type_assoc_types
+            .keys()
+            .map(|(_, a)| a.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (tp, concrete_ty) in base_bindings {
+            for assoc in &assoc_names {
+                if let Some(resolved) = self.resolve_assoc_for_type(&concrete_ty, assoc, depth + 1)
+                {
+                    subst.insert(format!("{tp}.{assoc}"), resolved);
+                }
+            }
+        }
+    }
+
     fn instantiate_container_method(&self, m: &FnDecl, _tn: &str, type_args: &[TypeExpr]) -> FnDecl {
         if type_args.is_empty() || m.type_params.is_empty() {
             return m.clone();
@@ -1732,6 +1828,7 @@ impl CheckerCtx {
         for (tp, ta) in m.type_params.iter().zip(type_args.iter()) {
             subst.insert(tp.clone(), ta.clone());
         }
+        self.expand_assoc_projections(&mut subst);
         let mut out = m.clone();
         for p in &mut out.params {
             p.ty = subst_type_expr(&p.ty, &subst);
@@ -1837,6 +1934,9 @@ impl CheckerCtx {
                 self.unify_type_pattern(&p.ty, &aty, &m.type_params, &mut subst);
             }
         }
+        // Expand associated type projections `T.Assoc` BEFORE lambda unification so unannotated
+        // lambdas like `|acc, x| acc + x` receive concrete `I.Item` parameter types!
+        self.expand_assoc_projections(&mut subst);
         // Pass 2: unify lambda arguments using expected parameter types after substituting Pass 1!
         for (p, a) in explicit_params.iter().zip(args.iter()) {
             if matches!(a.value.kind, ExprKind::Lambda { .. }) {
@@ -1848,17 +1948,7 @@ impl CheckerCtx {
         for tp in &m.type_params {
             subst.entry(tp.clone()).or_insert_with(|| named_ty("Any"));
         }
-        // Expand associated type projections `T.Assoc` for every concrete binding `T -> ConcreteTy`.
-        let base_bindings: Vec<(String, TypeExpr)> =
-            subst.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (tp, concrete_ty) in base_bindings {
-            let cname = type_head_name(&self.resolve_base_type(&concrete_ty));
-            for ((tn, assoc), aty) in &self.type_assoc_types {
-                if tn == &cname {
-                    subst.insert(format!("{tp}.{assoc}"), aty.clone());
-                }
-            }
-        }
+        self.expand_assoc_projections(&mut subst);
         let mut out = m.clone();
         for p in &mut out.params {
             p.ty = subst_type_expr(&p.ty, &subst);
@@ -2298,8 +2388,12 @@ impl CheckerCtx {
         if let TypeExpr::Named { name, args, version, span } = ty {
             if args.is_empty() {
                 if let Some((head, assoc)) = name.split_once('.') {
-                    if let Some(resolved) = self.type_assoc_types.get(&(head.to_string(), assoc.to_string())) {
-                        return self.resolve_base_type(resolved);
+                    if let Some((impl_tps, resolved)) =
+                        self.type_assoc_types.get(&(head.to_string(), assoc.to_string()))
+                    {
+                        if impl_tps.is_empty() {
+                            return self.resolve_base_type(resolved);
+                        }
                     }
                 }
             }
@@ -10664,6 +10758,7 @@ impl CheckerCtx {
                     self.unify_type_pattern(&p.ty, &aty, &fdecl.type_params, &mut inferred_tp);
                 }
             }
+            self.expand_assoc_projections(&mut inferred_tp);
             for (p, a) in fdecl.params.iter().zip(args.iter()) {
                 if matches!(a.value.kind, ExprKind::Lambda { .. }) {
                     let expected_pty = subst_type_expr(&p.ty, &inferred_tp);
@@ -10671,6 +10766,7 @@ impl CheckerCtx {
                     self.unify_type_pattern(&p.ty, &aty, &fdecl.type_params, &mut inferred_tp);
                 }
             }
+            self.expand_assoc_projections(&mut inferred_tp);
             for (tp, concrete_ty) in &inferred_tp {
                 if let Some(bounds) = fdecl.type_param_bounds.get(tp) {
                     for b in bounds {
