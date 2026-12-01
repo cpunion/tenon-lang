@@ -183,14 +183,14 @@ let update = optimizer.try_step(params, optimizer_state, grads, scaler)?
 
 已有数据展示了成本模型的必要性：M4 Max 一层 Float32 MLP、宽度 64 的预热端到端中位数为 CPU 0.144 ms、Metal 0.447 ms；宽度 128 时为 CPU 1.396 ms、Metal 0.589 ms。这是指定设备和尺寸上的历史样本。新默认策略应在多形状、多运行顺序、多个独立进程上比较配对差，披露样本量、分布与回退；云机集中跑同一批可复现工件，以回执确认加载了预期内核。[测量方法与原始记录](cross-target-semantics.md#hardware-efficiency)
 
-### 整体定稿后的交付建议
+### 整体定稿后的交付进展（2026-12-01 更新）
 
-| 顺序 | 最小可验收交付 |
-| --- | --- |
-| 1 · 公共语义 | 发布 dtype/提升表、视图和错误模型，确定 matmul、reduce、cast 的数值契约。完成 CPU JIT/AOT 的独立判据，锁定既有两类 matmul 的行为。 |
-| 2 · 数值、推理与调度 | 给稠密、归约、归一化、广播与量化示例接上计划和回执，比较 CPU、Metal、CUDA，并走通缺能力和禁止回传的负例。建立科学计算的 solve/FFT 参考子集。 |
-| 3 · 单机训练与库扩展 | 第三方提供一个 RMSNorm 实现及其梯度；独立验证梯度、混合精度一步更新、重算和检查点。模型与 DLPack 互操作分别验证数值和释放时机。 |
-| 4 · 跨设备与长尾平台 | 两设备数据并行和一次通信故障恢复。利用同一套工件集中验证 AMD、非 Apple Vulkan、TPU/NPU 等平台；逐路径发布实机结果，再讨论默认启用。 |
+| 顺序 | 最小可验收交付 | 当前落地与本机验证状态（macOS Arm64 / Apple M4 Max） |
+| --- | --- | --- |
+| 1 · 公共语义 | 发布 dtype/提升表、视图和错误模型，确定 matmul、reduce、cast 的数值契约。完成 CPU JIT/AOT 的独立判据，锁定既有两类 matmul 的行为。 | **已完成并验收**：`std/math/numerics.tn` 落地 `DTypeKind`、`promote_dtype`、`checked_numel`、`approx_eq_tol`、`matmul_f32_contract`（`StrictFloat32 == 0.0` vs `WideFloat64 == 1.0` 对 `2²⁴` 抵消用例独立判据）、`reduce_sum_f64_kahan` / 空均值域错误，两端 JIT 与 LLVM AOT `-O2` 均通过。 |
+| 2 · 数值、推理与调度 | 给稠密、归约、归一化、广播与量化示例接上计划和回执，比较 CPU、Metal、CUDA，并走通缺能力和禁止回传的负例。建立科学计算的 solve/FFT 参考子集。 | **核心子集已完成并验收**：`std/math/numerics.tn` 落地 `DeviceCap`/`PlacementPolicy`/`OpRequirement`/`ExecutionPlan`/`StageReceipt`/`plan_graph`（含 `metal0 -> cpu0` 回退回执与 `forbid_host_copy` 派发前拒绝负例）；`std/math/linalg.tn` 落地带部分主元与迭代改进的 `lu_solve`、`cholesky_solve` 及 LAPACK 尺度化残差；`std/math/fft.tn` 落地 `dft_reference`、`fft_radix2` 与 Parseval 能量验收。物理 CUDA / 远端云 GPU 对比受限于本机硬件。 |
+| 3 · 单机训练与库扩展 | 第三方提供一个 RMSNorm 实现及其梯度；独立验证梯度、混合精度一步更新、重算和检查点。模型与 DLPack 互操作分别验证数值和释放时机。 | **已完成并验收**：`std/nn/train.tn` 落地 `OpRegistration`、`rmsnorm_forward`、`rmsnorm_vjp`（奇数 `K=5` 小幅值中心有限差分独立验证 `dx`/`dw`）、无状态 `split_step_key` 与激活重算、`rmsnorm_amp_train_step`（注入 Inf 溢出跳步不改权重并折半 scale）、`checkpoint_save`/`checkpoint_validate_restore`；`std/nn/interop.tn` 落地 DLPack 零拷贝布局/广播零步长写保护/跨流同步/消费者计数释放验证、SafeTensors 编解码往返与 ONNX opset/量化元数据校验。 |
+| 4 · 跨设备与长尾平台 | 两设备数据并行和一次通信故障恢复。利用同一套工件集中验证 AMD、非 Apple Vulkan、TPU/NPU 等平台；逐路径发布实机结果，再讨论默认启用。 | **本机模拟闭环已完成，长尾硬件待物理设备会话**：`std/nn/train.tn` 落地 `dp_allreduce_weighted`（两 rank 非等长微批加权归约与单设备一致、单 rank 溢出全组跳步共识 `AllRanksSkipOverflow`、单 rank 失联协调中止恢复 `GroupAbortRecover`）。物理 AMD ROCm、非 Apple Vulkan、实机 TPU/NPU 以及原生 Windows/Android 实机数值与性能采样因本机仅具 Apple M4 Max 而明确标记为硬件门控待测项。 |
 
 <a id="decisions"></a>
 

@@ -6499,3 +6499,336 @@ pure fn bad_embedded(x Int) Int {
         bad_rep.diagnostics
     );
 }
+
+#[test]
+fn phase3_numerics_linalg_fft_training_vjp_interop_and_dp_allreduce() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/math/numerics.tn"
+import "std/math/linalg.tn"
+import "std/math/fft.tn"
+import "std/nn/train.tn"
+import "std/nn/interop.tn"
+
+pure fn rmsnorm_scalar_loss(x List[Float], w List[Float], dy List[Float], rows Positive, k Positive, eps PosFloat) Float {
+    let y = match rmsnorm_forward(x, w, rows, k, eps) {
+        Ok(v) => v
+        Err(_) => []
+    }
+    var s = 0.0
+    var i = 0
+    while i < len(y) {
+        s = s + y[i] * dy[i]
+        i += 1
+    }
+    s
+}
+
+pub fn main() Int {
+    // =========================================================================
+    // Stage 1: Dtype Promotion, Checked Shape & Precision-Explicit MatMul
+    // =========================================================================
+    let promo_ok = match promote_dtype(Float16D, BFloat16D) {
+        Ok(d) => dtype_eq(d, Float32D)
+        Err(_) => false
+    }
+    let promo_reject_ok = match promote_dtype(Int64D, UInt64D) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let numel_ok = match checked_numel([]) { Ok(v) => v == 1, Err(_) => false } &&
+        match checked_numel([3, 0, 5]) { Ok(v) => v == 0, Err(_) => false } &&
+        match checked_numel([-1, 4]) { Ok(_) => false, Err(_) => true }
+
+    // 2^24 cancellation test: [2^24, 1, -2^24] · [1, 1, 1]
+    // StrictFloat32 => 0.0, WideFloat64 => 1.0!
+    let va List[Float32] = [16777216.0 as Float32, 1.0 as Float32, -16777216.0 as Float32]
+    let vb List[Float32] = [1.0 as Float32, 1.0 as Float32, 1.0 as Float32]
+    let m32 = match matmul_f32_contract(va, vb, 1, 3, 1, StrictFloat32) {
+        Ok(v) => v[0] as Float
+        Err(_) => -99.0
+    }
+    let m64 = match matmul_f32_contract(va, vb, 1, 3, 1, WideFloat64) {
+        Ok(v) => v[0] as Float
+        Err(_) => -99.0
+    }
+    let empty_mean_err = match reduce_mean_f64([]) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let s1_ok = promo_ok && promo_reject_ok && numel_ok &&
+        approx_eq_tol(m32, 0.0, 0.000001, 0.0) &&
+        approx_eq_tol(m64, 1.0, 0.000001, 0.0) &&
+        reduce_sum_f64_kahan([]) == 0.0 && empty_mean_err
+
+    // =========================================================================
+    // Stage 2: ExecutionPlan/StageReceipt, LU & Cholesky Solve, FFT/DFT
+    // =========================================================================
+    let caps List[DeviceCap] = [
+        DeviceCap { name = "metal0", supports_f64 = false, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 1048576, is_gpu = true },
+        DeviceCap { name = "cpu0", supports_f64 = true, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 16777216, is_gpu = false },
+    ]
+    let graph List[OpRequirement] = [
+        OpRequirement { node_id = 0, op_name = "proj_f32", required_dtype = Float32D, required_accum = StrictFloat32, workspace_bytes = 1024, tensor_bytes = 4096 },
+        OpRequirement { node_id = 1, op_name = "totals_f64", required_dtype = Float32D, required_accum = WideFloat64, workspace_bytes = 2048, tensor_bytes = 8192 },
+    ]
+    let allow_pol = PlacementPolicy { keep_on_device = false, forbid_host_copy = false, pinned_device = "" }
+    let forbid_pol = PlacementPolicy { keep_on_device = false, forbid_host_copy = true, pinned_device = "" }
+    let plan_ok = match plan_graph(graph, caps, "metal0", allow_pol) {
+        Ok(p) => len(p.stages) == 2 && p.stages[0].backend_name == "metal0" && p.stages[1].backend_name == "cpu0" && p.total_copied_bytes == 8192
+        Err(_) => false
+    }
+    let forbid_ok = match plan_graph(graph, caps, "metal0", forbid_pol) {
+        Ok(_) => false
+        Err(_) => true
+    }
+
+    // LU solve: [2,1,-1; -3,-1,2; -2,1,2] x = [8,-11,-3] => x = [2, 3, -1]
+    let lu_a List[Float] = [2.0, 1.0, -1.0, -3.0, -1.0, 2.0, -2.0, 1.0, 2.0]
+    let lu_b List[Float] = [8.0, -11.0, -3.0]
+    let lu_ok = match lu_solve(lu_a, lu_b, 3) {
+        Ok(r) => approx_eq_tol(r.x[0], 2.0, 0.0000000001, 0.0000000001) &&
+            approx_eq_tol(r.x[1], 3.0, 0.0000000001, 0.0000000001) &&
+            approx_eq_tol(r.x[2], -1.0, 0.0000000001, 0.0000000001) &&
+            r.scaled_residual < 0.000000000001
+        Err(_) => false
+    }
+    let lu_sing_ok = match lu_solve([1.0, 2.0, 2.0, 4.0], [1.0, 2.0], 2) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    // Cholesky solve on SPD matrix
+    let spd_a List[Float] = [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0]
+    let spd_b List[Float] = [20.0, 62.0, -59.0]
+    let chol_ok = match cholesky_solve(spd_a, spd_b, 3) {
+        Ok(r) => r.scaled_residual < 0.000000000001
+        Err(_) => false
+    }
+    let chol_neg_ok = match cholesky_solve([1.0, 2.0, 2.0, 1.0], [1.0, 1.0], 2) {
+        Ok(_) => false
+        Err(_) => true
+    }
+
+    // FFT radix-2 vs direct DFT reference + IFFT roundtrip + Parseval + odd-length DFT
+    let sig List[Complex] = [
+        c_new(1.0, 0.0), c_new(2.0, -1.0), c_new(-0.5, 0.5), c_new(0.25, 1.0),
+        c_new(-1.5, 0.0), c_new(0.75, -0.25), c_new(0.0, 2.0), c_new(1.25, -0.5),
+    ]
+    let dft8 = dft_reference(sig, false)
+    let fft8 = match fft_radix2(sig, false) {
+        Ok(v) => v
+        Err(_) => []
+    }
+    let ifft8 = match fft_radix2(fft8, true) {
+        Ok(v) => v
+        Err(_) => []
+    }
+    var fft_match = len(fft8) == 8 && len(ifft8) == 8
+    var fi = 0
+    while fi < 8 && fft_match {
+        if !approx_eq_tol(fft8[fi].re, dft8[fi].re, 0.0000000001, 0.0000000001) ||
+            !approx_eq_tol(fft8[fi].im, dft8[fi].im, 0.0000000001, 0.0000000001) ||
+            !approx_eq_tol(ifft8[fi].re, sig[fi].re, 0.0000000001, 0.0000000001) ||
+            !approx_eq_tol(ifft8[fi].im, sig[fi].im, 0.0000000001, 0.0000000001)
+        {
+            fft_match = false
+        }
+        fi += 1
+    }
+    let parseval_ok = approx_eq_tol(fft_energy(sig), fft_energy(fft8) / 8.0, 0.0000000001, 0.0000000001)
+    let odd_sig List[Complex] = [c_new(1.0, 0.0), c_new(-2.0, 1.0), c_new(0.5, -0.5), c_new(3.0, 0.0), c_new(-1.0, 2.0)]
+    let odd_rt = dft_reference(dft_reference(odd_sig, false), true)
+    let odd_ok = approx_eq_tol(odd_rt[2].re, 0.5, 0.0000000001, 0.0000000001) &&
+        approx_eq_tol(odd_rt[2].im, -0.5, 0.0000000001, 0.0000000001)
+    let fft_nonpow2_err = match fft_radix2(odd_sig, false) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let s2_ok = plan_ok && forbid_ok && lu_ok && lu_sing_ok && chol_ok && chol_neg_ok &&
+        fft_match && parseval_ok && odd_ok && fft_nonpow2_err
+
+    // =========================================================================
+    // Stage 3: Custom RMSNorm VJP Finite-Diff Check (odd K=5), Mixed-Precision
+    //          Overflow-Skip + Recomputation + Checkpoint, DLPack, SafeTensors, ONNX
+    // =========================================================================
+    let rx List[Float] = [0.002, -0.003, 0.005, -0.001, 0.004, -0.004, 0.002, -0.001, 0.003, -0.002]
+    let rw List[Float] = [1.1, 0.9, 1.3, 0.8, 1.2]
+    let rdy List[Float] = [0.5, -0.3, 0.7, -0.2, 0.4, -0.6, 0.1, 0.8, -0.5, 0.2]
+    let reps PosFloat = 0.00001
+    let rg = match rmsnorm_vjp(rx, rw, rdy, 2, 5, reps) {
+        Ok(g) => g
+        Err(_) => RmsNormGrad { dx = [], dw = [] }
+    }
+    var vjp_fd_ok = len(rg.dx) == 10 && len(rg.dw) == 5
+    let fd_h = 0.000001
+    var xi = 0
+    while xi < 10 && vjp_fd_ok {
+        var xp = rx
+        var xm = rx
+        xp[xi] = rx[xi] + fd_h
+        xm[xi] = rx[xi] - fd_h
+        let num_dx = (rmsnorm_scalar_loss(xp, rw, rdy, 2, 5, reps) - rmsnorm_scalar_loss(xm, rw, rdy, 2, 5, reps)) / (2.0 * fd_h)
+        if !approx_eq_tol(rg.dx[xi], num_dx, 0.00001, 0.0001) {
+            vjp_fd_ok = false
+        }
+        xi += 1
+    }
+    var wi = 0
+    while wi < 5 && vjp_fd_ok {
+        var wp = rw
+        var wm = rw
+        wp[wi] = rw[wi] + fd_h
+        wm[wi] = rw[wi] - fd_h
+        let num_dw = (rmsnorm_scalar_loss(rx, wp, rdy, 2, 5, reps) - rmsnorm_scalar_loss(rx, wm, rdy, 2, 5, reps)) / (2.0 * fd_h)
+        if !approx_eq_tol(rg.dw[wi], num_dw, 0.00001, 0.0001) {
+            vjp_fd_ok = false
+        }
+        wi += 1
+    }
+    let bad_ops List[OpRegistration] = [OpRegistration { name = "custom_no_grad", version = 1, has_vjp = false, supports_f32 = true, supports_f64 = false }]
+    let vjp_reg_ok = match validate_training_ops([rmsnorm_op_spec()]) { Ok(c) => c == 1, Err(_) => false } &&
+        match validate_training_ops(bad_ops) { Ok(_) => false, Err(_) => true }
+
+    // Mixed-precision step + overflow skip + checkpoint save/restore
+    let tgt List[Float] = [0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5]
+    var w_train = rw
+    var adam_st = adamw_state_new(5)
+    var scale = 1024.0
+    var consumed NonNegative = 0
+    var committed NonNegative = 0
+    let rkey = rng_key_new(2026)
+    let st1 = match rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, false) {
+        Ok(rec) => !rec.skipped_overflow && rec.consumed_batches == 1 && rec.committed_steps == 1
+        Err(_) => false
+    }
+    let w_before_ovf = w_train[0]
+    let st2 = match rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, true) {
+        Ok(rec) => rec.skipped_overflow && rec.consumed_batches == 2 && rec.committed_steps == 1 &&
+            approx_eq_tol(rec.scale, 512.0, 0.001, 0.0) && approx_eq_tol(w_train[0], w_before_ovf, 0.0000000001, 0.0)
+        Err(_) => false
+    }
+    let ckpt = checkpoint_save(committed, consumed, scale, 2026, w_train, adam_st)
+    let ckpt_ok = match checkpoint_validate_restore(ckpt, 5) {
+        Ok(c) => c.committed_steps == 1 && c.consumed_batches == 2
+        Err(_) => false
+    }
+
+    // DLPack + SafeTensors + ONNX interop validation
+    let valid_dl = DLViewDesc {
+        dtype = Float16D, device_type = 1, shape = [2, 4], strides = [4, 1],
+        byte_offset = 0, buffer_bytes = 16, writable = true,
+        producer_stream_id = 0, consumer_stream_id = 0, stream_synced = true, active_consumers = 2,
+    }
+    let bcast_dl = DLViewDesc {
+        dtype = Float16D, device_type = 1, shape = [2, 4], strides = [0, 1],
+        byte_offset = 0, buffer_bytes = 16, writable = true,
+        producer_stream_id = 0, consumer_stream_id = 0, stream_synced = true, active_consumers = 1,
+    }
+    let unsync_dl = DLViewDesc {
+        dtype = Float16D, device_type = 1, shape = [2, 4], strides = [4, 1],
+        byte_offset = 0, buffer_bytes = 16, writable = false,
+        producer_stream_id = 1, consumer_stream_id = 2, stream_synced = false, active_consumers = 1,
+    }
+    let (c_rem1, free1) = dlpack_release_consumer(2)
+    let (c_rem2, free2) = dlpack_release_consumer(1)
+    let dl_ok = match dlpack_validate_zero_copy(valid_dl, true, false) { Ok(b) => b == 16, Err(_) => false } &&
+        match dlpack_validate_zero_copy(bcast_dl, true, false) { Ok(_) => false, Err(_) => true } &&
+        match dlpack_validate_zero_copy(unsync_dl, false, false) { Ok(_) => false, Err(_) => true } &&
+        c_rem1 == 1 && !free1 && c_rem2 == 0 && free2
+
+    let st_raw = safetensors_encode_f16(["w"], [[2]], [[1.5 as Float16, -2.5 as Float16]])
+    let st_ok = match safetensors_parse(st_raw) {
+        Ok(sf) => len(sf.entries) == 1 && sf.entries[0].dtype == "F16" && len(sf.entries[0].shape) == 1 && sf.entries[0].shape[0] == 2 &&
+            match safetensors_get_f16(sf, "w") {
+                Ok(xs) => len(xs) == 2 && approx_eq_tol(xs[0] as Float, 1.5, 0.001, 0.0) && approx_eq_tol(xs[1] as Float, -2.5, 0.001, 0.0)
+                Err(_) => false
+            }
+        Err(_) => false
+    }
+    let onnx_good List[OnnxNodeDesc] = [
+        OnnxNodeDesc { node_id = 0, op_type = "MatMul", opset = 19, is_quantized = false, has_scale = false, has_zero_point = false },
+        OnnxNodeDesc { node_id = 1, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = true },
+    ]
+    let onnx_bad List[OnnxNodeDesc] = [
+        OnnxNodeDesc { node_id = 0, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = false },
+    ]
+    let onnx_ok = match onnx_validate_graph(onnx_good, 13, 21) { Ok(c) => c == 2, Err(_) => false } &&
+        match onnx_validate_graph(onnx_bad, 13, 21) { Ok(_) => false, Err(_) => true }
+    let s3_ok = vjp_fd_ok && vjp_reg_ok && st1 && st2 && ckpt_ok && dl_ok && st_ok && onnx_ok
+
+    // =========================================================================
+    // Stage 4: Two-Rank Weighted AllReduce + Overflow Consensus + Failure Recovery
+    // =========================================================================
+    // Rank 0 processed 3 samples (avg grad [2.0, 4.0]), Rank 1 processed 1 sample (avg grad [6.0, 0.0])
+    // Weighted global grad MUST equal [(3*2 + 1*6)/4, (3*4 + 1*0)/4] = [3.0, 3.0]!
+    let dp_ok_ranks List[RankGrad] = [
+        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = false },
+    ]
+    let dp_ovf_ranks List[RankGrad] = [
+        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = true, device_lost = false },
+    ]
+    let dp_fail_ranks List[RankGrad] = [
+        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = true },
+    ]
+    let dp_sync_ok = match dp_allreduce_weighted(dp_ok_ranks) {
+        Synced(g, total) => total == 4 && approx_eq_tol(g[0], 3.0, 0.0000000001, 0.0) && approx_eq_tol(g[1], 3.0, 0.0000000001, 0.0)
+        _ => false
+    }
+    let dp_ovf_ok = match dp_allreduce_weighted(dp_ovf_ranks) {
+        AllRanksSkipOverflow => true
+        _ => false
+    }
+    let dp_fail_ok = match dp_allreduce_weighted(dp_fail_ranks) {
+        GroupAbortRecover(r, _) => r == 1
+        _ => false
+    }
+    let s4_ok = dp_sync_ok && dp_ovf_ok && dp_fail_ok
+
+    var score = 0
+    if s1_ok { score += 1000 }
+    if s2_ok { score += 200 }
+    if s3_ok { score += 30 }
+    if s4_ok { score += 4 }
+    score
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_phase3_{}.tn", pid));
+    fs::write(&entry, src).expect("write phase3 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load phase3 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "phase3 verify failed: {:?}", rep.diagnostics);
+
+    // Expected: 1000 (Stage 1) + 200 (Stage 2) + 30 (Stage 3) + 4 (Stage 4) = 1234
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for phase3: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1234);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_phase3_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT phase3");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success(), "AOT phase3 exited non-zero");
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1234",
+        "LLVM AOT phase3 output mismatch: {aot_out}"
+    );
+}
