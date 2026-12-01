@@ -186,7 +186,7 @@ pub extern "C" fn tenon_rotr64(x: i64, n: i64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_overflow_trap(line: i64) {
-    crate::perceus::tenon_rt_assert_fail(line);
+    crate::perceus::tenon_rt_overflow_trap(line);
 }
 
 #[unsafe(no_mangle)]

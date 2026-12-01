@@ -4,6 +4,10 @@ pub(crate) const TENON_AOT_RUNTIME_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(TENON_LLI_MODE)
+#  include <execinfo.h>
+#  define TENON_HAVE_EXECINFO 1
+#endif
 #ifdef TENON_THREAD_SAFE
 #  if defined(_WIN32)
 #    ifndef TENON_WIN_PTHREAD_COMPAT
@@ -116,13 +120,94 @@ static int64_t g_cow = 0;
 static int64_t g_polls = 0;
 static int64_t g_suspends = 0;
 
+typedef struct {
+    const char* fn_name;
+    const char* file;
+    int64_t line;
+} TenonTraceFrame;
+
+#ifdef TENON_LLI_MODE
+static TenonTraceFrame g_tn_trace_stack[256];
+static int g_tn_trace_depth = 0;
+#elif defined(_MSC_VER)
+static __declspec(thread) TenonTraceFrame g_tn_trace_stack[256];
+static __declspec(thread) int g_tn_trace_depth = 0;
+#else
+static _Thread_local TenonTraceFrame g_tn_trace_stack[256];
+static _Thread_local int g_tn_trace_depth = 0;
+#endif
+
+void tenon_trace_push(int64_t fn_name_ptr, int64_t file_ptr, int64_t line) {
+    if (g_tn_trace_depth >= 0 && g_tn_trace_depth < 256) {
+        g_tn_trace_stack[g_tn_trace_depth].fn_name = (const char*)(uintptr_t)fn_name_ptr;
+        g_tn_trace_stack[g_tn_trace_depth].file = (const char*)(uintptr_t)file_ptr;
+        g_tn_trace_stack[g_tn_trace_depth].line = line;
+    }
+    g_tn_trace_depth++;
+}
+
+void tenon_trace_pop(void) {
+    if (g_tn_trace_depth > 0) g_tn_trace_depth--;
+}
+
+static void tenon_print_backtrace(void) {
+    int n = g_tn_trace_depth < 256 ? g_tn_trace_depth : 256;
+    if (n > 0) {
+        fprintf(stderr, "stack backtrace:\n");
+        for (int idx = 0, i = n - 1; i >= 0; i--, idx++) {
+            const char* fn = g_tn_trace_stack[i].fn_name ? g_tn_trace_stack[i].fn_name : "<unknown>";
+            const char* fi = g_tn_trace_stack[i].file ? g_tn_trace_stack[i].file : "<unknown>";
+            fprintf(stderr, "  %2d: %s (%s:%lld)\n", idx, fn, fi, (long long)g_tn_trace_stack[i].line);
+        }
+        return;
+    }
+#ifdef TENON_HAVE_EXECINFO
+    void* addrs[64];
+    int frames = backtrace(addrs, 64);
+    if (frames > 0) {
+        char** syms = backtrace_symbols(addrs, frames);
+        if (syms) {
+            fprintf(stderr, "stack backtrace:\n");
+            for (int i = 0; i < frames; i++) {
+                fprintf(stderr, "  %2d: %s\n", i, syms[i]);
+            }
+            free(syms);
+        }
+    }
+#endif
+}
+
+int64_t tenon_rt_panic(int64_t msg_obj, int64_t file_ptr, int64_t line) {
+    const char* file = file_ptr ? (const char*)(uintptr_t)file_ptr : "<unknown>";
+    if (msg_obj != 0) {
+        TenonObj* s = (TenonObj*)(uintptr_t)msg_obj;
+        fprintf(stderr, "TENON PANIC: %.*s at %s:%lld\n", (int)s->len, (const char*)s->fields, file, (long long)line);
+    } else {
+        fprintf(stderr, "TENON PANIC at %s:%lld\n", file, (long long)line);
+    }
+    tenon_print_backtrace();
+    fflush(stderr);
+    exit(101);
+    return 0;
+}
+
 void tenon_rt_assert_fail(int64_t line) {
-    fprintf(stderr, "TENON ASSERTION FAILED at line %lld\n", (long long)line);
+    const char* file = (g_tn_trace_depth > 0 && g_tn_trace_depth <= 256 && g_tn_trace_stack[g_tn_trace_depth - 1].file)
+        ? g_tn_trace_stack[g_tn_trace_depth - 1].file
+        : "<unknown>";
+    fprintf(stderr, "TENON ASSERTION FAILED at %s:%lld\n", file, (long long)line);
+    tenon_print_backtrace();
+    fflush(stderr);
     exit(1);
 }
 
 void tenon_rt_overflow_trap(int64_t line) {
-    fprintf(stderr, "TENON INTEGER OVERFLOW TRAP at line %lld\n", (long long)line);
+    const char* file = (g_tn_trace_depth > 0 && g_tn_trace_depth <= 256 && g_tn_trace_stack[g_tn_trace_depth - 1].file)
+        ? g_tn_trace_stack[g_tn_trace_depth - 1].file
+        : "<unknown>";
+    fprintf(stderr, "TENON INTEGER OVERFLOW TRAP at %s:%lld\n", file, (long long)line);
+    tenon_print_backtrace();
+    fflush(stderr);
     exit(1);
 }
 

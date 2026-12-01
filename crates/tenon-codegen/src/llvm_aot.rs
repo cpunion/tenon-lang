@@ -1532,6 +1532,12 @@ pub fn emit_llvm_ir_with_build_options(
             &mut dbg_locs,
             &mut next_md_id,
         );
+        cg.source_files = &program.source_files;
+        let is_bare_target = opts
+            .resolved_target
+            .as_ref()
+            .is_some_and(|t| t.freestanding || t.is_wasm());
+        cg.enable_trace = !is_bare_target && (opts.opt_level != "O3" || debug_info);
         let is_user_pub_method = f.is_pub
             && f.name.starts_with("__m__")
             && (f.span.file_id == 0
@@ -1752,6 +1758,9 @@ pub fn emit_llvm_ir_with_build_options(
     }
     ir.push_str("declare void @tenon_rt_assert_fail(i64) cold\n");
     ir.push_str("declare void @tenon_rt_overflow_trap(i64) cold\n");
+    ir.push_str("declare i64 @tenon_rt_panic(i64, i64, i64) cold\n");
+    ir.push_str("declare void @tenon_trace_push(i64, i64, i64)\n");
+    ir.push_str("declare void @tenon_trace_pop()\n");
     ir.push_str("declare i64 @tenon_rt_print_int(i64)\n");
     ir.push_str("declare i64 @tenon_rc_alloc(i64, i64)\n");
     ir.push_str("declare void @tenon_rc_set_rc_mask(i64, i64)\n");
@@ -1992,6 +2001,9 @@ struct LlvmFnGen<'a> {
     opt_unboxed_ret: bool,
     self_var: Option<String>,
     cur_fn_preemptible: bool,
+    source_files: &'a [String],
+    enable_trace: bool,
+    trace_active: bool,
     terminated: bool,
 }
 
@@ -2088,8 +2100,29 @@ impl<'a> LlvmFnGen<'a> {
             opt_unboxed_ret: false,
             self_var: None,
             cur_fn_preemptible: false,
+            source_files: &[],
+            enable_trace: false,
+            trace_active: false,
             terminated: false,
         }
+    }
+
+    fn emit_cstr_ptr_i64(&mut self, s: &str) -> String {
+        let g = self.intern_string_global(s);
+        let p = self.fresh_tmp();
+        let i = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = getelementptr inbounds i8, ptr @{}, i64 40\n  {} = ptrtoint ptr {} to i64\n",
+            p, g, i, p
+        ));
+        i
+    }
+
+    fn source_file_for_span(&self, span: Span) -> String {
+        self.source_files
+            .get(span.file_id as usize)
+            .cloned()
+            .unwrap_or_else(|| "<input>".to_string())
     }
 
     fn save_lexical(&self) -> LlvmSavedLexical {
@@ -5123,12 +5156,28 @@ impl<'a> LlvmFnGen<'a> {
         } else {
             self.active_arena_mark = None;
         }
+        let skip_trace_attr = f.attrs.iter().any(|a| {
+            matches!(a.name.as_str(), "no_heap_alloc" | "fip" | "inline")
+        });
+        self.trace_active = self.enable_trace && !f.name.starts_with("__") && !skip_trace_attr;
+        if self.trace_active {
+            let fn_p = self.emit_cstr_ptr_i64(&f.name);
+            let file_s = self.source_file_for_span(f.span);
+            let file_p = self.emit_cstr_ptr_i64(&file_s);
+            self.code.push_str(&format!(
+                "  call void @tenon_trace_push(i64 {}, i64 {}, i64 {})\n",
+                fn_p, file_p, f.span.line
+            ));
+        }
 
         let ret_val = self.lower_block(&f.body, self.fn_returns_rc, f.ret_ty.as_ref())?;
         if !self.terminated {
             if let Some(am) = &self.active_arena_mark {
                 self.code
                     .push_str(&format!("  call void @tenon_arena_exit(i64 {})\n", am));
+            }
+            if self.trace_active {
+                self.code.push_str("  call void @tenon_trace_pop()\n");
             }
             let dbg = self.dbg_suffix(f.body.span);
             self.code.push_str(&format!("  ret i64 {}{}\n", ret_val, dbg));
@@ -7110,6 +7159,9 @@ impl<'a> LlvmFnGen<'a> {
                     if let Some(am) = &self.active_arena_mark {
                         self.code
                             .push_str(&format!("  call void @tenon_arena_exit(i64 {})\n", am));
+                    }
+                    if self.trace_active {
+                        self.code.push_str("  call void @tenon_trace_pop()\n");
                     }
                     self.code.push_str(&format!("  ret i64 {}\n", v));
                     self.terminated = true;
@@ -10526,6 +10578,22 @@ impl<'a> LlvmFnGen<'a> {
                             "  {} = call i64 @__tn_list_pop_shrink(i64 {})\n",
                             res, xs
                         ));
+                        return Ok(res);
+                    }
+                    if fname == "panic" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let msg = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let file_s = self.source_file_for_span(expr.span);
+                        let file_p = self.emit_cstr_ptr_i64(&file_s);
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_rt_panic(i64 {}, i64 {}, i64 {})\n",
+                            res, msg, file_p, expr.span.line
+                        ));
+                        self.flush_temps(&temps);
                         return Ok(res);
                     }
                     if fname == "yield_val" && args.len() == 1 {

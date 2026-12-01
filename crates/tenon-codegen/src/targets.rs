@@ -393,6 +393,9 @@ static void tn_fs_copy(void* dst, const void* src, size_t n) {
 }
 
 void tenon_rt_assert_fail(int64_t line) { (void)line; for (;;) {} }
+void tenon_trace_push(int64_t f, int64_t fi, int64_t l) { (void)f; (void)fi; (void)l; }
+void tenon_trace_pop(void) {}
+int64_t tenon_rt_panic(int64_t m, int64_t fi, int64_t l) { (void)m; (void)fi; (void)l; for (;;) {} }
 void tenon_rt_overflow_trap(int64_t line) { (void)line; for (;;) {} }
 int64_t tenon_tg_host_unsupported(int64_t op_name) { (void)op_name; for (;;) {} }
 int64_t tenon_rt_print_int(int64_t v) { return v; }

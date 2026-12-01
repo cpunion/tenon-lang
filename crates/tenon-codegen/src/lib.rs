@@ -737,6 +737,9 @@ struct FnMeta {
 #[derive(Clone, Copy)]
 struct RtFuncs {
     assert_fail: FuncId,
+    rt_panic: FuncId,
+    trace_push: FuncId,
+    trace_pop: FuncId,
     has_host_error: FuncId,
     rc_alloc: FuncId,
     rc_set_rc_mask: FuncId,
@@ -875,7 +878,8 @@ impl JitProgram {
     pub fn compile(program: &Program) -> Result<Self, String> {
         let prepared = prepare_program_for_codegen(program)?;
         let program = &prepared.program;
-        let check_host_errors = program_calls_builtin(program, "tg_host_unsupported");
+        let check_host_errors = program_calls_builtin(program, "tg_host_unsupported")
+            || program_calls_builtin(program, "panic");
         let dyn_interfaces = &prepared.dyn_interfaces;
         let vtable_ifaces: BTreeMap<String, String> = prepared
             .vtables
@@ -909,6 +913,10 @@ impl JitProgram {
             jit_builder.memory_provider(Box::new(arena));
         }
         jit_builder.symbol("tenon_rt_assert_fail", tenon_rt_assert_fail as *const u8);
+        jit_builder.symbol("tenon_rt_panic", perceus::tenon_rt_panic as *const u8);
+        jit_builder.symbol("tenon_rt_overflow_trap", perceus::tenon_rt_overflow_trap as *const u8);
+        jit_builder.symbol("tenon_trace_push", perceus::tenon_trace_push as *const u8);
+        jit_builder.symbol("tenon_trace_pop", perceus::tenon_trace_pop as *const u8);
         jit_builder.symbol("tenon_rt_has_host_error", perceus::tenon_rt_has_host_error as *const u8);
         jit_builder.symbol("tenon_rt_print_int", tenon_rt_print_int as *const u8);
         jit_builder.symbol("tenon_rc_alloc", tenon_rc_alloc as *const u8);
@@ -1525,6 +1533,8 @@ impl JitProgram {
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
                     interned_strings: &mut interned_strings,
+                    source_files: &program.source_files,
+                    trace_active: !f.name.starts_with("__"),
                     vars,
                     var_types,
                     inout_vars,
@@ -1539,8 +1549,14 @@ impl JitProgram {
                     check_host_errors,
                     terminated: false,
                 };
+                if lower.trace_active {
+                    lower.emit_trace_push(&f.name, f.span);
+                }
                 let ret_val = lower.lower_block(&f.body, fn_returns_rc, f.ret_ty.as_ref())?;
                 if !lower.terminated {
+                    if lower.trace_active {
+                        lower.call_rt_0_void(lower.rt.trace_pop);
+                    }
                     lower.builder.ins().return_(&[ret_val]);
                 }
                 builder.finalize();
@@ -1607,6 +1623,8 @@ impl JitProgram {
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
                     interned_strings: &mut interned_strings,
+                    source_files: &program.source_files,
+                    trace_active: false,
                     vars,
                     var_types,
                     inout_vars: BTreeSet::new(),
@@ -1784,6 +1802,8 @@ impl JitProgram {
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
                     interned_strings: &mut interned_strings,
+                    source_files: &program.source_files,
+                    trace_active: false,
                     vars: BTreeMap::new(),
                     var_types: BTreeMap::new(),
                     inout_vars: BTreeSet::new(),
@@ -2012,6 +2032,9 @@ fn declare_sig(
 fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
     Ok(RtFuncs {
         assert_fail: declare_sig(module, "tenon_rt_assert_fail", 1, false)?,
+        rt_panic: declare_sig(module, "tenon_rt_panic", 3, true)?,
+        trace_push: declare_sig(module, "tenon_trace_push", 3, false)?,
+        trace_pop: declare_sig(module, "tenon_trace_pop", 0, false)?,
         has_host_error: declare_sig(module, "tenon_rt_has_host_error", 0, true)?,
         rc_alloc: declare_sig(module, "tenon_rc_alloc", 2, true)?,
         rc_set_rc_mask: declare_sig(module, "tenon_rc_set_rc_mask", 2, false)?,
@@ -2226,6 +2249,8 @@ struct FnLower<'a, 'b> {
     extern_fns: &'a BTreeMap<String, ExternFnDecl>,
     extern_func_ids: &'a BTreeMap<String, FuncId>,
     interned_strings: &'a mut Vec<Box<[u8]>>,
+    source_files: &'a [String],
+    trace_active: bool,
     vars: BTreeMap<String, Variable>,
     var_types: BTreeMap<String, TypeExpr>,
     inout_vars: BTreeSet<String>,
@@ -2268,6 +2293,46 @@ impl<'a, 'b> FnLower<'a, 'b> {
         let callee = self.module.declare_func_in_func(id, self.builder.func);
         let call = self.builder.ins().call(callee, &[]);
         self.builder.inst_results(call)[0]
+    }
+
+    fn call_rt_0_void(&mut self, id: FuncId) {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(callee, &[]);
+    }
+
+    fn call_rt_3(&mut self, id: FuncId, a: Value, b: Value, c: Value) -> Value {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        let call = self.builder.ins().call(callee, &[a, b, c]);
+        self.builder.inst_results(call)[0]
+    }
+
+    fn call_rt_3_vals_void(&mut self, id: FuncId, a: Value, b: Value, c: Value) {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(callee, &[a, b, c]);
+    }
+
+    fn intern_cstr_ptr(&mut self, s: &str) -> Value {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let boxed = bytes.into_boxed_slice();
+        let ptr = boxed.as_ptr() as usize as i64;
+        self.interned_strings.push(boxed);
+        self.builder.ins().iconst(types::I64, ptr)
+    }
+
+    fn source_file_for_span(&self, span: Span) -> &str {
+        self.source_files
+            .get(span.file_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("<input>")
+    }
+
+    fn emit_trace_push(&mut self, fn_name: &str, span: Span) {
+        let fn_ptr = self.intern_cstr_ptr(fn_name);
+        let file = self.source_file_for_span(span).to_string();
+        let file_ptr = self.intern_cstr_ptr(&file);
+        let line_v = self.builder.ins().iconst(types::I64, span.line as i64);
+        self.call_rt_3_vals_void(self.rt.trace_push, fn_ptr, file_ptr, line_v);
     }
 
     fn call_rt_1(&mut self, id: FuncId, a: Value) -> Value {
@@ -2352,6 +2417,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
         }
         self.emit_cleanup_temp_scopes_from(0);
         self.emit_cleanup_scopes_from(0, None);
+        if self.trace_active {
+            self.call_rt_0_void(self.rt.trace_pop);
+        }
         let ret_zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.ins().return_(&[ret_zero]);
         self.builder.switch_to_block(ok_blk);
@@ -4132,6 +4200,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     self.emit_cleanup_temp_scopes_from(0);
                     self.emit_cleanup_scopes_from(0, move_skip_var);
+                    if self.trace_active {
+                        self.call_rt_0_void(self.rt.trace_pop);
+                    }
                     self.builder.ins().return_(&[v]);
                     self.terminated = true;
                     last = v;
@@ -6315,6 +6386,20 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             return Ok(xs);
                         }
                         return Ok(self.call_rt_1(self.rt.list_pop_shrink, xs));
+                    }
+                    if fname == "panic" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let msg = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(msg);
+                        }
+                        let file_s = self.source_file_for_span(expr.span).to_string();
+                        let fptr = self.intern_cstr_ptr(&file_s);
+                        let line_v = self.builder.ins().iconst(types::I64, expr.span.line as i64);
+                        let ret = self.call_rt_3(self.rt.rt_panic, msg, fptr, line_v);
+                        self.flush_temps(&temps);
+                        self.emit_check_host_error_abort(ret, false);
+                        return Ok(ret);
                     }
                     if fname == "yield_val" && args.len() == 1 {
                         let mut temps = Vec::new();

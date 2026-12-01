@@ -7310,3 +7310,66 @@ pub fn main() Int {{
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn step3_runtime_panic_and_assert_stack_backtrace() {
+    let src = r#"
+pub fn leaf(tag Text) Int {
+    let msg = "boom:" ++ tag
+    panic(msg)
+    0
+}
+
+pub fn middle(n Int) Int {
+    let tmp List[Int] = [1, 2, n]
+    leaf(if len(tmp) == 3 { "depth3" } else { "other" })
+}
+
+pub fn main() Int {
+    middle(42)
+}
+"#;
+    let prog = tenon_syntax::parse(src).expect("parse step3 panic");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step3 verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT unwinds cleanly with full stack backtrace & ZERO leaked Perceus objects!
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step3");
+        let err = jit.call_0("main").expect_err("panic must return Err in JIT");
+        assert!(
+            err.contains("TENON PANIC: boom:depth3")
+                && err.contains("stack backtrace:")
+                && err.contains("leaf")
+                && err.contains("middle")
+                && err.contains("main"),
+            "JIT panic backtrace missing expected frames: {err}"
+        );
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT panic leaked Perceus objects: {:?}", stats);
+    }
+
+    // 2. LLVM AOT -O2 prints full Tenon stack backtrace to stderr and exits 101!
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_step3_panic_{}", pid));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT step3 panic");
+    let _ = fs::remove_file(&bin);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(101), "expected exit 101, stderr={stderr}");
+    assert!(
+        stderr.contains("TENON PANIC: boom:depth3")
+            && stderr.contains("stack backtrace:")
+            && stderr.contains("leaf")
+            && stderr.contains("middle")
+            && stderr.contains("main"),
+        "AOT panic backtrace missing expected frames: {stderr}"
+    );
+}

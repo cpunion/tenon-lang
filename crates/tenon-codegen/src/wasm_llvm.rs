@@ -88,6 +88,9 @@ static int64_t g_cow = 0;
 static TenonObj* g_fl[TENON_FL_MAX + 1] = {0};
 
 void tenon_rt_assert_fail(int64_t line) { (void)line; __builtin_trap(); }
+void tenon_trace_push(int64_t f, int64_t fi, int64_t l) { (void)f; (void)fi; (void)l; }
+void tenon_trace_pop(void) {}
+int64_t tenon_rt_panic(int64_t m, int64_t fi, int64_t l) { (void)m; (void)fi; (void)l; __builtin_trap(); }
 void tenon_rt_overflow_trap(int64_t line) { (void)line; __builtin_trap(); }
 int64_t tenon_rt_print_int(int64_t v) { return v; }
 

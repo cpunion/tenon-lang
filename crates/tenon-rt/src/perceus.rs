@@ -72,9 +72,36 @@ impl JitExecState {
 
 pub type JitExecToken = Arc<JitExecState>;
 
+#[derive(Clone, Copy)]
+struct TraceFrame {
+    fn_name: *const std::ffi::c_char,
+    file: *const std::ffi::c_char,
+    line: i64,
+}
+
+struct TraceStack {
+    frames: [TraceFrame; 256],
+    depth: usize,
+}
+
+impl TraceStack {
+    const fn new() -> Self {
+        Self {
+            frames: [TraceFrame {
+                fn_name: std::ptr::null(),
+                file: std::ptr::null(),
+                line: 0,
+            }; 256],
+            depth: 0,
+        }
+    }
+}
+
 thread_local! {
     static LAST_RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_BACKTRACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_JIT_EXEC: RefCell<Option<JitExecToken>> = const { RefCell::new(None) };
+    static TRACE_STACK: RefCell<TraceStack> = const { RefCell::new(TraceStack::new()) };
 }
 
 pub struct ActiveJitExecGuard {
@@ -87,6 +114,135 @@ impl Drop for ActiveJitExecGuard {
         ACTIVE_JIT_EXEC.with(|slot| {
             *slot.borrow_mut() = prev;
         });
+        reset_trace_stack();
+    }
+}
+
+pub fn reset_trace_stack() {
+    TRACE_STACK.with(|st| {
+        st.borrow_mut().depth = 0;
+    });
+}
+
+pub fn clear_backtrace() {
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = None;
+    });
+}
+
+pub fn last_backtrace() -> Option<String> {
+    LAST_BACKTRACE.with(|b| b.borrow().clone())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_trace_push(fn_name_ptr: i64, file_ptr: i64, line: i64) {
+    TRACE_STACK.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.depth < 256 {
+            let idx = s.depth;
+            s.frames[idx] = TraceFrame {
+                fn_name: fn_name_ptr as usize as *const std::ffi::c_char,
+                file: file_ptr as usize as *const std::ffi::c_char,
+                line,
+            };
+        }
+        s.depth += 1;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_trace_pop() {
+    TRACE_STACK.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.depth > 0 {
+            s.depth -= 1;
+        }
+    });
+}
+
+fn cstr_ptr_to_str<'a>(p: *const std::ffi::c_char) -> &'a str {
+    if p.is_null() {
+        "<unknown>"
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_str()
+            .unwrap_or("<invalid-utf8>")
+    }
+}
+
+pub fn format_trace_stack() -> String {
+    TRACE_STACK.with(|st| {
+        let s = st.borrow();
+        let n = s.depth.min(256);
+        let mut out = String::new();
+        if n > 0 {
+            out.push_str("stack backtrace:\n");
+            for (idx, frame_idx) in (0..n).rev().enumerate() {
+                let fr = s.frames[frame_idx];
+                let fname = cstr_ptr_to_str(fr.fn_name);
+                let ffile = cstr_ptr_to_str(fr.file);
+                out.push_str(&format!("  {:2}: {} ({}:{})\n", idx, fname, ffile, fr.line));
+            }
+        }
+        out
+    })
+}
+
+fn record_host_error(msg: String, exit_code: i32) {
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = Some(msg.clone());
+    });
+    if ABORT_ON_HOST_ERROR.load(Ordering::SeqCst) {
+        eprintln!("{}", msg);
+        std::process::exit(exit_code);
+    }
+    let recorded_in_exec = ACTIVE_JIT_EXEC.with(|slot| {
+        if let Some(st) = slot.borrow().as_ref() {
+            st.set_error(msg.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if !recorded_in_exec {
+        LAST_RUNTIME_ERROR.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(msg);
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_rt_panic(msg_obj: i64, file_ptr: i64, line: i64) -> i64 {
+    let msg = read_text(msg_obj);
+    let file = cstr_ptr_to_str(file_ptr as usize as *const std::ffi::c_char);
+    let bt = format_trace_stack();
+    let full = if bt.is_empty() {
+        format!("TENON PANIC: {} at {}:{}", msg, file, line)
+    } else {
+        format!("TENON PANIC: {} at {}:{}\n{}", msg, file, line, bt)
+    };
+    record_host_error(full, 101);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_rt_overflow_trap(line: i64) {
+    LAST_ASSERT_FAILED.store(line, Ordering::SeqCst);
+    let bt = format_trace_stack();
+    let full = if bt.is_empty() {
+        format!("TENON INTEGER OVERFLOW TRAP at line {}", line)
+    } else {
+        format!("TENON INTEGER OVERFLOW TRAP at line {}\n{}", line, bt)
+    };
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = Some(full.clone());
+    });
+    if ABORT_ON_HOST_ERROR.load(Ordering::SeqCst) {
+        eprintln!("{}", full);
+        std::process::exit(1);
     }
 }
 
@@ -210,6 +366,15 @@ pub extern "C" fn tenon_tg_host_unsupported(op_name: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_rt_assert_fail(line: i64) {
     LAST_ASSERT_FAILED.store(line, Ordering::SeqCst);
+    let bt = format_trace_stack();
+    let full = if bt.is_empty() {
+        format!("TENON ASSERTION FAILED at line {}", line)
+    } else {
+        format!("TENON ASSERTION FAILED at line {}\n{}", line, bt)
+    };
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = Some(full);
+    });
 }
 
 #[unsafe(no_mangle)]
