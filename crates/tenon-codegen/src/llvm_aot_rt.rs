@@ -1282,6 +1282,36 @@ int64_t tenon_async_poll_frame(int64_t frame) {
     return poll_fn(frame);
 }
 
+int64_t tenon_cell_new(int64_t init_val, int64_t elem_is_rc) {
+    int64_t obj = tenon_rc_alloc(24, 1);
+    TenonObj* hdr = (TenonObj*)(uintptr_t)obj;
+    if (elem_is_rc != 0) {
+        hdr->rc_mask = 1ULL;
+        if (init_val != 0) tenon_rc_inc(init_val);
+    }
+    hdr->fields[0] = init_val;
+    return obj;
+}
+
+int64_t tenon_cell_get(int64_t cell) {
+    if (cell == 0) return 0;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)cell;
+    int64_t v = hdr->fields[0];
+    if ((hdr->rc_mask & 1ULL) && v != 0) tenon_rc_inc(v);
+    return v;
+}
+
+int64_t tenon_cell_set(int64_t cell, int64_t val) {
+    if (cell == 0) return 0;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)cell;
+    int is_rc = (hdr->rc_mask & 1ULL) != 0;
+    int64_t old = hdr->fields[0];
+    if (is_rc && val != 0) tenon_rc_inc(val);
+    hdr->fields[0] = val;
+    if (is_rc && old != 0) tenon_rc_dec(old);
+    return 0;
+}
+
 int64_t tenon_async_block_on(int64_t frame) {
     for (;;) {
         if (tenon_async_poll_frame(frame) != 0) {

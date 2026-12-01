@@ -20,6 +20,33 @@ pub interface Zero {
     pure fn zero() Self
 }
 
+/// Arithmetic & indexing operator overloading interfaces.
+pub interface Add {
+    pure fn add(self, other Self) Self
+}
+
+pub interface Sub {
+    pure fn sub(self, other Self) Self
+}
+
+pub interface Mul {
+    pure fn mul(self, other Self) Self
+}
+
+pub interface Div {
+    pure fn div(self, other Self) Self
+}
+
+pub interface Neg {
+    pure fn neg(self) Self
+}
+
+pub interface Index {
+    type Key
+    type Output
+    pure fn index(self, key Self.Key) Self.Output
+}
+
 /// Partial ordering interface: returns `Some(-1 / 0 / 1)` when comparable, `None` for NaN/incomparable values.
 pub interface PartialOrd {
     pure fn partial_cmp(self, other Self) Option[Int]

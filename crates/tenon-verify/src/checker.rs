@@ -769,6 +769,8 @@ struct CheckerCtx {
     cur_shadowed_consts: BTreeSet<String>,
     cur_used_idents: BTreeSet<String>,
     cur_call_ret_syms: BTreeMap<(usize, usize), String>,
+    cur_outer_mutable_vars: BTreeSet<String>,
+    cur_closure_mutated_vars: BTreeSet<String>,
     cur_file_id: u32,
     file_packages: Vec<u32>,
     test_file_ids: BTreeSet<u32>,
@@ -1282,6 +1284,8 @@ impl CheckerCtx {
             cur_shadowed_consts: BTreeSet::new(),
             cur_used_idents: BTreeSet::new(),
             cur_call_ret_syms: BTreeMap::new(),
+            cur_outer_mutable_vars: BTreeSet::new(),
+            cur_closure_mutated_vars: BTreeSet::new(),
             cur_file_id: 0,
             file_packages: program.file_packages.clone(),
             test_file_ids: program.test_file_ids.iter().copied().collect(),
@@ -1749,6 +1753,70 @@ impl CheckerCtx {
             }
             _ => None,
         }
+    }
+
+    fn resolve_iterator_elem_ty(&self, iter_ty: &TypeExpr) -> Option<TypeExpr> {
+        let base = self.resolve_base_type(iter_ty);
+        match &base {
+            TypeExpr::Array { .. } => return None,
+            TypeExpr::Named { name, .. }
+                if matches!(name.as_str(), "Range" | "List" | "Map" | "Any") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let sig = self.resolve_method_sig(iter_ty, "next")?;
+        if sig.params.len() != 1 {
+            return None;
+        }
+        let mut ret = sig.ret_ty?;
+        if let Some(item_ty) = self.resolve_assoc_for_type(iter_ty, "Item", 0) {
+            let mut sub = BTreeMap::new();
+            sub.insert("Self.Item".into(), item_ty);
+            ret = subst_type_expr(&ret, &sub);
+        }
+        match self.resolve_base_type(&ret) {
+            TypeExpr::Named { name, args, .. } if name == "Option" && args.len() == 1 => {
+                Some(args[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_op_method(&self, recv_ty: &TypeExpr, method: &str) -> Option<FnDecl> {
+        let base = self.resolve_base_type(recv_ty);
+        match &base {
+            TypeExpr::Array { .. } | TypeExpr::Tuple(_, _) | TypeExpr::Fn { .. } => return None,
+            TypeExpr::Named { name, .. } => {
+                if self.scalar_kind_of_ty(&base).is_some()
+                    || self.bitfields.contains_key(name)
+                    || matches!(
+                        name.as_str(),
+                        "Bool" | "Text" | "Bytes" | "List" | "Any" | "Ptr" | "MutPtr" | "CStr"
+                    )
+                {
+                    return None;
+                }
+            }
+            TypeExpr::Dyn { .. } => {}
+        }
+        let mut sig = self.resolve_method_sig(recv_ty, method)?;
+        let mut sub = BTreeMap::new();
+        for assoc in ["Key", "Output", "Item"] {
+            if let Some(aty) = self.resolve_assoc_for_type(recv_ty, assoc, 0) {
+                sub.insert(format!("Self.{assoc}"), aty);
+            }
+        }
+        if !sub.is_empty() {
+            for p in &mut sig.params {
+                p.ty = subst_type_expr(&p.ty, &sub);
+            }
+            if let Some(rt) = &sig.ret_ty {
+                sig.ret_ty = Some(subst_type_expr(rt, &sub));
+            }
+        }
+        Some(sig)
     }
 
     fn resolve_assoc_for_type(
@@ -2976,6 +3044,11 @@ impl CheckerCtx {
             ExprKind::Unary { op, expr: inner } => match op {
                 UnOp::Neg | UnOp::BitNot => {
                     let it = self.infer_expr_type_expected(inner, expected, var_types);
+                    if matches!(op, UnOp::Neg) {
+                        if let Some(m) = self.resolve_op_method(&it, "neg") {
+                            return m.ret_ty.unwrap_or(it);
+                        }
+                    }
                     if self.scalar_kind_of_ty(&it).is_some() {
                         it
                     } else if matches!(op, UnOp::Neg) && self.is_float_ty(&it) {
@@ -2999,6 +3072,18 @@ impl CheckerCtx {
                 | BinOp::Shl
                 | BinOp::Shr => {
                     let lt = self.infer_expr_type_expected(left, expected, var_types);
+                    let op_method = match op {
+                        BinOp::Add => Some("add"),
+                        BinOp::Sub => Some("sub"),
+                        BinOp::Mul => Some("mul"),
+                        BinOp::Div => Some("div"),
+                        _ => None,
+                    };
+                    if let Some(mname) = op_method {
+                        if let Some(m) = self.resolve_op_method(&lt, mname) {
+                            return m.ret_ty.unwrap_or(lt);
+                        }
+                    }
                     let rt = self.infer_expr_type_expected(right, Some(&lt), var_types);
                     if matches!(left.kind, ExprKind::Int(_) | ExprKind::Float(_))
                         && self.scalar_kind_of_ty(&rt).is_some()
@@ -3056,13 +3141,17 @@ impl CheckerCtx {
                 named_ty("Any")
             }
             ExprKind::Index { target, .. } => {
-                let t = self.resolve_base_type(&self.infer_expr_type(target, var_types));
+                let raw_t = self.infer_expr_type(target, var_types);
+                let t = self.resolve_base_type(&raw_t);
                 match t {
                     TypeExpr::Array { elem, .. } => *elem,
                     TypeExpr::Named { name, args, .. } if name == "List" && !args.is_empty() => {
                         args[0].clone()
                     }
-                    _ => named_ty("Any"),
+                    _ => self
+                        .resolve_op_method(&raw_t, "index")
+                        .and_then(|m| m.ret_ty)
+                        .unwrap_or_else(|| named_ty("Any")),
                 }
             }
             ExprKind::Call { callee, args } => match &callee.kind {
@@ -4044,6 +4133,8 @@ impl CheckerCtx {
         let prev_shadowed_consts = std::mem::take(&mut self.cur_shadowed_consts);
         let prev_used_idents = std::mem::take(&mut self.cur_used_idents);
         let prev_call_ret_syms = std::mem::take(&mut self.cur_call_ret_syms);
+        let prev_outer_mutable_vars = std::mem::take(&mut self.cur_outer_mutable_vars);
+        let prev_closure_mutated_vars = std::mem::take(&mut self.cur_closure_mutated_vars);
         let prev_file_id = self.cur_file_id;
         self.in_unsafe = f.is_unsafe;
         self.in_ghost = f.is_ghost;
@@ -4216,6 +4307,7 @@ impl CheckerCtx {
             }
         }
         let param_names: BTreeSet<String> = f_canon.params.iter().map(|p| p.name.clone()).collect();
+        collect_lambda_mutated_vars_block(&f_canon.body, &mut self.cur_closure_mutated_vars);
 
         // 1. Register parameters, mutability, dyn object-safety, refinements, `old(...)` snapshots & record invariants
         for p in &f_canon.params {
@@ -4748,6 +4840,8 @@ impl CheckerCtx {
         self.cur_shadowed_consts = prev_shadowed_consts;
         self.cur_used_idents = prev_used_idents;
         self.cur_call_ret_syms = prev_call_ret_syms;
+        self.cur_outer_mutable_vars = prev_outer_mutable_vars;
+        self.cur_closure_mutated_vars = prev_closure_mutated_vars;
         self.cur_file_id = prev_file_id;
     }
 
@@ -5354,7 +5448,14 @@ impl CheckerCtx {
         active_mutate: &mut Option<String>,
         saw_return: &mut bool,
     ) -> Option<Expr> {
+        let saved_outer_mut = self.cur_outer_mutable_vars.clone();
+        self.cur_outer_mutable_vars = mutable_vars.clone();
         for stmt in &blk.stmts {
+            self.cur_outer_mutable_vars = mutable_vars.clone();
+            if !self.cur_closure_mutated_vars.is_empty() {
+                let cmv = self.cur_closure_mutated_vars.clone();
+                self.widen_mutated_targets(&cmv, env, smt_int_vars, smt_premises, var_types);
+            }
             match stmt {
                 Stmt::Let {
                     name,
@@ -7074,7 +7175,27 @@ impl CheckerCtx {
                         {
                             mut_scan_types.insert(v.clone(), args[0].clone());
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(elem_ty) = self.resolve_iterator_elem_ty(&iter_ty) {
+                                match binding {
+                                    ForBinding::Ident(v) if v != "_" => {
+                                        mut_scan_types.insert(v.clone(), elem_ty);
+                                    }
+                                    ForBinding::Tuple(names) => {
+                                        if let TypeExpr::Tuple(elems, _) = self.resolve_base_type(&elem_ty) {
+                                            for (i, n) in names.iter().enumerate() {
+                                                if n != "_" {
+                                                    if let Some(et) = elems.get(i) {
+                                                        mut_scan_types.insert(n.clone(), et.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                     let mut mutated = BTreeSet::new();
                     self.collect_mutated_targets_in_block(body, &mut_scan_types, &mut mutated);
@@ -7341,16 +7462,88 @@ impl CheckerCtx {
                             }
                         },
                         other => {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0205".into(),
-                                message: format!(
-                                    "cannot iterate over `{}` in `for` loop (expected Range, List, or Map)",
-                                    other.display_name()
-                                ),
-                                span: *span,
-                                notes: vec![],
-                                counterexample: BTreeMap::new(),
-                            });
+                            if let Some(elem_ty) = self.resolve_iterator_elem_ty(other) {
+                                match binding {
+                                    ForBinding::Ident(v) => {
+                                        if v != "_" {
+                                            body_types.insert(v.clone(), elem_ty.clone());
+                                            body_mut.remove(v);
+                                            self.assume_type_facts(
+                                                v,
+                                                &elem_ty,
+                                                &mut body_env,
+                                                &mut body_vars,
+                                                &mut body_premises,
+                                            );
+                                        }
+                                    }
+                                    ForBinding::Tuple(names) => {
+                                        let eb = self.resolve_base_type(&elem_ty);
+                                        match eb {
+                                            TypeExpr::Tuple(elems, _) => {
+                                                if elems.len() != names.len() {
+                                                    self.diagnostics.push(Diagnostic {
+                                                        code: "E0205".into(),
+                                                        message: format!(
+                                                            "for-loop tuple pattern expects {} element(s), found {}",
+                                                            elems.len(),
+                                                            names.len()
+                                                        ),
+                                                        span: *span,
+                                                        notes: vec![],
+                                                        counterexample: BTreeMap::new(),
+                                                    });
+                                                }
+                                                for (i, n) in names.iter().enumerate() {
+                                                    if n != "_" {
+                                                        let ety = elems.get(i).cloned().unwrap_or_else(|| named_ty("Any"));
+                                                        body_types.insert(n.clone(), ety.clone());
+                                                        body_mut.remove(n);
+                                                        self.assume_type_facts(
+                                                            n,
+                                                            &ety,
+                                                            &mut body_env,
+                                                            &mut body_vars,
+                                                            &mut body_premises,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            TypeExpr::Named { ref name, .. } if name == "Any" => {
+                                                for n in names {
+                                                    if n != "_" {
+                                                        body_types.insert(n.clone(), named_ty("Any"));
+                                                        body_mut.remove(n);
+                                                    }
+                                                }
+                                            }
+                                            other_el => {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0205".into(),
+                                                    message: format!(
+                                                        "cannot destructure iterator item `{}` as tuple in `for` loop",
+                                                        other_el.display_name()
+                                                    ),
+                                                    span: *span,
+                                                    notes: vec![],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0205".into(),
+                                    message: format!(
+                                        "cannot iterate over `{}` in `for` loop (expected Range, List, Map, or Iterator)",
+                                        other.display_name()
+                                    ),
+                                    span: *span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
                         }
                     }
                     let _ = self.check_block(
@@ -7408,7 +7601,12 @@ impl CheckerCtx {
                 Stmt::Break { .. } | Stmt::Continue { .. } => {}
             }
         }
-        if let Some(tail) = &blk.tail {
+        let ret_tail = if let Some(tail) = &blk.tail {
+            self.cur_outer_mutable_vars = mutable_vars.clone();
+            if !self.cur_closure_mutated_vars.is_empty() {
+                let cmv = self.cur_closure_mutated_vars.clone();
+                self.widen_mutated_targets(&cmv, env, smt_int_vars, smt_premises, var_types);
+            }
             if let ExprKind::Lambda { params, ret_ty, body } = &tail.kind {
                 let exp = match cur_fn.ret_ty.as_ref().map(|t| self.resolve_base_type(t)) {
                     Some(t @ TypeExpr::Fn { .. }) => Some(t),
@@ -7428,9 +7626,12 @@ impl CheckerCtx {
                     saw_return,
                 );
             }
-            return Some((**tail).clone());
-        }
-        None
+            Some((**tail).clone())
+        } else {
+            None
+        };
+        self.cur_outer_mutable_vars = saved_outer_mut;
+        ret_tail
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7742,7 +7943,35 @@ impl CheckerCtx {
                         saw_return,
                     );
                 }
-                let mut lt = self.resolve_base_type(&self.infer_expr_type(left, var_types));
+                let raw_lt = self.infer_expr_type(left, var_types);
+                let user_op_method = match op {
+                    BinOp::Add => self.resolve_op_method(&raw_lt, "add"),
+                    BinOp::Sub => self.resolve_op_method(&raw_lt, "sub"),
+                    BinOp::Mul => self.resolve_op_method(&raw_lt, "mul"),
+                    BinOp::Div => self.resolve_op_method(&raw_lt, "div"),
+                    _ => None,
+                };
+                if let Some(ref om) = user_op_method {
+                    if let Some(rhs_param) = om.params.get(1) {
+                        let actual_rt = self.infer_expr_type_expected(right, Some(&rhs_param.ty), var_types);
+                        if !self.types_compatible(&rhs_param.ty, &actual_rt) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "operator `{}` on `{}` expects `{}`, found `{}`",
+                                    om.name,
+                                    raw_lt.display_name(),
+                                    rhs_param.ty.display_name(),
+                                    actual_rt.display_name()
+                                ),
+                                span: right.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+                let mut lt = self.resolve_base_type(&raw_lt);
                 let mut rt = self.resolve_base_type(&self.infer_expr_type(right, var_types));
                 if is_untyped_int_expr(left) && self.is_int_ty(&rt) {
                     lt = rt.clone();
@@ -7863,7 +8092,7 @@ impl CheckerCtx {
                     }
                     _ => {}
                 }
-                if matches!(op, BinOp::Div | BinOp::Mod) && !l_float && !r_float {
+                if matches!(op, BinOp::Div | BinOp::Mod) && !l_float && !r_float && user_op_method.is_none() {
                     let denom = env.eval_abs_int(right, None);
                     if !denom.non_zero {
                         let ne_zero = Expr {
@@ -11223,7 +11452,10 @@ impl CheckerCtx {
             body: Block { stmts: vec![], tail: None, span },
             span,
         };
-        let mut lam_mut = BTreeSet::new();
+        let mut lam_mut = self.cur_outer_mutable_vars.clone();
+        for p in params {
+            lam_mut.remove(&p.name);
+        }
         let mut lam_saw_return = false;
         self.check_expr(
             body,
@@ -13149,7 +13381,27 @@ impl CheckerCtx {
                             {
                                 fvt.insert(v.clone(), args[0].clone());
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(elem_ty) = self.resolve_iterator_elem_ty(&iter_ty) {
+                                    match binding {
+                                        ForBinding::Ident(v) if v != "_" => {
+                                            fvt.insert(v.clone(), elem_ty);
+                                        }
+                                        ForBinding::Tuple(names) => {
+                                            if let TypeExpr::Tuple(elems, _) = self.resolve_base_type(&elem_ty) {
+                                                for (i, n) in names.iter().enumerate() {
+                                                    if n != "_" {
+                                                        if let Some(et) = elems.get(i) {
+                                                            fvt.insert(n.clone(), et.clone());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                         }
                         fvt
                     });
@@ -16206,5 +16458,232 @@ fn collect_masked_loop_var_updates(blk: &Block, var_name: &str, found: &mut Opti
     }
     if let Some(t) = &blk.tail {
         visit_expr(t, var_name, found);
+    }
+}
+
+fn assign_target_root_ident(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Field { target, .. }
+        | ExprKind::TupleIndex { target, .. }
+        | ExprKind::Index { target, .. } => assign_target_root_ident(target),
+        _ => None,
+    }
+}
+
+fn collect_assigned_idents_block(blk: &Block, local_bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    let mut bound = local_bound.clone();
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_assigned_idents_expr(value, &bound, out);
+                bound.insert(name.clone());
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                collect_assigned_idents_expr(value, &bound, out);
+                for n in names {
+                    bound.insert(n.clone());
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                if let Some(root) = assign_target_root_ident(target) {
+                    if !bound.contains(&root) {
+                        out.insert(root);
+                    }
+                }
+                collect_assigned_idents_expr(target, &bound, out);
+                collect_assigned_idents_expr(value, &bound, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_assigned_idents_expr(cond, &bound, out);
+                collect_assigned_idents_block(body, &bound, out);
+            }
+            Stmt::For { binding, iter, body, .. } => {
+                collect_assigned_idents_expr(iter, &bound, out);
+                let mut fb = bound.clone();
+                match binding {
+                    ForBinding::Ident(v) => { fb.insert(v.clone()); }
+                    ForBinding::Tuple(vs) => { for v in vs { fb.insert(v.clone()); } }
+                }
+                collect_assigned_idents_block(body, &fb, out);
+            }
+            Stmt::Mutate { target, body, .. } => {
+                if !bound.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_assigned_idents_block(body, &bound, out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_assigned_idents_block(body, &bound, out);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => collect_assigned_idents_expr(e, &bound, out),
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_assigned_idents_expr(t, &bound, out);
+    }
+}
+
+fn collect_assigned_idents_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_assigned_idents_block(b, bound, out);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_assigned_idents_expr(cond, bound, out);
+            collect_assigned_idents_block(then_block, bound, out);
+            if let Some(eb) = else_branch {
+                collect_assigned_idents_expr(eb, bound, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_assigned_idents_expr(scrutinee, bound, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_assigned_idents_expr(g, bound, out);
+                }
+                collect_assigned_idents_expr(&a.body, bound, out);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            let mut lb = bound.clone();
+            for p in params {
+                lb.insert(p.name.clone());
+            }
+            collect_assigned_idents_expr(body, &lb, out);
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
+            collect_assigned_idents_expr(left, bound, out);
+            collect_assigned_idents_expr(right, bound, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::Old(e)
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. } => collect_assigned_idents_expr(e, bound, out),
+        ExprKind::Index { target, index } => {
+            collect_assigned_idents_expr(target, bound, out);
+            collect_assigned_idents_expr(index, bound, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_assigned_idents_expr(callee, bound, out);
+            for a in args {
+                collect_assigned_idents_expr(&a.value, bound, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_assigned_idents_expr(v, bound, out);
+            }
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_assigned_idents_expr(e, bound, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_lambda_mutated_vars_block(blk: &Block, out: &mut BTreeSet<String>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                collect_lambda_mutated_vars_expr(value, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_lambda_mutated_vars_expr(target, out);
+                collect_lambda_mutated_vars_expr(value, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_lambda_mutated_vars_expr(cond, out);
+                collect_lambda_mutated_vars_block(body, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_lambda_mutated_vars_expr(iter, out);
+                collect_lambda_mutated_vars_block(body, out);
+            }
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_lambda_mutated_vars_block(body, out);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => collect_lambda_mutated_vars_expr(e, out),
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_lambda_mutated_vars_expr(t, out);
+    }
+}
+
+fn collect_lambda_mutated_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Lambda { params, body, .. } => {
+            let bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            collect_assigned_idents_expr(body, &bound, out);
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_lambda_mutated_vars_block(b, out);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_lambda_mutated_vars_expr(cond, out);
+            collect_lambda_mutated_vars_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_lambda_mutated_vars_expr(eb, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_lambda_mutated_vars_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_lambda_mutated_vars_expr(g, out);
+                }
+                collect_lambda_mutated_vars_expr(&a.body, out);
+            }
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
+            collect_lambda_mutated_vars_expr(left, out);
+            collect_lambda_mutated_vars_expr(right, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::Old(e)
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. } => collect_lambda_mutated_vars_expr(e, out),
+        ExprKind::Index { target, index } => {
+            collect_lambda_mutated_vars_expr(target, out);
+            collect_lambda_mutated_vars_expr(index, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_lambda_mutated_vars_expr(callee, out);
+            for a in args {
+                collect_lambda_mutated_vars_expr(&a.value, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_lambda_mutated_vars_expr(v, out);
+            }
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_lambda_mutated_vars_expr(e, out);
+            }
+        }
+        _ => {}
     }
 }

@@ -21,6 +21,7 @@ pub const TAG_MUTEX: i64 = 14;
 pub const TAG_CHANNEL: i64 = 15;
 pub const TAG_SIMD: i64 = 16;
 pub const TAG_ARRAY: i64 = 17;
+pub const TAG_CELL: i64 = 24;
 pub const TAG_ENUM_BASE: i64 = 100;
 pub const TAG_RECORD_BASE: i64 = 10_000;
 /// Sentinel `rc_mask` meaning EVERY element in `0..len` is an RC pointer (used for `List[T]` of RC `T`).
@@ -646,6 +647,57 @@ pub extern "C" fn tenon_async_poll_frame(frame: i64) -> i64 {
     }
     let poll_fn: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(poll_ptr as usize) };
     poll_fn(frame)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_cell_new(init_val: i64, elem_is_rc: i64) -> i64 {
+    let obj = tenon_rc_alloc(TAG_CELL, 1) as *mut ObjHeader;
+    if elem_is_rc != 0 {
+        tenon_rc_set_rc_mask(obj as i64, 1);
+        if init_val != 0 {
+            tenon_rc_inc(init_val);
+        }
+    }
+    unsafe {
+        *fields_ptr(obj) = init_val;
+    }
+    obj as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_cell_get(cell: i64) -> i64 {
+    if cell == 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = cell as *mut ObjHeader;
+        let v = *fields_ptr(hdr);
+        if ((*hdr).rc_mask & 1) != 0 && v != 0 {
+            tenon_rc_inc(v);
+        }
+        v
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_cell_set(cell: i64, val: i64) -> i64 {
+    if cell == 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = cell as *mut ObjHeader;
+        let is_rc = ((*hdr).rc_mask & 1) != 0;
+        let fp = fields_ptr(hdr);
+        let old = *fp;
+        if is_rc && val != 0 {
+            tenon_rc_inc(val);
+        }
+        *fp = val;
+        if is_rc && old != 0 {
+            tenon_rc_dec(old);
+        }
+    }
+    0
 }
 
 #[unsafe(no_mangle)]

@@ -4619,11 +4619,11 @@ impl<'a> LlvmFnGen<'a> {
                     if f == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
-                    if f == "mutex_get" && args.len() == 1 {
+                    if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
                         {
-                            if name == "Mutex" && !ma.is_empty() {
+                            if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                 return ma[0].clone();
                             }
                         }
@@ -4834,12 +4834,12 @@ impl<'a> LlvmFnGen<'a> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(f) => {
-                    if f == "mutex_get" {
+                    if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
                                 resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
                             {
-                                if name == "Mutex" && !ma.is_empty() {
+                                if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                     return self.type_is_rc(&ma[0]);
                                 }
                             }

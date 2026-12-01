@@ -523,6 +523,9 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "mutex_unlock", c_symbol: "tenon_mutex_unlock", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "mutex_get", c_symbol: "tenon_mutex_get", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Any" },
     CoreSyscallSpec { tenon_name: "mutex_set", c_symbol: "tenon_mutex_set", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "__cell_new", c_symbol: "tenon_cell_new", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Cell" },
+    CoreSyscallSpec { tenon_name: "__cell_get", c_symbol: "tenon_cell_get", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Any" },
+    CoreSyscallSpec { tenon_name: "__cell_set", c_symbol: "tenon_cell_set", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "chan_new", c_symbol: "tenon_chan_new", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Channel" },
     CoreSyscallSpec { tenon_name: "chan_send", c_symbol: "tenon_chan_send", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "chan_recv", c_symbol: "tenon_chan_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
@@ -635,6 +638,7 @@ pub(crate) fn is_rc_type_expr(
                         | "BytesSlice"
                         | "AtomicInt"
                         | "Mutex"
+                        | "Cell"
                         | "Channel"
                 )
         }
@@ -1018,6 +1022,9 @@ impl JitProgram {
         jit_builder.symbol("tenon_mutex_unlock", systems::tenon_mutex_unlock as *const u8);
         jit_builder.symbol("tenon_mutex_get", systems::tenon_mutex_get as *const u8);
         jit_builder.symbol("tenon_mutex_set", systems::tenon_mutex_set as *const u8);
+        jit_builder.symbol("tenon_cell_new", perceus::tenon_cell_new as *const u8);
+        jit_builder.symbol("tenon_cell_get", perceus::tenon_cell_get as *const u8);
+        jit_builder.symbol("tenon_cell_set", perceus::tenon_cell_set as *const u8);
         jit_builder.symbol("tenon_chan_new", systems::tenon_chan_new as *const u8);
         jit_builder.symbol("tenon_chan_send", systems::tenon_chan_send as *const u8);
         jit_builder.symbol("tenon_chan_recv", systems::tenon_chan_recv as *const u8);
@@ -2979,11 +2986,11 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     if f == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
-                    if f == "mutex_get" && args.len() == 1 {
+                    if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
                         {
-                            if name == "Mutex" && !ma.is_empty() {
+                            if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                 return ma[0].clone();
                             }
                         }
@@ -3190,12 +3197,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(f) => {
-                    if f == "mutex_get" {
+                    if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
                                 resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
                             {
-                                if name == "Mutex" && !ma.is_empty() {
+                                if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                     return self.type_is_rc(&ma[0]);
                                 }
                             }

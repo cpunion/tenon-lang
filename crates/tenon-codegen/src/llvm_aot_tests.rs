@@ -6872,3 +6872,224 @@ pub fn main() Int {
         "LLVM AOT phase3 output mismatch: {aot_out}"
     );
 }
+
+#[test]
+fn step1_for_iterator_op_overload_and_mutable_closures() {
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = r#"
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/core/iter.tn"
+import "std/collections/map.tn"
+import "std/collections/set.tn"
+import "std/collections/deque.tn"
+import "std/collections/ordered_map.tn"
+
+pub record Vec2 {
+    x Int
+    y Int
+}
+
+impl Add for Vec2 {
+    pub pure fn add(self, other Vec2) Vec2 {
+        Vec2 { x = self.x + other.x, y = self.y + other.y }
+    }
+}
+
+impl Sub for Vec2 {
+    pub pure fn sub(self, other Vec2) Vec2 {
+        Vec2 { x = self.x - other.x, y = self.y - other.y }
+    }
+}
+
+impl Mul for Vec2 {
+    pub pure fn mul(self, other Vec2) Vec2 {
+        Vec2 { x = self.x * other.x, y = self.y * other.y }
+    }
+}
+
+impl Div for Vec2 {
+    pub pure fn div(self, other Vec2) Vec2 {
+        let dx = if other.x == 0 { 1 } else { other.x }
+        let dy = if other.y == 0 { 1 } else { other.y }
+        Vec2 { x = self.x / dx, y = self.y / dy }
+    }
+}
+
+impl Neg for Vec2 {
+    pub pure fn neg(self) Vec2 {
+        Vec2 { x = -self.x, y = -self.y }
+    }
+}
+
+pub record Grid {
+    cells List[Int]
+}
+
+impl Index for Grid {
+    type Key = Int
+    type Output = Int
+    pub pure fn index(self, key Int) Int {
+        if key >= 0 && key < len(self.cells) {
+            self.cells[key]
+        } else {
+            -1
+        }
+    }
+}
+
+pub record StepIter {
+    cur Int
+    limit Int
+    step Int
+}
+
+impl Iterator for StepIter {
+    type Item = Int
+    pub pure fn next(inout self) Option[Int] {
+        if self.cur >= self.limit {
+            None
+        } else {
+            let v = self.cur
+            self.cur += self.step
+            Some(v)
+        }
+    }
+}
+
+pub fn main() Int {
+    // 1. `for ... in` over Iterator protocol (List.iter, Map.iter tuple destructure,
+    //    OrderedMap.iter, Set.iter, Deque.iter, and custom StepIter with break/continue)
+    var s1 = 0
+    let nums List[Int] = [10, 20, 30, 40]
+    for x in nums.iter() {
+        if x == 20 { continue }
+        if x == 40 { break }
+        s1 += x
+    }
+    // s1 == 10 + 30 == 40
+    var m Map[Text, Int] = Map.new()
+    m.set("a", 5)
+    m.set("b", 7)
+    var map_sum = 0
+    for (k, v) in m.iter() {
+        if len(k) == 1 {
+            map_sum += v
+        }
+    }
+    // map_sum == 12
+    var om OrderedMap[Int, Int] = OrderedMap.new()
+    om.set(3, 30)
+    om.set(1, 10)
+    om.set(2, 20)
+    var om_weighted = 0
+    var pos = 1
+    for (k, v) in om.iter() {
+        om_weighted += k * pos + v
+        pos += 1
+    }
+    // sorted order: (1,10)*pos1=11, (2,20)*pos2=24, (3,30)*pos3=39 => 74
+    var st Set[Int] = Set.new()
+    st.insert(2)
+    st.insert(4)
+    st.insert(6)
+    var set_sum = 0
+    for v in st.iter() {
+        set_sum += v
+    }
+    var dq Deque[Int] = Deque.new()
+    dq.push_back(3)
+    dq.push_back(5)
+    var dq_sum = 0
+    for v in dq.iter() {
+        dq_sum += v
+    }
+    var custom_sum = 0
+    for v in StepIter { cur = 1, limit = 10, step = 3 } {
+        custom_sum += v
+    }
+    // 1 + 4 + 7 = 12
+    let p1_ok = s1 == 40 && map_sum == 12 && om_weighted == 74 && set_sum == 12 && dq_sum == 8 && custom_sum == 12
+
+    // 2. Operator overloading: +, -, *, /, unary -, and []
+    let a = Vec2 { x = 10, y = 20 }
+    let b = Vec2 { x = 2, y = 5 }
+    let c = (a + b) - Vec2 { x = 4, y = 5 }
+    // c = (8, 20)
+    let d = (c * b) / Vec2 { x = 4, y = 10 }
+    // d = (16/4, 100/10) = (4, 10)
+    let e = -d
+    // e = (-4, -10)
+    let g = Grid { cells = [11, 22, 33] }
+    let g_ok = g[0] == 11 && g[2] == 33 && g[9] == -1
+    let p2_ok = e.x == -4 && e.y == -10 && g_ok
+
+    // 3. Mutable closure capture (primitive `var`, RC `Text`, RC `List` with `inout` method, shared across closures)
+    var count = 0
+    var tag Text = "go"
+    var acc List[Int] = []
+    let inc = |delta Int| {
+        count += delta
+        tag = tag ++ "!"
+        acc.push(count)
+        count
+    }
+    let peek = || {
+        count * 10 + len(tag) + len(acc)
+    }
+    let r1 = inc(3)
+    let r2 = inc(4)
+    count += 1
+    let r3 = peek()
+    // r1 == 3, r2 == 7, count == 8, tag == "go!!" (len 4), acc == [3, 7] (len 2)
+    // r3 == 8*10 + 4 + 2 == 86
+    let p3_ok = r1 == 3 && r2 == 7 && count == 8 && tag == "go!!" && len(acc) == 2 && acc[0] == 3 && acc[1] == 7 && r3 == 86
+
+    var score = 0
+    if p1_ok { score += 100 }
+    if p2_ok { score += 20 }
+    if p3_ok { score += 3 }
+    score
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_step1_gp_{}.tn", pid));
+    fs::write(&entry, src).expect("write step1 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load step1 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step1 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for step1: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 123);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step1 JIT leaked Perceus objects: {:?}", stats);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_step1_gp_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT step1");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success(), "AOT step1 exited non-zero: {}", String::from_utf8_lossy(&run.stderr));
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        aot_out.contains("main() => 123") && aot_out.contains("live_objects=0"),
+        "LLVM AOT step1 output mismatch: {aot_out}"
+    );
+}
