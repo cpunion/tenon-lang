@@ -755,6 +755,7 @@ struct CheckerCtx {
     inherent_methods: BTreeMap<(String, String), FnDecl>,
     interface_impls: BTreeMap<(String, String), ImplDecl>,
     impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>>,
+    type_assoc_types: BTreeMap<(String, String), TypeExpr>,
     pure_fns: BTreeMap<String, FnDecl>,
     smt_pure_fns: BTreeMap<String, FnDecl>,
     no_heap_fns: BTreeSet<String>,
@@ -839,6 +840,23 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
                 if let Some(rep) = subst.get(name) {
                     return rep.clone();
                 }
+                if let Some((head, assoc)) = name.split_once('.') {
+                    if let Some(TypeExpr::Named {
+                        name: hname,
+                        args: hargs,
+                        ..
+                    }) = subst.get(head)
+                    {
+                        if hargs.is_empty() {
+                            return TypeExpr::Named {
+                                name: format!("{hname}.{assoc}"),
+                                version: None,
+                                args: Vec::new(),
+                                span: *span,
+                            };
+                        }
+                    }
+                }
             }
             TypeExpr::Named {
                 name: name.clone(),
@@ -873,9 +891,18 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
     }
 }
 
-fn subst_fn_self(f: &FnDecl, self_ty: &TypeExpr) -> FnDecl {
+fn subst_fn_with_assoc(
+    f: &FnDecl,
+    self_ty: &TypeExpr,
+    assoc_bindings: &[(String, TypeExpr)],
+) -> FnDecl {
     let mut subst = BTreeMap::new();
     subst.insert("Self".into(), self_ty.clone());
+    let tname = type_head_name(self_ty);
+    for (aname, aty) in assoc_bindings {
+        subst.insert(format!("Self.{aname}"), aty.clone());
+        subst.insert(format!("{tname}.{aname}"), aty.clone());
+    }
     let mut out = f.clone();
     for p in &mut out.params {
         p.ty = subst_type_expr(&p.ty, &subst);
@@ -886,7 +913,15 @@ fn subst_fn_self(f: &FnDecl, self_ty: &TypeExpr) -> FnDecl {
     out
 }
 
-fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDecl {
+fn subst_fn_self(f: &FnDecl, self_ty: &TypeExpr) -> FnDecl {
+    subst_fn_with_assoc(f, self_ty, &[])
+}
+
+fn iface_method_to_fn_decl_with_assoc(
+    m: &InterfaceMethodDecl,
+    self_ty: &TypeExpr,
+    assoc_bindings: &[(String, TypeExpr)],
+) -> FnDecl {
     let f = FnDecl {
         attrs: m.attrs.clone(),
         is_pub: true,
@@ -910,7 +945,11 @@ fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDec
         }),
         span: m.span,
     };
-    subst_fn_self(&f, self_ty)
+    subst_fn_with_assoc(&f, self_ty, assoc_bindings)
+}
+
+fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDecl {
+    iface_method_to_fn_decl_with_assoc(m, self_ty, &[])
 }
 
 impl CheckerCtx {
@@ -928,6 +967,7 @@ impl CheckerCtx {
         let mut inherent_methods = BTreeMap::new();
         let mut interface_impls = BTreeMap::new();
         let mut impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>> = BTreeMap::new();
+        let mut type_assoc_types: BTreeMap<(String, String), TypeExpr> = BTreeMap::new();
         let mut pure_fns = BTreeMap::new();
         let mut no_heap_fns = BTreeSet::new();
         let mut fip_fns = BTreeSet::new();
@@ -1004,13 +1044,16 @@ impl CheckerCtx {
         for item in &program.items {
             if let Item::Impl(imp) = item {
                 let tname = type_head_name(&imp.target_ty);
+                for (aname, aty) in &imp.assoc_bindings {
+                    type_assoc_types.insert((tname.clone(), aname.clone()), aty.clone());
+                }
                 if let Some(iface_ty) = &imp.interface {
                     let iname = type_head_name(iface_ty);
                     interface_impls.insert((iname.clone(), tname.clone()), imp.clone());
                     let mut provided = BTreeSet::new();
                     for m in &imp.methods {
                         provided.insert(m.name.clone());
-                        let sub = subst_fn_self(m, &imp.target_ty);
+                        let sub = subst_fn_with_assoc(m, &imp.target_ty, &imp.assoc_bindings);
                         impl_methods
                             .entry((tname.clone(), m.name.clone()))
                             .or_default()
@@ -1020,7 +1063,11 @@ impl CheckerCtx {
                     if let Some(idecl) = interfaces.get(&iname) {
                         for im in &idecl.methods {
                             if !provided.contains(&im.name) && im.default_body.is_some() {
-                                let sub = iface_method_to_fn_decl(im, &imp.target_ty);
+                                let sub = iface_method_to_fn_decl_with_assoc(
+                                    im,
+                                    &imp.target_ty,
+                                    &imp.assoc_bindings,
+                                );
                                 impl_methods
                                     .entry((tname.clone(), im.name.clone()))
                                     .or_default()
@@ -1186,6 +1233,7 @@ impl CheckerCtx {
             inherent_methods,
             interface_impls,
             impl_methods,
+            type_assoc_types,
             pure_fns,
             smt_pure_fns,
             no_heap_fns,
@@ -1297,7 +1345,52 @@ impl CheckerCtx {
                 }
             }
             match item {
-                Item::Record(r) => self.check_gpu_struct_decl(r),
+                Item::Record(r) => {
+                    self.check_gpu_struct_decl(r);
+                    let prev_tp = self.cur_type_params.clone();
+                    let prev_bounds = self.cur_type_param_bounds.clone();
+                    for tp in &r.type_params {
+                        self.cur_type_params.insert(tp.clone());
+                    }
+                    for (k, v) in &r.type_param_bounds {
+                        self.cur_type_param_bounds.insert(k.clone(), v.clone());
+                    }
+                    for f in &r.fields {
+                        self.check_type_bounds(&f.ty, f.span);
+                    }
+                    self.cur_type_params = prev_tp;
+                    self.cur_type_param_bounds = prev_bounds;
+                }
+                Item::Enum(e) => {
+                    let prev_tp = self.cur_type_params.clone();
+                    let prev_bounds = self.cur_type_param_bounds.clone();
+                    for tp in &e.type_params {
+                        self.cur_type_params.insert(tp.clone());
+                    }
+                    for (k, v) in &e.type_param_bounds {
+                        self.cur_type_param_bounds.insert(k.clone(), v.clone());
+                    }
+                    for v in &e.variants {
+                        for f in &v.fields {
+                            self.check_type_bounds(&f.ty, f.span);
+                        }
+                    }
+                    self.cur_type_params = prev_tp;
+                    self.cur_type_param_bounds = prev_bounds;
+                }
+                Item::TypeAlias(ta) => {
+                    let prev_tp = self.cur_type_params.clone();
+                    let prev_bounds = self.cur_type_param_bounds.clone();
+                    for tp in &ta.type_params {
+                        self.cur_type_params.insert(tp.clone());
+                    }
+                    for (k, v) in &ta.type_param_bounds {
+                        self.cur_type_param_bounds.insert(k.clone(), v.clone());
+                    }
+                    self.check_type_bounds(&ta.base, ta.span);
+                    self.cur_type_params = prev_tp;
+                    self.cur_type_param_bounds = prev_bounds;
+                }
                 Item::Bitfield(bf) => self.check_bitfield_decl(bf),
                 Item::Const(c) => self.check_const_decl(c),
                 Item::Fn(f) => self.check_fn(f),
@@ -1755,6 +1848,17 @@ impl CheckerCtx {
         for tp in &m.type_params {
             subst.entry(tp.clone()).or_insert_with(|| named_ty("Any"));
         }
+        // Expand associated type projections `T.Assoc` for every concrete binding `T -> ConcreteTy`.
+        let base_bindings: Vec<(String, TypeExpr)> =
+            subst.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (tp, concrete_ty) in base_bindings {
+            let cname = type_head_name(&self.resolve_base_type(&concrete_ty));
+            for ((tn, assoc), aty) in &self.type_assoc_types {
+                if tn == &cname {
+                    subst.insert(format!("{tp}.{assoc}"), aty.clone());
+                }
+            }
+        }
         let mut out = m.clone();
         for p in &mut out.params {
             p.ty = subst_type_expr(&p.ty, &subst);
@@ -1775,26 +1879,41 @@ impl CheckerCtx {
         self.instantiate_method_from_args(m, false, args, var_types)
     }
 
+    fn is_const_param_kind_name(name: &str) -> bool {
+        ScalarKind::from_name(name).is_some()
+            || matches!(name, "Bool" | "Text" | "DType" | "Shape")
+    }
+
     fn check_type_bounds(&mut self, ty: &TypeExpr, span: Span) {
         match ty {
             TypeExpr::Named { name, args, .. } => {
                 if let Some(rec) = self.records.get(name).cloned() {
                     for (tp, ta) in rec.type_params.iter().zip(args.iter()) {
-                        if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
+                        let ta_name = ta.display_name();
+                        if ta_name != "Any"
+                            && !self.cur_type_params.contains(&ta_name)
+                            && !ta_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                        {
                             if let Some(bounds) = rec.type_param_bounds.get(tp) {
                                 for b in bounds {
+                                    if Self::is_const_param_kind_name(b) {
+                                        continue;
+                                    }
                                     if !self.type_implements(ta, b) {
                                         self.diagnostics.push(Diagnostic {
                                             code: "E0505".into(),
                                             message: format!(
                                                 "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
-                                                ta.display_name(),
+                                                ta_name,
                                                 b,
                                                 tp,
                                                 name
                                             ),
                                             span,
-                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta_name)],
                                             counterexample: BTreeMap::new(),
                                         });
                                     }
@@ -1805,23 +1924,82 @@ impl CheckerCtx {
                 }
                 if let Some(en) = self.enums.get(name).cloned() {
                     for (tp, ta) in en.type_params.iter().zip(args.iter()) {
-                        if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
+                        let ta_name = ta.display_name();
+                        if ta_name != "Any"
+                            && !self.cur_type_params.contains(&ta_name)
+                            && !ta_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                        {
                             if let Some(bounds) = en.type_param_bounds.get(tp) {
                                 for b in bounds {
+                                    if Self::is_const_param_kind_name(b) {
+                                        continue;
+                                    }
                                     if !self.type_implements(ta, b) {
                                         self.diagnostics.push(Diagnostic {
                                             code: "E0505".into(),
                                             message: format!(
                                                 "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
-                                                ta.display_name(),
+                                                ta_name,
                                                 b,
                                                 tp,
                                                 name
                                             ),
                                             span,
-                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta_name)],
                                             counterexample: BTreeMap::new(),
                                         });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(alias) = self.type_aliases.get(name).cloned() {
+                    if !alias.type_params.is_empty() && !alias.type_param_bounds.is_empty() {
+                        let (bindings, _) = resolve_type_args(
+                            &alias.type_params,
+                            &alias.type_param_defaults,
+                            alias.variadic_param.as_deref(),
+                            args,
+                        );
+                        for tp in &alias.type_params {
+                            if let Some(ta) = bindings.get(tp) {
+                                let ta_name = ta.display_name();
+                                if ta_name != "Any"
+                                    && !self.cur_type_params.contains(&ta_name)
+                                    && !ta_name
+                                        .chars()
+                                        .next()
+                                        .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                                {
+                                    if let Some(bounds) = alias.type_param_bounds.get(tp) {
+                                        for b in bounds {
+                                            if Self::is_const_param_kind_name(b) {
+                                                continue;
+                                            }
+                                            if !self.type_implements(ta, b) {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0505".into(),
+                                                    message: format!(
+                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
+                                                        ta_name,
+                                                        b,
+                                                        tp,
+                                                        name
+                                                    ),
+                                                    span,
+                                                    notes: vec![format!(
+                                                        "add `impl {} for {} {{ ... }}`",
+                                                        b,
+                                                        ta_name
+                                                    )],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1918,10 +2096,30 @@ impl CheckerCtx {
                 .iter()
                 .map(|m| (m.name.clone(), m.clone()))
                 .collect();
+            let bound_assocs: BTreeSet<&str> = imp
+                .assoc_bindings
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect();
+            for req_assoc in &idecl.assoc_types {
+                if !bound_assocs.contains(req_assoc.as_str()) {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0501".into(),
+                        message: format!(
+                            "missing associated type `{}` in `impl {} for {}`",
+                            req_assoc, iname, tname
+                        ),
+                        span: imp.span,
+                        notes: vec![format!("add `type {} = ...` in `impl {} for {}`", req_assoc, iname, tname)],
+                        counterexample: BTreeMap::new(),
+                    });
+                }
+            }
 
             // 1. Verify all required interface methods are implemented & conform to signature, effects, and Liskov contracts!
             for im in &idecl.methods {
-                let expected = iface_method_to_fn_decl(im, &imp.target_ty);
+                let expected =
+                    iface_method_to_fn_decl_with_assoc(im, &imp.target_ty, &imp.assoc_bindings);
                 let Some(impl_m) = provided_map.get(&im.name) else {
                     if im.default_body.is_none() {
                         self.diagnostics.push(Diagnostic {
@@ -1937,7 +2135,8 @@ impl CheckerCtx {
                     }
                     continue;
                 };
-                let mut concrete_m = subst_fn_self(impl_m, &imp.target_ty);
+                let mut concrete_m =
+                    subst_fn_with_assoc(impl_m, &imp.target_ty, &imp.assoc_bindings);
 
                 // Signature compatibility: arity, `inout`, parameter types, return type
                 if concrete_m.params.len() != expected.params.len() {
@@ -2097,6 +2296,13 @@ impl CheckerCtx {
 
     fn resolve_base_type(&self, ty: &TypeExpr) -> TypeExpr {
         if let TypeExpr::Named { name, args, version, span } = ty {
+            if args.is_empty() {
+                if let Some((head, assoc)) = name.split_once('.') {
+                    if let Some(resolved) = self.type_assoc_types.get(&(head.to_string(), assoc.to_string())) {
+                        return self.resolve_base_type(resolved);
+                    }
+                }
+            }
             if let Some(alias) = self.type_aliases.get(name) {
                 let instantiated = instantiate_alias_base(alias, args);
                 return self.resolve_base_type(&instantiated);
@@ -3760,6 +3966,7 @@ impl CheckerCtx {
                     body: Box::new(self.alpha_rename_expr(body, &f_map, old_map, used_names)),
                 }
             }
+            ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => expr.kind.clone(),
         };
         Expr {
             kind,
@@ -3791,6 +3998,12 @@ impl CheckerCtx {
         }
         for (k, v) in &f.type_param_bounds {
             self.cur_type_param_bounds.insert(k.clone(), v.clone());
+        }
+        for p in &f.params {
+            self.check_type_bounds(&p.ty, p.span);
+        }
+        if let Some(rt) = &f.ret_ty {
+            self.check_type_bounds(rt, f.span);
         }
 
         // Pre-populate `cur_used_idents` BEFORE creating ANY verifier-synthesized symbols
@@ -7204,9 +7417,11 @@ impl CheckerCtx {
 
         for f in &rec.fields {
             let mut field_preds: Vec<Expr> = Vec::new();
-            if let Some(alias) = self.type_aliases.get(&f.ty.display_name()) {
-                if let Some(ap) = &alias.predicate {
-                    field_preds.push(ap.clone());
+            if let TypeExpr::Named { name: fnm, .. } = &f.ty {
+                if let Some(alias) = self.type_aliases.get(fnm) {
+                    if let Some(ap) = &alias.predicate {
+                        field_preds.push(ap.clone());
+                    }
                 }
             }
             if let Some(pred) = &f.predicate {
@@ -7904,7 +8119,8 @@ impl CheckerCtx {
                         counterexample: BTreeMap::new(),
                     });
                 } else if let TypeExpr::Named { name: dst_name, .. } = ty {
-                    // If target is a refined type alias (e.g. `Range2to6`), `x as Range2to6` MUST be proved statically!
+                    self.check_type_bounds(ty, expr.span);
+                    // If target is a refined type alias (e.g. `Range2to6` or `NonNegative[Int]`), `x as T` MUST be proved statically!
                     if self.type_aliases.get(dst_name).and_then(|a| a.predicate.as_ref()).is_some() {
                         match self.eval_refinement_cast(inner, ty, env, smt_int_vars, smt_premises) {
                             CastVerdict::Infallible => {
@@ -7943,6 +8159,7 @@ impl CheckerCtx {
                 }
             }
             ExprKind::TryCast { expr: inner, ty } => {
+                self.check_type_bounds(ty, expr.span);
                 self.check_expr(
                     inner,
                     cur_fn,
@@ -9350,7 +9567,7 @@ impl CheckerCtx {
                     saw_return,
                 );
                 let st = self.infer_expr_type(scrutinee, var_types);
-                self.check_match_exhaustiveness(&st, arms, expr.span);
+                self.check_match_exhaustiveness(&st, arms, cur_fn, expr.span);
                 // Running fallthrough state across match arms so side effects from a failed
                 // earlier arm guard (`pat1 if { x = 2; false } => ...`) are soundly merged
                 // before checking subsequent arms!
@@ -9489,197 +9706,295 @@ impl CheckerCtx {
         }
     }
 
-    fn patterns_exhaust_type(&self, ty: &TypeExpr, pats: &[&Pattern]) -> bool {
-        if pats.is_empty() {
-            return false;
-        }
-        if pats
-            .iter()
-            .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)))
-        {
-            return true;
-        }
+    fn finite_constructors_for_type(&self, ty: &TypeExpr) -> Option<Vec<(String, Vec<TypeExpr>)>> {
         let base = self.resolve_base_type(ty);
         match &base {
-            TypeExpr::Tuple(elem_tys, _) => {
-                let tuple_rows: Vec<&[Pattern]> = pats
-                    .iter()
-                    .filter_map(|p| match p {
-                        Pattern::Tuple(ps, _) if ps.len() == elem_tys.len() => Some(ps.as_slice()),
-                        _ => None,
-                    })
-                    .collect();
-                if tuple_rows.is_empty() {
-                    return false;
-                }
-                if tuple_rows
-                    .iter()
-                    .any(|row| row.iter().all(pattern_is_irrefutable))
-                {
-                    return true;
-                }
-                for col_idx in 0..elem_tys.len() {
-                    let col: Vec<&Pattern> = tuple_rows
-                        .iter()
-                        .filter(|r| {
-                            r.iter()
-                                .enumerate()
-                                .all(|(j, sp)| j == col_idx || pattern_is_irrefutable(sp))
-                        })
-                        .map(|r| &r[col_idx])
-                        .collect();
-                    if self.patterns_exhaust_type(&elem_tys[col_idx], &col) {
-                        return true;
-                    }
-                }
-                false
-            }
             TypeExpr::Named { name: tname, .. } => {
-                let required: Option<Vec<String>> = if tname == "Option" {
-                    Some(vec!["Some".into(), "None".into()])
+                if tname == "Option" {
+                    Some(vec![
+                        (
+                            "Some".into(),
+                            self.resolve_variant_payload_tys(&base, "Some"),
+                        ),
+                        ("None".into(), vec![]),
+                    ])
                 } else if tname == "Result" {
-                    Some(vec!["Ok".into(), "Err".into()])
+                    Some(vec![
+                        ("Ok".into(), self.resolve_variant_payload_tys(&base, "Ok")),
+                        ("Err".into(), self.resolve_variant_payload_tys(&base, "Err")),
+                    ])
                 } else if tname == "Bool" {
-                    Some(vec!["true".into(), "false".into()])
+                    Some(vec![("true".into(), vec![]), ("false".into(), vec![])])
                 } else if let Some(ed) = self.enums.get(tname) {
-                    Some(ed.variants.iter().map(|v| v.name.clone()).collect())
+                    Some(
+                        ed.variants
+                            .iter()
+                            .map(|v| {
+                                (
+                                    v.name.clone(),
+                                    self.resolve_variant_payload_tys(&base, &v.name),
+                                )
+                            })
+                            .collect(),
+                    )
                 } else {
                     None
-                };
-                let Some(req_variants) = required else {
-                    return false;
-                };
-                req_variants
-                    .iter()
-                    .all(|vname| self.variant_covered_by(&base, tname, vname, pats))
+                }
             }
+            _ => None,
+        }
+    }
+
+    fn type_has_finite_structure(&self, ty: &TypeExpr) -> bool {
+        let base = self.resolve_base_type(ty);
+        match &base {
+            TypeExpr::Tuple(elems, _) => elems.iter().any(|e| self.type_has_finite_structure(e)),
+            _ => self.finite_constructors_for_type(&base).is_some(),
+        }
+    }
+
+    fn pat_is_wildcard_for_exhaustiveness(&self, pat: &Pattern) -> bool {
+        match pat {
+            Pattern::Wildcard(_) => true,
+            Pattern::Ident(s, _) => s != "None" && !self.enum_variants.contains_key(s),
             _ => false,
         }
     }
 
-    fn variant_covered_by(
+    /// Maranget-style recursive pattern-matrix witness finder for tuples, nested tuples,
+    /// enums, Option, Result, Bool, and payload variants. Returns up to `max_witnesses`
+    /// concrete missing pattern vectors (one string per column in `tys`).
+    fn find_missing_pattern_rows(
         &self,
-        scrutinee_base: &TypeExpr,
-        tname: &str,
-        vname: &str,
-        pats: &[&Pattern],
-    ) -> bool {
-        if tname == "Bool" {
-            let target = vname == "true";
-            return pats
-                .iter()
-                .any(|p| matches!(p, Pattern::Bool(b, _) if *b == target));
+        tys: &[TypeExpr],
+        rows: &[Vec<Pattern>],
+        max_witnesses: usize,
+        depth: usize,
+    ) -> Vec<Vec<String>> {
+        if max_witnesses == 0 || depth > 12 {
+            return Vec::new();
         }
-        let mut multi_rows: Vec<&[Pattern]> = Vec::new();
-        for p in pats {
-            match p {
-                Pattern::Variant { name, .. } => {
-                    let short = name.rsplit('.').next().unwrap_or(name);
-                    if short == vname {
-                        return true;
+        if tys.is_empty() {
+            return if rows.is_empty() {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+        }
+        if rows.is_empty() {
+            return vec![vec!["_".into(); tys.len()]];
+        }
+        let head_ty = self.resolve_base_type(&tys[0]);
+        let tail_tys = &tys[1..];
+        let wild = Pattern::Wildcard(Span::default());
+
+        // Case 1: Tuple column — unpack tuple elements into leading columns and re-wrap witnesses.
+        if let TypeExpr::Tuple(elem_tys, _) = &head_ty {
+            let k = elem_tys.len();
+            let mut sub_tys = Vec::with_capacity(k + tail_tys.len());
+            sub_tys.extend(elem_tys.iter().cloned());
+            sub_tys.extend(tail_tys.iter().cloned());
+
+            let mut sub_rows = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut nr = Vec::with_capacity(k + row.len().saturating_sub(1));
+                match &row[0] {
+                    Pattern::Tuple(ps, _) if ps.len() == k => {
+                        nr.extend(ps.iter().cloned());
                     }
-                }
-                Pattern::VariantMulti { name, patterns, .. } => {
-                    let short = name.rsplit('.').next().unwrap_or(name);
-                    if short == vname {
-                        if patterns.iter().all(pattern_is_irrefutable) {
-                            return true;
+                    p if self.pat_is_wildcard_for_exhaustiveness(p) => {
+                        for _ in 0..k {
+                            nr.push(wild.clone());
                         }
-                        multi_rows.push(patterns.as_slice());
+                    }
+                    _ => continue,
+                }
+                nr.extend(row[1..].iter().cloned());
+                sub_rows.push(nr);
+            }
+            let sub_missing =
+                self.find_missing_pattern_rows(&sub_tys, &sub_rows, max_witnesses, depth + 1);
+            return sub_missing
+                .into_iter()
+                .map(|mut w| {
+                    let rest = w.split_off(k);
+                    let tup = format!("({})", w.join(", "));
+                    let mut out = Vec::with_capacity(1 + rest.len());
+                    out.push(tup);
+                    out.extend(rest);
+                    out
+                })
+                .collect();
+        }
+
+        // Case 2: Finite enum / Option / Result / Bool column — specialize per constructor.
+        if let Some(ctors) = self.finite_constructors_for_type(&head_ty) {
+            let is_bool = matches!(&head_ty, TypeExpr::Named { name, .. } if name == "Bool");
+            let mut missing = Vec::new();
+            for (cname, payload_tys) in ctors {
+                if missing.len() >= max_witnesses {
+                    break;
+                }
+                let arity = payload_tys.len();
+                let mut sub_tys = Vec::with_capacity(arity + tail_tys.len());
+                sub_tys.extend(payload_tys.iter().cloned());
+                sub_tys.extend(tail_tys.iter().cloned());
+
+                let mut sub_rows = Vec::new();
+                for row in rows {
+                    let p0 = &row[0];
+                    if self.pat_is_wildcard_for_exhaustiveness(p0) {
+                        let mut nr = vec![wild.clone(); arity];
+                        nr.extend(row[1..].iter().cloned());
+                        sub_rows.push(nr);
+                        continue;
+                    }
+                    if is_bool {
+                        if let Pattern::Bool(b, _) = p0 {
+                            if (*b && cname == "true") || (!*b && cname == "false") {
+                                sub_rows.push(row[1..].to_vec());
+                            }
+                        }
+                        continue;
+                    }
+                    match p0 {
+                        Pattern::Variant { name, binding, .. } => {
+                            let short = name.rsplit('.').next().unwrap_or(name);
+                            if short == cname {
+                                let mut nr = Vec::with_capacity(arity + row.len().saturating_sub(1));
+                                if arity == 1 {
+                                    if let Some(bn) = binding {
+                                        nr.push(Pattern::Ident(bn.clone(), Span::default()));
+                                    } else {
+                                        nr.push(wild.clone());
+                                    }
+                                } else {
+                                    for _ in 0..arity {
+                                        nr.push(wild.clone());
+                                    }
+                                }
+                                nr.extend(row[1..].iter().cloned());
+                                sub_rows.push(nr);
+                            }
+                        }
+                        Pattern::VariantMulti { name, patterns, .. } => {
+                            let short = name.rsplit('.').next().unwrap_or(name);
+                            if short == cname && patterns.len() == arity {
+                                let mut nr = Vec::with_capacity(arity + row.len().saturating_sub(1));
+                                nr.extend(patterns.iter().cloned());
+                                nr.extend(row[1..].iter().cloned());
+                                sub_rows.push(nr);
+                            }
+                        }
+                        Pattern::Ident(s, _) if s == &cname => {
+                            let mut nr = vec![wild.clone(); arity];
+                            nr.extend(row[1..].iter().cloned());
+                            sub_rows.push(nr);
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+
+                let rem = max_witnesses - missing.len();
+                let sub_missing =
+                    self.find_missing_pattern_rows(&sub_tys, &sub_rows, rem, depth + 1);
+                for mut w in sub_missing {
+                    let rest = w.split_off(arity);
+                    let head_str = if arity == 0 {
+                        cname.clone()
+                    } else {
+                        format!("{}({})", cname, w.join(", "))
+                    };
+                    let mut out = Vec::with_capacity(1 + rest.len());
+                    out.push(head_str);
+                    out.extend(rest);
+                    missing.push(out);
+                }
             }
+            return missing;
         }
-        if multi_rows.is_empty() {
-            return false;
-        }
-        let ptys = self.resolve_variant_payload_tys(scrutinee_base, vname);
-        if ptys.is_empty() {
-            return true;
-        }
-        if ptys.len() == 1 {
-            let sub: Vec<&Pattern> = multi_rows.iter().filter_map(|r| r.first()).collect();
-            return self.patterns_exhaust_type(&ptys[0], &sub);
-        }
-        for col_idx in 0..ptys.len() {
-            let col: Vec<&Pattern> = multi_rows
-                .iter()
-                .filter(|r| {
-                    r.len() == ptys.len()
-                        && r.iter()
-                            .enumerate()
-                            .all(|(j, sp)| j == col_idx || pattern_is_irrefutable(sp))
-                })
-                .map(|r| &r[col_idx])
-                .collect();
-            if self.patterns_exhaust_type(&ptys[col_idx], &col) {
-                return true;
-            }
-        }
-        false
+
+        // Case 3: Infinite domain (Int, Text, Float, Record, etc.) — default matrix of wildcard rows.
+        let default_rows: Vec<Vec<Pattern>> = rows
+            .iter()
+            .filter(|r| self.pat_is_wildcard_for_exhaustiveness(&r[0]))
+            .map(|r| r[1..].to_vec())
+            .collect();
+        let sub_missing =
+            self.find_missing_pattern_rows(tail_tys, &default_rows, max_witnesses, depth + 1);
+        sub_missing
+            .into_iter()
+            .map(|rest| {
+                let mut out = Vec::with_capacity(1 + rest.len());
+                out.push("_".into());
+                out.extend(rest);
+                out
+            })
+            .collect()
     }
 
-    fn check_match_exhaustiveness(&mut self, scrutinee_ty: &TypeExpr, arms: &[MatchArm], span: Span) {
+    fn check_match_exhaustiveness(
+        &mut self,
+        scrutinee_ty: &TypeExpr,
+        arms: &[MatchArm],
+        cur_fn: &FnDecl,
+        span: Span,
+    ) {
         let base = self.resolve_base_type(scrutinee_ty);
-        let TypeExpr::Named { name: tname, .. } = &base else {
+        if !self.type_has_finite_structure(&base) {
             return;
-        };
+        }
 
-        let required: Option<Vec<String>> = if tname == "Option" {
-            Some(vec!["Some".into(), "None".into()])
-        } else if tname == "Result" {
-            Some(vec!["Ok".into(), "Err".into()])
-        } else if tname == "Bool" {
-            Some(vec!["true".into(), "false".into()])
-        } else if let Some(ed) = self.enums.get(tname) {
-            Some(ed.variants.iter().map(|v| v.name.clone()).collect())
-        } else {
-            None
-        };
+        let strict_match = cur_fn.attrs.iter().any(|a| a.name == "strict_match");
+        if strict_match {
+            for arm in arms {
+                if arm.guard.is_none()
+                    && arm
+                        .patterns
+                        .iter()
+                        .any(|p| self.pat_is_wildcard_for_exhaustiveness(p))
+                {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0302".into(),
+                        message: format!(
+                            "`@strict_match` forbids catch-all wildcard pattern on `{}`: enumerate all cases explicitly",
+                            base.display_name()
+                        ),
+                        span: arm.span,
+                        notes: vec![
+                            "remove the catch-all `_` arm or remove `@strict_match` if a fallback policy is intended".into(),
+                        ],
+                        counterexample: BTreeMap::new(),
+                    });
+                }
+            }
+        }
 
-        let Some(req_variants) = required else {
-            return;
-        };
-
-        let unguarded: Vec<&Pattern> = arms
+        let unguarded_rows: Vec<Vec<Pattern>> = arms
             .iter()
             .filter(|a| a.guard.is_none())
             .flat_map(|a| a.patterns.iter())
+            .map(|p| vec![p.clone()])
             .collect();
 
-        let has_wildcard = unguarded.iter().any(|p| match p {
-            Pattern::Wildcard(_) | Pattern::Ident(_, _) => true,
-            Pattern::Tuple(ps, _) => ps.iter().all(pattern_is_irrefutable),
-            _ => false,
-        });
-
-        if has_wildcard {
-            self.proofs.push(ProofRecord {
-                obligation: format!("exhaustive match on `{}` (wildcard)", tname),
-                tier: ProofTier::L0Fast,
-                span,
-            });
-            return;
-        }
-
-        let missing: Vec<String> = req_variants
-            .into_iter()
-            .filter(|v| !self.variant_covered_by(&base, tname, v, &unguarded))
-            .collect();
+        let missing = self.find_missing_pattern_rows(&[base.clone()], &unguarded_rows, 16, 0);
         if missing.is_empty() {
             self.proofs.push(ProofRecord {
-                obligation: format!("exhaustive match on `{}`", tname),
+                obligation: format!("exhaustive match on `{}`", base.display_name()),
                 tier: ProofTier::L0Fast,
                 span,
             });
         } else {
+            let formatted: Vec<String> = missing
+                .into_iter()
+                .filter_map(|mut row| row.pop())
+                .collect();
             self.diagnostics.push(Diagnostic {
                 code: "E0301".into(),
                 message: format!(
-                    "non-exhaustive `match` on `{}`: missing variant(s) {}",
-                    tname,
-                    missing.join(", ")
+                    "non-exhaustive `match` on `{}`: missing pattern(s) {}",
+                    base.display_name(),
+                    formatted.join(", ")
                 ),
                 span,
                 notes: vec!["handle all variants explicitly or add a wildcard `_ => ...` arm".into()],
@@ -13289,7 +13604,9 @@ fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str)
         | ExprKind::Comptime(_)
         | ExprKind::ComptimeIf { .. }
         | ExprKind::ComptimeFor { .. }
-        | ExprKind::MacroCall { .. } => false,
+        | ExprKind::MacroCall { .. }
+        | ExprKind::QuoteExpr(_)
+        | ExprKind::QuoteItems(_) => false,
     }
 }
 

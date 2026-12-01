@@ -198,6 +198,7 @@ fn expr_has_unsafe_or_control_exit(expr: &Expr) -> bool {
                 .is_some_and(expr_has_unsafe_or_control_exit)
                 || expr_has_unsafe_or_control_exit(body)
         }
+        ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => true,
     }
 }
 
@@ -320,6 +321,7 @@ fn expr_mentions_ident(expr: &Expr, var: &str) -> bool {
                 .is_some_and(|g| expr_mentions_ident(g, var))
                 || expr_mentions_ident(body, var)
         }
+        ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => false,
     }
 }
 
@@ -409,7 +411,9 @@ fn expr_is_pure_read_only(expr: &Expr) -> bool {
         | ExprKind::Comptime(_)
         | ExprKind::ComptimeIf { .. }
         | ExprKind::ComptimeFor { .. }
-        | ExprKind::MacroCall { .. } => false,
+        | ExprKind::MacroCall { .. }
+        | ExprKind::QuoteExpr(_)
+        | ExprKind::QuoteItems(_) => false,
     }
 }
 

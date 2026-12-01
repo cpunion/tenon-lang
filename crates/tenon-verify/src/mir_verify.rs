@@ -532,7 +532,9 @@ fn collect_direct_calls_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
         | ExprKind::TypeImplements { .. }
-        | ExprKind::UnitValue { .. } => {}
+        | ExprKind::UnitValue { .. }
+        | ExprKind::QuoteExpr(_)
+        | ExprKind::QuoteItems(_) => {}
     }
 }
 
@@ -925,6 +927,7 @@ fn expr_has_loop_spec(expr: &Expr) -> bool {
         ExprKind::Forall { guard, body, .. } => {
             guard.as_deref().is_some_and(expr_has_loop_spec) || expr_has_loop_spec(body)
         }
+        ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => false,
     }
 }
 

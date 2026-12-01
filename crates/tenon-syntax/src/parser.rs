@@ -1024,7 +1024,7 @@ impl Parser {
         let is_distinct = self.eat(&TokenKind::Distinct);
         self.expect(TokenKind::Type)?;
         let (name, _) = self.expect_ident()?;
-        let (type_params, _bounds, type_param_defaults, variadic_param) = self.parse_type_params_full()?;
+        let (type_params, type_param_bounds, type_param_defaults, variadic_param) = self.parse_type_params_full()?;
         self.expect(TokenKind::Eq)?;
         let base = self.parse_type_expr()?;
         let predicate = if self.peek().kind == TokenKind::Where
@@ -1049,6 +1049,7 @@ impl Parser {
             is_distinct,
             name,
             type_params,
+            type_param_bounds,
             type_param_defaults,
             variadic_param,
             base,
@@ -3616,6 +3617,41 @@ impl Parser {
                 })
             }
             TokenKind::Ident(s) => {
+                // Hygienic quote fragments: `quote expr { ... }` and `quote items { ... }` / `quote decl { ... }` (ADR-0004).
+                if s == "quote"
+                    && matches!(
+                        &self.peek_ahead_non_nl(1).kind,
+                        TokenKind::Ident(k) if k == "expr" || k == "items" || k == "decl"
+                    )
+                    && self.peek_ahead_non_nl(2).kind == TokenKind::LBrace
+                {
+                    let start = self.bump().span;
+                    self.skip_newlines();
+                    let (qkind, _) = self.expect_ident()?;
+                    self.skip_newlines();
+                    if qkind == "expr" {
+                        let blk = self.parse_block()?;
+                        let span = start.merge(blk.span);
+                        return Ok(Expr {
+                            kind: ExprKind::QuoteExpr(blk),
+                            span,
+                        });
+                    } else {
+                        self.expect(TokenKind::LBrace)?;
+                        let mut qitems = Vec::new();
+                        loop {
+                            self.skip_newlines();
+                            if self.peek().kind == TokenKind::RBrace {
+                                let end = self.bump().span;
+                                return Ok(Expr {
+                                    kind: ExprKind::QuoteItems(qitems),
+                                    span: start.merge(end),
+                                });
+                            }
+                            qitems.extend(self.parse_items()?);
+                        }
+                    }
+                }
                 // First-class verification quantifiers: `forall i in lo..hi: pred` / `exists i in lo..hi: pred`
                 if (s == "forall" || s == "exists")
                     && matches!(self.peek_ahead_non_nl(1).kind, TokenKind::Ident(_))

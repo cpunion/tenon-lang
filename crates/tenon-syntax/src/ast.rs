@@ -165,6 +165,8 @@ pub struct TypeAliasDecl {
     pub name: String,
     pub type_params: Vec<String>,
     #[serde(default)]
+    pub type_param_bounds: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     pub type_param_defaults: BTreeMap<String, TypeExpr>,
     #[serde(default)]
     pub variadic_param: Option<String>,
@@ -758,6 +760,10 @@ pub enum ExprKind {
         name: String,
         args: Vec<Expr>,
     },
+    /// Hygienic quoted expression fragment: `quote expr { ... }` (ADR-0004).
+    QuoteExpr(Block),
+    /// Hygienic quoted declaration/item fragment: `quote items { ... }` / `quote decl { ... }` (ADR-0004).
+    QuoteItems(Vec<Item>),
     TypeImplements {
         ty: TypeExpr,
         interface: String,

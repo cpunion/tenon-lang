@@ -2,6 +2,9 @@ use crate::ast::*;
 use crate::parser::{parse_expr_str, parse_with_file_id};
 use crate::span::Span;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static HYGIENE_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 const MAX_STEPS: usize = 250_000;
 const MAX_CALL_DEPTH: usize = 128;
@@ -52,6 +55,8 @@ pub struct ComptimeContext {
     pub consts: BTreeMap<String, Expr>,
     /// `(target_type_name, interface_name)` pairs from `impl` & `@derive`
     pub impls: BTreeSet<(String, String)>,
+    /// User-defined `@derive_impl(TraitName)` compile-time generators (ADR-0005).
+    pub derive_impls: BTreeMap<String, FnDecl>,
     pub build_config: BTreeMap<String, String>,
     pub all_fns_ordered: Vec<FnDecl>,
 }
@@ -68,6 +73,7 @@ impl ComptimeContext {
             aliases: BTreeMap::new(),
             consts: BTreeMap::new(),
             impls: BTreeSet::new(),
+            derive_impls: BTreeMap::new(),
             build_config: prog.build_config.clone(),
             all_fns_ordered: Vec::new(),
         };
@@ -87,6 +93,15 @@ impl ComptimeContext {
         for item in items {
             match item {
                 Item::Fn(f) => {
+                    for attr in &f.attrs {
+                        if attr.name == "derive_impl" {
+                            for arg in &attr.args {
+                                if let ExprKind::Ident(dname) = &arg.value.kind {
+                                    self.derive_impls.insert(dname.clone(), f.clone());
+                                }
+                            }
+                        }
+                    }
                     self.fns.insert(f.name.clone(), f.clone());
                     self.all_fns_ordered.push(f.clone());
                 }
@@ -214,6 +229,15 @@ impl ComptimeContext {
                     m.insert("ty".into(), CtVal::Text(f.ty.display_name()));
                     m.insert("index".into(), CtVal::Int(idx as i64));
                     m.insert(
+                        "attrs".into(),
+                        CtVal::List(
+                            f.attrs
+                                .iter()
+                                .map(|a| CtVal::Text(a.name.clone()))
+                                .collect(),
+                        ),
+                    );
+                    m.insert(
                         "has_refinement".into(),
                         CtVal::Bool(
                             f.predicate.is_some()
@@ -235,11 +259,29 @@ impl ComptimeContext {
 
     fn type_info_val(&self, ty: &TypeExpr) -> CtVal {
         let mut m = BTreeMap::new();
-        m.insert("name".into(), CtVal::Text(ty.display_name()));
+        let tname = ty.display_name();
+        m.insert("name".into(), CtVal::Text(tname.clone()));
         m.insert("kind".into(), CtVal::Text(self.type_kind_str(ty)));
         let fields = self.fields_of_type(ty);
         m.insert("field_count".into(), CtVal::Int(fields.len() as i64));
         m.insert("fields".into(), CtVal::List(fields));
+        let type_attrs: Vec<CtVal> = if let Some(rec) = self.records.get(&tname) {
+            rec.attrs.iter().map(|a| CtVal::Text(a.name.clone())).collect()
+        } else if let Some(en) = self.enums.get(&tname) {
+            en.attrs.iter().map(|a| CtVal::Text(a.name.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        m.insert("attrs".into(), CtVal::List(type_attrs));
+        let variants: Vec<CtVal> = if let Some(en) = self.enums.get(&tname) {
+            en.variants
+                .iter()
+                .map(|v| CtVal::Text(v.name.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        m.insert("variants".into(), CtVal::List(variants));
         CtVal::Record {
             name: "TypeInfo".into(),
             fields: m,
@@ -423,6 +465,49 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
         program.items = new_items;
     }
 
+    // Pass 1b: expand user-defined `@derive_impl(TraitName)` generators on records and enums (ADR-0005).
+    {
+        let ctx = ComptimeContext::from_program(program);
+        if !ctx.derive_impls.is_empty() {
+            let mut derived_items = Vec::new();
+            for item in &program.items {
+                let (tname, attrs, span) = match item {
+                    Item::Record(r) => (&r.name, &r.attrs, r.span),
+                    Item::Enum(e) => (&e.name, &e.attrs, e.span),
+                    _ => continue,
+                };
+                for attr in attrs {
+                    if attr.name != "derive" {
+                        continue;
+                    }
+                    for arg in &attr.args {
+                        let ExprKind::Ident(dname) = &arg.value.kind else {
+                            continue;
+                        };
+                        if let Some(gen_fn) = ctx.derive_impls.get(dname) {
+                            let info = ctx.type_info_val(&TypeExpr::Named {
+                                name: tname.clone(),
+                                version: None,
+                                args: Vec::new(),
+                                span,
+                            });
+                            let mut eval = Evaluator::new(&ctx);
+                            let val = eval.call_fn(gen_fn, vec![info]).map_err(|e| {
+                                format!(
+                                    "@derive({}) generator `{}` failed on `{}` at {}: {}",
+                                    dname, gen_fn.name, tname, span, e
+                                )
+                            })?;
+                            let items = splice_items_from_ctval(&val, span.file_id)?;
+                            derived_items.extend(items);
+                        }
+                    }
+                }
+            }
+            program.items.extend(derived_items);
+        }
+    }
+
     // Pass 2: expand expressions/statements/predicates inside all items
     let ctx = ComptimeContext::from_program(program);
     for item in &mut program.items {
@@ -435,7 +520,11 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
     for item in std::mem::take(&mut program.items) {
         match item {
             Item::Macro(_) => program.comptime_items.push(item),
-            Item::Fn(ref f) if f.is_comptime => program.comptime_items.push(item),
+            Item::Fn(ref f)
+                if f.is_comptime || f.attrs.iter().any(|a| a.name == "derive_impl") =>
+            {
+                program.comptime_items.push(item)
+            }
             other => kept.push(other),
         }
     }
@@ -485,6 +574,19 @@ fn splice_items_from_ctval(val: &CtVal, file_id: u32) -> Result<Vec<Item>, Strin
     }
 }
 
+fn unwrap_quote_fragment(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Block(b) = &expr.kind {
+        if b.stmts.is_empty() {
+            if let Some(t) = &b.tail {
+                expr = t;
+                continue;
+            }
+        }
+        break;
+    }
+    expr
+}
+
 fn expand_top_level_macro(
     ctx: &ComptimeContext,
     name: &str,
@@ -512,6 +614,28 @@ fn expand_top_level_macro(
         let mut subst = BTreeMap::new();
         for (p, a) in mdecl.params.iter().zip(args.iter()) {
             subst.insert(p.clone(), a.clone());
+        }
+        match &unwrap_quote_fragment(&mdecl.body).kind {
+            ExprKind::QuoteExpr(_) => {
+                return Err(format!(
+                    "fragment kind mismatch: macro `{}!` returns `quote expr`, which cannot be expanded in declaration/item position (expected `quote items`) at {}",
+                    name, span
+                ));
+            }
+            ExprKind::QuoteItems(qitems) => {
+                let mut out_items = qitems.clone();
+                let hyg_id = HYGIENE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let param_set: BTreeSet<String> = mdecl.params.iter().cloned().collect();
+                for it in &mut out_items {
+                    if let Item::Fn(f) = it {
+                        let mut renames = BTreeMap::new();
+                        hygienize_block(&mut f.body, &param_set, &mut renames, hyg_id);
+                        subst_block_params(&mut f.body, &subst);
+                    }
+                }
+                return Ok(out_items);
+            }
+            _ => {}
         }
         let mut body = mdecl.body.clone();
         subst_expr_params(&mut body, &subst);
@@ -950,7 +1074,7 @@ fn expand_expr_macro(
     var_types: &BTreeMap<String, TypeExpr>,
     span: Span,
 ) -> Result<Expr, String> {
-    // 1. Declarative macro: `macro name(p1, p2) { body }`
+    // 1. Declarative macro: `macro name(p1, p2) { body }` or `macro name(p1) { quote expr { ... } }`
     if let Some(mdecl) = ctx.macros.get(name) {
         if mdecl.params.len() != args.len() {
             return Err(format!(
@@ -961,11 +1085,31 @@ fn expand_expr_macro(
                 span
             ));
         }
+        let frag = unwrap_quote_fragment(&mdecl.body);
+        if matches!(&frag.kind, ExprKind::QuoteItems(_)) {
+            return Err(format!(
+                "fragment kind mismatch: macro `{}!` returns `quote items`, which cannot be expanded in expression position (expected `quote expr`) at {}",
+                name, span
+            ));
+        }
         let mut subst = BTreeMap::new();
         for (p, a) in mdecl.params.iter().zip(args.iter()) {
             subst.insert(p.clone(), a.clone());
         }
-        let mut body = mdecl.body.clone();
+        let mut body = match &frag.kind {
+            ExprKind::QuoteExpr(blk) => Expr {
+                kind: ExprKind::Block(blk.clone()),
+                span,
+            },
+            _ => mdecl.body.clone(),
+        };
+        // Hygienic alpha-renaming (ADR-0004): give every local binding introduced by the macro
+        // template a fresh per-expansion identity BEFORE splicing caller arguments, so template
+        // locals never capture caller variables and nested expansions never collide.
+        let hyg_id = HYGIENE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let param_set: BTreeSet<String> = mdecl.params.iter().cloned().collect();
+        let mut renames = BTreeMap::new();
+        hygienize_expr(&mut body, &param_set, &mut renames, hyg_id);
         subst_expr_params(&mut body, &subst);
         return Ok(body);
     }
@@ -1559,6 +1703,19 @@ impl<'a> Evaluator<'a> {
                 let aname = expect_text(&vals[0])?;
                 return Ok(CtVal::List(self.ctx.annotated_fns_of_program(&aname)));
             }
+            "has_attr" if vals.len() == 2 => {
+                let target = expect_text(&vals[1])?;
+                let found = match &vals[0] {
+                    CtVal::Record { fields, .. } => match fields.get("attrs") {
+                        Some(CtVal::List(xs)) => xs
+                            .iter()
+                            .any(|x| matches!(x, CtVal::Text(s) if s == &target)),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                return Ok(CtVal::Bool(found));
+            }
             "config" if vals.len() == 1 => {
                 let k = expect_text(&vals[0])?;
                 return Ok(CtVal::Text(
@@ -1974,7 +2131,259 @@ fn expr_mentions_type_params(expr: &Expr, tps: &BTreeSet<String>) -> bool {
     }
 }
 
+fn hygienize_pattern(
+    pat: &mut Pattern,
+    param_set: &BTreeSet<String>,
+    renames: &mut BTreeMap<String, String>,
+    hyg_id: usize,
+) {
+    match pat {
+        Pattern::Ident(name, _) => {
+            if name != "_" && !param_set.contains(name) {
+                let fresh = format!("__hyg_{}_{}", hyg_id, name);
+                renames.insert(name.clone(), fresh.clone());
+                *name = fresh;
+            }
+        }
+        Pattern::Variant {
+            binding: Some(bn), ..
+        } => {
+            if bn != "_" && !param_set.contains(bn) {
+                let fresh = format!("__hyg_{}_{}", hyg_id, bn);
+                renames.insert(bn.clone(), fresh.clone());
+                *bn = fresh;
+            }
+        }
+        Pattern::VariantMulti { patterns, .. } | Pattern::Tuple(patterns, _) => {
+            for p in patterns {
+                hygienize_pattern(p, param_set, renames, hyg_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hygienize_block(
+    blk: &mut Block,
+    param_set: &BTreeSet<String>,
+    renames: &mut BTreeMap<String, String>,
+    hyg_id: usize,
+) {
+    let saved = renames.clone();
+    for s in &mut blk.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                hygienize_expr(value, param_set, renames, hyg_id);
+                if name != "_" && !param_set.contains(name) {
+                    let fresh = format!("__hyg_{}_{}", hyg_id, name);
+                    renames.insert(name.clone(), fresh.clone());
+                    *name = fresh;
+                }
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                hygienize_expr(value, param_set, renames, hyg_id);
+                for nm in names {
+                    if nm != "_" && !param_set.contains(nm) {
+                        let fresh = format!("__hyg_{}_{}", hyg_id, nm);
+                        renames.insert(nm.clone(), fresh.clone());
+                        *nm = fresh;
+                    }
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                hygienize_expr(target, param_set, renames, hyg_id);
+                hygienize_expr(value, param_set, renames, hyg_id);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => hygienize_expr(e, param_set, renames, hyg_id),
+            Stmt::While { cond, body, .. } => {
+                hygienize_expr(cond, param_set, renames, hyg_id);
+                hygienize_block(body, param_set, renames, hyg_id);
+            }
+            Stmt::For {
+                binding,
+                iter,
+                body,
+                ..
+            } => {
+                hygienize_expr(iter, param_set, renames, hyg_id);
+                let mut inner_renames = renames.clone();
+                match binding {
+                    ForBinding::Ident(nm) => {
+                        if nm != "_" && !param_set.contains(nm) {
+                            let fresh = format!("__hyg_{}_{}", hyg_id, nm);
+                            inner_renames.insert(nm.clone(), fresh.clone());
+                            *nm = fresh;
+                        }
+                    }
+                    ForBinding::Tuple(nms) => {
+                        for nm in nms {
+                            if nm != "_" && !param_set.contains(nm) {
+                                let fresh = format!("__hyg_{}_{}", hyg_id, nm);
+                                inner_renames.insert(nm.clone(), fresh.clone());
+                                *nm = fresh;
+                            }
+                        }
+                    }
+                }
+                hygienize_block(body, param_set, &mut inner_renames, hyg_id);
+            }
+            Stmt::Mutate { target, body, .. } => {
+                if let Some(fresh) = renames.get(target) {
+                    *target = fresh.clone();
+                }
+                hygienize_block(body, param_set, renames, hyg_id);
+            }
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                hygienize_block(body, param_set, renames, hyg_id);
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &mut blk.tail {
+        hygienize_expr(t, param_set, renames, hyg_id);
+    }
+    *renames = saved;
+}
+
+fn hygienize_expr(
+    expr: &mut Expr,
+    param_set: &BTreeSet<String>,
+    renames: &mut BTreeMap<String, String>,
+    hyg_id: usize,
+) {
+    // Never hygienize inside `unquote(...)` — its operand refers to a macro parameter / spliced AST.
+    if let ExprKind::Call { callee, .. } = &expr.kind {
+        if matches!(&callee.kind, ExprKind::Ident(s) if s == "unquote") {
+            return;
+        }
+    }
+    match &mut expr.kind {
+        ExprKind::Ident(s) => {
+            if let Some(fresh) = renames.get(s) {
+                *s = fresh.clone();
+            }
+        }
+        ExprKind::Binary { left, right, .. } => {
+            hygienize_expr(left, param_set, renames, hyg_id);
+            hygienize_expr(right, param_set, renames, hyg_id);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Await(inner)
+        | ExprKind::Old(inner)
+        | ExprKind::Try(inner)
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::TryCast { expr: inner, .. }
+        | ExprKind::ArrayRepeat { value: inner, .. }
+        | ExprKind::Field { target: inner, .. }
+        | ExprKind::TupleIndex { target: inner, .. }
+        | ExprKind::GenericInst { expr: inner, .. } => {
+            hygienize_expr(inner, param_set, renames, hyg_id);
+        }
+        ExprKind::Call { callee, args } => {
+            hygienize_expr(callee, param_set, renames, hyg_id);
+            for a in args {
+                hygienize_expr(&mut a.value, param_set, renames, hyg_id);
+            }
+        }
+        ExprKind::MacroCall { args, .. } => {
+            for a in args {
+                hygienize_expr(a, param_set, renames, hyg_id);
+            }
+        }
+        ExprKind::Range { start, end } => {
+            hygienize_expr(start, param_set, renames, hyg_id);
+            hygienize_expr(end, param_set, renames, hyg_id);
+        }
+        ExprKind::Index { target, index } => {
+            hygienize_expr(target, param_set, renames, hyg_id);
+            hygienize_expr(index, param_set, renames, hyg_id);
+        }
+        ExprKind::Tuple(es) | ExprKind::List(es) => {
+            for e in es {
+                hygienize_expr(e, param_set, renames, hyg_id);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                hygienize_expr(v, param_set, renames, hyg_id);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            let mut inner = renames.clone();
+            for p in params {
+                if p.name != "_" && !param_set.contains(&p.name) {
+                    let fresh = format!("__hyg_{}_{}", hyg_id, p.name);
+                    inner.insert(p.name.clone(), fresh.clone());
+                    p.name = fresh;
+                }
+            }
+            hygienize_expr(body, param_set, &mut inner, hyg_id);
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        }
+        | ExprKind::ComptimeIf {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            hygienize_expr(cond, param_set, renames, hyg_id);
+            hygienize_block(then_block, param_set, renames, hyg_id);
+            if let Some(eb) = else_branch {
+                hygienize_expr(eb, param_set, renames, hyg_id);
+            }
+        }
+        ExprKind::ComptimeFor {
+            binding,
+            iter,
+            body,
+        } => {
+            hygienize_expr(iter, param_set, renames, hyg_id);
+            let mut inner = renames.clone();
+            if binding != "_" && !param_set.contains(binding) {
+                let fresh = format!("__hyg_{}_{}", hyg_id, binding);
+                inner.insert(binding.clone(), fresh.clone());
+                *binding = fresh;
+            }
+            hygienize_block(body, param_set, &mut inner, hyg_id);
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            hygienize_expr(scrutinee, param_set, renames, hyg_id);
+            for a in arms {
+                let mut inner = renames.clone();
+                for p in &mut a.patterns {
+                    hygienize_pattern(p, param_set, &mut inner, hyg_id);
+                }
+                if let Some(g) = &mut a.guard {
+                    hygienize_expr(g, param_set, &mut inner, hyg_id);
+                }
+                hygienize_expr(&mut a.body, param_set, &mut inner, hyg_id);
+            }
+        }
+        ExprKind::Block(b)
+        | ExprKind::Unsafe(b)
+        | ExprKind::Comptime(b)
+        | ExprKind::QuoteExpr(b) => {
+            hygienize_block(b, param_set, renames, hyg_id);
+        }
+        _ => {}
+    }
+}
+
 fn subst_expr_params(expr: &mut Expr, subst: &BTreeMap<String, Expr>) {
+    // Splice `unquote(param)` directly to the caller's AST fragment (preserving caller bindings!).
+    if let ExprKind::Call { callee, args } = &expr.kind {
+        if matches!(&callee.kind, ExprKind::Ident(s) if s == "unquote") && args.len() == 1 {
+            let mut spliced = args[0].value.clone();
+            subst_expr_params(&mut spliced, subst);
+            *expr = spliced;
+            return;
+        }
+    }
     if let ExprKind::Ident(s) = &expr.kind {
         if let Some(rep) = subst.get(s) {
             *expr = rep.clone();
@@ -2047,7 +2456,10 @@ fn subst_expr_params(expr: &mut Expr, subst: &BTreeMap<String, Expr>) {
                 subst_expr_params(&mut a.body, subst);
             }
         }
-        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+        ExprKind::Block(b)
+        | ExprKind::Unsafe(b)
+        | ExprKind::Comptime(b)
+        | ExprKind::QuoteExpr(b) => {
             subst_block_params(b, subst);
         }
         _ => {}

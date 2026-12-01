@@ -1751,7 +1751,10 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some(d)
             }
-            ExprKind::TypeImplements { .. } | ExprKind::UnitValue { .. } => {
+            ExprKind::TypeImplements { .. }
+            | ExprKind::UnitValue { .. }
+            | ExprKind::QuoteExpr(_)
+            | ExprKind::QuoteItems(_) => {
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
                     dst: d,
@@ -2075,7 +2078,9 @@ fn collect_bound_slots_in_expr(
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::TypeImplements { .. }
-        | ExprKind::UnitValue { .. } => {}
+        | ExprKind::UnitValue { .. }
+        | ExprKind::QuoteExpr(_)
+        | ExprKind::QuoteItems(_) => {}
     }
 }
 

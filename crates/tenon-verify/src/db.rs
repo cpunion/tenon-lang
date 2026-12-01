@@ -118,6 +118,7 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 is_distinct,
                 name,
                 type_params,
+                type_param_bounds,
                 type_param_defaults,
                 variadic_param,
                 base,
@@ -125,12 +126,13 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 span: _,
             }) => {
                 sig_buf.push_str(&format!(
-                    "ta:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
+                    "ta:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
                     is_pub,
                     is_distinct,
                     name,
                     attrs,
                     type_params,
+                    type_param_bounds,
                     type_param_defaults,
                     variadic_param,
                     base,

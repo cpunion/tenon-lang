@@ -110,6 +110,23 @@ fn subst_type(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
                 if let Some(rep) = subst.get(name) {
                     return rep.clone();
                 }
+                if let Some((head, assoc)) = name.split_once('.') {
+                    if let Some(TypeExpr::Named {
+                        name: hname,
+                        args: hargs,
+                        ..
+                    }) = subst.get(head)
+                    {
+                        if hargs.is_empty() {
+                            return TypeExpr::Named {
+                                name: format!("{hname}.{assoc}"),
+                                version: None,
+                                args: Vec::new(),
+                                span: *span,
+                            };
+                        }
+                    }
+                }
             }
             TypeExpr::Named {
                 name: name.clone(),
@@ -463,6 +480,8 @@ struct LowerCtx {
     inherent_methods: BTreeMap<(String, String), String>,
     /// Interface impl methods: `(TypeName, method_name) -> Vec<(IfaceName, mangled_fn_name)>`
     impl_methods: BTreeMap<(String, String), Vec<(String, String)>>,
+    /// Associated type bindings: `(TypeName, assoc_name) -> concrete TypeExpr`
+    impl_assoc_types: BTreeMap<(String, String), TypeExpr>,
     /// Exact `(IfaceName, TypeName) -> vtable_sym_name`
     vtable_syms: BTreeMap<(String, String), String>,
     /// Generic function templates (not emitted directly; monomorphized on demand)
@@ -498,6 +517,12 @@ impl LowerCtx {
                     continue;
                 }
                 if args.is_empty() {
+                    if let Some((head, assoc)) = name.split_once('.') {
+                        if let Some(aty) = self.impl_assoc_types.get(&(head.to_string(), assoc.to_string())) {
+                            cur = aty.clone();
+                            continue;
+                        }
+                    }
                     if let Some(base) = self.alias_bases.get(name) {
                         cur = base.clone();
                         continue;
@@ -1416,6 +1441,17 @@ impl LowerCtx {
                 let expected_pty = subst_type(&p.ty, &subst);
                 let aty = self.infer_expr_ty_expected(&a.value, Some(&expected_pty), var_types);
                 self.unify_type_params(&p.ty, &aty, &tmpl.type_params, &mut subst);
+            }
+        }
+        // Expand associated type projections `T.Assoc` for every concrete type parameter binding.
+        let base_bindings: Vec<(String, TypeExpr)> =
+            subst.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        for (tp, concrete_ty) in base_bindings {
+            let cname = type_head_name(&self.resolve_alias(&concrete_ty));
+            for ((tn, assoc), aty) in &self.impl_assoc_types {
+                if tn == &cname {
+                    subst.insert(format!("{tp}.{assoc}"), aty.clone());
+                }
             }
         }
         subst
@@ -5309,6 +5345,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         interfaces: BTreeMap::new(),
         inherent_methods: BTreeMap::new(),
         impl_methods: BTreeMap::new(),
+        impl_assoc_types: BTreeMap::new(),
         vtable_syms: BTreeMap::new(),
         generic_templates: BTreeMap::new(),
         fn_sigs: BTreeMap::new(),
@@ -5419,6 +5456,12 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
             let tname = type_head_name(&imp.target_ty);
             let mut self_subst = BTreeMap::new();
             self_subst.insert("Self".into(), imp.target_ty.clone());
+            for (aname, aty) in &imp.assoc_bindings {
+                self_subst.insert(format!("Self.{aname}"), aty.clone());
+                self_subst.insert(format!("{tname}.{aname}"), aty.clone());
+                ctx.impl_assoc_types
+                    .insert((tname.clone(), aname.clone()), aty.clone());
+            }
 
             if let Some(iface_ty) = &imp.interface {
                 let iname = type_head_name(iface_ty);

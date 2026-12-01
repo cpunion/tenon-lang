@@ -5907,3 +5907,437 @@ evolution Box: v1 <-> v2 {{
         );
     }
 }
+
+#[test]
+fn adr0004_generic_refinements_tuple_exhaustiveness_and_state_machine_replay() {
+    use tenon_syntax::parse;
+
+    // 1. Positive end-to-end (verify + Cranelift JIT + LLVM AOT -O2):
+    //    - Generic refinement alias with interface bounds: `NonNegative[Int]` + `as?`
+    //    - Complete tuple match exhaustiveness on `(Door, DoorEvent)`
+    //    - Associated types `type Event` / `type Rejection` on `StateMachine` + generic `replay`
+    let positive_src = r#"
+interface Zero {
+    pure fn zero() Self
+}
+interface PartialOrd {
+    pure fn partial_cmp(self, other Self) Option[Int]
+}
+impl Zero for Int {
+    pure fn zero() Int { 0 }
+}
+impl PartialOrd for Int {
+    pure fn partial_cmp(self, other Int) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+type NonNegative[T Zero + PartialOrd] = T where self >= 0
+
+record RetryPolicy {
+    retries NonNegative[Int]
+}
+
+pure fn retry_policy(raw Int) Result[RetryPolicy, Text] {
+    let n = (raw as? NonNegative[Int])?
+    Ok(RetryPolicy { retries = n })
+}
+
+enum Door { Closed, Open }
+enum DoorEvent { Push, Pull }
+enum DoorError { AlreadyClosed, AlreadyOpen }
+
+interface StateMachine {
+    type Event
+    type Rejection
+    pure fn step(self, event Self.Event) Result[Self, Self.Rejection]
+}
+
+impl StateMachine for Door {
+    type Event = DoorEvent
+    type Rejection = DoorError
+
+    @strict_match
+    pure fn step(self, event DoorEvent) Result[Door, DoorError] {
+        match (self, event) {
+            (Closed, Push) => Ok(Open)
+            (Open, Pull) => Ok(Closed)
+            (Closed, Pull) => Err(AlreadyClosed)
+            (Open, Push) => Err(AlreadyOpen)
+        }
+    }
+}
+
+pure fn replay[M StateMachine](initial M, events List[M.Event]) Result[M, M.Rejection] {
+    var state = initial
+    for event in events {
+        state = state.step(event)?
+    }
+    Ok(state)
+}
+
+pub fn main() Int {
+    let r1 = match retry_policy(5) {
+        Ok(p) => p.retries
+        Err(_) => -100
+    }
+    let r2 = match retry_policy(-3) {
+        Ok(_) => -200
+        Err(_) => 10
+    }
+    let d1 = match replay(Closed, [Push, Pull]) {
+        Ok(Closed) => 100
+        Ok(Open) => 1
+        Err(_) => 2
+    }
+    let d2 = match replay(Closed, [Pull]) {
+        Err(AlreadyClosed) => 1000
+        Err(AlreadyOpen) => 3
+        Ok(_) => 4
+    }
+    r1 + r2 + d1 + d2
+}
+"#;
+    let prog = parse(positive_src).unwrap();
+    let vrep = tenon_verify::check_program(&prog);
+    assert!(
+        vrep.ok,
+        "ADR-0004 positive program must verify cleanly: {:?}",
+        vrep.diagnostics
+    );
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for ADR-0004: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1115);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_adr0004_{}", std::process::id()));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+        .unwrap_or_else(|e| panic!("LLVM AOT failed for ADR-0004: {e}"));
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success());
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1115",
+        "LLVM AOT output mismatch: {aot_out}"
+    );
+
+    // 2. Negative control: `NonNegative[Bool]` violates `Zero + PartialOrd` bounds -> E0505!
+    let bad_bound = parse(
+        r#"
+interface Zero { pure fn zero() Self }
+interface PartialOrd { pure fn partial_cmp(self, other Self) Option[Int] }
+type NonNegative[T Zero + PartialOrd] = T where self >= 0
+record Bad { x NonNegative[Bool] }
+"#,
+    )
+    .unwrap();
+    let rep_bound = tenon_verify::check_program(&bad_bound);
+    assert!(
+        !rep_bound.ok && rep_bound.diagnostics.iter().any(|d| d.code == "E0505"),
+        "NonNegative[Bool] must fail with E0505: {:?}",
+        rep_bound.diagnostics
+    );
+
+    // 3. Negative control: Tuple match missing `(Closed, Timeout)` and `(Open, Timeout)` -> E0301!
+    let bad_tuple_match = parse(
+        r#"
+enum Door { Closed, Open }
+enum DoorEvent { Push, Pull, Timeout }
+pure fn step(s Door, e DoorEvent) Int {
+    match (s, e) {
+        (Closed, Push) => 1
+        (Open, Pull) => 2
+        (Closed, Pull) => 3
+        (Open, Push) => 4
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep_tup = tenon_verify::check_program(&bad_tuple_match);
+    assert!(
+        !rep_tup.ok
+            && rep_tup.diagnostics.iter().any(|d| d.code == "E0301"
+                && d.message.contains("(Closed, Timeout)")
+                && d.message.contains("(Open, Timeout)")),
+        "tuple match must report missing (Closed, Timeout) and (Open, Timeout): {:?}",
+        rep_tup.diagnostics
+    );
+
+    // 4. Negative control: Guarded payload arm `Pay(amount) if amount > 0` without fallback -> E0301!
+    let bad_guard = parse(
+        r#"
+enum Cmd { Pay(Int), Cancel }
+pure fn handle(c Cmd) Int {
+    match c {
+        Pay(amount) if amount > 0 => amount
+        Cancel => 0
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep_guard = tenon_verify::check_program(&bad_guard);
+    assert!(
+        !rep_guard.ok
+            && rep_guard
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0301" && d.message.contains("Pay(_)")),
+        "guarded Pay arm must report missing Pay(_): {:?}",
+        rep_guard.diagnostics
+    );
+
+    // 5. Negative control: `@strict_match` rejects catch-all `_` -> E0302!
+    let bad_strict = parse(
+        r#"
+enum Door { Closed, Open }
+@strict_match
+pure fn f(d Door) Int {
+    match d {
+        Closed => 1
+        _ => 2
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep_strict = tenon_verify::check_program(&bad_strict);
+    assert!(
+        !rep_strict.ok && rep_strict.diagnostics.iter().any(|d| d.code == "E0302"),
+        "@strict_match must reject catch-all wildcard with E0302: {:?}",
+        rep_strict.diagnostics
+    );
+
+    // 6. Negative control: missing associated type binding in `impl StateMachine` -> E0501!
+    let bad_assoc = parse(
+        r#"
+enum Door { Closed, Open }
+enum DoorEvent { Push, Pull }
+enum DoorError { AlreadyClosed }
+interface StateMachine {
+    type Event
+    type Rejection
+    pure fn step(self, event Self.Event) Result[Self, Self.Rejection]
+}
+impl StateMachine for Door {
+    type Rejection = DoorError
+    pure fn step(self, event DoorEvent) Result[Door, DoorError] { Ok(self) }
+}
+"#,
+    )
+    .unwrap();
+    let rep_assoc = tenon_verify::check_program(&bad_assoc);
+    assert!(
+        !rep_assoc.ok
+            && rep_assoc
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0501" && d.message.contains("Event")),
+        "missing associated type `Event` must fail with E0501: {:?}",
+        rep_assoc.diagnostics
+    );
+}
+
+#[test]
+fn adr0004_hygienic_quote_macros_and_adr0005_user_extensible_derive() {
+    use tenon_syntax::parse;
+
+    // 1. Hygienic macros (`add_one`, `quote expr` / `unquote`, nested hygiene,
+    //    single evaluation of side-effecting args, top-level `quote items`)
+    //    + user-defined `@derive_impl(RedactedDebug)` with `@redact` attribute reflection!
+    let src = r#"
+pub macro add_one(x) { { let tmp = 1; x + tmp } }
+
+pub macro add_one_quoted(x) {
+    quote expr {
+        let tmp = 1
+        unquote(x) + tmp
+    }
+}
+
+pub macro double_once(x) {
+    quote expr {
+        let val = unquote(x)
+        val + val
+    }
+}
+
+pub macro retry(attempts, body) {
+    quote expr {
+        var i = 0
+        var last = Err("no attempts")
+        while i < unquote(attempts) {
+            let res = unquote(body)
+            match res {
+                Ok(v) => {
+                    last = Ok(v)
+                    break
+                }
+                Err(e) => {
+                    last = Err(e)
+                }
+            }
+            i += 1
+        }
+        last
+    }
+}
+
+pub macro gen_answer() {
+    quote items {
+        pub pure fn generated_answer() Int {
+            let tmp = 6
+            tmp * 7
+        }
+    }
+}
+
+gen_answer!()
+
+pub record Counter {
+    n Int
+}
+
+pub fn bump(inout c Counter) Int {
+    c.n = c.n + 1
+    c.n
+}
+
+pub fn read_once(inout reads Counter) Result[Int, Text] {
+    reads.n = reads.n + 1
+    if reads.n < 3 {
+        Err("transient")
+    } else {
+        Ok(77)
+    }
+}
+
+pub fn load_with_retry(inout loads Counter, inout reads Counter) Result[Int, Text] {
+    loads.n = loads.n + 1
+    retry!(3, read_once(reads))
+}
+
+pub interface RedactedDebug {
+    pure fn redacted_debug(self) Text
+}
+
+@derive_impl(RedactedDebug)
+pub comptime fn derive_redacted_debug(info TypeInfo) Text {
+    var body = "\"" ++ info.name ++ "(\""
+    var i = 0
+    while i < info.field_count {
+        let f = info.fields[i]
+        let sep = if i > 0 { ", " } else { "" }
+        if has_attr(f, "redact") {
+            body = body ++ " ++ \"" ++ sep ++ f.name ++ "=***\""
+        } else {
+            body = body ++ " ++ \"" ++ sep ++ f.name ++ "=\" ++ self." ++ f.name
+        }
+        i += 1
+    }
+    body = body ++ " ++ \")\""
+    "impl RedactedDebug for " ++ info.name ++ " { pure fn redacted_debug(self) Text { " ++ body ++ " } }"
+}
+
+@derive(RedactedDebug)
+pub record Account {
+    name Text
+    @redact token Text
+}
+
+pub fn main() Int {
+    let tmp = 40
+    let val = 999
+    let a = add_one!(tmp)
+    let b = add_one_quoted!(add_one_quoted!(tmp))
+    var ctr = Counter { n = 10 }
+    let doubled = double_once!(bump(ctr))
+    let c = generated_answer()
+    let acc = Account { name = "Ada", token = "secret" }
+    let dbg = acc.redacted_debug()
+    let raw_ok = acc.token == "secret"
+    var loads = Counter { n = 0 }
+    var reads = Counter { n = 0 }
+    let load_res = load_with_retry(loads, reads)
+    let retry_ok = match load_res {
+        Ok(v) => v == 77 && loads.n == 1 && reads.n == 3
+        Err(_) => false
+    }
+    let d = if dbg == "Account(name=Ada, token=***)" && raw_ok && retry_ok && ctr.n == 11 && val == 999 { 1000 } else { 0 }
+    a + b + doubled + c + d
+}
+"#;
+    let prog = parse(src).unwrap();
+    let vrep = tenon_verify::check_program(&prog);
+    assert!(
+        vrep.ok,
+        "hygienic quote + user @derive_impl program must verify cleanly: {:?}",
+        vrep.diagnostics
+    );
+
+    // Expected: a=41 + b=42 + doubled=22 (bump called once -> 11, 11+11=22) + c=42 + d=1000 = 1147
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for ADR-0004/0005: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1147);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_adr0004_0005_{}", std::process::id()));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+        .unwrap_or_else(|e| panic!("LLVM AOT failed for ADR-0004/0005: {e}"));
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success());
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1147",
+        "LLVM AOT output mismatch: {aot_out}"
+    );
+
+    // 2. Negative controls: fragment kind mismatch in BOTH directions!
+    let err1 = parse(
+        r#"
+pub macro items_m() { quote items { pub pure fn f() Int { 1 } } }
+pub fn main() Int { items_m!() }
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err1.contains("fragment kind mismatch"),
+        "expected fragment kind mismatch error, got: {err1}"
+    );
+
+    let err2 = parse(
+        r#"
+pub macro expr_m() { quote expr { 1 + 2 } }
+expr_m!()
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err2.contains("fragment kind mismatch"),
+        "expected fragment kind mismatch error, got: {err2}"
+    );
+}
