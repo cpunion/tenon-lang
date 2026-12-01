@@ -5,6 +5,7 @@
 //   - Independent LAPACK-style scaled backward residual `||Ax - b||_inf / (||A||_inf * ||x||_inf + ||b||_inf)`
 
 import "std/core/types.tn"
+import "std/text/text.tn"
 import "std/math/sqrt.tn"
 
 pub record SolveResult {

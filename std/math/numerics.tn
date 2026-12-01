@@ -4,6 +4,7 @@
 // (docs/numerics-and-ml-portability.md Stages 1 & 2).
 
 import "std/core/types.tn"
+import "std/text/text.tn"
 
 // =========================================================================
 // 1. Canonical Dtype Taxonomy & Lossless Promotion Table

@@ -4,6 +4,7 @@
 // Contract Verification (docs/numerics-and-ml-portability.md §7 Stage 3).
 
 import "std/core/types.tn"
+import "std/text/text.tn"
 import "std/math/numerics.tn"
 import "std/nn/dlpack.tn"
 import "std/nn/safetensors.tn"
