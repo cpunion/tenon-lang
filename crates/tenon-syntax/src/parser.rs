@@ -1462,6 +1462,8 @@ impl Parser {
         let mut reup = None;
         let mut retain_fields = Vec::new();
         let mut allow_loss_fields = Vec::new();
+        let mut retain_policies = Vec::new();
+        let mut allow_loss_policies = Vec::new();
 
         loop {
             self.skip_newlines();
@@ -1478,6 +1480,8 @@ impl Parser {
                     down,
                     retain_fields,
                     allow_loss_fields,
+                    retain_policies,
+                    allow_loss_policies,
                     reup,
                     span: start.merge(end),
                 });
@@ -1521,20 +1525,68 @@ impl Parser {
                     self.expect(TokenKind::LParen)?;
                     let expr = self.parse_expr()?;
                     self.expect(TokenKind::RParen)?;
-                    if let ExprKind::Field { field, .. } = expr.kind {
-                        retain_fields.push(field);
-                    } else if let ExprKind::Ident(s) = expr.kind {
-                        retain_fields.push(s);
+                    match expr.kind {
+                        ExprKind::Field { target, field } => {
+                            let receiver = match target.kind {
+                                ExprKind::Ident(r) => Some(r),
+                                _ => Some("<invalid>".into()),
+                            };
+                            retain_fields.push(field.clone());
+                            retain_policies.push(EvolutionFieldPolicy {
+                                method: mname.clone(),
+                                receiver,
+                                field,
+                            });
+                        }
+                        ExprKind::Ident(s) => {
+                            retain_fields.push(s.clone());
+                            retain_policies.push(EvolutionFieldPolicy {
+                                method: mname.clone(),
+                                receiver: None,
+                                field: s,
+                            });
+                        }
+                        _ => {
+                            retain_policies.push(EvolutionFieldPolicy {
+                                method: mname.clone(),
+                                receiver: Some("<invalid>".into()),
+                                field: "<invalid>".into(),
+                            });
+                        }
                     }
                 } else if self.peek().kind == TokenKind::AllowLoss {
                     self.bump();
                     self.expect(TokenKind::LParen)?;
                     let expr = self.parse_expr()?;
                     self.expect(TokenKind::RParen)?;
-                    if let ExprKind::Field { field, .. } = expr.kind {
-                        allow_loss_fields.push(field);
-                    } else if let ExprKind::Ident(s) = expr.kind {
-                        allow_loss_fields.push(s);
+                    match expr.kind {
+                        ExprKind::Field { target, field } => {
+                            let receiver = match target.kind {
+                                ExprKind::Ident(r) => Some(r),
+                                _ => Some("<invalid>".into()),
+                            };
+                            allow_loss_fields.push(field.clone());
+                            allow_loss_policies.push(EvolutionFieldPolicy {
+                                method: mname.clone(),
+                                receiver,
+                                field,
+                            });
+                        }
+                        ExprKind::Ident(s) => {
+                            allow_loss_fields.push(s.clone());
+                            allow_loss_policies.push(EvolutionFieldPolicy {
+                                method: mname.clone(),
+                                receiver: None,
+                                field: s,
+                            });
+                        }
+                        _ => {
+                            allow_loss_policies.push(EvolutionFieldPolicy {
+                                method: mname.clone(),
+                                receiver: Some("<invalid>".into()),
+                                field: "<invalid>".into(),
+                            });
+                        }
                     }
                 } else {
                     break;

@@ -339,6 +339,16 @@ pub struct ParamDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvolutionFieldPolicy {
+    /// Lens method the clause is attached to (`"up"`, `"down"`, `"reup"`).
+    pub method: String,
+    /// Optional receiver parameter identifier in `allow_loss(recv.field)` / `retain(recv.field)`.
+    pub receiver: Option<String>,
+    /// Field name written in the clause.
+    pub field: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvolutionDecl {
     pub attrs: Vec<Attr>,
@@ -351,6 +361,10 @@ pub struct EvolutionDecl {
     pub down: Option<FnDecl>,
     pub retain_fields: Vec<String>,
     pub allow_loss_fields: Vec<String>,
+    #[serde(default)]
+    pub retain_policies: Vec<EvolutionFieldPolicy>,
+    #[serde(default)]
+    pub allow_loss_policies: Vec<EvolutionFieldPolicy>,
     pub reup: Option<FnDecl>,
     pub span: Span,
 }
