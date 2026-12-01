@@ -70,7 +70,7 @@ impl Tool for ShellTool {
 
 ### 迁移用普通纯函数，显式登记版本与承诺
 
-**2026-11-30 确认的设计方向。** 作者用普通 `pure fn` 实现转换，并显式登记实体、起止版本、对应函数及此次发布承诺的性质。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容。两个入口应依据同一套规则检查实际迁移逻辑。登记的具体写法和各类发布默认要求的承诺仍待定稿。
+**2026-12-02 已定稿实现（详见 [ADR-0006](0006-syntax-convergence.md)）。** 作者用普通 `pure fn` 实现转换，并在升级函数上使用 `@migration(entity = "Order", from = "v1", to = "v2", down = downgrade, reup = reupgrade, retain = ["note"], allow_loss = [...])` 显式登记实体、起止版本、降级/再升级函数与字段保留策略，零新增关键字。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容；两个入口在 `tenon evolve check` 中共用同一套前端静态审计与 Z3 双向透镜验证规则。
 
 例如，旧版订单允许金额为 0，新版要求金额大于 0。下面是可运行的普通函数片段，`OrderV1` 和 `OrderV2` 各有一个满足相应约束的 `amount` 字段。两个旧订单的金额 0 和 1 升级后都是 1，归档枚举保留回滚所需的区别。
 

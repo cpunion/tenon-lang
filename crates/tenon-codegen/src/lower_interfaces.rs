@@ -304,10 +304,6 @@ fn subst_expr_types(expr: &Expr, subst: &BTreeMap<String, TypeExpr>) -> Expr {
             name: name.clone(),
             args: args.iter().map(|a| subst_expr_types(a, subst)).collect(),
         },
-        ExprKind::TypeImplements { ty, interface } => ExprKind::TypeImplements {
-            ty: subst_type(ty, subst),
-            interface: interface.clone(),
-        },
         ExprKind::Ident(s) => {
             if let Some(rep) = subst.get(s) {
                 ExprKind::Ident(type_head_name(rep))
@@ -4376,8 +4372,6 @@ impl LowerCtx {
                     type_param_defaults: BTreeMap::new(),
                     fields: Vec::new(),
                     where_clauses: Vec::new(),
-                    invariants: Vec::new(),
-                    methods: Vec::new(),
                     span: tmpl.span,
                 };
                 self.records.insert(mono_name.clone(), placeholder);

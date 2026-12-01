@@ -1708,7 +1708,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some(d)
             }
-            ExprKind::Forall { body, .. } | ExprKind::Quantifier { body, .. } => {
+            ExprKind::Quantifier { body, .. } => {
                 collect_bound_slots_in_expr(&self.var_map, body, &mut self.non_movable);
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
@@ -1751,14 +1751,13 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some(d)
             }
-            ExprKind::TypeImplements { .. }
-            | ExprKind::UnitValue { .. }
+            ExprKind::UnitValue { .. }
             | ExprKind::QuoteExpr(_)
             | ExprKind::QuoteItems(_) => {
                 let d = self.fresh_val(MirType::Any);
                 self.emit(MirInst::Unsupported {
                     dst: d,
-                    reason: "type-implements/unit literal not modeled in MIR Milestone 1".into(),
+                    reason: "unit/quote literal not modeled in MIR Milestone 1".into(),
                 });
                 Some(d)
             }
@@ -2056,16 +2055,6 @@ fn collect_bound_slots_in_expr(
             }
             collect_bound_slots_in_expr(&inner, body, out);
         }
-        ExprKind::Forall { binders, guard, body } => {
-            let mut inner = var_map.clone();
-            for (b, _) in binders {
-                inner.remove(b);
-            }
-            if let Some(g) = guard {
-                collect_bound_slots_in_expr(&inner, g, out);
-            }
-            collect_bound_slots_in_expr(&inner, body, out);
-        }
         ExprKind::Quantifier { var, lo, hi, body, .. } => {
             collect_bound_slots_in_expr(var_map, lo, out);
             collect_bound_slots_in_expr(var_map, hi, out);
@@ -2077,7 +2066,6 @@ fn collect_bound_slots_in_expr(
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::TypeImplements { .. }
         | ExprKind::UnitValue { .. }
         | ExprKind::QuoteExpr(_)
         | ExprKind::QuoteItems(_) => {}

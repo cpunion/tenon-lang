@@ -11556,7 +11556,7 @@ fn expr_pod_var_safe(
             expr_pod_var_safe(var, target, non_escaping_pod_params, var_types, records, alias_bases)
         }
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_)
-        | ExprKind::TypeImplements { .. } | ExprKind::UnitValue { .. } => true,
+        | ExprKind::UnitValue { .. } => true,
         ExprKind::Unary { expr: e, .. }
         | ExprKind::TupleIndex { target: e, .. }
         | ExprKind::Cast { expr: e, .. }

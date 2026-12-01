@@ -6350,6 +6350,10 @@ fn stdlib_iterators_unicode_and_freestanding_profile() {
 import "std/core/iter.tn"
 import "std/core/freestanding.tn"
 import "std/collections/deque.tn"
+import "std/collections/map.tn"
+import "std/collections/set.tn"
+import "std/collections/ordered_map.tn"
+import "std/collections/ordered_set.tn"
 import "std/text/unicode.tn"
 
 @no_heap_alloc
@@ -6402,6 +6406,42 @@ pub fn main() Int {
     // Pairs: (12, 100), (18, 200), (24, 300) => sum(a + b) = 12+100 + 18+200 + 24+300 = 654
     let pipe_sum = iter_fold(zipped, 0, |acc, pair| acc + pair.0 + pair.1)
 
+    // 1b. Unified `.iter()` across List, Map, Set, OrderedMap (O(log n)-space sorted!), and OrderedSet
+    let xs List[Int] = [1, 2, 3, 4]
+    var xs_it = xs.iter()
+    let list_it_sum = iter_fold(xs_it, 0, |a, x| a + x)
+
+    var m = Map[Int, Int].new()
+    m.set(1, 10)
+    m.set(2, 20)
+    var m_it = m.iter()
+    let map_it_sum = iter_fold(m_it, 0, |a, kv| a + kv.0 + kv.1)
+
+    var s = Set[Int].new()
+    let _ = s.insert(5)
+    let _ = s.insert(7)
+    var s_it = s.iter()
+    let set_it_sum = iter_fold(s_it, 0, |a, v| a + v)
+
+    var om = OrderedMap[Int, Int].new()
+    om.set(30, 3)
+    om.set(10, 1)
+    om.set(20, 2)
+    var om_it = om.iter()
+    // Ascending key order: (10,1), (20,2), (30,3) -> base-100 positional check: 1*1 + 2*10 + 3*100 = 321!
+    let om_collected = iter_collect(om_it)
+    let om_sorted_ok = len(om_collected) == 3 && om_collected[0].0 == 10 && om_collected[1].0 == 20 && om_collected[2].0 == 30
+
+    var os = OrderedSet[Int].new()
+    let _ = os.insert(9)
+    let _ = os.insert(2)
+    let _ = os.insert(5)
+    var os_it = os.iter()
+    let os_list = iter_collect(os_it)
+    let os_sorted_ok = len(os_list) == 3 && os_list[0] == 2 && os_list[1] == 5 && os_list[2] == 9
+
+    let coll_iter_ok = list_it_sum == 10 && map_it_sum == 33 && set_it_sum == 12 && om_sorted_ok && os_sorted_ok
+
     // 2. Unicode SpecialCasing full case folding & uppercase
     let fold_ok = utf8_eq_ignore_case("Straße", "STRASSE") &&
         utf8_eq_ignore_case("ΌΣΟΣ", "όσος") &&
@@ -6441,7 +6481,7 @@ pub fn main() Int {
     let b3 = ring_pop_u8(p, 8, rhead, rtail)
     let ring_ok = p1 && p2 && b1 == 65 && b2 == 66 && b3 == -1
 
-    let bonus = if fold_ok && up_ok && uax_ok && crc_ok && ring_ok { 1000 } else { 0 }
+    let bonus = if coll_iter_ok && fold_ok && up_ok && uax_ok && crc_ok && ring_ok { 1000 } else { 0 }
     // Expected: 654 + 100 + 1000 = 1754
     pipe_sum + arena_score + bonus
 }

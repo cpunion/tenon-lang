@@ -437,4 +437,74 @@ pub fn main() Int {
             "test mode must load test fn items"
         );
     }
+
+    #[test]
+    fn converged_core_keywords_allow_former_domain_words_as_idents_and_reject_pruned_syntax() {
+        // 1. All 28 former domain/contract/dead keywords work freely as ordinary variable & field names!
+        let ok_src = r#"
+pub record Metrics {
+    stream        Int
+    view          Int
+    output        Int
+    from          Int
+    bounds        Int
+    policy        Int
+    archive       Int
+    retain        Int
+    allow_loss    Int
+    bind          Int
+    pacing        Int
+    local_storage Int
+    protocol      Int
+    laws          Int
+    lock_lattice  Int
+    evolution     Int
+    old           Int
+    forall        Int
+    requires      Int
+    ensures       Int
+    invariant     Int
+    decreases     Int
+    move          Int
+    distinct      Int
+    satisfies     Int
+    fault_model   Int
+    reactive      Int
+    subscriber    Int
+}
+
+pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, distinct Int) Int
+    requires old >= 0
+    ensures result >= old(old)
+{
+    let policy = output + view
+    let archive = stream + move + distinct
+    let requires = 1
+    let ensures = 2
+    let invariant = 3
+    let decreases = 4
+    old + policy + archive + requires + ensures + invariant + decreases
+}
+"#;
+        let prog = parse(ok_src).expect("former domain/contract keywords must parse as ordinary idents");
+        assert_eq!(prog.items.len(), 2);
+
+        // 2. Removed redundant/dead syntax must be rejected cleanly!
+        for (label, bad_src) in [
+            ("dead distinct keyword", "pub distinct type Id = Int\n"),
+            ("dead move keyword", "pub fn f(x Int) Int { (move x) }\n"),
+            ("dead T implements I infix", "pub fn f() Bool { (Int implements Eq) }\n"),
+            ("dead quote decl alias", "pub macro m() { quote decl { pub fn f() Int { 1 } } }\n"),
+            ("dead macro fat-arrow shorthand", "pub macro m(x) => x + 1\n"),
+            ("dead inline record method", "pub record R { x Int\n fn get(self) Int { self.x } }\n"),
+            ("dead record invariant clause", "pub record R { x Int\n invariant pos: x > 0 }\n"),
+            ("dead non-range forall binder", "pub pure fn f(x Int) Bool { (forall y Int => y == x) }\n"),
+            ("dead @axis block sugar", "pub record R { @axis(Intent) { x Int } }\n"),
+        ] {
+            assert!(
+                parse(bad_src).is_err(),
+                "removed syntax `{label}` must be rejected, but parsed cleanly:\n{bad_src}"
+            );
+        }
+    }
 }

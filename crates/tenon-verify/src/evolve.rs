@@ -1,3 +1,4 @@
+use crate::Diagnostic;
 use crate::smt::{SmtOutcome, SmtQuery, SmtSort, encode_smt_tdiv};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,16 +82,40 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
     let v1_hash = receipt_hash(v1);
     let v2_hash = receipt_hash(v2);
 
-    // Run the real compiler frontend static checker (`checker.rs`) on `v2` and on each
-    // synthesized `evolution` lens (`up`/`down`/`reup`), so every top-level helper, `impl`,
-    // `const`, `record`, and lens body obeys identical E02xx/E03xx/E05xx rules (dead arms,
-    // casts, annotated lets, guards, arity, method resolution, and match exhaustiveness).
-    let mut oracle = crate::checker::FrontendTypeOracle::new(v2);
-    let mut frontend_diags = oracle.audit_static_diagnostics(v2);
-    for item in &v2.items {
-        if let Item::Evolution(ev) = item {
-            frontend_diags.extend(audit_evolution_block_frontend(v1, v2, ev));
+    // Collect both traditional `evolution` blocks and pure-function `@migration(...)` registrations (ADR-0002 §3).
+    let (v2_attr_evolutions, migration_fn_names, mut frontend_diags) = collect_attr_migrations(v2);
+    let mut v2_evolutions = collect_evolutions(v2);
+    for (ent, ev) in v2_attr_evolutions {
+        if v2_evolutions.contains_key(&ent) {
+            frontend_diags.push(Diagnostic {
+                code: "E0901".into(),
+                message: format!(
+                    "duplicate migration registration for entity `{}` (both `evolution` block and `@migration` pure fn declared)",
+                    ent
+                ),
+                span: ev.span,
+                notes: vec!["keep either an `evolution` block or `@migration(...)` pure functions, not both".into()],
+                counterexample: BTreeMap::new(),
+            });
+        } else {
+            v2_evolutions.insert(ent, ev);
         }
+    }
+
+    // Run the real compiler frontend static checker (`checker.rs`) on `v2` (excluding `@migration`
+    // functions that reference `T@v1` prior to version rewriting) and on each synthesized lens
+    // (`up`/`down`/`reup`), so every helper, `impl`, `const`, `record`, and lens body obeys
+    // identical E02xx/E03xx/E05xx rules.
+    let mut v2_non_mig = v2.clone();
+    if !migration_fn_names.is_empty() {
+        v2_non_mig
+            .items
+            .retain(|it| !matches!(it, Item::Fn(f) if migration_fn_names.contains(&f.name)));
+    }
+    let mut oracle = crate::checker::FrontendTypeOracle::new(&v2_non_mig);
+    frontend_diags.extend(oracle.audit_static_diagnostics(&v2_non_mig));
+    for ev in v2_evolutions.values() {
+        frontend_diags.extend(audit_evolution_block_frontend(v1, &v2_non_mig, ev));
     }
 
     let v1_pure = collect_pure_fns(v1);
@@ -126,7 +151,6 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
 
     let v1_entities = collect_evolve_records(v1);
     let v2_entities = collect_evolve_records(v2);
-    let v2_evolutions = collect_evolutions(v2);
 
     let mut entity_reports = Vec::new();
     let mut all_safe = true;
@@ -4530,11 +4554,7 @@ impl<'a> LensEval<'a> {
             }
         }
         env.insert("self".into(), val.clone());
-        for pred in rec
-            .where_clauses
-            .iter()
-            .chain(rec.invariants.iter().map(|inv| &inv.expr))
-        {
+        for pred in &rec.where_clauses {
             let test = Self::expect_bool(&self.eval_expr(pred, &env, defs)?)?;
             self.require(test);
         }
@@ -7853,14 +7873,10 @@ impl<'a> LensEval<'a> {
                     source_ty: Some(name.clone()),
                     fields: fvals.clone(),
                 };
-                if !decl.where_clauses.is_empty() || !decl.invariants.is_empty() {
+                if !decl.where_clauses.is_empty() {
                     let mut local = fvals;
                     local.insert("self".into(), rec_val.clone());
-                    for pred in decl
-                        .where_clauses
-                        .iter()
-                        .chain(decl.invariants.iter().map(|inv| &inv.expr))
-                    {
+                    for pred in &decl.where_clauses {
                         let test = Self::expect_bool(&self.eval_expr(pred, &local, field_defs)?)?;
                         self.require(test);
                     }
@@ -10492,30 +10508,7 @@ fn collect_eq_impls(prog: &Program) -> (BTreeMap<String, EqImplEntry>, BTreeSet<
             }
         }
     }
-    // 2. Inline record methods named `eq` (inherent: overrides interface `impl`s).
-    for item in &prog.items {
-        if let Item::Record(r) = item {
-            if let Some(m) = r.methods.iter().find(|m| m.name == "eq") {
-                if !r.type_params.is_empty() {
-                    map.insert(
-                        r.name.clone(),
-                        EqImplEntry::Unsupported("generic record `eq` method".into()),
-                    );
-                } else {
-                    let target_ty = TypeExpr::Named {
-                        name: r.name.clone(),
-                        version: None,
-                        args: Vec::new(),
-                        span: r.span,
-                    };
-                    map.insert(
-                        r.name.clone(),
-                        EqImplEntry::Method(normalize_eq_method(m, &target_ty)),
-                    );
-                }
-            }
-        }
-    }
+    // 2. Inherent `impl T { fn eq }` blocks (inherent overrides interface `impl`s).
     // 3. Inherent `impl T { fn eq(...) }` blocks (overrides interface `impl`s).
     for item in &prog.items {
         if let Item::Impl(imp) = item {
@@ -10590,6 +10583,230 @@ fn collect_evolutions(prog: &Program) -> BTreeMap<String, EvolutionDecl> {
         }
     }
     map
+}
+
+fn attr_str_or_ident(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Str(s) | ExprKind::Ident(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn attr_str_list(expr: &Expr) -> Option<Vec<String>> {
+    match &expr.kind {
+        ExprKind::Str(s) | ExprKind::Ident(s) => Some(vec![s.clone()]),
+        ExprKind::List(es) => {
+            let mut out = Vec::with_capacity(es.len());
+            for e in es {
+                out.push(attr_str_or_ident(e)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Discovers pure-function migration registrations marked with `@migration(...)` (ADR-0002 §3):
+/// ```tenon
+/// @migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, reup = reupgrade_order, retain = ["note"])
+/// pub pure fn upgrade_order(old Order@v1) (Order@v2, Archive) { ... }
+/// ```
+/// Synthesizes canonical `EvolutionDecl` entries checked by the exact same Z3 + frontend engine.
+fn collect_attr_migrations(
+    prog: &Program,
+) -> (BTreeMap<String, EvolutionDecl>, BTreeSet<String>, Vec<Diagnostic>) {
+    let mut evs = BTreeMap::new();
+    let mut mig_fns = BTreeSet::new();
+    let mut diags = Vec::new();
+
+    let mut all_fns: BTreeMap<String, &FnDecl> = BTreeMap::new();
+    for item in &prog.items {
+        if let Item::Fn(f) = item {
+            all_fns.insert(f.name.clone(), f);
+        }
+    }
+
+    for item in &prog.items {
+        let Item::Fn(up_fn) = item else { continue };
+        let Some(attr) = up_fn.attrs.iter().find(|a| a.name == "migration") else {
+            continue;
+        };
+        let mut entity: Option<String> = None;
+        let mut from_ver = "v1".to_string();
+        let mut to_ver = "v2".to_string();
+        let mut down_name: Option<String> = None;
+        let mut reup_name: Option<String> = None;
+        let mut retain_fields: Vec<String> = Vec::new();
+        let mut allow_loss_fields: Vec<String> = Vec::new();
+
+        for arg in &attr.args {
+            match arg.key.as_deref() {
+                Some("entity") | None if entity.is_none() => {
+                    entity = attr_str_or_ident(&arg.value);
+                }
+                Some("from") => {
+                    if let Some(s) = attr_str_or_ident(&arg.value) {
+                        from_ver = s;
+                    }
+                }
+                Some("to") => {
+                    if let Some(s) = attr_str_or_ident(&arg.value) {
+                        to_ver = s;
+                    }
+                }
+                Some("down") => {
+                    down_name = attr_str_or_ident(&arg.value);
+                }
+                Some("reup") => {
+                    reup_name = attr_str_or_ident(&arg.value);
+                }
+                Some("retain") => {
+                    if let Some(fs) = attr_str_list(&arg.value) {
+                        retain_fields.extend(fs);
+                    }
+                }
+                Some("allow_loss") => {
+                    if let Some(fs) = attr_str_list(&arg.value) {
+                        allow_loss_fields.extend(fs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Fallback: infer entity name from first parameter type if omitted
+        if entity.is_none() {
+            if let Some(p0) = up_fn.params.first() {
+                if let TypeExpr::Named { name, .. } = &p0.ty {
+                    entity = Some(name.clone());
+                }
+            }
+        }
+        let Some(entity) = entity else {
+            diags.push(Diagnostic {
+                code: "E0901".into(),
+                message: format!(
+                    "`@migration` on `{}` requires an `entity = \"RecordName\"` target",
+                    up_fn.name
+                ),
+                span: attr.span,
+                notes: vec![],
+                counterexample: BTreeMap::new(),
+            });
+            continue;
+        };
+        if !up_fn.is_pure {
+            diags.push(Diagnostic {
+                code: "E0901".into(),
+                message: format!("`@migration` upgrade function `{}` must be declared `pure fn`", up_fn.name),
+                span: up_fn.span,
+                notes: vec![],
+                counterexample: BTreeMap::new(),
+            });
+            continue;
+        }
+        mig_fns.insert(up_fn.name.clone());
+
+        let down_fn = match down_name {
+            Some(ref dn) => {
+                mig_fns.insert(dn.clone());
+                match all_fns.get(dn) {
+                    Some(df) if df.is_pure => Some((*df).clone()),
+                    Some(df) => {
+                        diags.push(Diagnostic {
+                            code: "E0901".into(),
+                            message: format!("`@migration` downgrade function `{}` must be declared `pure fn`", dn),
+                            span: df.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                        None
+                    }
+                    None => {
+                        diags.push(Diagnostic {
+                            code: "E0901".into(),
+                            message: format!("`@migration` references unknown `down` function `{}`", dn),
+                            span: attr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let reup_fn = match reup_name {
+            Some(ref rn) => {
+                mig_fns.insert(rn.clone());
+                match all_fns.get(rn) {
+                    Some(rf) if rf.is_pure => Some((*rf).clone()),
+                    Some(rf) => {
+                        diags.push(Diagnostic {
+                            code: "E0901".into(),
+                            message: format!("`@migration` reup function `{}` must be declared `pure fn`", rn),
+                            span: rf.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                        None
+                    }
+                    None => {
+                        diags.push(Diagnostic {
+                            code: "E0901".into(),
+                            message: format!("`@migration` references unknown `reup` function `{}`", rn),
+                            span: attr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let retain_policies: Vec<EvolutionFieldPolicy> = retain_fields
+            .iter()
+            .map(|f| EvolutionFieldPolicy {
+                method: "down".into(),
+                receiver: None,
+                field: f.clone(),
+                path: f.split('.').map(str::to_string).collect(),
+            })
+            .collect();
+        let allow_loss_policies: Vec<EvolutionFieldPolicy> = allow_loss_fields
+            .iter()
+            .map(|f| EvolutionFieldPolicy {
+                method: "down".into(),
+                receiver: None,
+                field: f.clone(),
+                path: f.split('.').map(str::to_string).collect(),
+            })
+            .collect();
+
+        evs.insert(
+            entity.clone(),
+            EvolutionDecl {
+                attrs: up_fn.attrs.clone(),
+                entity,
+                from_ver,
+                to_ver,
+                policy: Vec::new(),
+                archives: Vec::new(),
+                up: Some(up_fn.clone()),
+                down: down_fn,
+                retain_fields,
+                allow_loss_fields,
+                retain_policies,
+                allow_loss_policies,
+                reup: reup_fn,
+                span: up_fn.span,
+            },
+        );
+    }
+
+    (evs, mig_fns, diags)
 }
 
 fn collect_pure_fns(prog: &Program) -> BTreeMap<String, FnDecl> {
@@ -18689,6 +18906,124 @@ evolution E: v1 <-> v2 {{
                 &make_v2("E { b = o.b, a = o.a }", "E { b = o.b, a = o.a }")
             )
             .safe_to_release
+        );
+    }
+
+    #[test]
+    fn pure_fn_migration_attribute_registration_verified_end_to_end() {
+        let v1 = parse(
+            r#"
+@evolve("billing.Order")
+pub record Order {
+    @field(1) amount Int64 where self >= 0
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Positive control: pure `upgrade` + `downgrade` registered via `@migration(...)`
+        //    WITHOUT any `evolution` DSL block!
+        let v2_ok = parse(
+            r#"
+@evolve("billing.Order")
+pub record Order {
+    @field(1) amount Int64 where self > 0
+    @field(2) note   Option[Text] = None
+}
+
+pub enum OrderArchive {
+    WasZero,
+    Unchanged,
+}
+
+@migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
+pub pure fn upgrade_order(old Order@v1) (Order@v2, OrderArchive) {
+    if old.amount == 0 {
+        (Order@v2 { amount = 1, note = None }, WasZero)
+    } else {
+        (Order@v2 { amount = old.amount, note = None }, Unchanged)
+    }
+}
+
+pub pure fn downgrade_order(cur Order@v2, mark OrderArchive) Order@v1 {
+    match mark {
+        WasZero if cur.amount == 1 => Order@v1 { amount = 0 }
+        _ => Order@v1 { amount = cur.amount }
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rep_ok = check_evolution(&v1, &v2_ok);
+        assert!(
+            rep_ok.safe_to_release,
+            "valid @migration pure fn registration must pass: {:?}",
+            rep_ok
+        );
+        let lens = rep_ok.entities[0].lens_verified.as_ref().unwrap();
+        assert!(lens.totality_proved && lens.roundtrip_proved);
+
+        // 2. Negative control: buggy downgrade forgets WasZero case -> Z3 counterexample!
+        let v2_buggy = parse(
+            r#"
+@evolve("billing.Order")
+pub record Order {
+    @field(1) amount Int64 where self > 0
+    @field(2) note   Option[Text] = None
+}
+
+pub enum OrderArchive {
+    WasZero,
+    Unchanged,
+}
+
+@migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
+pub pure fn upgrade_order(old Order@v1) (Order@v2, OrderArchive) {
+    if old.amount == 0 {
+        (Order@v2 { amount = 1, note = None }, WasZero)
+    } else {
+        (Order@v2 { amount = old.amount, note = None }, Unchanged)
+    }
+}
+
+pub pure fn downgrade_order(cur Order@v2, mark OrderArchive) Order@v1 {
+    Order@v1 { amount = cur.amount }
+}
+"#,
+        )
+        .unwrap();
+        let rep_bad = check_evolution(&v1, &v2_buggy);
+        assert!(
+            !rep_bad.safe_to_release,
+            "buggy @migration downgrade must be rejected: {:?}",
+            rep_bad
+        );
+        assert!(!rep_bad.entities[0].lens_verified.as_ref().unwrap().roundtrip_proved);
+
+        // 3. Negative control: impure `@migration` function must fail closed!
+        let v2_impure = parse(
+            r#"
+@evolve("billing.Order")
+pub record Order {
+    @field(1) amount Int64 where self > 0
+}
+
+@migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order)
+pub fn upgrade_order(old Order@v1) Order@v2 {
+    Order@v2 { amount = old.amount + 1 }
+}
+
+pub pure fn downgrade_order(cur Order@v2) Order@v1 {
+    Order@v1 { amount = cur.amount - 1 }
+}
+"#,
+        )
+        .unwrap();
+        let rep_impure = check_evolution(&v1, &v2_impure);
+        assert!(
+            !rep_impure.safe_to_release,
+            "impure @migration fn must fail closed: {:?}",
+            rep_impure
         );
     }
 }

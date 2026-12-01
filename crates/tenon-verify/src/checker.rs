@@ -450,15 +450,6 @@ fn collect_expr_user_idents(e: &Expr, out: &mut BTreeSet<String>) {
             collect_expr_user_idents(hi, out);
             collect_expr_user_idents(body, out);
         }
-        ExprKind::Forall { binders, guard, body } => {
-            for (b, _) in binders {
-                out.insert(b.clone());
-            }
-            if let Some(g) = guard {
-                collect_expr_user_idents(g, out);
-            }
-            collect_expr_user_idents(body, out);
-        }
         ExprKind::Lambda { params, body, .. } => {
             for p in params {
                 out.insert(p.name.clone());
@@ -988,11 +979,6 @@ impl CheckerCtx {
                         linear_records.insert(r.name.clone());
                     }
                     records.insert(r.name.clone(), r.clone());
-                    for m in &r.methods {
-                        let sub = subst_fn_self(m, &named_ty(&r.name));
-                        inherent_methods.insert((r.name.clone(), m.name.clone()), sub.clone());
-                        all_fns.insert(format!("{}.{}", r.name, m.name), sub);
-                    }
                 }
                 Item::Enum(e) => {
                     enums.insert(e.name.clone(), e.clone());
@@ -2925,7 +2911,6 @@ impl CheckerCtx {
             ExprKind::ComptimeFor { .. } | ExprKind::MacroCall { .. } => {
                 expected.cloned().unwrap_or_else(|| named_ty("Any"))
             }
-            ExprKind::TypeImplements { .. } => named_ty("Bool"),
             ExprKind::Tuple(elems) => TypeExpr::Tuple(
                 elems.iter().map(|e| self.infer_expr_type(e, var_types)).collect(),
                 expr.span,
@@ -3812,10 +3797,6 @@ impl CheckerCtx {
                 value: *value,
                 unit: unit.clone(),
             },
-            ExprKind::TypeImplements { ty, interface } => ExprKind::TypeImplements {
-                ty: ty.clone(),
-                interface: interface.clone(),
-            },
             ExprKind::Ident(s) => {
                 if let Some(mapped) = env_map.get(s) {
                     ExprKind::Ident(mapped.clone())
@@ -4040,24 +4021,6 @@ impl CheckerCtx {
                     lo: new_lo,
                     hi: new_hi,
                     body: Box::new(self.alpha_rename_expr(body, &q_map, old_map, used_names)),
-                }
-            }
-            ExprKind::Forall {
-                binders,
-                guard,
-                body,
-            } => {
-                let mut f_map = env_map.clone();
-                let new_binders = binders
-                    .iter()
-                    .map(|(n, ty)| (self.alpha_bind_name(n, &mut f_map, used_names), ty.clone()))
-                    .collect();
-                ExprKind::Forall {
-                    binders: new_binders,
-                    guard: guard
-                        .as_deref()
-                        .map(|g| Box::new(self.alpha_rename_expr(g, &f_map, old_map, used_names))),
-                    body: Box::new(self.alpha_rename_expr(body, &f_map, old_map, used_names)),
                 }
             }
             ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => expr.kind.clone(),
@@ -13488,8 +13451,7 @@ fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => true,
+        | ExprKind::UnitValue { .. } => true,
         ExprKind::Ident(s) => {
             if s == old_name {
                 *s = new_name.to_string();
@@ -13626,27 +13588,6 @@ fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str)
             } else {
                 true
             }
-        }
-        ExprKind::Forall {
-            binders,
-            guard,
-            body,
-        } => {
-            if binders.iter().any(|(n, _)| n == new_name) {
-                return false;
-            }
-            if binders
-                .iter()
-                .any(|(n, _)| crate::l0::key_matches_var(old_name, n))
-            {
-                return true;
-            }
-            if let Some(g) = guard {
-                if !rename_ident_in_expr_checked(g, old_name, new_name) {
-                    return false;
-                }
-            }
-            rename_ident_in_expr_checked(body, old_name, new_name)
         }
         ExprKind::If {
             cond,
@@ -13801,12 +13742,6 @@ fn rewrite_old_to_prev_in_expr(expr: &mut Expr, old_map: &BTreeMap<String, Strin
             rewrite_old_to_prev_in_expr(hi, old_map);
             rewrite_old_to_prev_in_expr(body, old_map);
         }
-        ExprKind::Forall { guard, body, .. } => {
-            if let Some(g) = guard {
-                rewrite_old_to_prev_in_expr(g, old_map);
-            }
-            rewrite_old_to_prev_in_expr(body, old_map);
-        }
         _ => {}
     }
 }
@@ -13884,9 +13819,6 @@ fn expr_contains_old(expr: &Expr) -> bool {
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             expr_contains_old(lo) || expr_contains_old(hi) || expr_contains_old(body)
-        }
-        ExprKind::Forall { guard, body, .. } => {
-            guard.as_deref().is_some_and(expr_contains_old) || expr_contains_old(body)
         }
         ExprKind::Lambda { body, .. } => expr_contains_old(body),
         _ => false,
@@ -14939,15 +14871,6 @@ fn collect_all_idents_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_all_idents_expr(hi, out);
             collect_all_idents_expr(body, out);
         }
-        ExprKind::Forall { binders, guard, body } => {
-            for (n, _) in binders {
-                out.insert(n.clone());
-            }
-            if let Some(g) = guard {
-                collect_all_idents_expr(g, out);
-            }
-            collect_all_idents_expr(body, out);
-        }
         _ => {}
     }
 }
@@ -15135,12 +15058,6 @@ fn collect_expr_var_refs(
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_expr_var_refs(lo, subst, out);
             collect_expr_var_refs(hi, subst, out);
-            collect_expr_var_refs(body, subst, out);
-        }
-        ExprKind::Forall { guard, body, .. } => {
-            if let Some(g) = guard {
-                collect_expr_var_refs(g, subst, out);
-            }
             collect_expr_var_refs(body, subst, out);
         }
         ExprKind::Lambda { body, .. } => {
@@ -15440,16 +15357,6 @@ fn inline_int_consts_in_expr(
             let mut q_bound = bound.clone();
             q_bound.insert(var.clone());
             inline_int_consts_in_expr(body, consts, &q_bound);
-        }
-        ExprKind::Forall { binders, guard, body } => {
-            let mut f_bound = bound.clone();
-            for (n, _) in binders {
-                f_bound.insert(n.clone());
-            }
-            if let Some(g) = guard {
-                inline_int_consts_in_expr(g, consts, &f_bound);
-            }
-            inline_int_consts_in_expr(body, consts, &f_bound);
         }
         _ => {}
     }

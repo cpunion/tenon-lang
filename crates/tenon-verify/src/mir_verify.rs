@@ -257,9 +257,9 @@ fn resolve_flat_scalar_record(
             rdecl.name
         ));
     }
-    if !rdecl.where_clauses.is_empty() || !rdecl.invariants.is_empty() {
+    if !rdecl.where_clauses.is_empty() {
         return Err(format!(
-            "record `{}` with where-clauses or invariants not supported in Milestone-3 MIR verifier",
+            "record `{}` with where-clauses not supported in Milestone-3 MIR verifier",
             rdecl.name
         ));
     }
@@ -515,12 +515,6 @@ fn collect_direct_calls_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
             collect_direct_calls_in_block(b, out);
         }
-        ExprKind::Forall { guard, body, .. } => {
-            if let Some(g) = guard {
-                collect_direct_calls_in_expr(g, out);
-            }
-            collect_direct_calls_in_expr(body, out);
-        }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_direct_calls_in_expr(lo, out);
             collect_direct_calls_in_expr(hi, out);
@@ -531,7 +525,6 @@ fn collect_direct_calls_in_expr(expr: &Expr, out: &mut BTreeSet<String>) {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
-        | ExprKind::TypeImplements { .. }
         | ExprKind::UnitValue { .. }
         | ExprKind::QuoteExpr(_)
         | ExprKind::QuoteItems(_) => {}
@@ -880,7 +873,6 @@ fn expr_has_loop_spec(expr: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
-        | ExprKind::TypeImplements { .. }
         | ExprKind::UnitValue { .. } => false,
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => block_has_loop_spec(b),
         ExprKind::If { cond, then_block, else_branch }
@@ -923,9 +915,6 @@ fn expr_has_loop_spec(expr: &Expr) -> bool {
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             expr_has_loop_spec(lo) || expr_has_loop_spec(hi) || expr_has_loop_spec(body)
-        }
-        ExprKind::Forall { guard, body, .. } => {
-            guard.as_deref().is_some_and(expr_has_loop_spec) || expr_has_loop_spec(body)
         }
         ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => false,
     }

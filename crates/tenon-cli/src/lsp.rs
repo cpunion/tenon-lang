@@ -966,10 +966,11 @@ impl LspServer {
         }
 
         for kw in [
-            "fn", "pure", "comptime", "macro", "record", "enum", "interface", "impl", "type",
-            "const", "union", "bitfield", "import", "pub", "unsafe", "defer", "test", "where",
-            "requires", "ensures", "match", "if", "else", "while", "for", "in", "return", "let",
-            "var", "inout", "dyn", "async", "await", "extern", "true", "false",
+            "fn", "pure", "comptime", "macro", "quote", "record", "enum", "interface", "impl",
+            "type", "const", "union", "bitfield", "import", "as", "pub", "unsafe", "defer", "test",
+            "where", "requires", "ensures", "invariant", "decreases", "match", "if", "else",
+            "while", "for", "in", "break", "continue", "return", "let", "var", "assert", "mutate",
+            "inout", "dyn", "async", "await", "extern", "true", "false",
         ] {
             if seen.insert(kw.into()) {
                 items.push(json!({ "label": kw, "kind": 14, "detail": "keyword" }));
@@ -1836,12 +1837,13 @@ impl LspServer {
                         push_sem_tok(&mut data, &mut prev_line, &mut prev_col, l_idx as u32, start as u32, (i - start) as u32, 7, 0);
                     } else if matches!(
                         word,
-                        "pub" | "fn" | "pure" | "async" | "unsafe" | "comptime" | "macro" | "attr"
-                            | "record" | "enum" | "interface" | "impl" | "type" | "const" | "let"
-                            | "var" | "if" | "else" | "match" | "while" | "for" | "in" | "return"
-                            | "break" | "continue" | "defer" | "assert" | "mutate" | "import" | "as"
-                            | "where" | "requires" | "ensures" | "invariant" | "decreases" | "old"
-                            | "forall" | "exists" | "inout" | "dyn"
+                        "pub" | "fn" | "pure" | "async" | "await" | "unsafe" | "comptime" | "macro"
+                            | "quote" | "attr" | "record" | "enum" | "interface" | "impl" | "type"
+                            | "const" | "extern" | "bitfield" | "union" | "test" | "let" | "var"
+                            | "if" | "else" | "match" | "while" | "for" | "in" | "return" | "break"
+                            | "continue" | "defer" | "assert" | "mutate" | "import" | "as" | "where"
+                            | "requires" | "ensures" | "invariant" | "decreases" | "old" | "forall"
+                            | "exists" | "inout" | "dyn" | "true" | "false"
                     ) {
                         push_sem_tok(&mut data, &mut prev_line, &mut prev_col, l_idx as u32, start as u32, word.len() as u32, 0, 0);
                     } else if matches!(word, "ghost" | "lemma") {
@@ -2827,6 +2829,13 @@ fn builtin_hover(word: &str) -> Option<String> {
         "lemma" => "`lemma name(...) requires ... ensures ... { ... }`: Zero-overhead proof lemma whose `ensures` facts are injected into callers.",
         "old" => "`old(expr)`: Refers to the pre-state value of an `inout` parameter or field inside `ensures` postconditions.",
         "decreases" => "`decreases expr`: Loop termination variant proved `>= 0` and strictly decreasing on every `while` iteration (`E0433`).",
+        "quote" => "`quote expr { ... }` / `quote items { ... }`: Hygienic AST fragment quoting for declarative macros (ADR-0004).",
+        "unquote" => "`unquote(x)`: Splices a macro argument AST into a hygienic `quote` fragment while preserving caller lexical bindings.",
+        "implements" => "`implements[T, I]() Bool`: Compile-time predicate testing whether type `T` implements interface `I`.",
+        "has_attr" => "`has_attr(info, \"name\") Bool`: Compile-time reflection helper checking whether a `TypeInfo` or `FieldInfo` carries attribute `@name` (ADR-0005).",
+        "derive_impl" => "`@derive_impl(Trait)`: Registers a `comptime fn(info TypeInfo) Text` generator invoked by `@derive(Trait)` (ADR-0005).",
+        "strict_match" => "`@strict_match`: Enforces explicit pattern coverage without top-level wildcard `_` fallback (`E0302`, ADR-0004).",
+        "migration" => "`@migration(entity = \"T\", from = \"v1\", to = \"v2\", down = fn_name, retain = [...])`: Registers pure-function schema evolution verified by `tenon evolve check` (ADR-0002).",
         _ => return None,
     };
     Some(desc.to_string())

@@ -61,6 +61,13 @@ pub pure fn list_iter[T](xs List[T]) ListIter[T] {
     ListIter { data = xs, idx = 0 }
 }
 
+impl[T] List[T] {
+    /// Returns a zero-copy lazy iterator over the elements of `self`.
+    pub pure fn iter(self) ListIter[T] {
+        list_iter(self)
+    }
+}
+
 impl[T] Iterator for ListIter[T] {
     type Item = T
 

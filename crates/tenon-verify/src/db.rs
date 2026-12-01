@@ -115,7 +115,6 @@ pub fn program_signature_hash(prog: &Program) -> String {
             Item::TypeAlias(tenon_syntax::TypeAliasDecl {
                 attrs,
                 is_pub,
-                is_distinct,
                 name,
                 type_params,
                 type_param_bounds,
@@ -126,9 +125,8 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 span: _,
             }) => {
                 sig_buf.push_str(&format!(
-                    "ta:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
+                    "ta:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
                     is_pub,
-                    is_distinct,
                     name,
                     attrs,
                     type_params,
@@ -148,12 +146,10 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 type_param_defaults,
                 fields,
                 where_clauses,
-                invariants,
-                methods,
                 span: _,
             }) => {
                 sig_buf.push_str(&format!(
-                    "rec:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
+                    "rec:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
                     is_pub,
                     name,
                     attrs,
@@ -161,13 +157,8 @@ pub fn program_signature_hash(prog: &Program) -> String {
                     type_param_bounds,
                     type_param_defaults,
                     fields,
-                    where_clauses,
-                    invariants
+                    where_clauses
                 ));
-                for m in methods {
-                    sig_buf.push_str("  rec_m:");
-                    hash_fn_signature(m, &mut sig_buf);
-                }
             }
             Item::Enum(tenon_syntax::EnumDecl {
                 attrs,
@@ -324,11 +315,6 @@ pub fn program_fn_body_hashes(prog: &Program) -> BTreeMap<String, String> {
                     format!("{}::{}", imp.target_ty.display_name(), m.name),
                     sha256_hex(s.as_bytes()),
                 );
-            }
-        } else if let Item::Record(r) = item {
-            for m in &r.methods {
-                let s = format!("{:?}", m.body);
-                out.insert(format!("{}::{}", r.name, m.name), sha256_hex(s.as_bytes()));
             }
         }
     }

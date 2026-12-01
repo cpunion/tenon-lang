@@ -161,7 +161,6 @@ pub struct ImplDecl {
 pub struct TypeAliasDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
-    pub is_distinct: bool,
     pub name: String,
     pub type_params: Vec<String>,
     #[serde(default)]
@@ -187,15 +186,12 @@ pub struct RecordDecl {
     pub type_param_defaults: BTreeMap<String, TypeExpr>,
     pub fields: Vec<FieldDecl>,
     pub where_clauses: Vec<Expr>,
-    pub invariants: Vec<NamedExpr>,
-    pub methods: Vec<FnDecl>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDecl {
     pub attrs: Vec<Attr>,
-    pub axis: Option<String>,
     pub name: String,
     pub ty: TypeExpr,
     pub predicate: Option<Expr>,
@@ -406,8 +402,6 @@ pub struct ProtocolDecl {
     pub kind: Option<String>,
     pub name: String,
     pub type_params: Vec<String>,
-    pub satisfies: Vec<Expr>,
-    pub faults: Vec<String>,
     pub state_vars: Vec<ProtocolVarDecl>,
     pub actions: Vec<ProtocolActionDecl>,
     pub fault_actions: Vec<ProtocolActionDecl>,
@@ -762,12 +756,8 @@ pub enum ExprKind {
     },
     /// Hygienic quoted expression fragment: `quote expr { ... }` (ADR-0004).
     QuoteExpr(Block),
-    /// Hygienic quoted declaration/item fragment: `quote items { ... }` / `quote decl { ... }` (ADR-0004).
+    /// Hygienic quoted declaration/item fragment: `quote items { ... }` (ADR-0004).
     QuoteItems(Vec<Item>),
-    TypeImplements {
-        ty: TypeExpr,
-        interface: String,
-    },
     If {
         cond: Box<Expr>,
         then_block: Block,
@@ -785,11 +775,6 @@ pub enum ExprKind {
         var: String,
         lo: Box<Expr>,
         hi: Box<Expr>,
-        body: Box<Expr>,
-    },
-    Forall {
-        binders: Vec<(String, TypeExpr)>,
-        guard: Option<Box<Expr>>,
         body: Box<Expr>,
     },
     UnitValue {

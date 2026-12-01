@@ -8,6 +8,7 @@
 
 import "std/core/types.tn"
 import "std/core/ops.tn"
+import "std/core/iter.tn"
 import "std/collections/map.tn"
 
 pub record Set[T Hash + Eq] {
@@ -375,6 +376,11 @@ impl[T Hash + Eq] Set[T] {
 
     pub pure fn items(self) List[T] {
         self.items
+    }
+
+    /// Zero-allocation lazy iterator over set elements.
+    pub pure fn iter(self) ListIter[T] {
+        list_iter(self.items)
     }
 
     pub pure fn clear(inout self) {

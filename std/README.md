@@ -63,6 +63,6 @@ The Tenon Standard Library follows a **layered, pure-Tenon-first, formally verif
 
 ## Completed Roadmap Milestones (2026-12)
 
-- **Language-Coupled Zero-Cost Iterators (`std/core/iter.tn`)**: Implemented atop ADR-0004 generic associated types (`Iterator { type Item }`), providing lazy `take`/`skip`/`map`/`filter`/`zip`/`enumerate`/`fold`/`collect`/`any`/`all`/`find`/`nth` without intermediate `List` allocations, plus `Deque.iter()`.
+- **Language-Coupled Zero-Cost Iterators (`std/core/iter.tn`)**: Implemented atop ADR-0004 generic associated types (`Iterator { type Item }`), providing lazy `take`/`skip`/`map`/`filter`/`zip`/`enumerate`/`fold`/`collect`/`any`/`all`/`find`/`nth` without intermediate `List` allocations, integrated across `List.iter()`, `Deque.iter()`, `Map.{iter,keys_iter,values_iter}()`, `Set.iter()`, and O(log n)-space in-order `OrderedMap.iter()` / `OrderedSet.iter()`.
 - **Unicode Extended Tables (`std/text/unicode.tn`)**: Implemented Unicode SpecialCasing full case folding (`ß` -> `"ss"`, `ﬁ` -> `"fi"`, Greek final sigma `ς` -> `σ`) and UAX #29 extended grapheme cluster segmentation (CRLF, combining marks, Hangul Jamo/syllables, regional indicator pairs, ZWJ emoji sequences).
 - **Freestanding / Embedded Profile (`std/core/freestanding.tn`)**: Implemented formal `@no_heap_alloc` ring buffer, bump arena offset allocator, CRC-16/CRC-32, and Q16.16 fixed-point arithmetic statically verified by Tenon's `E0701` checker.

@@ -6582,7 +6582,7 @@ pub record BytePair {
 
 pub record BadInvRec {
     x Int
-    invariant nonneg: x >= 0
+    where x >= 0
 }
 
 // --- 1. Exact two's-complement scalar integer casts & narrow widths ---

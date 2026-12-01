@@ -126,8 +126,7 @@ fn expr_has_unsafe_or_control_exit(expr: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => false,
+        | ExprKind::UnitValue { .. } => false,
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
             start: left,
@@ -192,12 +191,6 @@ fn expr_has_unsafe_or_control_exit(expr: &Expr) -> bool {
                 || expr_has_unsafe_or_control_exit(hi)
                 || expr_has_unsafe_or_control_exit(body)
         }
-        ExprKind::Forall { guard, body, .. } => {
-            guard
-                .as_deref()
-                .is_some_and(expr_has_unsafe_or_control_exit)
-                || expr_has_unsafe_or_control_exit(body)
-        }
         ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => true,
     }
 }
@@ -251,8 +244,7 @@ fn expr_mentions_ident(expr: &Expr, var: &str) -> bool {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => false,
+        | ExprKind::UnitValue { .. } => false,
         ExprKind::Ident(s) => s == var,
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
@@ -315,12 +307,6 @@ fn expr_mentions_ident(expr: &Expr, var: &str) -> bool {
                 || expr_mentions_ident(hi, var)
                 || expr_mentions_ident(body, var)
         }
-        ExprKind::Forall { guard, body, .. } => {
-            guard
-                .as_deref()
-                .is_some_and(|g| expr_mentions_ident(g, var))
-                || expr_mentions_ident(body, var)
-        }
         ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => false,
     }
 }
@@ -355,8 +341,7 @@ fn expr_is_pure_read_only(expr: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => true,
+        | ExprKind::UnitValue { .. } => true,
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
             start: left,
@@ -399,9 +384,6 @@ fn expr_is_pure_read_only(expr: &Expr) -> bool {
             expr_is_pure_read_only(lo)
                 && expr_is_pure_read_only(hi)
                 && expr_is_pure_read_only(body)
-        }
-        ExprKind::Forall { guard, body, .. } => {
-            guard.as_deref().is_none_or(expr_is_pure_read_only) && expr_is_pure_read_only(body)
         }
         ExprKind::Call { .. }
         | ExprKind::Lambda { .. }

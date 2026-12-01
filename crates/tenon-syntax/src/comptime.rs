@@ -692,15 +692,6 @@ fn expand_item(ctx: &ComptimeContext, item: &mut Item) -> Result<(), String> {
             for w in &mut r.where_clauses {
                 expand_expr(ctx, w, &tp, &vt, 0)?;
             }
-            for m in &mut r.methods {
-                let mut mtp = tp.clone();
-                mtp.extend(m.type_params.iter().cloned());
-                let mut mvt = BTreeMap::new();
-                for p in &m.params {
-                    mvt.insert(p.name.clone(), p.ty.clone());
-                }
-                expand_block(ctx, &mut m.body, &mtp, &mut mvt, 0)?;
-            }
         }
         Item::Impl(imp) => {
             let mut tp: BTreeSet<String> = imp.type_params.iter().cloned().collect();
@@ -945,16 +936,6 @@ fn expand_expr(
             let mut expanded = expand_expr_macro(ctx, &mname, &margs, var_types, sp)?;
             expand_expr(ctx, &mut expanded, type_params, var_types, depth + 1)?;
             *expr = expanded;
-            return Ok(());
-        }
-        ExprKind::TypeImplements { ty, interface } => {
-            if !type_mentions_type_params(ty, type_params) {
-                let b = ctx.type_implements(ty, interface);
-                *expr = Expr {
-                    kind: ExprKind::Bool(b),
-                    span: expr.span,
-                };
-            }
             return Ok(());
         }
         ExprKind::Call { callee, args } => {
@@ -1423,9 +1404,6 @@ impl<'a> Evaluator<'a> {
                     "undefined identifier `{}` in comptime at {}",
                     name, expr.span
                 )))
-            }
-            ExprKind::TypeImplements { ty, interface } => {
-                Ok(CtVal::Bool(self.ctx.type_implements(ty, interface)))
             }
             ExprKind::Unary { op, expr: inner } => {
                 let v = self.eval_expr_env(inner, env)?;
@@ -2091,7 +2069,6 @@ fn expr_mentions_type_params(expr: &Expr, tps: &BTreeSet<String>) -> bool {
     }
     match &expr.kind {
         ExprKind::Ident(s) => tps.contains(s),
-        ExprKind::TypeImplements { ty, .. } => type_mentions_type_params(ty, tps),
         ExprKind::GenericInst { expr: inner, type_args } => {
             expr_mentions_type_params(inner, tps)
                 || type_args.iter().any(|t| type_mentions_type_params(t, tps))

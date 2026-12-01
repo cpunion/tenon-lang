@@ -1193,9 +1193,6 @@ fn rewrite_item_bindings(item: &mut Item, bindings: &LocalBindings) {
             for w in &mut r.where_clauses {
                 rewrite_expr_bindings(w, bindings);
             }
-            for m in &mut r.methods {
-                rewrite_fn_bindings(m, bindings);
-            }
         }
         Item::Enum(e) => {
             for v in &mut e.variants {
@@ -1380,12 +1377,6 @@ fn rewrite_expr_bindings(expr: &mut Expr, bindings: &LocalBindings) {
         ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
             rewrite_expr_bindings(inner, bindings);
             rewrite_type_bindings(ty, bindings);
-        }
-        ExprKind::TypeImplements { ty, interface } => {
-            rewrite_type_bindings(ty, bindings);
-            if let Some(resolved) = resolve_qualified_symbol(interface, bindings) {
-                *interface = resolved;
-            }
         }
         ExprKind::Range { start, end } => {
             rewrite_expr_bindings(start, bindings);
