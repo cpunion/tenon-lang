@@ -4421,48 +4421,14 @@ impl<'a> LensEval<'a> {
         Vec::new()
     }
 
-    /// Merges two optional `TypeExpr`s (preferring `primary`'s non-`Any` type arguments and
-    /// falling back to `fallback` when `primary` is missing or `Any`), matching `if`/`match`
-    /// branch type inference where `Some(a: RR)` beats `t: Option[R]` while `Result[RR, Any]`
-    /// combined with `Result[R, Int]` yields `Result[RR, Int]`.
+    /// Selects the branch-merged `decl_ty` matching `lower_interfaces.rs:1208-1217`:
+    /// `if` keeps the `then` branch's static type whenever it is not top-level `Any` —
+    /// it does NOT fill inner `Any` type arguments (e.g. `Result[Int, Any]` or `Option[Any]`)
+    /// from the `else` branch.
     fn merge_decl_ty(primary: Option<TypeExpr>, fallback: Option<TypeExpr>) -> Option<TypeExpr> {
-        match (primary, fallback) {
-            (Some(p), Some(f)) => {
-                if matches!(&p, TypeExpr::Named { name, .. } if name == "Any") {
-                    return Some(f);
-                }
-                match (p, f) {
-                    (
-                        TypeExpr::Named {
-                            name: pn,
-                            version: pv,
-                            args: pa,
-                            span: ps,
-                        },
-                        TypeExpr::Named {
-                            name: fn_,
-                            args: fa,
-                            ..
-                        },
-                    ) if pn == fn_ && pa.len() == fa.len() && !pa.is_empty() => {
-                        let merged_args = pa
-                            .into_iter()
-                            .zip(fa.into_iter())
-                            .map(|(a, b)| Self::merge_decl_ty(Some(a), Some(b)).unwrap())
-                            .collect();
-                        Some(TypeExpr::Named {
-                            name: pn,
-                            version: pv,
-                            args: merged_args,
-                            span: ps,
-                        })
-                    }
-                    (p, _) => Some(p),
-                }
-            }
-            (Some(p), None) => Some(p),
-            (None, Some(f)) => Some(f),
-            (None, None) => None,
+        match primary {
+            Some(p) if !matches!(&p, TypeExpr::Named { name, .. } if name == "Any") => Some(p),
+            _ => fallback,
         }
     }
 
@@ -4677,7 +4643,19 @@ impl<'a> LensEval<'a> {
                 fields,
             } => {
                 match base {
-                    TypeExpr::Named { name: exp_name, .. } if *exp_name == name => {}
+                    TypeExpr::Named {
+                        name: exp_name,
+                        version: exp_ver,
+                        ..
+                    } if *exp_name == name => {
+                        if let (Some(a), Some(b)) = (exp_ver.as_ref(), version.as_ref()) {
+                            if a != b {
+                                return Err(format!(
+                                    "record version mismatch across match arms: `{exp_name}@{a}` vs `{name}@{b}`"
+                                ));
+                            }
+                        }
+                    }
                     _ => {
                         return Err(format!(
                             "record type mismatch across match arms: `{}` vs `{}`",
@@ -4796,10 +4774,13 @@ impl<'a> LensEval<'a> {
                 span: dummy_span,
             }),
             SymVal::Record {
-                source_ty, name, ..
+                source_ty,
+                name,
+                version,
+                ..
             } => Some(TypeExpr::Named {
                 name: source_ty.clone().unwrap_or_else(|| name.clone()),
-                version: None,
+                version: version.clone(),
                 args: Vec::new(),
                 span: dummy_span,
             }),
@@ -4969,61 +4950,98 @@ impl<'a> LensEval<'a> {
         }
     }
 
-    /// Lightweight static `TypeExpr` inference matching `lower_interfaces.rs::infer_expr_ty`
-    /// so dead/untaken `match` arms (including nested `match` on generic `Option[T]` / `Result[T, E]`)
-    /// preserve complete generic/alias types.
+    /// Static `TypeExpr` inference matching `lower_interfaces.rs::infer_expr_ty` so dead/untaken
+    /// `match` arms (including nested `match` on generic `Option[T]` / `Result[T, E]`, bitwise
+    /// operations, and versioned records) preserve exact types. Returns `Ok(Any)` ONLY when
+    /// `lower_interfaces.rs` itself infers `Any`; unrecognized/unsupported expressions return `Err`
+    /// so `eval_match` fails closed instead of silently falling through to a later arm.
     fn infer_expr_static_ty(
         &self,
         expr: &Expr,
         ty_env: &BTreeMap<String, TypeExpr>,
         defs: TypeDefs<'_>,
-    ) -> Option<TypeExpr> {
+    ) -> Result<TypeExpr, String> {
         let mk_named = |name: &str| TypeExpr::Named {
             name: name.to_string(),
             version: None,
             args: Vec::new(),
             span: expr.span,
         };
+        let is_any = |ty: &TypeExpr| matches!(ty, TypeExpr::Named { name, .. } if name == "Any");
+        let is_scalar = |ty: &TypeExpr| {
+            resolve_alias_base(ty, defs.aliases)
+                .ok()
+                .is_some_and(|b| matches!(b, TypeExpr::Named { name, args, .. } if args.is_empty() && ScalarKind::from_name(name).is_some()))
+        };
         match &expr.kind {
-            ExprKind::Int(_) => Some(mk_named("Int")),
-            ExprKind::Bool(_) => Some(mk_named("Bool")),
-            ExprKind::Str(_) => Some(mk_named("Text")),
+            ExprKind::Int(_) => Ok(mk_named("Int")),
+            ExprKind::Float(_) => Ok(mk_named("Float")),
+            ExprKind::Bool(_) => Ok(mk_named("Bool")),
+            ExprKind::Str(_) => Ok(mk_named("Text")),
             ExprKind::Ident(s) => {
-                if let Some(t) = ty_env.get(s) {
-                    return Some(t.clone());
+                if s == "None" {
+                    return Ok(TypeExpr::Named {
+                        name: "Option".into(),
+                        version: None,
+                        args: vec![mk_named("Any")],
+                        span: expr.span,
+                    });
                 }
-                self.resolve_unqualified_variant(s)
-                    .ok()
-                    .flatten()
-                    .map(|en| mk_named(&en))
+                if let Some(t) = ty_env.get(s) {
+                    return Ok(t.clone());
+                }
+                if let Some(en) = self.resolve_unqualified_variant(s)? {
+                    return Ok(mk_named(&en));
+                }
+                Err(format!(
+                    "cannot statically determine type of identifier `{s}` in match arm"
+                ))
             }
-            ExprKind::RecordLit { name, .. } => Some(mk_named(name)),
+            ExprKind::RecordLit { name, version, .. } => Ok(TypeExpr::Named {
+                name: name.clone(),
+                version: version.clone(),
+                args: Vec::new(),
+                span: expr.span,
+            }),
             ExprKind::Tuple(es) => {
-                let elem_tys = es
-                    .iter()
-                    .map(|e| {
-                        self.infer_expr_static_ty(e, ty_env, defs)
-                            .unwrap_or_else(|| mk_named("Any"))
-                    })
-                    .collect();
-                Some(TypeExpr::Tuple(elem_tys, expr.span))
+                let mut elem_tys = Vec::with_capacity(es.len());
+                for e in es {
+                    elem_tys.push(self.infer_expr_static_ty(e, ty_env, defs)?);
+                }
+                Ok(TypeExpr::Tuple(elem_tys, expr.span))
             }
             ExprKind::TupleIndex { target, index } => {
                 let tt = self.infer_expr_static_ty(target, ty_env, defs)?;
-                if let Ok(TypeExpr::Tuple(elems, _)) = resolve_alias_base(&tt, defs.aliases) {
-                    return elems.get(*index).cloned();
+                if is_any(&tt) {
+                    return Ok(mk_named("Any"));
                 }
-                None
+                if let Ok(TypeExpr::Tuple(elems, _)) = resolve_alias_base(&tt, defs.aliases) {
+                    if let Some(et) = elems.get(*index) {
+                        return Ok(et.clone());
+                    }
+                }
+                Err(format!(
+                    "cannot statically determine tuple index `.{index}` type on `{}` in match arm",
+                    tt.display_name()
+                ))
             }
-            ExprKind::Cast { ty, .. } => Some(ty.clone()),
+            ExprKind::Cast { ty, .. } => Ok(ty.clone()),
             ExprKind::Unary {
                 op: UnOp::Not, ..
-            } => Some(mk_named("Bool")),
+            } => Ok(mk_named("Bool")),
             ExprKind::Unary {
-                op: UnOp::Neg,
+                op: UnOp::Neg | UnOp::BitNot,
                 expr: inner,
-            } => self.infer_expr_static_ty(inner, ty_env, defs),
+            } => {
+                let it = self.infer_expr_static_ty(inner, ty_env, defs)?;
+                if is_scalar(&it) {
+                    Ok(it)
+                } else {
+                    Ok(mk_named("Int"))
+                }
+            }
             ExprKind::Binary { op, left, right } => match op {
+                BinOp::Concat => Ok(mk_named("Text")),
                 BinOp::Eq
                 | BinOp::Ne
                 | BinOp::Lt
@@ -5031,45 +5049,75 @@ impl<'a> LensEval<'a> {
                 | BinOp::Gt
                 | BinOp::Ge
                 | BinOp::And
-                | BinOp::Or => Some(mk_named("Bool")),
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                    if matches!(left.kind, ExprKind::Int(_)) {
-                        self.infer_expr_static_ty(right, ty_env, defs)
+                | BinOp::Or
+                | BinOp::Implies => Ok(mk_named("Bool")),
+                BinOp::Add
+                | BinOp::Sub
+                | BinOp::Mul
+                | BinOp::Div
+                | BinOp::Mod
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr => {
+                    // Matches `lower_interfaces.rs:706-723`!
+                    let lt = self.infer_expr_static_ty(left, ty_env, defs)?;
+                    let rt = self.infer_expr_static_ty(right, ty_env, defs)?;
+                    if matches!(left.kind, ExprKind::Int(_) | ExprKind::Float(_)) && is_scalar(&rt)
+                    {
+                        Ok(rt)
+                    } else if is_scalar(&lt) {
+                        Ok(lt)
                     } else {
-                        self.infer_expr_static_ty(left, ty_env, defs)
+                        Ok(mk_named("Int"))
                     }
                 }
-                _ => None,
             },
             ExprKind::Field { target, field } => {
                 if let ExprKind::Ident(ename) = &target.kind {
                     if !ty_env.contains_key(ename) && self.known_enum_variants.contains_key(ename) {
-                        return Some(mk_named(ename));
+                        return Ok(mk_named(ename));
                     }
                 }
                 let tty = self.infer_expr_static_ty(target, ty_env, defs)?;
+                if is_any(&tty) {
+                    return Ok(mk_named("Any"));
+                }
                 if let Ok(TypeExpr::Named {
-                    name: base, args, ..
+                    name: base,
+                    version: rec_ver,
+                    args,
+                    ..
                 }) = resolve_alias_base(&tty, defs.aliases)
                 {
                     if args.is_empty() {
-                        if let Some(r) = defs.records.get(base).or_else(|| defs.archives.get(base))
+                        let rec_decl = if rec_ver.as_deref() == self.v1_ver && self.v1_ver.is_some()
                         {
+                            self.v1_defs.records.get(base)
+                        } else {
+                            defs.records
+                                .get(base)
+                                .or_else(|| defs.archives.get(base))
+                                .or_else(|| self.v1_defs.records.get(base))
+                        };
+                        if let Some(r) = rec_decl {
                             if let Some(f) = r.fields.iter().find(|f| f.name == *field) {
-                                return Some(f.ty.clone());
+                                return Ok(f.ty.clone());
                             }
                         }
                     }
                 }
-                None
+                Err(format!(
+                    "cannot statically determine field `.{field}` type on `{}` in match arm",
+                    tty.display_name()
+                ))
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(cname) => {
                     if cname == "Some" && args.len() == 1 {
-                        let inner = self
-                            .infer_expr_static_ty(&args[0].value, ty_env, defs)
-                            .unwrap_or_else(|| mk_named("Any"));
-                        return Some(TypeExpr::Named {
+                        let inner = self.infer_expr_static_ty(&args[0].value, ty_env, defs)?;
+                        return Ok(TypeExpr::Named {
                             name: "Option".into(),
                             version: None,
                             args: vec![inner],
@@ -5077,10 +5125,8 @@ impl<'a> LensEval<'a> {
                         });
                     }
                     if cname == "Ok" && args.len() == 1 {
-                        let inner = self
-                            .infer_expr_static_ty(&args[0].value, ty_env, defs)
-                            .unwrap_or_else(|| mk_named("Any"));
-                        return Some(TypeExpr::Named {
+                        let inner = self.infer_expr_static_ty(&args[0].value, ty_env, defs)?;
+                        return Ok(TypeExpr::Named {
                             name: "Result".into(),
                             version: None,
                             args: vec![inner, mk_named("Any")],
@@ -5088,10 +5134,8 @@ impl<'a> LensEval<'a> {
                         });
                     }
                     if cname == "Err" && args.len() == 1 {
-                        let inner = self
-                            .infer_expr_static_ty(&args[0].value, ty_env, defs)
-                            .unwrap_or_else(|| mk_named("Any"));
-                        return Some(TypeExpr::Named {
+                        let inner = self.infer_expr_static_ty(&args[0].value, ty_env, defs)?;
+                        return Ok(TypeExpr::Named {
                             name: "Result".into(),
                             version: None,
                             args: vec![mk_named("Any"), inner],
@@ -5099,27 +5143,29 @@ impl<'a> LensEval<'a> {
                         });
                     }
                     if let Some(f) = defs.pure_fns.get(cname) {
-                        if let Some(rt) = &f.ret_ty {
-                            return Some(rt.clone());
-                        }
+                        return Ok(f.ret_ty.clone().unwrap_or_else(|| mk_named("Any")));
                     }
-                    self.resolve_unqualified_variant(cname)
-                        .ok()
-                        .flatten()
-                        .map(|en| mk_named(&en))
+                    if let Some(en) = self.resolve_unqualified_variant(cname)? {
+                        return Ok(mk_named(&en));
+                    }
+                    Err(format!(
+                        "cannot statically determine return type of call `{cname}` in match arm"
+                    ))
                 }
                 ExprKind::Field { target, field } => {
                     if field == "eq" {
-                        return Some(mk_named("Bool"));
+                        return Ok(mk_named("Bool"));
                     }
                     if let ExprKind::Ident(ename) = &target.kind {
                         if self.known_enum_variants.contains_key(ename) {
-                            return Some(mk_named(ename));
+                            return Ok(mk_named(ename));
                         }
                     }
-                    None
+                    Err(format!(
+                        "cannot statically determine return type of method call `.{field}` in match arm"
+                    ))
                 }
-                _ => None,
+                _ => Err("cannot statically determine return type of indirect call in match arm".into()),
             },
             ExprKind::Block(b) => {
                 let mut local = ty_env.clone();
@@ -5128,27 +5174,25 @@ impl<'a> LensEval<'a> {
                         Stmt::Let {
                             name, value, ty, ..
                         } => {
-                            let inferred = ty
-                                .clone()
-                                .or_else(|| self.infer_expr_static_ty(value, &local, defs));
-                            if let Some(t) = inferred {
-                                local.insert(name.clone(), t);
-                            }
+                            let inferred = match ty {
+                                Some(t) => t.clone(),
+                                None => self.infer_expr_static_ty(value, &local, defs)?,
+                            };
+                            local.insert(name.clone(), inferred);
                         }
                         Stmt::LetTuple {
                             names, value, ty, ..
                         } => {
-                            let tuple_ty = ty
-                                .clone()
-                                .or_else(|| self.infer_expr_static_ty(value, &local, defs));
-                            if let Some(vt) = tuple_ty {
-                                if let Ok(TypeExpr::Tuple(elems, _)) =
-                                    resolve_alias_base(&vt, defs.aliases)
-                                {
-                                    for (nm, et) in names.iter().zip(elems.iter()) {
-                                        if nm != "_" {
-                                            local.insert(nm.clone(), et.clone());
-                                        }
+                            let vt = match ty {
+                                Some(t) => t.clone(),
+                                None => self.infer_expr_static_ty(value, &local, defs)?,
+                            };
+                            if let Ok(TypeExpr::Tuple(elems, _)) =
+                                resolve_alias_base(&vt, defs.aliases)
+                            {
+                                for (nm, et) in names.iter().zip(elems.iter()) {
+                                    if nm != "_" {
+                                        local.insert(nm.clone(), et.clone());
                                     }
                                 }
                             }
@@ -5156,9 +5200,10 @@ impl<'a> LensEval<'a> {
                         _ => {}
                     }
                 }
-                b.tail
-                    .as_deref()
-                    .and_then(|t| self.infer_expr_static_ty(t, &local, defs))
+                match b.tail.as_deref() {
+                    Some(t) => self.infer_expr_static_ty(t, &local, defs),
+                    None => Ok(mk_named("Any")),
+                }
             }
             ExprKind::If {
                 then_block,
@@ -5169,35 +5214,39 @@ impl<'a> LensEval<'a> {
                     kind: ExprKind::Block(then_block.clone()),
                     span: expr.span,
                 };
-                self.infer_expr_static_ty(&then_expr, ty_env, defs)
-                    .or_else(|| {
-                        else_branch
-                            .as_deref()
-                            .and_then(|e| self.infer_expr_static_ty(e, ty_env, defs))
-                    })
+                let tt = self.infer_expr_static_ty(&then_expr, ty_env, defs)?;
+                if !is_any(&tt) {
+                    return Ok(tt);
+                }
+                match else_branch.as_deref() {
+                    Some(eb) => self.infer_expr_static_ty(eb, ty_env, defs),
+                    None => Ok(mk_named("Any")),
+                }
             }
             ExprKind::Match { scrutinee, arms } => {
-                let scrut_ty = self.infer_expr_static_ty(scrutinee, ty_env, defs);
+                let scrut_ty = self.infer_expr_static_ty(scrutinee, ty_env, defs)?;
                 for arm in arms {
                     let mut arm_env = ty_env.clone();
                     for pat in &arm.patterns {
                         self.bind_pattern_static_tys(
                             None,
-                            scrut_ty.as_ref(),
+                            Some(&scrut_ty),
                             pat,
                             &mut arm_env,
                             defs,
                         );
                     }
-                    if let Some(t) = self.infer_expr_static_ty(&arm.body, &arm_env, defs) {
-                        if !matches!(&t, TypeExpr::Named { name, .. } if name == "Any") {
-                            return Some(t);
-                        }
+                    let t = self.infer_expr_static_ty(&arm.body, &arm_env, defs)?;
+                    if !is_any(&t) {
+                        return Ok(t);
                     }
                 }
-                None
+                Ok(mk_named("Any"))
             }
-            _ => None,
+            _ => Err(format!(
+                "cannot statically determine type of expression at line {} in match arm (fail-closed)",
+                expr.span.line
+            )),
         }
     }
 
@@ -6413,10 +6462,25 @@ impl<'a> LensEval<'a> {
                     let t = self.tag_of(&ename, s);
                     let mut possible_tags = BTreeSet::new();
                     possible_tags.insert(t);
+                    let decl_ty = if ename == "Option" && s == "None" {
+                        Some(TypeExpr::Named {
+                            name: "Option".into(),
+                            version: None,
+                            args: vec![TypeExpr::Named {
+                                name: "Any".into(),
+                                version: None,
+                                args: Vec::new(),
+                                span: expr.span,
+                            }],
+                            span: expr.span,
+                        })
+                    } else {
+                        None
+                    };
                     return Ok(SymVal::Enum {
                         enum_name: ename.clone(),
                         source_ty: Some(ename),
-                        decl_ty: None,
+                        decl_ty,
                         tag: t.to_string(),
                         possible_tags,
                         payloads: BTreeMap::new(),
@@ -6654,9 +6718,14 @@ impl<'a> LensEval<'a> {
                         pvals.push(self.eval_expr(&a.value, env, defs)?);
                     }
                     if enum_name == "Option" {
+                        if cname == "None" {
+                            return Err(
+                                "`None` is a unit value, not a callable constructor (matches E0201/E0207); write `None` instead of `None()`"
+                                    .into(),
+                            );
+                        }
                         let expected_arity = match cname {
                             "Some" => 1,
-                            "None" => 0,
                             _ => {
                                 return Err(format!(
                                     "unknown Option variant `{cname}` in migration lens"
@@ -7094,10 +7163,21 @@ impl<'a> LensEval<'a> {
             }
             Pattern::Int(n, _) => {
                 let t = Self::expect_int(sv)?;
-                let lit = if *n < 0 {
-                    format!("(- {})", -(*n as i128))
-                } else {
-                    n.to_string()
+                let lit = match sv {
+                    // Cranelift JIT and LLVM AOT compare `Pattern::Int(i64)` against the raw
+                    // 64-bit register via `icmp eq i64`, so a `UInt64` scrutinee matches the
+                    // unsigned 64-bit two's-complement bit-pattern of `n` (e.g. `-1` == `u64::MAX`).
+                    SymVal::Scalar {
+                        sort: ScalarSort::Int(ScalarKind::U64),
+                        ..
+                    } => (*n as u64).to_string(),
+                    _ => {
+                        if *n < 0 {
+                            format!("(- {})", -(*n as i128))
+                        } else {
+                            n.to_string()
+                        }
+                    }
                 };
                 Ok(Some((format!("(= {} {})", t, lit), BTreeMap::new())))
             }
@@ -7414,11 +7494,10 @@ impl<'a> LensEval<'a> {
                     defs,
                 );
             }
-            if let Some(arm_ty) = self.infer_expr_static_ty(&arm.body, &arm_ty_env, defs) {
-                if !matches!(&arm_ty, TypeExpr::Named { name, .. } if name == "Any") {
-                    acc = Self::adopt_static_ty(acc, &arm_ty, defs)?;
-                    break;
-                }
+            let arm_ty = self.infer_expr_static_ty(&arm.body, &arm_ty_env, defs)?;
+            if !matches!(&arm_ty, TypeExpr::Named { name, .. } if name == "Any") {
+                acc = Self::adopt_static_ty(acc, &arm_ty, defs)?;
+                break;
             }
         }
         Ok(acc)
@@ -16617,5 +16696,259 @@ evolution Box: v1 <-> v2 {
         )
         .unwrap();
         assert!(!check_evolution(&v1, &v2_bad).safe_to_release);
+    }
+
+    #[test]
+    fn round14_1_uint64_match_negative_int_literal_matches_64bit_bit_pattern() {
+        let v1 = parse(
+            r#"
+@evolve("u64pat.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |ty_name: &str, target: i64| {
+            parse(&format!(
+                r#"
+pub pure fn compute() Int {{
+    let a = (-1) as {ty_name}
+    match a {{
+        -1 => 7
+        _ => 0
+    }}
+}}
+@evolve("u64pat.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // `(-1) as UInt64` has bit-pattern `0xFFFF_FFFF_FFFF_FFFF`, matching `-1` in JIT & AOT -> 7!
+        assert!(check_evolution(&v1, &make_v2("UInt64", 7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("UInt64", 0)).safe_to_release);
+        // `(-1) as UInt8` is zero-extended `255` (`0x0000_0000_0000_00FF`), does NOT match `-1` -> 0!
+        assert!(check_evolution(&v1, &make_v2("UInt8", 0)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("UInt8", 7)).safe_to_release);
+    }
+
+    #[test]
+    fn round14_2_result_if_branch_keeps_first_branch_any_without_stealing_else_alias() {
+        let v1 = parse(
+            r#"
+@evolve("resany.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |then_expr: &str, target: i64| {
+            parse(&format!(
+                r#"
+interface Eq {{ fn eq(self, other Self) Bool }}
+pub record R {{ x Int }}
+pub type RR = R
+impl Eq for R {{ pure fn eq(self, other R) Bool {{ false }} }}
+impl Eq for RR {{ pure fn eq(self, other RR) Bool {{ true }} }}
+
+pub pure fn pick(k Bool, t Result[Int, RR]) Int {{
+    let b R = R {{ x = 4 }}
+    let q = if k {{ {then_expr} }} else {{ t }}
+    let y = match q {{
+        Err(v) => v
+        _ => b
+    }}
+    if y.eq(y) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("resany.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        let rr RR = R {{ x = 1 }}
+        let t Result[Int, RR] = Err(rr)
+        Box@v2 {{ v = o.v, flag = pick(o.v > 0, t) }}
+    }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // Bare `Ok(1)` infers `Result[Int, Any]`, so `match q` skips `Err(v: Any)` and uses `b: R` -> 0!
+        assert!(check_evolution(&v1, &make_v2("Ok(1)", 0)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("Ok(1)", 7)).safe_to_release);
+
+        // Explicit `Result[Int, RR]` annotation preserves `RR` -> 7!
+        let annotated = "{ let r Result[Int, RR] = Ok(1); r }";
+        assert!(check_evolution(&v1, &make_v2(annotated, 7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2(annotated, 0)).safe_to_release);
+    }
+
+    #[test]
+    fn round14_3_dead_match_arm_bitwise_exprs_preserve_static_int64_eq_and_unknown_fails_closed() {
+        let v1 = parse(
+            r#"
+@evolve("bitarm.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        for arm_expr in ["z & z", "z | z", "z ^ z", "z << 0", "z >> 0", "~z", "1 & z"] {
+            let make_v2 = |target: i64| {
+                parse(&format!(
+                    r#"
+interface Eq {{ fn eq(self, other Self) Bool }}
+impl Eq for Int {{ pure fn eq(self, other Int) Bool {{ false }} }}
+impl Eq for Int64 {{ pure fn eq(self, other Int64) Bool {{ true }} }}
+
+pub pure fn pick(p Option[Int64]) Int {{
+    let b Int = 1
+    let y = match p {{
+        Some(z) => {arm_expr}
+        _ => b
+    }}
+    if y.eq(y) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("bitarm.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+                ))
+                .unwrap()
+            };
+            assert!(
+                check_evolution(&v1, &make_v2(7)).safe_to_release,
+                "dead arm `{arm_expr}` on Option[Int64] must select Int64.eq -> 7"
+            );
+            assert!(
+                !check_evolution(&v1, &make_v2(0)).safe_to_release,
+                "dead arm `{arm_expr}` on Option[Int64] must reject Int.eq -> 0"
+            );
+        }
+
+        // Fail-closed check: an unrecognized expression in a dead first arm MUST fail closed,
+        // never silently skipping to the second arm!
+        let v2_unknown_arm = parse(
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+pub pure fn pick(p Option[Int64]) Int {
+    let b Int = 1
+    let y = match p {
+        Some(z) => z.unknown_method()
+        _ => b
+    }
+    if y.eq(y) { 7 } else { 0 }
+}
+@evolve("bitarm.Box")
+pub record Box { @field(1) v Int, @field(2) flag Int where self == 0 }
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = pick(None) } }
+    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(!check_evolution(&v1, &v2_unknown_arm).safe_to_release);
+    }
+
+    #[test]
+    fn round14_4_single_reachable_arm_match_rejects_mismatched_record_versions() {
+        let v1 = parse(
+            r#"
+@evolve("vermix.E")
+pub record E {
+    @field(1) a Int
+    @field(2) b Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |arm1_ver: &str| {
+            parse(&format!(
+                r#"
+@evolve("vermix.E")
+pub record E {{
+    @field(2) b Int
+    @field(1) a Int
+}}
+
+evolution E: v1 <-> v2 {{
+    up(o E@v1) E@v2 {{
+        let p Option[Int] = None
+        let q = match p {{
+            Some(_) => E@{arm1_ver} {{ a = o.a, b = o.b }}
+            _ => E@v2 {{ b = o.b, a = o.a }}
+        }}
+        E@v2 {{ b = q.b, a = q.a }}
+    }}
+    down(n E@v2) E@v1 {{
+        E@v1 {{ a = n.a, b = n.b }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        assert!(!check_evolution(&v1, &make_v2("v1")).safe_to_release);
+        assert!(check_evolution(&v1, &make_v2("v2")).safe_to_release);
+    }
+
+    #[test]
+    fn round14_5_none_call_rejected_matching_e0201_e0207() {
+        let v1 = parse(
+            r#"
+@evolve("nonecall.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |init_expr: &str| {
+            parse(&format!(
+                r#"
+pub pure fn compute() Int {{
+    let q Option[Int] = {init_expr}
+    match q {{
+        Some(x) => x
+        None => 7
+    }}
+}}
+@evolve("nonecall.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        assert!(!check_evolution(&v1, &make_v2("None()")).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("Option.None()")).safe_to_release);
+        assert!(check_evolution(&v1, &make_v2("None")).safe_to_release);
     }
 }
