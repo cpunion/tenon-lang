@@ -5490,3 +5490,173 @@ evolution Box: v1 <-> v2 {{
         );
     }
 }
+
+#[test]
+fn evolve_round15_jit_aot_verifier_parity_for_nested_any_dead_none_and_user_fn_none() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity15.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    let positive_cases: [(&str, &str, i64, i64); 2] = [
+        (
+            "nested_match_preserves_any_from_result_err",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(t Result[Int, Int64], p Option[Int]) Int {
+    let b Int = 1
+    let q = if false { Ok(1) } else { t }
+    let y = match q {
+        Err(v) => match p {
+            Some(_) => v
+            _ => b
+        }
+        _ => b
+    }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let t Result[Int, Int64] = Err(5 as Int64)
+    pick(t, None)
+}
+"#,
+            0,
+            7,
+        ),
+        (
+            "user_defined_pure_fn_none",
+            r#"
+pub pure fn None() Option[Int] { Some(7) }
+pub pure fn compute() Int {
+    let q = None()
+    match q {
+        Some(x) => x
+        None => 0
+    }
+}
+"#,
+            7,
+            0,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r15_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity15.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity: dead match arm calling `None()` / `Option.None()` fails BOTH compiler & verifier!
+    for (label, expected_code, dead_arm) in [
+        ("dead_arm_none_call", "E0201", "None()"),
+        ("dead_arm_option_none_call", "E0207", "Option.None()"),
+    ] {
+        let body = format!(
+            r#"
+pub pure fn compute() Int {{
+    let p Option[Int] = None
+    let q = match p {{
+        None => None
+        Some(_) => {dead_arm}
+    }}
+    match q {{ Some(x) => x  None => 7 }}
+}}
+"#
+        );
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == expected_code),
+            "normal compiler must reject {label} with {expected_code}: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity15.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching {expected_code}"
+        );
+    }
+}
