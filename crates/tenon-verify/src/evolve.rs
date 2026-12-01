@@ -4386,11 +4386,50 @@ impl<'a> LensEval<'a> {
         }
     }
 
+    /// Resolves the declared payload `TypeExpr`s for `variant` on an enum/Option/Result `TypeExpr`.
+    fn enum_variant_payload_tys(
+        ty: &TypeExpr,
+        variant: &str,
+        defs: TypeDefs<'_>,
+    ) -> Vec<TypeExpr> {
+        let Ok(base) = resolve_alias_base(ty, defs.aliases) else {
+            return Vec::new();
+        };
+        if let Some(inner) = option_inner_type(base) {
+            return if variant == "Some" {
+                vec![inner.clone()]
+            } else {
+                Vec::new()
+            };
+        }
+        if let Some((ok_ty, err_ty)) = result_inner_types(base) {
+            return match variant {
+                "Ok" => vec![ok_ty.clone()],
+                "Err" => vec![err_ty.clone()],
+                _ => Vec::new(),
+            };
+        }
+        if let TypeExpr::Named { name, args, .. } = base {
+            if args.is_empty() {
+                if let Some(ed) = defs.enums.get(name) {
+                    if let Some(vdecl) = ed.variants.iter().find(|v| v.name == variant) {
+                        return vdecl.fields.iter().map(|f| f.ty.clone()).collect();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Adopts the static type & scalar sort (recursively) from `template` onto `val` so `if`/`match`
     /// branch merging preserves BOTH the frontend-inferred expression type (matching
     /// `lower_interfaces.rs:1208-1230`) AND the 64-bit register signedness/interpretation used
     /// by Cranelift JIT and LLVM AOT (`llvm_aot.rs:4678, 9147`).
-    fn adopt_source_ty(val: SymVal, template: &SymVal) -> Result<SymVal, String> {
+    fn adopt_source_ty(
+        val: SymVal,
+        template: &SymVal,
+        defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
         match (val, template) {
             (
                 SymVal::Scalar {
@@ -4437,7 +4476,7 @@ impl<'a> LensEval<'a> {
                 let mut new_fields = BTreeMap::new();
                 for (k, v) in fields {
                     let nv = match tmpl_fields.get(&k) {
-                        Some(tv) => Self::adopt_source_ty(v, tv)?,
+                        Some(tv) => Self::adopt_source_ty(v, tv, defs)?,
                         None => v,
                     };
                     new_fields.insert(k, nv);
@@ -4465,22 +4504,38 @@ impl<'a> LensEval<'a> {
                     ..
                 },
             ) => {
+                let eff_decl = tmpl_decl.clone().or(decl_ty);
                 let mut new_payloads = BTreeMap::new();
                 for (k, pvals) in payloads {
                     let np = match tmpl_payloads.get(&k) {
                         Some(tpvals) if tpvals.len() == pvals.len() => pvals
                             .into_iter()
                             .zip(tpvals.iter())
-                            .map(|(v, tv)| Self::adopt_source_ty(v, tv))
+                            .map(|(v, tv)| Self::adopt_source_ty(v, tv, defs))
                             .collect::<Result<Vec<_>, _>>()?,
-                        _ => pvals,
+                        _ => {
+                            if let Some(dt) = eff_decl.as_ref() {
+                                let ptys = Self::enum_variant_payload_tys(dt, &k, defs);
+                                if ptys.len() == pvals.len() {
+                                    pvals
+                                        .into_iter()
+                                        .zip(ptys.iter())
+                                        .map(|(v, pt)| Self::adopt_static_ty(v, pt, defs))
+                                        .collect::<Result<Vec<_>, _>>()?
+                                } else {
+                                    pvals
+                                }
+                            } else {
+                                pvals
+                            }
+                        }
                     };
                     new_payloads.insert(k, np);
                 }
                 Ok(SymVal::Enum {
                     enum_name,
                     source_ty: tmpl_ty.clone().or(source_ty),
-                    decl_ty: tmpl_decl.clone().or(decl_ty),
+                    decl_ty: eff_decl,
                     tag,
                     possible_tags,
                     payloads: new_payloads,
@@ -4490,7 +4545,7 @@ impl<'a> LensEval<'a> {
                 let new_elems = elems
                     .into_iter()
                     .zip(tmpl_elems.iter())
-                    .map(|(v, tv)| Self::adopt_source_ty(v, tv))
+                    .map(|(v, tv)| Self::adopt_source_ty(v, tv, defs))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(SymVal::Tuple(new_elems))
             }
@@ -4505,6 +4560,7 @@ impl<'a> LensEval<'a> {
             }
             _ => None,
         };
+        let base = resolve_alias_base(ty, defs.aliases).unwrap_or(ty);
         match val {
             SymVal::Scalar {
                 sort,
@@ -4537,6 +4593,19 @@ impl<'a> LensEval<'a> {
                 source_ty: top_name.or(source_ty),
                 fields,
             }),
+            SymVal::Tuple(elems) => {
+                if let TypeExpr::Tuple(etys, _) = base {
+                    if etys.len() == elems.len() {
+                        let new_elems = elems
+                            .into_iter()
+                            .zip(etys.iter())
+                            .map(|(v, et)| Self::adopt_static_ty(v, et, defs))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        return Ok(SymVal::Tuple(new_elems));
+                    }
+                }
+                Ok(SymVal::Tuple(elems))
+            }
             SymVal::Enum {
                 enum_name,
                 source_ty,
@@ -4546,16 +4615,35 @@ impl<'a> LensEval<'a> {
                 payloads,
             } => {
                 let is_any = matches!(ty, TypeExpr::Named { name, .. } if name == "Any");
+                let new_decl = if !is_any { Some(ty.clone()) } else { decl_ty };
+                let new_payloads = if let Some(dt) = new_decl.as_ref() {
+                    let mut out = BTreeMap::new();
+                    for (k, pvals) in payloads {
+                        let ptys = Self::enum_variant_payload_tys(dt, &k, defs);
+                        let np = if ptys.len() == pvals.len() {
+                            pvals
+                                .into_iter()
+                                .zip(ptys.iter())
+                                .map(|(v, pt)| Self::adopt_static_ty(v, pt, defs))
+                                .collect::<Result<Vec<_>, _>>()?
+                        } else {
+                            pvals
+                        };
+                        out.insert(k, np);
+                    }
+                    out
+                } else {
+                    payloads
+                };
                 Ok(SymVal::Enum {
                     enum_name,
                     source_ty: top_name.or(source_ty),
-                    decl_ty: if !is_any { Some(ty.clone()) } else { decl_ty },
+                    decl_ty: new_decl,
                     tag,
                     possible_tags,
-                    payloads,
+                    payloads: new_payloads,
                 })
             }
-            other => Ok(other),
         }
     }
 
@@ -4919,16 +5007,31 @@ impl<'a> LensEval<'a> {
             ExprKind::Block(b) => {
                 let mut local = ty_env.clone();
                 for stmt in &b.stmts {
-                    if let Stmt::Let {
-                        name, value, ty, ..
-                    } = stmt
-                    {
-                        let inferred = ty
-                            .clone()
-                            .or_else(|| self.infer_expr_static_ty(value, &local, defs));
-                        if let Some(t) = inferred {
-                            local.insert(name.clone(), t);
+                    match stmt {
+                        Stmt::Let {
+                            name, value, ty, ..
+                        } => {
+                            let inferred = ty
+                                .clone()
+                                .or_else(|| self.infer_expr_static_ty(value, &local, defs));
+                            if let Some(t) = inferred {
+                                local.insert(name.clone(), t);
+                            }
                         }
+                        Stmt::LetTuple { names, value, .. } => {
+                            if let Some(vt) = self.infer_expr_static_ty(value, &local, defs) {
+                                if let Ok(TypeExpr::Tuple(elems, _)) =
+                                    resolve_alias_base(&vt, defs.aliases)
+                                {
+                                    for (nm, et) in names.iter().zip(elems.iter()) {
+                                        if nm != "_" {
+                                            local.insert(nm.clone(), et.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 b.tail
@@ -4976,14 +5079,20 @@ impl<'a> LensEval<'a> {
         }
     }
 
-    fn merge_sym(&self, cond: &str, t: SymVal, e: SymVal) -> Result<SymVal, String> {
+    fn merge_sym(
+        &self,
+        cond: &str,
+        t: SymVal,
+        e: SymVal,
+        defs: TypeDefs<'_>,
+    ) -> Result<SymVal, String> {
         if cond == "true" {
             return Ok(t);
         }
         if cond == "false" {
             // Preserve `then`-branch static type & 64-bit scalar sort matching
             // `lower_interfaces.rs:1208-1217` and `llvm_aot.rs:4678, 9147`.
-            return Self::adopt_source_ty(e, &t);
+            return Self::adopt_source_ty(e, &t, defs);
         }
         match (t, e) {
             (
@@ -5051,10 +5160,27 @@ impl<'a> LensEval<'a> {
                 };
                 let mut possible_tags = pt;
                 possible_tags.extend(pe);
+                let source_ty = ts.or(es);
+                let decl_ty = td.or(ed);
                 let mut merged_payloads = BTreeMap::new();
                 let mut keys: BTreeSet<String> = plt.keys().cloned().collect();
                 keys.extend(ple.keys().cloned());
                 for k in keys {
+                    let ptys = decl_ty
+                        .as_ref()
+                        .map(|dt| Self::enum_variant_payload_tys(dt, &k, defs))
+                        .unwrap_or_default();
+                    let align_with_decl = |pvals: Vec<SymVal>| -> Result<Vec<SymVal>, String> {
+                        if ptys.len() == pvals.len() {
+                            pvals
+                                .into_iter()
+                                .zip(ptys.iter())
+                                .map(|(v, pt)| Self::adopt_static_ty(v, pt, defs))
+                                .collect()
+                        } else {
+                            Ok(pvals)
+                        }
+                    };
                     match (plt.remove(&k), ple.remove(&k)) {
                         (Some(tv), Some(ev)) => {
                             if tv.len() != ev.len() {
@@ -5062,21 +5188,19 @@ impl<'a> LensEval<'a> {
                             }
                             let mut mv = Vec::with_capacity(tv.len());
                             for (a, b) in tv.into_iter().zip(ev.into_iter()) {
-                                mv.push(self.merge_sym(cond, a, b)?);
+                                mv.push(self.merge_sym(cond, a, b, defs)?);
                             }
-                            merged_payloads.insert(k, mv);
+                            merged_payloads.insert(k, align_with_decl(mv)?);
                         }
                         (Some(tv), None) => {
-                            merged_payloads.insert(k, tv);
+                            merged_payloads.insert(k, align_with_decl(tv)?);
                         }
                         (None, Some(ev)) => {
-                            merged_payloads.insert(k, ev);
+                            merged_payloads.insert(k, align_with_decl(ev)?);
                         }
                         (None, None) => {}
                     }
                 }
-                let source_ty = ts.or(es);
-                let decl_ty = td.or(ed);
                 Ok(SymVal::Enum {
                     enum_name: te,
                     source_ty,
@@ -5121,7 +5245,7 @@ impl<'a> LensEval<'a> {
                     let ev = ef
                         .remove(&k)
                         .ok_or_else(|| format!("record `{}` missing field `{}` in else branch", tn, k))?;
-                    merged.insert(k, self.merge_sym(cond, tv, ev)?);
+                    merged.insert(k, self.merge_sym(cond, tv, ev, defs)?);
                 }
                 let source_ty = ts.or(es);
                 Ok(SymVal::Record {
@@ -5137,7 +5261,7 @@ impl<'a> LensEval<'a> {
                 }
                 let mut out = Vec::with_capacity(tv.len());
                 for (a, b) in tv.into_iter().zip(ev.into_iter()) {
-                    out.push(self.merge_sym(cond, a, b)?);
+                    out.push(self.merge_sym(cond, a, b, defs)?);
                 }
                 Ok(SymVal::Tuple(out))
             }
@@ -5658,10 +5782,22 @@ impl<'a> LensEval<'a> {
                 .tail
                 .as_deref()
                 .is_some_and(|t| Self::expr_adopts_expected_int_kind(t, pk)),
-            ExprKind::If { then_block, .. } => then_block
-                .tail
-                .as_deref()
-                .is_some_and(|t| Self::expr_adopts_expected_int_kind(t, pk)),
+            ExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                if let Some(t) = then_block.tail.as_deref() {
+                    Self::expr_adopts_expected_int_kind(t, pk)
+                } else {
+                    else_branch
+                        .as_deref()
+                        .is_some_and(|e| Self::expr_adopts_expected_int_kind(e, pk))
+                }
+            }
+            ExprKind::Match { arms, .. } => arms
+                .first()
+                .is_some_and(|arm| Self::expr_adopts_expected_int_kind(&arm.body, pk)),
             _ => false,
         }
     }
@@ -6096,6 +6232,7 @@ impl<'a> LensEval<'a> {
             }
             let value = self.eval_entry(f, &coerced_env, defs)?;
             let ret_ty = f.ret_ty.as_ref().ok_or("expected helper return type")?;
+            Self::check_param_type_compat(ret_ty, f.body.tail.as_deref(), &value, defs, false)?;
             self.check_value_against_type(ret_ty, &value, defs, &coerced_env)?;
             Self::coerce_sym_to_type(ret_ty, value, defs)
         })();
@@ -6410,6 +6547,9 @@ impl<'a> LensEval<'a> {
                             let mut coerced = Vec::with_capacity(pvals.len());
                             let mut v_env = BTreeMap::new();
                             for (pf, pv) in vdecl.fields.iter().zip(pvals.into_iter()) {
+                                // Matches `checker.rs` E0205: enum variant payload arguments do NOT
+                                // coerce untyped literals or mismatched widths/types implicitly.
+                                Self::check_param_type_compat(&pf.ty, None, &pv, ed_defs, false)?;
                                 let c = Self::coerce_sym_to_type(&pf.ty, pv, ed_defs)?;
                                 v_env.insert(pf.name.clone(), c.clone());
                                 coerced.push(c);
@@ -6718,7 +6858,7 @@ impl<'a> LensEval<'a> {
                 self.path_cond = conjoin(&[saved_pc.clone(), format!("(not {})", c_smt)]);
                 let ev = self.eval_expr(else_expr, env, defs)?;
                 self.path_cond = saved_pc;
-                self.merge_sym(&c_smt, tv, ev)
+                self.merge_sym(&c_smt, tv, ev, defs)
             }
             ExprKind::Match { scrutinee, arms } => {
                 let sv = self.eval_expr(scrutinee, env, defs)?;
@@ -6738,6 +6878,7 @@ impl<'a> LensEval<'a> {
         &mut self,
         pat: &Pattern,
         sv: &SymVal,
+        defs: TypeDefs<'_>,
     ) -> Result<Option<(String, BTreeMap<String, SymVal>)>, String> {
         match pat {
             Pattern::Wildcard(_) => Ok(Some(("true".into(), BTreeMap::new()))),
@@ -6777,6 +6918,7 @@ impl<'a> LensEval<'a> {
             Pattern::Variant { name, binding, .. } => {
                 let SymVal::Enum {
                     enum_name,
+                    decl_ty,
                     tag,
                     possible_tags,
                     payloads,
@@ -6824,7 +6966,17 @@ impl<'a> LensEval<'a> {
                         ));
                     }
                     if bname != "_" {
-                        binds.insert(bname.clone(), pvals[0].clone());
+                        let bound_val = if let Some(dt) = decl_ty.as_ref() {
+                            let ptys = Self::enum_variant_payload_tys(dt, short, defs);
+                            if let Some(pt) = ptys.first() {
+                                Self::adopt_static_ty(pvals[0].clone(), pt, defs)?
+                            } else {
+                                pvals[0].clone()
+                            }
+                        } else {
+                            pvals[0].clone()
+                        };
+                        binds.insert(bname.clone(), bound_val);
                     }
                 }
                 Ok(Some((cond, binds)))
@@ -6832,6 +6984,7 @@ impl<'a> LensEval<'a> {
             Pattern::VariantMulti { name, patterns, .. } => {
                 let SymVal::Enum {
                     enum_name,
+                    decl_ty,
                     tag,
                     possible_tags,
                     payloads,
@@ -6876,9 +7029,18 @@ impl<'a> LensEval<'a> {
                 if possible_tags.len() > 1 {
                     conds.push(format!("(= {} {})", tag, expected_tag));
                 }
+                let ptys = decl_ty
+                    .as_ref()
+                    .map(|dt| Self::enum_variant_payload_tys(dt, short, defs))
+                    .unwrap_or_default();
                 let mut binds = BTreeMap::new();
-                for (subp, subv) in patterns.iter().zip(pvals.iter()) {
-                    let Some((sc, sb)) = self.match_pattern(subp, subv)? else {
+                for (i, (subp, subv)) in patterns.iter().zip(pvals.iter()).enumerate() {
+                    let aligned = if let Some(pt) = ptys.get(i) {
+                        Self::adopt_static_ty(subv.clone(), pt, defs)?
+                    } else {
+                        subv.clone()
+                    };
+                    let Some((sc, sb)) = self.match_pattern(subp, &aligned, defs)? else {
                         return Ok(None);
                     };
                     if sc != "true" {
@@ -6898,7 +7060,7 @@ impl<'a> LensEval<'a> {
                 let mut conds = Vec::new();
                 let mut binds = BTreeMap::new();
                 for (subp, subv) in subpats.iter().zip(elems.iter()) {
-                    let Some((sc, sb)) = self.match_pattern(subp, subv)? else {
+                    let Some((sc, sb)) = self.match_pattern(subp, subv, defs)? else {
                         return Ok(None);
                     };
                     if sc != "true" {
@@ -6933,7 +7095,7 @@ impl<'a> LensEval<'a> {
                 let mut or_conds = Vec::new();
                 let mut any_reachable = false;
                 for pat in &arm.patterns {
-                    if let Some((pc, pb)) = self.match_pattern(pat, sv)? {
+                    if let Some((pc, pb)) = self.match_pattern(pat, sv, defs)? {
                         if !pb.is_empty() {
                             return Err(
                                 "bindings in OR-patterns are not supported in migration lens"
@@ -6977,7 +7139,7 @@ impl<'a> LensEval<'a> {
             }
 
             let pat = &arm.patterns[0];
-            let Some((pat_cond, binds)) = self.match_pattern(pat, sv)? else {
+            let Some((pat_cond, binds)) = self.match_pattern(pat, sv, defs)? else {
                 // Statically unreachable arm — skip safely!
                 continue;
             };
@@ -7028,7 +7190,7 @@ impl<'a> LensEval<'a> {
         let mut iter = reachable_arms.into_iter().rev();
         let (_, mut acc) = iter.next().unwrap();
         for (cond, val) in iter {
-            acc = self.merge_sym(&cond, val, acc)?;
+            acc = self.merge_sym(&cond, val, acc, defs)?;
         }
         // Match `lower_interfaces.rs:1219-1230` & `1341-1379`: static type of `match`
         // comes from the first arm in source order WITH its full pattern binding `TypeExpr`s in
@@ -8278,7 +8440,7 @@ fn run_v2_getput_check(
             let prev_arch = if is_opt_arch {
                 let use_up = eval.fresh_var(SmtSort::Bool);
                 let none_sym = option_none_sym(&mut eval);
-                match eval.merge_sym(&use_up, up_arch, none_sym) {
+                match eval.merge_sym(&use_up, up_arch, none_sym, lens_v2_defs) {
                     Ok(v) => v,
                     Err(e) => {
                         details.push(format!("Law 3 V2 GetPut [{mode_label}] UNKNOWN (Fail-Closed): {e}"));
@@ -15647,5 +15809,348 @@ evolution Box: v1 <-> v2 {
         )
         .unwrap();
         assert!(!check_evolution(&v1, &let_b_i8_bad).safe_to_release);
+    }
+
+    #[test]
+    fn round12_1_match_returning_tuple_adopts_element_alias_eq_type() {
+        let v1 = parse(
+            r#"
+@evolve("tupmatch.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |expected: i64| {
+            parse(&format!(
+                r#"
+interface Eq {{ fn eq(self, other Self) Bool }}
+pub record R {{ x Int }}
+pub type RR = R
+impl Eq for R {{ pure fn eq(self, other R) Bool {{ false }} }}
+impl Eq for RR {{ pure fn eq(self, other RR) Bool {{ true }} }}
+
+pub pure fn pick(p Option[RR]) Int {{
+    let b R = R {{ x = 4 }}
+    let t = match p {{
+        Some(z) => (z, 1)
+        _ => (b, 1)
+    }}
+    if t.0.eq(t.0) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("tupmatch.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {expected}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(check_evolution(&v1, &make_v2(7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2(0)).safe_to_release);
+    }
+
+    #[test]
+    fn round12_2_if_typed_none_else_some_b_preserves_option_alias_payload_on_match() {
+        let v1 = parse(
+            r#"
+@evolve("ifopt.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |cond: &str, expected: i64| {
+            parse(&format!(
+                r#"
+interface Eq {{ fn eq(self, other Self) Bool }}
+pub record R {{ x Int }}
+pub type RR = R
+impl Eq for R {{ pure fn eq(self, other R) Bool {{ false }} }}
+impl Eq for RR {{ pure fn eq(self, other RR) Bool {{ true }} }}
+
+pub pure fn pick(v Int) Int {{
+    let a Option[RR] = None
+    let b R = R {{ x = 4 }}
+    let t = if {cond} {{ a }} else {{ Some(b) }}
+    match t {{
+        Some(x) => if x.eq(x) {{ 7 }} else {{ 0 }}
+        None => 7
+    }}
+}}
+
+@evolve("ifopt.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {expected}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(o.v) }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        // Static `false`: `adopt_source_ty` aligns `Some(b)` payload to `RR`!
+        assert!(check_evolution(&v1, &make_v2("false", 7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("false", 0)).safe_to_release);
+        // Symbolic condition: `merge_sym` + `match_pattern` align `Some(b)` payload to `RR`!
+        assert!(check_evolution(&v1, &make_v2("v > 0", 7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("v > 0", 0)).safe_to_release);
+    }
+
+    #[test]
+    fn round12_3_match_first_arm_let_tuple_destructure_preserves_alias_eq() {
+        let v1 = parse(
+            r#"
+@evolve("lettup.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |expected: i64| {
+            parse(&format!(
+                r#"
+interface Eq {{ fn eq(self, other Self) Bool }}
+pub record R {{ x Int }}
+pub type RR = R
+impl Eq for R {{ pure fn eq(self, other R) Bool {{ false }} }}
+impl Eq for RR {{ pure fn eq(self, other RR) Bool {{ true }} }}
+
+pub pure fn pick(p Option[RR]) Int {{
+    let b R = R {{ x = 4 }}
+    let c = match p {{
+        Some(z) => {{
+            let (inner, _i) = (z, 1)
+            inner
+        }}
+        _ => b
+    }}
+    if c.eq(c) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("lettup.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {expected}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(check_evolution(&v1, &make_v2(7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2(0)).safe_to_release);
+    }
+
+    #[test]
+    fn round12_4_pure_helper_return_type_enforces_static_compatibility() {
+        let v1 = parse(
+            r#"
+@evolve("retchk.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        // 1. Scalar return mismatch: `Int64` returned as `Int8` MUST fail (E0205).
+        let scalar_bad = parse(
+            r#"
+pub pure fn f(x Int64) Int8 { x }
+pub pure fn compute() Int { f(7 as Int64) as Int }
+@evolve("retchk.Box")
+pub record Box { @field(1) v Int, @field(2) out Int where self == 7 }
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(!check_evolution(&v1, &scalar_bad).safe_to_release);
+
+        // 2. Tuple return mismatch: `(Int64, Int)` returned as `(Int8, Int)` MUST fail (E0205).
+        let tup_bad = parse(
+            r#"
+pub pure fn f(x Int64) (Int8, Int) { (x, 1) }
+pub pure fn compute() Int { (f(7 as Int64).0 as Int) }
+@evolve("retchk.Box")
+pub record Box { @field(1) v Int, @field(2) out Int where self == 7 }
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(!check_evolution(&v1, &tup_bad).safe_to_release);
+
+        // 3. Container return mismatch: `Option[Bool]` (None) returned as `Option[Int8]` MUST fail (E0205).
+        let opt_bad = parse(
+            r#"
+pub pure fn f(x Option[Bool]) Option[Int8] { x }
+pub pure fn compute() Int {
+    let a Option[Bool] = None
+    match f(a) { Some(v) => v as Int  None => 0 }
+}
+@evolve("retchk.Box")
+pub record Box { @field(1) v Int, @field(2) out Int where self == 0 }
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(!check_evolution(&v1, &opt_bad).safe_to_release);
+
+        // 4. Positive controls: explicit cast & untyped literal return pass!
+        let ok_ret = parse(
+            r#"
+pub pure fn f(x Int64) Int8 { x as Int8 }
+pub pure fn g() Int8 { 7 }
+pub pure fn compute() Int { (f(3 as Int64) as Int) + (g() as Int) }
+@evolve("retchk.Box")
+pub record Box { @field(1) v Int, @field(2) out Int where self == 10 }
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(check_evolution(&v1, &ok_ret).safe_to_release);
+    }
+
+    #[test]
+    fn round12_5_user_enum_constructor_enforces_payload_arg_type_compat() {
+        let v1 = parse(
+            r#"
+@evolve("enumarg.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |arg_expr: &str| {
+            parse(&format!(
+                r#"
+pub enum Payload {{
+    Value(Int8)
+}}
+
+pub pure fn compute() Int {{
+    let p = Payload.Value({arg_expr})
+    match p {{
+        Value(x) => x as Int
+    }}
+}}
+
+@evolve("enumarg.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) out Int where self == 7
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.out) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        assert!(!check_evolution(&v1, &make_v2("7 as Int64")).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("7")).safe_to_release);
+        assert!(check_evolution(&v1, &make_v2("7 as Int8")).safe_to_release);
+    }
+
+    #[test]
+    fn round12_6_match_argument_propagates_expected_narrow_int_kind() {
+        let v1 = parse(
+            r#"
+@evolve("matchi8.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let v2_ok = parse(
+            r#"
+pub pure fn id_i8(v Int8) Int { v as Int }
+pub pure fn compute() Int {
+    id_i8(match true {
+        true => 3
+        _ => 4
+    })
+}
+
+@evolve("matchi8.Box")
+pub record Box {
+    @field(1) v Int
+    @field(2) out Int where self == 3
+}
+
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(check_evolution(&v1, &v2_ok).safe_to_release);
+
+        // Negative control: first arm explicitly `Int64` MUST still be rejected (E0205).
+        let v2_bad = parse(
+            r#"
+pub pure fn id_i8(v Int8) Int { v as Int }
+pub pure fn compute() Int {
+    id_i8(match false {
+        true => 3 as Int64
+        _ => 4
+    })
+}
+
+@evolve("matchi8.Box")
+pub record Box {
+    @field(1) v Int
+    @field(2) out Int where self == 4
+}
+
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
+}
+"#,
+        )
+        .unwrap();
+        assert!(!check_evolution(&v1, &v2_bad).safe_to_release);
     }
 }

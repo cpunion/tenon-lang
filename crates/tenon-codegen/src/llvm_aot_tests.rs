@@ -4669,3 +4669,255 @@ evolution Box: v1 <-> v2 {{
         );
     }
 }
+
+#[test]
+fn evolve_round12_jit_aot_verifier_parity_for_tuple_match_if_none_let_tuple_ret_enum_and_match_i8() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity12.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    // Positive 3-way parity cases: Cranelift JIT, LLVM AOT -O2, normal compiler, and evolution verifier MUST agree!
+    let positive_cases: [(&str, &str, i64, i64); 5] = [
+        (
+            "match_returning_tuple_dot0_alias_eq",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[RR]) Int {
+    let b R = R { x = 4 }
+    let t = match p {
+        Some(z) => (z, 1)
+        _ => (b, 1)
+    }
+    if t.0.eq(t.0) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+        ),
+        (
+            "if_false_typed_none_else_some_b_alias_eq",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let a Option[RR] = None
+    let b R = R { x = 4 }
+    let t = if false { a } else { Some(b) }
+    match t {
+        Some(x) => if x.eq(x) { 7 } else { 0 }
+        None => 0
+    }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "match_first_arm_let_tuple_destructure_alias_eq",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[RR]) Int {
+    let b R = R { x = 4 }
+    let c = match p {
+        Some(z) => {
+            let (inner, _i) = (z, 1)
+            inner
+        }
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+        ),
+        (
+            "enum_payload_explicit_i8_cast",
+            r#"
+pub enum Payload { Value(Int8) }
+pub pure fn compute() Int {
+    let p = Payload.Value(7 as Int8)
+    match p { Value(x) => x as Int }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "match_expected_i8_arg",
+            r#"
+pub pure fn id_i8(v Int8) Int { v as Int }
+pub pure fn compute() Int {
+    id_i8(match true {
+        true => 3
+        _ => 4
+    })
+}
+"#,
+            3,
+            4,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r12_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity12.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity cases: BOTH normal compiler (E0205) AND evolution verifier MUST reject!
+    for (label, body) in [
+        (
+            "helper_ret_i64_as_i8",
+            r#"
+pub pure fn f(x Int64) Int8 { x }
+pub pure fn compute() Int { f(7 as Int64) as Int }
+"#,
+        ),
+        (
+            "helper_ret_tuple_i64_as_i8",
+            r#"
+pub pure fn f(x Int64) (Int8, Int) { (x, 1) }
+pub pure fn compute() Int { f(7 as Int64).0 as Int }
+"#,
+        ),
+        (
+            "helper_ret_opt_bool_as_opt_i8",
+            r#"
+pub pure fn f(x Option[Bool]) Option[Int8] { x }
+pub pure fn compute() Int {
+    let a Option[Bool] = None
+    match f(a) { Some(v) => v as Int  None => 0 }
+}
+"#,
+        ),
+        (
+            "enum_payload_i64_to_i8",
+            r#"
+pub enum Payload { Value(Int8) }
+pub pure fn compute() Int {
+    let p = Payload.Value(7 as Int64)
+    match p { Value(x) => x as Int }
+}
+"#,
+        ),
+        (
+            "enum_payload_untyped_lit_to_i8",
+            r#"
+pub enum Payload { Value(Int8) }
+pub pure fn compute() Int {
+    let p = Payload.Value(7)
+    match p { Value(x) => x as Int }
+}
+"#,
+        ),
+    ] {
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+            "normal compiler must reject {label} with E0205: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity12.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching E0205"
+        );
+    }
+}
