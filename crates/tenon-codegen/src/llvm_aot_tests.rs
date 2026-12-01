@@ -3617,3 +3617,176 @@ pub fn main() Int {
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "main() => 34");
     let _ = fs::remove_file(bin);
 }
+
+#[test]
+fn evolve_round7_jit_aot_verifier_parity_for_int64_arith_and_record_alias_eq() {
+    let cases = [
+        (
+            "lhs_int_lit_plus_int64",
+            r#"
+impl Eq for Int {
+    pure fn eq(self, other Int) Bool { false }
+}
+
+impl Eq for Int64 {
+    pure fn eq(self, other Int64) Bool { true }
+}
+
+pub pure fn compute() Int {
+    let a Int64 = 3
+    let b = 1 + a
+    if b.eq(b) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "record_alias_eq_dispatch",
+            r#"
+pub record R {
+    x Int
+}
+
+pub type RR = R
+
+impl Eq for R {
+    pure fn eq(self, other R) Bool { false }
+}
+
+impl Eq for RR {
+    pure fn eq(self, other RR) Bool { true }
+}
+
+pub pure fn compute() Int {
+    let a RR = R { x = 3 }
+    if a.eq(a) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "record_base_eq_control",
+            r#"
+pub record R {
+    x Int
+}
+
+pub type RR = R
+
+impl Eq for R {
+    pure fn eq(self, other R) Bool { false }
+}
+
+impl Eq for RR {
+    pure fn eq(self, other RR) Bool { true }
+}
+
+pub pure fn compute() Int {
+    let a R = R { x = 3 }
+    if a.eq(a) { 7 } else { 0 }
+}
+"#,
+            0i64,
+            7i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT execution
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            let jit_val = jit
+                .call_0("main")
+                .unwrap_or_else(|e| panic!("JIT run failed for {label}: {e}"));
+            assert_eq!(
+                jit_val, expected,
+                "JIT result mismatch for {label}: got {jit_val}, want {expected}"
+            );
+        }
+
+        // 2. LLVM AOT -O2 execution
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r7_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT compile/run failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(
+            run.status.success(),
+            "LLVM AOT exited non-zero for {label}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier MUST prove `flag == expected` AND reject `flag == wrong`!
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+
+@evolve("parity.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        Box@v2 {{ v = o.v, flag = compute() }}
+    }}
+    down(n Box@v2) Box@v1
+        allow_loss(n.flag)
+    {{
+        Box@v1 {{ v = n.v }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        let rep_ok = tenon_verify::check_evolution(&v1, &make_v2(expected));
+        assert!(
+            rep_ok.safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}: {:?}",
+            rep_ok
+        );
+        let rep_bad = tenon_verify::check_evolution(&v1, &make_v2(wrong));
+        assert!(
+            !rep_bad.safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}: {:?}",
+            rep_bad
+        );
+    }
+}
