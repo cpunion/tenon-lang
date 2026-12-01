@@ -298,3 +298,214 @@ impl DateTime {
         parse_rfc3339(s)
     }
 }
+
+// =========================================================================
+// Wall Clock, TimeZones (UTC / FixedOffset / Local / IANA + DST) & ZonedDateTime
+// =========================================================================
+
+pub fn now_unix_secs() Int {
+    time_unix_secs()
+}
+
+pub fn local_offset_secs() Int {
+    time_local_offset_secs()
+}
+
+/// DST rule codes: 0 = fixed (no DST), 1 = US (2nd Sun Mar 02:00 .. 1st Sun Nov 02:00),
+/// 2 = EU (last Sun Mar 01:00 UTC .. last Sun Oct 01:00 UTC).
+pub record TimeZone {
+    name          Text
+    std_offset_s  Int
+    dst_rule      Int
+}
+
+/// N-th occurrence (1-based) of `target_dow` (0=Sun..6=Sat) in `(year, month)`.
+pub pure fn nth_weekday_of_month(year Int, month Int, target_dow Int, nth Int) Int {
+    let first_days = days_from_civil(year, month, 1)
+    let r = (first_days + 4) % 7
+    let first_dow = if r >= 0 { r } else { r + 7 }
+    let delta = (target_dow - first_dow + 7) % 7
+    1 + delta + (nth - 1) * 7
+}
+
+/// Last occurrence of `target_dow` (0=Sun..6=Sat) in `(year, month)`.
+pub pure fn last_weekday_of_month(year Int, month Int, target_dow Int) Int {
+    let dim = days_in_month_gregorian(year, month)
+    let last_days = days_from_civil(year, month, dim)
+    let r = (last_days + 4) % 7
+    let last_dow = if r >= 0 { r } else { r + 7 }
+    let back = (last_dow - target_dow + 7) % 7
+    dim - back
+}
+
+impl TimeZone {
+    pub pure fn utc() TimeZone {
+        TimeZone { name = "UTC", std_offset_s = 0, dst_rule = 0 }
+    }
+
+    pub pure fn fixed_offset(offset_secs Int) TimeZone {
+        TimeZone { name = "FIXED", std_offset_s = offset_secs, dst_rule = 0 }
+    }
+
+    pub fn local() TimeZone {
+        TimeZone { name = "LOCAL", std_offset_s = time_local_offset_secs(), dst_rule = 0 }
+    }
+
+    /// Resolves common IANA time zone names (fixed + US/EU DST rules).
+    pub pure fn from_iana(name Text) Result[TimeZone, Text] {
+        if name == "UTC" || name == "Etc/UTC" || name == "GMT" {
+            return Ok(TimeZone { name = name, std_offset_s = 0, dst_rule = 0 })
+        }
+        if name == "Asia/Shanghai" || name == "Asia/Hong_Kong" || name == "Asia/Singapore" || name == "Asia/Taipei" {
+            return Ok(TimeZone { name = name, std_offset_s = 28800, dst_rule = 0 })
+        }
+        if name == "Asia/Tokyo" || name == "Asia/Seoul" {
+            return Ok(TimeZone { name = name, std_offset_s = 32400, dst_rule = 0 })
+        }
+        if name == "Asia/Kolkata" {
+            return Ok(TimeZone { name = name, std_offset_s = 19800, dst_rule = 0 })
+        }
+        if name == "Asia/Dubai" {
+            return Ok(TimeZone { name = name, std_offset_s = 14400, dst_rule = 0 })
+        }
+        if name == "Australia/Sydney" {
+            return Ok(TimeZone { name = name, std_offset_s = 36000, dst_rule = 0 })
+        }
+        if name == "America/New_York" {
+            return Ok(TimeZone { name = name, std_offset_s = -18000, dst_rule = 1 })
+        }
+        if name == "America/Chicago" {
+            return Ok(TimeZone { name = name, std_offset_s = -21600, dst_rule = 1 })
+        }
+        if name == "America/Denver" {
+            return Ok(TimeZone { name = name, std_offset_s = -25200, dst_rule = 1 })
+        }
+        if name == "America/Los_Angeles" {
+            return Ok(TimeZone { name = name, std_offset_s = -28800, dst_rule = 1 })
+        }
+        if name == "Europe/London" {
+            return Ok(TimeZone { name = name, std_offset_s = 0, dst_rule = 2 })
+        }
+        if name == "Europe/Berlin" || name == "Europe/Paris" || name == "Europe/Zurich" {
+            return Ok(TimeZone { name = name, std_offset_s = 3600, dst_rule = 2 })
+        }
+        Err("unknown IANA timezone: " ++ name)
+    }
+
+    /// Computes effective UTC offset in seconds at `unix_secs`, applying DST if applicable.
+    pub pure fn offset_at(self, unix_secs Int) Int {
+        if self.dst_rule == 0 {
+            return self.std_offset_s
+        }
+        let utc_dt = unix_secs_to_datetime(unix_secs)
+        let y = utc_dt.year
+        if self.dst_rule == 1 {
+            // US DST: 2nd Sunday of March 02:00 standard time -> 1st Sunday of November 02:00 DST (01:00 std)
+            let mar_sun = nth_weekday_of_month(y, 3, 0, 2)
+            let nov_sun = nth_weekday_of_month(y, 11, 0, 1)
+            let start_utc = datetime_to_unix_secs(DateTime { year = y, month = 3, day = mar_sun, hour = 2, minute = 0, second = 0 }) - self.std_offset_s
+            let end_utc = datetime_to_unix_secs(DateTime { year = y, month = 11, day = nov_sun, hour = 1, minute = 0, second = 0 }) - self.std_offset_s
+            if unix_secs >= start_utc && unix_secs < end_utc {
+                return self.std_offset_s + 3600
+            }
+            return self.std_offset_s
+        }
+        if self.dst_rule == 2 {
+            // EU DST: last Sunday of March 01:00 UTC -> last Sunday of October 01:00 UTC
+            let mar_sun = last_weekday_of_month(y, 3, 0)
+            let oct_sun = last_weekday_of_month(y, 10, 0)
+            let start_utc = datetime_to_unix_secs(DateTime { year = y, month = 3, day = mar_sun, hour = 1, minute = 0, second = 0 })
+            let end_utc = datetime_to_unix_secs(DateTime { year = y, month = 10, day = oct_sun, hour = 1, minute = 0, second = 0 })
+            if unix_secs >= start_utc && unix_secs < end_utc {
+                return self.std_offset_s + 3600
+            }
+            return self.std_offset_s
+        }
+        self.std_offset_s
+    }
+}
+
+pub record ZonedDateTime {
+    local_dt    DateTime
+    offset_secs Int
+    zone_name   Text
+}
+
+pub pure fn format_offset_rfc3339(offset_secs Int) Text {
+    if offset_secs == 0 {
+        return "Z"
+    }
+    var tb = TextBuilder.new()
+    if offset_secs >= 0 {
+        tb.push("+")
+    } else {
+        tb.push("-")
+    }
+    let mag = if offset_secs >= 0 { offset_secs } else { -offset_secs }
+    let hh = mag / 3600
+    let mm = (mag % 3600) / 60
+    push_pad2(tb, hh)
+    tb.push(":")
+    push_pad2(tb, mm)
+    tb.finish()
+}
+
+impl ZonedDateTime {
+    pub pure fn from_unix_secs(ts Int, tz TimeZone) ZonedDateTime {
+        let off = tz.offset_at(ts)
+        ZonedDateTime {
+            local_dt = unix_secs_to_datetime(ts + off),
+            offset_secs = off,
+            zone_name = tz.name
+        }
+    }
+
+    pub pure fn to_unix_secs(self) Int {
+        datetime_to_unix_secs(self.local_dt) - self.offset_secs
+    }
+
+    pub pure fn in_zone(self, tz TimeZone) ZonedDateTime {
+        ZonedDateTime.from_unix_secs(self.to_unix_secs(), tz)
+    }
+
+    pub pure fn to_rfc3339(self) Text {
+        let d = self.local_dt
+        var tb = TextBuilder.new()
+        push_pad4(tb, d.year)
+        tb.push("-")
+        push_pad2(tb, d.month)
+        tb.push("-")
+        push_pad2(tb, d.day)
+        tb.push("T")
+        push_pad2(tb, d.hour)
+        tb.push(":")
+        push_pad2(tb, d.minute)
+        tb.push(":")
+        push_pad2(tb, d.second)
+        tb.push(format_offset_rfc3339(self.offset_secs))
+        tb.finish()
+    }
+
+    pub pure fn parse_rfc3339_zoned(s Text) Result[ZonedDateTime, Text] {
+        if len(s) < 20 {
+            return Err("RFC3339 timestamp too short")
+        }
+        let base_s = str_slice(s, 0, 19) ++ "Z"
+        let dt = parse_rfc3339(base_s)?
+        let tz_part = str_slice(s, 19, len(s))
+        if tz_part == "Z" || tz_part == "z" {
+            return Ok(ZonedDateTime { local_dt = dt, offset_secs = 0, zone_name = "UTC" })
+        }
+        if len(tz_part) == 6 && (byte_at(tz_part, 0) == 43 || byte_at(tz_part, 0) == 45) && byte_at(tz_part, 3) == 58 {
+            let sign = if byte_at(tz_part, 0) == 43 { 1 } else { -1 }
+            let hh = parse_fixed_digits(tz_part, 1, 2)?
+            let mm = parse_fixed_digits(tz_part, 4, 2)?
+            if hh < 0 || hh > 23 || mm < 0 || mm > 59 {
+                return Err("invalid RFC3339 offset")
+            }
+            let off = sign * (hh * 3600 + mm * 60)
+            return Ok(ZonedDateTime { local_dt = dt, offset_secs = off, zone_name = tz_part })
+        }
+        Err("invalid RFC3339 timezone suffix")
+    }
+}

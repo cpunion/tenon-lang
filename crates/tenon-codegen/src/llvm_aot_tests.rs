@@ -7093,3 +7093,220 @@ pub fn main() Int {
         "LLVM AOT step1 output mismatch: {aot_out}"
     );
 }
+
+#[test]
+fn step2_os_fs_net_compress_timezone_e2e() {
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let pid = std::process::id();
+    let tmp_base = std::env::temp_dir().join(format!("tenon_step2_{}", pid));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let tmp_base_str = tmp_base.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"
+import "std/core/types.tn"
+import "std/os/fs.tn"
+import "std/os/io.tn"
+import "std/os/env.tn"
+import "std/os/process.tn"
+import "std/os/net.tn"
+import "std/time/time.tn"
+import "std/encoding/compress.tn"
+
+pub fn main() Int {{
+    let base = "{tmp_base_str}"
+    let sub = base ++ "/nested/dir"
+    let mk_ok = fs_mkdir_all(sub)
+
+    // 1. Streaming binary File open/write/seek/read/flush/close + stat + rename + read_dir
+    let fpath = sub ++ "/bin.dat"
+    var f_ok = false
+    match File.open(fpath, "c") {{
+        Ok(f) => {{
+            let payload = text_to_bytes("ABCDEFGH")
+            let w1 = match f.write(payload) {{ Ok(n) => n, Err(_) => -1 }}
+            let fl = f.flush()
+            let s1 = match f.seek(2, SEEK_START) {{ Ok(p) => p, Err(_) => -1 }}
+            let chunk = f.read(4)
+            let s2 = match f.seek(-2, SEEK_END) {{ Ok(p) => p, Err(_) => -1 }}
+            let tail = f.read(2)
+            let cl = f.close()
+            f_ok = w1 == 8 && fl && s1 == 2 && bytes_to_text(chunk) == "CDEF" && s2 == 6 && bytes_to_text(tail) == "GH" && cl
+        }}
+        Err(_) => {{ f_ok = false }}
+    }}
+    let st = fs_stat(fpath)
+    let rpath = sub ++ "/bin_renamed.dat"
+    let ren_ok = fs_rename(fpath, rpath)
+    let entries = fs_read_dir(sub)
+    let fs_ok = mk_ok && f_ok && st.exists && st.is_file && !st.is_dir && st.size == 8 && st.mtime_ms > 0 && ren_ok && len(entries) == 1 && entries[0] == "bin_renamed.dat"
+
+    // 2. Env.set + Direct non-shell Process.spawn_capture (stdout & stderr separate!)
+    let env_ok = Env.set("TENON_STEP2_KEY", "hello_env") && match Env.get("TENON_STEP2_KEY") {{
+        Some(v) => v == "hello_env"
+        None => false
+    }}
+    let cmd = Process.spawn_capture("/bin/echo", ["alpha;not_shell", "beta"])
+    let proc_ok = env_ok && cmd.is_ok() && cmd.stdout == "alpha;not_shell beta\n" && cmd.stderr == ""
+
+    // 3. UDP loopback + DNS lookup + Unix Domain Socket loopback
+    var udp_ok = false
+    match udp_bind("127.0.0.1:0") {{
+        Ok(srv) => {{
+            let port = srv.local_port()
+            match udp_bind("127.0.0.1:0") {{
+                Ok(cli) => {{
+                    let sent = cli.send_to(text_to_bytes("ping-udp"), "127.0.0.1:" ++ int_to_text(port))
+                    let (recv_b, peer) = srv.recv_from(64)
+                    udp_ok = sent == 8 && bytes_to_text(recv_b) == "ping-udp" && len(peer) > 0
+                    cli.close()
+                }}
+                Err(_) => {{}}
+            }}
+            srv.close()
+        }}
+        Err(_) => {{}}
+    }}
+    let dns = dns_lookup("localhost")
+    let dns_ok = len(dns) >= 1
+
+    var unix_ok = false
+    let sock_path = base ++ "/ipc.sock"
+    match unix_listen(sock_path) {{
+        Ok(ul) => {{
+            match unix_connect(sock_path) {{
+                Ok(uc) => {{
+                    match ul.accept() {{
+                        Ok(us) => {{
+                            let wn = uc.write(text_to_bytes("unix-hi"))
+                            let rb = us.read(32)
+                            unix_ok = wn == 7 && bytes_to_text(rb) == "unix-hi"
+                            us.close()
+                        }}
+                        Err(_) => {{}}
+                    }}
+                    uc.close()
+                }}
+                Err(_) => {{}}
+            }}
+            ul.close()
+        }}
+        Err(_) => {{}}
+    }}
+    let net_ok = udp_ok && dns_ok && unix_ok
+
+    // 4. TimeZone (IANA + US DST winter vs summer) & ZonedDateTime RFC3339
+    let wall_ok = now_unix_secs() > 1700000000
+    let tz_ny = match TimeZone.from_iana("America/New_York") {{
+        Ok(tz) => tz
+        Err(_) => TimeZone.utc()
+    }}
+    let tz_sh = match TimeZone.from_iana("Asia/Shanghai") {{
+        Ok(tz) => tz
+        Err(_) => TimeZone.utc()
+    }}
+    // 2025-01-15T12:00:00Z (winter -> EST -05:00) vs 2025-07-15T12:00:00Z (summer -> EDT -04:00)
+    let winter_ts = datetime_to_unix_secs(DateTime {{ year = 2025, month = 1, day = 15, hour = 12, minute = 0, second = 0 }})
+    let summer_ts = datetime_to_unix_secs(DateTime {{ year = 2025, month = 7, day = 15, hour = 12, minute = 0, second = 0 }})
+    let z_win = ZonedDateTime.from_unix_secs(winter_ts, tz_ny)
+    let z_sum = ZonedDateTime.from_unix_secs(summer_ts, tz_ny)
+    let z_sh = z_sum.in_zone(tz_sh)
+    let parsed_ok = match ZonedDateTime.parse_rfc3339_zoned("2025-07-15T20:00:00+08:00") {{
+        Ok(zp) => zp.to_unix_secs() == summer_ts
+        Err(_) => false
+    }}
+    let tz_ok = wall_ok && z_win.to_rfc3339() == "2025-01-15T07:00:00-05:00" &&
+        z_sum.to_rfc3339() == "2025-07-15T08:00:00-04:00" &&
+        z_sh.to_rfc3339() == "2025-07-15T20:00:00+08:00" &&
+        parsed_ok
+
+    // 5. Pure Tenon GZIP & Zlib compression + real OS `/usr/bin/gzip` roundtrip interop!
+    let msg = "Tenon verified compression: repeat repeat repeat repeat repeat 0123456789 0123456789!"
+    let raw = text_to_bytes(msg)
+    let gz = gzip_compress(raw)
+    let gz_smaller = bytes_len(gz) < bytes_len(raw)
+    let gz_rt = match gzip_decompress(gz) {{
+        Ok(b) => bytes_to_text(b) == msg
+        Err(_) => false
+    }}
+    let zl = zlib_compress(raw)
+    let zl_rt = match zlib_decompress(zl) {{
+        Ok(b) => bytes_to_text(b) == msg
+        Err(_) => false
+    }}
+    // Write Tenon `.gz` -> decompress with real system `gzip -dc`
+    let gz_path = sub ++ "/tenon_out.gz"
+    let _ = fs_write_bytes(gz_path, gz)
+    let sys_gunzip = Process.spawn_capture("/usr/bin/gzip", ["-dc", gz_path])
+    let interop_out_ok = sys_gunzip.is_ok() && sys_gunzip.stdout == msg
+    // Compress a text file with real system `gzip -k -f` -> decompress with Tenon `gzip_decompress`!
+    let sys_plain = sub ++ "/sys_in.txt"
+    let _ = fs_write(sys_plain, msg ++ msg ++ msg)
+    let sys_gzip = Process.spawn_capture("/usr/bin/gzip", ["-k", "-f", sys_plain])
+    let interop_in_ok = sys_gzip.is_ok() && match fs_read_bytes(sys_plain ++ ".gz") {{
+        Ok(sys_gz_bytes) => match gzip_decompress(sys_gz_bytes) {{
+            Ok(dec) => bytes_to_text(dec) == (msg ++ msg ++ msg)
+            Err(_) => false
+        }}
+        Err(_) => false
+    }}
+    let comp_ok = gz_smaller && gz_rt && zl_rt && interop_out_ok && interop_in_ok
+
+    let clean_ok = fs_remove_dir_all(base) && !fs_exists(base)
+
+    var score = 0
+    if fs_ok && clean_ok {{ score += 10000 }}
+    if proc_ok {{ score += 2000 }}
+    if net_ok {{ score += 300 }}
+    if tz_ok {{ score += 40 }}
+    if comp_ok {{ score += 5 }}
+    println("SCORE=" ++ int_to_text(score))
+    if score == 12345 {{ 0 }} else {{ score }}
+}}
+"#,
+        tmp_base_str = tmp_base_str
+    );
+
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_step2_os_{}.tn", pid));
+    fs::write(&entry, &src).expect("write step2 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load step2 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step2 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for step2: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 0);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step2 JIT leaked Perceus objects: {:?}", stats);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_step2_os_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT step2");
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_dir_all(&tmp_base);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("SCORE=12345"),
+        "AOT step2 mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

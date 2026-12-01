@@ -24,6 +24,26 @@ impl Writer for Stdout {
     }
 }
 
+pub record Stderr {
+    fd Int
+}
+
+impl Stderr {
+    pub pure fn new() Stderr {
+        Stderr { fd = 2 }
+    }
+}
+
+impl Writer for Stderr {
+    fn write_str(inout self, s Text) Int {
+        clamp_non_neg(sys_write_stderr(s))
+    }
+
+    fn write_byte(inout self, b ByteVal) Int {
+        clamp_non_neg(sys_write_stderr(byte_to_text(b)))
+    }
+}
+
 pub record Console {
     fd Int
 }
@@ -35,6 +55,14 @@ impl Console {
 
     pub fn println(s Text) {
         let _ = sys_write_stdout(s ++ "\n")
+    }
+
+    pub fn eprint(s Text) {
+        let _ = sys_write_stderr(s)
+    }
+
+    pub fn eprintln(s Text) {
+        let _ = sys_write_stderr(s ++ "\n")
     }
 
     pub fn read_line() Option[Text] {
@@ -52,6 +80,14 @@ pub fn print(s Text) {
 
 pub fn println(s Text) {
     Console.println(s)
+}
+
+pub fn eprint(s Text) {
+    Console.eprint(s)
+}
+
+pub fn eprintln(s Text) {
+    Console.eprintln(s)
 }
 
 pub fn read_line() Option[Text] {

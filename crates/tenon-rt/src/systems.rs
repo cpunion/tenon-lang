@@ -8,23 +8,27 @@
 //! - Dynamic `dlsym` lookup for JIT `extern "C"` calls
 
 use crate::perceus::{
-    ObjHeader, TAG_ATOMIC, TAG_BYTES, TAG_CHANNEL, TAG_CSTRUCT, TAG_LIST, TAG_MUTEX, TAG_NONE,
-    TAG_SIMD, TAG_SLICE, TAG_SOME, TAG_TEXT, fields_ptr, make_text, make_text_bytes, read_text,
-    read_text_bytes, tenon_rc_alloc, tenon_rc_dec, tenon_rc_ensure_unique, tenon_rc_inc,
-    tenon_rc_set_rc_mask,
+    ObjHeader, RC_MASK_ALL, TAG_ATOMIC, TAG_BYTES, TAG_CHANNEL, TAG_CSTRUCT, TAG_LIST, TAG_MUTEX,
+    TAG_NONE, TAG_SIMD, TAG_SLICE, TAG_SOME, TAG_TEXT, fields_ptr, make_text, make_text_bytes,
+    read_text, read_text_bytes, tenon_rc_alloc, tenon_rc_dec, tenon_rc_ensure_unique,
+    tenon_rc_inc, tenon_rc_set_rc_mask,
 };
 use std::alloc::{Layout, alloc, dealloc};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // =========================================================================
 // 0. Dynamic C Symbol Lookup (for Cranelift JIT `extern "C"` interop)
@@ -1552,6 +1556,11 @@ pub extern "C" fn tenon_chan_close(ch: i64) -> i64 {
 enum NetHandle {
     Listener(TcpListener),
     Stream(TcpStream),
+    Udp(UdpSocket),
+    #[cfg(unix)]
+    UnixListener(UnixListener),
+    #[cfg(unix)]
+    UnixStream(UnixStream),
 }
 
 static NEXT_NET_ID: AtomicI64 = AtomicI64::new(1);
@@ -1580,12 +1589,14 @@ pub extern "C" fn tenon_net_tcp_local_port(handle: i64) -> i64 {
     match tbl.get(&handle) {
         Some(NetHandle::Listener(l)) => l.local_addr().map(|a| a.port() as i64).unwrap_or(-1),
         Some(NetHandle::Stream(s)) => s.local_addr().map(|a| a.port() as i64).unwrap_or(-1),
-        None => -1,
+        Some(NetHandle::Udp(u)) => u.local_addr().map(|a| a.port() as i64).unwrap_or(-1),
+        _ => -1,
     }
 }
 
 thread_local! {
     static LAST_WOULD_BLOCK: Cell<bool> = const { Cell::new(false) };
+    static LAST_UDP_PEER: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 #[unsafe(no_mangle)]
@@ -1638,6 +1649,11 @@ pub extern "C" fn tenon_net_set_nonblocking(handle: i64, nonblocking: i64) -> i6
     let res = match tbl.get(&handle) {
         Some(NetHandle::Listener(l)) => l.set_nonblocking(nb),
         Some(NetHandle::Stream(s)) => s.set_nonblocking(nb),
+        Some(NetHandle::Udp(u)) => u.set_nonblocking(nb),
+        #[cfg(unix)]
+        Some(NetHandle::UnixListener(l)) => l.set_nonblocking(nb),
+        #[cfg(unix)]
+        Some(NetHandle::UnixStream(s)) => s.set_nonblocking(nb),
         None => return 0,
     };
     if res.is_ok() { 1 } else { 0 }
@@ -1658,22 +1674,49 @@ pub extern "C" fn tenon_net_last_would_block() -> i64 {
     if LAST_WOULD_BLOCK.with(|c| c.get()) { 1 } else { 0 }
 }
 
+enum StreamClone {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
+}
+
+impl StreamClone {
+    fn read_buf(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            StreamClone::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            StreamClone::Unix(s) => s.read(buf),
+        }
+    }
+
+    fn write_all_buf(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            StreamClone::Tcp(s) => s.write_all(data),
+            #[cfg(unix)]
+            StreamClone::Unix(s) => s.write_all(data),
+        }
+    }
+}
+
+fn clone_stream_handle(stream_handle: i64) -> Option<StreamClone> {
+    let tbl = net_table().lock().unwrap();
+    match tbl.get(&stream_handle) {
+        Some(NetHandle::Stream(s)) => s.try_clone().ok().map(StreamClone::Tcp),
+        #[cfg(unix)]
+        Some(NetHandle::UnixStream(s)) => s.try_clone().ok().map(StreamClone::Unix),
+        _ => None,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_net_read(stream_handle: i64, max_bytes: i64) -> i64 {
     LAST_WOULD_BLOCK.with(|c| c.set(false));
-    let cloned = {
-        let tbl = net_table().lock().unwrap();
-        match tbl.get(&stream_handle) {
-            Some(NetHandle::Stream(s)) => s.try_clone().ok(),
-            _ => None,
-        }
-    };
-    let Some(mut s) = cloned else {
+    let Some(mut s) = clone_stream_handle(stream_handle) else {
         return tenon_bytes_new(0);
     };
     let cap = max_bytes.clamp(1, 1024 * 1024) as usize;
     let mut buf = vec![0u8; cap];
-    match s.read(&mut buf) {
+    match s.read_buf(&mut buf) {
         Ok(n) => {
             let words = n.div_ceil(8).max(1);
             let obj = tenon_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
@@ -1697,19 +1740,12 @@ pub extern "C" fn tenon_net_read(stream_handle: i64, max_bytes: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_net_read_text(stream_handle: i64, max_bytes: i64) -> i64 {
     LAST_WOULD_BLOCK.with(|c| c.set(false));
-    let cloned = {
-        let tbl = net_table().lock().unwrap();
-        match tbl.get(&stream_handle) {
-            Some(NetHandle::Stream(s)) => s.try_clone().ok(),
-            _ => None,
-        }
-    };
-    let Some(mut s) = cloned else {
+    let Some(mut s) = clone_stream_handle(stream_handle) else {
         return make_text("");
     };
     let cap = max_bytes.clamp(1, 1024 * 1024) as usize;
     let mut buf = vec![0u8; cap];
-    match s.read(&mut buf) {
+    match s.read_buf(&mut buf) {
         Ok(n) if n > 0 => {
             let words = (n + 1).div_ceil(8).max(1);
             let obj = tenon_rc_alloc(TAG_TEXT, words as i64) as *mut ObjHeader;
@@ -1733,18 +1769,11 @@ pub extern "C" fn tenon_net_read_text(stream_handle: i64, max_bytes: i64) -> i64
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_net_write(stream_handle: i64, bytes_obj: i64) -> i64 {
-    let cloned = {
-        let tbl = net_table().lock().unwrap();
-        match tbl.get(&stream_handle) {
-            Some(NetHandle::Stream(s)) => s.try_clone().ok(),
-            _ => None,
-        }
-    };
-    let Some(mut s) = cloned else {
+    let Some(mut s) = clone_stream_handle(stream_handle) else {
         return -1;
     };
     let data = read_text_bytes(bytes_obj);
-    match s.write_all(data) {
+    match s.write_all_buf(data) {
         Ok(()) => data.len() as i64,
         Err(_) => -1,
     }
@@ -1759,6 +1788,198 @@ pub extern "C" fn tenon_net_write_text(stream_handle: i64, text_obj: i64) -> i64
 pub extern "C" fn tenon_net_close(handle: i64) -> i64 {
     net_table().lock().unwrap().remove(&handle);
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_udp_bind(addr_text: i64) -> i64 {
+    let addr = read_text(addr_text);
+    match UdpSocket::bind(&addr) {
+        Ok(sock) => {
+            let id = NEXT_NET_ID.fetch_add(1, Ordering::SeqCst);
+            net_table().lock().unwrap().insert(id, NetHandle::Udp(sock));
+            id
+        }
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_udp_local_port(handle: i64) -> i64 {
+    let tbl = net_table().lock().unwrap();
+    match tbl.get(&handle) {
+        Some(NetHandle::Udp(u)) => u.local_addr().map(|a| a.port() as i64).unwrap_or(-1),
+        _ => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_udp_send_to(handle: i64, bytes_obj: i64, addr_text: i64) -> i64 {
+    let cloned = {
+        let tbl = net_table().lock().unwrap();
+        match tbl.get(&handle) {
+            Some(NetHandle::Udp(u)) => u.try_clone().ok(),
+            _ => None,
+        }
+    };
+    let Some(u) = cloned else {
+        return -1;
+    };
+    let addr = read_text(addr_text);
+    let data = read_text_bytes(bytes_obj);
+    match u.send_to(data, &addr) {
+        Ok(n) => n as i64,
+        Err(_) => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_udp_recv_from(handle: i64, max_bytes: i64) -> i64 {
+    LAST_WOULD_BLOCK.with(|c| c.set(false));
+    LAST_UDP_PEER.with(|p| p.borrow_mut().clear());
+    let cloned = {
+        let tbl = net_table().lock().unwrap();
+        match tbl.get(&handle) {
+            Some(NetHandle::Udp(u)) => u.try_clone().ok(),
+            _ => None,
+        }
+    };
+    let Some(u) = cloned else {
+        return tenon_bytes_new(0);
+    };
+    let cap = max_bytes.clamp(1, 65536) as usize;
+    let mut buf = vec![0u8; cap];
+    match u.recv_from(&mut buf) {
+        Ok((n, peer)) => {
+            LAST_UDP_PEER.with(|p| *p.borrow_mut() = peer.to_string());
+            let words = n.div_ceil(8).max(1);
+            let obj = tenon_rc_alloc(TAG_BYTES, words as i64) as *mut ObjHeader;
+            unsafe {
+                (*obj).len = n;
+                if n > 0 {
+                    std::ptr::copy_nonoverlapping(buf.as_ptr(), fields_ptr(obj) as *mut u8, n);
+                }
+            }
+            obj as i64
+        }
+        Err(e) => {
+            if e.kind() == ErrorKind::WouldBlock {
+                LAST_WOULD_BLOCK.with(|c| c.set(true));
+            }
+            tenon_bytes_new(0)
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_udp_last_peer() -> i64 {
+    LAST_UDP_PEER.with(|p| make_text(&p.borrow()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_dns_lookup(host_text: i64) -> i64 {
+    let host = read_text(host_text);
+    let mut ips: Vec<String> = Vec::new();
+    let target = if host.contains(':') {
+        host.clone()
+    } else {
+        format!("{}:0", host)
+    };
+    if let Ok(iter) = target.to_socket_addrs() {
+        for sa in iter {
+            let s = sa.ip().to_string();
+            if !ips.contains(&s) {
+                ips.push(s);
+            }
+        }
+    }
+    let list = tenon_rc_alloc(TAG_LIST, ips.len() as i64);
+    tenon_rc_set_rc_mask(list, RC_MASK_ALL as i64);
+    unsafe {
+        let fp = fields_ptr(list as *mut ObjHeader);
+        for (i, ip) in ips.iter().enumerate() {
+            *fp.add(i) = make_text(ip);
+        }
+    }
+    list
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_unix_listen(path_text: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let p = read_text(path_text);
+        let _ = std::fs::remove_file(&p);
+        match UnixListener::bind(&p) {
+            Ok(l) => {
+                let id = NEXT_NET_ID.fetch_add(1, Ordering::SeqCst);
+                net_table().lock().unwrap().insert(id, NetHandle::UnixListener(l));
+                id
+            }
+            Err(_) => -1,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path_text;
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_unix_accept(listener_handle: i64) -> i64 {
+    LAST_WOULD_BLOCK.with(|c| c.set(false));
+    #[cfg(unix)]
+    {
+        let cloned = {
+            let tbl = net_table().lock().unwrap();
+            match tbl.get(&listener_handle) {
+                Some(NetHandle::UnixListener(l)) => l.try_clone().ok(),
+                _ => None,
+            }
+        };
+        let Some(l) = cloned else {
+            return -1;
+        };
+        match l.accept() {
+            Ok((stream, _)) => {
+                let id = NEXT_NET_ID.fetch_add(1, Ordering::SeqCst);
+                net_table().lock().unwrap().insert(id, NetHandle::UnixStream(stream));
+                id
+            }
+            Err(e) => {
+                if e.kind() == ErrorKind::WouldBlock {
+                    LAST_WOULD_BLOCK.with(|c| c.set(true));
+                }
+                -1
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = listener_handle;
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_net_unix_connect(path_text: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let p = read_text(path_text);
+        match UnixStream::connect(&p) {
+            Ok(s) => {
+                let id = NEXT_NET_ID.fetch_add(1, Ordering::SeqCst);
+                net_table().lock().unwrap().insert(id, NetHandle::UnixStream(s));
+                id
+            }
+            Err(_) => -1,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path_text;
+        -1
+    }
 }
 
 // =========================================================================
@@ -1780,6 +2001,90 @@ pub extern "C" fn tenon_time_now_ns() -> i64 {
     mono_origin().elapsed().as_nanos() as i64
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_time_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_time_local_offset_secs() -> i64 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const c_char,
+        }
+        unsafe extern "C" {
+            fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+        }
+        let now = tenon_time_unix_secs() as isize;
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        unsafe {
+            if !localtime_r(&now, tm.as_mut_ptr()).is_null() {
+                return tm.assume_init().tm_gmtoff as i64;
+            }
+        }
+        0
+    }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            dow: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            millis: u16,
+        }
+        #[repr(C)]
+        struct TimeZoneInfo {
+            bias: i32,
+            std_name: [u16; 32],
+            std_date: SystemTimeWin,
+            std_bias: i32,
+            dst_name: [u16; 32],
+            dst_date: SystemTimeWin,
+            dst_bias: i32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetTimeZoneInformation(lp: *mut TimeZoneInfo) -> u32;
+        }
+        let mut tzi = std::mem::MaybeUninit::<TimeZoneInfo>::zeroed();
+        unsafe {
+            let mode = GetTimeZoneInformation(tzi.as_mut_ptr());
+            let info = tzi.assume_init();
+            let total_bias_mins = if mode == 2 {
+                info.bias + info.dst_bias
+            } else {
+                info.bias + info.std_bias
+            };
+            // Windows Bias satisfies UTC = local + bias => local - UTC = -bias
+            -(total_bias_mins as i64) * 60
+        }
+    }
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        0
+    }
+}
+
 #[cfg(unix)]
 #[allow(dead_code)]
 fn handle_to_raw_fd(handle: i64) -> Option<i32> {
@@ -1787,6 +2092,9 @@ fn handle_to_raw_fd(handle: i64) -> Option<i32> {
     match tbl.get(&handle) {
         Some(NetHandle::Listener(l)) => Some(l.as_raw_fd()),
         Some(NetHandle::Stream(s)) => Some(s.as_raw_fd()),
+        Some(NetHandle::Udp(u)) => Some(u.as_raw_fd()),
+        Some(NetHandle::UnixListener(l)) => Some(l.as_raw_fd()),
+        Some(NetHandle::UnixStream(s)) => Some(s.as_raw_fd()),
         None => None,
     }
 }
@@ -2102,7 +2410,134 @@ mod os_reactor {
     }
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
+#[cfg(target_os = "windows")]
+mod os_reactor {
+    use super::*;
+
+    const POLLRDNORM: i16 = 0x0100;
+    const POLLWRNORM: i16 = 0x0010;
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+    }
+
+    struct WinReactorState {
+        entries: Vec<(i64, usize, i16, i64)>, // (handle, raw_socket, events, token)
+    }
+
+    static NEXT_WR: AtomicI64 = AtomicI64::new(1);
+    fn wr_table() -> &'static Mutex<BTreeMap<i64, WinReactorState>> {
+        static TBL: OnceLock<Mutex<BTreeMap<i64, WinReactorState>>> = OnceLock::new();
+        TBL.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    fn handle_to_raw_socket(handle: i64) -> Option<usize> {
+        let tbl = net_table().lock().unwrap();
+        match tbl.get(&handle) {
+            Some(NetHandle::Listener(l)) => Some(l.as_raw_socket() as usize),
+            Some(NetHandle::Stream(s)) => Some(s.as_raw_socket() as usize),
+            Some(NetHandle::Udp(u)) => Some(u.as_raw_socket() as usize),
+            None => None,
+        }
+    }
+
+    pub fn new() -> i64 {
+        let id = NEXT_WR.fetch_add(1, Ordering::SeqCst);
+        wr_table().lock().unwrap().insert(id, WinReactorState { entries: Vec::new() });
+        id
+    }
+
+    pub fn register(rfd: i64, handle: i64, mask: i64, token: i64) -> i64 {
+        let Some(sock) = handle_to_raw_socket(handle) else { return 0; };
+        let mut ev = 0i16;
+        if (mask & 1) != 0 { ev |= POLLRDNORM; }
+        if (mask & 2) != 0 { ev |= POLLWRNORM; }
+        let mut tbl = wr_table().lock().unwrap();
+        let Some(st) = tbl.get_mut(&rfd) else { return 0; };
+        if let Some(e) = st.entries.iter_mut().find(|e| e.0 == handle) {
+            e.1 = sock;
+            e.2 = ev;
+            e.3 = token;
+        } else {
+            st.entries.push((handle, sock, ev, token));
+        }
+        1
+    }
+
+    pub fn remove(rfd: i64, handle: i64) -> i64 {
+        let mut tbl = wr_table().lock().unwrap();
+        if let Some(st) = tbl.get_mut(&rfd) {
+            st.entries.retain(|e| e.0 != handle);
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn wait(rfd: i64, timeout_ms: i64, max_events: i64) -> i64 {
+        let snapshot: Vec<(WsaPollFd, i64)> = {
+            let tbl = wr_table().lock().unwrap();
+            match tbl.get(&rfd) {
+                Some(st) => st
+                    .entries
+                    .iter()
+                    .map(|&(_, sock, ev, tok)| (WsaPollFd { fd: sock, events: ev, revents: 0 }, tok))
+                    .collect(),
+                None => Vec::new(),
+            }
+        };
+        if snapshot.is_empty() {
+            if timeout_ms > 0 {
+                thread::sleep(Duration::from_millis(timeout_ms as u64));
+            }
+            return tenon_rc_alloc(TAG_LIST, 0);
+        }
+        let mut pfds: Vec<WsaPollFd> = snapshot.iter().map(|(p, _)| *p).collect();
+        let rc = unsafe { WSAPoll(pfds.as_mut_ptr(), pfds.len() as u32, timeout_ms as i32) };
+        if rc <= 0 {
+            return tenon_rc_alloc(TAG_LIST, 0);
+        }
+        let cap = max_events.clamp(1, 1024) as usize;
+        let mut ready = Vec::new();
+        for (i, p) in pfds.iter().enumerate() {
+            if p.revents != 0 && ready.len() < cap {
+                let mut rev = 0i64;
+                if (p.revents & POLLRDNORM) != 0 { rev |= 1; }
+                if (p.revents & POLLWRNORM) != 0 { rev |= 2; }
+                if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0 { rev |= 4; }
+                let tok = snapshot[i].1;
+                ready.push((tok << 8) | rev);
+            }
+        }
+        let list = tenon_rc_alloc(TAG_LIST, ready.len() as i64) as *mut ObjHeader;
+        unsafe {
+            let fp = fields_ptr(list);
+            for (i, v) in ready.iter().enumerate() {
+                *fp.add(i) = *v;
+            }
+        }
+        list as i64
+    }
+
+    pub fn close_fd(rfd: i64) -> i64 {
+        wr_table().lock().unwrap().remove(&rfd);
+        0
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "linux"), not(target_os = "windows")))]
 mod os_reactor {
     use super::*;
     pub fn new() -> i64 { 0 }

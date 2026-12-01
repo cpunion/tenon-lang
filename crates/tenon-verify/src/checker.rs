@@ -3397,6 +3397,8 @@ impl CheckerCtx {
                             generic_ty("List", vec![named_ty("Any")])
                         } else if b.ret_type == "List[Int]" {
                             generic_ty("List", vec![named_ty("Int")])
+                        } else if b.ret_type == "List[Text]" {
+                            generic_ty("List", vec![named_ty("Text")])
                         } else if b.ret_type == "List[Float32]" {
                             generic_ty("List", vec![named_ty("Float32")])
                         } else if b.ret_type == "Option[Any]" {

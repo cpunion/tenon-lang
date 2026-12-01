@@ -92,3 +92,93 @@ pub fn fs_read(path Text) Result[Text, FsError] {
 pub fn fs_write(path Text, content Text) Result[NonNegative, FsError] {
     OsFs.write(path, content)
 }
+
+pub const SEEK_START   Int = 0
+pub const SEEK_CURRENT Int = 1
+pub const SEEK_END     Int = 2
+
+/// Streaming binary file handle (`open`, `read`, `write`, `seek`, `flush`, `close`).
+pub record File {
+    fd Int
+}
+
+impl File {
+    pub fn open(path Text, mode Text) Result[File, FsError] {
+        let h = sys_fs_open(path, mode)
+        if h < 0 {
+            return Err(IoFailure("failed to open `" ++ path ++ "` with mode `" ++ mode ++ "`"))
+        }
+        Ok(File { fd = h })
+    }
+
+    pub fn read(self, max_bytes Int) Bytes {
+        sys_fs_read_bytes(self.fd, max_bytes)
+    }
+
+    pub fn write(self, data Bytes) Result[Int, FsError] {
+        let n = sys_fs_write_bytes(self.fd, data)
+        if n < 0 {
+            return Err(IoFailure("file write failed"))
+        }
+        Ok(n)
+    }
+
+    pub fn seek(self, offset Int, whence Int) Result[Int, FsError] {
+        let pos = sys_fs_seek(self.fd, offset, whence)
+        if pos < 0 {
+            return Err(IoFailure("file seek failed"))
+        }
+        Ok(pos)
+    }
+
+    pub fn flush(self) Bool {
+        sys_fs_flush(self.fd)
+    }
+
+    pub fn close(self) Bool {
+        sys_fs_close(self.fd)
+    }
+}
+
+/// Filesystem metadata snapshot returned by `fs_stat`.
+pub record FileMeta {
+    exists   Bool
+    is_dir   Bool
+    is_file  Bool
+    size     Int
+    mtime_ms Int
+}
+
+pub fn fs_stat(path Text) FileMeta {
+    FileMeta {
+        exists = sys_fs_exists(path),
+        is_dir = sys_fs_is_dir(path),
+        is_file = sys_fs_is_file(path),
+        size = sys_fs_file_size(path),
+        mtime_ms = sys_fs_mtime_ms(path)
+    }
+}
+
+pub fn fs_read_bytes(path Text) Result[Bytes, FsError] {
+    let data = sys_fs_read_file_bytes(path)
+    if !sys_file_ok() {
+        return Err(NotFound(path))
+    }
+    Ok(data)
+}
+
+pub fn fs_write_bytes(path Text, data Bytes) Result[Int, FsError] {
+    if !sys_fs_write_file_bytes(path, data) {
+        return Err(IoFailure("failed to write bytes to `" ++ path ++ "`"))
+    }
+    Ok(bytes_len(data))
+}
+
+pub fn fs_exists(path Text) Bool { sys_fs_exists(path) }
+pub fn fs_is_dir(path Text) Bool { sys_fs_is_dir(path) }
+pub fn fs_is_file(path Text) Bool { sys_fs_is_file(path) }
+pub fn fs_mkdir_all(path Text) Bool { sys_fs_mkdir_all(path) }
+pub fn fs_remove_file(path Text) Bool { sys_fs_remove_file(path) }
+pub fn fs_remove_dir_all(path Text) Bool { sys_fs_remove_dir_all(path) }
+pub fn fs_rename(src Text, dst Text) Bool { sys_fs_rename(src, dst) }
+pub fn fs_read_dir(path Text) List[Text] { sys_fs_read_dir(path) }

@@ -420,15 +420,37 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "float_bits", c_symbol: "tenon_float_bits", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     // 2. Minimal OS / I/O / FS / Process syscalls (10)
     CoreSyscallSpec { tenon_name: "sys_write_stdout", c_symbol: "tenon_sys_write_stdout", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_write_stderr", c_symbol: "tenon_sys_write_stderr", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "sys_read_line", c_symbol: "tenon_sys_read_line", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_is_eof", c_symbol: "tenon_sys_is_eof", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_env", c_symbol: "tenon_sys_env", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "sys_set_env", c_symbol: "tenon_sys_set_env", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_cwd", c_symbol: "tenon_sys_cwd", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_read_file", c_symbol: "tenon_sys_read_file", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_file_ok", c_symbol: "tenon_sys_file_ok", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_write_file", c_symbol: "tenon_sys_write_file", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_exec", c_symbol: "tenon_sys_exec", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "sys_exec_args", c_symbol: "tenon_sys_exec_args", arity: 2, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "sys_exec_stderr", c_symbol: "tenon_sys_exec_stderr", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_exec_exit_code", c_symbol: "tenon_sys_exec_exit_code", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_open", c_symbol: "tenon_sys_fs_open", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_read_bytes", c_symbol: "tenon_sys_fs_read_bytes", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Bytes" },
+    CoreSyscallSpec { tenon_name: "sys_fs_write_bytes", c_symbol: "tenon_sys_fs_write_bytes", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_seek", c_symbol: "tenon_sys_fs_seek", arity: 3, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_flush", c_symbol: "tenon_sys_fs_flush", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_close", c_symbol: "tenon_sys_fs_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_read_file_bytes", c_symbol: "tenon_sys_fs_read_file_bytes", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Bytes" },
+    CoreSyscallSpec { tenon_name: "sys_fs_write_file_bytes", c_symbol: "tenon_sys_fs_write_file_bytes", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_exists", c_symbol: "tenon_sys_fs_exists", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_is_dir", c_symbol: "tenon_sys_fs_is_dir", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_is_file", c_symbol: "tenon_sys_fs_is_file", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_file_size", c_symbol: "tenon_sys_fs_file_size", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_mtime_ms", c_symbol: "tenon_sys_fs_mtime_ms", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_mkdir_all", c_symbol: "tenon_sys_fs_mkdir_all", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_remove_file", c_symbol: "tenon_sys_fs_remove_file", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_remove_dir_all", c_symbol: "tenon_sys_fs_remove_dir_all", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_rename", c_symbol: "tenon_sys_fs_rename", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_read_dir", c_symbol: "tenon_sys_fs_read_dir", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "List[Text]" },
     // 3. Minimal Raw HTTPS line-stream transport syscalls (6)
     CoreSyscallSpec { tenon_name: "sys_http_open", c_symbol: "tenon_sys_http_open", arity: 4, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "sys_http_sse_open", c_symbol: "tenon_sys_http_sse_open", arity: 3, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
@@ -544,6 +566,15 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "net_write", c_symbol: "tenon_net_write", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "net_write_text", c_symbol: "tenon_net_write_text", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "net_close", c_symbol: "tenon_net_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_bind", c_symbol: "tenon_net_udp_bind", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_local_port", c_symbol: "tenon_net_udp_local_port", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_send_to", c_symbol: "tenon_net_udp_send_to", arity: 3, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_recv_from", c_symbol: "tenon_net_udp_recv_from", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Bytes" },
+    CoreSyscallSpec { tenon_name: "net_udp_last_peer", c_symbol: "tenon_net_udp_last_peer", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "net_dns_lookup", c_symbol: "tenon_net_dns_lookup", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "List[Text]" },
+    CoreSyscallSpec { tenon_name: "net_unix_listen", c_symbol: "tenon_net_unix_listen", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_unix_accept", c_symbol: "tenon_net_unix_accept", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_unix_connect", c_symbol: "tenon_net_unix_connect", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     // 8b. OS Event Reactor (kqueue/epoll) & Monotonic Clock
     CoreSyscallSpec { tenon_name: "reactor_new", c_symbol: "tenon_reactor_new", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "reactor_add", c_symbol: "tenon_reactor_add", arity: 4, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
@@ -552,6 +583,8 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "reactor_close", c_symbol: "tenon_reactor_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "time_now_ms", c_symbol: "tenon_time_now_ms", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "time_now_ns", c_symbol: "tenon_time_now_ns", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "time_unix_secs", c_symbol: "tenon_time_unix_secs", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "time_local_offset_secs", c_symbol: "tenon_time_local_offset_secs", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     // 9. S3 SIMD vector operations
     CoreSyscallSpec { tenon_name: "simd_f32x4_new", c_symbol: "tenon_simd_f32x4_new", arity: 4, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Float32x4" },
     CoreSyscallSpec { tenon_name: "simd_f32x4_splat", c_symbol: "tenon_simd_f32x4_splat", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Float32x4" },
@@ -914,15 +947,37 @@ impl JitProgram {
         jit_builder.symbol("tenon_float_is_finite", syscalls::tenon_float_is_finite as *const u8);
         jit_builder.symbol("tenon_float_bits", syscalls::tenon_float_bits as *const u8);
         jit_builder.symbol("tenon_sys_write_stdout", syscalls::tenon_sys_write_stdout as *const u8);
+        jit_builder.symbol("tenon_sys_write_stderr", syscalls::tenon_sys_write_stderr as *const u8);
         jit_builder.symbol("tenon_sys_read_line", syscalls::tenon_sys_read_line as *const u8);
         jit_builder.symbol("tenon_sys_is_eof", syscalls::tenon_sys_is_eof as *const u8);
         jit_builder.symbol("tenon_sys_env", syscalls::tenon_sys_env as *const u8);
+        jit_builder.symbol("tenon_sys_set_env", syscalls::tenon_sys_set_env as *const u8);
         jit_builder.symbol("tenon_sys_cwd", syscalls::tenon_sys_cwd as *const u8);
         jit_builder.symbol("tenon_sys_read_file", syscalls::tenon_sys_read_file as *const u8);
         jit_builder.symbol("tenon_sys_file_ok", syscalls::tenon_sys_file_ok as *const u8);
         jit_builder.symbol("tenon_sys_write_file", syscalls::tenon_sys_write_file as *const u8);
         jit_builder.symbol("tenon_sys_exec", syscalls::tenon_sys_exec as *const u8);
+        jit_builder.symbol("tenon_sys_exec_args", syscalls::tenon_sys_exec_args as *const u8);
+        jit_builder.symbol("tenon_sys_exec_stderr", syscalls::tenon_sys_exec_stderr as *const u8);
         jit_builder.symbol("tenon_sys_exec_exit_code", syscalls::tenon_sys_exec_exit_code as *const u8);
+        jit_builder.symbol("tenon_sys_fs_open", syscalls::tenon_sys_fs_open as *const u8);
+        jit_builder.symbol("tenon_sys_fs_read_bytes", syscalls::tenon_sys_fs_read_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_write_bytes", syscalls::tenon_sys_fs_write_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_seek", syscalls::tenon_sys_fs_seek as *const u8);
+        jit_builder.symbol("tenon_sys_fs_flush", syscalls::tenon_sys_fs_flush as *const u8);
+        jit_builder.symbol("tenon_sys_fs_close", syscalls::tenon_sys_fs_close as *const u8);
+        jit_builder.symbol("tenon_sys_fs_read_file_bytes", syscalls::tenon_sys_fs_read_file_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_write_file_bytes", syscalls::tenon_sys_fs_write_file_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_exists", syscalls::tenon_sys_fs_exists as *const u8);
+        jit_builder.symbol("tenon_sys_fs_is_dir", syscalls::tenon_sys_fs_is_dir as *const u8);
+        jit_builder.symbol("tenon_sys_fs_is_file", syscalls::tenon_sys_fs_is_file as *const u8);
+        jit_builder.symbol("tenon_sys_fs_file_size", syscalls::tenon_sys_fs_file_size as *const u8);
+        jit_builder.symbol("tenon_sys_fs_mtime_ms", syscalls::tenon_sys_fs_mtime_ms as *const u8);
+        jit_builder.symbol("tenon_sys_fs_mkdir_all", syscalls::tenon_sys_fs_mkdir_all as *const u8);
+        jit_builder.symbol("tenon_sys_fs_remove_file", syscalls::tenon_sys_fs_remove_file as *const u8);
+        jit_builder.symbol("tenon_sys_fs_remove_dir_all", syscalls::tenon_sys_fs_remove_dir_all as *const u8);
+        jit_builder.symbol("tenon_sys_fs_rename", syscalls::tenon_sys_fs_rename as *const u8);
+        jit_builder.symbol("tenon_sys_fs_read_dir", syscalls::tenon_sys_fs_read_dir as *const u8);
         jit_builder.symbol("tenon_sys_http_open", syscalls::tenon_sys_http_open as *const u8);
         jit_builder.symbol("tenon_sys_http_sse_open", syscalls::tenon_sys_http_sse_open as *const u8);
         jit_builder.symbol("tenon_sys_http_sse_next_line", syscalls::tenon_sys_http_sse_next_line as *const u8);
@@ -1042,6 +1097,15 @@ impl JitProgram {
         jit_builder.symbol("tenon_net_write", systems::tenon_net_write as *const u8);
         jit_builder.symbol("tenon_net_write_text", systems::tenon_net_write_text as *const u8);
         jit_builder.symbol("tenon_net_close", systems::tenon_net_close as *const u8);
+        jit_builder.symbol("tenon_net_udp_bind", systems::tenon_net_udp_bind as *const u8);
+        jit_builder.symbol("tenon_net_udp_local_port", systems::tenon_net_udp_local_port as *const u8);
+        jit_builder.symbol("tenon_net_udp_send_to", systems::tenon_net_udp_send_to as *const u8);
+        jit_builder.symbol("tenon_net_udp_recv_from", systems::tenon_net_udp_recv_from as *const u8);
+        jit_builder.symbol("tenon_net_udp_last_peer", systems::tenon_net_udp_last_peer as *const u8);
+        jit_builder.symbol("tenon_net_dns_lookup", systems::tenon_net_dns_lookup as *const u8);
+        jit_builder.symbol("tenon_net_unix_listen", systems::tenon_net_unix_listen as *const u8);
+        jit_builder.symbol("tenon_net_unix_accept", systems::tenon_net_unix_accept as *const u8);
+        jit_builder.symbol("tenon_net_unix_connect", systems::tenon_net_unix_connect as *const u8);
         jit_builder.symbol("tenon_reactor_new", systems::tenon_reactor_new as *const u8);
         jit_builder.symbol("tenon_reactor_add", systems::tenon_reactor_add as *const u8);
         jit_builder.symbol("tenon_reactor_del", systems::tenon_reactor_del as *const u8);
@@ -1049,6 +1113,8 @@ impl JitProgram {
         jit_builder.symbol("tenon_reactor_close", systems::tenon_reactor_close as *const u8);
         jit_builder.symbol("tenon_time_now_ms", systems::tenon_time_now_ms as *const u8);
         jit_builder.symbol("tenon_time_now_ns", systems::tenon_time_now_ns as *const u8);
+        jit_builder.symbol("tenon_time_unix_secs", systems::tenon_time_unix_secs as *const u8);
+        jit_builder.symbol("tenon_time_local_offset_secs", systems::tenon_time_local_offset_secs as *const u8);
         jit_builder.symbol("tenon_simd_f32x4_new", systems::tenon_simd_f32x4_new as *const u8);
         jit_builder.symbol("tenon_simd_f32x4_splat", systems::tenon_simd_f32x4_splat as *const u8);
         jit_builder.symbol("tenon_simd_f32x4_lane", systems::tenon_simd_f32x4_lane as *const u8);

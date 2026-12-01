@@ -1,4 +1,4 @@
-// Tenon Standard Library — Real POSIX / Non-Blocking TCP Sockets
+// Tenon Standard Library — Real OS TCP, UDP, DNS & Unix Domain Sockets
 
 pub record TcpStream {
     fd Int
@@ -42,7 +42,7 @@ impl TcpListener {
     }
 
     pub fn close(self) {
-        net_close(self.fd)
+        let _ = net_close(self.fd)
     }
 }
 
@@ -60,6 +60,101 @@ impl TcpStream {
     }
 
     pub fn close(self) {
-        net_close(self.fd)
+        let _ = net_close(self.fd)
+    }
+}
+
+/// Real OS UDP Datagram Socket.
+pub record UdpSocket {
+    fd Int
+}
+
+pub fn udp_bind(addr Text) Result[UdpSocket, Int] {
+    let fd = net_udp_bind(addr)
+    if fd < 0 {
+        return Err(fd)
+    }
+    Ok(UdpSocket { fd = fd })
+}
+
+impl UdpSocket {
+    pub fn local_port(self) Int {
+        net_udp_local_port(self.fd)
+    }
+
+    pub fn send_to(self, data Bytes, addr Text) Int {
+        net_udp_send_to(self.fd, data, addr)
+    }
+
+    pub fn recv_from(self, max_bytes Int) (Bytes, Text) {
+        let data = net_udp_recv_from(self.fd, max_bytes)
+        let peer = net_udp_last_peer()
+        (data, peer)
+    }
+
+    pub fn set_nonblocking(self, nb Bool) Bool {
+        net_set_nonblocking(self.fd, nb)
+    }
+
+    pub fn close(self) {
+        let _ = net_close(self.fd)
+    }
+}
+
+/// Resolves a hostname into unique IPv4/IPv6 address strings.
+pub fn dns_lookup(host Text) List[Text] {
+    net_dns_lookup(host)
+}
+
+/// Unix Domain Stream Socket Listener & Stream (macOS/Linux).
+pub record UnixListener {
+    fd Int
+}
+
+pub record UnixStream {
+    fd Int
+}
+
+pub fn unix_listen(path Text) Result[UnixListener, Int] {
+    let fd = net_unix_listen(path)
+    if fd < 0 {
+        return Err(fd)
+    }
+    Ok(UnixListener { fd = fd })
+}
+
+pub fn unix_connect(path Text) Result[UnixStream, Int] {
+    let fd = net_unix_connect(path)
+    if fd < 0 {
+        return Err(fd)
+    }
+    Ok(UnixStream { fd = fd })
+}
+
+impl UnixListener {
+    pub fn accept(self) Result[UnixStream, Int] {
+        let cfd = net_unix_accept(self.fd)
+        if cfd < 0 {
+            return Err(cfd)
+        }
+        Ok(UnixStream { fd = cfd })
+    }
+
+    pub fn close(self) {
+        let _ = net_close(self.fd)
+    }
+}
+
+impl UnixStream {
+    pub fn read(self, max_bytes Int) Bytes {
+        net_read(self.fd, max_bytes)
+    }
+
+    pub fn write(self, data Bytes) Int {
+        net_write(self.fd, data)
+    }
+
+    pub fn close(self) {
+        let _ = net_close(self.fd)
     }
 }

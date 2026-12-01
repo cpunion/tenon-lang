@@ -1466,9 +1466,11 @@ static void tenon_wsa_ensure(void) {
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -1766,6 +1768,209 @@ int64_t tenon_net_close(int64_t fd) {
     if (fd >= 0) close((int)fd);
 #endif
     return 0;
+}
+
+#ifdef TENON_LLI_MODE
+static char tenon_last_udp_peer[128] = "";
+#elif defined(_MSC_VER)
+static __declspec(thread) char tenon_last_udp_peer[128] = "";
+#else
+static _Thread_local char tenon_last_udp_peer[128] = "";
+#endif
+
+int64_t tenon_net_udp_bind(int64_t addr_text) {
+#if defined(_WIN32)
+    tenon_wsa_ensure();
+#endif
+    struct sockaddr_in sa;
+    if (!tenon_parse_ipv4_port(addr_text, &sa)) return -1;
+    int fd = (int)socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+    if (bind(fd, (struct sockaddr*)&sa, sizeof(sa)) != 0) {
+        tenon_net_close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+}
+
+int64_t tenon_net_udp_local_port(int64_t fd) {
+    if (fd < 0) return -1;
+    struct sockaddr_in sa;
+    socklen_t len = sizeof(sa);
+    if (getsockname((int)fd, (struct sockaddr*)&sa, &len) != 0) return -1;
+    return (int64_t)ntohs(sa.sin_port);
+}
+
+int64_t tenon_net_udp_send_to(int64_t fd, int64_t bytes_obj, int64_t addr_text) {
+    if (fd < 0 || bytes_obj == 0) return -1;
+    struct sockaddr_in sa;
+    if (!tenon_parse_ipv4_port(addr_text, &sa)) return -1;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)bytes_obj;
+    const char* p = (const char*)hdr->fields;
+    ssize_t n = sendto((int)fd, p, (size_t)hdr->len, 0, (struct sockaddr*)&sa, sizeof(sa));
+    return (int64_t)n;
+}
+
+int64_t tenon_net_udp_recv_from(int64_t fd, int64_t max_bytes) {
+    tenon_last_eagain = 0;
+    tenon_last_udp_peer[0] = '\0';
+    if (fd < 0 || max_bytes <= 0) return tenon_bytes_new(0);
+    size_t cap = (size_t)(max_bytes > 65536 ? 65536 : max_bytes);
+    uint8_t* tmp = (uint8_t*)malloc(cap);
+    struct sockaddr_in peer;
+    socklen_t plen = sizeof(peer);
+    ssize_t n = recvfrom((int)fd, (char*)tmp, cap, 0, (struct sockaddr*)&peer, &plen);
+    if (n < 0) {
+#if defined(_WIN32)
+        if (WSAGetLastError() == WSAEWOULDBLOCK) tenon_last_eagain = 1;
+#else
+        if (errno == EAGAIN || errno == EWOULDBLOCK) tenon_last_eagain = 1;
+#endif
+        free(tmp);
+        return tenon_bytes_new(0);
+    }
+    char ipbuf[64] = "";
+    inet_ntop(AF_INET, &peer.sin_addr, ipbuf, sizeof(ipbuf));
+    snprintf(tenon_last_udp_peer, sizeof(tenon_last_udp_peer), "%s:%u", ipbuf, (unsigned)ntohs(peer.sin_port));
+    int64_t words = ((int64_t)n + 7) / 8;
+    if (words < 1) words = 1;
+    TenonObj* obj = tenon_rc_alloc_raw(10, (int64_t)n, words);
+    if (n > 0) memcpy(obj->fields, tmp, (size_t)n);
+    free(tmp);
+    return (int64_t)(uintptr_t)obj;
+}
+
+int64_t tenon_net_udp_last_peer(void) {
+    size_t n = strlen(tenon_last_udp_peer);
+    return tenon_text_new((int64_t)(uintptr_t)tenon_last_udp_peer, (int64_t)n);
+}
+
+int64_t tenon_net_dns_lookup(int64_t host_text) {
+#if defined(_WIN32)
+    tenon_wsa_ensure();
+#endif
+    char host[256] = "";
+    if (host_text != 0) {
+        TenonObj* hdr = (TenonObj*)(uintptr_t)host_text;
+        size_t n = (size_t)(hdr->len < 255 ? hdr->len : 255);
+        memcpy(host, hdr->fields, n);
+        host[n] = '\0';
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char* ips[64];
+    int count = 0;
+    if (host[0] != '\0' && getaddrinfo(host, NULL, &hints, &res) == 0 && res) {
+        for (struct addrinfo* p = res; p != NULL && count < 64; p = p->ai_next) {
+            char ipbuf[INET6_ADDRSTRLEN] = "";
+            if (p->ai_family == AF_INET) {
+                inet_ntop(AF_INET, &((struct sockaddr_in*)p->ai_addr)->sin_addr, ipbuf, sizeof(ipbuf));
+            } else if (p->ai_family == AF_INET6) {
+                inet_ntop(AF_INET6, &((struct sockaddr_in6*)p->ai_addr)->sin6_addr, ipbuf, sizeof(ipbuf));
+            } else {
+                continue;
+            }
+            int dup = 0;
+            for (int k = 0; k < count; k++) {
+                if (strcmp(ips[k], ipbuf) == 0) { dup = 1; break; }
+            }
+            if (!dup) ips[count++] = strdup(ipbuf);
+        }
+        freeaddrinfo(res);
+    }
+    TenonObj* list = tenon_rc_alloc_raw(4, (int64_t)count, (int64_t)(count > 0 ? count : 1));
+    list->rc_mask = UINT64_MAX;
+    for (int i = 0; i < count; i++) {
+        list->fields[i] = tenon_text_new((int64_t)(uintptr_t)ips[i], (int64_t)strlen(ips[i]));
+        free(ips[i]);
+    }
+    return (int64_t)(uintptr_t)list;
+}
+
+int64_t tenon_net_unix_listen(int64_t path_text) {
+#if !defined(_WIN32)
+    if (path_text == 0) return -1;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)path_text;
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    size_t max_n = sizeof(su.sun_path) - 1;
+    size_t n = (size_t)(hdr->len < (int64_t)max_n ? hdr->len : (int64_t)max_n);
+    memcpy(su.sun_path, hdr->fields, n);
+    su.sun_path[n] = '\0';
+    unlink(su.sun_path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (struct sockaddr*)&su, sizeof(su)) != 0 || listen(fd, 64) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+#else
+    (void)path_text;
+    return -1;
+#endif
+}
+
+int64_t tenon_net_unix_accept(int64_t fd) {
+#if !defined(_WIN32)
+    tenon_last_eagain = 0;
+    if (fd < 0) return -1;
+    int cfd = accept((int)fd, NULL, NULL);
+    if (cfd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) tenon_last_eagain = 1;
+    return (int64_t)cfd;
+#else
+    (void)fd;
+    return -1;
+#endif
+}
+
+int64_t tenon_net_unix_connect(int64_t path_text) {
+#if !defined(_WIN32)
+    if (path_text == 0) return -1;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)path_text;
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    size_t max_n = sizeof(su.sun_path) - 1;
+    size_t n = (size_t)(hdr->len < (int64_t)max_n ? hdr->len : (int64_t)max_n);
+    memcpy(su.sun_path, hdr->fields, n);
+    su.sun_path[n] = '\0';
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr*)&su, sizeof(su)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return (int64_t)fd;
+#else
+    (void)path_text;
+    return -1;
+#endif
+}
+
+int64_t tenon_time_unix_secs(void) {
+    return (int64_t)time(NULL);
+}
+
+int64_t tenon_time_local_offset_secs(void) {
+#if defined(_WIN32)
+    TIME_ZONE_INFORMATION tzi;
+    DWORD mode = GetTimeZoneInformation(&tzi);
+    LONG total = (mode == TIME_ZONE_ID_DAYLIGHT) ? (tzi.Bias + tzi.DaylightBias) : (tzi.Bias + tzi.StandardBias);
+    return -(int64_t)total * 60LL;
+#else
+    time_t now = time(NULL);
+    struct tm lt;
+    if (localtime_r(&now, &lt) != NULL) {
+        return (int64_t)lt.tm_gmtoff;
+    }
+    return 0;
+#endif
 }
 
 /* ===== Cross-OS Event Reactor (macOS kqueue / Linux epoll / Windows WSAPoll) ===== */
