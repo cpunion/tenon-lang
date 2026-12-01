@@ -198,6 +198,10 @@ pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
     BuiltinSig { name: "chan_recv", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Option[Any]" },
     BuiltinSig { name: "chan_try_recv", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Option[Any]" },
     BuiltinSig { name: "chan_close", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Int" },
+    // Weak non-owning RC references (cycle-breaking)
+    BuiltinSig { name: "weak_new", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Weak[Any]" },
+    BuiltinSig { name: "weak_upgrade", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Option[Any]" },
+    BuiltinSig { name: "weak_is_alive", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Bool" },
     // S3: Non-blocking TCP networking
     BuiltinSig { name: "net_tcp_listen", arity: 1, is_pure: false, allocates: false, param_types: &["Text"], ret_type: "Int" },
     BuiltinSig { name: "net_tcp_local_port", arity: 1, is_pure: false, allocates: false, param_types: &["AnyInt"], ret_type: "Int" },

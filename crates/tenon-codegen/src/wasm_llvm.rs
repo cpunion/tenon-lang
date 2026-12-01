@@ -160,7 +160,104 @@ int64_t tenon_rc_inc(int64_t ptr) {
 
 void tenon_rc_dec(int64_t ptr);
 
+typedef struct { int64_t tag; int64_t fn_ptr; int is_inout; } TenonDropEntry;
+static TenonDropEntry g_drops[128];
+static int g_drop_count = 0;
+static int64_t g_dropping_stack[64];
+static int g_dropping_depth = 0;
+
+void tenon_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) {
+    if (fn_ptr == 0) return;
+    for (int i = 0; i < g_drop_count; i++) {
+        if (g_drops[i].tag == tag) {
+            g_drops[i].fn_ptr = fn_ptr;
+            g_drops[i].is_inout = (is_inout != 0) ? 1 : 0;
+            return;
+        }
+    }
+    if (g_drop_count < 128) {
+        g_drops[g_drop_count].tag = tag;
+        g_drops[g_drop_count].fn_ptr = fn_ptr;
+        g_drops[g_drop_count].is_inout = (is_inout != 0) ? 1 : 0;
+        g_drop_count++;
+    }
+}
+
+typedef struct TenonWeakCB {
+    int64_t target;
+    int alive;
+    int64_t weak_count;
+    struct TenonWeakCB* next;
+} TenonWeakCB;
+static TenonWeakCB* g_weak_head = NULL;
+
+int64_t tenon_weak_new(int64_t target) {
+    int64_t w = tenon_rc_alloc(25, 1);
+    if (target == 0) return w;
+    TenonWeakCB* cur = g_weak_head;
+    while (cur) {
+        if (cur->target == target && cur->alive) { cur->weak_count++; break; }
+        cur = cur->next;
+    }
+    if (!cur) {
+        cur = (TenonWeakCB*)wasm_alloc(sizeof(TenonWeakCB));
+        cur->target = target;
+        cur->alive = 1;
+        cur->weak_count = 1;
+        cur->next = g_weak_head;
+        g_weak_head = cur;
+    }
+    ((TenonObj*)(uintptr_t)w)->fields[0] = (int64_t)(uintptr_t)cur;
+    return w;
+}
+
+int64_t tenon_weak_upgrade(int64_t weak_obj) {
+    if (weak_obj == 0) return tenon_rc_alloc(2, 0);
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)((TenonObj*)(uintptr_t)weak_obj)->fields[0];
+    if (cb && cb->alive && cb->target != 0) {
+        tenon_rc_inc(cb->target);
+        int64_t opt = tenon_rc_alloc(3, 1);
+        TenonObj* hdr = (TenonObj*)(uintptr_t)opt;
+        hdr->rc_mask = 1ULL;
+        hdr->fields[0] = cb->target;
+        return opt;
+    }
+    return tenon_rc_alloc(2, 0);
+}
+
+int64_t tenon_weak_is_alive(int64_t weak_obj) {
+    if (weak_obj == 0) return 0;
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)((TenonObj*)(uintptr_t)weak_obj)->fields[0];
+    return (cb && cb->alive && cb->target != 0) ? 1 : 0;
+}
+
 static void tenon_rc_free_slow(TenonObj* obj) {
+    int64_t self_ptr = (int64_t)(uintptr_t)obj;
+    for (int i = 0; i < g_dropping_depth && i < 64; i++) {
+        if (g_dropping_stack[i] == self_ptr) return;
+    }
+    for (TenonWeakCB* cur = g_weak_head; cur; cur = cur->next) {
+        if (cur->alive && cur->target == self_ptr) { cur->alive = 0; cur->target = 0; break; }
+    }
+    for (int i = 0; i < g_drop_count; i++) {
+        if (g_drops[i].tag == obj->tag) {
+            if (g_dropping_depth < 64) g_dropping_stack[g_dropping_depth] = self_ptr;
+            g_dropping_depth++;
+            obj->rc = 1;
+            int64_t (*drop_fn)(int64_t) = (int64_t (*)(int64_t))(uintptr_t)g_drops[i].fn_ptr;
+            if (g_drops[i].is_inout) {
+                int64_t slot = self_ptr;
+                (void)drop_fn((int64_t)(uintptr_t)&slot);
+                if (slot != self_ptr && slot != 0) tenon_rc_dec(slot);
+            } else {
+                (void)drop_fn(self_ptr);
+            }
+            if (g_dropping_depth > 0) g_dropping_depth--;
+            if (obj->rc > 1) { obj->rc--; return; }
+            obj->rc = 0;
+            break;
+        }
+    }
     uint64_t mask = obj->rc_mask;
     if (mask == UINT64_MAX) {
         for (int64_t i = 0; i < obj->len; i++) {

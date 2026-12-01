@@ -35,10 +35,18 @@ pub struct DynInterfaceLayout {
 }
 
 #[derive(Debug, Clone)]
+pub struct DropSpec {
+    pub target_type: String,
+    pub fn_name: String,
+    pub is_inout_self: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PreparedProgram {
     pub program: Program,
     pub vtables: Vec<VtableSpec>,
     pub dyn_interfaces: BTreeMap<String, DynInterfaceLayout>,
+    pub drop_impls: Vec<DropSpec>,
 }
 
 fn named_ty(name: &str) -> TypeExpr {
@@ -463,6 +471,8 @@ struct LowerCtx {
     enums: BTreeMap<String, EnumDecl>,
     generic_enums: BTreeMap<String, EnumDecl>,
     mono_enums: Vec<EnumDecl>,
+    /// Tracks `(base_type_name, resolved_type_args, mono_type_name)` for monomorphized generic records/enums.
+    mono_type_origins: Vec<(String, Vec<TypeExpr>, String)>,
     enum_names: BTreeSet<String>,
     enum_variants: BTreeMap<String, (String, Vec<TypeExpr>)>,
     unions: BTreeMap<String, UnionDecl>,
@@ -564,6 +574,7 @@ impl LowerCtx {
                         | "Mutex"
                         | "Cell"
                         | "Channel"
+                        | "Weak"
                 ) || SimdKind::from_name(&name).is_some()
                     || self.records.contains_key(&name)
                     || self.generic_records.contains_key(&name)
@@ -602,6 +613,7 @@ impl LowerCtx {
                     | "AtomicInt"
                     | "Mutex"
                     | "Channel"
+                    | "Weak"
                     | "Simd"
             )
     }
@@ -974,6 +986,28 @@ impl LowerCtx {
                                 .map(|a| self.infer_expr_ty(&a.value, var_types))
                                 .unwrap_or_else(|| named_ty("Any"))],
                         );
+                    }
+                    if fname == "weak_new" {
+                        return generic_ty(
+                            "Weak",
+                            vec![args
+                                .first()
+                                .map(|a| self.infer_expr_ty(&a.value, var_types))
+                                .unwrap_or_else(|| named_ty("Any"))],
+                        );
+                    }
+                    if fname == "weak_upgrade" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: wa, .. } =
+                            self.resolve_alias(&self.infer_expr_ty(&args[0].value, var_types))
+                        {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if fname == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
                     }
                     if fname == "mutex_get" && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
@@ -5000,6 +5034,11 @@ impl LowerCtx {
                 }
                 self.enums.insert(mono_name.clone(), spec.clone());
                 self.mono_enums.push(spec);
+                self.mono_type_origins.push((
+                    base_name.to_string(),
+                    resolved_args.clone(),
+                    mono_name.clone(),
+                ));
             }
         }
         mono_name
@@ -5040,6 +5079,11 @@ impl LowerCtx {
                 }
                 self.records.insert(mono_name.clone(), spec.clone());
                 self.mono_records.push(spec);
+                self.mono_type_origins.push((
+                    base_name.to_string(),
+                    resolved_args.clone(),
+                    mono_name.clone(),
+                ));
             }
         }
         mono_name
@@ -6157,6 +6201,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         enums: BTreeMap::new(),
         generic_enums: BTreeMap::new(),
         mono_enums: Vec::new(),
+        mono_type_origins: Vec::new(),
         enum_names: BTreeSet::new(),
         enum_variants: BTreeMap::new(),
         unions: BTreeMap::new(),
@@ -6273,6 +6318,8 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
     // Pass 2: flatten `impl` blocks (inherent + interface impls + default methods) & build vtables!
     let mut flattened_fns: Vec<FnDecl> = Vec::new();
     let mut vtables: Vec<VtableSpec> = Vec::new();
+    let mut drop_impls: Vec<DropSpec> = Vec::new();
+    let mut generic_drop_impls: Vec<(String, Vec<String>, String, bool)> = Vec::new();
 
     for item in &expanded.items {
         if let Item::Impl(imp) = item {
@@ -6295,9 +6342,17 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
                     let mangled = format!("__i__{}__{}__{}", tname, iname, m.name);
                     let mut f = subst_fn_types(m, &self_subst);
                     f.name = mangled.clone();
+                    let is_inout_self = f.params.first().is_some_and(|p| p.is_inout);
                     if f.type_params.is_empty() && imp.type_params.is_empty() {
                         ctx.fn_sigs.insert(mangled.clone(), f.clone());
                         flattened_fns.push(f);
+                        if iname == "Drop" && m.name == "drop" {
+                            drop_impls.push(DropSpec {
+                                target_type: tname.clone(),
+                                fn_name: mangled.clone(),
+                                is_inout_self,
+                            });
+                        }
                     } else {
                         let mut combined_tps = Vec::new();
                         for tp in &imp.type_params {
@@ -6312,6 +6367,14 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
                         }
                         f.type_params = combined_tps;
                         ctx.generic_templates.insert(mangled.clone(), f);
+                        if iname == "Drop" && m.name == "drop" {
+                            generic_drop_impls.push((
+                                tname.clone(),
+                                imp.type_params.clone(),
+                                mangled.clone(),
+                                is_inout_self,
+                            ));
+                        }
                     }
                     method_fn_map.insert(m.name.clone(), mangled.clone());
                     ctx.impl_methods
@@ -6500,6 +6563,70 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         let mut out_items: Vec<Item> = Vec::with_capacity(
             rewritten_items.len() + ctx.mono_records.len() + ctx.mono_enums.len(),
         );
+        // Instantiate any generic `impl[T] Drop for Base[T]` for every concrete monomorphized record/enum!
+        if !generic_drop_impls.is_empty() {
+            let mut origin_idx = 0;
+            while origin_idx < ctx.mono_type_origins.len() {
+                let (base_name, type_args, mono_ty_name) =
+                    ctx.mono_type_origins[origin_idx].clone();
+                origin_idx += 1;
+                for (drop_base, drop_tps, tmpl_name, is_inout_self) in &generic_drop_impls {
+                    if *drop_base == base_name && drop_tps.len() == type_args.len() {
+                        let mut subst = BTreeMap::new();
+                        for (tp, ta) in drop_tps.iter().zip(type_args.iter()) {
+                            subst.insert(tp.clone(), ta.clone());
+                        }
+                        if let Some(mono_fn_name) = ctx.ensure_monomorphized(tmpl_name, &subst) {
+                            drop_impls.push(DropSpec {
+                                target_type: mono_ty_name.clone(),
+                                fn_name: mono_fn_name,
+                                is_inout_self: *is_inout_self,
+                            });
+                            while let Some(mono_f) = ctx.mono_queue.pop_front() {
+                                let mut lowered = ctx.lower_fn(&mono_f);
+                                let mut vt = BTreeMap::new();
+                                for p in &lowered.params {
+                                    vt.insert(p.name.clone(), p.ty.clone());
+                                }
+                                let orig_ret = lowered.ret_ty.clone();
+                                ctx.rewrite_block_generic_records(
+                                    &mut lowered.body,
+                                    &mut vt,
+                                    orig_ret.as_ref(),
+                                );
+                                for p in &mut lowered.params {
+                                    p.ty = ctx.rewrite_generic_record_ty(&p.ty);
+                                }
+                                if let Some(rt) = &mut lowered.ret_ty {
+                                    *rt = ctx.rewrite_generic_record_ty(rt);
+                                }
+                                rewritten_items.push(Item::Fn(lowered));
+                            }
+                            let lifted: Vec<_> = ctx.lifted_closures.drain(..).collect();
+                            for mut cf in lifted {
+                                let mut vt = BTreeMap::new();
+                                for p in &cf.params {
+                                    vt.insert(p.name.clone(), p.ty.clone());
+                                }
+                                let orig_ret = cf.ret_ty.clone();
+                                ctx.rewrite_block_generic_records(
+                                    &mut cf.body,
+                                    &mut vt,
+                                    orig_ret.as_ref(),
+                                );
+                                for p in &mut cf.params {
+                                    p.ty = ctx.rewrite_generic_record_ty(&p.ty);
+                                }
+                                if let Some(rt) = &mut cf.ret_ty {
+                                    *rt = ctx.rewrite_generic_record_ty(rt);
+                                }
+                                rewritten_items.push(Item::Fn(cf));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for mr in ctx.mono_records.drain(..) {
             out_items.push(Item::Record(mr));
         }
@@ -6521,5 +6648,6 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         },
         vtables,
         dyn_interfaces: ctx.dyn_interfaces,
+        drop_impls,
     })
 }

@@ -554,6 +554,9 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "chan_recv", c_symbol: "tenon_chan_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
     CoreSyscallSpec { tenon_name: "chan_try_recv", c_symbol: "tenon_chan_try_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
     CoreSyscallSpec { tenon_name: "chan_close", c_symbol: "tenon_chan_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "weak_new", c_symbol: "tenon_weak_new", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Weak" },
+    CoreSyscallSpec { tenon_name: "weak_upgrade", c_symbol: "tenon_weak_upgrade", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
+    CoreSyscallSpec { tenon_name: "weak_is_alive", c_symbol: "tenon_weak_is_alive", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     // 8. S3 Non-blocking TCP sockets
     CoreSyscallSpec { tenon_name: "net_tcp_listen", c_symbol: "tenon_net_tcp_listen", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "net_tcp_local_port", c_symbol: "tenon_net_tcp_local_port", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
@@ -674,6 +677,7 @@ pub(crate) fn is_rc_type_expr(
                         | "Mutex"
                         | "Cell"
                         | "Channel"
+                        | "Weak"
                 )
         }
     }
@@ -802,6 +806,7 @@ impl Drop for JitModuleArena {
 pub struct JitProgram {
     arena: std::sync::Arc<JitModuleArena>,
     func_ptrs: BTreeMap<String, usize>,
+    drop_registrations: Vec<(i64, usize, bool)>,
     pub compiled_fns: Vec<String>,
     pub derived_parsers: Vec<String>,
 }
@@ -1089,6 +1094,10 @@ impl JitProgram {
         jit_builder.symbol("tenon_cell_new", perceus::tenon_cell_new as *const u8);
         jit_builder.symbol("tenon_cell_get", perceus::tenon_cell_get as *const u8);
         jit_builder.symbol("tenon_cell_set", perceus::tenon_cell_set as *const u8);
+        jit_builder.symbol("tenon_rc_register_drop", perceus::tenon_rc_register_drop as *const u8);
+        jit_builder.symbol("tenon_weak_new", perceus::tenon_weak_new as *const u8);
+        jit_builder.symbol("tenon_weak_upgrade", perceus::tenon_weak_upgrade as *const u8);
+        jit_builder.symbol("tenon_weak_is_alive", perceus::tenon_weak_is_alive as *const u8);
         jit_builder.symbol("tenon_chan_new", systems::tenon_chan_new as *const u8);
         jit_builder.symbol("tenon_chan_send", systems::tenon_chan_send as *const u8);
         jit_builder.symbol("tenon_chan_recv", systems::tenon_chan_recv as *const u8);
@@ -2012,6 +2021,24 @@ impl JitProgram {
                 func_ptrs.insert(name.clone(), module.get_finalized_function(*fid) as usize);
             }
         }
+        let mut drop_registrations = Vec::new();
+        for ds in &prepared.drop_impls {
+            let Some(&fn_addr) = func_ptrs.get(&ds.fn_name) else {
+                continue;
+            };
+            if let Some(rl) = records.get(&ds.target_type) {
+                if rl.c_layout.is_none() {
+                    drop_registrations.push((rl.tag, fn_addr, ds.is_inout_self));
+                }
+            }
+            for (vname, vl) in &enum_variants {
+                if !vname.contains('.') && vl.enum_name == ds.target_type {
+                    if let Some(&vtag) = enum_tags.get(vname) {
+                        drop_registrations.push((vtag, fn_addr, ds.is_inout_self));
+                    }
+                }
+            }
+        }
         let arena = std::sync::Arc::new(JitModuleArena {
             module: Some(module),
             _interned_strings: interned_strings,
@@ -2019,6 +2046,7 @@ impl JitProgram {
         Ok(Self {
             arena,
             func_ptrs,
+            drop_registrations,
             compiled_fns,
             derived_parsers,
         })
@@ -2033,6 +2061,9 @@ impl JitProgram {
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
         let exec_state = perceus::new_jit_exec();
+        for &(tag, fn_addr, is_inout) in &self.drop_registrations {
+            exec_state.register_drop(tag, fn_addr as i64, is_inout);
+        }
         let _exec_guard = perceus::enter_jit_exec(exec_state.clone());
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f();
@@ -2055,6 +2086,9 @@ impl JitProgram {
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
         let exec_state = perceus::new_jit_exec();
+        for &(tag, fn_addr, is_inout) in &self.drop_registrations {
+            exec_state.register_drop(tag, fn_addr as i64, is_inout);
+        }
         let _exec_guard = perceus::enter_jit_exec(exec_state.clone());
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f(a, b);
@@ -3113,6 +3147,22 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             }
                         }
                         return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_new" && args.len() == 1 {
+                        return generic_ty("Weak", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "weak_upgrade" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: wa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
                     }
                     if (f == "ptr_read" || f == "volatile_read") && args.len() == 1 {
                         let pty = self.infer_expr_type_with(&args[0].value, extra_vars);

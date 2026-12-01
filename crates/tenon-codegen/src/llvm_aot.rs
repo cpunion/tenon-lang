@@ -136,6 +136,7 @@ struct LlvmRecordLayout {
     rc_mask: i64,
     where_clauses: Vec<Expr>,
     c_layout: Option<StructByteLayout>,
+    has_drop: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1236,6 +1237,11 @@ pub fn emit_llvm_ir_with_build_options(
     enum_tags.insert("None".into(), TAG_NONE);
     enum_tags.insert("Some".into(), TAG_SOME);
 
+    let drop_types: BTreeSet<String> = prepared
+        .drop_impls
+        .iter()
+        .map(|d| d.target_type.clone())
+        .collect();
     let mut next_rec_tag = TAG_RECORD_BASE;
     let mut next_enum_tag = TAG_ENUM_BASE;
     for item in &program.items {
@@ -1278,6 +1284,7 @@ pub fn emit_llvm_ir_with_build_options(
                         rc_mask: rc_mask as i64,
                         where_clauses: r.where_clauses.clone(),
                         c_layout,
+                        has_drop: drop_types.contains(&r.name),
                     },
                 );
                 next_rec_tag += 1;
@@ -1302,6 +1309,7 @@ pub fn emit_llvm_ir_with_build_options(
                         rc_mask: 0,
                         where_clauses: Vec::new(),
                         c_layout,
+                        has_drop: false,
                     },
                 );
             }
@@ -1440,6 +1448,28 @@ pub fn emit_llvm_ir_with_build_options(
         }
     }
 
+    let mut drop_registrations: Vec<(i64, String, bool)> = Vec::new();
+    let mut drop_tags: BTreeSet<i64> = BTreeSet::new();
+    for ds in &prepared.drop_impls {
+        if !fn_metas.contains_key(&ds.fn_name) {
+            continue;
+        }
+        if let Some(rl) = records.get(&ds.target_type) {
+            if rl.c_layout.is_none() {
+                drop_tags.insert(rl.tag);
+                drop_registrations.push((rl.tag, ds.fn_name.clone(), ds.is_inout_self));
+            }
+        }
+        for (vname, vl) in &enum_variants {
+            if !vname.contains('.') && vl.enum_name == ds.target_type {
+                if let Some(&vtag) = enum_tags.get(vname) {
+                    drop_tags.insert(vtag);
+                    drop_registrations.push((vtag, ds.fn_name.clone(), ds.is_inout_self));
+                }
+            }
+        }
+    }
+
     // Module-level value-layout analysis:
     // 1. `non_escaping_pod_params`: `(fn_name, param_idx)` where a POD record param is ONLY read via `.field`.
     // 2. `sret_pod_fns`: functions returning a small POD record (1..=8 scalar fields) eligible for zero-alloc `__sret`.
@@ -1533,6 +1563,8 @@ pub fn emit_llvm_ir_with_build_options(
             &mut next_md_id,
         );
         cg.source_files = &program.source_files;
+        cg.drop_tags = &drop_tags;
+        cg.has_drops = !drop_registrations.is_empty();
         let is_bare_target = opts
             .resolved_target
             .as_ref()
@@ -1695,6 +1727,8 @@ pub fn emit_llvm_ir_with_build_options(
             &mut dbg_locs,
             &mut next_md_id,
         );
+        cg.drop_tags = &drop_tags;
+        cg.has_drops = !drop_registrations.is_empty();
         fn_defs.push_str(&cg.emit_async_fn(f)?);
         fn_defs.push('\n');
     }
@@ -1773,6 +1807,7 @@ pub fn emit_llvm_ir_with_build_options(
     ir.push_str("declare void @tenon_rc_set_field_raw(i64, i64, i64)\n");
     ir.push_str("declare i64 @tenon_rc_get_tag(i64)\n");
     ir.push_str("declare i64 @tenon_rc_get_len(i64)\n");
+    ir.push_str("declare void @tenon_rc_register_drop(i64, i64, i64)\n");
     ir.push_str("declare i64 @tenon_text_new(i64, i64)\n");
     ir.push_str("declare i64 @tenon_text_eq(i64, i64)\n");
     ir.push_str("declare i64 @tenon_list_push(i64, i64) cold\n");
@@ -1879,6 +1914,25 @@ pub fn emit_llvm_ir_with_build_options(
     }
     if !prepared.vtables.is_empty() {
         ir.push('\n');
+    }
+
+    if !drop_registrations.is_empty() {
+        ir.push_str("define internal void @__tenon_init_drops() {\nentry:\n");
+        for (i, (tag, fn_name, is_inout)) in drop_registrations.iter().enumerate() {
+            let ptmp = format!("%dp{}", i);
+            ir.push_str(&format!(
+                "  {} = ptrtoint ptr @tenon_fn_{} to i64\n",
+                ptmp,
+                sanitize(fn_name)
+            ));
+            ir.push_str(&format!(
+                "  call void @tenon_rc_register_drop(i64 {}, i64 {}, i64 {})\n",
+                tag,
+                ptmp,
+                if *is_inout { 1 } else { 0 }
+            ));
+        }
+        ir.push_str("  ret void\n}\n\n");
     }
 
     ir.push_str(&fn_defs);
@@ -2002,10 +2056,14 @@ struct LlvmFnGen<'a> {
     self_var: Option<String>,
     cur_fn_preemptible: bool,
     source_files: &'a [String],
+    drop_tags: &'a BTreeSet<i64>,
+    has_drops: bool,
     enable_trace: bool,
     trace_active: bool,
     terminated: bool,
 }
+
+static EMPTY_DROP_TAGS: BTreeSet<i64> = BTreeSet::new();
 
 #[derive(Clone, Copy)]
 enum DirectCallMode<'a> {
@@ -2101,6 +2159,8 @@ impl<'a> LlvmFnGen<'a> {
             self_var: None,
             cur_fn_preemptible: false,
             source_files: &[],
+            drop_tags: &EMPTY_DROP_TAGS,
+            has_drops: false,
             enable_trace: false,
             trace_active: false,
             terminated: false,
@@ -2178,6 +2238,14 @@ impl<'a> LlvmFnGen<'a> {
     }
 
     fn emit_unit_enum_const(&mut self, tag: i64) -> String {
+        if self.drop_tags.contains(&tag) {
+            let o = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = call i64 @tenon_rc_alloc(i64 {}, i64 0)\n",
+                o, tag
+            ));
+            return o;
+        }
         self.unit_enum_tags.insert(tag);
         let o = self.fresh_tmp();
         self.code.push_str(&format!(
@@ -4675,6 +4743,22 @@ impl<'a> LlvmFnGen<'a> {
                         }
                         return generic_ty("Option", vec![named_ty("Any")]);
                     }
+                    if f == "weak_new" && args.len() == 1 {
+                        return generic_ty("Weak", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "weak_upgrade" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: wa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
                     if (f == "ptr_read" || f == "volatile_read") && args.len() == 1 {
                         let pty = self.infer_expr_type_with(&args[0].value, extra_vars);
                         if let Some(elem) = self.ptr_pointee_ty(&pty) {
@@ -5176,6 +5260,9 @@ impl<'a> LlvmFnGen<'a> {
                 "  call void @tenon_trace_push(i64 {}, i64 {}, i64 {})\n",
                 fn_p, file_p, f.span.line
             ));
+        }
+        if f.name == "main" && self.has_drops {
+            self.code.push_str("  call void @__tenon_init_drops()\n");
         }
 
         let ret_val = self.lower_block(&f.body, self.fn_returns_rc, f.ret_ty.as_ref())?;
@@ -5833,7 +5920,7 @@ impl<'a> LlvmFnGen<'a> {
                         } = &value.kind
                         {
                             if let Some(layout) = self.records.get(rname).cloned() {
-                                if layout.rc_mask == 0 && layout.c_layout.is_none() {
+                                if layout.rc_mask == 0 && layout.c_layout.is_none() && !layout.has_drop {
                                     let nwords = 5 + layout.fields.len().max(1);
                                     self.slot_id += 1;
                                     let stk_arr = format!("%stkrec_{}", self.slot_id);
@@ -7882,7 +7969,11 @@ impl<'a> LlvmFnGen<'a> {
                 }
                 if let Some(&tag) = self.enum_tags.get(s) {
                     if !self.var_ptrs.contains_key(s) {
-                        return Ok(self.emit_unit_enum_const(tag));
+                        let v = self.emit_unit_enum_const(tag);
+                        if self.drop_tags.contains(&tag) {
+                            temps.push(v.clone());
+                        }
+                        return Ok(v);
                     }
                 }
                 self.load_ident_val(s)
@@ -7891,7 +7982,11 @@ impl<'a> LlvmFnGen<'a> {
                 if let ExprKind::Ident(ename) = &target.kind {
                     let key = format!("{}.{}", ename, field);
                     if let Some(&tag) = self.enum_tags.get(&key) {
-                        return Ok(self.emit_unit_enum_const(tag));
+                        let v = self.emit_unit_enum_const(tag);
+                        if self.drop_tags.contains(&tag) {
+                            temps.push(v.clone());
+                        }
+                        return Ok(v);
                     }
                 }
                 let c_field_info = match resolve_alias_ty(&self.infer_expr_type(target), self.alias_bases) {
@@ -11497,6 +11592,7 @@ fn pod_record_layout_of_ty(
         TypeExpr::Named { name, args, .. } if args.is_empty() => {
             let lay = records.get(&name)?;
             if lay.c_layout.is_none()
+                && !lay.has_drop
                 && lay.rc_mask == 0
                 && !lay.fields.is_empty()
                 && lay.fields.len() <= 8

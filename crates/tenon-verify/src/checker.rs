@@ -2205,6 +2205,7 @@ impl CheckerCtx {
                     | "AtomicInt"
                     | "Mutex"
                     | "Channel"
+                    | "Weak"
                     | "Simd"
             )
     }
@@ -3330,6 +3331,21 @@ impl CheckerCtx {
                     if fname == "mutex_new" && args.len() == 1 {
                         return generic_ty("Mutex", vec![self.infer_expr_type(&args[0].value, var_types)]);
                     }
+                    if fname == "weak_new" && args.len() == 1 {
+                        return generic_ty("Weak", vec![self.infer_expr_type(&args[0].value, var_types)]);
+                    }
+                    if fname == "weak_upgrade" && args.len() == 1 {
+                        let wt = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
+                        if let TypeExpr::Named { name, args: wa, .. } = wt {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if fname == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
                     if fname == "mutex_get" && args.len() == 1 {
                         let mt = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
                         if let TypeExpr::Named { name, args: ma, .. } = mt {
@@ -3417,6 +3433,8 @@ impl CheckerCtx {
                             generic_ty("Mutex", vec![named_ty("Any")])
                         } else if b.ret_type == "Channel[Any]" {
                             generic_ty("Channel", vec![named_ty("Any")])
+                        } else if b.ret_type == "Weak[Any]" {
+                            generic_ty("Weak", vec![named_ty("Any")])
                         } else {
                             named_ty(b.ret_type)
                         };

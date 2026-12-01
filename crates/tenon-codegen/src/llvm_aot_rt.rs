@@ -660,8 +660,241 @@ int64_t tenon_rc_inc(int64_t ptr) {
 
 void tenon_rc_dec(int64_t ptr);
 
+typedef struct {
+    int64_t tag;
+    int64_t fn_ptr;
+    int is_inout;
+} TenonDropEntry;
+
+static TenonDropEntry* g_drops = NULL;
+static int g_drop_count = 0;
+static int g_drop_cap = 0;
+static _Thread_local int64_t g_dropping_stack[64];
+static _Thread_local int g_dropping_depth = 0;
+
+void tenon_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) {
+    if (fn_ptr == 0) return;
+    for (int i = 0; i < g_drop_count; i++) {
+        if (g_drops[i].tag == tag) {
+            g_drops[i].fn_ptr = fn_ptr;
+            g_drops[i].is_inout = (is_inout != 0) ? 1 : 0;
+            return;
+        }
+    }
+    if (g_drop_count >= g_drop_cap) {
+        int nc = g_drop_cap == 0 ? 16 : g_drop_cap * 2;
+        g_drops = (TenonDropEntry*)realloc(g_drops, (size_t)nc * sizeof(TenonDropEntry));
+        g_drop_cap = nc;
+    }
+    g_drops[g_drop_count].tag = tag;
+    g_drops[g_drop_count].fn_ptr = fn_ptr;
+    g_drops[g_drop_count].is_inout = (is_inout != 0) ? 1 : 0;
+    g_drop_count++;
+}
+
+static int tenon_is_currently_dropping(int64_t ptr) {
+    int n = g_dropping_depth < 64 ? g_dropping_depth : 64;
+    for (int i = 0; i < n; i++) {
+        if (g_dropping_stack[i] == ptr) return 1;
+    }
+    return 0;
+}
+
+typedef struct TenonWeakCB {
+    int64_t target;
+    int alive;
+    int64_t weak_count;
+    struct TenonWeakCB* next;
+} TenonWeakCB;
+
+#define TENON_WEAK_BUCKETS 1024
+static TenonWeakCB* g_weak_buckets[TENON_WEAK_BUCKETS];
+static int64_t g_weak_active = 0;
+#ifdef TENON_THREAD_SAFE
+static pthread_mutex_t g_weak_mu = PTHREAD_MUTEX_INITIALIZER;
+#  define TENON_WEAK_LOCK()       pthread_mutex_lock(&g_weak_mu)
+#  define TENON_WEAK_UNLOCK()     pthread_mutex_unlock(&g_weak_mu)
+#  define TENON_WEAK_HAS_ANY()    (__atomic_load_n(&g_weak_active, __ATOMIC_ACQUIRE) > 0)
+#  define TENON_WEAK_INC_ACTIVE() __atomic_add_fetch(&g_weak_active, 1, __ATOMIC_RELEASE)
+#  define TENON_WEAK_DEC_ACTIVE() __atomic_sub_fetch(&g_weak_active, 1, __ATOMIC_RELEASE)
+#else
+#  define TENON_WEAK_LOCK()       ((void)0)
+#  define TENON_WEAK_UNLOCK()     ((void)0)
+#  define TENON_WEAK_HAS_ANY()    (g_weak_active > 0)
+#  define TENON_WEAK_INC_ACTIVE() (g_weak_active++)
+#  define TENON_WEAK_DEC_ACTIVE() (g_weak_active--)
+#endif
+
+static inline uint32_t tenon_weak_bucket(int64_t target) {
+    return (uint32_t)(((uint64_t)target * 11400714819323198485ULL) >> 54);
+}
+
+static void tenon_weak_invalidate_target(int64_t target) {
+    if (__builtin_expect(!TENON_WEAK_HAS_ANY(), 1)) return;
+    TENON_WEAK_LOCK();
+    uint32_t b = tenon_weak_bucket(target);
+    TenonWeakCB** pp = &g_weak_buckets[b];
+    while (*pp) {
+        TenonWeakCB* cur = *pp;
+        if (cur->target == target) {
+            *pp = cur->next;
+            cur->next = NULL;
+            cur->alive = 0;
+            cur->target = 0;
+            TENON_WEAK_DEC_ACTIVE();
+            if (cur->weak_count <= 0) {
+                free(cur);
+            }
+            break;
+        }
+        pp = &cur->next;
+    }
+    TENON_WEAK_UNLOCK();
+}
+
+static void tenon_weak_release_cb(int64_t cb_addr) {
+    if (cb_addr == 0) return;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    if (cb->weak_count > 0) cb->weak_count--;
+    if (cb->weak_count <= 0) {
+        if (cb->alive && cb->target != 0) {
+            uint32_t b = tenon_weak_bucket(cb->target);
+            TenonWeakCB** pp = &g_weak_buckets[b];
+            while (*pp) {
+                if (*pp == cb) {
+                    *pp = cb->next;
+                    TENON_WEAK_DEC_ACTIVE();
+                    break;
+                }
+                pp = &(*pp)->next;
+            }
+        }
+        free(cb);
+    }
+    TENON_WEAK_UNLOCK();
+}
+
+static void tenon_weak_retain_cb(int64_t cb_addr) {
+    if (cb_addr == 0) return;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    cb->weak_count++;
+    TENON_WEAK_UNLOCK();
+}
+
+int64_t tenon_weak_new(int64_t target) {
+    int64_t w = tenon_rc_alloc(25, 1);
+    if (target == 0) return w;
+    TENON_WEAK_LOCK();
+    uint32_t b = tenon_weak_bucket(target);
+    TenonWeakCB* cur = g_weak_buckets[b];
+    while (cur) {
+        if (cur->target == target) {
+            cur->weak_count++;
+            break;
+        }
+        cur = cur->next;
+    }
+    if (!cur) {
+        cur = (TenonWeakCB*)malloc(sizeof(TenonWeakCB));
+        cur->target = target;
+        cur->alive = 1;
+        cur->weak_count = 1;
+        cur->next = g_weak_buckets[b];
+        g_weak_buckets[b] = cur;
+        TENON_WEAK_INC_ACTIVE();
+    }
+    TENON_WEAK_UNLOCK();
+    ((TenonObj*)(uintptr_t)w)->fields[0] = (int64_t)(uintptr_t)cur;
+    return w;
+}
+
+int64_t tenon_weak_upgrade(int64_t weak_obj) {
+    if (weak_obj == 0) return tenon_rc_alloc(2, 0);
+    int64_t cb_addr = ((TenonObj*)(uintptr_t)weak_obj)->fields[0];
+    if (cb_addr == 0) return tenon_rc_alloc(2, 0);
+    int64_t target = 0;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    if (cb->alive && cb->target != 0) {
+        target = cb->target;
+        tenon_rc_inc(target);
+    }
+    TENON_WEAK_UNLOCK();
+    if (target != 0) {
+        int64_t opt = tenon_rc_alloc(3, 1);
+        TenonObj* hdr = (TenonObj*)(uintptr_t)opt;
+        hdr->rc_mask = 1ULL;
+        hdr->fields[0] = target;
+        return opt;
+    }
+    return tenon_rc_alloc(2, 0);
+}
+
+int64_t tenon_weak_is_alive(int64_t weak_obj) {
+    if (weak_obj == 0) return 0;
+    int64_t cb_addr = ((TenonObj*)(uintptr_t)weak_obj)->fields[0];
+    if (cb_addr == 0) return 0;
+    int64_t alive = 0;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    if (cb->alive && cb->target != 0) alive = 1;
+    TENON_WEAK_UNLOCK();
+    return alive;
+}
+
 __attribute__((noinline))
 static void tenon_rc_free_slow(TenonObj* obj) {
+    int64_t self_ptr = (int64_t)(uintptr_t)obj;
+    if (__builtin_expect(g_dropping_depth > 0 && tenon_is_currently_dropping(self_ptr), 0)) {
+        return;
+    }
+    tenon_weak_invalidate_target(self_ptr);
+    if (__builtin_expect(g_drop_count > 0, 0)) {
+        int64_t tag = obj->tag;
+        for (int i = 0; i < g_drop_count; i++) {
+            if (g_drops[i].tag == tag) {
+                int64_t fn_ptr = g_drops[i].fn_ptr;
+                int is_inout = g_drops[i].is_inout;
+                if (g_dropping_depth < 64) {
+                    g_dropping_stack[g_dropping_depth] = self_ptr;
+                }
+                g_dropping_depth++;
+#ifdef TENON_THREAD_SAFE
+                __atomic_store_n(&obj->rc, ((int64_t)tenon_tls_owner_tid << 32) | 1LL, __ATOMIC_RELEASE);
+#else
+                obj->rc = 1;
+#endif
+                int64_t (*drop_fn)(int64_t) = (int64_t (*)(int64_t))(uintptr_t)fn_ptr;
+                if (is_inout) {
+                    int64_t slot = self_ptr;
+                    (void)drop_fn((int64_t)(uintptr_t)&slot);
+                    if (slot != self_ptr && slot != 0) {
+                        tenon_rc_dec(slot);
+                    }
+                } else {
+                    (void)drop_fn(self_ptr);
+                }
+                if (g_dropping_depth > 0) g_dropping_depth--;
+#ifdef TENON_THREAD_SAFE
+                int64_t post = __atomic_load_n(&obj->rc, __ATOMIC_ACQUIRE);
+                if (((uint32_t)post) > 1u) {
+                    __atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL);
+                    return;
+                }
+                __atomic_store_n(&obj->rc, 0, __ATOMIC_RELEASE);
+#else
+                if (obj->rc > 1) {
+                    obj->rc--;
+                    return;
+                }
+                obj->rc = 0;
+#endif
+                break;
+            }
+        }
+    }
     uint64_t mask = obj->rc_mask;
     if (mask == UINT64_MAX) {
         for (int64_t i = 0; i < obj->len; i++) {
@@ -674,6 +907,9 @@ static void tenon_rc_free_slow(TenonObj* obj) {
                 tenon_rc_dec(obj->fields[i]);
             }
         }
+    }
+    if (__builtin_expect(obj->tag == 25, 0)) {
+        tenon_weak_release_cb(obj->fields[0]);
     }
 #ifdef TENON_USE_SYNC
     if (obj->tag == 14) {
@@ -809,6 +1045,9 @@ static int64_t tenon_rc_cow_clone_slow(TenonObj* obj) {
                 tenon_rc_inc(obj->fields[i]);
             }
         }
+    }
+    if (obj->tag == 25) {
+        tenon_weak_retain_cb(fresh->fields[0]);
     }
     tenon_rc_dec((int64_t)(uintptr_t)obj);
     return (int64_t)(uintptr_t)fresh;

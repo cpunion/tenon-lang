@@ -7478,3 +7478,228 @@ pub fn main() Int {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn step5_drop_raii_and_weak_cycle_breaking() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/core/ops.tn"
+
+record Resource {
+    id Int,
+    log AtomicInt,
+}
+
+impl Drop for Resource {
+    pub fn drop(inout self) {
+        let _ = atomic_fetch_add(self.log, self.id, 0)
+    }
+}
+
+record Guard[T] {
+    val T,
+    log AtomicInt,
+}
+
+impl[T] Drop for Guard[T] {
+    pub fn drop(inout self) {
+        let _ = atomic_fetch_add(self.log, 1000, 0)
+    }
+}
+
+enum Handle {
+    Open(Int, AtomicInt),
+    Closed(AtomicInt),
+}
+
+impl Drop for Handle {
+    pub fn drop(inout self) {
+        match self {
+            Open(code, log) => {
+                let _ = atomic_fetch_add(log, code, 0)
+            }
+            Closed(log) => {
+                let _ = atomic_fetch_add(log, 1, 0)
+            }
+        }
+    }
+}
+
+record Node {
+    id Int,
+    dropped AtomicInt,
+    children Mutex[List[Node]],
+    parent Mutex[Option[Weak[Node]]],
+}
+
+impl Drop for Node {
+    pub fn drop(inout self) {
+        let _ = atomic_fetch_add(self.dropped, self.id, 0)
+    }
+}
+
+fn early_return_resource(log AtomicInt, trigger Bool) Int {
+    let r = Resource { id = 7, log = log }
+    if trigger {
+        return r.id
+    }
+    0
+}
+
+fn run_cycle_test(dropped AtomicInt) Int {
+    let root = Node {
+        id = 100,
+        dropped = dropped,
+        children = mutex_new([]),
+        parent = mutex_new(None),
+    }
+    let child = Node {
+        id = 200,
+        dropped = dropped,
+        children = mutex_new([]),
+        parent = mutex_new(Some(weak_new(root))),
+    }
+    let _ = mutex_lock(root.children)
+    let _ = mutex_set(root.children, [child])
+    let _ = mutex_unlock(root.children)
+
+    // Verify child can upgrade Weak[Node] -> Some(root) while root is alive
+    let _ = mutex_lock(root.children)
+    let kids = mutex_get(root.children)
+    let _ = mutex_unlock(root.children)
+    var seen_parent = 0
+    if len(kids) == 1 {
+        let c0 = kids[0]
+        let _ = mutex_lock(c0.parent)
+        let opt_w = mutex_get(c0.parent)
+        let _ = mutex_unlock(c0.parent)
+        match opt_w {
+            Some(w) => {
+                if w.is_alive() {
+                    match w.upgrade() {
+                        Some(p) => { seen_parent = p.id }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    seen_parent
+}
+
+pub fn main() Int {
+    let log = atomic_new(0)
+    // 1. Scope exit + variable reassignment: 10 + 20 = 30
+    {
+        var r = Resource { id = 10, log = log }
+        r = Resource { id = 20, log = log }
+    }
+    let after_basic = atomic_load(log, 0)
+    if after_basic != 30 { return -1 }
+
+    // 2. Early return drops local Resource: +7 => 37
+    let rv = early_return_resource(log, true)
+    if rv != 7 || atomic_load(log, 0) != 37 { return -2 }
+
+    // 3. Nested containers List[Resource] + Option[Resource]: +3 + 4 + 5 = 49
+    {
+        let xs List[Resource] = [
+            Resource { id = 3, log = log },
+            Resource { id = 4, log = log },
+        ]
+        let opt Option[Resource] = Some(Resource { id = 5, log = log })
+        if len(xs) != 2 || opt.is_none() { return -3 }
+    }
+    if atomic_load(log, 0) != 49 { return -4 }
+
+    // 4. Generic `impl[T] Drop for Guard[T]` (Int and Text instantiations): +2000 => 2049
+    {
+        let g1 Guard[Int] = Guard { val = 42, log = log }
+        let g2 Guard[Text] = Guard { val = "hi", log = log }
+        if g1.val != 42 || len(g2.val) != 2 { return -5 }
+    }
+    if atomic_load(log, 0) != 2049 { return -6 }
+
+    // 5. Enum `impl Drop for Handle`: +50 + 1 = 2100
+    {
+        let h1 = Handle.Open(50, log)
+        let h2 = Handle.Closed(log)
+        match h1 { Open(_, _) => {} Closed(_) => { return -7 } }
+        match h2 { Closed(_) => {} Open(_, _) => { return -8 } }
+    }
+    if atomic_load(log, 0) != 2100 { return -9 }
+
+    // 6. Weak[Resource] liveness & upgrade before/after strong drop
+    var saved Option[Weak[Resource]] = None
+    {
+        let target = Resource { id = 9, log = log }
+        let w = weak_new(target)
+        if !w.is_alive() { return -10 }
+        match w.upgrade() {
+            Some(u) => { if u.id != 9 { return -11 } }
+            None => { return -12 }
+        }
+        saved = Some(w)
+    }
+    // `target` dropped (+9 => 2109), weak reference must now be dead
+    if atomic_load(log, 0) != 2109 { return -13 }
+    match saved {
+        Some(w) => {
+            if w.is_alive() { return -14 }
+            match w.upgrade() {
+                Some(_) => { return -15 }
+                None => {}
+            }
+        }
+        None => { return -16 }
+    }
+
+    // 7. Parent <-> Child graph with Weak[Node] breaks reference cycle & invokes Drop on both
+    let node_drops = atomic_new(0)
+    let seen = run_cycle_test(node_drops)
+    if seen != 100 { return -17 }
+    if atomic_load(node_drops, 0) != 300 { return -18 }
+
+    555
+}
+"#;
+    let tmp_file = root.join(format!("test_step5_drop_weak_{}.tn", std::process::id()));
+    fs::write(&tmp_file, src).expect("write step5 source");
+    let prog = tenon_syntax::load_program_with_imports(&tmp_file)
+        .expect("parse+load step5 drop/weak");
+    let _ = fs::remove_file(&tmp_file);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step5 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step5");
+        let jit_res = jit.call_0("main").expect("JIT call main step5");
+        assert_eq!(jit_res, 555, "step5 JIT result mismatch");
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step5 JIT leaked Perceus objects: {:?}", stats);
+    }
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_step5_drop_weak_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT step5");
+    let _ = fs::remove_file(&bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("main() => 555") && aot_out.contains("live_objects=0"),
+        "AOT step5 mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

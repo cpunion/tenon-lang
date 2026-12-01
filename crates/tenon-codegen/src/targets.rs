@@ -430,6 +430,10 @@ int64_t tenon_rc_inc(int64_t ptr) {
 }
 
 void tenon_rc_dec(int64_t ptr);
+void tenon_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) { (void)tag; (void)fn_ptr; (void)is_inout; }
+int64_t tenon_weak_new(int64_t target) { (void)target; return tenon_rc_alloc(25, 1); }
+int64_t tenon_weak_upgrade(int64_t w) { (void)w; return tenon_rc_alloc(2, 0); }
+int64_t tenon_weak_is_alive(int64_t w) { (void)w; return 0; }
 void tenon_rc_free_obj(int64_t ptr) {
     if (ptr == 0) return;
     TenonObj* obj = (TenonObj*)(uintptr_t)ptr;

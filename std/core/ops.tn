@@ -47,6 +47,11 @@ pub interface Index {
     pure fn index(self, key Self.Key) Self.Output
 }
 
+/// Deterministic RAII destructor hook invoked automatically by Perceus RC when reference count drops to zero.
+pub interface Drop {
+    fn drop(inout self)
+}
+
 /// Partial ordering interface: returns `Some(-1 / 0 / 1)` when comparable, `None` for NaN/incomparable values.
 pub interface PartialOrd {
     pure fn partial_cmp(self, other Self) Option[Int]
@@ -774,5 +779,15 @@ impl[T, E] Result[T, E] {
             Ok(v) => Ok(v)
             Err(e) => f(e)
         }
+    }
+}
+
+impl[T] Weak[T] {
+    pub fn upgrade(self) Option[T] {
+        weak_upgrade(self)
+    }
+
+    pub fn is_alive(self) Bool {
+        weak_is_alive(self)
     }
 }
