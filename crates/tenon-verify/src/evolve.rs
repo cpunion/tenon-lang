@@ -1950,11 +1950,17 @@ fn compare_record_versions(
                             let none_tag = cmp_eval.tag_of("Option", "None");
                             let mut possible_tags = BTreeSet::new();
                             possible_tags.insert(none_tag);
+                            let opt_src_ty = match &f2.ty {
+                                TypeExpr::Named { name, args, .. } if args.is_empty() => {
+                                    Some(name.clone())
+                                }
+                                _ => None,
+                            };
                             v2_up_fields.insert(
                                 f2.name.clone(),
                                 SymVal::Enum {
                                     enum_name: "Option".into(),
-                                    source_ty: None,
+                                    source_ty: opt_src_ty,
                                     tag: none_tag.to_string(),
                                     possible_tags,
                                     payloads: BTreeMap::new(),
@@ -2548,17 +2554,25 @@ impl<'a> LensEval<'a> {
             p1.insert("Some".into(), vec![inner1]);
             let mut p2 = BTreeMap::new();
             p2.insert("Some".into(), vec![inner2]);
+            let src1 = match ty1 {
+                TypeExpr::Named { name, args, .. } if args.is_empty() => Some(name.clone()),
+                _ => None,
+            };
+            let src2 = match ty2 {
+                TypeExpr::Named { name, args, .. } if args.is_empty() => Some(name.clone()),
+                _ => None,
+            };
             return Ok((
                 SymVal::Enum {
                     enum_name: "Option".into(),
-                    source_ty: None,
+                    source_ty: src1,
                     tag: tag_var.clone(),
                     possible_tags: possible_tags.clone(),
                     payloads: p1,
                 },
                 SymVal::Enum {
                     enum_name: "Option".into(),
-                    source_ty: None,
+                    source_ty: src2,
                     tag: tag_var,
                     possible_tags,
                     payloads: p2,
@@ -2584,17 +2598,25 @@ impl<'a> LensEval<'a> {
             let mut p2 = BTreeMap::new();
             p2.insert("Ok".into(), vec![ok_v2]);
             p2.insert("Err".into(), vec![err_v2]);
+            let src1 = match ty1 {
+                TypeExpr::Named { name, args, .. } if args.is_empty() => Some(name.clone()),
+                _ => None,
+            };
+            let src2 = match ty2 {
+                TypeExpr::Named { name, args, .. } if args.is_empty() => Some(name.clone()),
+                _ => None,
+            };
             return Ok((
                 SymVal::Enum {
                     enum_name: "Result".into(),
-                    source_ty: None,
+                    source_ty: src1,
                     tag: tag_var.clone(),
                     possible_tags: possible_tags.clone(),
                     payloads: p1,
                 },
                 SymVal::Enum {
                     enum_name: "Result".into(),
-                    source_ty: None,
+                    source_ty: src2,
                     tag: tag_var,
                     possible_tags,
                     payloads: p2,
@@ -4421,6 +4443,152 @@ impl<'a> LensEval<'a> {
         }
     }
 
+    /// Binds pattern variables' static source type names (matching `lower_interfaces.rs::bind_pattern_vars`)
+    /// so dead/untaken `match` arms that return pattern bindings (e.g. `Value(z) => z` where
+    /// `Value` carries alias `RR`) still contribute the exact frontend-inferred receiver type.
+    fn bind_pattern_source_tys(
+        &self,
+        scrutinee_sym: Option<&SymVal>,
+        scrutinee_ty: Option<&TypeExpr>,
+        pat: &Pattern,
+        ty_env: &mut BTreeMap<String, String>,
+        defs: TypeDefs<'_>,
+    ) {
+        let alias_scrut_ty: Option<TypeExpr> = if scrutinee_ty.is_none() {
+            scrutinee_sym
+                .and_then(Self::sym_source_ty)
+                .and_then(|s| defs.aliases.get(&s).map(|ta| ta.base.clone()))
+        } else {
+            None
+        };
+        let eff_scrut_ty = scrutinee_ty.or(alias_scrut_ty.as_ref());
+        let resolve_variant_payload_tys = |vname: &str| -> Vec<TypeExpr> {
+            let (pat_enum, short) = match vname.rsplit_once('.') {
+                Some((e, v)) => (Some(e), v),
+                None => (None, vname),
+            };
+            if let Some(st) = eff_scrut_ty {
+                if let Ok(base) = resolve_alias_base(st, defs.aliases) {
+                    if let Some(inner) = option_inner_type(base) {
+                        if short == "Some" {
+                            return vec![inner.clone()];
+                        }
+                        return Vec::new();
+                    }
+                    if let Some((ok_ty, err_ty)) = result_inner_types(base) {
+                        return match short {
+                            "Ok" => vec![ok_ty.clone()],
+                            "Err" => vec![err_ty.clone()],
+                            _ => Vec::new(),
+                        };
+                    }
+                }
+            }
+            let enum_name: Option<String> = pat_enum
+                .map(str::to_string)
+                .or_else(|| match scrutinee_sym {
+                    Some(SymVal::Enum { enum_name, .. }) => Some(enum_name.clone()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    eff_scrut_ty.and_then(|st| {
+                        resolve_alias_base(st, defs.aliases).ok().and_then(|b| match b {
+                            TypeExpr::Named { name, args, .. } if args.is_empty() => {
+                                Some(name.clone())
+                            }
+                            _ => None,
+                        })
+                    })
+                })
+                .or_else(|| self.resolve_unqualified_variant(short).ok().flatten());
+            let Some(ename) = enum_name else {
+                return Vec::new();
+            };
+            if let Some(ed) = defs.enums.get(&ename).or_else(|| self.v1_defs.enums.get(&ename)) {
+                if let Some(vdecl) = ed.variants.iter().find(|v| v.name == short) {
+                    return vdecl.fields.iter().map(|f| f.ty.clone()).collect();
+                }
+            }
+            Vec::new()
+        };
+
+        let type_source_name = |ty: &TypeExpr| -> Option<String> {
+            match ty {
+                TypeExpr::Named { name, args, .. } if args.is_empty() => Some(name.clone()),
+                _ => None,
+            }
+        };
+
+        match pat {
+            Pattern::Ident(name, _) if name != "_" => {
+                let t = scrutinee_ty
+                    .and_then(type_source_name)
+                    .or_else(|| scrutinee_sym.and_then(Self::sym_source_ty));
+                if let Some(tn) = t {
+                    ty_env.insert(name.clone(), tn);
+                }
+            }
+            Pattern::Tuple(subpats, _) => {
+                let ty_elems = scrutinee_ty.and_then(|st| {
+                    resolve_alias_base(st, defs.aliases).ok().and_then(|b| match b {
+                        TypeExpr::Tuple(elems, _) => Some(elems.as_slice()),
+                        _ => None,
+                    })
+                });
+                let sym_elems = match scrutinee_sym {
+                    Some(SymVal::Tuple(elems)) => Some(elems.as_slice()),
+                    _ => None,
+                };
+                for (i, sp) in subpats.iter().enumerate() {
+                    self.bind_pattern_source_tys(
+                        sym_elems.and_then(|e| e.get(i)),
+                        ty_elems.and_then(|e| e.get(i)),
+                        sp,
+                        ty_env,
+                        defs,
+                    );
+                }
+            }
+            Pattern::Variant {
+                name,
+                binding: Some(bn),
+                ..
+            } if bn != "_" => {
+                let ptys = resolve_variant_payload_tys(name);
+                let short = name.rsplit_once('.').map(|(_, v)| v).unwrap_or(name.as_str());
+                let sym_p0 = match scrutinee_sym {
+                    Some(SymVal::Enum { payloads, .. }) => payloads.get(short).and_then(|v| v.first()),
+                    _ => None,
+                };
+                let t = ptys
+                    .first()
+                    .and_then(type_source_name)
+                    .or_else(|| sym_p0.and_then(Self::sym_source_ty));
+                if let Some(tn) = t {
+                    ty_env.insert(bn.clone(), tn);
+                }
+            }
+            Pattern::VariantMulti { name, patterns, .. } => {
+                let ptys = resolve_variant_payload_tys(name);
+                let short = name.rsplit_once('.').map(|(_, v)| v).unwrap_or(name.as_str());
+                let sym_ps = match scrutinee_sym {
+                    Some(SymVal::Enum { payloads, .. }) => payloads.get(short).map(|v| v.as_slice()),
+                    _ => None,
+                };
+                for (i, sp) in patterns.iter().enumerate() {
+                    self.bind_pattern_source_tys(
+                        sym_ps.and_then(|v| v.get(i)),
+                        ptys.get(i),
+                        sp,
+                        ty_env,
+                        defs,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Lightweight static source-type inference matching `lower_interfaces.rs::infer_expr_ty`
     /// so dead/untaken `match` arms still determine the expression's static receiver type.
     fn infer_expr_source_ty(
@@ -4568,9 +4736,27 @@ impl<'a> LensEval<'a> {
                             .and_then(|e| self.infer_expr_source_ty(e, ty_env, defs))
                     })
             }
-            ExprKind::Match { arms, .. } => {
+            ExprKind::Match { scrutinee, arms } => {
+                let scrut_ty = self.infer_expr_source_ty(scrutinee, ty_env, defs).map(|name| {
+                    TypeExpr::Named {
+                        name,
+                        version: None,
+                        args: Vec::new(),
+                        span: expr.span,
+                    }
+                });
                 for arm in arms {
-                    if let Some(t) = self.infer_expr_source_ty(&arm.body, ty_env, defs) {
+                    let mut arm_env = ty_env.clone();
+                    for pat in &arm.patterns {
+                        self.bind_pattern_source_tys(
+                            None,
+                            scrut_ty.as_ref(),
+                            pat,
+                            &mut arm_env,
+                            defs,
+                        );
+                    }
+                    if let Some(t) = self.infer_expr_source_ty(&arm.body, &arm_env, defs) {
                         return Some(t);
                     }
                 }
@@ -4781,11 +4967,11 @@ impl<'a> LensEval<'a> {
                 // dispatch on receiver's exact source/alias type name first, then fall back to base name.
                 if let Some(orig) = sa.as_deref() {
                     if let Some(entry) = defs.eq_impls.get(orig) {
-                        return self.eval_custom_eq_entry(orig, entry, a, b, top_defs);
+                        return self.eval_custom_eq_entry(orig, entry, a, b, None, top_defs);
                     }
                 }
                 if let Some(entry) = defs.eq_impls.get(na) {
-                    return self.eval_custom_eq_entry(na, entry, a, b, top_defs);
+                    return self.eval_custom_eq_entry(na, entry, a, b, None, top_defs);
                 }
                 let has_derive_eq = defs
                     .records
@@ -4810,7 +4996,7 @@ impl<'a> LensEval<'a> {
                         .get(k)
                         .ok_or_else(|| format!("missing field `{k}` in record equality"))?;
                     // `@derive(Eq)` lowers to `self.<f>.eq(other.<f>)`, so dispatch via method `.eq()`.
-                    let eq = self.eval_method_eq(fv_a, fv_b, top_defs)?;
+                    let eq = self.eval_method_eq(fv_a, fv_b, None, top_defs)?;
                     if eq != "true" {
                         clauses.push(eq);
                     }
@@ -4832,11 +5018,11 @@ impl<'a> LensEval<'a> {
                 }
                 if let Some(orig) = sa.as_deref() {
                     if let Some(entry) = defs.eq_impls.get(orig) {
-                        return self.eval_custom_eq_entry(orig, entry, a, b, top_defs);
+                        return self.eval_custom_eq_entry(orig, entry, a, b, None, top_defs);
                     }
                 }
                 if let Some(entry) = defs.eq_impls.get(ea) {
-                    return self.eval_custom_eq_entry(ea, entry, a, b, top_defs);
+                    return self.eval_custom_eq_entry(ea, entry, a, b, None, top_defs);
                 }
                 // Without an explicit `impl Eq`, JIT/LLVM AOT compare heap enum pointers (and even
                 // diverge on unit enums), never structural value equality — fail closed!
@@ -4858,11 +5044,13 @@ impl<'a> LensEval<'a> {
 
     /// Evaluates explicit `.eq(other)` method calls (matching `lower_interfaces.rs`, where
     /// explicit `.eq()` dispatches by the receiver's exact source type name — e.g. `"Int"` vs
-    /// `"Int64"` — and fails compilation with E0207 when no `eq` method is defined).
+    /// `"Int64"` — checks `other` against the resolved method's declared parameter type, and
+    /// fails compilation with E0207 when no `eq` method is defined).
     fn eval_method_eq(
         &mut self,
         a: &SymVal,
         b: &SymVal,
+        arg_expr: Option<&Expr>,
         defs: TypeDefs<'_>,
     ) -> Result<String, String> {
         let empty_archives = BTreeMap::new();
@@ -4870,49 +5058,81 @@ impl<'a> LensEval<'a> {
             archives: &empty_archives,
             ..defs
         };
-        if let SymVal::Scalar {
-            sort, source_ty, ..
-        } = a
-        {
-            let Some(orig) = source_ty.as_deref() else {
-                return Err(format!(
-                    "ambiguous scalar receiver type for `.eq()` ({:?}); annotate receiver type explicitly",
-                    sort
-                ));
-            };
-            if let Some(entry) = defs.eq_impls.get(orig) {
-                return self.eval_custom_eq_entry(orig, entry, a, b, top_defs);
-            }
-            // If `orig` is a type alias, fall back to its resolved base type name (matching `lower_interfaces.rs`).
-            if defs.aliases.contains_key(orig) {
-                let alias_ty = TypeExpr::Named {
-                    name: orig.to_string(),
-                    version: None,
-                    args: Vec::new(),
-                    span: Span {
-                        file_id: 0,
-                        start: 0,
-                        end: 0,
-                        line: 0,
-                        col: 0,
-                    },
+        match a {
+            SymVal::Scalar {
+                sort, source_ty, ..
+            } => {
+                let Some(orig) = source_ty.as_deref() else {
+                    return Err(format!(
+                        "ambiguous scalar receiver type for `.eq()` ({:?}); annotate receiver type explicitly",
+                        sort
+                    ));
                 };
-                if let Ok(TypeExpr::Named {
-                    name: base_name,
-                    args,
-                    ..
-                }) = resolve_alias_base(&alias_ty, defs.aliases)
-                {
-                    if args.is_empty() {
-                        if let Some(entry) = defs.eq_impls.get(base_name) {
-                            return self.eval_custom_eq_entry(base_name, entry, a, b, top_defs);
+                if let Some(entry) = defs.eq_impls.get(orig) {
+                    return self.eval_custom_eq_entry(orig, entry, a, b, arg_expr, top_defs);
+                }
+                // If `orig` is a type alias, fall back to its resolved base type name (matching `lower_interfaces.rs`).
+                if defs.aliases.contains_key(orig) {
+                    let alias_ty = TypeExpr::Named {
+                        name: orig.to_string(),
+                        version: None,
+                        args: Vec::new(),
+                        span: Span {
+                            file_id: 0,
+                            start: 0,
+                            end: 0,
+                            line: 0,
+                            col: 0,
+                        },
+                    };
+                    if let Ok(TypeExpr::Named {
+                        name: base_name,
+                        args,
+                        ..
+                    }) = resolve_alias_base(&alias_ty, defs.aliases)
+                    {
+                        if args.is_empty() {
+                            if let Some(entry) = defs.eq_impls.get(base_name) {
+                                return self.eval_custom_eq_entry(
+                                    base_name, entry, a, b, arg_expr, top_defs,
+                                );
+                            }
                         }
                     }
                 }
+                return Err(format!(
+                    "unknown method `eq` on scalar type `{orig}` (no `impl Eq for {orig}` found; matches E0207)"
+                ));
             }
-            return Err(format!(
-                "unknown method `eq` on scalar type `{orig}` (no `impl Eq for {orig}` found; matches E0207)"
-            ));
+            SymVal::Record {
+                name: na,
+                source_ty: sa,
+                ..
+            } => {
+                if let Some(orig) = sa.as_deref() {
+                    if let Some(entry) = defs.eq_impls.get(orig) {
+                        return self.eval_custom_eq_entry(orig, entry, a, b, arg_expr, top_defs);
+                    }
+                }
+                if let Some(entry) = defs.eq_impls.get(na) {
+                    return self.eval_custom_eq_entry(na, entry, a, b, arg_expr, top_defs);
+                }
+            }
+            SymVal::Enum {
+                enum_name: ea,
+                source_ty: sa,
+                ..
+            } => {
+                if let Some(orig) = sa.as_deref() {
+                    if let Some(entry) = defs.eq_impls.get(orig) {
+                        return self.eval_custom_eq_entry(orig, entry, a, b, arg_expr, top_defs);
+                    }
+                }
+                if let Some(entry) = defs.eq_impls.get(ea) {
+                    return self.eval_custom_eq_entry(ea, entry, a, b, arg_expr, top_defs);
+                }
+            }
+            SymVal::Tuple(_) => {}
         }
         self.eval_source_eq(a, b, defs)
     }
@@ -4923,6 +5143,7 @@ impl<'a> LensEval<'a> {
         entry: &EqImplEntry,
         a: &SymVal,
         b: &SymVal,
+        arg_expr: Option<&Expr>,
         top_defs: TypeDefs<'_>,
     ) -> Result<String, String> {
         let eq_fn = match entry {
@@ -4942,6 +5163,9 @@ impl<'a> LensEval<'a> {
                 "unsupported signature for `{ty_name}::eq` in migration lens"
             ));
         }
+        // Validate explicit argument integer width against the resolved `eq` method's declared
+        // `other` parameter type (matching compiler E0205, e.g. `Int64.eq(self, other Int8)`).
+        Self::check_param_int_compat(&eq_fn.params[1].ty, arg_expr, b, top_defs)?;
         let guard_key = format!("__eq_impl::{ty_name}");
         if !self.active_helpers.insert(guard_key.clone()) {
             return Err(format!("recursive `Eq::eq` implementation for `{ty_name}`"));
@@ -4958,8 +5182,34 @@ impl<'a> LensEval<'a> {
         Self::expect_bool(&val)
     }
 
-    fn is_nonneg_int_literal(expr: &Expr) -> bool {
-        matches!(expr.kind, ExprKind::Int(n) if n >= 0)
+    /// Evaluates a purely constant untyped integer expression (e.g. `1 + 2`, `5 - 2`, `-1`)
+    /// so unsigned integer checks can accept provably non-negative constant expressions like
+    /// `a + (1 + 2)` while still rejecting negative literals/constants like `-1` or `1 - 2`.
+    fn eval_const_untyped_int(expr: &Expr) -> Option<i128> {
+        match &expr.kind {
+            ExprKind::Int(n) => Some(*n as i128),
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr: inner,
+            } => Self::eval_const_untyped_int(inner)?.checked_neg(),
+            ExprKind::Binary { op, left, right } => {
+                let l = Self::eval_const_untyped_int(left)?;
+                let r = Self::eval_const_untyped_int(right)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    BinOp::Mul => l.checked_mul(r),
+                    BinOp::Div => (r != 0).then(|| l.checked_div(r)).flatten(),
+                    BinOp::Mod => (r != 0).then(|| l.checked_rem(r)).flatten(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_nonneg_untyped_int_expr(expr: &Expr) -> bool {
+        Self::eval_const_untyped_int(expr).is_some_and(|v| v >= 0)
     }
 
     /// Matches `checker.rs::is_untyped_int_expr` so untyped integer literals/expressions adopt the
@@ -4981,6 +5231,67 @@ impl<'a> LensEval<'a> {
             }
             _ => false,
         }
+    }
+
+    fn check_param_int_compat(
+        param_ty: &TypeExpr,
+        arg_expr: Option<&Expr>,
+        arg_val: &SymVal,
+        defs: TypeDefs<'_>,
+    ) -> Result<(), String> {
+        let Ok(ScalarSort::Int(pk)) = field_scalar_sort(param_ty, defs.aliases) else {
+            return Ok(());
+        };
+        let SymVal::Scalar {
+            sort: ScalarSort::Int(ak),
+            source_ty,
+            ..
+        } = arg_val
+        else {
+            return Ok(());
+        };
+        // Resolve the argument's effective integer kind from its static `source_ty` if present
+        // (e.g. `(1 + 2) + (a: Int8)` has `source_ty = Some("Int")` for method dispatch matching
+        // `lower_interfaces.rs:709`), falling back to `ak`.
+        let eff_ak = source_ty
+            .as_deref()
+            .and_then(|s| {
+                let dummy = TypeExpr::Named {
+                    name: s.to_string(),
+                    version: None,
+                    args: Vec::new(),
+                    span: Span {
+                        file_id: 0,
+                        start: 0,
+                        end: 0,
+                        line: 0,
+                        col: 0,
+                    },
+                };
+                match field_scalar_sort(&dummy, defs.aliases) {
+                    Ok(ScalarSort::Int(k)) => Some(k),
+                    _ => None,
+                }
+            })
+            .unwrap_or(*ak);
+        if pk == eff_ak {
+            return Ok(());
+        }
+        if let Some(expr) = arg_expr {
+            let untyped_ok = if pk.is_unsigned() {
+                Self::is_nonneg_untyped_int_expr(expr)
+            } else {
+                Self::is_untyped_int_expr(expr)
+            };
+            if untyped_ok {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "cannot pass `{}` argument to `{}` parameter in migration lens (matches E0205); cast explicitly with `as`",
+            eff_ak.canonical_name(),
+            pk.canonical_name()
+        ))
     }
 
     fn check_int_operand_compat(
@@ -5006,9 +5317,9 @@ impl<'a> LensEval<'a> {
             return Ok(());
         }
         // An untyped integer literal expression adopts the peer's width (matching `checker.rs:7424-7427`),
-        // except negative literals cannot mix with unsigned integers (matching JIT/AOT signedness).
+        // except negative constants cannot mix with unsigned integers (matching JIT/AOT signedness).
         let right_untyped_ok = if lk.is_unsigned() {
-            Self::is_nonneg_int_literal(right)
+            Self::is_nonneg_untyped_int_expr(right)
         } else {
             Self::is_untyped_int_expr(right)
         };
@@ -5016,7 +5327,7 @@ impl<'a> LensEval<'a> {
             return Ok(());
         }
         let left_untyped_ok = if rk.is_unsigned() {
-            Self::is_nonneg_int_literal(left)
+            Self::is_nonneg_untyped_int_expr(left)
         } else {
             Self::is_untyped_int_expr(left)
         };
@@ -5419,15 +5730,14 @@ impl<'a> LensEval<'a> {
                     );
                 }
                 // Support `.eq(other)` method calls (including `@derive(Eq)` expansions and
-                // user-defined `impl Eq` on scalar types like `Int`).
+                // user-defined `impl Eq` / inherent `fn eq` on scalar, record, and enum types).
                 if let ExprKind::Field { target, field } = &callee.kind {
                     if field == "eq" && args.len() == 1 {
                         let is_enum_ctor = matches!(&target.kind, ExprKind::Ident(ename) if !env.contains_key(ename) && self.known_enum_variants.contains_key(ename));
                         if !is_enum_ctor {
                             let tv = self.eval_expr(target, env, defs)?;
                             let av = self.eval_expr(&args[0].value, env, defs)?;
-                            Self::check_int_operand_compat(target, &tv, &args[0].value, &av)?;
-                            let eq = self.eval_method_eq(&tv, &av, defs)?;
+                            let eq = self.eval_method_eq(&tv, &av, Some(&args[0].value), defs)?;
                             return Ok(SymVal::Scalar {
                                 sort: ScalarSort::Bool,
                                 source_ty: Some("Bool".into()),
@@ -5530,9 +5840,15 @@ impl<'a> LensEval<'a> {
                             "unsupported signature or arity for migration helper `{cname}`"
                         ));
                     }
+                    let empty_archives = BTreeMap::new();
+                    let helper_defs = TypeDefs {
+                        archives: &empty_archives,
+                        ..defs
+                    };
                     let mut bindings = BTreeMap::new();
                     for (param, arg) in helper.params.iter().zip(args.iter()) {
                         let value = self.eval_expr(&arg.value, env, defs)?;
+                        Self::check_param_int_compat(&param.ty, Some(&arg.value), &value, helper_defs)?;
                         if param.is_inout || bindings.insert(param.name.clone(), value).is_some() {
                             return Err(format!("unsupported argument binding for `{cname}`"));
                         }
@@ -5540,11 +5856,6 @@ impl<'a> LensEval<'a> {
                     if !self.active_helpers.insert(cname.to_owned()) {
                         return Err(format!("recursive migration helper `{cname}`"));
                     }
-                    let empty_archives = BTreeMap::new();
-                    let helper_defs = TypeDefs {
-                        archives: &empty_archives,
-                        ..defs
-                    };
                     let result = self.eval_helper(helper, bindings, helper_defs);
                     self.active_helpers.remove(cname);
                     return result;
@@ -5645,15 +5956,22 @@ impl<'a> LensEval<'a> {
                         let l = Self::expect_int(&lv)?;
                         let r = Self::expect_int(&rv)?;
                         Self::check_int_operand_compat(left, &lv, right, &rv)?;
-                        // Match `lower_interfaces.rs:706-715`: when the left operand is an
-                        // integer literal, the binary result adopts the right operand's type
-                        // (e.g. `1 + (a: Int64)` has type `Int64`, not `Int`).
-                        let res_operand = if matches!(left.kind, ExprKind::Int(_))
-                            || Self::is_untyped_int_expr(left) && !Self::is_untyped_int_expr(right)
+                        // Arithmetic width adopts the typed peer when the left side is any untyped
+                        // integer expression (matching `checker.rs:7424`), while static method
+                        // dispatch `source_ty` ONLY adopts the right operand's type when the left
+                        // side is a single literal `ExprKind::Int(_)` (matching `lower_interfaces.rs:709`,
+                        // where `(1 + 2) + (a: Int8)` keeps `source_ty = Some("Int")`).
+                        let sort_operand = if Self::is_untyped_int_expr(left)
+                            && !Self::is_untyped_int_expr(right)
                         {
                             &rv
                         } else {
                             &lv
+                        };
+                        let static_source_ty = if matches!(left.kind, ExprKind::Int(_)) {
+                            Self::sym_source_ty(&rv)
+                        } else {
+                            Self::sym_source_ty(&lv)
                         };
                         let term = match op {
                             BinOp::Add => format!("(+ {l} {r})"),
@@ -5665,13 +5983,17 @@ impl<'a> LensEval<'a> {
                                 if *op == BinOp::Div {
                                     q
                                 } else {
-                                    self.checked_integer(res_operand, q.clone())?;
+                                    self.checked_integer(sort_operand, q.clone())?;
                                     format!("(- {l} (* {r} {q}))")
                                 }
                             }
                             _ => unreachable!(),
                         };
-                        self.checked_integer(res_operand, term)
+                        let mut res = self.checked_integer(sort_operand, term)?;
+                        if let Some(st) = static_source_ty {
+                            res = Self::set_top_source_ty(res, st);
+                        }
+                        Ok(res)
                     }
                     _ => Err(format!(
                         "unsupported binary operator `{:?}` in migration lens",
@@ -6039,14 +6361,19 @@ impl<'a> LensEval<'a> {
         for (cond, val) in iter {
             acc = self.merge_sym(&cond, val, acc)?;
         }
-        // Match `lower_interfaces.rs:1219-1230`: static receiver type of `match` comes from the
-        // first arm in source order (even if that arm is statically unreachable, e.g. `match false { true => a_rr, false => b_r }`).
+        // Match `lower_interfaces.rs:1219-1230` & `1341-1379`: static receiver type of `match`
+        // comes from the first arm in source order WITH its pattern bindings in scope (even if
+        // that arm is statically unreachable, e.g. `match Empty { Value(z) => z, _ => b }`).
         let ty_env: BTreeMap<String, String> = env
             .iter()
             .filter_map(|(k, v)| Self::sym_source_ty(v).map(|t| (k.clone(), t)))
             .collect();
         for arm in arms {
-            if let Some(arm_ty) = self.infer_expr_source_ty(&arm.body, &ty_env, defs) {
+            let mut arm_ty_env = ty_env.clone();
+            for pat in &arm.patterns {
+                self.bind_pattern_source_tys(Some(sv), None, pat, &mut arm_ty_env, defs);
+            }
+            if let Some(arm_ty) = self.infer_expr_source_ty(&arm.body, &arm_ty_env, defs) {
                 acc = Self::set_top_source_ty(acc, arm_ty);
                 break;
             }
@@ -7566,16 +7893,31 @@ fn verify_v2_getput_law(
             modes.push(V2GetPutArchiveMode::FreshNone);
         }
         Some(at) => {
-            if is_opt_arch {
-                modes.push(V2GetPutArchiveMode::FreshNone);
-            }
-            if v1_schema_is_inhabited(rec1, v1_ver, v1_defs, v2_defs, v2_ver) {
-                modes.push(V2GetPutArchiveMode::FromUp);
-                if reup_opt.is_some() {
-                    modes.push(V2GetPutArchiveMode::FromReup);
-                }
-            } else {
+            let reup_threads_prev_arch = reup_opt
+                .map(|(_, plan)| plan.prev_arch_param_index.is_some())
+                .unwrap_or(false);
+            if reup_threads_prev_arch {
+                // Inductive proof for arbitrary number `k = 0, 1, 2, ...` of `reup` rounds:
+                // - Law 1 proves the base case `∀x∈V1. ArchiveValid(up(x).1)`.
+                // - Law 3b Step 1 proves the inductive step
+                //   `∀cur∈V1, ret, prev∈ArchiveValid. ArchiveValid(reup(cur, ret..., prev).1)`.
+                // - Checking `ArbitraryValid(at)` proves V2 GetPut for ALL reachable archives
+                //   (including `None` for `Option[T]`, `up(x).1`, and `reup^k` for every `k >= 0`)!
                 modes.push(V2GetPutArchiveMode::ArbitraryValid(at));
+            } else {
+                if is_opt_arch {
+                    modes.push(V2GetPutArchiveMode::FreshNone);
+                }
+                if v1_schema_is_inhabited(rec1, v1_ver, v1_defs, v2_defs, v2_ver) {
+                    modes.push(V2GetPutArchiveMode::FromUp);
+                    if reup_opt.is_some() {
+                        // Without a `prev_arch` parameter, `reup(...).1` cannot depend on prior
+                        // rounds, so `{FreshNone, FromUp, FromReup}` is already the exact fixed point.
+                        modes.push(V2GetPutArchiveMode::FromReup);
+                    }
+                } else {
+                    modes.push(V2GetPutArchiveMode::ArbitraryValid(at));
+                }
             }
         }
     }
@@ -13335,6 +13677,457 @@ evolution Box: v1 <-> v2 {{
             rep_cast.safe_to_release,
             "explicitly cast `a + (b as Int64)` must pass: {:?}",
             rep_cast
+        );
+    }
+
+    #[test]
+    fn round9_1_inductive_archive_invariant_blocks_multi_round_reup_data_loss() {
+        let v1 = parse(
+            r#"
+@evolve("stage.Order")
+pub record Order {
+    @field(1) qty Int where self >= 1
+}
+"#,
+        )
+        .unwrap();
+
+        // Negative 1: `up` sets stage = 0, each `reup` advances stage 0 -> 1 -> 2, and `down`
+        // reverts `qty` to archived `orig` at `stage == 2` -> 2nd reup loses V2 write `qty = 9`!
+        let v2_stage2_bug = parse(
+            r#"
+@evolve("stage.Order")
+pub record Order {
+    @field(1) qty Int where self >= 1
+}
+
+evolution Order: v1 <-> v2 {
+    archive Staged {
+        stage Int where self >= 0
+        orig Int where self >= 1
+    }
+    up(o Order@v1) (Order@v2, Staged) {
+        (Order@v2 { qty = o.qty }, Staged { stage = 0, orig = o.qty })
+    }
+    down(n Order@v2, a Staged) Order@v1 {
+        if a.stage == 2 {
+            Order@v1 { qty = a.orig }
+        } else {
+            Order@v1 { qty = n.qty }
+        }
+    }
+    reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
+        let next_stage = if prev.stage < 2 { prev.stage + 1 } else { 2 }
+        (Order@v2 { qty = cur.qty }, Staged { stage = next_stage, orig = prev.orig })
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rep_bug = check_evolution(&v1, &v2_stage2_bug);
+        assert!(
+            !rep_bug.safe_to_release,
+            "multi-round reup advancing stage 0->1->2 where stage==2 loses V2 writes must be rejected: {:?}",
+            rep_bug
+        );
+        let lens_bug = rep_bug.entities[0].lens_verified.as_ref().unwrap();
+        assert_eq!(lens_bug.reup_proved, Some(false), "{:?}", lens_bug);
+
+        // Negative 2: trying to hide `stage == 2` by tightening archive predicate to `stage < 2`
+        // MUST fail Law 3b archive induction (`prev.stage = 1 -> next_stage = 2` violates `stage < 2`)!
+        let v2_fake_inv = parse(
+            r#"
+@evolve("stage.Order")
+pub record Order {
+    @field(1) qty Int where self >= 1
+}
+
+evolution Order: v1 <-> v2 {
+    archive Staged {
+        stage Int where 0 <= self && self < 2
+        orig Int where self >= 1
+    }
+    up(o Order@v1) (Order@v2, Staged) {
+        (Order@v2 { qty = o.qty }, Staged { stage = 0, orig = o.qty })
+    }
+    down(n Order@v2, a Staged) Order@v1 {
+        if a.stage == 2 {
+            Order@v1 { qty = a.orig }
+        } else {
+            Order@v1 { qty = n.qty }
+        }
+    }
+    reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
+        let next_stage = if prev.stage < 2 { prev.stage + 1 } else { 2 }
+        (Order@v2 { qty = cur.qty }, Staged { stage = next_stage, orig = prev.orig })
+    }
+}
+"#,
+        )
+        .unwrap();
+        assert!(
+            !check_evolution(&v1, &v2_fake_inv).safe_to_release,
+            "non-inductive archive invariant `stage < 2` must fail Law 3b archive validity"
+        );
+
+        // Positive control: `down` always preserves `n.qty` (inductively valid for all stages) -> passes!
+        let v2_ok = parse(
+            r#"
+@evolve("stage.Order")
+pub record Order {
+    @field(1) qty Int where self >= 1
+}
+
+evolution Order: v1 <-> v2 {
+    archive Staged {
+        stage Int where self >= 0
+        orig Int where self >= 1
+    }
+    up(o Order@v1) (Order@v2, Staged) {
+        (Order@v2 { qty = o.qty }, Staged { stage = 0, orig = o.qty })
+    }
+    down(n Order@v2, a Staged) Order@v1 {
+        Order@v1 { qty = n.qty }
+    }
+    reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
+        let next_stage = if prev.stage < 2 { prev.stage + 1 } else { 2 }
+        (Order@v2 { qty = cur.qty }, Staged { stage = next_stage, orig = prev.orig })
+    }
+}
+"#,
+        )
+        .unwrap();
+        assert!(check_evolution(&v1, &v2_ok).safe_to_release);
+    }
+
+    #[test]
+    fn round9_2_match_first_arm_pattern_binding_preserves_alias_eq() {
+        let v1 = parse(
+            r#"
+@evolve("pat.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |expected: i64| {
+            parse(&format!(
+                r#"
+pub record R {{
+    x Int
+}}
+
+pub type RR = R
+
+pub enum Payload {{
+    Empty
+    Value(RR)
+}}
+
+impl Eq for R {{
+    pure fn eq(self, other R) Bool {{ false }}
+}}
+
+impl Eq for RR {{
+    pure fn eq(self, other RR) Bool {{ true }}
+}}
+
+pub pure fn compute() Int {{
+    let p = Payload.Empty
+    let b R = R {{ x = 4 }}
+    let c = match p {{
+        Value(z) => z
+        _ => b
+    }}
+    if c.eq(c) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("pat.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {expected}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        Box@v2 {{ v = o.v, flag = compute() }}
+    }}
+    down(n Box@v2) Box@v1
+        allow_loss(n.flag)
+    {{
+        Box@v1 {{ v = n.v }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // First arm `Value(z) => z` binds `z: RR` -> static type of `c` is `RR` -> `RR.eq` -> `7`!
+        assert!(
+            check_evolution(&v1, &make_v2(7)).safe_to_release,
+            "match first arm returning pattern-bound `z: RR` must prove flag == 7 matching JIT & AOT"
+        );
+        assert!(
+            !check_evolution(&v1, &make_v2(0)).safe_to_release,
+            "match first arm returning pattern-bound `z: RR` must reject flag == 0"
+        );
+    }
+
+    #[test]
+    fn round9_3_compound_lhs_int_literal_keeps_int_source_ty_for_eq_dispatch() {
+        let v1 = parse(
+            r#"
+@evolve("cmp.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |expr: &str, expected: i64| {
+            parse(&format!(
+                r#"
+impl Eq for Int {{
+    pure fn eq(self, other Int) Bool {{ false }}
+}}
+
+impl Eq for Int8 {{
+    pure fn eq(self, other Int8) Bool {{ true }}
+}}
+
+pub pure fn compute() Int {{
+    let a Int8 = 3
+    let b = {expr}
+    if b.eq(b) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("cmp.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {expected}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        Box@v2 {{ v = o.v, flag = compute() }}
+    }}
+    down(n Box@v2) Box@v1
+        allow_loss(n.flag)
+    {{
+        Box@v1 {{ v = n.v }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // `(1 + 2) + a` (with `a: Int8`) keeps static type `Int` in `lower_interfaces.rs` -> `Int.eq` -> `0`!
+        assert!(
+            check_evolution(&v1, &make_v2("(1 + 2) + a", 0)).safe_to_release,
+            "`(1 + 2) + (a: Int8)` must prove flag == 0 matching JIT & LLVM AOT"
+        );
+        assert!(
+            !check_evolution(&v1, &make_v2("(1 + 2) + a", 7)).safe_to_release,
+            "`(1 + 2) + (a: Int8)` must reject flag == 7"
+        );
+
+        // Contrast: single literal `1 + a` adopts `Int8` -> `Int8.eq` -> `7`!
+        assert!(check_evolution(&v1, &make_v2("1 + a", 7)).safe_to_release);
+        assert!(!check_evolution(&v1, &make_v2("1 + a", 0)).safe_to_release);
+    }
+
+    #[test]
+    fn round9_4_explicit_eq_checks_arg_against_resolved_method_param_type() {
+        let v1 = parse(
+            r#"
+@evolve("eqp.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |arg_decl: &str, arg_expr: &str| {
+            parse(&format!(
+                r#"
+impl Int64 {{
+    pure fn eq(self, other Int8) Bool {{ true }}
+}}
+
+pub pure fn compute() Int {{
+    let a Int64 = 4
+    {arg_decl}
+    if a.eq({arg_expr}) {{ 7 }} else {{ 0 }}
+}}
+
+@evolve("eqp.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == 7
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        Box@v2 {{ v = o.v, flag = compute() }}
+    }}
+    down(n Box@v2) Box@v1
+        allow_loss(n.flag)
+    {{
+        Box@v1 {{ v = n.v }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // Passing `Int8` to `Int64.eq(self, other Int8)` MUST pass (returning 7)!
+        assert!(
+            check_evolution(&v1, &make_v2("let b Int8 = 3", "b")).safe_to_release,
+            "passing Int8 to Int64.eq(self, other Int8) must pass"
+        );
+        // Passing explicit `Int64` to `Int64.eq(self, other Int8)` MUST fail (matches E0205)!
+        assert!(
+            !check_evolution(&v1, &make_v2("let c Int64 = 3", "c")).safe_to_release,
+            "passing Int64 to Int64.eq(self, other Int8) must fail matching E0205"
+        );
+    }
+
+    #[test]
+    fn round9_5_unsigned_arith_accepts_nonneg_const_expr_and_rejects_negative_const_expr() {
+        let v1 = parse(
+            r#"
+@evolve("u8.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+        )
+        .unwrap();
+
+        let make_v2 = |rhs: &str, expected: i64| {
+            parse(&format!(
+                r#"
+pub pure fn compute() Int {{
+    let a UInt8 = 4
+    (a + {rhs}) as Int
+}}
+
+@evolve("u8.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) out Int where self == {expected}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        Box@v2 {{ v = o.v, out = compute() }}
+    }}
+    down(n Box@v2) Box@v1
+        allow_loss(n.out)
+    {{
+        Box@v1 {{ v = n.v }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        // `a + (1 + 2)` where `a: UInt8 = 4` -> non-negative constant `3` -> `7` passes!
+        assert!(
+            check_evolution(&v1, &make_v2("(1 + 2)", 7)).safe_to_release,
+            "UInt8 + (1 + 2) must be accepted and prove 7"
+        );
+        // Negative constant `(1 - 2)` on `UInt8` MUST still fail!
+        assert!(
+            !check_evolution(&v1, &make_v2("(1 - 2)", 3)).safe_to_release,
+            "UInt8 + (1 - 2) must be rejected"
+        );
+    }
+
+    #[test]
+    fn round9_6_lensless_compat_preserves_option_and_result_aliases() {
+        // 1. `type Choice = Option[Int]` with `impl Eq for Choice { true }` -> HotfixCompatible!
+        let v1_opt = parse(
+            r#"
+pub type Choice = Option[Int]
+
+impl Eq for Choice {
+    pure fn eq(self, other Choice) Bool { true }
+}
+
+@evolve("opt.Holder")
+pub record Holder {
+    @field(1) c Choice
+}
+"#,
+        )
+        .unwrap();
+        let v2_opt = parse(
+            r#"
+pub type Choice = Option[Int]
+
+impl Eq for Choice {
+    pure fn eq(self, other Choice) Bool { true }
+}
+
+@evolve("opt.Holder")
+pub record Holder {
+    @field(1) c Choice where self.eq(self)
+}
+"#,
+        )
+        .unwrap();
+        let rep_opt = check_evolution(&v1_opt, &v2_opt);
+        assert!(
+            rep_opt.safe_to_release && rep_opt.entities[0].verdict == CompatVerdict::HotfixCompatible,
+            "type Choice = Option[Int] with Choice.eq = true must be HotfixCompatible: {:?}",
+            rep_opt
+        );
+
+        // 2. `type Outcome = Result[Int, Int]` with `impl Eq for Outcome { true }` -> HotfixCompatible!
+        let v1_res = parse(
+            r#"
+pub type Outcome = Result[Int, Int]
+
+impl Eq for Outcome {
+    pure fn eq(self, other Outcome) Bool { true }
+}
+
+@evolve("res.Holder")
+pub record Holder {
+    @field(1) r Outcome
+}
+"#,
+        )
+        .unwrap();
+        let v2_res = parse(
+            r#"
+pub type Outcome = Result[Int, Int]
+
+impl Eq for Outcome {
+    pure fn eq(self, other Outcome) Bool { true }
+}
+
+@evolve("res.Holder")
+pub record Holder {
+    @field(1) r Outcome where self.eq(self)
+}
+"#,
+        )
+        .unwrap();
+        let rep_res = check_evolution(&v1_res, &v2_res);
+        assert!(
+            rep_res.safe_to_release && rep_res.entities[0].verdict == CompatVerdict::HotfixCompatible,
+            "type Outcome = Result[Int, Int] with Outcome.eq = true must be HotfixCompatible: {:?}",
+            rep_res
         );
     }
 }

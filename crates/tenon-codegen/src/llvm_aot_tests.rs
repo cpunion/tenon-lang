@@ -3961,3 +3961,192 @@ evolution Box: v1 <-> v2 {
         "evolution verifier must also reject Int64 + Int8 matching E0205"
     );
 }
+
+#[test]
+fn evolve_round9_jit_aot_verifier_parity_for_match_binding_compound_lit_eq_param_and_u8_const() {
+    let cases = [
+        (
+            "match_first_arm_pattern_binding_rr",
+            r#"
+pub record R { x Int }
+pub type RR = R
+pub enum Payload { Empty, Value(RR) }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let p = Payload.Empty
+    let b R = R { x = 4 }
+    let c = match p {
+        Value(z) => z
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "compound_lhs_int_lit_plus_int8",
+            r#"
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int8 { pure fn eq(self, other Int8) Bool { true } }
+pub pure fn compute() Int {
+    let a Int8 = 3
+    let b = (1 + 2) + a
+    if b.eq(b) { 7 } else { 0 }
+}
+"#,
+            0i64,
+            7i64,
+        ),
+        (
+            "inherent_int64_eq_taking_int8",
+            r#"
+impl Int64 {
+    pure fn eq(self, other Int8) Bool { true }
+}
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    if a.eq(b) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "u8_plus_nonneg_const_expr",
+            r#"
+pub pure fn compute() Int {
+    let a UInt8 = 4
+    (a + (1 + 2)) as Int
+}
+"#,
+            7i64,
+            0i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity9.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
+        }
+
+        // 2. LLVM AOT -O2
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r9_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity9.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}"
+        );
+    }
+
+    // Confirm `Int64.eq(self, other Int8)` rejects explicit `Int64` arg in BOTH compiler (`E0205`) & verifier!
+    let bad_eq_prog = parse(
+        r#"
+impl Int64 {
+    pure fn eq(self, other Int8) Bool { true }
+}
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let c Int64 = 3
+    if a.eq(c) { 7 } else { 0 }
+}
+pub fn main() Int { compute() }
+"#,
+    )
+    .unwrap();
+    let vrep = tenon_verify::check_program(&bad_eq_prog);
+    assert!(
+        !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+        "normal compiler must reject Int64 arg passed to Int64.eq(self, other Int8) with E0205: {:?}",
+        vrep.diagnostics
+    );
+    let bad_eq_v2 = parse(
+        r#"
+impl Int64 {
+    pure fn eq(self, other Int8) Bool { true }
+}
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let c Int64 = 3
+    if a.eq(c) { 7 } else { 0 }
+}
+@evolve("parity9.Box")
+pub record Box {
+    @field(1) v Int
+    @field(2) flag Int where self == 7
+}
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        !tenon_verify::check_evolution(&v1, &bad_eq_v2).safe_to_release,
+        "evolution verifier must reject Int64 arg passed to Int64.eq(self, other Int8)"
+    );
+}
