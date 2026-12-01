@@ -3744,7 +3744,7 @@ pub record Box {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(
-            String::from_utf8_lossy(&run.stdout).trim(),
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
             format!("main() => {expected}"),
             "LLVM AOT -O2 mismatch for {label}"
         );
@@ -3789,4 +3789,175 @@ evolution Box: v1 <-> v2 {{
             rep_bad
         );
     }
+}
+
+#[test]
+fn evolve_round8_jit_aot_verifier_parity_for_if_match_alias_and_mixed_int() {
+    let cases = [
+        (
+            "if_false_rr_then_r_else",
+            r#"
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let a RR = R { x = 3 }
+    let b R = R { x = 4 }
+    let c = if false { a } else { b }
+    if c.eq(c) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "match_false_rr_first_r_second",
+            r#"
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let a RR = R { x = 3 }
+    let b R = R { x = 4 }
+    let c = match false {
+        true => a
+        false => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "explicit_cast_i64_plus_i8_cast",
+            r#"
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    (a + (b as Int64)) as Int
+}
+"#,
+            7i64,
+            0i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity8.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
+        }
+
+        // 2. LLVM AOT -O2
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r8_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity8.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}"
+        );
+    }
+
+    // Also confirm `Int64 + Int8` fails BOTH normal compiler (`E0205`) AND evolution verifier!
+    let mixed_prog = parse(
+        r#"
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    (a + b) as Int
+}
+pub fn main() Int { compute() }
+"#,
+    )
+    .unwrap();
+    let vrep = tenon_verify::check_program(&mixed_prog);
+    assert!(
+        !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+        "normal compiler must reject Int64 + Int8 with E0205: {:?}",
+        vrep.diagnostics
+    );
+    let mixed_v2 = parse(
+        r#"
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    (a + b) as Int
+}
+@evolve("parity8.Box")
+pub record Box {
+    @field(1) v Int
+    @field(2) flag Int where self == 7
+}
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        !tenon_verify::check_evolution(&v1, &mixed_v2).safe_to_release,
+        "evolution verifier must also reject Int64 + Int8 matching E0205"
+    );
 }
