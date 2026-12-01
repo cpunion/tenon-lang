@@ -5271,8 +5271,6 @@ pub pure fn compute() Int {
             true,
         ),
         (
-            // Note: `Err(v: Any)` returning RC record `R` triggers a pre-existing Perceus RC
-            // double-free on `rr` in-process, so verify runtime in isolated LLVM AOT subprocess.
             "result_if_ok_any_else_rr_false_err",
             r#"
 interface Eq { fn eq(self, other Self) Bool }
@@ -5294,7 +5292,7 @@ pub pure fn compute() Int {
 "#,
             0,
             7,
-            false,
+            true,
         ),
         (
             "result_if_annotated_ok_rr_false",
@@ -5734,7 +5732,7 @@ pub pure fn compute() Int {
             0,
         ),
         (
-            "user_fn_some_inferred_as_option_int",
+            "user_fn_some_inferred_as_declared_option_int64",
             r#"
 interface Eq { fn eq(self, other Self) Bool }
 impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
@@ -5750,11 +5748,11 @@ pub pure fn compute() Int {
     if y.eq(y) { 7 } else { 0 }
 }
 "#,
-            0,
             7,
+            0,
         ),
         (
-            "user_fn_ok_inferred_as_result_int_any",
+            "user_fn_ok_inferred_as_declared_result_int64_int",
             r#"
 interface Eq { fn eq(self, other Self) Bool }
 impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
@@ -5770,11 +5768,11 @@ pub pure fn compute() Int {
     if y.eq(y) { 7 } else { 0 }
 }
 "#,
-            0,
             7,
+            0,
         ),
         (
-            "user_fn_err_inferred_as_result_any_int",
+            "user_fn_err_inferred_as_declared_result_int_int64",
             r#"
 interface Eq { fn eq(self, other Self) Bool }
 impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
@@ -5790,8 +5788,8 @@ pub pure fn compute() Int {
     if y.eq(y) { 7 } else { 0 }
 }
 "#,
-            0,
             7,
+            0,
         ),
     ];
 

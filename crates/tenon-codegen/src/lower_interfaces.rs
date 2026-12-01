@@ -844,19 +844,19 @@ impl LowerCtx {
                             return ret.map(|r| *r).unwrap_or_else(|| named_ty("Any"));
                         }
                     }
-                    if fname == "Ok" && args.len() == 1 {
+                    if fname == "Ok" && args.len() == 1 && !self.fn_sigs.contains_key(fname) {
                         return generic_ty(
                             "Result",
                             vec![self.infer_expr_ty(&args[0].value, var_types), named_ty("Any")],
                         );
                     }
-                    if fname == "Err" && args.len() == 1 {
+                    if fname == "Err" && args.len() == 1 && !self.fn_sigs.contains_key(fname) {
                         return generic_ty(
                             "Result",
                             vec![named_ty("Any"), self.infer_expr_ty(&args[0].value, var_types)],
                         );
                     }
-                    if fname == "Some" && args.len() == 1 {
+                    if fname == "Some" && args.len() == 1 && !self.fn_sigs.contains_key(fname) {
                         return generic_ty("Option", vec![self.infer_expr_ty(&args[0].value, var_types)]);
                     }
                     if fname == "push" && args.len() == 2 {

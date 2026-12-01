@@ -4597,13 +4597,13 @@ impl<'a> LlvmFnGen<'a> {
                             }
                         }
                     }
-                    if f == "Ok" && args.len() == 1 {
+                    if f == "Ok" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Result", vec![self.infer_expr_type_with(&args[0].value, extra_vars), named_ty("Any")]);
                     }
-                    if f == "Err" && args.len() == 1 {
+                    if f == "Err" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Result", vec![named_ty("Any"), self.infer_expr_type_with(&args[0].value, extra_vars)]);
                     }
-                    if f == "Some" && args.len() == 1 {
+                    if f == "Some" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Option", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
                     }
                     if f == "push" && args.len() == 2 {
@@ -5768,7 +5768,7 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     let produces_rc = self.type_is_rc(&effective_ty) || self.expr_produces_rc(value);
                     let mut v = if produces_rc {
-                        self.lower_expr_owned(value, ty.as_ref())?
+                        self.lower_expr_owned(value, ty.as_ref().or(Some(&effective_ty)))?
                     } else {
                         let mut temps = Vec::new();
                         let val = self.lower_expr_borrowed(value, &mut temps)?;
@@ -7428,7 +7428,12 @@ impl<'a> LlvmFnGen<'a> {
                     }
                 }
                 let v = self.load_ident_val(s)?;
-                if self.is_rc_ident(s) {
+                let any_into_rc = self
+                    .var_types
+                    .get(s)
+                    .is_some_and(|t| matches!(t, TypeExpr::Named { name, .. } if name == "Any"))
+                    && expected_ty.is_some_and(|et| self.type_is_rc(et));
+                if self.is_rc_ident(s) || any_into_rc {
                     if self.owned_rc_vars.contains(s)
                         && !self.inout_vars.contains(s)
                         && expr.span.start > 0
@@ -7694,9 +7699,19 @@ impl<'a> LlvmFnGen<'a> {
                 cond,
                 then_block,
                 else_branch,
-            } => self.lower_if(cond, then_block, else_branch.as_deref(), true, expected_ty),
+            } => {
+                let fallback = expected_ty.is_none().then(|| self.infer_expr_type(expr));
+                self.lower_if(
+                    cond,
+                    then_block,
+                    else_branch.as_deref(),
+                    true,
+                    expected_ty.or(fallback.as_ref()),
+                )
+            }
             ExprKind::Match { scrutinee, arms } => {
-                self.lower_match(scrutinee, arms, true, expected_ty)
+                let fallback = expected_ty.is_none().then(|| self.infer_expr_type(expr));
+                self.lower_match(scrutinee, arms, true, expected_ty.or(fallback.as_ref()))
             }
             ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, true, expected_ty),
             _ => self.lower_expr_fresh(expr, expected_ty),
@@ -7974,7 +7989,8 @@ impl<'a> LlvmFnGen<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let want_owned = self.expr_produces_rc(expr);
-                let v = self.lower_match(scrutinee, arms, want_owned, None)?;
+                let inferred = want_owned.then(|| self.infer_expr_type(expr));
+                let v = self.lower_match(scrutinee, arms, want_owned, inferred.as_ref())?;
                 if want_owned && !self.terminated {
                     temps.push(v.clone());
                 }

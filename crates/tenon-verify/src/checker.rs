@@ -169,6 +169,57 @@ pub fn check_type_subsumption(program: &Program, src_ty: &TypeExpr, dst_ty: &Typ
     ctx.eval_type_subsumption(src_ty, dst_ty)
 }
 
+/// Shared compiler-frontend static type/name/call/method oracle used by `evolve.rs` so
+/// evolution verification reuses the exact frontend checker (`E02xx`/`E03xx`/`E05xx`) and
+/// expression type inference instead of maintaining a divergent static checker.
+pub(crate) struct FrontendTypeOracle {
+    ctx: CheckerCtx,
+}
+
+impl FrontendTypeOracle {
+    pub(crate) fn new(program: &Program) -> Self {
+        let mut expanded = program.clone();
+        tenon_syntax::expand_derives(&mut expanded);
+        let mut ctx = CheckerCtx::new(&expanded);
+        // Standalone evolution files often implement `Eq` without importing `std/core/ops.tn`;
+        // register the standard prelude `Eq` interface if the file did not define one explicitly.
+        if !ctx.interfaces.contains_key("Eq") {
+            if let Ok(prelude) = tenon_syntax::parse("interface Eq { fn eq(self, other Self) Bool }") {
+                if let Some(Item::Interface(iface)) = prelude.items.into_iter().next() {
+                    ctx.interfaces.insert("Eq".into(), iface);
+                }
+            }
+        }
+        Self { ctx }
+    }
+
+    /// Runs the compiler frontend static checker and returns unconditional static
+    /// type/name/arity/method/exhaustiveness/interface diagnostics (`E02xx`/`E03xx`/`E05xx`).
+    pub(crate) fn audit_static_diagnostics(&mut self, program: &Program) -> Vec<Diagnostic> {
+        self.ctx.diagnostics.clear();
+        self.ctx.check_all(program);
+        self.ctx
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code.starts_with("E02")
+                    || d.code.starts_with("E03")
+                    || d.code.starts_with("E05")
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn infer_expr_type(
+        &self,
+        expr: &Expr,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> TypeExpr {
+        self.ctx.infer_expr_type(expr, var_types)
+    }
+}
+
 /// Synthesizes runnable minimal `test fn` regression tests directly from Z3 counterexamples
 /// (`tenon check --emit-repro-test <out.tn>`), binding concrete counterexample values directly
 /// to the enclosing function's parameters so the generated test executes immediately.
@@ -2926,19 +2977,19 @@ impl CheckerCtx {
                     if let Some(ef) = self.extern_fns.get(fname) {
                         return ef.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
                     }
-                    if fname == "Ok" && args.len() == 1 {
+                    if fname == "Ok" && args.len() == 1 && !self.all_fns.contains_key(fname) {
                         return generic_ty(
                             "Result",
                             vec![self.infer_expr_type(&args[0].value, var_types), named_ty("Any")],
                         );
                     }
-                    if fname == "Err" && args.len() == 1 {
+                    if fname == "Err" && args.len() == 1 && !self.all_fns.contains_key(fname) {
                         return generic_ty(
                             "Result",
                             vec![named_ty("Any"), self.infer_expr_type(&args[0].value, var_types)],
                         );
                     }
-                    if fname == "Some" && args.len() == 1 {
+                    if fname == "Some" && args.len() == 1 && !self.all_fns.contains_key(fname) {
                         return generic_ty(
                             "Option",
                             vec![self.infer_expr_type(&args[0].value, var_types)],

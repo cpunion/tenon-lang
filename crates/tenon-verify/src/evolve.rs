@@ -81,6 +81,18 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
     let v1_hash = receipt_hash(v1);
     let v2_hash = receipt_hash(v2);
 
+    // Run the real compiler frontend static checker (`checker.rs`) on `v2` and on each
+    // synthesized `evolution` lens (`up`/`down`/`reup`), so every top-level helper, `impl`,
+    // `const`, `record`, and lens body obeys identical E02xx/E03xx/E05xx rules (dead arms,
+    // casts, annotated lets, guards, arity, method resolution, and match exhaustiveness).
+    let mut oracle = crate::checker::FrontendTypeOracle::new(v2);
+    let mut frontend_diags = oracle.audit_static_diagnostics(v2);
+    for item in &v2.items {
+        if let Item::Evolution(ev) = item {
+            frontend_diags.extend(audit_evolution_block_frontend(v1, v2, ev));
+        }
+    }
+
     let v1_pure = collect_pure_fns(v1);
     let v2_pure = collect_pure_fns(v2);
     let v1_aliases = collect_type_aliases(v1);
@@ -167,6 +179,37 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
         all_safe = false;
     }
 
+    if !frontend_diags.is_empty() {
+        all_safe = false;
+        let summary_notes: Vec<String> = frontend_diags
+            .iter()
+            .map(|d| format!("frontend {} (line {}): {}", d.code, d.span.line, d.message))
+            .collect();
+        if let Some(first_ent) = entity_reports.first_mut() {
+            first_ent.notes.extend(summary_notes);
+            if let Some(lens) = first_ent.lens_verified.as_mut() {
+                lens.totality_proved = false;
+                lens.roundtrip_proved = false;
+                if lens.reup_proved.is_some() {
+                    lens.reup_proved = Some(false);
+                }
+            }
+        } else {
+            entity_reports.push(EntityCompatReport {
+                entity_id: "<frontend>".into(),
+                record_name: "<program>".into(),
+                verdict: CompatVerdict::DivergentBreaking,
+                upgrade_safe: false,
+                downgrade_safe: false,
+                counterexample: BTreeMap::new(),
+                residual_domain: Some("v2 program failed compiler frontend static checks".into()),
+                added_optional_fields: Vec::new(),
+                lens_verified: None,
+                notes: summary_notes,
+            });
+        }
+    }
+
     EvolutionReport {
         v1_receipt_sha256: v1_hash,
         v2_receipt_sha256: v2_hash,
@@ -174,6 +217,517 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
         entities: entity_reports,
         capability_checks,
     }
+}
+
+/// Synthesizes a standard Tenon `Program` for an `evolution E: v1 <-> v2` block (mapping V1
+/// records to distinct `__evolve_v1_<Name>` records, archives to records, and `up`/`down`/`reup`
+/// to regular `Item::Fn`s) and runs the real compiler frontend (`checker.rs`) on the lens bodies.
+fn audit_evolution_block_frontend(
+    v1: &Program,
+    v2: &Program,
+    ev: &EvolutionDecl,
+) -> Vec<crate::Diagnostic> {
+    let v1_records = collect_all_records(v1);
+    let v2_records = collect_all_records(v2);
+    let v1_enums = collect_enums(v1);
+    let v2_enums = collect_enums(v2);
+    let v1_prefix = "__evolve_v1_";
+    let from_ver = ev.from_ver.as_str();
+    let to_ver = ev.to_ver.as_str();
+
+    fn rewrite_ty(
+        ty: &TypeExpr,
+        from_ver: &str,
+        to_ver: &str,
+        v1_prefix: &str,
+        v1_records: &BTreeMap<String, RecordDecl>,
+        v2_records: &BTreeMap<String, RecordDecl>,
+        v1_enums: &BTreeMap<String, EnumDecl>,
+        v2_enums: &BTreeMap<String, EnumDecl>,
+        in_v1_scope: bool,
+    ) -> TypeExpr {
+        match ty {
+            TypeExpr::Named {
+                name,
+                version,
+                args,
+                span,
+            } => {
+                let new_args = args
+                    .iter()
+                    .map(|a| {
+                        rewrite_ty(
+                            a,
+                            from_ver,
+                            to_ver,
+                            v1_prefix,
+                            v1_records,
+                            v2_records,
+                            v1_enums,
+                            v2_enums,
+                            in_v1_scope,
+                        )
+                    })
+                    .collect();
+                let new_name = match version.as_deref() {
+                    Some(v) if v == from_ver && v1_records.contains_key(name) => {
+                        format!("{v1_prefix}{name}")
+                    }
+                    Some(v) if v == to_ver => name.clone(),
+                    None if in_v1_scope
+                        && v1_records.contains_key(name)
+                        && (!v2_records.contains_key(name)
+                            || v1_records[name].fields != v2_records[name].fields) =>
+                    {
+                        format!("{v1_prefix}{name}")
+                    }
+                    _ => name.clone(),
+                };
+                TypeExpr::Named {
+                    name: new_name,
+                    version: None,
+                    args: new_args,
+                    span: *span,
+                }
+            }
+            TypeExpr::Tuple(es, sp) => TypeExpr::Tuple(
+                es.iter()
+                    .map(|e| {
+                        rewrite_ty(
+                            e,
+                            from_ver,
+                            to_ver,
+                            v1_prefix,
+                            v1_records,
+                            v2_records,
+                            v1_enums,
+                            v2_enums,
+                            in_v1_scope,
+                        )
+                    })
+                    .collect(),
+                *sp,
+            ),
+            TypeExpr::Array { elem, len, span } => TypeExpr::Array {
+                elem: Box::new(rewrite_ty(
+                    elem,
+                    from_ver,
+                    to_ver,
+                    v1_prefix,
+                    v1_records,
+                    v2_records,
+                    v1_enums,
+                    v2_enums,
+                    in_v1_scope,
+                )),
+                len: *len,
+                span: *span,
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn rewrite_expr(
+        expr: &Expr,
+        from_ver: &str,
+        to_ver: &str,
+        v1_prefix: &str,
+        v1_records: &BTreeMap<String, RecordDecl>,
+        v2_records: &BTreeMap<String, RecordDecl>,
+        v1_enums: &BTreeMap<String, EnumDecl>,
+        v2_enums: &BTreeMap<String, EnumDecl>,
+        allow_v1_unver: bool,
+    ) -> Expr {
+        let rw_e = |e: &Expr| {
+            rewrite_expr(
+                e,
+                from_ver,
+                to_ver,
+                v1_prefix,
+                v1_records,
+                v2_records,
+                v1_enums,
+                v2_enums,
+                allow_v1_unver,
+            )
+        };
+        let rw_t = |t: &TypeExpr| {
+            rewrite_ty(
+                t,
+                from_ver,
+                to_ver,
+                v1_prefix,
+                v1_records,
+                v2_records,
+                v1_enums,
+                v2_enums,
+                false,
+            )
+        };
+        let kind = match &expr.kind {
+            ExprKind::RecordLit {
+                name,
+                version,
+                fields,
+            } => {
+                let new_fields: Vec<(String, Expr)> =
+                    fields.iter().map(|(k, v)| (k.clone(), rw_e(v))).collect();
+                let new_name = match version.as_deref() {
+                    Some(v) if v == from_ver && v1_records.contains_key(name) => {
+                        format!("{v1_prefix}{name}")
+                    }
+                    Some(v) if v == to_ver => name.clone(),
+                    None if allow_v1_unver => {
+                        let matches_v2 = v2_records.get(name).is_some_and(|r| {
+                            r.fields.len() == fields.len()
+                                && r.fields
+                                    .iter()
+                                    .all(|f| fields.iter().any(|(fnm, _)| fnm == &f.name))
+                        });
+                        if !matches_v2 && v1_records.contains_key(name) {
+                            format!("{v1_prefix}{name}")
+                        } else {
+                            name.clone()
+                        }
+                    }
+                    _ => name.clone(),
+                };
+                ExprKind::RecordLit {
+                    name: new_name,
+                    version: None,
+                    fields: new_fields,
+                }
+            }
+            ExprKind::Tuple(es) => ExprKind::Tuple(es.iter().map(rw_e).collect()),
+            ExprKind::TupleIndex { target, index } => ExprKind::TupleIndex {
+                target: Box::new(rw_e(target)),
+                index: *index,
+            },
+            ExprKind::Field { target, field } => ExprKind::Field {
+                target: Box::new(rw_e(target)),
+                field: field.clone(),
+            },
+            ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(rw_e(inner)),
+            },
+            ExprKind::Binary { op, left, right } => ExprKind::Binary {
+                op: *op,
+                left: Box::new(rw_e(left)),
+                right: Box::new(rw_e(right)),
+            },
+            ExprKind::Cast { expr: inner, ty } => ExprKind::Cast {
+                expr: Box::new(rw_e(inner)),
+                ty: rw_t(ty),
+            },
+            ExprKind::Call { callee, args } => ExprKind::Call {
+                callee: Box::new(rw_e(callee)),
+                args: args
+                    .iter()
+                    .map(|a| CallArg {
+                        name: a.name.clone(),
+                        value: rw_e(&a.value),
+                    })
+                    .collect(),
+            },
+            ExprKind::Block(b) => ExprKind::Block(rewrite_block(
+                b,
+                from_ver,
+                to_ver,
+                v1_prefix,
+                v1_records,
+                v2_records,
+                v1_enums,
+                v2_enums,
+                allow_v1_unver,
+            )),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => ExprKind::If {
+                cond: Box::new(rw_e(cond)),
+                then_block: rewrite_block(
+                    then_block,
+                    from_ver,
+                    to_ver,
+                    v1_prefix,
+                    v1_records,
+                    v2_records,
+                    v1_enums,
+                    v2_enums,
+                    allow_v1_unver,
+                ),
+                else_branch: else_branch.as_deref().map(|eb| Box::new(rw_e(eb))),
+            },
+            ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+                scrutinee: Box::new(rw_e(scrutinee)),
+                arms: arms
+                    .iter()
+                    .map(|arm| MatchArm {
+                        patterns: arm.patterns.clone(),
+                        guard: arm.guard.as_ref().map(rw_e),
+                        body: rw_e(&arm.body),
+                        span: arm.span,
+                    })
+                    .collect(),
+            },
+            other => other.clone(),
+        };
+        Expr {
+            kind,
+            span: expr.span,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_block(
+        blk: &Block,
+        from_ver: &str,
+        to_ver: &str,
+        v1_prefix: &str,
+        v1_records: &BTreeMap<String, RecordDecl>,
+        v2_records: &BTreeMap<String, RecordDecl>,
+        v1_enums: &BTreeMap<String, EnumDecl>,
+        v2_enums: &BTreeMap<String, EnumDecl>,
+        allow_v1_unver: bool,
+    ) -> Block {
+        let stmts = blk
+            .stmts
+            .iter()
+            .map(|s| match s {
+                Stmt::Let {
+                    name,
+                    ty,
+                    value,
+                    is_mut,
+                    span,
+                } => Stmt::Let {
+                    name: name.clone(),
+                    ty: ty.as_ref().map(|t| {
+                        rewrite_ty(
+                            t,
+                            from_ver,
+                            to_ver,
+                            v1_prefix,
+                            v1_records,
+                            v2_records,
+                            v1_enums,
+                            v2_enums,
+                            false,
+                        )
+                    }),
+                    value: rewrite_expr(
+                        value,
+                        from_ver,
+                        to_ver,
+                        v1_prefix,
+                        v1_records,
+                        v2_records,
+                        v1_enums,
+                        v2_enums,
+                        allow_v1_unver,
+                    ),
+                    is_mut: *is_mut,
+                    span: *span,
+                },
+                Stmt::LetTuple {
+                    names,
+                    ty,
+                    value,
+                    is_mut,
+                    span,
+                } => Stmt::LetTuple {
+                    names: names.clone(),
+                    ty: ty.as_ref().map(|t| {
+                        rewrite_ty(
+                            t,
+                            from_ver,
+                            to_ver,
+                            v1_prefix,
+                            v1_records,
+                            v2_records,
+                            v1_enums,
+                            v2_enums,
+                            false,
+                        )
+                    }),
+                    value: rewrite_expr(
+                        value,
+                        from_ver,
+                        to_ver,
+                        v1_prefix,
+                        v1_records,
+                        v2_records,
+                        v1_enums,
+                        v2_enums,
+                        allow_v1_unver,
+                    ),
+                    is_mut: *is_mut,
+                    span: *span,
+                },
+                other => other.clone(),
+            })
+            .collect();
+        let tail = blk.tail.as_deref().map(|t| {
+            Box::new(rewrite_expr(
+                t,
+                from_ver,
+                to_ver,
+                v1_prefix,
+                v1_records,
+                v2_records,
+                v1_enums,
+                v2_enums,
+                allow_v1_unver,
+            ))
+        });
+        Block {
+            stmts,
+            tail,
+            span: blk.span,
+        }
+    }
+
+    let mut items: Vec<Item> = v2
+        .items
+        .iter()
+        .filter(|it| !matches!(it, Item::Evolution(_)))
+        .cloned()
+        .collect();
+    // For evolved enums whose variant sets differ between V1 and V2, merge V1's variants into
+    // the synthetic enum declaration so `up`/`down` can construct/match both V1 and V2 variants
+    // without false E0201/E0205 errors (version-exact exhaustiveness is proved by Z3 in `eval_match`).
+    let mut evolved_enum_names: BTreeSet<String> = BTreeSet::new();
+    for (ename, edecl) in &v1_enums {
+        if let Some(v2_ed) = v2_enums.get(ename) {
+            if v2_ed.variants != edecl.variants {
+                evolved_enum_names.insert(ename.clone());
+                for it in &mut items {
+                    if let Item::Enum(e) = it {
+                        if &e.name == ename {
+                            for v in &edecl.variants {
+                                if !e.variants.iter().any(|ev| ev.name == v.name) {
+                                    e.variants.push(v.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            evolved_enum_names.insert(ename.clone());
+            items.push(Item::Enum(edecl.clone()));
+        }
+    }
+    for (rname, rdecl) in &v1_records {
+        let mut r = rdecl.clone();
+        r.name = format!("{v1_prefix}{rname}");
+        for f in &mut r.fields {
+            f.ty = rewrite_ty(
+                &f.ty,
+                from_ver,
+                to_ver,
+                v1_prefix,
+                &v1_records,
+                &v2_records,
+                &v1_enums,
+                &v2_enums,
+                true,
+            );
+        }
+        items.push(Item::Record(r));
+    }
+    // Add archive records scoped to this evolution (avoiding clobbering existing top-level records).
+    let existing_rec_names: BTreeSet<String> = v2_records.keys().cloned().collect();
+    for arch in &ev.archives {
+        if !existing_rec_names.contains(&arch.name) {
+            items.push(Item::Record(arch.clone()));
+        }
+    }
+    let mut lens_fns = Vec::new();
+    for (label, f_opt, allow_v1_unver) in [
+        ("up", &ev.up, false),
+        ("down", &ev.down, true),
+        ("reup", &ev.reup, false),
+    ] {
+        if let Some(f) = f_opt {
+            let mut rf = f.clone();
+            rf.name = format!("__evolve_lens_{}_{}", ev.entity, label);
+            for p in &mut rf.params {
+                p.ty = rewrite_ty(
+                    &p.ty,
+                    from_ver,
+                    to_ver,
+                    v1_prefix,
+                    &v1_records,
+                    &v2_records,
+                    &v1_enums,
+                    &v2_enums,
+                    false,
+                );
+            }
+            rf.ret_ty = rf.ret_ty.as_ref().map(|t| {
+                rewrite_ty(
+                    t,
+                    from_ver,
+                    to_ver,
+                    v1_prefix,
+                    &v1_records,
+                    &v2_records,
+                    &v1_enums,
+                    &v2_enums,
+                    false,
+                )
+            });
+            rf.body = rewrite_block(
+                &rf.body,
+                from_ver,
+                to_ver,
+                v1_prefix,
+                &v1_records,
+                &v2_records,
+                &v1_enums,
+                &v2_enums,
+                allow_v1_unver,
+            );
+            lens_fns.push(rf);
+        }
+    }
+    if lens_fns.is_empty() {
+        return Vec::new();
+    }
+    for lf in lens_fns {
+        items.push(Item::Fn(lf));
+    }
+    let mut synth = v2.clone();
+    synth.items = items;
+    let mut oracle = crate::checker::FrontendTypeOracle::new(&synth);
+    // Only report diagnostics originating inside the synthesized lens functions (`up`/`down`/`reup`),
+    // since top-level V2 items were already audited directly on `v2`.
+    let lens_spans: Vec<Span> = [&ev.up, &ev.down, &ev.reup]
+        .iter()
+        .filter_map(|o| o.as_ref().map(|f| f.span))
+        .collect();
+    oracle
+        .audit_static_diagnostics(&synth)
+        .into_iter()
+        .filter(|d| {
+            // Version-exact exhaustiveness for evolved enums is verified by Z3 in `eval_match`.
+            if d.code == "E0301"
+                && evolved_enum_names
+                    .iter()
+                    .any(|en| d.message.contains(&format!("`{en}`")))
+            {
+                return false;
+            }
+            lens_spans.iter().any(|sp| {
+                d.span.file_id == sp.file_id
+                    && d.span.start >= sp.start
+                    && d.span.end <= sp.end
+            })
+        })
+        .collect()
 }
 
 /// Verifies ordinary `pure fn` migration functions (`upgrade`, `downgrade`, optional `reup`)
@@ -190,6 +744,18 @@ pub fn verify_pure_migration_fns(
     retain_fields: &[String],
     allow_loss_fields: &[String],
 ) -> Result<LensVerification, String> {
+    let mut oracle = crate::checker::FrontendTypeOracle::new(program);
+    let frontend_diags = oracle.audit_static_diagnostics(program);
+    if !frontend_diags.is_empty() {
+        let msgs: Vec<String> = frontend_diags
+            .iter()
+            .map(|d| format!("{} (line {}): {}", d.code, d.span.line, d.message))
+            .collect();
+        return Err(format!(
+            "migration program failed compiler frontend static checks: {}",
+            msgs.join("; ")
+        ));
+    }
     let records = collect_all_records(program);
     let rec1 = records
         .get(v1_record_name)
@@ -5450,10 +6016,22 @@ impl<'a> LensEval<'a> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(cname) => {
-                    // Match `checker.rs:2929-2946`, `lower_interfaces.rs:847-861`,
-                    // `lib.rs:2974-2982`, and `llvm_aot.rs:4600-4608`:
-                    // 1-arg `Some`/`Ok`/`Err` ALWAYS infer `Option[T]` / `Result[T, Any]` /
-                    // `Result[Any, E]` from their argument BEFORE consulting user `fn_sigs`.
+                    // User-defined pure functions take precedence over unqualified builtin/enum
+                    // variants in BOTH static type inference and runtime execution (unified with
+                    // `checker.rs`, `lower_interfaces.rs`, Cranelift `lib.rs`, and `llvm_aot.rs`).
+                    if let Some(f) = defs.pure_fns.get(cname) {
+                        if f.params.len() != args.len() {
+                            return Err(format!(
+                                "function `{cname}` expects {} argument(s), found {} (matches E0202)",
+                                f.params.len(),
+                                args.len()
+                            ));
+                        }
+                        for a in args {
+                            self.infer_expr_static_ty(&a.value, ty_env, defs)?;
+                        }
+                        return Ok(f.ret_ty.clone().unwrap_or_else(|| mk_named("Any")));
+                    }
                     if args.len() == 1 {
                         if cname == "Some" {
                             let inner = self.infer_expr_static_ty(&args[0].value, ty_env, defs)?;
@@ -5482,21 +6060,6 @@ impl<'a> LensEval<'a> {
                                 span: expr.span,
                             });
                         }
-                    }
-                    // User-defined pure functions (including `pub pure fn None() ...` or non-1-arg
-                    // user functions) take precedence over unqualified variants.
-                    if let Some(f) = defs.pure_fns.get(cname) {
-                        if f.params.len() != args.len() {
-                            return Err(format!(
-                                "function `{cname}` expects {} argument(s), found {} (matches E0202)",
-                                f.params.len(),
-                                args.len()
-                            ));
-                        }
-                        for a in args {
-                            self.infer_expr_static_ty(&a.value, ty_env, defs)?;
-                        }
-                        return Ok(f.ret_ty.clone().unwrap_or_else(|| mk_named("Any")));
                     }
                     if cname == "None" {
                         return Err(
@@ -7370,7 +7933,6 @@ impl<'a> LensEval<'a> {
                             ..defs
                         };
                         let mut bindings = BTreeMap::new();
-                        let mut evaluated_args = Vec::with_capacity(args.len());
                         for (param, arg) in helper.params.iter().zip(args.iter()) {
                             let value = self.eval_expr(&arg.value, env, defs)?;
                             Self::check_param_type_compat(
@@ -7380,7 +7942,6 @@ impl<'a> LensEval<'a> {
                                 helper_defs,
                                 false,
                             )?;
-                            evaluated_args.push(value.clone());
                             if param.is_inout
                                 || bindings.insert(param.name.clone(), value).is_some()
                             {
@@ -7392,45 +7953,7 @@ impl<'a> LensEval<'a> {
                         }
                         let result = self.eval_helper(helper, bindings, helper_defs);
                         self.active_helpers.remove(cname);
-                        let result = result?;
-                        // Match `checker.rs:2929-2946`, `lower_interfaces.rs:847-861`,
-                        // `lib.rs:2974-2982`, and `llvm_aot.rs:4600-4608`:
-                        // Static type inference for 1-arg `Some`/`Ok`/`Err` ALWAYS infers
-                        // `Option[T]` / `Result[T, Any]` / `Result[Any, E]` from the argument
-                        // BEFORE consulting `fn_sigs`, even though runtime calls the user fn!
-                        if evaluated_args.len() == 1 && matches!(cname, "Some" | "Ok" | "Err") {
-                            let mk_any = || TypeExpr::Named {
-                                name: "Any".into(),
-                                version: None,
-                                args: Vec::new(),
-                                span: expr.span,
-                            };
-                            let arg_ty =
-                                Self::sym_static_ty(&evaluated_args[0]).unwrap_or_else(mk_any);
-                            let static_ty = match cname {
-                                "Some" => TypeExpr::Named {
-                                    name: "Option".into(),
-                                    version: None,
-                                    args: vec![arg_ty],
-                                    span: expr.span,
-                                },
-                                "Ok" => TypeExpr::Named {
-                                    name: "Result".into(),
-                                    version: None,
-                                    args: vec![arg_ty, mk_any()],
-                                    span: expr.span,
-                                },
-                                "Err" => TypeExpr::Named {
-                                    name: "Result".into(),
-                                    version: None,
-                                    args: vec![mk_any(), arg_ty],
-                                    span: expr.span,
-                                },
-                                _ => unreachable!(),
-                            };
-                            return self.adopt_static_ty(result, &static_ty, defs);
-                        }
-                        return Ok(result);
+                        return result;
                     }
                 }
 
@@ -18031,12 +18554,12 @@ evolution Box: v1 <-> v2 {{
             };
 
             assert!(
-                check_evolution(&v1, &make_v2(0)).safe_to_release,
-                "{label}: compiler infers Option[Int]/Result[Int,Any]/Result[Any,Int] so Int.eq -> 0"
+                check_evolution(&v1, &make_v2(7)).safe_to_release,
+                "{label}: unified user-fn precedence infers declared return type Option[Int64]/Result[...] so Int64.eq -> 7"
             );
             assert!(
-                !check_evolution(&v1, &make_v2(7)).safe_to_release,
-                "{label}: must reject Int64.eq result 7"
+                !check_evolution(&v1, &make_v2(0)).safe_to_release,
+                "{label}: must reject Int.eq result 0"
             );
         }
     }
