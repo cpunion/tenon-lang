@@ -12,11 +12,10 @@ fn poll_fd_ready(rfd Int, fd Int, events Int, timeout_ms Int) Int {
 
 pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
     let _ = net_set_nonblocking(listen_fd, true)
-    let ready = await yield_val(listen_fd)
-    let _ = ready
     let deadline = time_now_ms() + timeout_ms
     var client_fd = net_tcp_accept(listen_fd)
     while client_fd < 0 && time_now_ms() < deadline {
+        let _ = await yield_val(listen_fd)
         let _ = poll_fd_ready(rfd, listen_fd, EVENT_READ, 20)
         client_fd = net_tcp_accept(listen_fd)
     }

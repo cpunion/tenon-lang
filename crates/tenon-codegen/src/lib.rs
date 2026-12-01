@@ -1,3 +1,4 @@
+pub(crate) mod async_cfg;
 pub mod bindings;
 pub mod gpu_shader;
 mod linear_graph;
@@ -1713,28 +1714,28 @@ impl JitProgram {
             compiled_fns.push(pname);
         }
 
-        // Stackless `async fn` state machines
+        // Stackless `async fn` CFG state machines (supports `await` inside while/for/if/match)
+        let fn_ret_tys: BTreeMap<String, Option<TypeExpr>> = fn_metas
+            .iter()
+            .map(|(k, m)| (k.clone(), m.ret_ty.clone()))
+            .collect();
         for f in &async_fns {
             let poll_name = format!("{}__poll", f.name);
             let create_id = func_ids[&f.name];
             let poll_id = func_ids[&poll_name];
 
-            let mut frame_slots: BTreeMap<String, i64> = BTreeMap::new();
-            let mut next_slot = 4i64;
-            for p in &f.params {
-                frame_slots.insert(p.name.clone(), next_slot);
-                next_slot += 1;
-            }
-            for s in &f.body.stmts {
-                if let Stmt::Let { name, .. } = s {
-                    if !frame_slots.contains_key(name) {
-                        frame_slots.insert(name.clone(), next_slot);
-                        next_slot += 1;
-                    }
-                }
-            }
-            let segments = split_async_segments(&f.body, &mut frame_slots, &mut next_slot);
-            let total_slots = next_slot;
+            let cfg = async_cfg::build_async_cfg(
+                f,
+                &alias_bases,
+                &record_names,
+                &enum_names,
+                &enum_tags,
+                &fn_ret_tys,
+            );
+            let fn_returns_rc = f
+                .ret_ty
+                .as_ref()
+                .is_some_and(|t| is_rc_type_expr(t, &alias_bases, &record_names, &enum_names));
 
             ctx.func.signature = module
                 .declarations()
@@ -1750,15 +1751,24 @@ impl JitProgram {
 
                 let poll_local = module.declare_func_in_func(poll_id, builder.func);
                 let poll_ptr = builder.ins().func_addr(types::I64, poll_local);
-                let slots_v = builder.ins().iconst(types::I64, total_slots);
+                let slots_v = builder.ins().iconst(types::I64, cfg.total_slots);
                 let alloc_callee = module.declare_func_in_func(rt.async_frame_alloc, builder.func);
                 let call = builder.ins().call(alloc_callee, &[slots_v, poll_ptr]);
                 let frame = builder.inst_results(call)[0];
+                if cfg.rc_mask != 0 {
+                    let mask_v = builder.ins().iconst(types::I64, cfg.rc_mask as i64);
+                    let mask_callee = module.declare_func_in_func(rt.rc_set_rc_mask, builder.func);
+                    builder.ins().call(mask_callee, &[frame, mask_v]);
+                }
 
-                let set_callee = module.declare_func_in_func(rt.rc_set_field, builder.func);
+                let set_callee = module.declare_func_in_func(rt.rc_set_field_raw, builder.func);
+                let inc_callee = module.declare_func_in_func(rt.rc_inc, builder.func);
                 for (idx, p) in f.params.iter().enumerate() {
                     let pv = builder.block_params(entry)[idx];
-                    let slot = builder.ins().iconst(types::I64, frame_slots[&p.name]);
+                    if cfg.rc_vars.contains(&p.name) {
+                        builder.ins().call(inc_callee, &[pv]);
+                    }
+                    let slot = builder.ins().iconst(types::I64, cfg.frame_slots[&p.name]);
                     builder.ins().call(set_callee, &[frame, slot, pv]);
                 }
                 builder.ins().return_(&[frame]);
@@ -1805,15 +1815,15 @@ impl JitProgram {
                     source_files: &program.source_files,
                     trace_active: false,
                     vars: BTreeMap::new(),
-                    var_types: BTreeMap::new(),
+                    var_types: cfg.var_types.clone(),
                     inout_vars: BTreeSet::new(),
-                    owned_rc_vars: BTreeSet::new(),
+                    owned_rc_vars: cfg.rc_vars.clone(),
                     borrowed_rc_vars: BTreeSet::new(),
                     rc_scopes: Vec::new(),
                     temp_rc_scopes: Vec::new(),
                     loop_stack: Vec::new(),
-                    fn_returns_rc: false,
-                    fn_ret_ty: None,
+                    fn_returns_rc,
+                    fn_ret_ty: f.ret_ty.clone(),
                     self_var: None,
                     check_host_errors,
                     terminated: false,
@@ -1821,7 +1831,7 @@ impl JitProgram {
 
                 let z0 = lower.builder.ins().iconst(types::I64, 0);
                 let cur_state = lower.call_rt_2_vals(rt.rc_get_field, frame, z0);
-                for (vname, &slot) in &frame_slots {
+                for (vname, &slot) in &cfg.frame_slots {
                     let sv = lower.builder.ins().iconst(types::I64, slot);
                     let val = lower.call_rt_2_vals(rt.rc_get_field, frame, sv);
                     let var = lower.builder.declare_var(types::I64);
@@ -1830,107 +1840,159 @@ impl JitProgram {
                     vars.insert(vname.clone(), var);
                 }
 
-                let n_awaits = segments.await_steps.len();
-                let mut start_blocks = Vec::new();
-                let mut poll_blocks = Vec::new();
-                for _ in 0..n_awaits {
-                    start_blocks.push(lower.builder.create_block());
-                    poll_blocks.push(lower.builder.create_block());
+                let mut bb_blocks: Vec<ClifBlock> = Vec::with_capacity(cfg.blocks.len());
+                for _ in 0..cfg.blocks.len() {
+                    bb_blocks.push(lower.builder.create_block());
                 }
-                let final_block = lower.builder.create_block();
-
-                for s in 0..n_awaits {
-                    let st_start = lower.builder.ins().iconst(types::I64, (2 * s) as i64);
-                    let cmp_s = lower.builder.ins().icmp(IntCC::Equal, cur_state, st_start);
-                    let next_chk1 = lower.builder.create_block();
-                    lower
-                        .builder
-                        .ins()
-                        .brif(cmp_s, start_blocks[s], &[], next_chk1, &[]);
-                    lower.builder.switch_to_block(next_chk1);
-
-                    let st_poll = lower.builder.ins().iconst(types::I64, (2 * s + 1) as i64);
-                    let cmp_p = lower.builder.ins().icmp(IntCC::Equal, cur_state, st_poll);
-                    let next_chk2 = lower.builder.create_block();
-                    lower
-                        .builder
-                        .ins()
-                        .brif(cmp_p, poll_blocks[s], &[], next_chk2, &[]);
-                    lower.builder.switch_to_block(next_chk2);
+                let mut poll_blocks: BTreeMap<usize, (i64, ClifBlock)> = BTreeMap::new();
+                let mut next_poll_state = 1i64;
+                for (bi, blk) in cfg.blocks.iter().enumerate() {
+                    if matches!(blk.term, async_cfg::AsyncCfgTerm::Await { .. }) {
+                        poll_blocks.insert(bi, (next_poll_state, lower.builder.create_block()));
+                        next_poll_state += 1;
+                    }
                 }
-                lower.builder.ins().jump(final_block, &[]);
+                let done_block = lower.builder.create_block();
 
-                for (s, step) in segments.await_steps.iter().enumerate() {
-                    lower.builder.switch_to_block(start_blocks[s]);
+                let st0 = lower.builder.ins().iconst(types::I64, 0);
+                let cmp0 = lower.builder.ins().icmp(IntCC::Equal, cur_state, st0);
+                let mut next_chk = lower.builder.create_block();
+                lower.builder.ins().brif(cmp0, bb_blocks[0], &[], next_chk, &[]);
+                lower.builder.switch_to_block(next_chk);
+                for &(pstate, pblk) in poll_blocks.values() {
+                    let sv = lower.builder.ins().iconst(types::I64, pstate);
+                    let cmp = lower.builder.ins().icmp(IntCC::Equal, cur_state, sv);
+                    next_chk = lower.builder.create_block();
+                    lower.builder.ins().brif(cmp, pblk, &[], next_chk, &[]);
+                    lower.builder.switch_to_block(next_chk);
+                }
+                lower.builder.ins().jump(done_block, &[]);
+
+                lower.builder.switch_to_block(done_block);
+                let done_ret = lower.builder.ins().iconst(types::I64, 1);
+                lower.builder.ins().return_(&[done_ret]);
+
+                for (bi, blk) in cfg.blocks.iter().enumerate() {
+                    lower.builder.switch_to_block(bb_blocks[bi]);
                     lower.terminated = false;
-                    let pre_blk = Block {
-                        stmts: step.pre_stmts.clone(),
+                    let sync_blk = Block {
+                        stmts: blk.stmts.clone(),
                         tail: None,
                         span: f.span,
                     };
-                    let _ = lower.lower_block(&pre_blk, false, None)?;
-                    for (vname, &slot) in &frame_slots {
-                        let cur_v = lower.builder.use_var(vars[vname]);
-                        lower.call_rt_3_void(rt.rc_set_field, frame, slot, cur_v);
+                    let _ = lower.lower_block(&sync_blk, false, None)?;
+                    if lower.terminated {
+                        continue;
                     }
-                    let child_frame = lower.lower_expr_owned(&step.child_expr, None)?;
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 3, child_frame);
-                    let poll_state = lower.builder.ins().iconst(types::I64, (2 * s + 1) as i64);
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 0, poll_state);
-                    lower.builder.ins().jump(poll_blocks[s], &[]);
+                    match &blk.term {
+                        async_cfg::AsyncCfgTerm::Goto(target) => {
+                            lower.builder.ins().jump(bb_blocks[*target], &[]);
+                        }
+                        async_cfg::AsyncCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            let mut ctemps = Vec::new();
+                            let cv = lower.lower_expr_borrowed(cond, &mut ctemps)?;
+                            if !lower.terminated {
+                                lower.flush_temps(&ctemps);
+                                let zero = lower.builder.ins().iconst(types::I64, 0);
+                                let is_t = lower.builder.ins().icmp(IntCC::NotEqual, cv, zero);
+                                lower.builder.ins().brif(
+                                    is_t,
+                                    bb_blocks[*then_bb],
+                                    &[],
+                                    bb_blocks[*else_bb],
+                                    &[],
+                                );
+                            }
+                        }
+                        async_cfg::AsyncCfgTerm::Await {
+                            child_expr,
+                            bind_var,
+                            next_bb,
+                        } => {
+                            let (pstate, pblk) = poll_blocks[&bi];
+                            for (vname, &slot) in &cfg.frame_slots {
+                                let cur_v = lower.builder.use_var(vars[vname]);
+                                lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, cur_v);
+                            }
+                            let child_frame = lower.lower_expr_owned(child_expr, None)?;
+                            if lower.terminated {
+                                continue;
+                            }
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 3, child_frame);
+                            let ps_v = lower.builder.ins().iconst(types::I64, pstate);
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 0, ps_v);
+                            lower.builder.ins().jump(pblk, &[]);
 
-                    lower.builder.switch_to_block(poll_blocks[s]);
-                    lower.terminated = false;
-                    let slot3 = lower.builder.ins().iconst(types::I64, 3);
-                    let cframe = lower.call_rt_2_vals(rt.rc_get_field, frame, slot3);
-                    let ready = lower.call_rt_1(rt.async_poll_frame, cframe);
-                    let zero = lower.builder.ins().iconst(types::I64, 0);
-                    let is_ready = lower.builder.ins().icmp(IntCC::NotEqual, ready, zero);
-                    let resume_b = lower.builder.create_block();
-                    let pending_b = lower.builder.create_block();
-                    lower
-                        .builder
-                        .ins()
-                        .brif(is_ready, resume_b, &[], pending_b, &[]);
+                            lower.builder.switch_to_block(pblk);
+                            lower.terminated = false;
+                            let slot3 = lower.builder.ins().iconst(types::I64, 3);
+                            let cframe = lower.call_rt_2_vals(rt.rc_get_field, frame, slot3);
+                            let ready = lower.call_rt_1(rt.async_poll_frame, cframe);
+                            let zero = lower.builder.ins().iconst(types::I64, 0);
+                            let is_ready = lower.builder.ins().icmp(IntCC::NotEqual, ready, zero);
+                            let resume_b = lower.builder.create_block();
+                            let pending_b = lower.builder.create_block();
+                            lower.builder.ins().brif(is_ready, resume_b, &[], pending_b, &[]);
 
-                    lower.builder.switch_to_block(pending_b);
-                    let pend_ret = lower.builder.ins().iconst(types::I64, 0);
-                    lower.builder.ins().return_(&[pend_ret]);
+                            lower.builder.switch_to_block(pending_b);
+                            let pend_ret = lower.builder.ins().iconst(types::I64, 0);
+                            lower.builder.ins().return_(&[pend_ret]);
 
-                    lower.builder.switch_to_block(resume_b);
-                    let slot2 = lower.builder.ins().iconst(types::I64, 2);
-                    let child_res = lower.call_rt_2_vals(rt.rc_get_field, cframe, slot2);
-                    lower.call_rt_1_void(rt.rc_dec, cframe);
-                    let zclear = lower.builder.ins().iconst(types::I64, 0);
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 3, zclear);
-                    if let Some(bname) = &step.bind_var {
-                        let slot = frame_slots[bname];
-                        lower.call_rt_3_void(rt.rc_set_field, frame, slot, child_res);
-                        lower.builder.def_var(vars[bname], child_res);
+                            lower.builder.switch_to_block(resume_b);
+                            let slot2 = lower.builder.ins().iconst(types::I64, 2);
+                            let child_res = lower.call_rt_2_vals(rt.rc_get_field, cframe, slot2);
+                            lower.call_rt_1_void(rt.rc_dec, cframe);
+                            let zclear = lower.builder.ins().iconst(types::I64, 0);
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 3, zclear);
+                            if let Some(bname) = bind_var {
+                                let slot = cfg.frame_slots[bname];
+                                if cfg.rc_vars.contains(bname) {
+                                    let old_v = lower.builder.use_var(vars[bname]);
+                                    lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, child_res);
+                                    lower.builder.def_var(vars[bname], child_res);
+                                    lower.call_rt_1_void(rt.rc_dec, old_v);
+                                } else {
+                                    lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, child_res);
+                                    lower.builder.def_var(vars[bname], child_res);
+                                }
+                            }
+                            lower.builder.ins().jump(bb_blocks[*next_bb], &[]);
+                        }
+                        async_cfg::AsyncCfgTerm::Return(val_opt) => {
+                            let final_val = match val_opt {
+                                Some(e) => {
+                                    if fn_returns_rc {
+                                        lower.lower_expr_owned(e, f.ret_ty.as_ref())?
+                                    } else {
+                                        let mut temps = Vec::new();
+                                        let v = lower.lower_expr_borrowed(e, &mut temps)?;
+                                        if !lower.terminated {
+                                            lower.flush_temps(&temps);
+                                        }
+                                        v
+                                    }
+                                }
+                                None => lower.builder.ins().iconst(types::I64, 0),
+                            };
+                            if lower.terminated {
+                                continue;
+                            }
+                            for (vname, &slot) in &cfg.frame_slots {
+                                let cur_v = lower.builder.use_var(vars[vname]);
+                                lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, cur_v);
+                            }
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 2, final_val);
+                            let done_st = lower.builder.ins().iconst(types::I64, -1);
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 0, done_st);
+                            let ready_ret = lower.builder.ins().iconst(types::I64, 1);
+                            lower.builder.ins().return_(&[ready_ret]);
+                        }
                     }
-                    let next_state = lower.builder.ins().iconst(types::I64, (2 * (s + 1)) as i64);
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 0, next_state);
-                    let target_b = if s + 1 < n_awaits {
-                        start_blocks[s + 1]
-                    } else {
-                        final_block
-                    };
-                    lower.builder.ins().jump(target_b, &[]);
                 }
-
-                lower.builder.switch_to_block(final_block);
-                lower.terminated = false;
-                let final_blk = Block {
-                    stmts: segments.final_stmts.clone(),
-                    tail: segments.final_tail.clone().map(Box::new),
-                    span: f.span,
-                };
-                let final_val = lower.lower_block(&final_blk, true, None)?;
-                lower.call_rt_3_void(rt.rc_set_field, frame, 2, final_val);
-                let done_st = lower.builder.ins().iconst(types::I64, -1);
-                lower.call_rt_3_void(rt.rc_set_field, frame, 0, done_st);
-                let ready_ret = lower.builder.ins().iconst(types::I64, 1);
-                lower.builder.ins().return_(&[ready_ret]);
 
                 lower.builder.seal_all_blocks();
                 builder.finalize();
@@ -2123,96 +2185,6 @@ fn declare_core_syscalls(
         );
     }
     Ok(())
-}
-
-pub(crate) struct AsyncAwaitStep {
-    pub pre_stmts: Vec<Stmt>,
-    pub bind_var: Option<String>,
-    pub child_expr: Expr,
-}
-
-pub(crate) struct AsyncSegments {
-    pub await_steps: Vec<AsyncAwaitStep>,
-    pub final_stmts: Vec<Stmt>,
-    pub final_tail: Option<Expr>,
-}
-
-pub(crate) fn split_async_segments(
-    body: &Block,
-    frame_slots: &mut BTreeMap<String, i64>,
-    next_slot: &mut i64,
-) -> AsyncSegments {
-    let mut await_steps = Vec::new();
-    let mut cur_stmts = Vec::new();
-
-    for stmt in &body.stmts {
-        match stmt {
-            Stmt::Let {
-                name,
-                value:
-                    Expr {
-                        kind: ExprKind::Await(inner),
-                        ..
-                    },
-                ..
-            } => {
-                if !frame_slots.contains_key(name) {
-                    frame_slots.insert(name.clone(), *next_slot);
-                    *next_slot += 1;
-                }
-                await_steps.push(AsyncAwaitStep {
-                    pre_stmts: std::mem::take(&mut cur_stmts),
-                    bind_var: Some(name.clone()),
-                    child_expr: (**inner).clone(),
-                });
-            }
-            Stmt::Expr {
-                expr:
-                    Expr {
-                        kind: ExprKind::Await(inner),
-                        ..
-                    },
-                ..
-            } => {
-                await_steps.push(AsyncAwaitStep {
-                    pre_stmts: std::mem::take(&mut cur_stmts),
-                    bind_var: None,
-                    child_expr: (**inner).clone(),
-                });
-            }
-            other => cur_stmts.push(other.clone()),
-        }
-    }
-
-    let final_tail = match body.tail.as_deref() {
-        Some(Expr {
-            kind: ExprKind::Await(inner),
-            span,
-        }) => {
-            let synth = "__await_tail".to_string();
-            if !frame_slots.contains_key(&synth) {
-                frame_slots.insert(synth.clone(), *next_slot);
-                *next_slot += 1;
-            }
-            await_steps.push(AsyncAwaitStep {
-                pre_stmts: std::mem::take(&mut cur_stmts),
-                bind_var: Some(synth.clone()),
-                child_expr: (**inner).clone(),
-            });
-            Some(Expr {
-                kind: ExprKind::Ident(synth),
-                span: *span,
-            })
-        }
-        Some(e) => Some(e.clone()),
-        None => None,
-    };
-
-    AsyncSegments {
-        await_steps,
-        final_stmts: cur_stmts,
-        final_tail,
-    }
 }
 
 struct LoopCtx {
@@ -3120,6 +3092,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     if f == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
+                    if f == "block_on" && args.len() == 1 {
+                        return self.infer_expr_type_with(&args[0].value, extra_vars);
+                    }
                     if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
@@ -3331,6 +3306,11 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(f) => {
+                    if f == "block_on" {
+                        return args
+                            .first()
+                            .is_some_and(|a| self.type_is_rc(&self.infer_expr_type(&a.value)));
+                    }
                     if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
@@ -6386,6 +6366,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             return Ok(xs);
                         }
                         return Ok(self.call_rt_1(self.rt.list_pop_shrink, xs));
+                    }
+                    if fname == "__rc_tag" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(v);
+                        }
+                        let tag = self.call_rt_1(self.rt.rc_get_tag, v);
+                        self.flush_temps(&temps);
+                        return Ok(tag);
                     }
                     if fname == "panic" && args.len() == 1 {
                         let mut temps = Vec::new();

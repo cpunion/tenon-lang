@@ -7373,3 +7373,108 @@ pub fn main() Int {
         "AOT panic backtrace missing expected frames: {stderr}"
     );
 }
+
+#[test]
+fn step4_cfg_async_await_in_control_flow() {
+    let src = r#"
+pub async fn async_double(x Int) Int {
+    let y = await yield_val(x)
+    y * 2
+}
+
+pub async fn async_while_and_rc(n Int, prefix Text) Text {
+    var acc Text = prefix
+    var i = 0
+    while i < n {
+        i += 1
+        if i == 2 {
+            continue
+        }
+        let v = await async_double(i)
+        if v >= 8 {
+            break
+        }
+        acc = acc ++ "!"
+    }
+    acc
+}
+
+pub async fn async_if_match_and_expr(opt Option[Int], flag Bool) Int {
+    // 1. `await` inside `if`/`else` expression
+    let branch_v = if flag {
+        await async_double(10)
+    } else {
+        await async_double(3)
+    }
+    // 2. `await` inside `match` arm + early return
+    let match_v = match opt {
+        Some(k) => {
+            let dk = await async_double(k)
+            if dk < 0 {
+                return -99
+            }
+            dk + 1
+        }
+        None => await yield_val(5)
+    }
+    // 3. Multiple `await`s inside one expression
+    let expr_v = (await async_double(2)) + (await async_double(3))
+    // 4. `await` inside `for` loop
+    var fsum = 0
+    let xs List[Int] = [1, 2, 3]
+    for item in xs {
+        fsum += await async_double(item)
+    }
+    branch_v + match_v + expr_v + fsum
+}
+
+pub fn main() Int {
+    // n=5: i=1 (v=2, "!"), i=2 (continue), i=3 (v=6, "!"), i=4 (v=8, break) => "go!!" (len 4)
+    let s = block_on(async_while_and_rc(5, "go"))
+    // branch_v = 20, match_v = 15 (k=7 -> 14+1), expr_v = 4+6=10, fsum = 2+4+6=12 => 57
+    let v1 = block_on(async_if_match_and_expr(Some(7), true))
+    // early return path: k=-1 -> dk=-2 < 0 => -99
+    let v2 = block_on(async_if_match_and_expr(Some(-1), false))
+    // None path: branch_v=6, match_v=5, expr_v=10, fsum=12 => 33
+    let v3 = block_on(async_if_match_and_expr(None, false))
+    if s == "go!!" && v1 == 57 && v2 == -99 && v3 == 33 {
+        420
+    } else {
+        -1
+    }
+}
+"#;
+    let prog = tenon_syntax::parse(src).expect("parse step4 async cfg");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step4 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step4");
+        assert_eq!(jit.call_0("main").unwrap(), 420);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step4 JIT leaked Perceus objects: {:?}", stats);
+        assert!(stats.async_suspends > 0, "expected async suspensions: {:?}", stats);
+    }
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_step4_async_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT step4");
+    let _ = fs::remove_file(&bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("main() => 420") && aot_out.contains("live_objects=0"),
+        "AOT step4 mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

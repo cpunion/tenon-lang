@@ -16,7 +16,7 @@ use crate::targets::{ResolvedTarget, TENON_AOT_FREESTANDING_RT_C};
 use crate::{
     CORE_SYSCALLS, expr_safe_for_consuming_in_place, generic_ty, is_consuming_cow_builtin,
     is_f32_type_expr, is_float_type_expr, is_rc_type_expr, is_text_type_expr, named_ty,
-    parse_syscall_ret_ty, resolve_alias_ty, scalar_kind_of_ty, split_async_segments,
+    parse_syscall_ret_ty, resolve_alias_ty, scalar_kind_of_ty,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -4653,6 +4653,9 @@ impl<'a> LlvmFnGen<'a> {
                     if f == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
+                    if f == "block_on" && args.len() == 1 {
+                        return self.infer_expr_type_with(&args[0].value, extra_vars);
+                    }
                     if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
@@ -4868,6 +4871,11 @@ impl<'a> LlvmFnGen<'a> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(f) => {
+                    if f == "block_on" {
+                        return args
+                            .first()
+                            .is_some_and(|a| self.type_is_rc(&self.infer_expr_type(&a.value)));
+                    }
                     if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
@@ -5490,35 +5498,53 @@ impl<'a> LlvmFnGen<'a> {
     }
 
     fn emit_async_fn(&mut self, f: &FnDecl) -> Result<String, String> {
-        let mut frame_slots: BTreeMap<String, i64> = BTreeMap::new();
-        let mut next_slot = 4i64;
-        for p in &f.params {
-            frame_slots.insert(p.name.clone(), next_slot);
-            next_slot += 1;
-        }
-        for s in &f.body.stmts {
-            if let Stmt::Let { name, .. } = s {
-                if !frame_slots.contains_key(name) {
-                    frame_slots.insert(name.clone(), next_slot);
-                    next_slot += 1;
-                }
-            }
-        }
-        let segments = split_async_segments(&f.body, &mut frame_slots, &mut next_slot);
-        let total_slots = next_slot;
+        let fn_ret_tys: BTreeMap<String, Option<TypeExpr>> = self
+            .fn_metas
+            .iter()
+            .map(|(k, m)| (k.clone(), m.ret_ty.clone()))
+            .collect();
+        let cfg = crate::async_cfg::build_async_cfg(
+            f,
+            self.alias_bases,
+            self.record_names,
+            self.enum_names,
+            self.enum_tags,
+            &fn_ret_tys,
+        );
+        let fn_returns_rc = f
+            .ret_ty
+            .as_ref()
+            .is_some_and(|t| self.type_is_rc(t));
+        self.fn_returns_rc = fn_returns_rc;
+        self.fn_ret_ty = f.ret_ty.clone();
+        self.var_types = cfg.var_types.clone();
+        self.owned_rc_vars = cfg.rc_vars.clone();
+        self.borrowed_rc_vars.clear();
         let sname = sanitize(&f.name);
 
         let mut ctor_params = Vec::new();
         let mut ctor_body = String::new();
         ctor_body.push_str(&format!(
             "  %pp = ptrtoint ptr @tenon_fn_{}__poll to i64\n  %fr = call i64 @tenon_async_frame_alloc(i64 {}, i64 %pp)\n",
-            sname, total_slots
+            sname, cfg.total_slots
         ));
+        if cfg.rc_mask != 0 {
+            ctor_body.push_str(&format!(
+                "  call void @__tn_rc_set_rc_mask(i64 %fr, i64 {})\n",
+                cfg.rc_mask as i64
+            ));
+        }
         for (i, p) in f.params.iter().enumerate() {
             ctor_params.push(format!("i64 %arg_{}", i));
+            if cfg.rc_vars.contains(&p.name) {
+                ctor_body.push_str(&format!(
+                    "  %inc_{} = call i64 @__tn_rc_inc(i64 %arg_{})\n",
+                    i, i
+                ));
+            }
             ctor_body.push_str(&format!(
                 "  call void @__tn_slot_set_prim(i64 %fr, i64 {}, i64 %arg_{})\n",
-                frame_slots[&p.name], i
+                cfg.frame_slots[&p.name], i
             ));
         }
         ctor_body.push_str("  ret i64 %fr\n");
@@ -5529,7 +5555,7 @@ impl<'a> LlvmFnGen<'a> {
             ctor_body
         );
 
-        for (vname, &slot) in &frame_slots {
+        for (vname, &slot) in &cfg.frame_slots {
             let vp = self.ensure_var_slot(vname);
             let lv = self.fresh_tmp();
             self.code.push_str(&format!(
@@ -5541,97 +5567,151 @@ impl<'a> LlvmFnGen<'a> {
         self.code
             .push_str(&format!("  {} = call i64 @__tn_slot_get(i64 %frame, i64 0)\n", cur_st));
 
-        let n_awaits = segments.await_steps.len();
-        let mut start_lbls = Vec::new();
-        let mut poll_lbls = Vec::new();
-        for s in 0..n_awaits {
-            start_lbls.push(format!("st_start_{}", s));
-            poll_lbls.push(format!("st_poll_{}", s));
+        let mut poll_states: BTreeMap<usize, (i64, String)> = BTreeMap::new();
+        let mut next_poll_state = 1i64;
+        for (bi, blk) in cfg.blocks.iter().enumerate() {
+            if matches!(blk.term, crate::async_cfg::AsyncCfgTerm::Await { .. }) {
+                poll_states.insert(bi, (next_poll_state, format!("st_poll_{}", bi)));
+                next_poll_state += 1;
+            }
         }
-        let final_lbl = "st_final".to_string();
+        let done_lbl = "st_done".to_string();
 
-        self.code.push_str(&format!("  switch i64 {}, label %{} [\n", cur_st, final_lbl));
-        for s in 0..n_awaits {
-            self.code.push_str(&format!("    i64 {}, label %{}\n", 2 * s, start_lbls[s]));
-            self.code.push_str(&format!("    i64 {}, label %{}\n", 2 * s + 1, poll_lbls[s]));
+        self.code
+            .push_str(&format!("  switch i64 {}, label %{} [\n", cur_st, done_lbl));
+        self.code.push_str("    i64 0, label %st_bb_0\n");
+        for (pstate, plbl) in poll_states.values() {
+            self.code
+                .push_str(&format!("    i64 {}, label %{}\n", pstate, plbl));
         }
         self.code.push_str("  ]\n");
+        self.code.push_str(&format!("{}:\n  ret i64 1\n", done_lbl));
 
-        for (s, step) in segments.await_steps.iter().enumerate() {
-            self.code.push_str(&format!("{}:\n", start_lbls[s]));
+        for (bi, blk) in cfg.blocks.iter().enumerate() {
+            self.code.push_str(&format!("st_bb_{}:\n", bi));
             self.terminated = false;
-            let pre_blk = Block {
-                stmts: step.pre_stmts.clone(),
+            let sync_blk = Block {
+                stmts: blk.stmts.clone(),
                 tail: None,
                 span: f.span,
             };
-            let _ = self.lower_block(&pre_blk, false, None)?;
-            for (vname, &slot) in &frame_slots {
-                let vp = self.var_ptrs[vname].clone();
-                let lv = self.fresh_tmp();
-                self.code.push_str(&format!(
-                    "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n",
-                    lv, vp, slot, lv
-                ));
+            let _ = self.lower_block(&sync_blk, false, None)?;
+            if self.terminated {
+                continue;
             }
-            let cframe = self.lower_expr_owned(&step.child_expr, None)?;
-            self.code.push_str(&format!(
-                "  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 {})\n  br label %{}\n",
-                cframe,
-                2 * s + 1,
-                poll_lbls[s]
-            ));
+            match &blk.term {
+                crate::async_cfg::AsyncCfgTerm::Goto(target) => {
+                    self.code.push_str(&format!("  br label %st_bb_{}\n", target));
+                }
+                crate::async_cfg::AsyncCfgTerm::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let mut ctemps = Vec::new();
+                    let cv = self.lower_expr_borrowed(cond, &mut ctemps)?;
+                    if !self.terminated {
+                        self.flush_temps(&ctemps);
+                        let cmp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %st_bb_{}, label %st_bb_{}\n",
+                            cmp, cv, cmp, then_bb, else_bb
+                        ));
+                    }
+                }
+                crate::async_cfg::AsyncCfgTerm::Await {
+                    child_expr,
+                    bind_var,
+                    next_bb,
+                } => {
+                    let (pstate, plbl) = &poll_states[&bi];
+                    for (vname, &slot) in &cfg.frame_slots {
+                        let vp = self.var_ptrs[vname].clone();
+                        let lv = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n",
+                            lv, vp, slot, lv
+                        ));
+                    }
+                    let cframe = self.lower_expr_owned(child_expr, None)?;
+                    if self.terminated {
+                        continue;
+                    }
+                    self.code.push_str(&format!(
+                        "  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 {})\n  br label %{}\n",
+                        cframe, pstate, plbl
+                    ));
 
-            self.code.push_str(&format!("{}:\n", poll_lbls[s]));
-            self.terminated = false;
-            let cf = self.fresh_tmp();
-            let rdy = self.fresh_tmp();
-            let cmp = self.fresh_tmp();
-            let pend_l = self.fresh_lbl("pend");
-            let res_l = self.fresh_lbl("res");
-            self.code.push_str(&format!(
-                "  {} = call i64 @__tn_slot_get(i64 %frame, i64 3)\n  {} = call i64 @tenon_async_poll_frame(i64 {})\n  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n",
-                cf, rdy, cf, cmp, rdy, cmp, res_l, pend_l
-            ));
-            self.code.push_str(&format!("{}:\n  ret i64 0\n", pend_l));
-            self.code.push_str(&format!("{}:\n", res_l));
-            let cres = self.fresh_tmp();
-            self.code.push_str(&format!(
-                "  {} = call i64 @__tn_slot_get(i64 {}, i64 2)\n  call void @__tn_rc_dec(i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 0)\n",
-                cres, cf, cf
-            ));
-            if let Some(bname) = &step.bind_var {
-                let slot = frame_slots[bname];
-                let vp = self.var_ptrs[bname].clone();
-                self.code.push_str(&format!(
-                    "  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n  store i64 {}, ptr {}\n",
-                    slot, cres, cres, vp
-                ));
+                    self.code.push_str(&format!("{}:\n", plbl));
+                    self.terminated = false;
+                    let cf = self.fresh_tmp();
+                    let rdy = self.fresh_tmp();
+                    let cmp = self.fresh_tmp();
+                    let pend_l = self.fresh_lbl("pend");
+                    let res_l = self.fresh_lbl("res");
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @__tn_slot_get(i64 %frame, i64 3)\n  {} = call i64 @tenon_async_poll_frame(i64 {})\n  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n",
+                        cf, rdy, cf, cmp, rdy, cmp, res_l, pend_l
+                    ));
+                    self.code.push_str(&format!("{}:\n  ret i64 0\n", pend_l));
+                    self.code.push_str(&format!("{}:\n", res_l));
+                    let cres = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 2)\n  call void @__tn_rc_dec(i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 0)\n",
+                        cres, cf, cf
+                    ));
+                    if let Some(bname) = bind_var {
+                        let slot = cfg.frame_slots[bname];
+                        let vp = self.var_ptrs[bname].clone();
+                        if cfg.rc_vars.contains(bname) {
+                            let old_v = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n  store i64 {}, ptr {}\n  call void @__tn_rc_dec(i64 {})\n",
+                                old_v, vp, slot, cres, cres, vp, old_v
+                            ));
+                        } else {
+                            self.code.push_str(&format!(
+                                "  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n  store i64 {}, ptr {}\n",
+                                slot, cres, cres, vp
+                            ));
+                        }
+                    }
+                    self.code.push_str(&format!("  br label %st_bb_{}\n", next_bb));
+                }
+                crate::async_cfg::AsyncCfgTerm::Return(val_opt) => {
+                    let fval = match val_opt {
+                        Some(e) => {
+                            if fn_returns_rc {
+                                self.lower_expr_owned(e, f.ret_ty.as_ref())?
+                            } else {
+                                let mut temps = Vec::new();
+                                let v = self.lower_expr_borrowed(e, &mut temps)?;
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
+                                v
+                            }
+                        }
+                        None => "0".to_string(),
+                    };
+                    if self.terminated {
+                        continue;
+                    }
+                    for (vname, &slot) in &cfg.frame_slots {
+                        let vp = self.var_ptrs[vname].clone();
+                        let lv = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n",
+                            lv, vp, slot, lv
+                        ));
+                    }
+                    self.code.push_str(&format!(
+                        "  call void @__tn_slot_set_prim(i64 %frame, i64 2, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 -1)\n  ret i64 1\n",
+                        fval
+                    ));
+                }
             }
-            let next_lbl = if s + 1 < n_awaits {
-                start_lbls[s + 1].as_str()
-            } else {
-                final_lbl.as_str()
-            };
-            self.code.push_str(&format!(
-                "  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 {})\n  br label %{}\n",
-                2 * (s + 1),
-                next_lbl
-            ));
         }
-
-        self.code.push_str(&format!("{}:\n", final_lbl));
-        self.terminated = false;
-        let final_blk = Block {
-            stmts: segments.final_stmts.clone(),
-            tail: segments.final_tail.clone().map(Box::new),
-            span: f.span,
-        };
-        let fval = self.lower_block(&final_blk, true, None)?;
-        self.code.push_str(&format!(
-            "  call void @__tn_slot_set_prim(i64 %frame, i64 2, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 -1)\n  ret i64 1\n",
-            fval
-        ));
 
         let poll_ir = format!(
             "define internal i64 @tenon_fn_{}__poll(i64 %frame) {{\nentry:\n{}{}}}\n",
@@ -10578,6 +10658,20 @@ impl<'a> LlvmFnGen<'a> {
                             "  {} = call i64 @__tn_list_pop_shrink(i64 {})\n",
                             res, xs
                         ));
+                        return Ok(res);
+                    }
+                    if fname == "__rc_tag" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_rc_get_tag(i64 {})\n",
+                            res, v
+                        ));
+                        self.flush_temps(&temps);
                         return Ok(res);
                     }
                     if fname == "panic" && args.len() == 1 {
