@@ -1520,74 +1520,65 @@ impl Parser {
             let ret_ty = Some(self.parse_type_expr()?);
             loop {
                 self.skip_newlines();
+                let parse_policy_target = |expr: &Expr| -> (Option<String>, Vec<String>) {
+                    let mut segs: Vec<String> = Vec::new();
+                    let mut cur = expr;
+                    loop {
+                        match &cur.kind {
+                            ExprKind::Field { target, field } => {
+                                segs.push(field.clone());
+                                cur = target;
+                            }
+                            ExprKind::TupleIndex { target, index } => {
+                                segs.push(index.to_string());
+                                cur = target;
+                            }
+                            ExprKind::Ident(root) => {
+                                segs.reverse();
+                                if segs.is_empty() {
+                                    return (None, vec![root.clone()]);
+                                } else {
+                                    return (Some(root.clone()), segs);
+                                }
+                            }
+                            _ => {
+                                return (Some("<invalid>".into()), vec!["<invalid>".into()]);
+                            }
+                        }
+                    }
+                };
                 if self.peek().kind == TokenKind::Retain {
                     self.bump();
                     self.expect(TokenKind::LParen)?;
                     let expr = self.parse_expr()?;
                     self.expect(TokenKind::RParen)?;
-                    match expr.kind {
-                        ExprKind::Field { target, field } => {
-                            let receiver = match target.kind {
-                                ExprKind::Ident(r) => Some(r),
-                                _ => Some("<invalid>".into()),
-                            };
-                            retain_fields.push(field.clone());
-                            retain_policies.push(EvolutionFieldPolicy {
-                                method: mname.clone(),
-                                receiver,
-                                field,
-                            });
-                        }
-                        ExprKind::Ident(s) => {
-                            retain_fields.push(s.clone());
-                            retain_policies.push(EvolutionFieldPolicy {
-                                method: mname.clone(),
-                                receiver: None,
-                                field: s,
-                            });
-                        }
-                        _ => {
-                            retain_policies.push(EvolutionFieldPolicy {
-                                method: mname.clone(),
-                                receiver: Some("<invalid>".into()),
-                                field: "<invalid>".into(),
-                            });
-                        }
+                    let (receiver, path) = parse_policy_target(&expr);
+                    let field = path.join(".");
+                    if receiver.as_deref() != Some("<invalid>") {
+                        retain_fields.push(field.clone());
                     }
+                    retain_policies.push(EvolutionFieldPolicy {
+                        method: mname.clone(),
+                        receiver,
+                        field,
+                        path,
+                    });
                 } else if self.peek().kind == TokenKind::AllowLoss {
                     self.bump();
                     self.expect(TokenKind::LParen)?;
                     let expr = self.parse_expr()?;
                     self.expect(TokenKind::RParen)?;
-                    match expr.kind {
-                        ExprKind::Field { target, field } => {
-                            let receiver = match target.kind {
-                                ExprKind::Ident(r) => Some(r),
-                                _ => Some("<invalid>".into()),
-                            };
-                            allow_loss_fields.push(field.clone());
-                            allow_loss_policies.push(EvolutionFieldPolicy {
-                                method: mname.clone(),
-                                receiver,
-                                field,
-                            });
-                        }
-                        ExprKind::Ident(s) => {
-                            allow_loss_fields.push(s.clone());
-                            allow_loss_policies.push(EvolutionFieldPolicy {
-                                method: mname.clone(),
-                                receiver: None,
-                                field: s,
-                            });
-                        }
-                        _ => {
-                            allow_loss_policies.push(EvolutionFieldPolicy {
-                                method: mname.clone(),
-                                receiver: Some("<invalid>".into()),
-                                field: "<invalid>".into(),
-                            });
-                        }
+                    let (receiver, path) = parse_policy_target(&expr);
+                    let field = path.join(".");
+                    if receiver.as_deref() != Some("<invalid>") {
+                        allow_loss_fields.push(field.clone());
                     }
+                    allow_loss_policies.push(EvolutionFieldPolicy {
+                        method: mname.clone(),
+                        receiver,
+                        field,
+                        path,
+                    });
                 } else {
                     break;
                 }

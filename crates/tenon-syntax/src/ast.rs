@@ -345,8 +345,11 @@ pub struct EvolutionFieldPolicy {
     pub method: String,
     /// Optional receiver parameter identifier in `allow_loss(recv.field)` / `retain(recv.field)`.
     pub receiver: Option<String>,
-    /// Field name written in the clause.
+    /// Dotted field/tuple-index path written in the clause (e.g. `"note"`, `"line.note"`, `"pair.2"`).
     pub field: String,
+    /// Path segments after the optional receiver (e.g. `["line", "note"]` or `["pair", "2"]`).
+    #[serde(default)]
+    pub path: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
