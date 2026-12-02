@@ -9,6 +9,7 @@
 
 import "std/core/types.tn"
 import "std/core/ops.tn"
+import "std/core/iter.tn"
 import "std/text/text.tn"
 
 pub record Map[K Hash + Eq, V] {
@@ -576,6 +577,21 @@ impl[K Hash + Eq, V] Map[K, V] {
 
     pub pure fn values(self) List[V] {
         self.vals
+    }
+
+    /// Zero-allocation lazy iterator over map keys.
+    pub pure fn keys_iter(self) ListIter[K] {
+        list_iter(self.keys)
+    }
+
+    /// Zero-allocation lazy iterator over map values.
+    pub pure fn values_iter(self) ListIter[V] {
+        list_iter(self.vals)
+    }
+
+    /// Zero-allocation lazy iterator yielding `(key, value)` pairs.
+    pub pure fn iter(self) ZipIter[ListIter[K], ListIter[V]] {
+        zip_iter(list_iter(self.keys), list_iter(self.vals))
     }
 
     pub pure fn clear(inout self) {

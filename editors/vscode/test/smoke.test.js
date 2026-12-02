@@ -91,6 +91,15 @@ test('manifest, language configuration, and TextMate grammar are valid JSON', ()
   assert.equal(grammar.scopeName, 'source.tenon');
   assert.ok(grammar.repository.keywords);
   assert.ok(grammar.repository.types);
+  const kwRaw = JSON.stringify(grammar.repository.keywords);
+  assert.ok(!kwRaw.includes('implements'), 'dead keyword `implements` must not appear in TextMate grammar');
+  assert.ok(kwRaw.includes('mutate'), 'ADR-0006 core keyword `mutate` must appear in TextMate grammar');
+  const tyRaw = JSON.stringify(grammar.repository.types);
+  for (const ty of ['Float16', 'BFloat16', 'Future', 'Weak']) {
+    assert.ok(tyRaw.includes(ty), `expected type ${ty} in TextMate grammar`);
+  }
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'lldb_tenon.py')), 'expected editors/lldb_tenon.py');
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'gdb_tenon.py')), 'expected editors/gdb_tenon.py');
 });
 
 test('real `tenon lsp` process handles initialize, diagnostics, hover, definition, completion, symbols, formatting', async () => {

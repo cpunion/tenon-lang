@@ -161,9 +161,10 @@ pub struct ImplDecl {
 pub struct TypeAliasDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
-    pub is_distinct: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    #[serde(default)]
+    pub type_param_bounds: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub type_param_defaults: BTreeMap<String, TypeExpr>,
     #[serde(default)]
@@ -185,15 +186,12 @@ pub struct RecordDecl {
     pub type_param_defaults: BTreeMap<String, TypeExpr>,
     pub fields: Vec<FieldDecl>,
     pub where_clauses: Vec<Expr>,
-    pub invariants: Vec<NamedExpr>,
-    pub methods: Vec<FnDecl>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDecl {
     pub attrs: Vec<Attr>,
-    pub axis: Option<String>,
     pub name: String,
     pub ty: TypeExpr,
     pub predicate: Option<Expr>,
@@ -339,6 +337,19 @@ pub struct ParamDecl {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvolutionFieldPolicy {
+    /// Lens method the clause is attached to (`"up"`, `"down"`, `"reup"`).
+    pub method: String,
+    /// Optional receiver parameter identifier in `allow_loss(recv.field)` / `retain(recv.field)`.
+    pub receiver: Option<String>,
+    /// Dotted field/tuple-index path written in the clause (e.g. `"note"`, `"line.note"`, `"pair.2"`).
+    pub field: String,
+    /// Path segments after the optional receiver (e.g. `["line", "note"]` or `["pair", "2"]`).
+    #[serde(default)]
+    pub path: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvolutionDecl {
     pub attrs: Vec<Attr>,
@@ -351,6 +362,10 @@ pub struct EvolutionDecl {
     pub down: Option<FnDecl>,
     pub retain_fields: Vec<String>,
     pub allow_loss_fields: Vec<String>,
+    #[serde(default)]
+    pub retain_policies: Vec<EvolutionFieldPolicy>,
+    #[serde(default)]
+    pub allow_loss_policies: Vec<EvolutionFieldPolicy>,
     pub reup: Option<FnDecl>,
     pub span: Span,
 }
@@ -387,8 +402,6 @@ pub struct ProtocolDecl {
     pub kind: Option<String>,
     pub name: String,
     pub type_params: Vec<String>,
-    pub satisfies: Vec<Expr>,
-    pub faults: Vec<String>,
     pub state_vars: Vec<ProtocolVarDecl>,
     pub actions: Vec<ProtocolActionDecl>,
     pub fault_actions: Vec<ProtocolActionDecl>,
@@ -741,10 +754,10 @@ pub enum ExprKind {
         name: String,
         args: Vec<Expr>,
     },
-    TypeImplements {
-        ty: TypeExpr,
-        interface: String,
-    },
+    /// Hygienic quoted expression fragment: `quote expr { ... }` (ADR-0004).
+    QuoteExpr(Block),
+    /// Hygienic quoted declaration/item fragment: `quote items { ... }` (ADR-0004).
+    QuoteItems(Vec<Item>),
     If {
         cond: Box<Expr>,
         then_block: Block,
@@ -762,11 +775,6 @@ pub enum ExprKind {
         var: String,
         lo: Box<Expr>,
         hi: Box<Expr>,
-        body: Box<Expr>,
-    },
-    Forall {
-        binders: Vec<(String, TypeExpr)>,
-        guard: Option<Box<Expr>>,
         body: Box<Expr>,
     },
     UnitValue {

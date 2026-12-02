@@ -5,6 +5,7 @@
 //   3. Wire Protocol v3.0 Simple + Extended Query (`Parse`, `Bind`, `Describe`, `Execute`, `Sync`)
 //   4. Live TCP `PgClient` with parameterized SQL-injection-safe queries & `with_tx` transactions
 
+import "std/core/ops.tn"
 import "std/text/text.tn"
 import "std/text/builder.tn"
 
@@ -16,8 +17,9 @@ pub record PgFrame {
 }
 
 pub record PgClient {
-    fd    Int
-    rxbuf Bytes
+    fd         Int
+    rxbuf      Bytes
+    open_state AtomicInt
 }
 
 // =========================================================================
@@ -692,12 +694,14 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
         return Err("failed to connect to postgres at " ++ host_port)
     }
     let _ = net_set_nodelay(fd, true)
-    var cli = PgClient { fd = fd, rxbuf = bytes_new(0) }
+    var cli = PgClient { fd = fd, rxbuf = bytes_new(0), open_state = atomic_new(1) }
     let startup = pg_encode_startup(user, database)
     match pg_send_bytes(cli.fd, startup) {
         Ok(_) => {}
         Err(e) => {
-            let _ = net_close(cli.fd)
+            if atomic_swap(cli.open_state, 0, 3) != 0 {
+                let _ = net_close(cli.fd)
+            }
             return Err(e)
         }
     }
@@ -707,7 +711,9 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
         let frame = match pg_read_next_frame(cli) {
             Ok(f) => f
             Err(e) => {
-                let _ = net_close(cli.fd)
+                if atomic_swap(cli.open_state, 0, 3) != 0 {
+                    let _ = net_close(cli.fd)
+                }
                 return Err(e)
             }
         }
@@ -730,7 +736,9 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
                 let cf_final = match pg_scram_client_final(password, cf_bare, sf) {
                     Ok(m) => m
                     Err(e) => {
-                        let _ = net_close(cli.fd)
+                        if atomic_swap(cli.open_state, 0, 3) != 0 {
+                            let _ = net_close(cli.fd)
+                        }
                         return Err(e)
                     }
                 }
@@ -741,7 +749,9 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
         } else if frame.tag == 90 { // 'Z' ReadyForQuery
             return Ok(cli)
         } else if frame.tag == 69 { // 'E' ErrorResponse
-            let _ = net_close(cli.fd)
+            if atomic_swap(cli.open_state, 0, 3) != 0 {
+                let _ = net_close(cli.fd)
+            }
             return Err("postgres authentication error: " ++ bytes_to_text(frame.payload))
         }
     }
@@ -822,8 +832,50 @@ impl PgClient {
         Ok(true)
     }
 
+    pub fn invalid() PgClient {
+        PgClient { fd = -1, rxbuf = bytes_new(0), open_state = atomic_new(0) }
+    }
+
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn close(self) {
-        let _ = net_write(self.fd, pg_encode_terminate())
-        let _ = net_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_write(self.fd, pg_encode_terminate())
+            let _ = net_close(self.fd)
+        }
+    }
+}
+
+/// Performs the PostgreSQL v3.0 `SSLRequest` handshake on a raw TCP socket `fd`.
+/// Uses `pg_encode_ssl_request()` and returns `Ok(true)` if the server replied `'S'`
+/// (ready to wrap `fd` with `std/net/tls.tn` `TlsStream`), or `Ok(false)` on `'N'`.
+pub fn pg_negotiate_ssl(fd Int) Result[Bool, Text] {
+    let req = pg_encode_ssl_request()
+    let n = net_write(fd, req)
+    if n < 8 {
+        return Err("postgres SSLRequest write failed")
+    }
+    let resp = net_read(fd, 1)
+    if bytes_len(resp) < 1 {
+        return Err("postgres SSLRequest EOF")
+    }
+    let tag = bytes_get(resp, 0) as Int
+    if tag == 83 { // 'S'
+        Ok(true)
+    } else if tag == 78 { // 'N'
+        Ok(false)
+    } else {
+        Err("unexpected postgres SSLRequest response byte")
+    }
+}
+
+impl Drop for PgClient {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_write(self.fd, pg_encode_terminate())
+            let _ = net_close(self.fd)
+        }
     }
 }

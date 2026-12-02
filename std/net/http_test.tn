@@ -27,7 +27,7 @@ test fn os_reactor_kqueue_readiness_loopback() {
         Ok(x) => x
         Err(_) => {
             assert false
-            Reactor { fd = -1 }
+            Reactor.invalid()
         }
     }
     assert r.register(lfd, EVENT_READ, 42)

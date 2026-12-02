@@ -7,6 +7,7 @@
 
 import "std/core/types.tn"
 import "std/core/ops.tn"
+import "std/core/iter.tn"
 import "std/collections/map.tn"
 
 pub record Deque[T] {
@@ -270,6 +271,35 @@ impl[T] Deque[T] {
             self.buf = empty
             self.head = 0
             self.count = 0
+        }
+    }
+
+    /// Returns a zero-allocation lazy iterator over logical front-to-back elements.
+    pub pure fn iter(self) DequeIter[T] {
+        DequeIter { dq = self, offset = 0 }
+    }
+}
+
+/// Lazy zero-allocation iterator over `Deque[T]`.
+pub record DequeIter[T] {
+    dq     Deque[T]
+    offset NonNegative
+}
+
+impl[T] Iterator for DequeIter[T] {
+    type Item = T
+
+    pub pure fn next(inout self) Option[T] {
+        let v = self.dq.get(self.offset)
+        match v {
+            Some(item) => {
+                let next_off = clamp_non_neg(self.offset + 1)
+                mutate self {
+                    self.offset = next_off
+                }
+                Some(item)
+            }
+            None => None
         }
     }
 }

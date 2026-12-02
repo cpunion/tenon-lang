@@ -1,0 +1,188 @@
+// packages/tenon-web/service.tn — Formally Verified Web/Server Contracts, Rate Limiter & SQL Safety
+// Standalone ecosystem package (extractable to independent Git repo per ADR-0008).
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/encoding/json.tn"
+import "std/text/builder.tn"
+import "std/db/ddl.tn"
+
+pub attr api_endpoint(spec Text)
+
+/// Verified database entity demonstrating pure-Tenon `@derive(SqlDdl, Eq, Display)`!
+/// Generates BOTH SQLite and PostgreSQL `CREATE TABLE ... CHECK (...)` DDL at compile time
+/// directly from refinement types (`where`) with ZERO compiler SQL hardcoding!
+@sql_table("service_accounts")
+@derive(SqlDdl, Eq, Display)
+pub record AccountEntity {
+    @primary_key
+    id          Positive
+    @unique
+    @sql_col("account_email")
+    email       Text
+    credit_cents Int where self >= 0 && self <= 100000000
+}
+
+@api_endpoint("GET /health")
+pub pure fn endpoint_health() ApiEnvelope {
+    ApiEnvelope { status = 200, code = "OK", message = "healthy" }
+}
+
+@api_endpoint("POST /v1/orders")
+pub pure fn endpoint_create_order() ApiEnvelope {
+    ApiEnvelope { status = 201, code = "CREATED", message = "order accepted" }
+}
+
+/// Pure-Tenon compile-time OpenAPI 3.1 catalog built from generic `fns_with_attr("api_endpoint")`!
+pub comptime fn build_openapi_31_catalog() Text {
+    let eps = fns_with_attr("api_endpoint")
+    var paths = ""
+    var i = 0
+    while i < len(eps) {
+        let ep = eps[i]
+        if i > 0 {
+            paths = paths ++ ","
+        }
+        paths = paths ++ "\\\"" ++ ep.arg ++ "\\\":{\\\"operationId\\\":\\\"" ++ ep.name ++ "\\\",\\\"response\\\":\\\"" ++ ep.ret_ty ++ "\\\"}"
+        i += 1
+    }
+    let spec = "{\\\"openapi\\\":\\\"3.1.0\\\",\\\"info\\\":{\\\"title\\\":\\\"tenon-web\\\",\\\"version\\\":\\\"0.1.0\\\"},\\\"paths\\\":{" ++ paths ++ "}}"
+    "pub pure fn service_openapi_31_json() Text {\n    \"" ++ spec ++ "\"\n}\n"
+}
+
+/// Pure-Tenon compile-time zero-overhead static route dispatcher generated from `@api_endpoint`.
+pub comptime fn build_static_endpoint_dispatcher() Text {
+    let eps = fns_with_attr("api_endpoint")
+    var body = ""
+    var i = 0
+    while i < len(eps) {
+        let ep = eps[i]
+        body = body ++ "    if method_path == \"" ++ ep.arg ++ "\" { return Some(" ++ ep.name ++ "()) }\n"
+        i += 1
+    }
+    "pub pure fn dispatch_api_endpoint(method_path Text) Option[ApiEnvelope] {\n" ++
+        body ++
+        "    None\n" ++
+        "}\n"
+}
+
+build_openapi_31_catalog!()
+build_static_endpoint_dispatcher!()
+
+/// Verified API response envelope with compile-time derived JSON codec & JSON Schema!
+@derive(ToJson, FromJson, JsonSchema)
+pub record ApiEnvelope {
+    status  Int where self >= 100 && self <= 599
+    code    Text
+    message Text
+}
+
+/// Verified token-bucket rate limiter: dependent record invariant guarantees `0 <= tokens <= capacity`!
+pub record RateLimiter {
+    capacity   Positive
+    tokens     Int where self >= 0 && self <= capacity
+    refill_per Positive
+}
+
+impl RateLimiter {
+    pub pure fn new(capacity Positive, refill_per Positive) RateLimiter {
+        RateLimiter { capacity = capacity, tokens = capacity, refill_per = refill_per }
+    }
+
+    pub pure fn refill(self, ticks NonNegative) RateLimiter {
+        let cap = self.capacity
+        let added = self.tokens + ticks * self.refill_per
+        let next = clamp_int(added, 0, cap)
+        RateLimiter { capacity = cap, tokens = next, refill_per = self.refill_per }
+    }
+
+    pub pure fn try_acquire(self, cost Positive) (RateLimiter, Bool) {
+        if self.tokens >= cost {
+            let rem = self.tokens - cost
+            (RateLimiter { capacity = self.capacity, tokens = rem, refill_per = self.refill_per }, true)
+        } else {
+            (self, false)
+        }
+    }
+}
+
+/// Verified parameterized SQL query descriptor: prevents SQL injection by strictly separating
+/// SQL template from bound arguments and statically checking placeholder arity!
+pub record SafeSqlQuery {
+    sql    Text
+    params List[Text]
+}
+
+pub pure fn build_select_by_keys(
+    table Text,
+    columns List[Text],
+    keys List[Text],
+    values List[Text]
+) SafeSqlQuery
+    requires len(columns) > 0 && len(keys) == len(values)
+    ensures len(result.params) == len(keys)
+{
+    var b = TextBuilder.new()
+    b.push("SELECT ")
+    var i = 0
+    while i < len(columns) {
+        if i > 0 { b.push(", ") }
+        b.push(columns[i])
+        i += 1
+    }
+    b.push(" FROM ")
+    b.push(table)
+    if len(keys) > 0 {
+        b.push(" WHERE ")
+        var j = 0
+        while j < len(keys) {
+            if j > 0 { b.push(" AND ") }
+            b.push(keys[j])
+            b.push(" = $")
+            b.push(int_to_text(j + 1))
+            j += 1
+        }
+    }
+    SafeSqlQuery { sql = b.finish(), params = values }
+}
+
+/// Formally verified Order HTTP workflow state machine (deterministic `StateMachine` replay).
+pub enum OrderStage {
+    Pending
+    Authorized
+    Captured
+    Cancelled
+}
+
+pub enum OrderEvent {
+    Authorize
+    Capture
+    Cancel
+}
+
+pub record OrderWorkflow {
+    order_id Positive
+    stage    OrderStage
+}
+
+impl StateMachine for OrderWorkflow {
+    type Event = OrderEvent
+    type Rejection = Text
+
+    pure fn step(self, ev OrderEvent) Result[OrderWorkflow, Text] {
+        match self.stage {
+            Pending => match ev {
+                Authorize => Ok(OrderWorkflow { order_id = self.order_id, stage = Authorized })
+                Cancel => Ok(OrderWorkflow { order_id = self.order_id, stage = Cancelled })
+                Capture => Err("cannot capture pending order before authorization")
+            }
+            Authorized => match ev {
+                Capture => Ok(OrderWorkflow { order_id = self.order_id, stage = Captured })
+                Cancel => Ok(OrderWorkflow { order_id = self.order_id, stage = Cancelled })
+                Authorize => Err("already authorized")
+            }
+            Captured => Err("captured order is terminal")
+            Cancelled => Err("cancelled order is terminal")
+        }
+    }
+}

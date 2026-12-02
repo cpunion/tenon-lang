@@ -115,9 +115,9 @@ pub fn program_signature_hash(prog: &Program) -> String {
             Item::TypeAlias(tenon_syntax::TypeAliasDecl {
                 attrs,
                 is_pub,
-                is_distinct,
                 name,
                 type_params,
+                type_param_bounds,
                 type_param_defaults,
                 variadic_param,
                 base,
@@ -125,12 +125,12 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 span: _,
             }) => {
                 sig_buf.push_str(&format!(
-                    "ta:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
+                    "ta:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
                     is_pub,
-                    is_distinct,
                     name,
                     attrs,
                     type_params,
+                    type_param_bounds,
                     type_param_defaults,
                     variadic_param,
                     base,
@@ -146,12 +146,10 @@ pub fn program_signature_hash(prog: &Program) -> String {
                 type_param_defaults,
                 fields,
                 where_clauses,
-                invariants,
-                methods,
                 span: _,
             }) => {
                 sig_buf.push_str(&format!(
-                    "rec:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
+                    "rec:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}\n",
                     is_pub,
                     name,
                     attrs,
@@ -159,13 +157,8 @@ pub fn program_signature_hash(prog: &Program) -> String {
                     type_param_bounds,
                     type_param_defaults,
                     fields,
-                    where_clauses,
-                    invariants
+                    where_clauses
                 ));
-                for m in methods {
-                    sig_buf.push_str("  rec_m:");
-                    hash_fn_signature(m, &mut sig_buf);
-                }
             }
             Item::Enum(tenon_syntax::EnumDecl {
                 attrs,
@@ -322,11 +315,6 @@ pub fn program_fn_body_hashes(prog: &Program) -> BTreeMap<String, String> {
                     format!("{}::{}", imp.target_ty.display_name(), m.name),
                     sha256_hex(s.as_bytes()),
                 );
-            }
-        } else if let Item::Record(r) = item {
-            for m in &r.methods {
-                let s = format!("{:?}", m.body);
-                out.insert(format!("{}::{}", r.name, m.name), sha256_hex(s.as_bytes()));
             }
         }
     }
@@ -485,17 +473,31 @@ impl IncrementalDb {
 /// Cache format/semantics version for `.tenon-cache/verify_<ver>.json`.
 /// Bump whenever verifier semantics change (e.g. IEEE-754 float SMT / L0 / Fail-Closed rules)
 /// so previously cached PASS reports from older verifier versions are never reused.
-pub const VERIFY_CACHE_VERSION: &str = "v14";
+pub const VERIFY_CACHE_VERSION: &str = "v15";
+const MAX_VERIFY_DISK_ENTRIES: usize = 32;
 
-/// Persistent disk verification cache (`.tenon-cache/verify_v4.json`) keyed by full structural
+fn prune_stale_verify_cache_files(cache_dir: &std::path::Path, keep_name: &str) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else { return };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("verify_v") && s.ends_with(".json") && s != keep_name {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
+}
+
+/// Persistent disk verification cache (`.tenon-cache/verify_<ver>.json`) keyed by full structural
 /// SHA-256 hash (`program_full_hash` covering all items, fields, variadic flags, views, metadata).
+/// Automatically prunes stale older-version cache files to keep `.tenon-cache/` bounded.
 /// Returns `(CheckReport, cache_hit)`.
 pub fn check_program_cached_on_disk(
     prog: &Program,
     cache_dir: &std::path::Path,
 ) -> (CheckReport, bool) {
     let key = format!("{}_{}", VERIFY_CACHE_VERSION, program_full_hash(prog));
-    let cache_file = cache_dir.join(format!("verify_{}.json", VERIFY_CACHE_VERSION));
+    let cache_filename = format!("verify_{}.json", VERIFY_CACHE_VERSION);
+    let cache_file = cache_dir.join(&cache_filename);
     let mut map: BTreeMap<String, CheckReport> = std::fs::read_to_string(&cache_file)
         .ok()
         .and_then(|txt| serde_json::from_str(&txt).ok())
@@ -507,8 +509,12 @@ pub fn check_program_cached_on_disk(
 
     let report = check_program(prog);
     if report.ok {
-        if map.len() >= 64 {
-            map.clear();
+        while map.len() >= MAX_VERIFY_DISK_ENTRIES {
+            if let Some(first_k) = map.keys().next().cloned() {
+                map.remove(&first_k);
+            } else {
+                break;
+            }
         }
         map.insert(key, report.clone());
         let _ = std::fs::create_dir_all(cache_dir);
@@ -520,6 +526,7 @@ pub fn check_program_cached_on_disk(
             ));
             if std::fs::write(&tmp, json).is_ok() {
                 let _ = std::fs::rename(&tmp, &cache_file);
+                prune_stale_verify_cache_files(cache_dir, &cache_filename);
             }
         }
     }
@@ -657,5 +664,27 @@ pub fn check_inc(x Float) Float
             "unbounded float inc(x) > x must fail with V1004, got: {:?}",
             report.diagnostics
         );
+    }
+
+    #[test]
+    fn stale_verify_cache_versions_are_pruned_on_persist() {
+        let prog = parse("pub pure fn ok(x Int) Int ensures result == x { x }").unwrap();
+        let cache_dir = std::env::temp_dir().join(format!(
+            "tenon_verify_prune_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let old1 = cache_dir.join("verify_v1.json");
+        let old14 = cache_dir.join("verify_v14.json");
+        std::fs::write(&old1, "{}").unwrap();
+        std::fs::write(&old14, "{}").unwrap();
+
+        let (rep, hit) = check_program_cached_on_disk(&prog, &cache_dir);
+        assert!(rep.ok && !hit);
+        assert!(!old1.exists(), "stale verify_v1.json must be pruned");
+        assert!(!old14.exists(), "stale verify_v14.json must be pruned");
+        assert!(cache_dir.join(format!("verify_{}.json", VERIFY_CACHE_VERSION)).exists());
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

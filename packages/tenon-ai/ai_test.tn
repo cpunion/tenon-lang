@@ -1,0 +1,174 @@
+// packages/tenon-ai/ai_test.tn — Verification & Zero-Leak Tests for `tenon_ai`
+
+import "std/math/math.tn"
+import "std/gpu/tensor.tn"
+
+test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
+    assert AI_TILE_K == 4
+
+    // 1. Dot product
+    let d = ai_dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    assert abs_float(d - 32.0) < 0.000001
+
+    // 2. Matmul [2x3] * [3x2] => [2x2]
+    let c = verified_matmul(
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+        2, 3, 2
+    )
+    assert len(c) == 4
+    assert abs_float(c[0] - 58.0) < 0.000001
+    assert abs_float(c[1] - 64.0) < 0.000001
+    assert abs_float(c[2] - 139.0) < 0.000001
+    assert abs_float(c[3] - 154.0) < 0.000001
+
+    // 3. RMSNorm preserves unit RMS scale
+    let rn = ai_rmsnorm([3.0, 4.0], [1.0, 1.0], 0.000001)
+    let rms_out = sqrt_float((rn[0] * rn[0] + rn[1] * rn[1]) / 2.0)
+    assert abs_float(rms_out - 1.0) < 0.001
+
+    // 4. Softmax probabilities sum to 1.0 and preserve ordering
+    let probs = ai_softmax([1.0, 2.0, 3.0])
+    assert abs_float(probs[0] + probs[1] + probs[2] - 1.0) < 0.000001
+    assert probs[2] > probs[1] && probs[1] > probs[0]
+
+    // 5. LayerNorm zero mean & unit variance
+    let ln = verified_layernorm([1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0], 0.000001)
+    let mean_ln = (ln[0] + ln[1] + ln[2] + ln[3]) / 4.0
+    assert abs_float(mean_ln) < 0.0001
+
+    // 6. GELU at 0 is 0 and positive for x > 0
+    let g = ai_gelu([0.0, 2.0])
+    assert abs_float(g[0]) < 0.000001 && g[1] > 1.9
+
+    // 7. AdamW descends quadratic objective f(w) = (w - 3)^2
+    let st0 = AdamWState { param = [0.0], m = [0.0], v = [0.0], step = 1 }
+    let st1 = verified_adamw_step(st0, [-6.0], 0.1, 0.9, 0.999, 0.01, 0.00000001)
+    assert st1.param[0] > 0.05 && st1.step == 2
+
+    // 8. Verified Quantized INT8 dot & matmul
+    let qd = ai_q8_dot([10, -20, 30], [2, 3, 4], 0.1, 0.5)
+    assert abs_float(qd - 4.0) < 0.000001
+    let qm = ai_q8_matmul([1, 2, 3, 4], [5, 6, 7, 8], 2, 2, 2, 0.5, 0.5)
+    assert len(qm) == 4 && abs_float(qm[0] - 4.75) < 0.000001 && abs_float(qm[3] - 12.5) < 0.000001
+
+    // 9. std/gpu/tensor.tn CPU host references (softmax, layernorm, silu, gelu, transpose, scan)
+    let t1 = tensor2d_from_data(1, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32])
+    let sm = tg_softmax(t1)
+    assert abs_float((sm.data[0] as Float) + (sm.data[1] as Float) + (sm.data[2] as Float) - 1.0) < 0.001
+    let si = tg_silu(t1)
+    assert (si.data[0] as Float) > 0.72 && (si.data[0] as Float) < 0.74
+    let ge = tg_gelu(t1)
+    assert (ge.data[1] as Float) > 1.9
+    let m23 = tensor2d_from_data(2, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32, 5.0 as Float32, 6.0 as Float32])
+    let tr = tg_transpose(m23)
+    assert tr.rows == 3 && tr.cols == 2 && abs_float((tr.data[1] as Float) - 4.0) < 0.0001
+    let sc_a = tensor2d_from_data(1, 3, [0.5 as Float32, 0.5 as Float32, 0.5 as Float32])
+    let sc_b = tensor2d_from_data(1, 3, [2.0 as Float32, 2.0 as Float32, 2.0 as Float32])
+    let sc = tg_scan(sc_a, sc_b)
+    assert abs_float((sc.data[0] as Float) - 2.0) < 0.001 && abs_float((sc.data[1] as Float) - 3.0) < 0.001 && abs_float((sc.data[2] as Float) - 3.5) < 0.001
+
+    // 10. All 8 newly implemented std/gpu/tensor.tn CPU host references:
+    //     tg_qmatmul (dense float/int), tg_rope, tg_gqa_attention, tg_paged_attention,
+    //     tg_conv2d, tg_conv2d_3x3, tg_ragged_matmul, tg_block_sparse_matmul!
+    let qa = tensor2d_of(1, 2, [2.0 as Float32, 3.0 as Float32])
+    let qb = tensor2d_of(2, 1, [4 as Int8, 5 as Int8])
+    let qc = tg_qmatmul(qa, qb)
+    assert qc.rows == 1 && qc.cols == 1 && abs_float((qc.data[0] as Float) - 23.0) < 0.001
+
+    let rx = tensor2d_from_data(2, 4, [
+        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
+        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32
+    ])
+    let r_out = tg_rope(rx)
+    // Row 0 has theta=0 -> exact identity; row 1 rotates (1, 0) -> (cos(1), sin(1))
+    assert abs_float((r_out.data[0] as Float) - 1.0) < 0.0001
+    assert abs_float((r_out.data[4] as Float) - 0.540302) < 0.001
+    assert abs_float((r_out.data[5] as Float) - 0.841471) < 0.001
+
+    let q_att = tensor2d_from_data(2, 4, [
+        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
+        0.0 as Float32, 1.0 as Float32, 1.0 as Float32, 0.0 as Float32
+    ])
+    let k_att = tensor2d_from_data(2, 2, [
+        1.0 as Float32, 0.0 as Float32,
+        0.0 as Float32, 1.0 as Float32
+    ])
+    let v_att = tensor2d_from_data(2, 2, [
+        10.0 as Float32, 20.0 as Float32,
+        30.0 as Float32, 40.0 as Float32
+    ])
+    let gqa_out = tg_gqa_attention(q_att, k_att, v_att)
+    let paged_out = tg_paged_attention(q_att, k_att, v_att)
+    assert gqa_out.rows == 2 && gqa_out.cols == 4
+    // Row 0 causal attention only sees t=0 -> exact v[0] = (10, 20)
+    assert abs_float((gqa_out.data[0] as Float) - 10.0) < 0.001
+    assert abs_float((gqa_out.data[1] as Float) - 20.0) < 0.001
+    assert abs_float((gqa_out.data[4] as Float) - (paged_out.data[4] as Float)) < 0.0001
+
+    let conv_a = tensor2d_from_data(2, 2, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
+    let conv_w = tensor2d_from_data(2, 1, [2.0 as Float32, 1.0 as Float32])
+    let conv_out = tg_conv2d(conv_a, conv_w)
+    let rag_out = tg_ragged_matmul(conv_a, conv_w, 80)
+    let bsp_out = tg_block_sparse_matmul(conv_a, conv_w, 50, 2)
+    assert abs_float((conv_out.data[0] as Float) - 4.0) < 0.001
+    assert abs_float((rag_out.data[1] as Float) - 10.0) < 0.001
+    assert abs_float((bsp_out.data[1] as Float) - 10.0) < 0.001
+
+    // 3x3 Conv2d on 2x2 image (C_in=1, C_out=1) with center-impulse kernel (slot 4 = 2.0)
+    let img2x2 = tensor2d_from_data(4, 1, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
+    let k3x3 = tensor2d_from_data(9, 1, [
+        0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
+        0.0 as Float32, 2.0 as Float32, 0.0 as Float32,
+        0.0 as Float32, 0.0 as Float32, 0.0 as Float32
+    ])
+    let c3 = tg_conv2d_3x3(img2x2, k3x3, 2, 2)
+    assert c3.rows == 4 && c3.cols == 1 && abs_float((c3.data[3] as Float) - 8.0) < 0.001
+
+    // 11. Verified Multi-Backend DeviceTensor, Analytical Autograd (finite-diff check) & Training Convergence!
+    let dt0 = device_tensor_zeros(2, 3, Cpu)
+    let dt = device_tensor_to_backend(dt0, Metal)
+    assert backend_name(dt.backend) == "metal" && len(dt.data) == 6
+
+    // Finite-difference check on Softmax+CrossEntropy gradient
+    let eps = 0.0001
+    let logits0 = [0.5, -0.2, 1.1]
+    let lg0 = softmax_cross_entropy_loss_and_grad(logits0, 2)
+    let lg_p = softmax_cross_entropy_loss_and_grad([0.5 + eps, -0.2, 1.1], 2)
+    let lg_m = softmax_cross_entropy_loss_and_grad([0.5 - eps, -0.2, 1.1], 2)
+    let fd_g0 = (lg_p.loss - lg_m.loss) / (2.0 * eps)
+    assert abs_float(lg0.grad[0] - fd_g0) < 0.001
+
+    // Finite-difference check on GELU backward
+    let gx = [0.75]
+    let g_bwd = gelu_backward(gx, [1.0])
+    let gp = ai_gelu([0.75 + eps])
+    let gm = ai_gelu([0.75 - eps])
+    let fd_gelu = (gp[0] - gm[0]) / (2.0 * eps)
+    assert abs_float(g_bwd[0] - fd_gelu) < 0.001
+
+    // Multi-step verified Linear classifier AdamW training -> loss monotonically decreases!
+    let w0 = AdamWState { param = [0.1, -0.1, 0.2, -0.2], m = [0.0, 0.0, 0.0, 0.0], v = [0.0, 0.0, 0.0, 0.0], step = 1 }
+    let b0 = AdamWState { param = [0.0, 0.0], m = [0.0, 0.0], v = [0.0, 0.0], step = 1 }
+    let r0 = linear_classifier_train_step(w0, b0, 2, 2, [1.0, -1.0], 1, 0.2)
+    let w1 = r0.w_state
+    let b1 = r0.b_state
+    if len(w1.param) == 4 && len(w1.m) == 4 && len(w1.v) == 4 && len(b1.param) == 2 && len(b1.m) == 2 && len(b1.v) == 2 {
+        let r1 = linear_classifier_train_step(w1, b1, 2, 2, [1.0, -1.0], 1, 0.2)
+        assert r1.loss < r0.loss
+        let w2 = r1.w_state
+        let b2 = r1.b_state
+        if len(w2.param) == 4 && len(w2.m) == 4 && len(w2.v) == 4 && len(b2.param) == 2 && len(b2.m) == 2 && len(b2.v) == 2 {
+            let r2 = linear_classifier_train_step(w2, b2, 2, 2, [1.0, -1.0], 1, 0.2)
+            assert r2.loss < r1.loss
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Byte tokenizer
+    let toks = byte_tokenize("Hi", true, true)
+    assert len(toks) == 4 && toks[0] == TOK_BOS && toks[1] == 72 && toks[2] == 105 && toks[3] == TOK_EOS
+}

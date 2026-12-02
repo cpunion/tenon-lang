@@ -1,26 +1,33 @@
 # ADR-0004　宏的名字绑定、泛型精化与状态转换覆盖
 
-2026-11-30 · 分项设计已确认，整轮语言设计仍在讨论。编译器和标准库开发待整体定稿后开始。
+2026-12-01 · **已实现并定稿**（原设计评审于 2026-11-30）。以下核心能力均已在前端解析、静态检查、Cranelift JIT 与 LLVM AOT `-O2` 上端到端验收：
+- 卫生 `quote expr { ... }` / `quote items { ... }` / `unquote(x)` 及片段类别不匹配拒绝；
+- 泛型精化别名接口约束保留与实例化检查（`type NonNegativeOf[T Zero + PartialOrd] = T where self >= 0`，`E0505`）；
+- Maranget 模式矩阵元组/嵌套/守卫 `match` 穷尽性检查（`E0301`）与 `@strict_match`（`E0302` 禁用兜底通配）；
+- 接口关联类型替换与泛型单态化（`Self.Event`、`M.Event`、`E0501`）以及 `std/core/ops.tn` 中的 `Zero`、`PartialOrd`、`StateMachine`、`replay`。
 
-本记录延续 ADR-0002 的 `interface` 与显式 `impl`。下文标为「目标」的代码用于评审未来的编程体验。标为「可运行」的例子以 `17807b9` 为基线。[接口设计](0002-interfaces-comptime-and-stdlib.md) · [基线源码](https://github.com/cpunion/tenon-lang/tree/17807b950006805f5f18d63e86d00365014e41e0)
+本记录延续 ADR-0002 的 `interface` 与显式 `impl`。[接口设计](0002-interfaces-comptime-and-stdlib.md)
 
 ## 1. quote 保留名字的词法绑定
 
-现有表达式宏会按参数名替换语法树节点。下面的程序在基线 JIT 和 LLVM AOT 上均返回 `2`。只把宏内部的 `tmp` 改名为 `temporary`，结果就变为 `41`。[宏展开实现](https://github.com/cpunion/tenon-lang/blob/17807b950006805f5f18d63e86d00365014e41e0/crates/tenon-syntax/src/comptime.rs#L946)
+在早期基线上，表达式宏按参数名直接替换语法树节点，导致宏内局部变量 `tmp` 意外捕获调用处变量 `tmp`（返回 `2` 而非 `41`）。现已为声明式宏实现展开期词法卫生（per-expansion alpha-renaming）与显式片段语法：
 
 ```tenon
 pub macro add_one(x) { { let tmp = 1; x + tmp } }
-pub fn main() Int { let tmp = 40; add_one!(tmp) }
+pub macro add_one_quoted(x) {
+    quote expr {
+        let tmp = 1
+        unquote(x) + tmp
+    }
+}
+pub macro gen_answer() {
+    quote items {
+        pub pure fn generated_answer() Int { let tmp = 6; tmp * 7 }
+    }
+}
 ```
 
-**已确认的绑定规则。** 每次展开都为模板引入的局部变量分配新的绑定身份。模板中对宏定义处辅助函数的引用仍指向该定义。插入的参数保留调用处的词法绑定。因此，下列模板用于上面的调用时必须得到 `41`，宏作者和调用者都能自由选择局部变量名。
-
-```tenon
-// 目标语义示意，quote / unquote 的拼写待定
-quote expr { let tmp = 1; unquote(x) + tmp }
-```
-
-名字卫生和求值次数分别验收。宏需要复用一次有副作用的计算时，可以把插入的表达式绑定到一个局部变量，再多次读取该变量。验收还包括跨模块同名辅助函数、嵌套引用与插入、片段类别不匹配，以及生成代码出错时定位到调用处和模板出处。表达式和声明是首批需要覆盖的用例。列表插入、其他片段类型和显式捕获的接口仍待讨论。
+**已实现的绑定与片段规则。** 每次展开都为模板引入的局部变量、模式绑定和循环变量分配唯一展开标识，再执行 `unquote(x)` 与形参替换；因此模板局部变量绝不捕获调用方绑定，嵌套展开（如 `add_one_quoted!(add_one_quoted!(tmp))`）互不冲突。`quote expr` 用于表达式位置，`quote items`（及别名 `quote decl`）用于顶层声明位置；混用片段类别会在编译期报错 `fragment kind mismatch`。需要单次求值有副作用的入参时，在 `quote expr` 中先 `let val = unquote(x)` 再复用 `val`。
 
 ## 2. 泛型精化复用接口约束
 
@@ -79,7 +86,7 @@ pub fn open_then_close(door Door) Result[Door, DoorError] {
 
 **已确认的覆盖要求。** 普通 `match` 检查器需要对元组和嵌套模式给出缺失组合。在上例中加入事件 `Timeout` 后，应指出 `(Closed, Timeout)` 和 `(Open, Timeout)`。开发者可分别补上 `Ok(Closed)`，表达“忽略已关闭门的超时”和“超时自动关门”。基线上，在四格中漏掉一格仍可通过元组检查；改写成两层枚举匹配就会报 E0301。[当前穷尽性检查](https://github.com/cpunion/tenon-lang/blob/17807b950006805f5f18d63e86d00365014e41e0/crates/tenon-verify/src/checker.rs#L9572)
 
-普通 `match` 可使用通配分支。严格转换表要求作者明确选择兜底策略，否则新增事件时应提示所有缺失组合。对于带数据的 `Pay(amount)`，仅覆盖 `amount > 0` 仍需处理其余值；只有当输入类型或前置条件足以证明其余值不可达，检查器才能认定覆盖完整。启用严格策略的具体写法待定。
+普通 `match` 可使用通配分支。严格转换表通过函数级属性 `@strict_match` 启用：在 `@strict_match` 函数内禁止顶层兜底通配 `_`（违规报 `E0302`），新增事件时会提示所有缺失组合。对于带数据的 `Pay(amount)`，仅覆盖 `amount > 0` 仍需处理其余值（未覆盖报 `E0301` 并指出 `Pay(_)`）。
 
 ### 通用工具通过关联类型描述一台机器
 

@@ -1,7 +1,8 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const TAG_ERR: i64 = 0;
 pub const TAG_OK: i64 = 1;
@@ -21,6 +22,8 @@ pub const TAG_MUTEX: i64 = 14;
 pub const TAG_CHANNEL: i64 = 15;
 pub const TAG_SIMD: i64 = 16;
 pub const TAG_ARRAY: i64 = 17;
+pub const TAG_CELL: i64 = 24;
+pub const TAG_WEAK: i64 = 25;
 pub const TAG_ENUM_BASE: i64 = 100;
 pub const TAG_RECORD_BASE: i64 = 10_000;
 /// Sentinel `rc_mask` meaning EVERY element in `0..len` is an RC pointer (used for `List[T]` of RC `T`).
@@ -36,11 +39,13 @@ static LAST_ASSERT_FAILED: AtomicI64 = AtomicI64::new(0);
 static LAST_PRINTED: AtomicI64 = AtomicI64::new(0);
 static ABORT_ON_HOST_ERROR: AtomicBool = AtomicBool::new(false);
 
-/// Invocation-scoped host runtime error state shared across the root JIT thread
-/// and every `thread_spawn` / `task_spawn` worker spawned from it.
+/// Invocation-scoped host runtime error and Drop destructor state shared across
+/// the root JIT thread and every `thread_spawn` / `task_spawn` worker spawned from it.
 pub struct JitExecState {
     has_error: AtomicBool,
     message: Mutex<Option<String>>,
+    has_drops: AtomicBool,
+    drops: Mutex<BTreeMap<i64, (i64, bool)>>,
 }
 
 impl JitExecState {
@@ -48,6 +53,8 @@ impl JitExecState {
         Arc::new(Self {
             has_error: AtomicBool::new(false),
             message: Mutex::new(None),
+            has_drops: AtomicBool::new(false),
+            drops: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -67,13 +74,304 @@ impl JitExecState {
     pub fn take_error(&self) -> Option<String> {
         self.message.lock().ok().and_then(|g| g.clone())
     }
+
+    pub fn register_drop(&self, tag: i64, fn_ptr: i64, is_inout: bool) {
+        if fn_ptr == 0 {
+            return;
+        }
+        if let Ok(mut g) = self.drops.lock() {
+            g.insert(tag, (fn_ptr, is_inout));
+            self.has_drops.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn lookup_drop(&self, tag: i64) -> Option<(i64, bool)> {
+        if !self.has_drops.load(Ordering::Acquire) {
+            return None;
+        }
+        self.drops.lock().ok().and_then(|g| g.get(&tag).copied())
+    }
+}
+
+static GLOBAL_HAS_DROPS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_DROPS: OnceLock<Mutex<BTreeMap<i64, (i64, bool)>>> = OnceLock::new();
+
+fn lookup_active_drop(tag: i64) -> Option<(i64, bool)> {
+    let from_exec = ACTIVE_JIT_EXEC.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|st| st.lookup_drop(tag))
+    });
+    if from_exec.is_some() {
+        return from_exec;
+    }
+    if GLOBAL_HAS_DROPS.load(Ordering::Acquire) {
+        if let Some(m) = GLOBAL_DROPS.get() {
+            if let Ok(g) = m.lock() {
+                return g.get(&tag).copied();
+            }
+        }
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_rc_register_drop(tag: i64, fn_ptr: i64, is_inout: i64) {
+    if fn_ptr == 0 {
+        return;
+    }
+    let inout = is_inout != 0;
+    let handled = ACTIVE_JIT_EXEC.with(|slot| {
+        if let Some(st) = slot.borrow().as_ref() {
+            st.register_drop(tag, fn_ptr, inout);
+            true
+        } else {
+            false
+        }
+    });
+    if !handled {
+        let m = GLOBAL_DROPS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(mut g) = m.lock() {
+            g.insert(tag, (fn_ptr, inout));
+            GLOBAL_HAS_DROPS.store(true, Ordering::Release);
+        }
+    }
+}
+
+struct DroppingStack {
+    ptrs: [i64; 64],
+    depth: usize,
+}
+
+impl DroppingStack {
+    const fn new() -> Self {
+        Self {
+            ptrs: [0; 64],
+            depth: 0,
+        }
+    }
+}
+
+struct WeakControlBlock {
+    target: i64,
+    alive: bool,
+    weak_count: usize,
+}
+
+static ACTIVE_WEAK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WEAK_REGISTRY: OnceLock<Mutex<HashMap<i64, usize>>> = OnceLock::new();
+
+fn weak_registry() -> &'static Mutex<HashMap<i64, usize>> {
+    WEAK_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn weak_invalidate_target(ptr: i64) {
+    if ACTIVE_WEAK_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if let Ok(mut map) = weak_registry().lock() {
+        if let Some(cb_addr) = map.remove(&ptr) {
+            ACTIVE_WEAK_COUNT.fetch_sub(1, Ordering::Release);
+            let cb_ptr = cb_addr as *mut WeakControlBlock;
+            unsafe {
+                (*cb_ptr).alive = false;
+                (*cb_ptr).target = 0;
+                if (*cb_ptr).weak_count == 0 {
+                    drop(Box::from_raw(cb_ptr));
+                }
+            }
+        }
+    }
+}
+
+fn weak_release_cb(cb_addr: i64) {
+    if cb_addr == 0 {
+        return;
+    }
+    if let Ok(mut map) = weak_registry().lock() {
+        let cb_ptr = cb_addr as usize as *mut WeakControlBlock;
+        unsafe {
+            if (*cb_ptr).weak_count > 0 {
+                (*cb_ptr).weak_count -= 1;
+            }
+            if (*cb_ptr).weak_count == 0 {
+                if (*cb_ptr).alive && (*cb_ptr).target != 0 {
+                    if map.remove(&(*cb_ptr).target).is_some() {
+                        ACTIVE_WEAK_COUNT.fetch_sub(1, Ordering::Release);
+                    }
+                }
+                drop(Box::from_raw(cb_ptr));
+            }
+        }
+    }
+}
+
+fn weak_retain_cb(cb_addr: i64) {
+    if cb_addr == 0 {
+        return;
+    }
+    if let Ok(_map) = weak_registry().lock() {
+        let cb_ptr = cb_addr as usize as *mut WeakControlBlock;
+        unsafe {
+            (*cb_ptr).weak_count += 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_weak_new(target: i64) -> i64 {
+    let w = tenon_rc_alloc(TAG_WEAK, 1) as *mut ObjHeader;
+    if target == 0 {
+        return w as i64;
+    }
+    let cb_addr = if let Ok(mut map) = weak_registry().lock() {
+        if let Some(&existing) = map.get(&target) {
+            let cb_ptr = existing as *mut WeakControlBlock;
+            unsafe {
+                (*cb_ptr).weak_count += 1;
+            }
+            existing
+        } else {
+            let cb_ptr = Box::into_raw(Box::new(WeakControlBlock {
+                target,
+                alive: true,
+                weak_count: 1,
+            }));
+            let addr = cb_ptr as usize;
+            map.insert(target, addr);
+            ACTIVE_WEAK_COUNT.fetch_add(1, Ordering::Release);
+            addr
+        }
+    } else {
+        0
+    };
+    unsafe {
+        *fields_ptr(w) = cb_addr as i64;
+    }
+    w as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_weak_upgrade(weak_obj: i64) -> i64 {
+    if weak_obj == 0 {
+        return tenon_rc_alloc(TAG_NONE, 0);
+    }
+    let cb_addr = unsafe { *fields_ptr(weak_obj as *mut ObjHeader) };
+    if cb_addr == 0 {
+        return tenon_rc_alloc(TAG_NONE, 0);
+    }
+    let target = if let Ok(_map) = weak_registry().lock() {
+        let cb_ptr = cb_addr as usize as *const WeakControlBlock;
+        unsafe {
+            if (*cb_ptr).alive && (*cb_ptr).target != 0 {
+                let t = (*cb_ptr).target;
+                tenon_rc_inc(t);
+                Some(t)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(t) = target {
+        let opt = tenon_rc_alloc(TAG_SOME, 1) as *mut ObjHeader;
+        tenon_rc_set_rc_mask(opt as i64, 1);
+        unsafe {
+            *fields_ptr(opt) = t;
+        }
+        opt as i64
+    } else {
+        tenon_rc_alloc(TAG_NONE, 0)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_weak_is_alive(weak_obj: i64) -> i64 {
+    if weak_obj == 0 {
+        return 0;
+    }
+    let cb_addr = unsafe { *fields_ptr(weak_obj as *mut ObjHeader) };
+    if cb_addr == 0 {
+        return 0;
+    }
+    if let Ok(_map) = weak_registry().lock() {
+        let cb_ptr = cb_addr as usize as *const WeakControlBlock;
+        unsafe {
+            if (*cb_ptr).alive && (*cb_ptr).target != 0 {
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 pub type JitExecToken = Arc<JitExecState>;
 
+#[derive(Clone, Copy)]
+struct TraceFrame {
+    fn_name: *const std::ffi::c_char,
+    file: *const std::ffi::c_char,
+    line: i64,
+}
+
+struct TraceStack {
+    frames: [TraceFrame; 256],
+    depth: usize,
+}
+
+impl TraceStack {
+    const fn new() -> Self {
+        Self {
+            frames: [TraceFrame {
+                fn_name: std::ptr::null(),
+                file: std::ptr::null(),
+                line: 0,
+            }; 256],
+            depth: 0,
+        }
+    }
+}
+
 thread_local! {
     static LAST_RUNTIME_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_BACKTRACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_JIT_EXEC: RefCell<Option<JitExecToken>> = const { RefCell::new(None) };
+    static TRACE_STACK: RefCell<TraceStack> = const { RefCell::new(TraceStack::new()) };
+    static DROPPING_STACK: RefCell<DroppingStack> = const { RefCell::new(DroppingStack::new()) };
+}
+
+fn is_currently_dropping(ptr: i64) -> bool {
+    DROPPING_STACK.with(|st| {
+        let s = st.borrow();
+        let n = s.depth.min(64);
+        for i in 0..n {
+            if s.ptrs[i] == ptr {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn push_dropping(ptr: i64) {
+    DROPPING_STACK.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.depth < 64 {
+            let idx = s.depth;
+            s.ptrs[idx] = ptr;
+        }
+        s.depth += 1;
+    });
+}
+
+fn pop_dropping() {
+    DROPPING_STACK.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.depth > 0 {
+            s.depth -= 1;
+        }
+    });
 }
 
 pub struct ActiveJitExecGuard {
@@ -86,6 +384,135 @@ impl Drop for ActiveJitExecGuard {
         ACTIVE_JIT_EXEC.with(|slot| {
             *slot.borrow_mut() = prev;
         });
+        reset_trace_stack();
+    }
+}
+
+pub fn reset_trace_stack() {
+    TRACE_STACK.with(|st| {
+        st.borrow_mut().depth = 0;
+    });
+}
+
+pub fn clear_backtrace() {
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = None;
+    });
+}
+
+pub fn last_backtrace() -> Option<String> {
+    LAST_BACKTRACE.with(|b| b.borrow().clone())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_trace_push(fn_name_ptr: i64, file_ptr: i64, line: i64) {
+    TRACE_STACK.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.depth < 256 {
+            let idx = s.depth;
+            s.frames[idx] = TraceFrame {
+                fn_name: fn_name_ptr as usize as *const std::ffi::c_char,
+                file: file_ptr as usize as *const std::ffi::c_char,
+                line,
+            };
+        }
+        s.depth += 1;
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_trace_pop() {
+    TRACE_STACK.with(|st| {
+        let mut s = st.borrow_mut();
+        if s.depth > 0 {
+            s.depth -= 1;
+        }
+    });
+}
+
+fn cstr_ptr_to_str<'a>(p: *const std::ffi::c_char) -> &'a str {
+    if p.is_null() {
+        "<unknown>"
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(p) }
+            .to_str()
+            .unwrap_or("<invalid-utf8>")
+    }
+}
+
+pub fn format_trace_stack() -> String {
+    TRACE_STACK.with(|st| {
+        let s = st.borrow();
+        let n = s.depth.min(256);
+        let mut out = String::new();
+        if n > 0 {
+            out.push_str("stack backtrace:\n");
+            for (idx, frame_idx) in (0..n).rev().enumerate() {
+                let fr = s.frames[frame_idx];
+                let fname = cstr_ptr_to_str(fr.fn_name);
+                let ffile = cstr_ptr_to_str(fr.file);
+                out.push_str(&format!("  {:2}: {} ({}:{})\n", idx, fname, ffile, fr.line));
+            }
+        }
+        out
+    })
+}
+
+fn record_host_error(msg: String, exit_code: i32) {
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = Some(msg.clone());
+    });
+    if ABORT_ON_HOST_ERROR.load(Ordering::SeqCst) {
+        eprintln!("{}", msg);
+        std::process::exit(exit_code);
+    }
+    let recorded_in_exec = ACTIVE_JIT_EXEC.with(|slot| {
+        if let Some(st) = slot.borrow().as_ref() {
+            st.set_error(msg.clone());
+            true
+        } else {
+            false
+        }
+    });
+    if !recorded_in_exec {
+        LAST_RUNTIME_ERROR.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(msg);
+            }
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_rt_panic(msg_obj: i64, file_ptr: i64, line: i64) -> i64 {
+    let msg = read_text(msg_obj);
+    let file = cstr_ptr_to_str(file_ptr as usize as *const std::ffi::c_char);
+    let bt = format_trace_stack();
+    let full = if bt.is_empty() {
+        format!("TENON PANIC: {} at {}:{}", msg, file, line)
+    } else {
+        format!("TENON PANIC: {} at {}:{}\n{}", msg, file, line, bt)
+    };
+    record_host_error(full, 101);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_rt_overflow_trap(line: i64) {
+    LAST_ASSERT_FAILED.store(line, Ordering::SeqCst);
+    let bt = format_trace_stack();
+    let full = if bt.is_empty() {
+        format!("TENON INTEGER OVERFLOW TRAP at line {}", line)
+    } else {
+        format!("TENON INTEGER OVERFLOW TRAP at line {}\n{}", line, bt)
+    };
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = Some(full.clone());
+    });
+    if ABORT_ON_HOST_ERROR.load(Ordering::SeqCst) {
+        eprintln!("{}", full);
+        std::process::exit(1);
     }
 }
 
@@ -209,6 +636,15 @@ pub extern "C" fn tenon_tg_host_unsupported(op_name: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_rt_assert_fail(line: i64) {
     LAST_ASSERT_FAILED.store(line, Ordering::SeqCst);
+    let bt = format_trace_stack();
+    let full = if bt.is_empty() {
+        format!("TENON ASSERTION FAILED at line {}", line)
+    } else {
+        format!("TENON ASSERTION FAILED at line {}\n{}", line, bt)
+    };
+    LAST_BACKTRACE.with(|b| {
+        *b.borrow_mut() = Some(full);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -322,6 +758,34 @@ pub extern "C" fn tenon_rc_dec(ptr: i64) {
         let hdr = ptr as *mut ObjHeader;
         let prev = (*hdr).rc.fetch_sub(1, Ordering::SeqCst);
         if prev == 1 {
+            if is_currently_dropping(ptr) {
+                return;
+            }
+            weak_invalidate_target(ptr);
+            let tag = (*hdr).tag;
+            if let Some((drop_fn_ptr, is_inout)) = lookup_active_drop(tag) {
+                push_dropping(ptr);
+                (*hdr).rc.store(1, Ordering::SeqCst);
+                let drop_fn: extern "C" fn(i64) -> i64 =
+                    std::mem::transmute(drop_fn_ptr as usize);
+                if is_inout {
+                    let mut slot: i64 = ptr;
+                    let slot_addr = (&mut slot as *mut i64) as usize as i64;
+                    let _ = drop_fn(slot_addr);
+                    if slot != ptr && slot != 0 {
+                        tenon_rc_dec(slot);
+                    }
+                } else {
+                    let _ = drop_fn(ptr);
+                }
+                pop_dropping();
+                let post_rc = (*hdr).rc.load(Ordering::SeqCst);
+                if post_rc > 1 {
+                    (*hdr).rc.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+                (*hdr).rc.store(0, Ordering::SeqCst);
+            }
             let rc_mask = (*hdr).rc_mask;
             if rc_mask == RC_MASK_ALL {
                 let len = (*hdr).len;
@@ -344,8 +808,10 @@ pub extern "C" fn tenon_rc_dec(ptr: i64) {
                     }
                 }
             }
-            let tag = (*hdr).tag;
-            if tag == TAG_MUTEX {
+            if tag == TAG_WEAK {
+                let cb_addr = *fields_ptr(hdr);
+                weak_release_cb(cb_addr);
+            } else if tag == TAG_MUTEX {
                 let raw_mu = *fields_ptr(hdr);
                 crate::systems::drop_mutex_handle(raw_mu);
             } else if tag == TAG_CHANNEL {
@@ -403,6 +869,9 @@ pub extern "C" fn tenon_rc_ensure_unique(ptr: i64) -> i64 {
             if is_rc && v != 0 {
                 tenon_rc_inc(v);
             }
+        }
+        if tag == TAG_WEAK {
+            weak_retain_cb(*dst_f);
         }
         tenon_rc_dec(ptr);
         fresh as i64
@@ -649,6 +1118,57 @@ pub extern "C" fn tenon_async_poll_frame(frame: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tenon_cell_new(init_val: i64, elem_is_rc: i64) -> i64 {
+    let obj = tenon_rc_alloc(TAG_CELL, 1) as *mut ObjHeader;
+    if elem_is_rc != 0 {
+        tenon_rc_set_rc_mask(obj as i64, 1);
+        if init_val != 0 {
+            tenon_rc_inc(init_val);
+        }
+    }
+    unsafe {
+        *fields_ptr(obj) = init_val;
+    }
+    obj as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_cell_get(cell: i64) -> i64 {
+    if cell == 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = cell as *mut ObjHeader;
+        let v = *fields_ptr(hdr);
+        if ((*hdr).rc_mask & 1) != 0 && v != 0 {
+            tenon_rc_inc(v);
+        }
+        v
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_cell_set(cell: i64, val: i64) -> i64 {
+    if cell == 0 {
+        return 0;
+    }
+    unsafe {
+        let hdr = cell as *mut ObjHeader;
+        let is_rc = ((*hdr).rc_mask & 1) != 0;
+        let fp = fields_ptr(hdr);
+        let old = *fp;
+        if is_rc && val != 0 {
+            tenon_rc_inc(val);
+        }
+        *fp = val;
+        if is_rc && old != 0 {
+            tenon_rc_dec(old);
+        }
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tenon_async_block_on(frame: i64) -> i64 {
     loop {
         if tenon_async_poll_frame(frame) != 0 {
@@ -661,4 +1181,39 @@ pub extern "C" fn tenon_async_block_on(frame: i64) -> i64 {
             return 0;
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_async_take_result(frame: i64) -> i64 {
+    if frame == 0 {
+        return 0;
+    }
+    let res = tenon_rc_get_field(frame, 2);
+    tenon_rc_set_field_raw(frame, 2, 0);
+    res
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_async_wait_hint(frame: i64) -> i64 {
+    let yield_ptr = tenon_async_yield_poll as *const u8 as usize as i64;
+    let mut cur = frame;
+    for _ in 0..64 {
+        if cur == 0 {
+            return 0;
+        }
+        let tag = tenon_rc_get_tag(cur);
+        if tag != TAG_ASYNC_FRAME as i64 {
+            return 0;
+        }
+        let pp = tenon_rc_get_field(cur, 1);
+        if pp == yield_ptr {
+            return tenon_rc_get_field(cur, 4);
+        }
+        let child = tenon_rc_get_field(cur, 3);
+        if child == 0 || child == cur {
+            return 0;
+        }
+        cur = child;
+    }
+    0
 }

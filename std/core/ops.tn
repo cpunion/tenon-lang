@@ -15,6 +15,220 @@ pub interface Hash {
     pure fn hash(self) NonNegative
 }
 
+/// Additive zero identity interface (ADR-0004 generic refinements).
+pub interface Zero {
+    pure fn zero() Self
+}
+
+/// Arithmetic & indexing operator overloading interfaces.
+pub interface Add {
+    pure fn add(self, other Self) Self
+}
+
+pub interface Sub {
+    pure fn sub(self, other Self) Self
+}
+
+pub interface Mul {
+    pure fn mul(self, other Self) Self
+}
+
+pub interface Div {
+    pure fn div(self, other Self) Self
+}
+
+pub interface Neg {
+    pure fn neg(self) Self
+}
+
+pub interface Index {
+    type Key
+    type Output
+    pure fn index(self, key Self.Key) Self.Output
+}
+
+/// Deterministic RAII destructor hook invoked automatically by Perceus RC when reference count drops to zero.
+pub interface Drop {
+    fn drop(inout self)
+}
+
+/// Partial ordering interface: returns `Some(-1 / 0 / 1)` when comparable, `None` for NaN/incomparable values.
+pub interface PartialOrd {
+    pure fn partial_cmp(self, other Self) Option[Int]
+}
+
+/// Generic state-machine interface using associated `Event` and `Rejection` types (ADR-0004).
+pub interface StateMachine {
+    type Event
+    type Rejection
+    pure fn step(self, event Self.Event) Result[Self, Self.Rejection]
+}
+
+/// Generic deterministic state-machine replay helper over any `StateMachine` implementation.
+pub pure fn replay[M StateMachine](initial M, events List[M.Event]) Result[M, M.Rejection] {
+    var state = initial
+    for event in events {
+        state = state.step(event)?
+    }
+    Ok(state)
+}
+
+impl Zero for Int {
+    pub pure fn zero() Int { 0 }
+}
+
+impl Zero for Int8 {
+    pub pure fn zero() Int8 { 0 as Int8 }
+}
+
+impl Zero for Int16 {
+    pub pure fn zero() Int16 { 0 as Int16 }
+}
+
+impl Zero for Int32 {
+    pub pure fn zero() Int32 { 0 as Int32 }
+}
+
+impl Zero for Int64 {
+    pub pure fn zero() Int64 { 0 as Int64 }
+}
+
+impl Zero for UInt8 {
+    pub pure fn zero() UInt8 { 0 as UInt8 }
+}
+
+impl Zero for UInt16 {
+    pub pure fn zero() UInt16 { 0 as UInt16 }
+}
+
+impl Zero for UInt32 {
+    pub pure fn zero() UInt32 { 0 as UInt32 }
+}
+
+impl Zero for UInt64 {
+    pub pure fn zero() UInt64 { 0 as UInt64 }
+}
+
+impl Zero for Float {
+    pub pure fn zero() Float { 0.0 }
+}
+
+impl Zero for Float32 {
+    pub pure fn zero() Float32 { 0.0 as Float32 }
+}
+
+impl Zero for Float64 {
+    pub pure fn zero() Float64 { 0.0 as Float64 }
+}
+
+impl PartialOrd for Int {
+    pub pure fn partial_cmp(self, other Int) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Int8 {
+    pub pure fn partial_cmp(self, other Int8) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Int16 {
+    pub pure fn partial_cmp(self, other Int16) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Int32 {
+    pub pure fn partial_cmp(self, other Int32) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Int64 {
+    pub pure fn partial_cmp(self, other Int64) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for UInt8 {
+    pub pure fn partial_cmp(self, other UInt8) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for UInt16 {
+    pub pure fn partial_cmp(self, other UInt16) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for UInt32 {
+    pub pure fn partial_cmp(self, other UInt32) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for UInt64 {
+    pub pure fn partial_cmp(self, other UInt64) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Float {
+    pub pure fn partial_cmp(self, other Float) Option[Int] {
+        if float_is_nan(self) || float_is_nan(other) {
+            return None
+        }
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Float32 {
+    pub pure fn partial_cmp(self, other Float32) Option[Int] {
+        if float_is_nan(self as Float) || float_is_nan(other as Float) {
+            return None
+        }
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+impl PartialOrd for Float64 {
+    pub pure fn partial_cmp(self, other Float64) Option[Int] {
+        if float_is_nan(self) || float_is_nan(other) {
+            return None
+        }
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+/// Generic non-negative refinement alias parameterized by `Zero + PartialOrd` (ADR-0004).
+pub type NonNegativeOf[T Zero + PartialOrd] = T where self >= 0
+
 /// Total ordering interface: returns `< 0` if `self < other`, `0` if equal, `> 0` if `self > other`.
 pub interface Ord {
     pure fn cmp(self, other Self) Int
@@ -202,6 +416,16 @@ pub interface Writer {
         let b = self.write_byte(10)
         a + b
     }
+}
+
+/// Orthogonal binary stream reader interface (`File`, `TcpStream`, `UnixStream`).
+pub interface ByteReader {
+    fn read_bytes(self, max_bytes Int) Bytes
+}
+
+/// Orthogonal binary stream writer interface (`File`, `TcpStream`, `UnixStream`).
+pub interface ByteWriter {
+    fn write_bytes(self, data Bytes) Int
 }
 
 impl[T] List[T] {
@@ -566,4 +790,274 @@ impl[T, E] Result[T, E] {
             Err(e) => f(e)
         }
     }
+}
+
+impl[T] Weak[T] {
+    pub fn upgrade(self) Option[T] {
+        weak_upgrade(self)
+    }
+
+    pub fn is_alive(self) Bool {
+        weak_is_alive(self)
+    }
+}
+
+// =========================================================================
+// Pure-Tenon Compile-Time `@derive_impl` Generators (ADR-0005)
+// Replaces compiler-hardcoded Eq / Hash / Display derivation via generic
+// TypeInfo/FieldInfo reflection with zero runtime overhead.
+// =========================================================================
+
+comptime fn _is_prim_eq_ty(bt Text) Bool {
+    bt == "Int" || bt == "Int8" || bt == "Int16" || bt == "Int32" || bt == "Int64" ||
+        bt == "UInt8" || bt == "UInt16" || bt == "UInt32" || bt == "UInt64" ||
+        bt == "ISize" || bt == "USize" || bt == "Byte" ||
+        bt == "Float" || bt == "Float32" || bt == "Float64" ||
+        bt == "Bool" || bt == "Text"
+}
+
+comptime fn _derive_impl_header(info TypeInfo, trait_name Text) Text {
+    if len(info.type_params) == 0 {
+        return "impl " ++ trait_name ++ " for " ++ info.name
+    }
+    var bounds = ""
+    var targs = ""
+    var i = 0
+    while i < len(info.type_params) {
+        let tp = info.type_params[i]
+        if i > 0 {
+            bounds = bounds ++ ", "
+            targs = targs ++ ", "
+        }
+        bounds = bounds ++ tp ++ " " ++ trait_name
+        targs = targs ++ tp
+        i += 1
+    }
+    "impl[" ++ bounds ++ "] " ++ trait_name ++ " for " ++ info.name ++ "[" ++ targs ++ "]"
+}
+
+comptime fn _derive_self_ty(info TypeInfo) Text {
+    if len(info.type_params) == 0 {
+        return info.name
+    }
+    info.name ++ "[" ++ join(info.type_params, ", ") ++ "]"
+}
+
+comptime fn _eq_cmp_expr(lhs Text, rhs Text, ty Text) Text {
+    let al = type_alias_info(ty)
+    let bt = if al.exists { al.base_ty } else { ty }
+    if _is_prim_eq_ty(bt) {
+        lhs ++ " == " ++ rhs
+    } else {
+        lhs ++ ".eq(" ++ rhs ++ ")"
+    }
+}
+
+comptime fn _display_val_expr(val_expr Text, ty Text) Text {
+    let al = type_alias_info(ty)
+    let bt = if al.exists { al.base_ty } else { ty }
+    if bt == "Int" || bt == "Int64" || bt == "ISize" {
+        "int_to_text(" ++ val_expr ++ ")"
+    } else if bt == "Int8" || bt == "Int16" || bt == "Int32" ||
+        bt == "UInt8" || bt == "UInt16" || bt == "UInt32" ||
+        bt == "UInt64" || bt == "USize" || bt == "Byte" {
+        "int_to_text(" ++ val_expr ++ " as Int)"
+    } else if bt == "Float" || bt == "Float64" {
+        "float_to_text(" ++ val_expr ++ ")"
+    } else if bt == "Float32" {
+        "float_to_text(" ++ val_expr ++ " as Float)"
+    } else if bt == "Bool" {
+        "(if " ++ val_expr ++ " { \"true\" } else { \"false\" })"
+    } else if bt == "Text" {
+        val_expr
+    } else {
+        val_expr ++ ".display()"
+    }
+}
+
+@derive_impl(Eq)
+pub comptime fn derive_eq_impl(info TypeInfo) Text {
+    let hdr = _derive_impl_header(info, "Eq")
+    let sty = _derive_self_ty(info)
+    if info.kind == "Record" {
+        var expr = ""
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            if i > 0 {
+                expr = expr ++ " && "
+            }
+            if _is_prim_eq_ty(f.base_ty) {
+                expr = expr ++ "self." ++ f.name ++ " == other." ++ f.name
+            } else {
+                expr = expr ++ "self." ++ f.name ++ ".eq(other." ++ f.name ++ ")"
+            }
+            i += 1
+        }
+        if len(expr) == 0 {
+            expr = "true"
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
+            "        " ++ expr ++ "\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    if info.kind == "Enum" {
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => match other { " ++ v.name ++ " => true _ => false }\n"
+            } else {
+                var a_pats = ""
+                var b_pats = ""
+                var cmp = ""
+                var pi = 0
+                while pi < v.payload_count {
+                    let an = "__a" ++ int_to_text(pi)
+                    let bn = "__b" ++ int_to_text(pi)
+                    if pi > 0 {
+                        a_pats = a_pats ++ ", "
+                        b_pats = b_pats ++ ", "
+                        cmp = cmp ++ " && "
+                    }
+                    a_pats = a_pats ++ an
+                    b_pats = b_pats ++ bn
+                    cmp = cmp ++ _eq_cmp_expr(an, bn, v.payload_types[pi])
+                    pi += 1
+                }
+                arms = arms ++ "            " ++ v.name ++ "(" ++ a_pats ++ ") => match other { " ++
+                    v.name ++ "(" ++ b_pats ++ ") => " ++ cmp ++ " _ => false }\n"
+            }
+            vi += 1
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
+}
+
+@derive_impl(Hash)
+pub comptime fn derive_hash_impl(info TypeInfo) Text {
+    let hdr = _derive_impl_header(info, "Hash")
+    if info.kind == "Record" {
+        var body = "        var __h = 2166136261\n"
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            body = body ++ "        __h = (__h ^ self." ++ f.name ++ ".hash()) * 16777619\n"
+            i += 1
+        }
+        body = body ++ "        __h & 9223372036854775807\n"
+        return hdr ++ " {\n" ++
+            "    pub pure fn hash(self) NonNegative {\n" ++
+            body ++
+            "    }\n" ++
+            "}\n"
+    }
+    if info.kind == "Enum" {
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => { var __h = (2166136261 ^ " ++
+                    int_to_text(v.index) ++ ") * 16777619; __h & 9223372036854775807 }\n"
+            } else {
+                var pats = ""
+                var mix = "var __h = (2166136261 ^ " ++ int_to_text(v.index) ++ ") * 16777619; "
+                var pi = 0
+                while pi < v.payload_count {
+                    let pn = "__p" ++ int_to_text(pi)
+                    if pi > 0 {
+                        pats = pats ++ ", "
+                    }
+                    pats = pats ++ pn
+                    mix = mix ++ "__h = (__h ^ " ++ pn ++ ".hash()) * 16777619; "
+                    pi += 1
+                }
+                arms = arms ++ "            " ++ v.name ++ "(" ++ pats ++ ") => { " ++
+                    mix ++ "__h & 9223372036854775807 }\n"
+            }
+            vi += 1
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn hash(self) NonNegative {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
+}
+
+@derive_impl(Display)
+pub comptime fn derive_display_impl(info TypeInfo) Text {
+    let hdr = _derive_impl_header(info, "Display")
+    if info.kind == "Record" {
+        var expr = "\"" ++ info.name ++ "(\""
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            if i > 0 {
+                expr = expr ++ " ++ \", \""
+            }
+            expr = expr ++ " ++ \"" ++ f.name ++ "=\""
+            if has_attr(f, "redact") {
+                expr = expr ++ " ++ \"<redacted>\""
+            } else {
+                expr = expr ++ " ++ " ++ _display_val_expr("self." ++ f.name, f.base_ty)
+            }
+            i += 1
+        }
+        expr = expr ++ " ++ \")\""
+        return hdr ++ " {\n" ++
+            "    pub pure fn display(self) Text {\n" ++
+            "        " ++ expr ++ "\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    if info.kind == "Enum" {
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => \"" ++ v.name ++ "\"\n"
+            } else {
+                var pats = ""
+                var out = "\"" ++ v.name ++ "(\""
+                var pi = 0
+                while pi < v.payload_count {
+                    let pn = "__p" ++ int_to_text(pi)
+                    if pi > 0 {
+                        pats = pats ++ ", "
+                        out = out ++ " ++ \", \""
+                    }
+                    pats = pats ++ pn
+                    out = out ++ " ++ " ++ _display_val_expr(pn, v.payload_types[pi])
+                    pi += 1
+                }
+                out = out ++ " ++ \")\""
+                arms = arms ++ "            " ++ v.name ++ "(" ++ pats ++ ") => " ++ out ++ "\n"
+            }
+            vi += 1
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn display(self) Text {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
 }

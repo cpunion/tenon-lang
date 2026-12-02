@@ -1,0 +1,158 @@
+// Tenon Standard Library — Layer 4: std/nn/interop.tn
+// Zero-Copy DLPack Descriptor Validation (Layout, Broadcast-Alias Write Guard,
+// Stream Synchronization & Consumer Refcount Lifecycle) + ONNX Opset / Quantization
+// Contract Verification (docs/numerics-and-ml-portability.md §7 Stage 3).
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "std/math/numerics.tn"
+import "std/nn/dlpack.tn"
+import "std/nn/safetensors.tn"
+
+// =========================================================================
+// 1. DLPack Zero-Copy Interop Contract & Lifecycle Validation
+// =========================================================================
+
+pub record DLViewDesc {
+    dtype                DTypeKind
+    device_type          Int
+    shape                List[Int]
+    strides              List[Int]
+    byte_offset          Int
+    buffer_bytes         NonNegative
+    writable             Bool
+    producer_stream_id   Int
+    consumer_stream_id   Int
+    stream_synced        Bool
+    active_consumers     NonNegative
+}
+
+/// Checks whether any dimension with `shape[d] > 1` has `strides[d] == 0` (broadcast-aliased storage).
+pub pure fn dlview_is_broadcast_aliased(shape List[Int], strides List[Int]) Bool {
+    var i = 0
+    while i < len(shape) && i < len(strides) {
+        if shape[i] > 1 && strides[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Validates that a DLPack tensor view can be exchanged ZERO-COPY without violating alignment,
+/// byte bounds, broadcast write-aliasing, or asynchronous producer/consumer stream synchronization.
+/// Returns the verified minimum backing byte extent on success.
+pub pure fn dlpack_validate_zero_copy(
+    v DLViewDesc,
+    require_writable Bool,
+    allow_implicit_copy Bool,
+) Result[NonNegative, Text] {
+    if v.byte_offset < 0 {
+        return Err("dlpack: negative byte_offset")
+    }
+    let elem_bytes = dtype_byte_width(v.dtype)
+    if (v.byte_offset % elem_bytes) != 0 {
+        return Err("dlpack: byte_offset is misaligned for dtype " ++ dtype_name(v.dtype))
+    }
+    if len(v.strides) > 0 && len(v.strides) != len(v.shape) {
+        return Err("dlpack: strides rank does not match shape rank")
+    }
+    if require_writable && !v.writable {
+        return Err("dlpack: writable view required on read-only producer buffer")
+    }
+    if require_writable && dlview_is_broadcast_aliased(v.shape, v.strides) {
+        return Err("dlpack: cannot write through zero-stride broadcast-aliased view; materialize first")
+    }
+    if v.producer_stream_id != v.consumer_stream_id && !v.stream_synced {
+        if !allow_implicit_copy {
+            return Err("dlpack: unsynchronized cross-stream zero-copy handoff forbidden")
+        }
+    }
+    let numel = checked_numel(v.shape)?
+    if numel == 0 {
+        if v.byte_offset > v.buffer_bytes {
+            return Err("dlpack: byte_offset exceeds buffer_bytes")
+        }
+        return Ok(clamp_non_neg(v.byte_offset))
+    }
+    // Compute max element index covered by `(shape, strides)`
+    var max_elem_idx = 0
+    if len(v.strides) == 0 {
+        max_elem_idx = numel - 1
+    } else {
+        var d = 0
+        while d < len(v.shape) {
+            let st = v.strides[d]
+            if st < 0 {
+                return Err("dlpack: negative stride unsupported in zero-copy view")
+            }
+            max_elem_idx = max_elem_idx + (v.shape[d] - 1) * st
+            d += 1
+        }
+    }
+    let req_bytes = v.byte_offset + (max_elem_idx + 1) * elem_bytes
+    if req_bytes > v.buffer_bytes {
+        return Err("dlpack: view span exceeds backing buffer_bytes")
+    }
+    Ok(clamp_non_neg(req_bytes))
+}
+
+/// Releases one consumer handle on a DLPack managed buffer.
+/// Returns `(remaining_consumers, safe_to_free)` — deleter callback MUST NOT fire until `safe_to_free == true`!
+pub pure fn dlpack_release_consumer(active_consumers Positive) (NonNegative, Bool) {
+    let rem = clamp_non_neg(active_consumers - 1)
+    (rem, rem == 0)
+}
+
+// =========================================================================
+// 2. ONNX Opset & Quantization Metadata Contract Validation
+// =========================================================================
+
+pub record OnnxNodeDesc {
+    node_id        NonNegative
+    op_type        Text
+    opset          Positive
+    is_quantized   Bool
+    has_scale      Bool
+    has_zero_point Bool
+}
+
+pure fn onnx_op_supported(op Text) Bool {
+    op == "MatMul" ||
+        op == "Gemm" ||
+        op == "Add" ||
+        op == "Mul" ||
+        op == "Relu" ||
+        op == "Gelu" ||
+        op == "Softmax" ||
+        op == "LayerNormalization" ||
+        op == "RMSNormalization" ||
+        op == "QuantizeLinear" ||
+        op == "DequantizeLinear"
+}
+
+/// Validates an ONNX graph against Tenon's supported opset window and quantization metadata contract.
+/// Unknown operators or missing quantization scale/zero-point report the exact failing node_id.
+pub pure fn onnx_validate_graph(
+    nodes List[OnnxNodeDesc],
+    min_opset Positive,
+    max_opset Positive,
+) Result[NonNegative, Text] {
+    var i = 0
+    while i < len(nodes) {
+        let nd = nodes[i]
+        if nd.opset < min_opset || nd.opset > max_opset {
+            return Err("onnx node " ++ int_to_text(nd.node_id) ++ " (" ++ nd.op_type ++ "): opset " ++ int_to_text(nd.opset) ++ " outside supported range")
+        }
+        if !onnx_op_supported(nd.op_type) {
+            return Err("onnx node " ++ int_to_text(nd.node_id) ++ ": unsupported operator " ++ nd.op_type)
+        }
+        if nd.is_quantized || nd.op_type == "QuantizeLinear" || nd.op_type == "DequantizeLinear" {
+            if !nd.has_scale || !nd.has_zero_point {
+                return Err("onnx node " ++ int_to_text(nd.node_id) ++ " (" ++ nd.op_type ++ "): missing quantization scale or zero_point metadata")
+            }
+        }
+        i += 1
+    }
+    Ok(clamp_non_neg(len(nodes)))
+}

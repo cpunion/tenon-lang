@@ -16,8 +16,9 @@ use crate::targets::{ResolvedTarget, TENON_AOT_FREESTANDING_RT_C};
 use crate::{
     CORE_SYSCALLS, expr_safe_for_consuming_in_place, generic_ty, is_consuming_cow_builtin,
     is_f32_type_expr, is_float_type_expr, is_rc_type_expr, is_text_type_expr, named_ty,
-    parse_syscall_ret_ty, resolve_alias_ty, scalar_kind_of_ty, split_async_segments,
+    parse_syscall_ret_ty, resolve_alias_ty, scalar_kind_of_ty,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,12 @@ pub struct BuildOptions {
     pub pgo_gen: Option<PathBuf>,
     /// Optional PGO profile data path (`--pgo-use <profdata>` -> `-fprofile-instr-use`).
     pub pgo_use: Option<PathBuf>,
+    /// Optional persistent directory for content-addressed incremental `.o` build cache.
+    pub build_cache_dir: Option<PathBuf>,
+    /// Optimize aggressively for minimal output binary size (`-Oz`, section GC, dead-strip, symbol strip).
+    pub optimize_size: bool,
+    /// Strip local/debug symbols from the linked binary (`--strip`).
+    pub strip_symbols: bool,
 }
 
 impl Default for BuildOptions {
@@ -94,6 +101,9 @@ impl Default for BuildOptions {
             linker: None,
             pgo_gen: None,
             pgo_use: None,
+            build_cache_dir: None,
+            optimize_size: false,
+            strip_symbols: false,
         }
     }
 }
@@ -119,6 +129,8 @@ pub struct BuildArtifact {
     pub llvm_ir_bytes: usize,
     pub binary_bytes: u64,
     pub opt_level: String,
+    pub cached_objects: usize,
+    pub compiled_objects: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +148,7 @@ struct LlvmRecordLayout {
     rc_mask: i64,
     where_clauses: Vec<Expr>,
     c_layout: Option<StructByteLayout>,
+    has_drop: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +189,211 @@ fn ir_uses_net_runtime(ir: &str) -> bool {
         || ir.contains("call i64 @tenon_time_")
 }
 
+fn sha256_hex_parts(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+        h.update(b"\x00");
+    }
+    format!("{:x}", h.finalize())
+}
+
+/// Returns the default persistent `.o` incremental build cache directory.
+pub fn default_build_cache_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("TENON_BUILD_CACHE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    std::env::temp_dir().join("tenon_build_cache")
+}
+
+/// Computes `(file_count, total_bytes)` for an intermediate/cache directory.
+pub fn cache_dir_stats(dir: &Path) -> (usize, u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            files += 1;
+            bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
+/// Prunes orphan `*_tmp_*` intermediate files and LRU-evicts oldest cache entries until total
+/// directory size is `<= max_bytes`. Returns `(removed_files, freed_bytes)`.
+pub fn prune_build_cache(dir: &Path, max_bytes: u64) -> Result<(usize, u64), String> {
+    if !dir.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut total_bytes = 0u64;
+
+    let rd = fs::read_dir(dir).map_err(|e| format!("failed to read `{}`: {}", dir.display(), e))?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let meta = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let sz = meta.len();
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.contains("_tmp_") || fname.ends_with(".tmp") || fname.ends_with(".ll") {
+            if fs::remove_file(&p).is_ok() {
+                removed_files += 1;
+                freed_bytes += sz;
+            }
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes += sz;
+        entries.push((p, sz, mtime));
+    }
+
+    if total_bytes > max_bytes {
+        // Evict oldest modified entries first (LRU)
+        entries.sort_by_key(|(_, _, mtime)| *mtime);
+        for (p, sz, _) in entries {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                removed_files += 1;
+                freed_bytes += sz;
+                total_bytes = total_bytes.saturating_sub(sz);
+            }
+        }
+    }
+    Ok((removed_files, freed_bytes))
+}
+
+fn resolve_build_cache_dir(opts: &BuildOptions) -> Option<PathBuf> {
+    if std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
+        || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1")
+    {
+        return None;
+    }
+    if let Some(d) = &opts.build_cache_dir {
+        return Some(d.clone());
+    }
+    Some(default_build_cache_dir())
+}
+
+fn strip_llvm_param_names(params: &str) -> String {
+    if params.trim().is_empty() {
+        return String::new();
+    }
+    let mut out_parts = Vec::new();
+    for raw in params.split(',') {
+        let mut kept = Vec::new();
+        for tok in raw.split_whitespace() {
+            if !tok.starts_with('%') {
+                kept.push(tok);
+            }
+        }
+        out_parts.push(kept.join(" "));
+    }
+    out_parts.join(", ")
+}
+
+fn extract_sym_decls_from_ir(ir_chunk: &str) -> Vec<(String, String)> {
+    let mut decls = Vec::new();
+    for line in ir_chunk.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("define ") {
+            let after_link = rest
+                .strip_prefix("internal ")
+                .or_else(|| rest.strip_prefix("hidden "))
+                .or_else(|| rest.strip_prefix("private "))
+                .or_else(|| rest.strip_prefix("dso_local "))
+                .unwrap_or(rest);
+            if let Some(at_pos) = after_link.find('@') {
+                let ret_ty = after_link[..at_pos].trim();
+                let from_at = &after_link[at_pos..];
+                if let Some(lparen) = from_at.find('(') {
+                    let sym = from_at[..lparen].trim();
+                    let after_lp = &from_at[lparen + 1..];
+                    if let Some(rparen) = after_lp.find(')') {
+                        let params_clean = strip_llvm_param_names(&after_lp[..rparen]);
+                        decls.push((
+                            sym.to_string(),
+                            format!("declare {} {}({})\n", ret_ty, sym, params_clean),
+                        ));
+                    }
+                }
+            }
+        } else if trimmed.starts_with("@__vtable__") {
+            if let Some((sym_part, rhs)) = trimmed.split_once('=') {
+                let sym = sym_part.trim();
+                if let Some(cpos) = rhs.find("constant ") {
+                    let after_c = &rhs[cpos + "constant ".len()..];
+                    if let Some(rbrack) = after_c.find(']') {
+                        let arr_ty = &after_c[..=rbrack];
+                        decls.push((
+                            sym.to_string(),
+                            format!("{} = external constant {}\n", sym, arr_ty),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    decls
+}
+
+fn ir_mentions_sym(ir: &str, sym: &str) -> bool {
+    let bytes = ir.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = ir[start..].find(sym) {
+        let abs = start + pos;
+        let end = abs + sym.len();
+        let boundary_ok = end >= bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.');
+        if boundary_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn hash_c_source_tree(csrc: &Path, visited: &mut BTreeSet<PathBuf>, h: &mut Sha256) {
+    let canon = fs::canonicalize(csrc).unwrap_or_else(|_| csrc.to_path_buf());
+    if !visited.insert(canon.clone()) {
+        return;
+    }
+    h.update(canon.to_string_lossy().as_bytes());
+    h.update(b"\x00");
+    if let Ok(bytes) = fs::read(&canon) {
+        h.update(&bytes);
+        h.update(b"\x00");
+        if let Some(parent) = canon.parent() {
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("#include \"") {
+                    if let Some((inc, _)) = rest.split_once('"') {
+                        let cand = parent.join(inc);
+                        if cand.is_file() {
+                            hash_c_source_tree(&cand, visited, h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ir_uses_systems_core(ir: &str) -> bool {
     ir.contains("call i64 @tenon_bytes_")
         || ir.contains("call i64 @tenon_list_data_ptr")
@@ -193,6 +411,7 @@ fn ir_uses_systems_core(ir: &str) -> bool {
         || ir.contains("call i64 @tenon_bswap")
         || ir.contains("call i64 @tenon_rot")
         || ir.contains("call i64 @tenon_gpu_")
+        || ir.contains("call i64 @tenon_sys_fs_")
         || ir_uses_net_runtime(ir)
 }
 
@@ -224,18 +443,10 @@ pub fn compile_with_options(
         fs::write(hpath, header).map_err(|e| e.to_string())?;
     }
 
-    let ir = emit_llvm_ir_with_build_options(program, opts)?;
     let pid = std::process::id();
     let seq = AOT_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let tmp_ll = std::env::temp_dir().join(format!("tenon_aot_{}_{}.ll", pid, seq));
     let tmp_rt = std::env::temp_dir().join(format!("tenon_rt_{}_{}.c", pid, seq));
-
-    fs::write(&tmp_ll, &ir).map_err(|e| e.to_string())?;
-    let uses_os = ir_uses_os_syscalls(&ir);
-    let uses_http = ir_uses_http_syscalls(&ir);
-    let uses_sync = ir_uses_sync_runtime(&ir);
-    let uses_net = ir_uses_net_runtime(&ir);
-    let uses_sys_core = ir_uses_systems_core(&ir);
 
     let is_freestanding = opts
         .resolved_target
@@ -246,6 +457,34 @@ pub fn compile_with_options(
         .as_ref()
         .map(|t| t.is_host())
         .unwrap_or_else(|| opts.target_triple.is_none());
+    let emit_obj_only_early = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e == "o" || e == "obj");
+    let split_by_package = opts.output_kind == OutputKind::Executable
+        && is_host_target
+        && !is_freestanding
+        && !emit_obj_only_early
+        && opts.emit_ll_path.is_none()
+        && opts.pgo_gen.is_none()
+        && opts.pgo_use.is_none();
+
+    let ir_units = emit_llvm_ir_units_with_build_options(program, opts, split_by_package)?;
+    let total_ir_bytes: usize = ir_units.iter().map(|(_, u)| u.len()).sum();
+    let ir = if ir_units.len() == 1 {
+        ir_units[0].1.clone()
+    } else {
+        String::new()
+    };
+    if ir_units.len() == 1 {
+        fs::write(&tmp_ll, &ir).map_err(|e| e.to_string())?;
+    }
+    let uses_os = ir_units.iter().any(|(_, u)| ir_uses_os_syscalls(u));
+    let uses_http = ir_units.iter().any(|(_, u)| ir_uses_http_syscalls(u));
+    let uses_sync = ir_units.iter().any(|(_, u)| ir_uses_sync_runtime(u));
+    let uses_net = ir_units.iter().any(|(_, u)| ir_uses_net_runtime(u));
+    let uses_sys_core = ir_units.iter().any(|(_, u)| ir_uses_systems_core(u));
+
     let target_clang_args: Vec<String> = if let Some(rt) = &opts.resolved_target {
         rt.clang_compile_args()
     } else if let Some(triple) = &opts.target_triple {
@@ -258,6 +497,9 @@ pub fn compile_with_options(
     if is_freestanding {
         rt_c.push_str(TENON_AOT_FREESTANDING_RT_C);
     } else {
+        if opts.optimize_size && !opts.debug_info {
+            rt_c.push_str("#define TENON_RT_MINIMAL_SIZE 1\n");
+        }
         if uses_sync {
             rt_c.push_str("#define TENON_THREAD_SAFE 1\n#define TENON_USE_SYNC 1\n");
         }
@@ -297,12 +539,21 @@ pub fn compile_with_options(
         let _ = fs::create_dir_all(parent);
     }
 
-    let opt_flag = match opts.opt_level.as_str() {
-        "O0" | "-O0" => "-O0",
-        "O1" | "-O1" => "-O1",
-        "O2" | "-O2" => "-O2",
-        _ => "-O3",
+    let opt_flag = if opts.optimize_size {
+        "-Oz"
+    } else {
+        match opts.opt_level.as_str() {
+            "O0" | "-O0" => "-O0",
+            "O1" | "-O1" => "-O1",
+            "O2" | "-O2" => "-O2",
+            "Os" | "-Os" => "-Os",
+            "Oz" | "-Oz" => "-Oz",
+            _ => "-O3",
+        }
     };
+    let use_gc_sections = !is_freestanding
+        && (opts.optimize_size || (!opts.debug_info && opt_flag != "-O0"));
+    let do_strip = opts.strip_symbols || (opts.optimize_size && !opts.debug_info);
 
     // Collect `@link("lib")`, `@link(framework = "Metal")`, and `@c_src("companion.m")` attributes
     let mut all_link_libs: Vec<String> = Vec::new();
@@ -363,61 +614,84 @@ pub fn compile_with_options(
             .is_some_and(|e| e == "m" || e == "mm")
     });
 
-    // Content-addressed compiled object cache for the Tenon C runtime (`rt_c`)!
-    // Avoids recompiling ~1,500 lines of runtime C on repeated `tenon build` and `cargo test` runs.
-    let mut rt_hash: u64 = 0xcbf29ce484222325;
-    for &b in rt_c.as_bytes() {
-        rt_hash ^= b as u64;
-        rt_hash = rt_hash.wrapping_mul(0x100000001b3);
-    }
     let has_thin_lto_linker = cfg!(target_os = "macos")
         || Command::new("ld.lld")
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success());
     let use_thin_lto = opts.output_kind == OutputKind::Executable
-        && opt_flag == "-O3"
+        && (opt_flag == "-O3" || opts.optimize_size)
         && !opts.debug_info
         && opts.target_triple.is_none()
         && !has_objc_sources
         && has_thin_lto_linker;
-    let rt_cache_key = format!(
-        "tenon_rt_cache_{:016x}_{}_{}_{}_{}.o",
-        rt_hash,
-        opt_flag.trim_start_matches('-'),
-        if opts.debug_info { "g" } else { "ng" },
-        if use_thin_lto { "lto" } else { "nolto" },
-        opts.target_triple.as_deref().unwrap_or("host").replace(['/', ':', ' '], "_")
+
+    // Content-addressed SHA-256 incremental object cache (respects TENON_NO_CACHE=1 / TENON_NO_DISK_CACHE=1)
+    let cache_dir = resolve_build_cache_dir(opts);
+    if let Some(cd) = &cache_dir {
+        let _ = fs::create_dir_all(cd);
+    }
+    let flags_sig = format!(
+        "opt={}|dbg={}|lto={}|gc={}|triple={}|args={}|sysroot={}",
+        opt_flag,
+        opts.debug_info,
+        use_thin_lto,
+        use_gc_sections,
+        opts.target_triple.as_deref().unwrap_or("host"),
+        target_clang_args.join(" "),
+        opts.sysroot
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
     );
-    let rt_cache_obj = std::env::temp_dir().join(&rt_cache_key);
+
+    let mut cached_objects = 0usize;
+    let mut compiled_objects = 0usize;
+    let mut temp_objs_to_clean: Vec<PathBuf> = Vec::new();
+
     let rt_input_path = if opts.output_kind == OutputKind::Executable && is_host_target {
-        if !rt_cache_obj.exists() {
-            let rt_tmp_obj = std::env::temp_dir().join(format!("tenon_rt_build_{}_{}.o", pid, seq));
-            let mut crt = Command::new("clang");
-            crt.arg(opt_flag).arg("-c");
-            if use_thin_lto {
-                crt.arg("-flto=thin");
+        if let Some(cd) = &cache_dir {
+            let rt_key = sha256_hex_parts(&[b"rt-v1", rt_c.as_bytes(), flags_sig.as_bytes()]);
+            let rt_cache_obj = cd.join(format!("rt_{}.o", &rt_key[..24]));
+            if rt_cache_obj.is_file() {
+                cached_objects += 1;
+                rt_cache_obj
+            } else {
+                let rt_tmp_obj = cd.join(format!("rt_tmp_{}_{}.o", pid, seq));
+                let mut crt = Command::new("clang");
+                crt.arg(opt_flag).arg("-c");
+                if use_gc_sections {
+                    crt.args(["-ffunction-sections", "-fdata-sections"]);
+                }
+                if use_thin_lto {
+                    crt.arg("-flto=thin");
+                }
+                for ta in &target_clang_args {
+                    crt.arg(ta);
+                }
+                if let Some(sr) = &opts.sysroot {
+                    crt.arg("--sysroot").arg(sr);
+                }
+                if opts.debug_info {
+                    crt.arg("-g");
+                }
+                crt.args([tmp_rt.to_str().unwrap(), "-o", rt_tmp_obj.to_str().unwrap()]);
+                if crt.output().is_ok_and(|o| o.status.success()) {
+                    compiled_objects += 1;
+                    let _ = fs::rename(&rt_tmp_obj, &rt_cache_obj);
+                }
+                if rt_cache_obj.is_file() {
+                    rt_cache_obj
+                } else {
+                    tmp_rt.clone()
+                }
             }
-            for ta in &target_clang_args {
-                crt.arg(ta);
-            }
-            if let Some(sr) = &opts.sysroot {
-                crt.arg("--sysroot").arg(sr);
-            }
-            if opts.debug_info {
-                crt.arg("-g");
-            }
-            crt.args([tmp_rt.to_str().unwrap(), "-o", rt_tmp_obj.to_str().unwrap()]);
-            if crt.output().is_ok_and(|o| o.status.success()) {
-                let _ = fs::rename(&rt_tmp_obj, &rt_cache_obj);
-            }
-        }
-        if rt_cache_obj.exists() {
-            rt_cache_obj.clone()
         } else {
+            compiled_objects += 1;
             tmp_rt.clone()
         }
     } else {
+        compiled_objects += 1;
         tmp_rt.clone()
     };
 
@@ -662,6 +936,192 @@ pub fn compile_with_options(
                     Ok(())
                 }
             } else {
+            // Package-level & single-unit content-addressed `.o` incremental compilation
+            let mut compiled_ir_inputs: Vec<PathBuf> = Vec::new();
+            let mut compiled_c_inputs: Vec<PathBuf> = Vec::new();
+            let use_obj_cache = !emit_obj_only
+                && opts.output_kind == OutputKind::Executable
+                && is_host_target
+                && opts.pgo_gen.is_none()
+                && opts.pgo_use.is_none()
+                && (cache_dir.is_some() || ir_units.len() > 1);
+
+            if use_obj_cache {
+                // Parallel compilation of uncached IR package units & companion C/ObjC sources!
+                let ir_results: Vec<Result<(PathBuf, bool, bool), String>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(ir_units.len());
+                    for (u_idx, (pkg_id, unit_ir)) in ir_units.iter().enumerate() {
+                        let pkg_id = *pkg_id;
+                        let unit_ir = unit_ir.as_str();
+                        let flags_sig_ref = flags_sig.as_str();
+                        let cache_dir_ref = cache_dir.as_ref();
+                        let target_args_ref = &target_clang_args;
+                        let sysroot_ref = opts.sysroot.as_ref();
+                        let debug_info = opts.debug_info;
+                        handles.push(s.spawn(move || -> Result<(PathBuf, bool, bool), String> {
+                            let ukey = sha256_hex_parts(&[b"ir-v1", unit_ir.as_bytes(), flags_sig_ref.as_bytes()]);
+                            if let Some(cd) = cache_dir_ref {
+                                let cached_o = cd.join(format!("unit_{}_{}.o", pkg_id, &ukey[..24]));
+                                if cached_o.is_file() {
+                                    return Ok((cached_o, true, false));
+                                }
+                                let tmp_u_ll = cd.join(format!("unit_tmp_{}_{}_{}.ll", pid, seq, u_idx));
+                                let tmp_u_o = cd.join(format!("unit_tmp_{}_{}_{}.o", pid, seq, u_idx));
+                                fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
+                                let mut cu = Command::new("clang");
+                                cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+                                if use_gc_sections {
+                                    cu.args(["-ffunction-sections", "-fdata-sections"]);
+                                }
+                                if use_thin_lto {
+                                    cu.arg("-flto=thin");
+                                }
+                                for ta in target_args_ref {
+                                    cu.arg(ta);
+                                }
+                                if let Some(sr) = sysroot_ref {
+                                    cu.arg("--sysroot").arg(sr);
+                                }
+                                if debug_info {
+                                    cu.arg("-g");
+                                }
+                                cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
+                                let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
+                                let _ = fs::remove_file(&tmp_u_ll);
+                                if !ou.status.success() {
+                                    let _ = fs::remove_file(&tmp_u_o);
+                                    return Err(format!(
+                                        "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
+                                        pkg_id,
+                                        String::from_utf8_lossy(&ou.stdout),
+                                        String::from_utf8_lossy(&ou.stderr)
+                                    ));
+                                }
+                                let _ = fs::rename(&tmp_u_o, &cached_o);
+                                Ok((cached_o, false, false))
+                            } else {
+                                let tmp_u_ll = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.ll", pid, seq, u_idx));
+                                let tmp_u_o = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.o", pid, seq, u_idx));
+                                fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
+                                let mut cu = Command::new("clang");
+                                cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+                                if use_gc_sections {
+                                    cu.args(["-ffunction-sections", "-fdata-sections"]);
+                                }
+                                if use_thin_lto {
+                                    cu.arg("-flto=thin");
+                                }
+                                for ta in target_args_ref {
+                                    cu.arg(ta);
+                                }
+                                if let Some(sr) = sysroot_ref {
+                                    cu.arg("--sysroot").arg(sr);
+                                }
+                                if debug_info {
+                                    cu.arg("-g");
+                                }
+                                cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
+                                let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
+                                let _ = fs::remove_file(&tmp_u_ll);
+                                if !ou.status.success() {
+                                    let _ = fs::remove_file(&tmp_u_o);
+                                    return Err(format!(
+                                        "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
+                                        pkg_id,
+                                        String::from_utf8_lossy(&ou.stdout),
+                                        String::from_utf8_lossy(&ou.stderr)
+                                    ));
+                                }
+                                Ok((tmp_u_o, false, true))
+                            }
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("unit compile thread panicked".into()))).collect()
+                });
+                for item in ir_results {
+                    let (obj_p, was_cached, is_tmp) = item?;
+                    if was_cached {
+                        cached_objects += 1;
+                    } else {
+                        compiled_objects += 1;
+                    }
+                    if is_tmp {
+                        temp_objs_to_clean.push(obj_p.clone());
+                    }
+                    compiled_ir_inputs.push(obj_p);
+                }
+
+                let c_results: Vec<Result<(PathBuf, bool), String>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(all_c_sources.len());
+                    for (c_idx, csrc) in all_c_sources.iter().enumerate() {
+                        let flags_sig_ref = flags_sig.as_str();
+                        let cache_dir_ref = cache_dir.as_ref();
+                        let target_args_ref = &target_clang_args;
+                        let sysroot_ref = opts.sysroot.as_ref();
+                        let debug_info = opts.debug_info;
+                        handles.push(s.spawn(move || -> Result<(PathBuf, bool), String> {
+                            if let Some(cd) = cache_dir_ref {
+                                let mut h = Sha256::new();
+                                h.update(b"csrc-v1\x00");
+                                h.update(flags_sig_ref.as_bytes());
+                                h.update(b"\x00");
+                                let mut visited = BTreeSet::new();
+                                hash_c_source_tree(csrc, &mut visited, &mut h);
+                                let ckey = format!("{:x}", h.finalize());
+                                let cached_co = cd.join(format!("csrc_{}.o", &ckey[..24]));
+                                if cached_co.is_file() {
+                                    return Ok((cached_co, true));
+                                }
+                                let tmp_co = cd.join(format!("csrc_tmp_{}_{}_{}.o", pid, seq, c_idx));
+                                let mut cc = Command::new("clang");
+                                cc.arg(opt_flag).arg("-c");
+                                if use_gc_sections {
+                                    cc.args(["-ffunction-sections", "-fdata-sections"]);
+                                }
+                                for ta in target_args_ref {
+                                    cc.arg(ta);
+                                }
+                                if let Some(sr) = sysroot_ref {
+                                    cc.arg("--sysroot").arg(sr);
+                                }
+                                if apple_target && csrc.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "m" || e == "mm") {
+                                    cc.arg("-fobjc-arc");
+                                }
+                                if debug_info {
+                                    cc.arg("-g");
+                                }
+                                cc.args([csrc.to_str().unwrap(), "-o", tmp_co.to_str().unwrap()]);
+                                let oc = cc.output().map_err(|e| format!("clang -c ({}) failed: {}", csrc.display(), e))?;
+                                if !oc.status.success() {
+                                    let _ = fs::remove_file(&tmp_co);
+                                    return Err(format!(
+                                        "LLVM clang -c ({}) failed:\n{}",
+                                        csrc.display(),
+                                        String::from_utf8_lossy(&oc.stderr)
+                                    ));
+                                }
+                                let _ = fs::rename(&tmp_co, &cached_co);
+                                Ok((cached_co, false))
+                            } else {
+                                Ok((csrc.clone(), false))
+                            }
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("csrc compile thread panicked".into()))).collect()
+                });
+                for item in c_results {
+                    let (obj_p, was_cached) = item?;
+                    if was_cached {
+                        cached_objects += 1;
+                    } else {
+                        compiled_objects += 1;
+                    }
+                    compiled_c_inputs.push(obj_p);
+                }
+            } else {
+                compiled_objects += 1 + all_c_sources.len();
+            }
+
             let mut cmd = Command::new("clang");
             cmd.arg(opt_flag);
             for ta in &target_clang_args {
@@ -693,19 +1153,43 @@ pub fn compile_with_options(
                         cmd.arg("-fuse-ld=lld");
                     }
                 }
-                if has_objc_sources && apple_target {
+                if has_objc_sources && apple_target && !use_obj_cache {
                     cmd.arg("-fobjc-arc");
                 }
                 if is_target_gpu_bundle && !is_target_win_bundle && opts.output_kind == OutputKind::Executable && !opts.debug_info {
                     cmd.arg("-s");
                 }
-                cmd.args([
-                    "-Wno-override-module",
-                    tmp_ll.to_str().unwrap(),
-                    rt_input_path.to_str().unwrap(),
-                ]);
-                for csrc in &all_c_sources {
-                    cmd.arg(csrc.to_str().unwrap());
+                if use_gc_sections {
+                    if apple_target {
+                        cmd.arg("-Wl,-dead_strip");
+                    } else {
+                        cmd.arg("-Wl,--gc-sections");
+                    }
+                }
+                if do_strip {
+                    if apple_target {
+                        cmd.args(["-Wl,-x", "-Wl,-S"]);
+                    } else {
+                        cmd.arg("-Wl,-s");
+                    }
+                }
+                cmd.arg("-Wno-override-module");
+                if use_obj_cache {
+                    for uo in &compiled_ir_inputs {
+                        cmd.arg(uo.to_str().unwrap());
+                    }
+                    cmd.arg(rt_input_path.to_str().unwrap());
+                    for co in &compiled_c_inputs {
+                        cmd.arg(co.to_str().unwrap());
+                    }
+                } else {
+                    cmd.args([
+                        tmp_ll.to_str().unwrap(),
+                        rt_input_path.to_str().unwrap(),
+                    ]);
+                    for csrc in &all_c_sources {
+                        cmd.arg(csrc.to_str().unwrap());
+                    }
                 }
                 for dir in &opts.link_dirs {
                     cmd.arg(format!("-L{}", dir));
@@ -753,14 +1237,19 @@ pub fn compile_with_options(
 
     let _ = fs::remove_file(&tmp_ll);
     let _ = fs::remove_file(&tmp_rt);
+    for p in &temp_objs_to_clean {
+        let _ = fs::remove_file(p);
+    }
     res?;
 
     let binary_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(BuildArtifact {
         output_path: output_path.display().to_string(),
-        llvm_ir_bytes: ir.len(),
+        llvm_ir_bytes: total_ir_bytes,
         binary_bytes,
         opt_level: opt_flag.to_string(),
+        cached_objects,
+        compiled_objects,
     })
 }
 
@@ -1058,6 +1547,228 @@ pub fn compile_and_run_for_test(
     Ok((art, out))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CAbiArch {
+    Aarch64,
+    X86_64SysV,
+    X86_64Win64,
+}
+
+impl CAbiArch {
+    fn from_triple(triple: Option<&str>) -> Self {
+        if let Some(t) = triple {
+            let tl = t.to_ascii_lowercase();
+            if tl.contains("aarch64") || tl.contains("arm64") {
+                return Self::Aarch64;
+            }
+            if tl.contains("windows") || tl.contains("msvc") || tl.contains("mingw") {
+                return Self::X86_64Win64;
+            }
+            if tl.contains("x86_64") || tl.contains("amd64") {
+                return Self::X86_64SysV;
+            }
+        }
+        if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else if cfg!(target_os = "windows") {
+            Self::X86_64Win64
+        } else {
+            Self::X86_64SysV
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CAbiStructMode {
+    /// Passed and returned directly as a single LLVM register value (e.g. `i64`, `[2 x i64]`, `[2 x double]`, `[4 x float]`).
+    Direct { llvm_ty: String, slot_bytes: usize },
+    /// SysV x86_64 two-eightbyte register pair: passed as 2 scalar params `(eb0, eb1)`, returned as `{ eb0, eb1 }`.
+    Pair { eb0: String, eb1: String },
+    /// Indirect memory pass: param via `ptr` (or `ptr byval([size x i8]) align <align>` on SysV x86_64);
+    /// return via hidden first `ptr sret([size x i8]) align <align>` parameter with `void` return.
+    Indirect { size: usize, align: usize, use_byval: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CAbiLeafKind {
+    F32,
+    F64,
+    Int,
+}
+
+fn collect_c_abi_leaves(
+    ty: &TypeExpr,
+    base_off: usize,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    out: &mut Vec<(usize, usize, CAbiLeafKind)>,
+) {
+    let resolved = resolve_alias_ty(ty, aliases);
+    match resolved {
+        TypeExpr::Named { name, args, .. } => {
+            if let Some(sk) = ScalarKind::from_name(&name) {
+                let kind = match sk {
+                    ScalarKind::F32 => CAbiLeafKind::F32,
+                    ScalarKind::F64 => CAbiLeafKind::F64,
+                    _ => CAbiLeafKind::Int,
+                };
+                out.push((base_off, sk.byte_size(), kind));
+            } else if name == "Bool" {
+                out.push((base_off, 1, CAbiLeafKind::Int));
+            } else if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr") {
+                out.push((base_off, 8, CAbiLeafKind::Int));
+            } else if args.is_empty() {
+                if let Some(cl) = records.get(&name).and_then(|r| r.c_layout.as_ref()) {
+                    for f in &cl.fields {
+                        collect_c_abi_leaves(&f.ty, base_off + f.byte_offset, aliases, records, out);
+                    }
+                } else {
+                    out.push((base_off, 8, CAbiLeafKind::Int));
+                }
+            } else {
+                out.push((base_off, 8, CAbiLeafKind::Int));
+            }
+        }
+        TypeExpr::Array { elem, len, .. } => {
+            let mut one = Vec::new();
+            collect_c_abi_leaves(&elem, 0, aliases, records, &mut one);
+            let elem_sz = one
+                .iter()
+                .map(|(o, s, _)| o + s)
+                .max()
+                .unwrap_or(8);
+            for i in 0..len {
+                for &(o, s, k) in &one {
+                    out.push((base_off + i * elem_sz + o, s, k));
+                }
+            }
+        }
+        _ => out.push((base_off, 8, CAbiLeafKind::Int)),
+    }
+}
+
+fn c_struct_layout_of_ty(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> Option<StructByteLayout> {
+    match resolve_alias_ty(ty, aliases) {
+        TypeExpr::Named { name, args, .. } if args.is_empty() => {
+            records.get(&name).and_then(|r| r.c_layout.clone())
+        }
+        _ => None,
+    }
+}
+
+fn classify_c_struct_abi(
+    arch: CAbiArch,
+    lay: &StructByteLayout,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> CAbiStructMode {
+    let sz = lay.size.max(1);
+    let align = lay.align.max(1);
+    let mut leaves = Vec::new();
+    for f in &lay.fields {
+        collect_c_abi_leaves(&f.ty, f.byte_offset, aliases, records, &mut leaves);
+    }
+    match arch {
+        CAbiArch::Aarch64 => {
+            if !lay.is_packed && !lay.is_union && !leaves.is_empty() && leaves.len() <= 4 {
+                if leaves.iter().all(|&(_, _, k)| k == CAbiLeafKind::F32) && sz == leaves.len() * 4 {
+                    let ty = if leaves.len() == 1 {
+                        "float".to_string()
+                    } else {
+                        format!("[{} x float]", leaves.len())
+                    };
+                    return CAbiStructMode::Direct { llvm_ty: ty, slot_bytes: sz };
+                }
+                if leaves.iter().all(|&(_, _, k)| k == CAbiLeafKind::F64) && sz == leaves.len() * 8 {
+                    let ty = if leaves.len() == 1 {
+                        "double".to_string()
+                    } else {
+                        format!("[{} x double]", leaves.len())
+                    };
+                    return CAbiStructMode::Direct { llvm_ty: ty, slot_bytes: sz };
+                }
+            }
+            if sz <= 1 {
+                CAbiStructMode::Direct { llvm_ty: "i8".into(), slot_bytes: 1 }
+            } else if sz <= 2 {
+                CAbiStructMode::Direct { llvm_ty: "i16".into(), slot_bytes: 2 }
+            } else if sz <= 4 {
+                CAbiStructMode::Direct { llvm_ty: "i32".into(), slot_bytes: 4 }
+            } else if sz <= 8 {
+                CAbiStructMode::Direct { llvm_ty: "i64".into(), slot_bytes: 8 }
+            } else if sz <= 16 {
+                CAbiStructMode::Direct { llvm_ty: "[2 x i64]".into(), slot_bytes: 16 }
+            } else {
+                CAbiStructMode::Indirect { size: sz, align, use_byval: false }
+            }
+        }
+        CAbiArch::X86_64SysV => {
+            if sz > 16 || lay.is_packed {
+                return CAbiStructMode::Indirect { size: sz, align, use_byval: true };
+            }
+            let classify_eb = |eb_idx: usize| -> String {
+                let start = eb_idx * 8;
+                let end = sz.min(start + 8);
+                let mut any_int = false;
+                let mut f32_cnt = 0usize;
+                let mut f64_cnt = 0usize;
+                let mut max_end = start;
+                for &(off, lsz, kind) in &leaves {
+                    let lend = off + lsz;
+                    if lend > start && off < end {
+                        if lend.min(end) > max_end {
+                            max_end = lend.min(end);
+                        }
+                        match kind {
+                            CAbiLeafKind::Int => any_int = true,
+                            CAbiLeafKind::F32 => f32_cnt += 1,
+                            CAbiLeafKind::F64 => f64_cnt += 1,
+                        }
+                    }
+                }
+                if !any_int && (f32_cnt > 0 || f64_cnt > 0) {
+                    if f64_cnt > 0 {
+                        "double".to_string()
+                    } else if f32_cnt >= 2 {
+                        "<2 x float>".to_string()
+                    } else {
+                        "float".to_string()
+                    }
+                } else {
+                    let span = (max_end.saturating_sub(start)).max(1);
+                    if span <= 1 {
+                        "i8".to_string()
+                    } else if span <= 2 {
+                        "i16".to_string()
+                    } else if span <= 4 {
+                        "i32".to_string()
+                    } else {
+                        "i64".to_string()
+                    }
+                }
+            };
+            let eb0 = classify_eb(0);
+            if sz <= 8 {
+                CAbiStructMode::Direct { llvm_ty: eb0, slot_bytes: 8 }
+            } else {
+                let eb1 = classify_eb(1);
+                CAbiStructMode::Pair { eb0, eb1 }
+            }
+        }
+        CAbiArch::X86_64Win64 => match sz {
+            1 => CAbiStructMode::Direct { llvm_ty: "i8".into(), slot_bytes: 1 },
+            2 => CAbiStructMode::Direct { llvm_ty: "i16".into(), slot_bytes: 2 },
+            4 => CAbiStructMode::Direct { llvm_ty: "i32".into(), slot_bytes: 4 },
+            8 => CAbiStructMode::Direct { llvm_ty: "i64".into(), slot_bytes: 8 },
+            _ => CAbiStructMode::Indirect { size: sz, align, use_byval: false },
+        },
+    }
+}
+
 fn llvm_c_abi_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> &'static str {
     match resolve_alias_ty(ty, aliases) {
         TypeExpr::Named { name, .. } => match ScalarKind::from_name(&name) {
@@ -1078,19 +1789,150 @@ fn llvm_c_abi_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> &'sta
     }
 }
 
-fn emit_export_wrapper(
+fn llvm_c_decl_sig(
+    params: &[ParamDecl],
+    ret_ty: Option<&TypeExpr>,
+    is_variadic: bool,
+    arch: CAbiArch,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> (String, Vec<String>) {
+    let mut ptypes: Vec<String> = Vec::new();
+    let ret_llvm = if let Some(rt) = ret_ty {
+        if let Some(lay) = c_struct_layout_of_ty(rt, aliases, records) {
+            match classify_c_struct_abi(arch, &lay, aliases, records) {
+                CAbiStructMode::Direct { llvm_ty, .. } => llvm_ty,
+                CAbiStructMode::Pair { eb0, eb1 } => format!("{{ {}, {} }}", eb0, eb1),
+                CAbiStructMode::Indirect { size, align, .. } => {
+                    ptypes.push(format!("ptr sret([{} x i8]) align {}", size, align));
+                    "void".to_string()
+                }
+            }
+        } else {
+            llvm_c_abi_type(rt, aliases).to_string()
+        }
+    } else {
+        "void".to_string()
+    };
+    for p in params {
+        if let Some(lay) = c_struct_layout_of_ty(&p.ty, aliases, records) {
+            match classify_c_struct_abi(arch, &lay, aliases, records) {
+                CAbiStructMode::Direct { llvm_ty, .. } => ptypes.push(llvm_ty),
+                CAbiStructMode::Pair { eb0, eb1 } => {
+                    ptypes.push(eb0);
+                    ptypes.push(eb1);
+                }
+                CAbiStructMode::Indirect { size, align, use_byval } => {
+                    if use_byval {
+                        ptypes.push(format!("ptr byval([{} x i8]) align {}", size, align));
+                    } else {
+                        ptypes.push("ptr".to_string());
+                    }
+                }
+            }
+        } else {
+            ptypes.push(llvm_c_abi_type(&p.ty, aliases).to_string());
+        }
+    }
+    if is_variadic {
+        ptypes.push("...".to_string());
+    }
+    (ret_llvm, ptypes)
+}
+
+fn emit_c_abi_wrapper(
     f: &FnDecl,
     cname: &str,
+    linkage: &str,
+    arch: CAbiArch,
     aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    has_drops: bool,
 ) -> String {
-    let ret_llvm = match &f.ret_ty {
-        Some(rt) => llvm_c_abi_type(rt, aliases),
-        None => "void",
-    };
     let mut sig_params = Vec::new();
     let mut conv_lines = String::new();
     let mut call_args = Vec::new();
+    let mut temp_objs: Vec<String> = Vec::new();
+
+    if has_drops {
+        conv_lines.push_str("  call void @__tenon_init_drops()\n");
+    }
+
+    let ret_struct = f
+        .ret_ty
+        .as_ref()
+        .and_then(|rt| c_struct_layout_of_ty(rt, aliases, records))
+        .map(|lay| {
+            let mode = classify_c_struct_abi(arch, &lay, aliases, records);
+            (lay, mode)
+        });
+
+    let (ret_llvm, has_sret) = match &ret_struct {
+        Some((_, CAbiStructMode::Direct { llvm_ty, .. })) => (llvm_ty.clone(), false),
+        Some((_, CAbiStructMode::Pair { eb0, eb1 })) => (format!("{{ {}, {} }}", eb0, eb1), false),
+        Some((_, CAbiStructMode::Indirect { size, align, .. })) => {
+            sig_params.push(format!("ptr sret([{} x i8]) align {} %c_sret", size, align));
+            ("void".to_string(), true)
+        }
+        None => (
+            match &f.ret_ty {
+                Some(rt) => llvm_c_abi_type(rt, aliases).to_string(),
+                None => "void".to_string(),
+            },
+            false,
+        ),
+    };
+
     for (i, p) in f.params.iter().enumerate() {
+        if let Some(lay) = c_struct_layout_of_ty(&p.ty, aliases, records) {
+            let mode = classify_c_struct_abi(arch, &lay, aliases, records);
+            let obj = format!("%tn_obj_{}", i);
+            let dp_i = format!("%tn_dpi_{}", i);
+            let dp = format!("%tn_dp_{}", i);
+            conv_lines.push_str(&format!(
+                "  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n",
+                obj, lay.size, dp_i, obj, dp, dp_i
+            ));
+            match mode {
+                CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                    let arg = format!("%c_arg_{}", i);
+                    sig_params.push(format!("{} {}", llvm_ty, arg));
+                    let tmp = format!("%c_tmp_{}", i);
+                    let alloc_sz = slot_bytes.max(lay.size).max(8);
+                    conv_lines.push_str(&format!(
+                        "  {} = alloca [{} x i8], align {}\n  store {} {}, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        tmp, alloc_sz, lay.align.max(8), llvm_ty, arg, tmp, dp, tmp, lay.size
+                    ));
+                }
+                CAbiStructMode::Pair { eb0, eb1 } => {
+                    let a0 = format!("%c_arg_{}_0", i);
+                    let a1 = format!("%c_arg_{}_1", i);
+                    sig_params.push(format!("{} {}", eb0, a0));
+                    sig_params.push(format!("{} {}", eb1, a1));
+                    let tmp = format!("%c_tmp_{}", i);
+                    let p1 = format!("%c_tmp1_{}", i);
+                    conv_lines.push_str(&format!(
+                        "  {} = alloca [16 x i8], align 8\n  store {} {}, ptr {}\n  {} = getelementptr i8, ptr {}, i64 8\n  store {} {}, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        tmp, eb0, a0, tmp, p1, tmp, eb1, a1, p1, dp, tmp, lay.size
+                    ));
+                }
+                CAbiStructMode::Indirect { size, align, use_byval } => {
+                    let arg = format!("%c_arg_{}", i);
+                    if use_byval {
+                        sig_params.push(format!("ptr byval([{} x i8]) align {} {}", size, align, arg));
+                    } else {
+                        sig_params.push(format!("ptr {}", arg));
+                    }
+                    conv_lines.push_str(&format!(
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        dp, arg, lay.size
+                    ));
+                }
+            }
+            call_args.push(format!("i64 {}", obj));
+            temp_objs.push(obj);
+            continue;
+        }
         let cty = llvm_c_abi_type(&p.ty, aliases);
         let arg = format!("%c_arg_{}", i);
         sig_params.push(format!("{} {}", cty, arg));
@@ -1124,40 +1966,74 @@ fn emit_export_wrapper(
         }
         call_args.push(format!("i64 {}", tn_val));
     }
+
     let mut body = conv_lines;
     body.push_str(&format!(
         "  %raw_ret = call i64 @tenon_fn_{}({})\n",
         sanitize(&f.name),
         call_args.join(", ")
     ));
-    match ret_llvm {
-        "void" => body.push_str("  ret void\n"),
-        "i8" | "i16" | "i32" => {
-            body.push_str(&format!(
-                "  %out = trunc i64 %raw_ret to {}\n  ret {} %out\n",
-                ret_llvm, ret_llvm
-            ));
+    for t in &temp_objs {
+        body.push_str(&format!("  call void @__tn_rc_dec(i64 {})\n", t));
+    }
+
+    if let Some((lay, mode)) = ret_struct {
+        body.push_str(
+            "  %ret_dpi = call i64 @tenon_cstruct_data_ptr(i64 %raw_ret)\n  %ret_dp = inttoptr i64 %ret_dpi to ptr\n",
+        );
+        match mode {
+            CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                let alloc_sz = slot_bytes.max(lay.size).max(8);
+                body.push_str(&format!(
+                    "  %ret_tmp = alloca [{} x i8], align {}\n  store [{} x i8] zeroinitializer, ptr %ret_tmp\n  call void @llvm.memcpy.p0.p0.i64(ptr %ret_tmp, ptr %ret_dp, i64 {}, i1 false)\n  %out = load {}, ptr %ret_tmp\n  call void @__tn_rc_dec(i64 %raw_ret)\n  ret {} %out\n",
+                    alloc_sz, lay.align.max(8), alloc_sz, lay.size, llvm_ty, llvm_ty
+                ));
+            }
+            CAbiStructMode::Pair { eb0, eb1 } => {
+                body.push_str(&format!(
+                    "  %ret_tmp = alloca [16 x i8], align 8\n  store [16 x i8] zeroinitializer, ptr %ret_tmp\n  call void @llvm.memcpy.p0.p0.i64(ptr %ret_tmp, ptr %ret_dp, i64 {}, i1 false)\n  %r0 = load {}, ptr %ret_tmp\n  %ret_p1 = getelementptr i8, ptr %ret_tmp, i64 8\n  %r1 = load {}, ptr %ret_p1\n  %agg0 = insertvalue {{ {}, {} }} undef, {} %r0, 0\n  %agg1 = insertvalue {{ {}, {} }} %agg0, {} %r1, 1\n  call void @__tn_rc_dec(i64 %raw_ret)\n  ret {{ {}, {} }} %agg1\n",
+                    lay.size, eb0, eb1, eb0, eb1, eb0, eb0, eb1, eb1, eb0, eb1
+                ));
+            }
+            CAbiStructMode::Indirect { .. } => {
+                let _ = has_sret;
+                body.push_str(&format!(
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr %c_sret, ptr %ret_dp, i64 {}, i1 false)\n  call void @__tn_rc_dec(i64 %raw_ret)\n  ret void\n",
+                    lay.size
+                ));
+            }
         }
-        "i1" => {
-            body.push_str("  %out = icmp ne i64 %raw_ret, 0\n  ret i1 %out\n");
-        }
-        "float" => {
-            body.push_str(
-                "  %r32 = trunc i64 %raw_ret to i32\n  %out = bitcast i32 %r32 to float\n  ret float %out\n",
-            );
-        }
-        "double" => {
-            body.push_str("  %out = bitcast i64 %raw_ret to double\n  ret double %out\n");
-        }
-        "ptr" => {
-            body.push_str("  %out = inttoptr i64 %raw_ret to ptr\n  ret ptr %out\n");
-        }
-        _ => {
-            body.push_str("  ret i64 %raw_ret\n");
+    } else {
+        match ret_llvm.as_str() {
+            "void" => body.push_str("  ret void\n"),
+            "i8" | "i16" | "i32" => {
+                body.push_str(&format!(
+                    "  %out = trunc i64 %raw_ret to {}\n  ret {} %out\n",
+                    ret_llvm, ret_llvm
+                ));
+            }
+            "i1" => {
+                body.push_str("  %out = icmp ne i64 %raw_ret, 0\n  ret i1 %out\n");
+            }
+            "float" => {
+                body.push_str(
+                    "  %r32 = trunc i64 %raw_ret to i32\n  %out = bitcast i32 %r32 to float\n  ret float %out\n",
+                );
+            }
+            "double" => {
+                body.push_str("  %out = bitcast i64 %raw_ret to double\n  ret double %out\n");
+            }
+            "ptr" => {
+                body.push_str("  %out = inttoptr i64 %raw_ret to ptr\n  ret ptr %out\n");
+            }
+            _ => {
+                body.push_str("  ret i64 %raw_ret\n");
+            }
         }
     }
     format!(
-        "define {} @{}({}) {{\nentry:\n{}}}\n",
+        "define {}{} @{}({}) {{\nentry:\n{}}}\n",
+        linkage,
         ret_llvm,
         cname,
         sig_params.join(", "),
@@ -1179,6 +2055,15 @@ pub fn emit_llvm_ir_with_build_options(
     program: &Program,
     opts: &BuildOptions,
 ) -> Result<String, String> {
+    let mut units = emit_llvm_ir_units_with_build_options(program, opts, false)?;
+    Ok(units.pop().map(|(_, ir)| ir).unwrap_or_default())
+}
+
+pub fn emit_llvm_ir_units_with_build_options(
+    program: &Program,
+    opts: &BuildOptions,
+    split_by_package: bool,
+) -> Result<Vec<(u32, String)>, String> {
     let debug_info = opts.debug_info;
     let proved_safe_indices = &opts.proved_safe_indices;
     let proved_no_overflow = &opts.proved_no_overflow;
@@ -1235,6 +2120,11 @@ pub fn emit_llvm_ir_with_build_options(
     enum_tags.insert("None".into(), TAG_NONE);
     enum_tags.insert("Some".into(), TAG_SOME);
 
+    let drop_types: BTreeSet<String> = prepared
+        .drop_impls
+        .iter()
+        .map(|d| d.target_type.clone())
+        .collect();
     let mut next_rec_tag = TAG_RECORD_BASE;
     let mut next_enum_tag = TAG_ENUM_BASE;
     for item in &program.items {
@@ -1277,6 +2167,7 @@ pub fn emit_llvm_ir_with_build_options(
                         rc_mask: rc_mask as i64,
                         where_clauses: r.where_clauses.clone(),
                         c_layout,
+                        has_drop: drop_types.contains(&r.name),
                     },
                 );
                 next_rec_tag += 1;
@@ -1301,6 +2192,7 @@ pub fn emit_llvm_ir_with_build_options(
                         rc_mask: 0,
                         where_clauses: Vec::new(),
                         c_layout,
+                        has_drop: false,
                     },
                 );
             }
@@ -1357,14 +2249,19 @@ pub fn emit_llvm_ir_with_build_options(
             },
         );
     }
+    let c_abi_arch = CAbiArch::from_triple(target_triple);
     for (ename, ef) in &extern_fns {
+        let ret_is_cstruct = ef
+            .ret_ty
+            .as_ref()
+            .is_some_and(|rt| c_struct_layout_of_ty(rt, &alias_bases, &records).is_some());
         fn_metas.insert(
             ename.clone(),
             LlvmFnMeta {
                 params_inout: vec![false; ef.params.len()],
                 param_tys: ef.params.iter().map(|p| p.ty.clone()).collect(),
                 ret_ty: ef.ret_ty.clone(),
-                returns_rc: false,
+                returns_rc: ret_is_cstruct,
             },
         );
     }
@@ -1414,8 +2311,6 @@ pub fn emit_llvm_ir_with_build_options(
     // DWARF debug info metadata builder (allocated IDs >= 100 so TBAA !0..!10 stay untouched!)
     let mut next_md_id: u32 = 110;
     let mut dbg_files: Vec<(u32, String, String)> = Vec::new();
-    let mut dbg_subprograms: Vec<(u32, String, String, u32, u32)> = Vec::new();
-    let mut dbg_locs: Vec<(u32, u32, u32, u32)> = Vec::new();
     if debug_info {
         let files = if program.source_files.is_empty() {
             vec!["main.tn".to_string()]
@@ -1436,6 +2331,29 @@ pub fn emit_llvm_ir_with_build_options(
             let fid = next_md_id;
             next_md_id += 1;
             dbg_files.push((fid, fname, dir));
+        }
+    }
+    let dbg_unit_md_start = next_md_id;
+
+    let mut drop_registrations: Vec<(i64, String, bool)> = Vec::new();
+    let mut drop_tags: BTreeSet<i64> = BTreeSet::new();
+    for ds in &prepared.drop_impls {
+        if !fn_metas.contains_key(&ds.fn_name) {
+            continue;
+        }
+        if let Some(rl) = records.get(&ds.target_type) {
+            if rl.c_layout.is_none() {
+                drop_tags.insert(rl.tag);
+                drop_registrations.push((rl.tag, ds.fn_name.clone(), ds.is_inout_self));
+            }
+        }
+        for (vname, vl) in &enum_variants {
+            if !vname.contains('.') && vl.enum_name == ds.target_type {
+                if let Some(&vtag) = enum_tags.get(vname) {
+                    drop_tags.insert(vtag);
+                    drop_registrations.push((vtag, ds.fn_name.clone(), ds.is_inout_self));
+                }
+            }
         }
     }
 
@@ -1479,17 +2397,91 @@ pub fn emit_llvm_ir_with_build_options(
         }
     }
 
+    struct IrUnitAcc {
+        fn_defs: String,
+        string_globals: Vec<(String, String)>,
+        string_intern: BTreeMap<String, String>,
+        unit_enum_tags: BTreeSet<i64>,
+        dbg_subprograms: Vec<(u32, String, String, u32, u32)>,
+        dbg_locs: Vec<(u32, u32, u32, u32)>,
+        next_md_id: u32,
+    }
+
+    let pkg_of_fn = |f: &FnDecl| -> u32 {
+        program
+            .file_packages
+            .get(f.span.file_id as usize)
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut distinct_pkgs: BTreeSet<u32> = BTreeSet::new();
+    if split_by_package {
+        for f in &sync_fns {
+            distinct_pkgs.insert(pkg_of_fn(f));
+        }
+        for f in &async_fns {
+            distinct_pkgs.insert(pkg_of_fn(f));
+        }
+    }
+    let multi_unit = split_by_package && distinct_pkgs.len() >= 2;
+    let root_pkg_id = if multi_unit {
+        sync_fns
+            .iter()
+            .find(|f| f.name == "main")
+            .map(|f| pkg_of_fn(f))
+            .or_else(|| distinct_pkgs.iter().next_back().copied())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut units: BTreeMap<u32, IrUnitAcc> = BTreeMap::new();
+    fn get_unit<'a>(
+        units: &'a mut BTreeMap<u32, IrUnitAcc>,
+        pkg_id: u32,
+        md_start: u32,
+    ) -> &'a mut IrUnitAcc {
+        units.entry(pkg_id).or_insert_with(|| IrUnitAcc {
+            fn_defs: String::new(),
+            string_globals: Vec::new(),
+            string_intern: BTreeMap::new(),
+            unit_enum_tags: BTreeSet::new(),
+            dbg_subprograms: Vec::new(),
+            dbg_locs: Vec::new(),
+            next_md_id: md_start,
+        })
+    }
+    let _ = get_unit(&mut units, root_pkg_id, dbg_unit_md_start);
+    // Keep unused single-unit scratch vars eliminated cleanly
+    let _ = (&mut fn_defs, &mut string_globals, &mut string_intern, &mut unit_enum_tags);
+
+    let is_bare_target = opts.output_kind == OutputKind::Object
+        || opts
+            .resolved_target
+            .as_ref()
+            .is_some_and(|t| t.freestanding || t.is_wasm());
+    let enable_trace_flag = !is_bare_target
+        && !opts.optimize_size
+        && !matches!(opts.opt_level.as_str(), "O3" | "-O3" | "Os" | "-Os" | "Oz" | "-Oz")
+        || (!is_bare_target && debug_info);
+
     for f in &sync_fns {
+        let uid = if multi_unit { pkg_of_fn(f) } else { 0 };
+        let spfx = if multi_unit {
+            format!(".u{}.str.", uid)
+        } else {
+            ".str.".to_string()
+        };
+        let acc = get_unit(&mut units, uid, dbg_unit_md_start);
         let sp_id = if debug_info {
-            let id = next_md_id;
-            next_md_id += 1;
+            let id = acc.next_md_id;
+            acc.next_md_id += 1;
             let file_md = dbg_files
                 .get(f.span.file_id as usize)
                 .or_else(|| dbg_files.first())
                 .map(|(id, _, _)| *id)
                 .unwrap_or(110);
             let line = f.span.line.max(1) as u32;
-            dbg_subprograms.push((
+            acc.dbg_subprograms.push((
                 id,
                 f.name.clone(),
                 format!("tenon_fn_{}", sanitize(&f.name)),
@@ -1524,13 +2516,20 @@ pub fn emit_llvm_ir_with_build_options(
             &opt_unboxed_fns,
             &opt_unboxed_methods,
             checked_overflow,
-            &mut string_globals,
-            &mut string_intern,
-            &mut unit_enum_tags,
+            &mut acc.string_globals,
+            &mut acc.string_intern,
+            &mut acc.unit_enum_tags,
             sp_id,
-            &mut dbg_locs,
-            &mut next_md_id,
+            &mut acc.dbg_locs,
+            &mut acc.next_md_id,
         );
+        cg.source_files = &program.source_files;
+        cg.drop_tags = &drop_tags;
+        cg.has_drops = !drop_registrations.is_empty();
+        cg.c_abi_arch = c_abi_arch;
+        cg.cross_unit_linkage = multi_unit;
+        cg.string_prefix = spfx.clone();
+        cg.enable_trace = enable_trace_flag;
         let is_user_pub_method = f.is_pub
             && f.name.starts_with("__m__")
             && (f.span.file_id == 0
@@ -1539,8 +2538,8 @@ pub fn emit_llvm_ir_with_build_options(
                     .source_files
                     .get(f.span.file_id as usize)
                     .is_some_and(|p| !p.contains("/std/") && !p.starts_with("std/")));
-        fn_defs.push_str(&cg.emit_sync_fn(f, is_user_pub_method)?);
-        fn_defs.push('\n');
+        acc.fn_defs.push_str(&cg.emit_sync_fn(f, is_user_pub_method)?);
+        acc.fn_defs.push('\n');
         if let Some(sret_lay) = sret_pod_fns.get(&f.name).cloned() {
             let mut cg_sret = LlvmFnGen::new(
                 &alias_bases,
@@ -1566,15 +2565,19 @@ pub fn emit_llvm_ir_with_build_options(
                 &opt_unboxed_fns,
                 &opt_unboxed_methods,
                 checked_overflow,
-                &mut string_globals,
-                &mut string_intern,
-                &mut unit_enum_tags,
+                &mut acc.string_globals,
+                &mut acc.string_intern,
+                &mut acc.unit_enum_tags,
                 None,
-                &mut dbg_locs,
-                &mut next_md_id,
+                &mut acc.dbg_locs,
+                &mut acc.next_md_id,
             );
-            fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
-            fn_defs.push('\n');
+            cg_sret.drop_tags = &drop_tags;
+            cg_sret.c_abi_arch = c_abi_arch;
+            cg_sret.cross_unit_linkage = multi_unit;
+            cg_sret.string_prefix = spfx.clone();
+            acc.fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
+            acc.fn_defs.push('\n');
         }
         if opt_unboxed_fns.contains(&f.name) {
             let mut cg_opt = LlvmFnGen::new(
@@ -1601,19 +2604,45 @@ pub fn emit_llvm_ir_with_build_options(
                 &opt_unboxed_fns,
                 &opt_unboxed_methods,
                 checked_overflow,
-                &mut string_globals,
-                &mut string_intern,
-                &mut unit_enum_tags,
+                &mut acc.string_globals,
+                &mut acc.string_intern,
+                &mut acc.unit_enum_tags,
                 None,
-                &mut dbg_locs,
-                &mut next_md_id,
+                &mut acc.dbg_locs,
+                &mut acc.next_md_id,
             );
-            fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
-            fn_defs.push('\n');
+            cg_opt.drop_tags = &drop_tags;
+            cg_opt.c_abi_arch = c_abi_arch;
+            cg_opt.cross_unit_linkage = multi_unit;
+            cg_opt.string_prefix = spfx.clone();
+            acc.fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
+            acc.fn_defs.push('\n');
         }
         if let Some(cname) = extract_export_name(&f.attrs, &f.name) {
-            fn_defs.push_str(&emit_export_wrapper(f, &cname, &alias_bases));
-            fn_defs.push('\n');
+            acc.fn_defs.push_str(&emit_c_abi_wrapper(
+                f,
+                &cname,
+                "",
+                c_abi_arch,
+                &alias_bases,
+                &records,
+                !drop_registrations.is_empty(),
+            ));
+            acc.fn_defs.push('\n');
+        }
+        if prepared.c_callbacks.contains(&f.name) {
+            let ccb_sym = format!("__tenon_ccb_{}", sanitize(&f.name));
+            let ccb_link = if multi_unit { "hidden " } else { "internal " };
+            acc.fn_defs.push_str(&emit_c_abi_wrapper(
+                f,
+                &ccb_sym,
+                ccb_link,
+                c_abi_arch,
+                &alias_bases,
+                &records,
+                false,
+            ));
+            acc.fn_defs.push('\n');
         }
     }
 
@@ -1621,6 +2650,12 @@ pub fn emit_llvm_ir_with_build_options(
         if layout.fields.is_empty() || layout.c_layout.is_some() {
             continue;
         }
+        let acc = get_unit(&mut units, root_pkg_id, dbg_unit_md_start);
+        let spfx = if multi_unit {
+            format!(".u{}.str.", root_pkg_id)
+        } else {
+            ".str.".to_string()
+        };
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -1645,18 +2680,29 @@ pub fn emit_llvm_ir_with_build_options(
             &opt_unboxed_fns,
             &opt_unboxed_methods,
             checked_overflow,
-            &mut string_globals,
-            &mut string_intern,
-            &mut unit_enum_tags,
+            &mut acc.string_globals,
+            &mut acc.string_intern,
+            &mut acc.unit_enum_tags,
             None,
-            &mut dbg_locs,
-            &mut next_md_id,
+            &mut acc.dbg_locs,
+            &mut acc.next_md_id,
         );
-        fn_defs.push_str(&cg.emit_record_parser(rname, layout)?);
-        fn_defs.push('\n');
+        cg.drop_tags = &drop_tags;
+        cg.c_abi_arch = c_abi_arch;
+        cg.cross_unit_linkage = multi_unit;
+        cg.string_prefix = spfx;
+        acc.fn_defs.push_str(&cg.emit_record_parser(rname, layout)?);
+        acc.fn_defs.push('\n');
     }
 
     for f in &async_fns {
+        let uid = if multi_unit { pkg_of_fn(f) } else { 0 };
+        let spfx = if multi_unit {
+            format!(".u{}.str.", uid)
+        } else {
+            ".str.".to_string()
+        };
+        let acc = get_unit(&mut units, uid, dbg_unit_md_start);
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -1681,29 +2727,82 @@ pub fn emit_llvm_ir_with_build_options(
             &opt_unboxed_fns,
             &opt_unboxed_methods,
             checked_overflow,
-            &mut string_globals,
-            &mut string_intern,
-            &mut unit_enum_tags,
+            &mut acc.string_globals,
+            &mut acc.string_intern,
+            &mut acc.unit_enum_tags,
             None,
-            &mut dbg_locs,
-            &mut next_md_id,
+            &mut acc.dbg_locs,
+            &mut acc.next_md_id,
         );
-        fn_defs.push_str(&cg.emit_async_fn(f)?);
-        fn_defs.push('\n');
+        cg.drop_tags = &drop_tags;
+        cg.has_drops = !drop_registrations.is_empty();
+        cg.c_abi_arch = c_abi_arch;
+        cg.cross_unit_linkage = multi_unit;
+        cg.string_prefix = spfx;
+        acc.fn_defs.push_str(&cg.emit_async_fn(f)?);
+        acc.fn_defs.push('\n');
     }
 
-    let uses_sync = ir_uses_sync_runtime(&fn_defs);
+    let uses_sync = units.values().any(|u| ir_uses_sync_runtime(&u.fn_defs));
 
-    let mut ir = String::new();
-    ir.push_str("; Generated by Tenon LLVM 22 AOT Release Backend\n");
-    if let Some(triple) = target_triple {
-        ir.push_str(&format!("target triple = \"{}\"\n", triple));
+    let mut root_extra_defs = String::new();
+    for vt in &prepared.vtables {
+        let entries: Vec<String> = vt
+            .fn_names
+            .iter()
+            .map(|fn_name| format!("ptr @tenon_fn_{}", sanitize(fn_name)))
+            .collect();
+        let vt_link = if multi_unit { "hidden" } else { "private" };
+        root_extra_defs.push_str(&format!(
+            "@{} = {} constant [{} x ptr] [{}]\n",
+            sanitize(&vt.sym_name),
+            vt_link,
+            entries.len(),
+            entries.join(", ")
+        ));
     }
-    ir.push('\n');
-    ir.push_str("declare void @llvm.assume(i1)\n");
-    ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
-    ir.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
-    // Emit only the LLVM bit/saturating/SIMD intrinsics actually referenced in `fn_defs`
+    if !prepared.vtables.is_empty() {
+        root_extra_defs.push('\n');
+    }
+    if !drop_registrations.is_empty() {
+        let drop_link = if multi_unit { "hidden" } else { "internal" };
+        root_extra_defs.push_str(&format!("define {} void @__tenon_init_drops() {{\nentry:\n", drop_link));
+        for (i, (tag, fn_name, is_inout)) in drop_registrations.iter().enumerate() {
+            let ptmp = format!("%dp{}", i);
+            root_extra_defs.push_str(&format!(
+                "  {} = ptrtoint ptr @tenon_fn_{} to i64\n",
+                ptmp,
+                sanitize(fn_name)
+            ));
+            root_extra_defs.push_str(&format!(
+                "  call void @tenon_rc_register_drop(i64 {}, i64 {}, i64 {})\n",
+                tag,
+                ptmp,
+                if *is_inout { 1 } else { 0 }
+            ));
+        }
+        root_extra_defs.push_str("  ret void\n}\n\n");
+    }
+
+    let mut all_sym_decls: BTreeMap<String, String> = BTreeMap::new();
+    let mut unit_defined_syms: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    if multi_unit {
+        for (&uid, acc) in &units {
+            let mut defs = BTreeSet::new();
+            for (sym, decl) in extract_sym_decls_from_ir(&acc.fn_defs) {
+                defs.insert(sym.clone());
+                all_sym_decls.entry(sym).or_insert(decl);
+            }
+            if uid == root_pkg_id {
+                for (sym, decl) in extract_sym_decls_from_ir(&root_extra_defs) {
+                    defs.insert(sym.clone());
+                    all_sym_decls.entry(sym).or_insert(decl);
+                }
+            }
+            unit_defined_syms.insert(uid, defs);
+        }
+    }
+
     let optional_intrinsics: &[(&str, &str)] = &[
         ("@llvm.ctlz.i64", "declare i64 @llvm.ctlz.i64(i64, i1)\n"),
         ("@llvm.cttz.i64", "declare i64 @llvm.cttz.i64(i64, i1)\n"),
@@ -1744,171 +2843,187 @@ pub fn emit_llvm_ir_with_build_options(
         ("@llvm.smul.with.overflow.i64", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n"),
         ("@llvm.vector.reduce.add.v16i8", "declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)\n"),
     ];
-    for (needle, decl) in optional_intrinsics {
-        if fn_defs.contains(needle) {
-            ir.push_str(decl);
-        }
-    }
-    ir.push_str("declare void @tenon_rt_assert_fail(i64) cold\n");
-    ir.push_str("declare void @tenon_rt_overflow_trap(i64) cold\n");
-    ir.push_str("declare i64 @tenon_rt_print_int(i64)\n");
-    ir.push_str("declare i64 @tenon_rc_alloc(i64, i64)\n");
-    ir.push_str("declare void @tenon_rc_set_rc_mask(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_rc_inc(i64)\n");
-    ir.push_str("declare void @tenon_rc_dec(i64)\n");
-    ir.push_str("declare void @tenon_rc_free_obj(i64) cold\n");
-    ir.push_str("declare i64 @tenon_rc_ensure_unique(i64) cold\n");
-    ir.push_str("declare i64 @tenon_rc_get_field(i64, i64)\n");
-    ir.push_str("declare void @tenon_rc_set_field(i64, i64, i64)\n");
-    ir.push_str("declare void @tenon_rc_set_field_raw(i64, i64, i64)\n");
-    ir.push_str("declare i64 @tenon_rc_get_tag(i64)\n");
-    ir.push_str("declare i64 @tenon_rc_get_len(i64)\n");
-    ir.push_str("declare i64 @tenon_text_new(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_text_eq(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_list_push(i64, i64) cold\n");
-    ir.push_str("declare i64 @tenon_list_filled(i64, i64, i64)\n");
-    ir.push_str("declare i64 @tenon_flat_list_filled(i64, i64, ptr)\n");
-    ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr) cold\n");
-    ir.push_str("declare i64 @tenon_flat_pod_list_filled(i64, i64, ptr)\n");
-    ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr) cold\n");
-    ir.push_str("declare i64 @tenon_arena_enter()\n");
-    ir.push_str("declare void @tenon_arena_exit(i64)\n");
-    ir.push_str("declare i64 @tenon_list_pop_shrink(i64) cold\n");
-    ir.push_str("declare i64 @tenon_async_frame_alloc(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_async_yield_create(i64)\n");
-    ir.push_str("declare i64 @tenon_async_poll_frame(i64)\n");
-    ir.push_str("declare i64 @tenon_async_block_on(i64)\n");
-    ir.push_str("declare i64 @tenon_cstruct_alloc(i64)\n");
-    ir.push_str("declare i64 @tenon_cstruct_data_ptr(i64)\n");
-    if fn_defs.contains("@tenon_preempt_flag") {
-        ir.push_str("@tenon_preempt_flag = external global i32\n");
-        ir.push_str("declare void @tenon_sched_preempt_point() cold\n");
-    }
-    if fn_defs.contains("@tenon_sched_spawn_owned") {
-        ir.push_str("declare i64 @tenon_sched_spawn_owned(i64)\n");
-    }
-    for spec in CORE_SYSCALLS {
-        let params = vec!["i64"; spec.arity].join(", ");
-        ir.push_str(&format!("declare i64 @{}({})\n", spec.c_symbol, params));
-    }
-    for ef in extern_fns.values() {
-        let ret_llvm = match &ef.ret_ty {
-            Some(rt) => llvm_c_abi_type(rt, &alias_bases),
-            None => "void",
-        };
-        let mut ptypes: Vec<&str> = ef
-            .params
-            .iter()
-            .map(|p| llvm_c_abi_type(&p.ty, &alias_bases))
-            .collect();
-        if ef.is_variadic {
-            ptypes.push("...");
-        }
-        ir.push_str(&format!(
-            "declare {} @{}({})\n",
-            ret_llvm,
-            ef.name,
-            ptypes.join(", ")
-        ));
-    }
-    if uses_sync {
-        ir.push_str(TENON_ATOMIC_RC_IR_HELPERS);
-    } else {
-        ir.push_str(TENON_NONATOMIC_RC_IR_HELPERS);
-    }
-    ir.push_str(TENON_INLINE_IR_HELPERS);
-    ir.push('\n');
 
-    for (gname, text) in &string_globals {
-        let blen = text.len();
-        let words = ((blen + 8) / 8).max(1);
-        if blen == 0 {
+    let mut out_units: Vec<(u32, String)> = Vec::with_capacity(units.len());
+    for (uid, acc) in units {
+        let mut ir = String::new();
+        ir.push_str("; Generated by Tenon LLVM 22 AOT Release Backend\n");
+        if let Some(triple) = target_triple {
+            ir.push_str(&format!("target triple = \"{}\"\n", triple));
+        }
+        ir.push('\n');
+        ir.push_str("declare void @llvm.assume(i1)\n");
+        ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+        ir.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
+        for (needle, decl) in optional_intrinsics {
+            if acc.fn_defs.contains(needle) {
+                ir.push_str(decl);
+            }
+        }
+        ir.push_str("declare void @tenon_rt_assert_fail(i64) cold\n");
+        ir.push_str("declare void @tenon_rt_overflow_trap(i64) cold\n");
+        ir.push_str("declare i64 @tenon_rt_panic(i64, i64, i64) cold\n");
+        ir.push_str("declare void @tenon_trace_push(i64, i64, i64)\n");
+        ir.push_str("declare void @tenon_trace_pop()\n");
+        ir.push_str("declare i64 @tenon_rt_print_int(i64)\n");
+        ir.push_str("declare i64 @tenon_rc_alloc(i64, i64)\n");
+        ir.push_str("declare void @tenon_rc_set_rc_mask(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_rc_inc(i64)\n");
+        ir.push_str("declare void @tenon_rc_dec(i64)\n");
+        ir.push_str("declare void @tenon_rc_free_obj(i64) cold\n");
+        ir.push_str("declare i64 @tenon_rc_ensure_unique(i64) cold\n");
+        ir.push_str("declare i64 @tenon_rc_get_field(i64, i64)\n");
+        ir.push_str("declare void @tenon_rc_set_field(i64, i64, i64)\n");
+        ir.push_str("declare void @tenon_rc_set_field_raw(i64, i64, i64)\n");
+        ir.push_str("declare i64 @tenon_rc_get_tag(i64)\n");
+        ir.push_str("declare i64 @tenon_rc_get_len(i64)\n");
+        ir.push_str("declare void @tenon_rc_register_drop(i64, i64, i64)\n");
+        ir.push_str("declare i64 @tenon_text_new(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_text_eq(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_list_push(i64, i64) cold\n");
+        ir.push_str("declare i64 @tenon_list_filled(i64, i64, i64)\n");
+        ir.push_str("declare i64 @tenon_flat_list_filled(i64, i64, ptr)\n");
+        ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr) cold\n");
+        ir.push_str("declare i64 @tenon_flat_pod_list_filled(i64, i64, ptr)\n");
+        ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr) cold\n");
+        ir.push_str("declare i64 @tenon_arena_enter()\n");
+        ir.push_str("declare void @tenon_arena_exit(i64)\n");
+        ir.push_str("declare i64 @tenon_list_pop_shrink(i64) cold\n");
+        ir.push_str("declare i64 @tenon_async_frame_alloc(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_async_yield_create(i64)\n");
+        ir.push_str("declare i64 @tenon_async_poll_frame(i64)\n");
+        ir.push_str("declare i64 @tenon_async_block_on(i64)\n");
+        ir.push_str("declare i64 @tenon_async_take_result(i64)\n");
+        ir.push_str("declare i64 @tenon_async_wait_hint(i64)\n");
+        ir.push_str("declare i64 @tenon_cstruct_alloc(i64)\n");
+        ir.push_str("declare i64 @tenon_cstruct_data_ptr(i64)\n");
+        if acc.fn_defs.contains("@tenon_preempt_flag") {
+            ir.push_str("@tenon_preempt_flag = external global i32\n");
+            ir.push_str("declare void @tenon_sched_preempt_point() cold\n");
+        }
+        if acc.fn_defs.contains("@tenon_sched_spawn_owned") {
+            ir.push_str("declare i64 @tenon_sched_spawn_owned(i64)\n");
+        }
+        for spec in CORE_SYSCALLS {
+            let params = vec!["i64"; spec.arity].join(", ");
+            ir.push_str(&format!("declare i64 @{}({})\n", spec.c_symbol, params));
+        }
+        for ef in extern_fns.values() {
+            let (ret_llvm, ptypes) = llvm_c_decl_sig(
+                &ef.params,
+                ef.ret_ty.as_ref(),
+                ef.is_variadic,
+                c_abi_arch,
+                &alias_bases,
+                &records,
+            );
             ir.push_str(&format!(
-                "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [1 x i8] }} {{ i64 -1, i64 5, i64 0, i64 1, i64 0, [1 x i8] zeroinitializer }}, align 8\n",
-                gname
+                "declare {} @{}({})\n",
+                ret_llvm,
+                ef.name,
+                ptypes.join(", ")
             ));
+        }
+        if multi_unit {
+            let defined = unit_defined_syms.get(&uid);
+            let combined_ref = if uid == root_pkg_id {
+                format!("{}\n{}", acc.fn_defs, root_extra_defs)
+            } else {
+                acc.fn_defs.clone()
+            };
+            for (sym, decl_line) in &all_sym_decls {
+                if !defined.is_some_and(|d| d.contains(sym)) && ir_mentions_sym(&combined_ref, sym) {
+                    ir.push_str(decl_line);
+                }
+            }
+        }
+        if uses_sync {
+            ir.push_str(TENON_ATOMIC_RC_IR_HELPERS);
         } else {
-            let escaped = escape_llvm_bytes(text.as_bytes());
-            ir.push_str(&format!(
-                "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [{} x i8] }} {{ i64 -1, i64 5, i64 {}, i64 {}, i64 0, [{} x i8] c\"{}\\00\" }}, align 8\n",
-                gname,
-                blen + 1,
-                blen,
-                words,
-                blen + 1,
-                escaped
-            ));
+            ir.push_str(TENON_NONATOMIC_RC_IR_HELPERS);
         }
-    }
-    if !string_globals.is_empty() {
+        ir.push_str(TENON_INLINE_IR_HELPERS);
         ir.push('\n');
-    }
 
-    for &tag in &unit_enum_tags {
-        ir.push_str(&format!(
-            "@.unit_enum.{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, i64 }} {{ i64 -1, i64 {}, i64 0, i64 1, i64 0, i64 0 }}, align 8\n",
-            tag, tag
-        ));
-    }
-    if !unit_enum_tags.is_empty() {
-        ir.push('\n');
-    }
+        for (gname, text) in &acc.string_globals {
+            let blen = text.len();
+            let words = ((blen + 8) / 8).max(1);
+            if blen == 0 {
+                ir.push_str(&format!(
+                    "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [1 x i8] }} {{ i64 -1, i64 5, i64 0, i64 1, i64 0, [1 x i8] zeroinitializer }}, align 8\n",
+                    gname
+                ));
+            } else {
+                let escaped = escape_llvm_bytes(text.as_bytes());
+                ir.push_str(&format!(
+                    "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [{} x i8] }} {{ i64 -1, i64 5, i64 {}, i64 {}, i64 0, [{} x i8] c\"{}\\00\" }}, align 8\n",
+                    gname,
+                    blen + 1,
+                    blen,
+                    words,
+                    blen + 1,
+                    escaped
+                ));
+            }
+        }
+        if !acc.string_globals.is_empty() {
+            ir.push('\n');
+        }
 
-    for vt in &prepared.vtables {
-        let entries: Vec<String> = vt
-            .fn_names
-            .iter()
-            .map(|fn_name| format!("ptr @tenon_fn_{}", sanitize(fn_name)))
-            .collect();
-        ir.push_str(&format!(
-            "@{} = private constant [{} x ptr] [{}]\n",
-            sanitize(&vt.sym_name),
-            entries.len(),
-            entries.join(", ")
-        ));
-    }
-    if !prepared.vtables.is_empty() {
-        ir.push('\n');
-    }
-
-    ir.push_str(&fn_defs);
-    ir.push_str(TENON_TBAA_METADATA);
-
-    if debug_info {
-        let primary_file_id = dbg_files.first().map(|(id, _, _)| *id).unwrap_or(110);
-        ir.push_str("\n!llvm.dbg.cu = !{!100}\n");
-        ir.push_str("!llvm.module.flags = !{!101, !102}\n");
-        ir.push_str(&format!(
-            "!100 = distinct !DICompileUnit(language: DW_LANG_C99, file: !{}, producer: \"Tenon LLVM 22 AOT\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n",
-            primary_file_id
-        ));
-        ir.push_str("!101 = !{i32 7, !\"Dwarf Version\", i32 4}\n");
-        ir.push_str("!102 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
-        ir.push_str("!103 = !DISubroutineType(types: !104)\n");
-        ir.push_str("!104 = !{null}\n");
-        for (fid, fname, dir) in &dbg_files {
+        for &tag in &acc.unit_enum_tags {
             ir.push_str(&format!(
-                "!{} = !DIFile(filename: \"{}\", directory: \"{}\")\n",
-                fid,
-                fname.replace('\\', "\\\\").replace('"', "\\\""),
-                dir.replace('\\', "\\\\").replace('"', "\\\"")
+                "@.unit_enum.{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, i64 }} {{ i64 -1, i64 {}, i64 0, i64 1, i64 0, i64 0 }}, align 8\n",
+                tag, tag
             ));
         }
-        for (sp_id, name, linkage, file_id, line) in &dbg_subprograms {
-            ir.push_str(&format!(
-                "!{} = distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{}, file: !{}, line: {}, type: !103, scopeLine: {}, spFlags: DISPFlagDefinition, unit: !100)\n",
-                sp_id, name, linkage, file_id, file_id, line, line
-            ));
+        if !acc.unit_enum_tags.is_empty() {
+            ir.push('\n');
         }
-        for (loc_id, line, col, scope_id) in &dbg_locs {
-            ir.push_str(&format!(
-                "!{} = !DILocation(line: {}, column: {}, scope: !{})\n",
-                loc_id, line, col, scope_id
-            ));
+
+        if uid == root_pkg_id {
+            ir.push_str(&root_extra_defs);
         }
+
+        ir.push_str(&acc.fn_defs);
+        ir.push_str(TENON_TBAA_METADATA);
+
+        if debug_info {
+            let primary_file_id = dbg_files.first().map(|(id, _, _)| *id).unwrap_or(110);
+            ir.push_str("\n!llvm.dbg.cu = !{!100}\n");
+            ir.push_str("!llvm.module.flags = !{!101, !102}\n");
+            ir.push_str(&format!(
+                "!100 = distinct !DICompileUnit(language: DW_LANG_C99, file: !{}, producer: \"Tenon LLVM 22 AOT\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n",
+                primary_file_id
+            ));
+            ir.push_str("!101 = !{i32 7, !\"Dwarf Version\", i32 4}\n");
+            ir.push_str("!102 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
+            ir.push_str("!103 = !DISubroutineType(types: !104)\n");
+            ir.push_str("!104 = !{null}\n");
+            for (fid, fname, dir) in &dbg_files {
+                ir.push_str(&format!(
+                    "!{} = !DIFile(filename: \"{}\", directory: \"{}\")\n",
+                    fid,
+                    fname.replace('\\', "\\\\").replace('"', "\\\""),
+                    dir.replace('\\', "\\\\").replace('"', "\\\"")
+                ));
+            }
+            for (sp_id, name, linkage, file_id, line) in &acc.dbg_subprograms {
+                ir.push_str(&format!(
+                    "!{} = distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{}, file: !{}, line: {}, type: !103, scopeLine: {}, spFlags: DISPFlagDefinition, unit: !100)\n",
+                    sp_id, name, linkage, file_id, file_id, line, line
+                ));
+            }
+            for (loc_id, line, col, scope_id) in &acc.dbg_locs {
+                ir.push_str(&format!(
+                    "!{} = !DILocation(line: {}, column: {}, scope: !{})\n",
+                    loc_id, line, col, scope_id
+                ));
+            }
+        }
+        out_units.push((uid, ir));
     }
 
-    Ok(ir)
+    Ok(out_units)
 }
 
 fn escape_llvm_bytes(bytes: &[u8]) -> String {
@@ -1991,8 +3106,18 @@ struct LlvmFnGen<'a> {
     opt_unboxed_ret: bool,
     self_var: Option<String>,
     cur_fn_preemptible: bool,
+    source_files: &'a [String],
+    drop_tags: &'a BTreeSet<i64>,
+    has_drops: bool,
+    c_abi_arch: CAbiArch,
+    cross_unit_linkage: bool,
+    string_prefix: String,
+    enable_trace: bool,
+    trace_active: bool,
     terminated: bool,
 }
+
+static EMPTY_DROP_TAGS: BTreeSet<i64> = BTreeSet::new();
 
 #[derive(Clone, Copy)]
 enum DirectCallMode<'a> {
@@ -2087,8 +3212,34 @@ impl<'a> LlvmFnGen<'a> {
             opt_unboxed_ret: false,
             self_var: None,
             cur_fn_preemptible: false,
+            source_files: &[],
+            drop_tags: &EMPTY_DROP_TAGS,
+            has_drops: false,
+            c_abi_arch: CAbiArch::from_triple(None),
+            cross_unit_linkage: false,
+            string_prefix: ".str.".to_string(),
+            enable_trace: false,
+            trace_active: false,
             terminated: false,
         }
+    }
+
+    fn emit_cstr_ptr_i64(&mut self, s: &str) -> String {
+        let g = self.intern_string_global(s);
+        let p = self.fresh_tmp();
+        let i = self.fresh_tmp();
+        self.code.push_str(&format!(
+            "  {} = getelementptr inbounds i8, ptr @{}, i64 40\n  {} = ptrtoint ptr {} to i64\n",
+            p, g, i, p
+        ));
+        i
+    }
+
+    fn source_file_for_span(&self, span: Span) -> String {
+        self.source_files
+            .get(span.file_id as usize)
+            .cloned()
+            .unwrap_or_else(|| "<input>".to_string())
     }
 
     fn save_lexical(&self) -> LlvmSavedLexical {
@@ -2137,13 +3288,21 @@ impl<'a> LlvmFnGen<'a> {
         if let Some(g) = self.string_intern.get(s) {
             return g.clone();
         }
-        let gname = format!(".str.{}", self.string_globals.len());
+        let gname = format!("{}{}", self.string_prefix, self.string_globals.len());
         self.string_globals.push((gname.clone(), s.to_string()));
         self.string_intern.insert(s.to_string(), gname.clone());
         gname
     }
 
     fn emit_unit_enum_const(&mut self, tag: i64) -> String {
+        if self.drop_tags.contains(&tag) {
+            let o = self.fresh_tmp();
+            self.code.push_str(&format!(
+                "  {} = call i64 @tenon_rc_alloc(i64 {}, i64 0)\n",
+                o, tag
+            ));
+            return o;
+        }
         self.unit_enum_tags.insert(tag);
         let o = self.fresh_tmp();
         self.code.push_str(&format!(
@@ -2689,7 +3848,29 @@ impl<'a> LlvmFnGen<'a> {
     ) -> Result<String, String> {
         let tscope = self.temp_rc_scopes.len();
         self.temp_rc_scopes.push(Vec::new());
-        let mut c_args = Vec::with_capacity(args.len());
+        let mut c_args = Vec::with_capacity(args.len() + 2);
+
+        let ret_struct = ef
+            .ret_ty
+            .as_ref()
+            .and_then(|rt| c_struct_layout_of_ty(rt, self.alias_bases, self.records))
+            .map(|lay| {
+                let mode = classify_c_struct_abi(self.c_abi_arch, &lay, self.alias_bases, self.records);
+                (lay, mode)
+            });
+
+        let mut sret_slot: Option<(String, usize)> = None;
+        if let Some((lay, CAbiStructMode::Indirect { size, align, .. })) = &ret_struct {
+            self.slot_id += 1;
+            let sret_p = format!("%csret_{}", self.slot_id);
+            self.entry_allocas.push_str(&format!(
+                "  {} = alloca [{} x i8], align {}\n",
+                sret_p, size, align
+            ));
+            c_args.push(format!("ptr sret([{} x i8]) align {} {}", size, align, sret_p));
+            sret_slot = Some((sret_p, lay.size));
+        }
+
         for (i, a) in args.iter().enumerate() {
             let mut atemps = Vec::new();
             let raw = self.lower_expr_borrowed(&a.value, &mut atemps)?;
@@ -2698,6 +3879,71 @@ impl<'a> LlvmFnGen<'a> {
                 return Ok("0".into());
             }
             self.temp_rc_scopes[tscope].extend(atemps);
+            if let Some(p) = ef.params.get(i) {
+                if let Some(lay) = c_struct_layout_of_ty(&p.ty, self.alias_bases, self.records) {
+                    let mode = classify_c_struct_abi(self.c_abi_arch, &lay, self.alias_bases, self.records);
+                    let dpi = self.fresh_tmp();
+                    let dp = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n",
+                        dpi, raw, dp, dpi
+                    ));
+                    match mode {
+                        CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                            let alloc_sz = slot_bytes.max(lay.size).max(8);
+                            self.slot_id += 1;
+                            let tmp = format!("%carg_s_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [{} x i8], align {}\n",
+                                tmp,
+                                alloc_sz,
+                                lay.align.max(8)
+                            ));
+                            let val = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  store [{} x i8] zeroinitializer, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n  {} = load {}, ptr {}\n",
+                                alloc_sz, tmp, tmp, dp, lay.size, val, llvm_ty, tmp
+                            ));
+                            c_args.push(format!("{} {}", llvm_ty, val));
+                        }
+                        CAbiStructMode::Pair { eb0, eb1 } => {
+                            self.slot_id += 1;
+                            let tmp = format!("%carg_p_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [16 x i8], align 8\n",
+                                tmp
+                            ));
+                            let v0 = self.fresh_tmp();
+                            let p1 = self.fresh_tmp();
+                            let v1 = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  store [16 x i8] zeroinitializer, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n  {} = load {}, ptr {}\n  {} = getelementptr i8, ptr {}, i64 8\n  {} = load {}, ptr {}\n",
+                                tmp, tmp, dp, lay.size, v0, eb0, tmp, p1, tmp, v1, eb1, p1
+                            ));
+                            c_args.push(format!("{} {}", eb0, v0));
+                            c_args.push(format!("{} {}", eb1, v1));
+                        }
+                        CAbiStructMode::Indirect { size, align, use_byval } => {
+                            self.slot_id += 1;
+                            let tmp = format!("%carg_b_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [{} x i8], align {}\n",
+                                tmp, size, align
+                            ));
+                            self.code.push_str(&format!(
+                                "  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                                tmp, dp, lay.size
+                            ));
+                            if use_byval {
+                                c_args.push(format!("ptr byval([{} x i8]) align {} {}", size, align, tmp));
+                            } else {
+                                c_args.push(format!("ptr {}", tmp));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let cty = if let Some(p) = ef.params.get(i) {
                 llvm_c_abi_type(&p.ty, self.alias_bases)
             } else {
@@ -2744,22 +3990,87 @@ impl<'a> LlvmFnGen<'a> {
             c_args.push(format!("{} {}", cty, cv));
         }
         let temps = self.temp_rc_scopes.pop().unwrap();
-        let ret_llvm = match &ef.ret_ty {
-            Some(rt) => llvm_c_abi_type(rt, self.alias_bases),
-            None => "void",
-        };
+        let (ret_llvm, decl_ptypes) = llvm_c_decl_sig(
+            &ef.params,
+            ef.ret_ty.as_ref(),
+            ef.is_variadic,
+            self.c_abi_arch,
+            self.alias_bases,
+            self.records,
+        );
         let sig_str = if ef.is_variadic {
-            let mut ps: Vec<&str> = ef
-                .params
-                .iter()
-                .map(|p| llvm_c_abi_type(&p.ty, self.alias_bases))
-                .collect();
-            ps.push("...");
-            format!("{} ({})", ret_llvm, ps.join(", "))
+            format!("{} ({})", ret_llvm, decl_ptypes.join(", "))
         } else {
-            ret_llvm.to_string()
+            ret_llvm.clone()
         };
-        let out = if ret_llvm == "void" {
+
+        let out = if let Some((lay, mode)) = ret_struct {
+            let res_obj = self.fresh_tmp();
+            let dst_dpi = self.fresh_tmp();
+            let dst_dp = self.fresh_tmp();
+            match mode {
+                CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                    let rv = self.fresh_tmp();
+                    self.slot_id += 1;
+                    let tmp = format!("%cret_s_{}", self.slot_id);
+                    let alloc_sz = slot_bytes.max(lay.size).max(8);
+                    self.entry_allocas.push_str(&format!(
+                        "  {} = alloca [{} x i8], align {}\n",
+                        tmp,
+                        alloc_sz,
+                        lay.align.max(8)
+                    ));
+                    self.code.push_str(&format!(
+                        "  {} = call {} @{}({})\n  store {} {}, ptr {}\n  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        rv, sig_str, ef.name, c_args.join(", "),
+                        llvm_ty, rv, tmp,
+                        res_obj, lay.size,
+                        dst_dpi, res_obj,
+                        dst_dp, dst_dpi,
+                        dst_dp, tmp, lay.size
+                    ));
+                    res_obj
+                }
+                CAbiStructMode::Pair { eb0, eb1 } => {
+                    let rv = self.fresh_tmp();
+                    let r0 = self.fresh_tmp();
+                    let r1 = self.fresh_tmp();
+                    let p1 = self.fresh_tmp();
+                    self.slot_id += 1;
+                    let tmp = format!("%cret_p_{}", self.slot_id);
+                    self.entry_allocas.push_str(&format!(
+                        "  {} = alloca [16 x i8], align 8\n",
+                        tmp
+                    ));
+                    self.code.push_str(&format!(
+                        "  {} = call {} @{}({})\n  {} = extractvalue {{ {}, {} }} {}, 0\n  {} = extractvalue {{ {}, {} }} {}, 1\n  store {} {}, ptr {}\n  {} = getelementptr i8, ptr {}, i64 8\n  store {} {}, ptr {}\n  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        rv, sig_str, ef.name, c_args.join(", "),
+                        r0, eb0, eb1, rv,
+                        r1, eb0, eb1, rv,
+                        eb0, r0, tmp,
+                        p1, tmp,
+                        eb1, r1, p1,
+                        res_obj, lay.size,
+                        dst_dpi, res_obj,
+                        dst_dp, dst_dpi,
+                        dst_dp, tmp, lay.size
+                    ));
+                    res_obj
+                }
+                CAbiStructMode::Indirect { .. } => {
+                    let (sret_p, copy_sz) = sret_slot.unwrap();
+                    self.code.push_str(&format!(
+                        "  call {} @{}({})\n  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        sig_str, ef.name, c_args.join(", "),
+                        res_obj, copy_sz,
+                        dst_dpi, res_obj,
+                        dst_dp, dst_dpi,
+                        dst_dp, sret_p, copy_sz
+                    ));
+                    res_obj
+                }
+            }
+        } else if ret_llvm == "void" {
             self.code.push_str(&format!(
                 "  call {} @{}({})\n",
                 sig_str,
@@ -2780,7 +4091,7 @@ impl<'a> LlvmFnGen<'a> {
                 .ret_ty
                 .as_ref()
                 .and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
-            match ret_llvm {
+            match ret_llvm.as_str() {
                 "i8" | "i16" | "i32" => {
                     let ext = if sk.is_some_and(|k| k.is_unsigned()) { "zext" } else { "sext" };
                     let o = self.fresh_tmp();
@@ -4597,13 +5908,13 @@ impl<'a> LlvmFnGen<'a> {
                             }
                         }
                     }
-                    if f == "Ok" && args.len() == 1 {
+                    if f == "Ok" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Result", vec![self.infer_expr_type_with(&args[0].value, extra_vars), named_ty("Any")]);
                     }
-                    if f == "Err" && args.len() == 1 {
+                    if f == "Err" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Result", vec![named_ty("Any"), self.infer_expr_type_with(&args[0].value, extra_vars)]);
                     }
-                    if f == "Some" && args.len() == 1 {
+                    if f == "Some" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Option", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
                     }
                     if f == "push" && args.len() == 2 {
@@ -4619,11 +5930,33 @@ impl<'a> LlvmFnGen<'a> {
                     if f == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
-                    if f == "mutex_get" && args.len() == 1 {
+                    if f == "block_on" && args.len() == 1 {
+                        return self.infer_expr_type_with(&args[0].value, extra_vars);
+                    }
+                    if f == "async_task" && args.len() == 1 {
+                        return generic_ty("Future", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if f == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if f == "future_result" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: fa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
+                    }
+                    if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
                         {
-                            if name == "Mutex" && !ma.is_empty() {
+                            if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                 return ma[0].clone();
                             }
                         }
@@ -4637,6 +5970,25 @@ impl<'a> LlvmFnGen<'a> {
                             }
                         }
                         return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_new" && args.len() == 1 {
+                        return generic_ty("Weak", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "weak_upgrade" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: wa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if f == "c_fn_ptr" && args.len() == 1 {
+                        return generic_ty("Ptr", vec![named_ty("CVoid")]);
                     }
                     if (f == "ptr_read" || f == "volatile_read") && args.len() == 1 {
                         let pty = self.infer_expr_type_with(&args[0].value, extra_vars);
@@ -4834,12 +6186,29 @@ impl<'a> LlvmFnGen<'a> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(f) => {
-                    if f == "mutex_get" {
+                    if f == "block_on" {
+                        return args
+                            .first()
+                            .is_some_and(|a| self.type_is_rc(&self.infer_expr_type(&a.value)));
+                    }
+                    if f == "future_result" {
+                        if let Some(a0) = args.first() {
+                            if let TypeExpr::Named { name, args: fa, .. } =
+                                resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
+                            {
+                                if name == "Future" && !fa.is_empty() {
+                                    return self.type_is_rc(&fa[0]);
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
                                 resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
                             {
-                                if name == "Mutex" && !ma.is_empty() {
+                                if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                     return self.type_is_rc(&ma[0]);
                                 }
                             }
@@ -4857,7 +6226,7 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     matches!(
                         f.as_str(),
-                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "__box_dyn" | "__make_closure"
+                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "async_task" | "__box_dyn" | "__make_closure"
                     )
                         || (self.enum_tags.contains_key(f) && !self.fn_metas.contains_key(f))
                         || self.fn_metas.get(f).is_some_and(|m| m.returns_rc)
@@ -5122,6 +6491,22 @@ impl<'a> LlvmFnGen<'a> {
         } else {
             self.active_arena_mark = None;
         }
+        let skip_trace_attr = f.attrs.iter().any(|a| {
+            matches!(a.name.as_str(), "no_heap_alloc" | "fip" | "inline")
+        });
+        self.trace_active = self.enable_trace && !f.name.starts_with("__") && !skip_trace_attr;
+        if self.trace_active {
+            let fn_p = self.emit_cstr_ptr_i64(&f.name);
+            let file_s = self.source_file_for_span(f.span);
+            let file_p = self.emit_cstr_ptr_i64(&file_s);
+            self.code.push_str(&format!(
+                "  call void @tenon_trace_push(i64 {}, i64 {}, i64 {})\n",
+                fn_p, file_p, f.span.line
+            ));
+        }
+        if f.name == "main" && self.has_drops {
+            self.code.push_str("  call void @__tenon_init_drops()\n");
+        }
 
         let ret_val = self.lower_block(&f.body, self.fn_returns_rc, f.ret_ty.as_ref())?;
         if !self.terminated {
@@ -5129,12 +6514,17 @@ impl<'a> LlvmFnGen<'a> {
                 self.code
                     .push_str(&format!("  call void @tenon_arena_exit(i64 {})\n", am));
             }
+            if self.trace_active {
+                self.code.push_str("  call void @tenon_trace_pop()\n");
+            }
             let dbg = self.dbg_suffix(f.body.span);
             self.code.push_str(&format!("  ret i64 {}{}\n", ret_val, dbg));
         }
 
         let linkage = if f.name == "main" || export_external {
             ""
+        } else if self.cross_unit_linkage {
+            "hidden "
         } else {
             "internal "
         };
@@ -5257,8 +6647,10 @@ impl<'a> LlvmFnGen<'a> {
             self.code.push_str("  ret void\n");
         }
         let fn_attrs = llvm_specialized_fn_attrs(f);
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         Ok(format!(
-            "define internal void @{}({}){} {{\nentry:\n{}{}}}\n",
+            "define {}void @{}({}){} {{\nentry:\n{}{}}}\n",
+            linkage,
             llvm_sret_symbol(&f.name),
             param_list.join(", "),
             fn_attrs,
@@ -5323,8 +6715,10 @@ impl<'a> LlvmFnGen<'a> {
                 .push_str("  ret { i1, i64 } { i1 false, i64 0 }\n");
         }
         let fn_attrs = llvm_specialized_fn_attrs(f);
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         Ok(format!(
-            "define internal {{ i1, i64 }} @{}({}){} {{\nentry:\n{}{}}}\n",
+            "define {}{{ i1, i64 }} @{}({}){} {{\nentry:\n{}{}}}\n",
+            linkage,
             llvm_opt_unboxed_symbol(&f.name),
             param_list.join(", "),
             fn_attrs,
@@ -5430,8 +6824,10 @@ impl<'a> LlvmFnGen<'a> {
             ok_obj, TAG_OK, ok_obj, ok_obj, rec, ok_obj
         ));
 
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         Ok(format!(
-            "define internal i64 @tenon_fn_{}__parse({}) {{\nentry:\n{}{}}}\n",
+            "define {}i64 @tenon_fn_{}__parse({}) {{\nentry:\n{}{}}}\n",
+            linkage,
             sanitize(rname),
             param_list.join(", "),
             self.entry_allocas,
@@ -5440,46 +6836,66 @@ impl<'a> LlvmFnGen<'a> {
     }
 
     fn emit_async_fn(&mut self, f: &FnDecl) -> Result<String, String> {
-        let mut frame_slots: BTreeMap<String, i64> = BTreeMap::new();
-        let mut next_slot = 4i64;
-        for p in &f.params {
-            frame_slots.insert(p.name.clone(), next_slot);
-            next_slot += 1;
-        }
-        for s in &f.body.stmts {
-            if let Stmt::Let { name, .. } = s {
-                if !frame_slots.contains_key(name) {
-                    frame_slots.insert(name.clone(), next_slot);
-                    next_slot += 1;
-                }
-            }
-        }
-        let segments = split_async_segments(&f.body, &mut frame_slots, &mut next_slot);
-        let total_slots = next_slot;
+        let fn_ret_tys: BTreeMap<String, Option<TypeExpr>> = self
+            .fn_metas
+            .iter()
+            .map(|(k, m)| (k.clone(), m.ret_ty.clone()))
+            .collect();
+        let cfg = crate::async_cfg::build_async_cfg(
+            f,
+            self.alias_bases,
+            self.record_names,
+            self.enum_names,
+            self.enum_tags,
+            &fn_ret_tys,
+        );
+        let fn_returns_rc = f
+            .ret_ty
+            .as_ref()
+            .is_some_and(|t| self.type_is_rc(t));
+        self.fn_returns_rc = fn_returns_rc;
+        self.fn_ret_ty = f.ret_ty.clone();
+        self.var_types = cfg.var_types.clone();
+        self.owned_rc_vars = cfg.rc_vars.clone();
+        self.borrowed_rc_vars.clear();
         let sname = sanitize(&f.name);
 
         let mut ctor_params = Vec::new();
         let mut ctor_body = String::new();
         ctor_body.push_str(&format!(
             "  %pp = ptrtoint ptr @tenon_fn_{}__poll to i64\n  %fr = call i64 @tenon_async_frame_alloc(i64 {}, i64 %pp)\n",
-            sname, total_slots
+            sname, cfg.total_slots
         ));
+        if cfg.rc_mask != 0 {
+            ctor_body.push_str(&format!(
+                "  call void @__tn_rc_set_rc_mask(i64 %fr, i64 {})\n",
+                cfg.rc_mask as i64
+            ));
+        }
         for (i, p) in f.params.iter().enumerate() {
             ctor_params.push(format!("i64 %arg_{}", i));
+            if cfg.rc_vars.contains(&p.name) {
+                ctor_body.push_str(&format!(
+                    "  %inc_{} = call i64 @__tn_rc_inc(i64 %arg_{})\n",
+                    i, i
+                ));
+            }
             ctor_body.push_str(&format!(
                 "  call void @__tn_slot_set_prim(i64 %fr, i64 {}, i64 %arg_{})\n",
-                frame_slots[&p.name], i
+                cfg.frame_slots[&p.name], i
             ));
         }
         ctor_body.push_str("  ret i64 %fr\n");
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         let ctor_ir = format!(
-            "define internal i64 @tenon_fn_{}({}) {{\nentry:\n{}}}\n\n",
+            "define {}i64 @tenon_fn_{}({}) {{\nentry:\n{}}}\n\n",
+            linkage,
             sname,
             ctor_params.join(", "),
             ctor_body
         );
 
-        for (vname, &slot) in &frame_slots {
+        for (vname, &slot) in &cfg.frame_slots {
             let vp = self.ensure_var_slot(vname);
             let lv = self.fresh_tmp();
             self.code.push_str(&format!(
@@ -5491,101 +6907,155 @@ impl<'a> LlvmFnGen<'a> {
         self.code
             .push_str(&format!("  {} = call i64 @__tn_slot_get(i64 %frame, i64 0)\n", cur_st));
 
-        let n_awaits = segments.await_steps.len();
-        let mut start_lbls = Vec::new();
-        let mut poll_lbls = Vec::new();
-        for s in 0..n_awaits {
-            start_lbls.push(format!("st_start_{}", s));
-            poll_lbls.push(format!("st_poll_{}", s));
+        let mut poll_states: BTreeMap<usize, (i64, String)> = BTreeMap::new();
+        let mut next_poll_state = 1i64;
+        for (bi, blk) in cfg.blocks.iter().enumerate() {
+            if matches!(blk.term, crate::async_cfg::AsyncCfgTerm::Await { .. }) {
+                poll_states.insert(bi, (next_poll_state, format!("st_poll_{}", bi)));
+                next_poll_state += 1;
+            }
         }
-        let final_lbl = "st_final".to_string();
+        let done_lbl = "st_done".to_string();
 
-        self.code.push_str(&format!("  switch i64 {}, label %{} [\n", cur_st, final_lbl));
-        for s in 0..n_awaits {
-            self.code.push_str(&format!("    i64 {}, label %{}\n", 2 * s, start_lbls[s]));
-            self.code.push_str(&format!("    i64 {}, label %{}\n", 2 * s + 1, poll_lbls[s]));
+        self.code
+            .push_str(&format!("  switch i64 {}, label %{} [\n", cur_st, done_lbl));
+        self.code.push_str("    i64 0, label %st_bb_0\n");
+        for (pstate, plbl) in poll_states.values() {
+            self.code
+                .push_str(&format!("    i64 {}, label %{}\n", pstate, plbl));
         }
         self.code.push_str("  ]\n");
+        self.code.push_str(&format!("{}:\n  ret i64 1\n", done_lbl));
 
-        for (s, step) in segments.await_steps.iter().enumerate() {
-            self.code.push_str(&format!("{}:\n", start_lbls[s]));
+        for (bi, blk) in cfg.blocks.iter().enumerate() {
+            self.code.push_str(&format!("st_bb_{}:\n", bi));
             self.terminated = false;
-            let pre_blk = Block {
-                stmts: step.pre_stmts.clone(),
+            let sync_blk = Block {
+                stmts: blk.stmts.clone(),
                 tail: None,
                 span: f.span,
             };
-            let _ = self.lower_block(&pre_blk, false, None)?;
-            for (vname, &slot) in &frame_slots {
-                let vp = self.var_ptrs[vname].clone();
-                let lv = self.fresh_tmp();
-                self.code.push_str(&format!(
-                    "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n",
-                    lv, vp, slot, lv
-                ));
+            let _ = self.lower_block(&sync_blk, false, None)?;
+            if self.terminated {
+                continue;
             }
-            let cframe = self.lower_expr_owned(&step.child_expr, None)?;
-            self.code.push_str(&format!(
-                "  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 {})\n  br label %{}\n",
-                cframe,
-                2 * s + 1,
-                poll_lbls[s]
-            ));
+            match &blk.term {
+                crate::async_cfg::AsyncCfgTerm::Goto(target) => {
+                    self.code.push_str(&format!("  br label %st_bb_{}\n", target));
+                }
+                crate::async_cfg::AsyncCfgTerm::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    let mut ctemps = Vec::new();
+                    let cv = self.lower_expr_borrowed(cond, &mut ctemps)?;
+                    if !self.terminated {
+                        self.flush_temps(&ctemps);
+                        let cmp = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = icmp ne i64 {}, 0\n  br i1 {}, label %st_bb_{}, label %st_bb_{}\n",
+                            cmp, cv, cmp, then_bb, else_bb
+                        ));
+                    }
+                }
+                crate::async_cfg::AsyncCfgTerm::Await {
+                    child_expr,
+                    bind_var,
+                    next_bb,
+                } => {
+                    let (pstate, plbl) = &poll_states[&bi];
+                    for (vname, &slot) in &cfg.frame_slots {
+                        let vp = self.var_ptrs[vname].clone();
+                        let lv = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n",
+                            lv, vp, slot, lv
+                        ));
+                    }
+                    let cframe = self.lower_expr_owned(child_expr, None)?;
+                    if self.terminated {
+                        continue;
+                    }
+                    self.code.push_str(&format!(
+                        "  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 {})\n  br label %{}\n",
+                        cframe, pstate, plbl
+                    ));
 
-            self.code.push_str(&format!("{}:\n", poll_lbls[s]));
-            self.terminated = false;
-            let cf = self.fresh_tmp();
-            let rdy = self.fresh_tmp();
-            let cmp = self.fresh_tmp();
-            let pend_l = self.fresh_lbl("pend");
-            let res_l = self.fresh_lbl("res");
-            self.code.push_str(&format!(
-                "  {} = call i64 @__tn_slot_get(i64 %frame, i64 3)\n  {} = call i64 @tenon_async_poll_frame(i64 {})\n  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n",
-                cf, rdy, cf, cmp, rdy, cmp, res_l, pend_l
-            ));
-            self.code.push_str(&format!("{}:\n  ret i64 0\n", pend_l));
-            self.code.push_str(&format!("{}:\n", res_l));
-            let cres = self.fresh_tmp();
-            self.code.push_str(&format!(
-                "  {} = call i64 @__tn_slot_get(i64 {}, i64 2)\n  call void @__tn_rc_dec(i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 0)\n",
-                cres, cf, cf
-            ));
-            if let Some(bname) = &step.bind_var {
-                let slot = frame_slots[bname];
-                let vp = self.var_ptrs[bname].clone();
-                self.code.push_str(&format!(
-                    "  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n  store i64 {}, ptr {}\n",
-                    slot, cres, cres, vp
-                ));
+                    self.code.push_str(&format!("{}:\n", plbl));
+                    self.terminated = false;
+                    let cf = self.fresh_tmp();
+                    let rdy = self.fresh_tmp();
+                    let cmp = self.fresh_tmp();
+                    let pend_l = self.fresh_lbl("pend");
+                    let res_l = self.fresh_lbl("res");
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @__tn_slot_get(i64 %frame, i64 3)\n  {} = call i64 @tenon_async_poll_frame(i64 {})\n  {} = icmp ne i64 {}, 0\n  br i1 {}, label %{}, label %{}\n",
+                        cf, rdy, cf, cmp, rdy, cmp, res_l, pend_l
+                    ));
+                    self.code.push_str(&format!("{}:\n  ret i64 0\n", pend_l));
+                    self.code.push_str(&format!("{}:\n", res_l));
+                    let cres = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @__tn_slot_get(i64 {}, i64 2)\n  call void @__tn_rc_dec(i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 3, i64 0)\n",
+                        cres, cf, cf
+                    ));
+                    if let Some(bname) = bind_var {
+                        let slot = cfg.frame_slots[bname];
+                        let vp = self.var_ptrs[bname].clone();
+                        if cfg.rc_vars.contains(bname) {
+                            let old_v = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n  store i64 {}, ptr {}\n  call void @__tn_rc_dec(i64 {})\n",
+                                old_v, vp, slot, cres, cres, vp, old_v
+                            ));
+                        } else {
+                            self.code.push_str(&format!(
+                                "  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n  store i64 {}, ptr {}\n",
+                                slot, cres, cres, vp
+                            ));
+                        }
+                    }
+                    self.code.push_str(&format!("  br label %st_bb_{}\n", next_bb));
+                }
+                crate::async_cfg::AsyncCfgTerm::Return(val_opt) => {
+                    let fval = match val_opt {
+                        Some(e) => {
+                            if fn_returns_rc {
+                                self.lower_expr_owned(e, f.ret_ty.as_ref())?
+                            } else {
+                                let mut temps = Vec::new();
+                                let v = self.lower_expr_borrowed(e, &mut temps)?;
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
+                                v
+                            }
+                        }
+                        None => "0".to_string(),
+                    };
+                    if self.terminated {
+                        continue;
+                    }
+                    for (vname, &slot) in &cfg.frame_slots {
+                        let vp = self.var_ptrs[vname].clone();
+                        let lv = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 %frame, i64 {}, i64 {})\n",
+                            lv, vp, slot, lv
+                        ));
+                    }
+                    self.code.push_str(&format!(
+                        "  call void @__tn_slot_set_prim(i64 %frame, i64 2, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 -1)\n  ret i64 1\n",
+                        fval
+                    ));
+                }
             }
-            let next_lbl = if s + 1 < n_awaits {
-                start_lbls[s + 1].as_str()
-            } else {
-                final_lbl.as_str()
-            };
-            self.code.push_str(&format!(
-                "  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 {})\n  br label %{}\n",
-                2 * (s + 1),
-                next_lbl
-            ));
         }
 
-        self.code.push_str(&format!("{}:\n", final_lbl));
-        self.terminated = false;
-        let final_blk = Block {
-            stmts: segments.final_stmts.clone(),
-            tail: segments.final_tail.clone().map(Box::new),
-            span: f.span,
-        };
-        let fval = self.lower_block(&final_blk, true, None)?;
-        self.code.push_str(&format!(
-            "  call void @__tn_slot_set_prim(i64 %frame, i64 2, i64 {})\n  call void @__tn_slot_set_prim(i64 %frame, i64 0, i64 -1)\n  ret i64 1\n",
-            fval
-        ));
-
         let poll_ir = format!(
-            "define internal i64 @tenon_fn_{}__poll(i64 %frame) {{\nentry:\n{}{}}}\n",
-            sname, self.entry_allocas, self.code
+            "define {}i64 @tenon_fn_{}__poll(i64 %frame) {{\nentry:\n{}{}}}\n",
+            linkage, sname, self.entry_allocas, self.code
         );
         Ok(format!("{}{}", ctor_ir, poll_ir))
     }
@@ -5703,7 +7173,7 @@ impl<'a> LlvmFnGen<'a> {
                         } = &value.kind
                         {
                             if let Some(layout) = self.records.get(rname).cloned() {
-                                if layout.rc_mask == 0 && layout.c_layout.is_none() {
+                                if layout.rc_mask == 0 && layout.c_layout.is_none() && !layout.has_drop {
                                     let nwords = 5 + layout.fields.len().max(1);
                                     self.slot_id += 1;
                                     let stk_arr = format!("%stkrec_{}", self.slot_id);
@@ -5768,7 +7238,7 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     let produces_rc = self.type_is_rc(&effective_ty) || self.expr_produces_rc(value);
                     let mut v = if produces_rc {
-                        self.lower_expr_owned(value, ty.as_ref())?
+                        self.lower_expr_owned(value, ty.as_ref().or(Some(&effective_ty)))?
                     } else {
                         let mut temps = Vec::new();
                         let val = self.lower_expr_borrowed(value, &mut temps)?;
@@ -7110,6 +8580,9 @@ impl<'a> LlvmFnGen<'a> {
                         self.code
                             .push_str(&format!("  call void @tenon_arena_exit(i64 {})\n", am));
                     }
+                    if self.trace_active {
+                        self.code.push_str("  call void @tenon_trace_pop()\n");
+                    }
                     self.code.push_str(&format!("  ret i64 {}\n", v));
                     self.terminated = true;
                     last = v;
@@ -7428,7 +8901,12 @@ impl<'a> LlvmFnGen<'a> {
                     }
                 }
                 let v = self.load_ident_val(s)?;
-                if self.is_rc_ident(s) {
+                let any_into_rc = self
+                    .var_types
+                    .get(s)
+                    .is_some_and(|t| matches!(t, TypeExpr::Named { name, .. } if name == "Any"))
+                    && expected_ty.is_some_and(|et| self.type_is_rc(et));
+                if self.is_rc_ident(s) || any_into_rc {
                     if self.owned_rc_vars.contains(s)
                         && !self.inout_vars.contains(s)
                         && expr.span.start > 0
@@ -7694,9 +9172,19 @@ impl<'a> LlvmFnGen<'a> {
                 cond,
                 then_block,
                 else_branch,
-            } => self.lower_if(cond, then_block, else_branch.as_deref(), true, expected_ty),
+            } => {
+                let fallback = expected_ty.is_none().then(|| self.infer_expr_type(expr));
+                self.lower_if(
+                    cond,
+                    then_block,
+                    else_branch.as_deref(),
+                    true,
+                    expected_ty.or(fallback.as_ref()),
+                )
+            }
             ExprKind::Match { scrutinee, arms } => {
-                self.lower_match(scrutinee, arms, true, expected_ty)
+                let fallback = expected_ty.is_none().then(|| self.infer_expr_type(expr));
+                self.lower_match(scrutinee, arms, true, expected_ty.or(fallback.as_ref()))
             }
             ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, true, expected_ty),
             _ => self.lower_expr_fresh(expr, expected_ty),
@@ -7734,7 +9222,11 @@ impl<'a> LlvmFnGen<'a> {
                 }
                 if let Some(&tag) = self.enum_tags.get(s) {
                     if !self.var_ptrs.contains_key(s) {
-                        return Ok(self.emit_unit_enum_const(tag));
+                        let v = self.emit_unit_enum_const(tag);
+                        if self.drop_tags.contains(&tag) {
+                            temps.push(v.clone());
+                        }
+                        return Ok(v);
                     }
                 }
                 self.load_ident_val(s)
@@ -7743,7 +9235,11 @@ impl<'a> LlvmFnGen<'a> {
                 if let ExprKind::Ident(ename) = &target.kind {
                     let key = format!("{}.{}", ename, field);
                     if let Some(&tag) = self.enum_tags.get(&key) {
-                        return Ok(self.emit_unit_enum_const(tag));
+                        let v = self.emit_unit_enum_const(tag);
+                        if self.drop_tags.contains(&tag) {
+                            temps.push(v.clone());
+                        }
+                        return Ok(v);
                     }
                 }
                 let c_field_info = match resolve_alias_ty(&self.infer_expr_type(target), self.alias_bases) {
@@ -7974,7 +9470,8 @@ impl<'a> LlvmFnGen<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let want_owned = self.expr_produces_rc(expr);
-                let v = self.lower_match(scrutinee, arms, want_owned, None)?;
+                let inferred = want_owned.then(|| self.infer_expr_type(expr));
+                let v = self.lower_match(scrutinee, arms, want_owned, inferred.as_ref())?;
                 if want_owned && !self.terminated {
                     temps.push(v.clone());
                 }
@@ -10143,6 +11640,18 @@ impl<'a> LlvmFnGen<'a> {
                         self.flush_temps(&ptemps);
                         return Ok("0".into());
                     }
+                    if fname == "c_fn_ptr" && args.len() == 1 {
+                        if let ExprKind::Ident(target) = &args[0].value.kind {
+                            let res = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = ptrtoint ptr @__tenon_ccb_{} to i64\n",
+                                res,
+                                sanitize(target)
+                            ));
+                            return Ok(res);
+                        }
+                        return Err("`c_fn_ptr` requires a top-level function identifier".into());
+                    }
                     if let Some(ef) = self.extern_fns.get(fname).cloned() {
                         return self.emit_extern_c_call(&ef, args);
                     }
@@ -10511,6 +12020,36 @@ impl<'a> LlvmFnGen<'a> {
                         ));
                         return Ok(res);
                     }
+                    if fname == "__rc_tag" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_rc_get_tag(i64 {})\n",
+                            res, v
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(res);
+                    }
+                    if fname == "panic" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let msg = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let file_s = self.source_file_for_span(expr.span);
+                        let file_p = self.emit_cstr_ptr_i64(&file_s);
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_rt_panic(i64 {}, i64 {}, i64 {})\n",
+                            res, msg, file_p, expr.span.line
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(res);
+                    }
                     if fname == "yield_val" && args.len() == 1 {
                         let mut temps = Vec::new();
                         let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
@@ -10536,6 +12075,53 @@ impl<'a> LlvmFnGen<'a> {
                             res, f
                         ));
                         return Ok(res);
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return self.lower_expr_owned(&args[0].value, None);
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let rdy = self.fresh_tmp();
+                        let cmp = self.fresh_tmp();
+                        let out = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_async_poll_frame(i64 {})\n  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n",
+                            rdy, fut, cmp, rdy, out, cmp
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(out);
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_async_take_result(i64 {})\n",
+                            res, fut
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(res);
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let hint = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_async_wait_hint(i64 {})\n",
+                            hint, fut
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(hint);
                     }
                     if let Some(&csym) = self.syscall_map.get(fname) {
                         let tscope = self.temp_rc_scopes.len();
@@ -11318,6 +12904,7 @@ fn pod_record_layout_of_ty(
         TypeExpr::Named { name, args, .. } if args.is_empty() => {
             let lay = records.get(&name)?;
             if lay.c_layout.is_none()
+                && !lay.has_drop
                 && lay.rc_mask == 0
                 && !lay.fields.is_empty()
                 && lay.fields.len() <= 8
@@ -11540,7 +13127,7 @@ fn expr_pod_var_safe(
             expr_pod_var_safe(var, target, non_escaping_pod_params, var_types, records, alias_bases)
         }
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Str(_)
-        | ExprKind::TypeImplements { .. } | ExprKind::UnitValue { .. } => true,
+        | ExprKind::UnitValue { .. } => true,
         ExprKind::Unary { expr: e, .. }
         | ExprKind::TupleIndex { target: e, .. }
         | ExprKind::Cast { expr: e, .. }

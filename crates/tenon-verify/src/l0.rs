@@ -910,8 +910,7 @@ impl L0Env {
             | ExprKind::Bool(_)
             | ExprKind::Str(_)
             | ExprKind::Ident(_)
-            | ExprKind::UnitValue { .. }
-            | ExprKind::TypeImplements { .. } => true,
+            | ExprKind::UnitValue { .. } => true,
             ExprKind::Unary { expr: inner, .. }
             | ExprKind::Cast { expr: inner, .. }
             | ExprKind::TryCast { expr: inner, .. }

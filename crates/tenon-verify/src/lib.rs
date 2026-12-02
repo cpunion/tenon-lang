@@ -20,12 +20,15 @@ pub use db::{
     program_signature_hash,
 };
 pub use evolve::{
-    CompatVerdict, EvolutionLockEntry, EvolutionReport, append_evolution_lock, check_evolution,
-    emit_expand_contract_sql,
+    CompatVerdict, EvolutionLockEntry, EvolutionReport, LensVerification, append_evolution_lock,
+    check_evolution, emit_expand_contract_sql, verify_pure_migration_fns,
 };
 pub use gpu_graph::{GpuFusionPlan, GpuGraphNode, GpuGraphPlan};
 pub use mir::{MirFnSummary, VerifiedMir};
-pub use mir_verify::{MirFnVerifyResult, MirVerifyOutcome, MirVerifyReport, verify_program_via_mir};
+pub use mir_verify::{
+    HybridVerifySummary, MirFnVerifyResult, MirVerifyOutcome, MirVerifyReport,
+    verify_program_hybrid, verify_program_via_mir,
+};
 pub use smt::{
     ExportedProofCert, ProofAuditReport, begin_proof_recording, end_proof_recording,
     export_proof_certificates, solve_batch_parallel, verify_proof_certificates_dir,
@@ -6582,7 +6585,7 @@ pub record BytePair {
 
 pub record BadInvRec {
     x Int
-    invariant nonneg: x >= 0
+    where x >= 0
 }
 
 // --- 1. Exact two's-complement scalar integer casts & narrow widths ---
@@ -7691,6 +7694,76 @@ pub fn unproved_helper_kernel(x List[Float32], inout out List[Float32]) {
                 .any(|p| p.obligation.contains("barrier-uniformity")),
             "kernel with unanalyzed callee MUST NOT claim workgroup-uniform barriers, got {:?}",
             unproved_rep.proofs
+        );
+    }
+
+    #[test]
+    fn proves_list_filled_and_push_loop_ensures_lengths_and_rejects_false_postcondition() {
+        let ok_src = r#"
+pub pure fn fill_zeros(m Int, n Int) List[Float]
+    requires m > 0 && n > 0
+    ensures len(result) == m * n
+{
+    let total = m * n
+    var out = list_filled(total, 0.0)
+    var i = 0
+    while i < total {
+        out[i] = 1.0
+        i += 1
+    }
+    out
+}
+
+pub pure fn map_scale(x List[Float], s Float) List[Float]
+    ensures len(result) == len(x)
+{
+    let n = len(x)
+    var out List[Float] = []
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && len(out) == i
+    {
+        out = push(out, x[i] * s)
+        i += 1
+    }
+    out
+}
+
+pub pure fn chain_scale(x List[Float]) List[Float]
+    ensures len(result) == len(x)
+{
+    let y = map_scale(x, 2.0)
+    map_scale(y, 0.5)
+}
+"#;
+        let ok_rep = check_program(&parse(ok_src).expect("parse ok list length ensures"));
+        assert!(
+            ok_rep.ok,
+            "expected list_filled, push-loop, and chained list-length ensures to verify cleanly, got {:?}",
+            ok_rep.diagnostics
+        );
+
+        let bad_src = r#"
+pub pure fn wrong_len(x List[Float]) List[Float]
+    ensures len(result) == len(x) + 1
+{
+    let n = len(x)
+    var out List[Float] = []
+    var i = 0
+    while i < n
+        invariant i >= 0 && i <= n && len(out) == i
+    {
+        out = push(out, x[i])
+        i += 1
+    }
+    out
+}
+"#;
+        let bad_rep = check_program(&parse(bad_src).expect("parse bad list length ensures"));
+        assert!(
+            !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "V1004" || d.code == "V1005"),
+            "false `len(result) == len(x) + 1` postcondition MUST be rejected, got {:?}",
+            bad_rep.diagnostics
         );
     }
 }

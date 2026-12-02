@@ -8,6 +8,7 @@
 
 import "std/core/types.tn"
 import "std/core/ops.tn"
+import "std/core/iter.tn"
 
 pub record OrderedMap[K Ord, V] {
     keys      List[K]
@@ -492,5 +493,46 @@ impl[K Ord, V] OrderedMap[K, V] {
             self.root = -1
             self.count = 0
         }
+    }
+
+    /// Returns a lazy O(log n)-space in-order AVL iterator yielding `(K, V)` pairs in ascending key order.
+    pub pure fn iter(self) OrderedMapIter[K, V] {
+        var stk List[Int] = []
+        var cur = self.root
+        while cur >= 0 && cur < len(self.left) {
+            stk = push(stk, cur)
+            cur = self.left[cur] as Int
+        }
+        OrderedMapIter { map = self, stack = stk }
+    }
+}
+
+/// Lazy O(log n)-space in-order iterator over `OrderedMap[K, V]`.
+pub record OrderedMapIter[K Ord, V] {
+    map   OrderedMap[K, V]
+    stack List[Int]
+}
+
+impl[K Ord, V] Iterator for OrderedMapIter[K, V] {
+    type Item = (K, V)
+
+    pub pure fn next(inout self) Option[(K, V)] {
+        let n = len(self.stack)
+        if n == 0 {
+            return None
+        }
+        let u = self.stack[n - 1]
+        self.stack = list_pop_shrink(self.stack)
+        if u < 0 || u >= len(self.map.keys) || u >= len(self.map.vals) || u >= len(self.map.right) {
+            return None
+        }
+        let k = self.map.keys[u]
+        let v = self.map.vals[u]
+        var cur = self.map.right[u] as Int
+        while cur >= 0 && cur < len(self.map.left) {
+            self.stack = push(self.stack, cur)
+            cur = self.map.left[cur] as Int
+        }
+        Some((k, v))
     }
 }

@@ -4,6 +4,10 @@ pub(crate) const TENON_AOT_RUNTIME_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(TENON_LLI_MODE) && !defined(TENON_RT_MINIMAL_SIZE)
+#  include <execinfo.h>
+#  define TENON_HAVE_EXECINFO 1
+#endif
 #ifdef TENON_THREAD_SAFE
 #  if defined(_WIN32)
 #    ifndef TENON_WIN_PTHREAD_COMPAT
@@ -116,13 +120,110 @@ static int64_t g_cow = 0;
 static int64_t g_polls = 0;
 static int64_t g_suspends = 0;
 
+typedef struct {
+    const char* fn_name;
+    const char* file;
+    int64_t line;
+} TenonTraceFrame;
+
+#if defined(TENON_LLI_MODE) || !defined(TENON_THREAD_SAFE)
+#  define TENON_TLS
+#elif defined(_MSC_VER)
+#  define TENON_TLS __declspec(thread)
+#else
+#  define TENON_TLS _Thread_local
+#endif
+
+#ifdef TENON_RT_MINIMAL_SIZE
+void tenon_trace_push(int64_t fn_name_ptr, int64_t file_ptr, int64_t line) {
+    (void)fn_name_ptr; (void)file_ptr; (void)line;
+}
+void tenon_trace_pop(void) {}
+static void tenon_print_backtrace(void) {}
+#else
+static TENON_TLS TenonTraceFrame g_tn_trace_stack[256];
+static TENON_TLS int g_tn_trace_depth = 0;
+
+void tenon_trace_push(int64_t fn_name_ptr, int64_t file_ptr, int64_t line) {
+    if (g_tn_trace_depth >= 0 && g_tn_trace_depth < 256) {
+        g_tn_trace_stack[g_tn_trace_depth].fn_name = (const char*)(uintptr_t)fn_name_ptr;
+        g_tn_trace_stack[g_tn_trace_depth].file = (const char*)(uintptr_t)file_ptr;
+        g_tn_trace_stack[g_tn_trace_depth].line = line;
+    }
+    g_tn_trace_depth++;
+}
+
+void tenon_trace_pop(void) {
+    if (g_tn_trace_depth > 0) g_tn_trace_depth--;
+}
+
+static void tenon_print_backtrace(void) {
+    int n = g_tn_trace_depth < 256 ? g_tn_trace_depth : 256;
+    if (n > 0) {
+        fprintf(stderr, "stack backtrace:\n");
+        for (int idx = 0, i = n - 1; i >= 0; i--, idx++) {
+            const char* fn = g_tn_trace_stack[i].fn_name ? g_tn_trace_stack[i].fn_name : "<unknown>";
+            const char* fi = g_tn_trace_stack[i].file ? g_tn_trace_stack[i].file : "<unknown>";
+            fprintf(stderr, "  %2d: %s (%s:%lld)\n", idx, fn, fi, (long long)g_tn_trace_stack[i].line);
+        }
+        return;
+    }
+#ifdef TENON_HAVE_EXECINFO
+    void* addrs[64];
+    int frames = backtrace(addrs, 64);
+    if (frames > 0) {
+        char** syms = backtrace_symbols(addrs, frames);
+        if (syms) {
+            fprintf(stderr, "stack backtrace:\n");
+            for (int i = 0; i < frames; i++) {
+                fprintf(stderr, "  %2d: %s\n", i, syms[i]);
+            }
+            free(syms);
+        }
+    }
+#endif
+}
+#endif
+
+int64_t tenon_rt_panic(int64_t msg_obj, int64_t file_ptr, int64_t line) {
+    const char* file = file_ptr ? (const char*)(uintptr_t)file_ptr : "<unknown>";
+    if (msg_obj != 0) {
+        TenonObj* s = (TenonObj*)(uintptr_t)msg_obj;
+        fprintf(stderr, "TENON PANIC: %.*s at %s:%lld\n", (int)s->len, (const char*)s->fields, file, (long long)line);
+    } else {
+        fprintf(stderr, "TENON PANIC at %s:%lld\n", file, (long long)line);
+    }
+    tenon_print_backtrace();
+    fflush(stderr);
+    exit(101);
+    return 0;
+}
+
 void tenon_rt_assert_fail(int64_t line) {
-    fprintf(stderr, "TENON ASSERTION FAILED at line %lld\n", (long long)line);
+#ifdef TENON_RT_MINIMAL_SIZE
+    const char* file = "<unknown>";
+#else
+    const char* file = (g_tn_trace_depth > 0 && g_tn_trace_depth <= 256 && g_tn_trace_stack[g_tn_trace_depth - 1].file)
+        ? g_tn_trace_stack[g_tn_trace_depth - 1].file
+        : "<unknown>";
+#endif
+    fprintf(stderr, "TENON ASSERTION FAILED at %s:%lld\n", file, (long long)line);
+    tenon_print_backtrace();
+    fflush(stderr);
     exit(1);
 }
 
 void tenon_rt_overflow_trap(int64_t line) {
-    fprintf(stderr, "TENON INTEGER OVERFLOW TRAP at line %lld\n", (long long)line);
+#ifdef TENON_RT_MINIMAL_SIZE
+    const char* file = "<unknown>";
+#else
+    const char* file = (g_tn_trace_depth > 0 && g_tn_trace_depth <= 256 && g_tn_trace_stack[g_tn_trace_depth - 1].file)
+        ? g_tn_trace_stack[g_tn_trace_depth - 1].file
+        : "<unknown>";
+#endif
+    fprintf(stderr, "TENON INTEGER OVERFLOW TRAP at %s:%lld\n", file, (long long)line);
+    tenon_print_backtrace();
+    fflush(stderr);
     exit(1);
 }
 
@@ -575,8 +676,241 @@ int64_t tenon_rc_inc(int64_t ptr) {
 
 void tenon_rc_dec(int64_t ptr);
 
+typedef struct {
+    int64_t tag;
+    int64_t fn_ptr;
+    int is_inout;
+} TenonDropEntry;
+
+static TenonDropEntry* g_drops = NULL;
+static int g_drop_count = 0;
+static int g_drop_cap = 0;
+static TENON_TLS int64_t g_dropping_stack[64];
+static TENON_TLS int g_dropping_depth = 0;
+
+void tenon_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) {
+    if (fn_ptr == 0) return;
+    for (int i = 0; i < g_drop_count; i++) {
+        if (g_drops[i].tag == tag) {
+            g_drops[i].fn_ptr = fn_ptr;
+            g_drops[i].is_inout = (is_inout != 0) ? 1 : 0;
+            return;
+        }
+    }
+    if (g_drop_count >= g_drop_cap) {
+        int nc = g_drop_cap == 0 ? 16 : g_drop_cap * 2;
+        g_drops = (TenonDropEntry*)realloc(g_drops, (size_t)nc * sizeof(TenonDropEntry));
+        g_drop_cap = nc;
+    }
+    g_drops[g_drop_count].tag = tag;
+    g_drops[g_drop_count].fn_ptr = fn_ptr;
+    g_drops[g_drop_count].is_inout = (is_inout != 0) ? 1 : 0;
+    g_drop_count++;
+}
+
+static int tenon_is_currently_dropping(int64_t ptr) {
+    int n = g_dropping_depth < 64 ? g_dropping_depth : 64;
+    for (int i = 0; i < n; i++) {
+        if (g_dropping_stack[i] == ptr) return 1;
+    }
+    return 0;
+}
+
+typedef struct TenonWeakCB {
+    int64_t target;
+    int alive;
+    int64_t weak_count;
+    struct TenonWeakCB* next;
+} TenonWeakCB;
+
+#define TENON_WEAK_BUCKETS 1024
+static TenonWeakCB* g_weak_buckets[TENON_WEAK_BUCKETS];
+static int64_t g_weak_active = 0;
+#ifdef TENON_THREAD_SAFE
+static pthread_mutex_t g_weak_mu = PTHREAD_MUTEX_INITIALIZER;
+#  define TENON_WEAK_LOCK()       pthread_mutex_lock(&g_weak_mu)
+#  define TENON_WEAK_UNLOCK()     pthread_mutex_unlock(&g_weak_mu)
+#  define TENON_WEAK_HAS_ANY()    (__atomic_load_n(&g_weak_active, __ATOMIC_ACQUIRE) > 0)
+#  define TENON_WEAK_INC_ACTIVE() __atomic_add_fetch(&g_weak_active, 1, __ATOMIC_RELEASE)
+#  define TENON_WEAK_DEC_ACTIVE() __atomic_sub_fetch(&g_weak_active, 1, __ATOMIC_RELEASE)
+#else
+#  define TENON_WEAK_LOCK()       ((void)0)
+#  define TENON_WEAK_UNLOCK()     ((void)0)
+#  define TENON_WEAK_HAS_ANY()    (g_weak_active > 0)
+#  define TENON_WEAK_INC_ACTIVE() (g_weak_active++)
+#  define TENON_WEAK_DEC_ACTIVE() (g_weak_active--)
+#endif
+
+static inline uint32_t tenon_weak_bucket(int64_t target) {
+    return (uint32_t)(((uint64_t)target * 11400714819323198485ULL) >> 54);
+}
+
+static void tenon_weak_invalidate_target(int64_t target) {
+    if (__builtin_expect(!TENON_WEAK_HAS_ANY(), 1)) return;
+    TENON_WEAK_LOCK();
+    uint32_t b = tenon_weak_bucket(target);
+    TenonWeakCB** pp = &g_weak_buckets[b];
+    while (*pp) {
+        TenonWeakCB* cur = *pp;
+        if (cur->target == target) {
+            *pp = cur->next;
+            cur->next = NULL;
+            cur->alive = 0;
+            cur->target = 0;
+            TENON_WEAK_DEC_ACTIVE();
+            if (cur->weak_count <= 0) {
+                free(cur);
+            }
+            break;
+        }
+        pp = &cur->next;
+    }
+    TENON_WEAK_UNLOCK();
+}
+
+static void tenon_weak_release_cb(int64_t cb_addr) {
+    if (cb_addr == 0) return;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    if (cb->weak_count > 0) cb->weak_count--;
+    if (cb->weak_count <= 0) {
+        if (cb->alive && cb->target != 0) {
+            uint32_t b = tenon_weak_bucket(cb->target);
+            TenonWeakCB** pp = &g_weak_buckets[b];
+            while (*pp) {
+                if (*pp == cb) {
+                    *pp = cb->next;
+                    TENON_WEAK_DEC_ACTIVE();
+                    break;
+                }
+                pp = &(*pp)->next;
+            }
+        }
+        free(cb);
+    }
+    TENON_WEAK_UNLOCK();
+}
+
+static void tenon_weak_retain_cb(int64_t cb_addr) {
+    if (cb_addr == 0) return;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    cb->weak_count++;
+    TENON_WEAK_UNLOCK();
+}
+
+int64_t tenon_weak_new(int64_t target) {
+    int64_t w = tenon_rc_alloc(25, 1);
+    if (target == 0) return w;
+    TENON_WEAK_LOCK();
+    uint32_t b = tenon_weak_bucket(target);
+    TenonWeakCB* cur = g_weak_buckets[b];
+    while (cur) {
+        if (cur->target == target) {
+            cur->weak_count++;
+            break;
+        }
+        cur = cur->next;
+    }
+    if (!cur) {
+        cur = (TenonWeakCB*)malloc(sizeof(TenonWeakCB));
+        cur->target = target;
+        cur->alive = 1;
+        cur->weak_count = 1;
+        cur->next = g_weak_buckets[b];
+        g_weak_buckets[b] = cur;
+        TENON_WEAK_INC_ACTIVE();
+    }
+    TENON_WEAK_UNLOCK();
+    ((TenonObj*)(uintptr_t)w)->fields[0] = (int64_t)(uintptr_t)cur;
+    return w;
+}
+
+int64_t tenon_weak_upgrade(int64_t weak_obj) {
+    if (weak_obj == 0) return tenon_rc_alloc(2, 0);
+    int64_t cb_addr = ((TenonObj*)(uintptr_t)weak_obj)->fields[0];
+    if (cb_addr == 0) return tenon_rc_alloc(2, 0);
+    int64_t target = 0;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    if (cb->alive && cb->target != 0) {
+        target = cb->target;
+        tenon_rc_inc(target);
+    }
+    TENON_WEAK_UNLOCK();
+    if (target != 0) {
+        int64_t opt = tenon_rc_alloc(3, 1);
+        TenonObj* hdr = (TenonObj*)(uintptr_t)opt;
+        hdr->rc_mask = 1ULL;
+        hdr->fields[0] = target;
+        return opt;
+    }
+    return tenon_rc_alloc(2, 0);
+}
+
+int64_t tenon_weak_is_alive(int64_t weak_obj) {
+    if (weak_obj == 0) return 0;
+    int64_t cb_addr = ((TenonObj*)(uintptr_t)weak_obj)->fields[0];
+    if (cb_addr == 0) return 0;
+    int64_t alive = 0;
+    TENON_WEAK_LOCK();
+    TenonWeakCB* cb = (TenonWeakCB*)(uintptr_t)cb_addr;
+    if (cb->alive && cb->target != 0) alive = 1;
+    TENON_WEAK_UNLOCK();
+    return alive;
+}
+
 __attribute__((noinline))
 static void tenon_rc_free_slow(TenonObj* obj) {
+    int64_t self_ptr = (int64_t)(uintptr_t)obj;
+    if (__builtin_expect(g_dropping_depth > 0 && tenon_is_currently_dropping(self_ptr), 0)) {
+        return;
+    }
+    tenon_weak_invalidate_target(self_ptr);
+    if (__builtin_expect(g_drop_count > 0, 0)) {
+        int64_t tag = obj->tag;
+        for (int i = 0; i < g_drop_count; i++) {
+            if (g_drops[i].tag == tag) {
+                int64_t fn_ptr = g_drops[i].fn_ptr;
+                int is_inout = g_drops[i].is_inout;
+                if (g_dropping_depth < 64) {
+                    g_dropping_stack[g_dropping_depth] = self_ptr;
+                }
+                g_dropping_depth++;
+#ifdef TENON_THREAD_SAFE
+                __atomic_store_n(&obj->rc, ((int64_t)tenon_tls_owner_tid << 32) | 1LL, __ATOMIC_RELEASE);
+#else
+                obj->rc = 1;
+#endif
+                int64_t (*drop_fn)(int64_t) = (int64_t (*)(int64_t))(uintptr_t)fn_ptr;
+                if (is_inout) {
+                    int64_t slot = self_ptr;
+                    (void)drop_fn((int64_t)(uintptr_t)&slot);
+                    if (slot != self_ptr && slot != 0) {
+                        tenon_rc_dec(slot);
+                    }
+                } else {
+                    (void)drop_fn(self_ptr);
+                }
+                if (g_dropping_depth > 0) g_dropping_depth--;
+#ifdef TENON_THREAD_SAFE
+                int64_t post = __atomic_load_n(&obj->rc, __ATOMIC_ACQUIRE);
+                if (((uint32_t)post) > 1u) {
+                    __atomic_fetch_sub(&obj->rc, 1, __ATOMIC_ACQ_REL);
+                    return;
+                }
+                __atomic_store_n(&obj->rc, 0, __ATOMIC_RELEASE);
+#else
+                if (obj->rc > 1) {
+                    obj->rc--;
+                    return;
+                }
+                obj->rc = 0;
+#endif
+                break;
+            }
+        }
+    }
     uint64_t mask = obj->rc_mask;
     if (mask == UINT64_MAX) {
         for (int64_t i = 0; i < obj->len; i++) {
@@ -589,6 +923,9 @@ static void tenon_rc_free_slow(TenonObj* obj) {
                 tenon_rc_dec(obj->fields[i]);
             }
         }
+    }
+    if (__builtin_expect(obj->tag == 25, 0)) {
+        tenon_weak_release_cb(obj->fields[0]);
     }
 #ifdef TENON_USE_SYNC
     if (obj->tag == 14) {
@@ -724,6 +1061,9 @@ static int64_t tenon_rc_cow_clone_slow(TenonObj* obj) {
                 tenon_rc_inc(obj->fields[i]);
             }
         }
+    }
+    if (obj->tag == 25) {
+        tenon_weak_retain_cb(fresh->fields[0]);
     }
     tenon_rc_dec((int64_t)(uintptr_t)obj);
     return (int64_t)(uintptr_t)fresh;
@@ -931,7 +1271,7 @@ typedef struct {
 } TenonBuf;
 
 #if defined(TENON_THREAD_SAFE) && !defined(TENON_LLI_MODE)
-static _Thread_local TenonBuf* g_buf_cache = NULL;
+static TENON_TLS TenonBuf* g_buf_cache = NULL;
 #else
 static TenonBuf* g_buf_cache = NULL;
 #endif
@@ -1282,6 +1622,36 @@ int64_t tenon_async_poll_frame(int64_t frame) {
     return poll_fn(frame);
 }
 
+int64_t tenon_cell_new(int64_t init_val, int64_t elem_is_rc) {
+    int64_t obj = tenon_rc_alloc(24, 1);
+    TenonObj* hdr = (TenonObj*)(uintptr_t)obj;
+    if (elem_is_rc != 0) {
+        hdr->rc_mask = 1ULL;
+        if (init_val != 0) tenon_rc_inc(init_val);
+    }
+    hdr->fields[0] = init_val;
+    return obj;
+}
+
+int64_t tenon_cell_get(int64_t cell) {
+    if (cell == 0) return 0;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)cell;
+    int64_t v = hdr->fields[0];
+    if ((hdr->rc_mask & 1ULL) && v != 0) tenon_rc_inc(v);
+    return v;
+}
+
+int64_t tenon_cell_set(int64_t cell, int64_t val) {
+    if (cell == 0) return 0;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)cell;
+    int is_rc = (hdr->rc_mask & 1ULL) != 0;
+    int64_t old = hdr->fields[0];
+    if (is_rc && val != 0) tenon_rc_inc(val);
+    hdr->fields[0] = val;
+    if (is_rc && old != 0) tenon_rc_dec(old);
+    return 0;
+}
+
 int64_t tenon_async_block_on(int64_t frame) {
     for (;;) {
         if (tenon_async_poll_frame(frame) != 0) {
@@ -1290,6 +1660,29 @@ int64_t tenon_async_block_on(int64_t frame) {
             return res;
         }
     }
+}
+
+int64_t tenon_async_take_result(int64_t frame) {
+    if (frame == 0) return 0;
+    int64_t res = tenon_rc_get_field(frame, 2);
+    tenon_rc_set_field(frame, 2, 0);
+    return res;
+}
+
+int64_t tenon_async_wait_hint(int64_t frame) {
+    int64_t yield_ptr = (int64_t)(uintptr_t)&tenon_async_yield_poll;
+    int64_t cur = frame;
+    for (int depth = 0; depth < 64 && cur != 0; depth++) {
+        TenonObj* obj = (TenonObj*)(uintptr_t)cur;
+        if (obj->tag != 6) return 0;
+        if (obj->fields[1] == yield_ptr) {
+            return obj->fields[4];
+        }
+        int64_t child = obj->fields[3];
+        if (child == 0 || child == cur) return 0;
+        cur = child;
+    }
+    return 0;
 }
 
 extern int64_t tenon_fn_main(void);
@@ -1326,12 +1719,15 @@ int main(void) {
 
 pub(crate) const TENON_AOT_OS_C: &str = r#"
 #include <errno.h>
+#include <sys/stat.h>
 #if defined(_WIN32)
 #  include <direct.h>
+#  include <windows.h>
 #  define tenon_os_getcwd(buf, sz) _getcwd((buf), (int)(sz))
 #  define tenon_os_popen(cmd, m)   _popen((cmd), (m))
 #  define tenon_os_pclose(fp)      _pclose(fp)
 #else
+#  include <dirent.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 #  define tenon_os_getcwd(buf, sz) getcwd((buf), (sz))
@@ -1342,6 +1738,19 @@ pub(crate) const TENON_AOT_OS_C: &str = r#"
 static int g_stdin_eof = 0;
 static int g_file_ok = 1;
 static int64_t g_exec_exit_code = 0;
+static char* g_exec_stderr_buf = NULL;
+static size_t g_exec_stderr_len = 0;
+
+#define TENON_MAX_OPEN_FILES 1024
+static FILE* g_open_files[TENON_MAX_OPEN_FILES];
+
+static int64_t tenon_os_make_bytes(const uint8_t* data, size_t n) {
+    int64_t words = ((int64_t)n + 7) / 8;
+    if (words < 1) words = 1;
+    TenonObj* obj = tenon_rc_alloc_raw(10, (int64_t)n, words);
+    if (n > 0 && data) memcpy(obj->fields, data, n);
+    return (int64_t)(uintptr_t)obj;
+}
 
 static char* tenon_cstr_copy(int64_t s) {
     if (s == 0) {
@@ -1492,6 +1901,397 @@ int64_t tenon_sys_exec(int64_t cmd) {
 }
 
 int64_t tenon_sys_exec_exit_code(void) { return g_exec_exit_code; }
+
+int64_t tenon_sys_write_stderr(int64_t s) {
+    if (s == 0) return 0;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)s;
+    if (hdr->len > 0) {
+        fwrite((const void*)hdr->fields, 1, (size_t)hdr->len, stderr);
+        fflush(stderr);
+    }
+    return hdr->len;
+}
+
+int64_t tenon_sys_set_env(int64_t key, int64_t val) {
+    char* k = tenon_cstr_copy(key);
+    char* v = tenon_cstr_copy(val);
+    int ok = 0;
+    if (k[0] != '\0' && strchr(k, '=') == NULL) {
+#if defined(_WIN32)
+        ok = (_putenv_s(k, v) == 0);
+#else
+        ok = (setenv(k, v, 1) == 0);
+#endif
+    }
+    free(k);
+    free(v);
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_exec_stderr(void) {
+    if (!g_exec_stderr_buf || g_exec_stderr_len == 0) return tenon_text_new(0, 0);
+    return tenon_text_new((int64_t)(uintptr_t)g_exec_stderr_buf, (int64_t)g_exec_stderr_len);
+}
+
+#if !defined(_WIN32)
+static char* tenon_read_fd_all(int fd, size_t* out_len) {
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap);
+    for (;;) {
+        if (len == cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+        ssize_t n = read(fd, buf + len, cap - len);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    *out_len = len;
+    return buf;
+}
+#endif
+
+int64_t tenon_sys_exec_args(int64_t prog, int64_t args_list) {
+    char* p = tenon_cstr_copy(prog);
+    int64_t argc = 0;
+    TenonObj* lh = (TenonObj*)(uintptr_t)args_list;
+    if (lh) argc = lh->len;
+    if (g_exec_stderr_buf) { free(g_exec_stderr_buf); g_exec_stderr_buf = NULL; g_exec_stderr_len = 0; }
+#if !defined(_WIN32)
+    char** argv = (char**)malloc(sizeof(char*) * (size_t)(argc + 2));
+    argv[0] = p;
+    for (int64_t i = 0; i < argc; i++) {
+        argv[i + 1] = tenon_cstr_copy(lh->fields[i]);
+    }
+    argv[argc + 1] = NULL;
+    int out_pipe[2], err_pipe[2];
+    if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0) {
+        g_exec_exit_code = -1;
+        for (int64_t i = 0; i <= argc; i++) free(argv[i]);
+        free(argv);
+        return tenon_text_new(0, 0);
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(out_pipe[1], STDOUT_FILENO);
+        dup2(err_pipe[1], STDERR_FILENO);
+        close(out_pipe[0]); close(out_pipe[1]);
+        close(err_pipe[0]); close(err_pipe[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(out_pipe[1]);
+    close(err_pipe[1]);
+    size_t out_len = 0;
+    char* out_buf = tenon_read_fd_all(out_pipe[0], &out_len);
+    g_exec_stderr_buf = tenon_read_fd_all(err_pipe[0], &g_exec_stderr_len);
+    close(out_pipe[0]);
+    close(err_pipe[0]);
+    int st = 0;
+    if (pid > 0) {
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        if (WIFEXITED(st)) g_exec_exit_code = WEXITSTATUS(st);
+        else g_exec_exit_code = -1;
+    } else {
+        g_exec_exit_code = -1;
+    }
+    for (int64_t i = 0; i <= argc; i++) free(argv[i]);
+    free(argv);
+    int64_t res = tenon_text_new((int64_t)(uintptr_t)out_buf, (int64_t)out_len);
+    free(out_buf);
+    return res;
+#else
+    /* Windows fallback: quote argv and delegate to _popen */
+    size_t cap = strlen(p) + 64;
+    for (int64_t i = 0; i < argc; i++) {
+        TenonObj* a = (TenonObj*)(uintptr_t)lh->fields[i];
+        cap += (a ? (size_t)a->len : 0) + 4;
+    }
+    char* cmd = (char*)malloc(cap);
+    size_t pos = (size_t)snprintf(cmd, cap, "\"%s\"", p);
+    for (int64_t i = 0; i < argc; i++) {
+        char* as = tenon_cstr_copy(lh->fields[i]);
+        pos += (size_t)snprintf(cmd + pos, cap - pos, " \"%s\"", as);
+        free(as);
+    }
+    free(p);
+    int64_t cmd_t = tenon_text_new((int64_t)(uintptr_t)cmd, (int64_t)pos);
+    free(cmd);
+    int64_t out = tenon_sys_exec(cmd_t);
+    tenon_rc_dec(cmd_t);
+    return out;
+#endif
+}
+
+static int tenon_mkdir_one(const char* path) {
+#if defined(_WIN32)
+    return _mkdir(path);
+#else
+    return mkdir(path, 0755);
+#endif
+}
+
+static int tenon_mkdir_p(const char* path) {
+    if (!path || !path[0]) return 0;
+    char* tmp = strdup(path);
+    size_t len = strlen(tmp);
+    while (len > 1 && (tmp[len - 1] == '/' || tmp[len - 1] == '\\')) {
+        tmp[--len] = '\0';
+    }
+    for (char* p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            char saved = *p;
+            *p = '\0';
+            if (tenon_mkdir_one(tmp) != 0 && errno != EEXIST) {
+                /* ignore if intermediate exists */
+            }
+            *p = saved;
+        }
+    }
+    int rc = tenon_mkdir_one(tmp);
+    int ok = (rc == 0 || errno == EEXIST);
+    free(tmp);
+    return ok;
+}
+
+int64_t tenon_sys_fs_open(int64_t path, int64_t mode) {
+    char* p = tenon_cstr_copy(path);
+    char* m = tenon_cstr_copy(mode);
+    const char* cm = NULL;
+    if (strcmp(m, "r") == 0 || strcmp(m, "rb") == 0) cm = "rb";
+    else if (strcmp(m, "w") == 0 || strcmp(m, "wb") == 0) cm = "wb";
+    else if (strcmp(m, "a") == 0 || strcmp(m, "ab") == 0) cm = "ab";
+    else if (strcmp(m, "rw") == 0 || strcmp(m, "r+") == 0 || strcmp(m, "r+b") == 0) cm = "r+b";
+    else if (strcmp(m, "c") == 0 || strcmp(m, "w+") == 0 || strcmp(m, "w+b") == 0) cm = "w+b";
+    else if (strcmp(m, "rwc") == 0) cm = "r+b";
+    FILE* fp = NULL;
+    if (cm) {
+        fp = fopen(p, cm);
+        if (!fp && strcmp(m, "rwc") == 0) fp = fopen(p, "w+b");
+    }
+    free(p);
+    free(m);
+    if (!fp) return -1;
+    for (int i = 1; i < TENON_MAX_OPEN_FILES; i++) {
+        if (g_open_files[i] == NULL) {
+            g_open_files[i] = fp;
+            return (int64_t)i;
+        }
+    }
+    fclose(fp);
+    return -1;
+}
+
+int64_t tenon_sys_fs_read_bytes(int64_t fd, int64_t max_bytes) {
+    if (fd < 1 || fd >= TENON_MAX_OPEN_FILES || !g_open_files[fd] || max_bytes <= 0) {
+        return tenon_os_make_bytes(NULL, 0);
+    }
+    size_t cap = (size_t)(max_bytes > 16777216 ? 16777216 : max_bytes);
+    uint8_t* buf = (uint8_t*)malloc(cap);
+    size_t n = fread(buf, 1, cap, g_open_files[fd]);
+    int64_t out = tenon_os_make_bytes(buf, n);
+    free(buf);
+    return out;
+}
+
+int64_t tenon_sys_fs_write_bytes(int64_t fd, int64_t data_obj) {
+    if (fd < 1 || fd >= TENON_MAX_OPEN_FILES || !g_open_files[fd] || data_obj == 0) return -1;
+    TenonObj* hdr = (TenonObj*)(uintptr_t)data_obj;
+    if (hdr->len <= 0) return 0;
+    size_t n = fwrite((const void*)hdr->fields, 1, (size_t)hdr->len, g_open_files[fd]);
+    return (int64_t)n;
+}
+
+int64_t tenon_sys_fs_seek(int64_t fd, int64_t offset, int64_t whence) {
+    if (fd < 1 || fd >= TENON_MAX_OPEN_FILES || !g_open_files[fd]) return -1;
+    int w = (whence == 0) ? SEEK_SET : ((whence == 1) ? SEEK_CUR : ((whence == 2) ? SEEK_END : -1));
+    if (w < 0) return -1;
+#if defined(_WIN32)
+    if (_fseeki64(g_open_files[fd], offset, w) != 0) return -1;
+    return (int64_t)_ftelli64(g_open_files[fd]);
+#else
+    if (fseeko(g_open_files[fd], (off_t)offset, w) != 0) return -1;
+    return (int64_t)ftello(g_open_files[fd]);
+#endif
+}
+
+int64_t tenon_sys_fs_flush(int64_t fd) {
+    if (fd < 1 || fd >= TENON_MAX_OPEN_FILES || !g_open_files[fd]) return 0;
+    return fflush(g_open_files[fd]) == 0 ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_close(int64_t fd) {
+    if (fd < 1 || fd >= TENON_MAX_OPEN_FILES || !g_open_files[fd]) return 0;
+    FILE* fp = g_open_files[fd];
+    g_open_files[fd] = NULL;
+    return fclose(fp) == 0 ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_read_file_bytes(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    FILE* f = fopen(p, "rb");
+    free(p);
+    if (!f) { g_file_ok = 0; return tenon_os_make_bytes(NULL, 0); }
+    size_t cap = 4096, len = 0;
+    uint8_t* buf = (uint8_t*)malloc(cap);
+    size_t n;
+    while ((n = fread(buf + len, 1, cap - len, f)) > 0) {
+        len += n;
+        if (len == cap) { cap *= 2; buf = (uint8_t*)realloc(buf, cap); }
+    }
+    fclose(f);
+    g_file_ok = 1;
+    int64_t res = tenon_os_make_bytes(buf, len);
+    free(buf);
+    return res;
+}
+
+int64_t tenon_sys_fs_write_file_bytes(int64_t path, int64_t data_obj) {
+    char* p = tenon_cstr_copy(path);
+    char* slash = strrchr(p, '/');
+    if (slash && slash != p) {
+        *slash = '\0';
+        tenon_mkdir_p(p);
+        *slash = '/';
+    }
+    FILE* f = fopen(p, "wb");
+    free(p);
+    if (!f) { g_file_ok = 0; return 0; }
+    int ok = 1;
+    if (data_obj != 0) {
+        TenonObj* hdr = (TenonObj*)(uintptr_t)data_obj;
+        if (hdr->len > 0) {
+            ok = fwrite((const void*)hdr->fields, 1, (size_t)hdr->len, f) == (size_t)hdr->len;
+        }
+    }
+    if (fclose(f) != 0) ok = 0;
+    g_file_ok = ok;
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_exists(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    struct stat st;
+    int ok = (stat(p, &st) == 0);
+    free(p);
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_is_dir(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    struct stat st;
+    int ok = (stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+    free(p);
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_is_file(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    struct stat st;
+    int ok = (stat(p, &st) == 0 && S_ISREG(st.st_mode));
+    free(p);
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_file_size(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    struct stat st;
+    int64_t sz = (stat(p, &st) == 0) ? (int64_t)st.st_size : -1;
+    free(p);
+    return sz;
+}
+
+int64_t tenon_sys_fs_mtime_ms(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    struct stat st;
+    int64_t ms = (stat(p, &st) == 0) ? ((int64_t)st.st_mtime * 1000LL) : -1;
+    free(p);
+    return ms;
+}
+
+int64_t tenon_sys_fs_mkdir_all(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    int ok = tenon_mkdir_p(p);
+    free(p);
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_remove_file(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    int ok = (remove(p) == 0);
+    free(p);
+    return ok ? 1 : 0;
+}
+
+static int tenon_rm_rf(const char* path) {
+#if !defined(_WIN32)
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0;
+    DIR* d = opendir(path);
+    if (!d) return 0;
+    struct dirent* ent;
+    int ok = 1;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        size_t clen = strlen(path) + strlen(ent->d_name) + 2;
+        char* child = (char*)malloc(clen);
+        snprintf(child, clen, "%s/%s", path, ent->d_name);
+        if (!tenon_rm_rf(child)) ok = 0;
+        free(child);
+    }
+    closedir(d);
+    return (rmdir(path) == 0) && ok;
+#else
+    return _rmdir(path) == 0 || remove(path) == 0;
+#endif
+}
+
+int64_t tenon_sys_fs_remove_dir_all(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    int ok = tenon_rm_rf(p);
+    free(p);
+    return ok ? 1 : 0;
+}
+
+int64_t tenon_sys_fs_rename(int64_t src, int64_t dst) {
+    char* s = tenon_cstr_copy(src);
+    char* d = tenon_cstr_copy(dst);
+    int ok = (rename(s, d) == 0);
+    free(s);
+    free(d);
+    return ok ? 1 : 0;
+}
+
+static int tenon_cstr_cmp(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+int64_t tenon_sys_fs_read_dir(int64_t path) {
+    char* p = tenon_cstr_copy(path);
+    size_t cap = 16, n = 0;
+    char** names = (char**)malloc(sizeof(char*) * cap);
+#if !defined(_WIN32)
+    DIR* d = opendir(p);
+    if (d) {
+        struct dirent* ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            if (n == cap) { cap *= 2; names = (char**)realloc(names, sizeof(char*) * cap); }
+            names[n++] = strdup(ent->d_name);
+        }
+        closedir(d);
+    }
+#endif
+    free(p);
+    if (n > 1) qsort(names, n, sizeof(char*), tenon_cstr_cmp);
+    TenonObj* list = tenon_rc_alloc_raw(4, (int64_t)n, (int64_t)(n > 0 ? n : 1));
+    list->rc_mask = UINT64_MAX;
+    for (size_t i = 0; i < n; i++) {
+        list->fields[i] = tenon_text_new((int64_t)(uintptr_t)names[i], (int64_t)strlen(names[i]));
+        free(names[i]);
+    }
+    free(names);
+    return (int64_t)(uintptr_t)list;
+}
 "#;
 
 pub(crate) const TENON_AOT_HTTP_C: &str = r#"

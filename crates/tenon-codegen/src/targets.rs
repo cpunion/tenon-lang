@@ -393,6 +393,9 @@ static void tn_fs_copy(void* dst, const void* src, size_t n) {
 }
 
 void tenon_rt_assert_fail(int64_t line) { (void)line; for (;;) {} }
+void tenon_trace_push(int64_t f, int64_t fi, int64_t l) { (void)f; (void)fi; (void)l; }
+void tenon_trace_pop(void) {}
+int64_t tenon_rt_panic(int64_t m, int64_t fi, int64_t l) { (void)m; (void)fi; (void)l; for (;;) {} }
 void tenon_rt_overflow_trap(int64_t line) { (void)line; for (;;) {} }
 int64_t tenon_tg_host_unsupported(int64_t op_name) { (void)op_name; for (;;) {} }
 int64_t tenon_rt_print_int(int64_t v) { return v; }
@@ -427,6 +430,10 @@ int64_t tenon_rc_inc(int64_t ptr) {
 }
 
 void tenon_rc_dec(int64_t ptr);
+void tenon_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) { (void)tag; (void)fn_ptr; (void)is_inout; }
+int64_t tenon_weak_new(int64_t target) { (void)target; return tenon_rc_alloc(25, 1); }
+int64_t tenon_weak_upgrade(int64_t w) { (void)w; return tenon_rc_alloc(2, 0); }
+int64_t tenon_weak_is_alive(int64_t w) { (void)w; return 0; }
 void tenon_rc_free_obj(int64_t ptr) {
     if (ptr == 0) return;
     TenonObj* obj = (TenonObj*)(uintptr_t)ptr;

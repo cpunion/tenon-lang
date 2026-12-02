@@ -1,0 +1,149 @@
+// Tenon Standard Library — std/db/ddl.tn
+// Pure-Tenon compile-time SQL DDL & CHECK-constraint generator (`@derive(SqlDdl)`).
+// Moves SQLite & PostgreSQL schema generation completely out of the compiler into a
+// dialect-polymorphic metaprogramming library backed by `TypeInfo`, `FieldInfo.refinement`,
+// `TypeInfo.where_clauses`, and custom attributes (`@sql_table`, `@sql_col`, `@primary_key`, `@unique`).
+
+pub attr sql_table(name Text)
+pub attr sql_col(name Text)
+pub attr primary_key()
+pub attr unique()
+
+pub interface SqlDdl {
+    pure fn sql_create_table(dialect Text) Text
+    pure fn sql_check_clause(dialect Text) Text
+}
+
+comptime fn _sql_col_type(base_ty Text, dialect Text) Text {
+    let is_pg = dialect == "postgres" || dialect == "postgresql"
+    if base_ty == "Int" || base_ty == "Int64" || base_ty == "ISize" || base_ty == "UInt64" || base_ty == "USize" {
+        if is_pg { "BIGINT" } else { "INTEGER" }
+    } else if base_ty == "Int8" || base_ty == "Int16" || base_ty == "Int32" ||
+        base_ty == "UInt8" || base_ty == "UInt16" || base_ty == "UInt32" || base_ty == "Byte" {
+        "INTEGER"
+    } else if base_ty == "Float" || base_ty == "Float64" || base_ty == "Float32" {
+        if is_pg { "DOUBLE PRECISION" } else { "REAL" }
+    } else if base_ty == "Bool" {
+        if is_pg { "BOOLEAN" } else { "INTEGER" }
+    } else if base_ty == "Text" {
+        "TEXT"
+    } else if base_ty == "Bytes" {
+        if is_pg { "BYTEA" } else { "BLOB" }
+    } else {
+        "TEXT"
+    }
+}
+
+comptime fn _tenon_pred_to_sql(pred Text, col_name Text) Text {
+    if len(pred) == 0 {
+        return ""
+    }
+    var s = pred
+    s = replace(s, " && ", " AND ")
+    s = replace(s, " || ", " OR ")
+    s = replace(s, " == ", " = ")
+    s = replace(s, "self.", "")
+    if len(col_name) > 0 {
+        s = replace(s, "self", "\"" ++ col_name ++ "\"")
+    }
+    s
+}
+
+comptime fn _escape_tenon_str(s Text) Text {
+    var out = replace(s, "\\", "\\\\")
+    out = replace(out, "\"", "\\\"")
+    out
+}
+
+/// Compile-time SQL `CHECK(...)` clause builder for any reflected `TypeInfo` and SQL dialect (`"sqlite"` | `"postgres"`).
+pub comptime fn sql_check_clause_for(info TypeInfo, dialect Text) Text {
+    var clauses List[Text] = []
+    var i = 0
+    while i < len(info.fields) {
+        let f = info.fields[i]
+        let col = if has_attr(f, "sql_col") { attr_arg(f, "sql_col") } else { f.name }
+        if len(f.refinement) > 0 {
+            let expr_sql = _tenon_pred_to_sql(f.refinement, col)
+            if len(expr_sql) > 0 {
+                clauses = push(clauses, "(" ++ expr_sql ++ ")")
+            }
+        }
+        i += 1
+    }
+    var wi = 0
+    while wi < len(info.where_clauses) {
+        let w_sql = _tenon_pred_to_sql(info.where_clauses[wi], "")
+        if len(w_sql) > 0 {
+            clauses = push(clauses, "(" ++ w_sql ++ ")")
+        }
+        wi += 1
+    }
+    if len(clauses) == 0 {
+        return ""
+    }
+    let body = join(clauses, " AND ")
+    if dialect == "sqlite" {
+        "CHECK ((" ++ body ++ ") IS 1)"
+    } else {
+        "CHECK (" ++ body ++ ")"
+    }
+}
+
+/// Compile-time `CREATE TABLE IF NOT EXISTS ...` DDL generator for SQLite and PostgreSQL.
+pub comptime fn sql_create_table_for(info TypeInfo, dialect Text) Text {
+    let tbl = if has_attr(info, "sql_table") {
+        attr_arg(info, "sql_table")
+    } else {
+        info.name.to_lower()
+    }
+    var defs List[Text] = []
+    var i = 0
+    while i < len(info.fields) {
+        let f = info.fields[i]
+        let col = if has_attr(f, "sql_col") { attr_arg(f, "sql_col") } else { f.name }
+        var col_def = "\"" ++ col ++ "\" " ++ _sql_col_type(f.base_ty, dialect)
+        if !f.ty.starts_with("Option[") {
+            col_def = col_def ++ " NOT NULL"
+        }
+        if has_attr(f, "primary_key") {
+            col_def = col_def ++ " PRIMARY KEY"
+        }
+        if has_attr(f, "unique") {
+            col_def = col_def ++ " UNIQUE"
+        }
+        defs = push(defs, col_def)
+        i += 1
+    }
+    let chk = sql_check_clause_for(info, dialect)
+    if len(chk) > 0 {
+        defs = push(defs, chk)
+    }
+    "CREATE TABLE IF NOT EXISTS \"" ++ tbl ++ "\" (" ++ join(defs, ", ") ++ ");"
+}
+
+@derive_impl(SqlDdl)
+pub comptime fn derive_sql_ddl_impl(info TypeInfo) Text {
+    if info.kind != "Record" || len(info.type_params) > 0 {
+        return ""
+    }
+    let sqlite_ddl = _escape_tenon_str(sql_create_table_for(info, "sqlite"))
+    let pg_ddl = _escape_tenon_str(sql_create_table_for(info, "postgres"))
+    let sqlite_chk = _escape_tenon_str(sql_check_clause_for(info, "sqlite"))
+    let pg_chk = _escape_tenon_str(sql_check_clause_for(info, "postgres"))
+    "impl SqlDdl for " ++ info.name ++ " {\n" ++
+        "    pub pure fn sql_create_table(dialect Text) Text {\n" ++
+        "        if dialect == \"postgres\" || dialect == \"postgresql\" {\n" ++
+        "            \"" ++ pg_ddl ++ "\"\n" ++
+        "        } else {\n" ++
+        "            \"" ++ sqlite_ddl ++ "\"\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "    pub pure fn sql_check_clause(dialect Text) Text {\n" ++
+        "        if dialect == \"postgres\" || dialect == \"postgresql\" {\n" ++
+        "            \"" ++ pg_chk ++ "\"\n" ++
+        "        } else {\n" ++
+        "            \"" ++ sqlite_chk ++ "\"\n" ++
+        "        }\n" ++
+        "    }\n" ++
+        "}\n"
+}

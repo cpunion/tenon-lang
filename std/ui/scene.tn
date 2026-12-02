@@ -148,3 +148,166 @@ pub pure fn vdom_to_scene(
     let boxes = layout_vdom(node, vw, vh)
     layout_to_scene(boxes, width, height)
 }
+
+// =========================================================================
+// GPU 2D Clip/Scissor Culling, Shelf Glyph Atlas Packer & A11y Tree
+// =========================================================================
+
+pub record ClipRect {
+    x Float
+    y Float
+    w Float where self >= 0.0
+    h Float where self >= 0.0
+}
+
+/// Culls and clips `SceneGraph` quads against a 2D scissor `ClipRect` before GPU upload.
+pub pure fn scene_clip_quads(scene SceneGraph, clip ClipRect) SceneGraph {
+    let cx2 = clip.x + clip.w
+    let cy2 = clip.y + clip.h
+    var out List[SceneQuad] = []
+    var i = 0
+    while i < len(scene.quads) {
+        let q = scene.quads[i]
+        let qx = q.x as Float
+        let qy = q.y as Float
+        let qw = q.w as Float
+        let qh = q.h as Float
+        let x1 = if qx > clip.x { qx } else { clip.x }
+        let y1 = if qy > clip.y { qy } else { clip.y }
+        let x2 = if qx + qw < cx2 { qx + qw } else { cx2 }
+        let y2 = if qy + qh < cy2 { qy + qh } else { cy2 }
+        if x2 > x1 && y2 > y1 {
+            out = push(out, SceneQuad {
+                x = x1 as Float32,
+                y = y1 as Float32,
+                w = (x2 - x1) as Float32,
+                h = (y2 - y1) as Float32,
+                r = q.r,
+                g = q.g,
+                b = q.b,
+                a = q.a,
+                radius = q.radius,
+                border_w = q.border_w,
+                br = q.br,
+                bg = q.bg,
+            })
+        }
+        i += 1
+    }
+    SceneGraph { width = scene.width, height = scene.height, quads = out }
+}
+
+pub record GlyphAtlasRect {
+    codepoint Int
+    x         NonNegative
+    y         NonNegative
+    w         Positive
+    h         Positive
+}
+
+/// Verified shelf bin-packer for GPU glyph texture atlases (`0 <= cursor_x <= atlas_w`, `0 <= cursor_y <= atlas_h`).
+pub record GlyphAtlasPacker {
+    atlas_w  Positive
+    atlas_h  Positive
+    cursor_x NonNegative
+    cursor_y NonNegative
+    shelf_h  NonNegative
+    glyphs   List[GlyphAtlasRect]
+}
+
+impl GlyphAtlasPacker {
+    pub pure fn new(atlas_w Positive, atlas_h Positive) GlyphAtlasPacker {
+        GlyphAtlasPacker {
+            atlas_w = atlas_w,
+            atlas_h = atlas_h,
+            cursor_x = 0,
+            cursor_y = 0,
+            shelf_h = 0,
+            glyphs = [],
+        }
+    }
+
+    pub pure fn alloc_glyph(
+        self,
+        codepoint Int,
+        gw Positive,
+        gh Positive,
+    ) Result[(GlyphAtlasPacker, GlyphAtlasRect), Text] {
+        var cx = self.cursor_x
+        var cy = self.cursor_y
+        var sh = self.shelf_h
+        if cx + gw > self.atlas_w {
+            cx = 0
+            cy = cy + sh
+            sh = 0
+        }
+        if cx + gw > self.atlas_w || cy + gh > self.atlas_h {
+            return Err("glyph atlas full")
+        }
+        let rect = GlyphAtlasRect {
+            codepoint = codepoint,
+            x = clamp_non_neg(cx),
+            y = clamp_non_neg(cy),
+            w = gw,
+            h = gh,
+        }
+        let next_sh = if gh > sh { gh } else { sh }
+        let next_glyphs = push(self.glyphs, rect)
+        let next = GlyphAtlasPacker {
+            atlas_w = self.atlas_w,
+            atlas_h = self.atlas_h,
+            cursor_x = clamp_non_neg(cx + gw),
+            cursor_y = clamp_non_neg(cy),
+            shelf_h = clamp_non_neg(next_sh),
+            glyphs = next_glyphs,
+        }
+        Ok((next, rect))
+    }
+}
+
+pub enum A11yRole {
+    RoleHeading
+    RoleButton
+    RoleRegion
+    RoleMetric
+    RoleGeneric
+}
+
+pub record A11yNode {
+    role  A11yRole
+    label Text
+    x     Float
+    y     Float
+    w     Float
+    h     Float
+}
+
+/// Lowers `LayoutBox`es into a semantic accessibility (a11y) tree for screen readers & keyboard navigation.
+pub pure fn layout_to_a11y_tree(boxes List[LayoutBox]) List[A11yNode] {
+    var out List[A11yNode] = []
+    var i = 0
+    while i < len(boxes) {
+        let bx = boxes[i]
+        let role = if bx.kind == "Header" {
+            RoleHeading
+        } else if bx.kind == "Button" {
+            RoleButton
+        } else if bx.kind == "Card" {
+            RoleRegion
+        } else if bx.kind == "Metric" {
+            RoleMetric
+        } else {
+            RoleGeneric
+        }
+        out = push(out, A11yNode {
+            role = role,
+            label = if len(bx.label) > 0 { bx.label } else { bx.kind },
+            x = bx.rect.x,
+            y = bx.rect.y,
+            w = bx.rect.w,
+            h = bx.rect.h,
+        })
+        i += 1
+    }
+    out
+}

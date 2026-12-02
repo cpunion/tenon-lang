@@ -14,10 +14,15 @@ pub use derive::expand_derives;
 pub use layout::*;
 pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{
-    DepSpec, LoadMode, LockedPackage, TenonManifest, discover_test_packages,
-    find_enclosing_manifest, format_dep_tree, generate_lockfile, is_test_source_file, load_package,
-    semver_matches, sync_git_dependencies,
-    load_package_with_config, load_package_with_overlays, verify_lockfile,
+    DepSpec, LoadMode, LockedPackage, PackageAuditReport, RegistryConfig, TenonManifest,
+    audit_package, build_git_auth_args, compare_semver, credentials_file_path,
+    discover_test_packages, find_enclosing_manifest, find_enclosing_workspace, format_dep_tree,
+    generate_lockfile, hash_package_dir, http_request, http_request_with_auth, is_test_source_file,
+    load_credentials, load_package, load_package_with_config, load_package_with_overlays,
+    pack_package_json, remove_credential, resolve_auth_token, resolve_dep_dir,
+    resolve_workspace_member_dirs, save_credential, semver_matches, sync_all_dependencies,
+    sync_dependencies_with_options, sync_git_dependencies, tenon_cache_root, unpack_package_json,
+    vendor_dependencies, verify_lockfile,
 };
 pub use span::{ParseError, Span};
 
@@ -436,5 +441,365 @@ pub fn main() Int {
             test_prog.items.iter().any(|i| matches!(i, Item::Fn(f) if f.is_test)),
             "test mode must load test fn items"
         );
+    }
+
+    #[test]
+    fn converged_core_keywords_allow_former_domain_words_as_idents_and_reject_pruned_syntax() {
+        // 1. All 28 former domain/contract/dead keywords work freely as ordinary variable & field names!
+        let ok_src = r#"
+pub record Metrics {
+    stream        Int
+    view          Int
+    output        Int
+    from          Int
+    bounds        Int
+    policy        Int
+    archive       Int
+    retain        Int
+    allow_loss    Int
+    bind          Int
+    pacing        Int
+    local_storage Int
+    protocol      Int
+    laws          Int
+    lock_lattice  Int
+    evolution     Int
+    old           Int
+    forall        Int
+    requires      Int
+    ensures       Int
+    invariant     Int
+    decreases     Int
+    move          Int
+    distinct      Int
+    satisfies     Int
+    fault_model   Int
+    reactive      Int
+    subscriber    Int
+}
+
+pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, distinct Int) Int
+    requires old >= 0
+    ensures result >= old(old)
+{
+    let policy = output + view
+    let archive = stream + move + distinct
+    let requires = 1
+    let ensures = 2
+    let invariant = 3
+    let decreases = 4
+    old + policy + archive + requires + ensures + invariant + decreases
+}
+"#;
+        let prog = parse(ok_src).expect("former domain/contract keywords must parse as ordinary idents");
+        assert_eq!(prog.items.len(), 2);
+
+        // 2. Removed redundant/dead syntax must be rejected cleanly!
+        for (label, bad_src) in [
+            ("dead distinct keyword", "pub distinct type Id = Int\n"),
+            ("dead move keyword", "pub fn f(x Int) Int { (move x) }\n"),
+            ("dead T implements I infix", "pub fn f() Bool { (Int implements Eq) }\n"),
+            ("dead quote decl alias", "pub macro m() { quote decl { pub fn f() Int { 1 } } }\n"),
+            ("dead macro fat-arrow shorthand", "pub macro m(x) => x + 1\n"),
+            ("dead inline record method", "pub record R { x Int\n fn get(self) Int { self.x } }\n"),
+            ("dead record invariant clause", "pub record R { x Int\n invariant pos: x > 0 }\n"),
+            ("dead non-range forall binder", "pub pure fn f(x Int) Bool { (forall y Int => y == x) }\n"),
+            ("dead @axis block sugar", "pub record R { @axis(Intent) { x Int } }\n"),
+        ] {
+            assert!(
+                parse(bad_src).is_err(),
+                "removed syntax `{label}` must be rejected, but parsed cleanly:\n{bad_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_comptime_reflection_layout_and_derive_impl_precedence() {
+        let src = r#"
+pub attr my_tag(label Text)
+pub attr my_cmd(name Text, mode Text)
+
+pub type Port = Int where self >= 1 && self <= 65535
+
+@repr(C)
+@my_tag("gpu_ubo")
+@derive(Eq)
+pub record Vec4Ubo {
+    x Float32
+    y Float32
+    z Float32
+    w Float32
+}
+
+@my_tag("entity")
+pub record ServerCfg {
+    @sql_col("listen_port")
+    port Port
+    max_conns Int where self > 0
+}
+
+@my_cmd("ping", mode = "fast")
+pub fn handle_ping(x Int) Int { x }
+
+@derive_impl(Eq)
+comptime fn custom_eq(info TypeInfo) Text {
+    "impl Eq for " ++ info.name ++ " {\n    pub pure fn eq(self, other " ++ info.name ++ ") Bool { true }\n}\n"
+}
+
+comptime {
+    comptime_assert(size_of[Vec4Ubo]() == 16, "Vec4Ubo must be 16 bytes")
+    comptime_assert(align_of[Vec4Ubo]() == 4, "Vec4Ubo align must be 4")
+    comptime_assert(offset_of(Vec4Ubo, "w") == 12, "w offset must be 12")
+    comptime_assert(offset_of[Vec4Ubo]("z") == 8, "z offset must be 8")
+
+    let cmds = fns_with_attr("my_cmd")
+    comptime_assert(len(cmds) == 1, "expected 1 my_cmd fn")
+    comptime_assert(cmds[0].name == "handle_ping", "cmd fn name")
+    comptime_assert(cmds[0].arg == "ping", "cmd arg0")
+    comptime_assert(attr_named_arg(cmds[0], "my_cmd", "mode") == "fast", "named arg mode")
+
+    let recs = records_with_attr("my_tag")
+    comptime_assert(len(recs) == 2, "expected 2 my_tag records")
+
+    let cfg = type_info[ServerCfg]()
+    comptime_assert(cfg.fields[0].base_ty == "Int", "Port base_ty must be Int")
+    comptime_assert(contains(cfg.fields[0].refinement, "65535"), "Port refinement exposed")
+    comptime_assert(attr_arg(cfg.fields[0], "sql_col") == "listen_port", "field attr_arg")
+    comptime_assert(contains(cfg.fields[1].refinement, "self > 0"), "inline refinement exposed")
+    ""
+}
+"#;
+        let mut prog = parse(src).expect("generic reflection program must parse & expand");
+        expand_derives(&mut prog);
+        // Exactly ONE `impl Eq for Vec4Ubo` (from `@derive_impl(Eq)`), NOT duplicated by `derive.rs`!
+        let eq_impls: Vec<_> = prog
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Item::Impl(imp)
+                        if imp.target_ty.display_name() == "Vec4Ubo"
+                            && imp.interface.as_ref().is_some_and(|x| x.display_name() == "Eq")
+                )
+            })
+            .collect();
+        assert_eq!(eq_impls.len(), 1, "user @derive_impl(Eq) must override derive.rs without duplicate impl");
+    }
+
+    #[test]
+    fn binary_package_bundle_private_git_auth_and_workspace_members() {
+        // 1. Workspace member discovery on repo root `tenon.toml`
+        let ws_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..");
+        let members = resolve_workspace_member_dirs(&ws_root)
+            .expect("workspace member dirs must resolve cleanly");
+        assert!(
+            members.len() >= 4,
+            "expected at least 4 ecosystem workspace members, got {:?}",
+            members
+        );
+
+        // 2. Private Git HTTPS auth args (zero secret leak into URLs) vs SSH passthrough
+        let bearer = build_git_auth_args("https://git.corp.internal/org/repo.git", Some("ghp_secret123"));
+        assert_eq!(bearer, vec!["-c", "http.extraHeader=Authorization: Bearer ghp_secret123"]);
+        let basic = build_git_auth_args("https://git.corp.internal/org/repo.git", Some("x-access-token:tok"));
+        assert_eq!(basic.len(), 2);
+        assert!(basic[1].starts_with("http.extraHeader=Authorization: Basic "));
+        assert!(build_git_auth_args("git@git.corp.internal:org/repo.git", Some("tok")).is_empty());
+        assert!(build_git_auth_args("https://git.corp.internal/org/repo.git", None).is_empty());
+
+        // 3. Binary + UTF-8 package bundle round-trip + SHA-256 tamper rejection
+        let tmp = std::env::temp_dir().join(format!("tenon_bin_pkg_test_{}", std::process::id()));
+        let src_dir = tmp.join("src_pkg");
+        let dst_dir = tmp.join("dst_pkg");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(src_dir.join("assets")).unwrap();
+        std::fs::write(
+            src_dir.join("tenon.toml"),
+            "[package]\nname = \"binpkg\"\nversion = \"0.1.0\"\ninclude = [\"assets/blob.bin\"]\n",
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("lib.tn"), "pub pure fn id(x Int) Int { x }\n").unwrap();
+        let raw_bin: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0x42, 0x13, 0x37];
+        std::fs::write(src_dir.join("assets/blob.bin"), &raw_bin).unwrap();
+
+        let (digest, bundle_json) = pack_package_json(&src_dir, "binpkg", "0.1.0")
+            .expect("pack_package_json must encode binary assets via base64");
+        assert!(bundle_json.contains("\"encoding\": \"base64\""));
+        let unpacked_digest = unpack_package_json(bundle_json.as_bytes(), &dst_dir, Some(&digest))
+            .expect("unpack_package_json must decode binary assets and verify SHA-256");
+        assert_eq!(unpacked_digest, digest);
+        assert_eq!(std::fs::read(dst_dir.join("assets/blob.bin")).unwrap(), raw_bin);
+
+        // Tamper with expected digest -> MUST fail closed
+        assert!(unpack_package_json(bundle_json.as_bytes(), &dst_dir, Some("0000000000000000")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn structured_quote_splicing_and_pure_tenon_generic_enum_and_json_derives() {
+        // 1. Structured `quote expr` & `quote items` with `unquote`, `unquote_ident`,
+        //    `unquote_field`, `type_of`, `comptime for`, and `++` item concatenation!
+        let quote_src = r#"
+pub record Point {
+    x Int
+    y Int
+}
+
+comptime fn gen_accessor(info TypeInfo) QuoteItems {
+    let T = type_of(info.name)
+    let f0 = info.fields[0].name
+    let f1 = info.fields[1].name
+    let sum_e = quote expr { unquote_field(p, f0) + unquote_field(p, f1) }
+    let items_a = quote items {
+        pub pure fn point_sum(p T) Int {
+            unquote(sum_e)
+        }
+    }
+    let items_b = quote items {
+        pub pure fn point_field_count() Int {
+            var n = 0
+            comptime for f in info.fields {
+                n = n + 1
+            }
+            n
+        }
+    }
+    items_a ++ items_b
+}
+
+comptime {
+    gen_accessor(type_info[Point]())
+}
+"#;
+        let qprog = parse(quote_src).expect("structured quote splicing must parse & expand");
+        let fn_names: Vec<_> = qprog
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(fn_names.contains(&"point_sum"), "expected point_sum in {:?}", fn_names);
+        assert!(fn_names.contains(&"point_field_count"), "expected point_field_count in {:?}", fn_names);
+
+        // 2. Pure-Tenon `@derive(Eq, Hash, Display)` on generic Record + Enum via std/core/ops.tn
+        //    AND `@derive(ToJson, FromJson, JsonSchema)` on Record + Enum via std/encoding/json.tn!
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = std::env::temp_dir().join(format!("tenon_pure_derive_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("main.tn");
+        let ops_path = repo_root.join("std/core/ops.tn").canonicalize().unwrap();
+        let json_path = repo_root.join("std/encoding/json.tn").canonicalize().unwrap();
+        std::fs::write(
+            &entry,
+            format!(
+                r#"import "{}"
+import "{}"
+
+@derive(Eq, Hash, Display)
+pub record Pair[A, B] {{
+    first A
+    second B
+}}
+
+@derive(Eq, Hash, Display, ToJson, FromJson)
+@tag("kind")
+pub enum Shape {{
+    Empty
+    Circle(Int)
+}}
+
+@derive(ToJson, FromJson, JsonSchema)
+pub record Config {{
+    @rename("max_retries")
+    @doc("Retry cap")
+    retries Positive
+    @skip_if_none
+    label Option[Text]
+}}
+"#,
+                ops_path.display(),
+                json_path.display()
+            ),
+        )
+        .unwrap();
+        let loaded = load_package(&entry, LoadMode::Production).expect("pure-Tenon derives must load cleanly");
+        let has_impl = |target_prefix: &str, iface: &str| {
+            loaded.items.iter().any(|it| match it {
+                Item::Impl(imp) => {
+                    imp.target_ty.display_name().starts_with(target_prefix)
+                        && imp.interface.as_ref().is_some_and(|i| i.display_name() == iface)
+                }
+                _ => false,
+            })
+        };
+        assert!(has_impl("Pair[A, B]", "Eq"));
+        assert!(has_impl("Pair[A, B]", "Hash"));
+        assert!(has_impl("Pair[A, B]", "Display"));
+        assert!(has_impl("Shape", "Eq"));
+        assert!(has_impl("Shape", "Hash"));
+        assert!(has_impl("Shape", "Display"));
+        assert!(has_impl("Shape", "ToJson"));
+        assert!(has_impl("Shape", "FromJson"));
+        assert!(has_impl("Config", "ToJson"));
+        assert!(has_impl("Config", "FromJson"));
+        assert!(has_impl("Config", "JsonSchema"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn package_audit_passes_workspace_and_rejects_leaked_git_secret_or_missing_asset() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let members = resolve_workspace_member_dirs(repo_root).expect("workspace members");
+        assert!(members.len() >= 4, "expected all 4 ecosystem packages");
+        for m in &members {
+            let report = audit_package(m).expect("workspace package audit");
+            assert!(
+                report.ok && report.errors.is_empty(),
+                "workspace package `{}` failed audit: {:?}",
+                report.package,
+                report.errors
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tenon_audit_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("tenon.toml"),
+            r#"[package]
+name = "leaky_pkg"
+version = "0.1.0"
+include = ["missing_native.c"]
+
+[registries.corp]
+url = "https://bot:ghp_supersecret123@registry.example.com"
+
+[dependencies.priv_dep]
+git = "https://oauth2:glpat-secret999@gitlab.example.com/team/priv.git"
+"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("lib.tn"), "pub fn ok() Int { 1 }\n").unwrap();
+        std::fs::write(tmp.join("tenon.lock"), "version = 1\n# tampered\n").unwrap();
+
+        let bad = audit_package(&tmp).expect("audit report");
+        assert!(!bad.ok, "expected audit failure on secret/asset/lockfile violations");
+        assert!(bad.errors.iter().any(|e| e.contains("missing_native.c")));
+        assert!(bad.errors.iter().any(|e| e.contains("[registries.corp].url")));
+        assert!(bad.errors.iter().any(|e| e.contains("priv_dep")));
+        assert!(bad.errors.iter().any(|e| e.contains("tenon.lock")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

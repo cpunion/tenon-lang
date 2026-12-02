@@ -6,6 +6,7 @@
 
 import "std/core/types.tn"
 import "std/core/ops.tn"
+import "std/core/iter.tn"
 import "std/collections/ordered_map.tn"
 
 pub record OrderedSet[T Ord] {
@@ -126,5 +127,26 @@ impl[T Ord] OrderedSet[T] {
 
     pub pure fn clear(inout self) {
         self.inner.clear()
+    }
+
+    /// Returns a lazy O(log n)-space sorted iterator yielding elements in ascending order.
+    pub pure fn iter(self) OrderedSetIter[T] {
+        OrderedSetIter { inner = self.inner.iter() }
+    }
+}
+
+/// Lazy O(log n)-space sorted iterator over `OrderedSet[T]`.
+pub record OrderedSetIter[T Ord] {
+    inner OrderedMapIter[T, Bool]
+}
+
+impl[T Ord] Iterator for OrderedSetIter[T] {
+    type Item = T
+
+    pub pure fn next(inout self) Option[T] {
+        match self.inner.next() {
+            Some(pair) => Some(pair.0)
+            None => None
+        }
     }
 }

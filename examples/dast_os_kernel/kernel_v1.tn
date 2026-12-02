@@ -17,12 +17,7 @@ pub record AttemptBudget {
 pub record AgentSession {
     @field(1) session_id Text
 
-    @axis(Intent) {
-        @field(2) active_branch BranchId
-        @field(3) conv_gen      BranchId
-    }
-
-    @axis(Execution) {
-        @field(4) exec_epoch    Epoch
-    }
+    @axis(Intent) @field(2) active_branch BranchId
+    @axis(Intent) @field(3) conv_gen      BranchId
+    @axis(Execution) @field(4) exec_epoch Epoch
 }

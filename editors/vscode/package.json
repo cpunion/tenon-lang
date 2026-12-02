@@ -38,6 +38,10 @@
       {
         "command": "tenon.runTest",
         "title": "Tenon: Run Test"
+      },
+      {
+        "command": "tenon.expandMacro",
+        "title": "Tenon: Expand @derive / Macro at Cursor"
       }
     ],
     "keybindings": [

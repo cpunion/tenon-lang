@@ -35,4 +35,14 @@ evolution Order: v1 <-> v2
             _ => Order@v1 { amount = new.amount }
         }
     }
+
+    reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero])
+        (Order@v2, Option[LegacyZero])
+    {
+        if current.amount == 0 {
+            (Order@v2 { amount = 1, note = retained_note }, Some(LegacyZero { original_amount = current.amount }))
+        } else {
+            (Order@v2 { amount = current.amount, note = retained_note }, None)
+        }
+    }
 }

@@ -1,0 +1,125 @@
+// std/net/http2.tn — Pure-Tenon RFC 9113 HTTP/2 Binary Framing Layer
+// Provides zero-FFI formally verified 9-byte frame header encoding/decoding
+// (DATA, HEADERS, SETTINGS, PING, GOAWAY, WINDOW_UPDATE) and client connection preface.
+
+import "std/core/types.tn"
+
+pub const H2_CLIENT_PREFACE Text = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+pub const H2_FRAME_DATA          Int = 0
+pub const H2_FRAME_HEADERS       Int = 1
+pub const H2_FRAME_PRIORITY      Int = 2
+pub const H2_FRAME_RST_STREAM    Int = 3
+pub const H2_FRAME_SETTINGS      Int = 4
+pub const H2_FRAME_PUSH_PROMISE  Int = 5
+pub const H2_FRAME_PING          Int = 6
+pub const H2_FRAME_GOAWAY        Int = 7
+pub const H2_FRAME_WINDOW_UPDATE Int = 8
+pub const H2_FRAME_CONTINUATION  Int = 9
+
+pub const H2_FLAG_ACK         Int = 1
+pub const H2_FLAG_END_STREAM  Int = 1
+pub const H2_FLAG_END_HEADERS Int = 4
+
+pub const H2_MAX_FRAME_PAYLOAD Int = 16777215
+
+pub record H2Frame {
+    frame_type Int where self >= 0 && self <= 255
+    flags      Int where self >= 0 && self <= 255
+    stream_id  NonNegative
+    payload    Bytes
+    consumed   NonNegative
+}
+
+/// Encodes an RFC 9113 HTTP/2 frame: 24-bit payload length + 8-bit type + 8-bit flags + 31-bit stream_id + payload.
+pub pure fn h2_encode_frame(
+    frame_type Int where self >= 0 && self <= 255,
+    flags Int where self >= 0 && self <= 255,
+    stream_id NonNegative,
+    payload Bytes,
+) Bytes {
+    let plen = bytes_len(payload)
+    var out = bytes_new(9 + plen)
+    out = bytes_push(out, (plen >> 16) & 255)
+    out = bytes_push(out, (plen >> 8) & 255)
+    out = bytes_push(out, plen & 255)
+    out = bytes_push(out, frame_type & 255)
+    out = bytes_push(out, flags & 255)
+    let sid = stream_id & 2147483647
+    out = bytes_push(out, (sid >> 24) & 127)
+    out = bytes_push(out, (sid >> 16) & 255)
+    out = bytes_push(out, (sid >> 8) & 255)
+    out = bytes_push(out, sid & 255)
+    var i = 0
+    while i < plen {
+        out = bytes_push(out, bytes_get(payload, i) as Int)
+        i += 1
+    }
+    out
+}
+
+/// Decodes one RFC 9113 HTTP/2 frame starting at `offset` in `buf`.
+pub pure fn h2_decode_frame(buf Bytes, offset NonNegative) Result[H2Frame, Text] {
+    let n = bytes_len(buf)
+    if offset + 9 > n {
+        return Err("http2: incomplete 9-byte frame header")
+    }
+    let b0 = bytes_get(buf, offset) as Int
+    let b1 = bytes_get(buf, offset + 1) as Int
+    let b2 = bytes_get(buf, offset + 2) as Int
+    let plen = (b0 << 16) | (b1 << 8) | b2
+    let ftype = (bytes_get(buf, offset + 3) as Int) & 255
+    let flags = (bytes_get(buf, offset + 4) as Int) & 255
+    let s0 = (bytes_get(buf, offset + 5) as Int) & 127
+    let s1 = bytes_get(buf, offset + 6) as Int
+    let s2 = bytes_get(buf, offset + 7) as Int
+    let s3 = bytes_get(buf, offset + 8) as Int
+    let sid = (s0 << 24) | (s1 << 16) | (s2 << 8) | s3
+    if offset + 9 + plen > n {
+        return Err("http2: truncated frame payload")
+    }
+    var payload = bytes_new(plen)
+    var i = 0
+    while i < plen {
+        payload = bytes_push(payload, bytes_get(buf, offset + 9 + i) as Int)
+        i += 1
+    }
+    Ok(H2Frame {
+        frame_type = ftype,
+        flags = flags,
+        stream_id = clamp_non_neg(sid),
+        payload = payload,
+        consumed = clamp_non_neg(9 + plen),
+    })
+}
+
+/// Encodes an empty HTTP/2 SETTINGS ACK frame (9 bytes).
+pub pure fn h2_encode_settings_ack() Bytes {
+    h2_encode_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, bytes_new(0))
+}
+
+/// Encodes an HTTP/2 WINDOW_UPDATE frame (`stream_id`, 31-bit `increment > 0`, 13 bytes).
+pub pure fn h2_encode_window_update(stream_id NonNegative, increment Positive) Bytes {
+    var p = bytes_new(4)
+    let inc = increment & 2147483647
+    p = bytes_push(p, (inc >> 24) & 127)
+    p = bytes_push(p, (inc >> 16) & 255)
+    p = bytes_push(p, (inc >> 8) & 255)
+    p = bytes_push(p, inc & 255)
+    h2_encode_frame(H2_FRAME_WINDOW_UPDATE, 0, stream_id, p)
+}
+
+/// Encodes an HTTP/2 GOAWAY frame (`last_stream_id`, `error_code`, 17 bytes) for graceful shutdown.
+pub pure fn h2_encode_goaway(last_stream_id NonNegative, error_code NonNegative) Bytes {
+    var p = bytes_new(8)
+    let sid = last_stream_id & 2147483647
+    p = bytes_push(p, (sid >> 24) & 127)
+    p = bytes_push(p, (sid >> 16) & 255)
+    p = bytes_push(p, (sid >> 8) & 255)
+    p = bytes_push(p, sid & 255)
+    p = bytes_push(p, (error_code >> 24) & 255)
+    p = bytes_push(p, (error_code >> 16) & 255)
+    p = bytes_push(p, (error_code >> 8) & 255)
+    p = bytes_push(p, error_code & 255)
+    h2_encode_frame(H2_FRAME_GOAWAY, 0, 0, p)
+}

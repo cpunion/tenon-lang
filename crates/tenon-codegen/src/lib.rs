@@ -1,3 +1,4 @@
+pub(crate) mod async_cfg;
 pub mod bindings;
 pub mod gpu_shader;
 mod linear_graph;
@@ -16,8 +17,8 @@ pub mod wasm_llvm;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block as ClifBlock, InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode,
-    Type, Value, types,
+    AbiParam, ArgumentPurpose, Block as ClifBlock, InstBuilder, MemFlags, StackSlotData,
+    StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -126,8 +127,7 @@ fn expr_has_unsafe_or_control_exit(expr: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => false,
+        | ExprKind::UnitValue { .. } => false,
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
             start: left,
@@ -192,12 +192,7 @@ fn expr_has_unsafe_or_control_exit(expr: &Expr) -> bool {
                 || expr_has_unsafe_or_control_exit(hi)
                 || expr_has_unsafe_or_control_exit(body)
         }
-        ExprKind::Forall { guard, body, .. } => {
-            guard
-                .as_deref()
-                .is_some_and(expr_has_unsafe_or_control_exit)
-                || expr_has_unsafe_or_control_exit(body)
-        }
+        ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => true,
     }
 }
 
@@ -250,8 +245,7 @@ fn expr_mentions_ident(expr: &Expr, var: &str) -> bool {
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => false,
+        | ExprKind::UnitValue { .. } => false,
         ExprKind::Ident(s) => s == var,
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
@@ -314,12 +308,7 @@ fn expr_mentions_ident(expr: &Expr, var: &str) -> bool {
                 || expr_mentions_ident(hi, var)
                 || expr_mentions_ident(body, var)
         }
-        ExprKind::Forall { guard, body, .. } => {
-            guard
-                .as_deref()
-                .is_some_and(|g| expr_mentions_ident(g, var))
-                || expr_mentions_ident(body, var)
-        }
+        ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => false,
     }
 }
 
@@ -353,8 +342,7 @@ fn expr_is_pure_read_only(expr: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
         | ExprKind::Ident(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => true,
+        | ExprKind::UnitValue { .. } => true,
         ExprKind::Binary { left, right, .. }
         | ExprKind::Range {
             start: left,
@@ -398,9 +386,6 @@ fn expr_is_pure_read_only(expr: &Expr) -> bool {
                 && expr_is_pure_read_only(hi)
                 && expr_is_pure_read_only(body)
         }
-        ExprKind::Forall { guard, body, .. } => {
-            guard.as_deref().is_none_or(expr_is_pure_read_only) && expr_is_pure_read_only(body)
-        }
         ExprKind::Call { .. }
         | ExprKind::Lambda { .. }
         | ExprKind::Try(_)
@@ -409,7 +394,9 @@ fn expr_is_pure_read_only(expr: &Expr) -> bool {
         | ExprKind::Comptime(_)
         | ExprKind::ComptimeIf { .. }
         | ExprKind::ComptimeFor { .. }
-        | ExprKind::MacroCall { .. } => false,
+        | ExprKind::MacroCall { .. }
+        | ExprKind::QuoteExpr(_)
+        | ExprKind::QuoteItems(_) => false,
     }
 }
 
@@ -434,15 +421,37 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "float_bits", c_symbol: "tenon_float_bits", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     // 2. Minimal OS / I/O / FS / Process syscalls (10)
     CoreSyscallSpec { tenon_name: "sys_write_stdout", c_symbol: "tenon_sys_write_stdout", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_write_stderr", c_symbol: "tenon_sys_write_stderr", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "sys_read_line", c_symbol: "tenon_sys_read_line", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_is_eof", c_symbol: "tenon_sys_is_eof", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_env", c_symbol: "tenon_sys_env", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "sys_set_env", c_symbol: "tenon_sys_set_env", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_cwd", c_symbol: "tenon_sys_cwd", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_read_file", c_symbol: "tenon_sys_read_file", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_file_ok", c_symbol: "tenon_sys_file_ok", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_write_file", c_symbol: "tenon_sys_write_file", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "sys_exec", c_symbol: "tenon_sys_exec", arity: 1, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "sys_exec_args", c_symbol: "tenon_sys_exec_args", arity: 2, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "sys_exec_stderr", c_symbol: "tenon_sys_exec_stderr", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
     CoreSyscallSpec { tenon_name: "sys_exec_exit_code", c_symbol: "tenon_sys_exec_exit_code", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_open", c_symbol: "tenon_sys_fs_open", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_read_bytes", c_symbol: "tenon_sys_fs_read_bytes", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Bytes" },
+    CoreSyscallSpec { tenon_name: "sys_fs_write_bytes", c_symbol: "tenon_sys_fs_write_bytes", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_seek", c_symbol: "tenon_sys_fs_seek", arity: 3, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_flush", c_symbol: "tenon_sys_fs_flush", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_close", c_symbol: "tenon_sys_fs_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_read_file_bytes", c_symbol: "tenon_sys_fs_read_file_bytes", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Bytes" },
+    CoreSyscallSpec { tenon_name: "sys_fs_write_file_bytes", c_symbol: "tenon_sys_fs_write_file_bytes", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_exists", c_symbol: "tenon_sys_fs_exists", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_is_dir", c_symbol: "tenon_sys_fs_is_dir", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_is_file", c_symbol: "tenon_sys_fs_is_file", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_file_size", c_symbol: "tenon_sys_fs_file_size", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_mtime_ms", c_symbol: "tenon_sys_fs_mtime_ms", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "sys_fs_mkdir_all", c_symbol: "tenon_sys_fs_mkdir_all", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_remove_file", c_symbol: "tenon_sys_fs_remove_file", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_remove_dir_all", c_symbol: "tenon_sys_fs_remove_dir_all", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_rename", c_symbol: "tenon_sys_fs_rename", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
+    CoreSyscallSpec { tenon_name: "sys_fs_read_dir", c_symbol: "tenon_sys_fs_read_dir", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "List[Text]" },
     // 3. Minimal Raw HTTPS line-stream transport syscalls (6)
     CoreSyscallSpec { tenon_name: "sys_http_open", c_symbol: "tenon_sys_http_open", arity: 4, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "sys_http_sse_open", c_symbol: "tenon_sys_http_sse_open", arity: 3, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
@@ -537,11 +546,17 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "mutex_unlock", c_symbol: "tenon_mutex_unlock", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "mutex_get", c_symbol: "tenon_mutex_get", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Any" },
     CoreSyscallSpec { tenon_name: "mutex_set", c_symbol: "tenon_mutex_set", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "__cell_new", c_symbol: "tenon_cell_new", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Cell" },
+    CoreSyscallSpec { tenon_name: "__cell_get", c_symbol: "tenon_cell_get", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Any" },
+    CoreSyscallSpec { tenon_name: "__cell_set", c_symbol: "tenon_cell_set", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "chan_new", c_symbol: "tenon_chan_new", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Channel" },
     CoreSyscallSpec { tenon_name: "chan_send", c_symbol: "tenon_chan_send", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     CoreSyscallSpec { tenon_name: "chan_recv", c_symbol: "tenon_chan_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
     CoreSyscallSpec { tenon_name: "chan_try_recv", c_symbol: "tenon_chan_try_recv", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
     CoreSyscallSpec { tenon_name: "chan_close", c_symbol: "tenon_chan_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "weak_new", c_symbol: "tenon_weak_new", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Weak" },
+    CoreSyscallSpec { tenon_name: "weak_upgrade", c_symbol: "tenon_weak_upgrade", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Option" },
+    CoreSyscallSpec { tenon_name: "weak_is_alive", c_symbol: "tenon_weak_is_alive", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
     // 8. S3 Non-blocking TCP sockets
     CoreSyscallSpec { tenon_name: "net_tcp_listen", c_symbol: "tenon_net_tcp_listen", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "net_tcp_local_port", c_symbol: "tenon_net_tcp_local_port", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
@@ -555,6 +570,15 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "net_write", c_symbol: "tenon_net_write", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "net_write_text", c_symbol: "tenon_net_write_text", arity: 2, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "net_close", c_symbol: "tenon_net_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_bind", c_symbol: "tenon_net_udp_bind", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_local_port", c_symbol: "tenon_net_udp_local_port", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_send_to", c_symbol: "tenon_net_udp_send_to", arity: 3, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_udp_recv_from", c_symbol: "tenon_net_udp_recv_from", arity: 2, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Bytes" },
+    CoreSyscallSpec { tenon_name: "net_udp_last_peer", c_symbol: "tenon_net_udp_last_peer", arity: 0, returns_rc: true, returns_text: true, returns_float: false, ret_ty: "Text" },
+    CoreSyscallSpec { tenon_name: "net_dns_lookup", c_symbol: "tenon_net_dns_lookup", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "List[Text]" },
+    CoreSyscallSpec { tenon_name: "net_unix_listen", c_symbol: "tenon_net_unix_listen", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_unix_accept", c_symbol: "tenon_net_unix_accept", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "net_unix_connect", c_symbol: "tenon_net_unix_connect", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     // 8b. OS Event Reactor (kqueue/epoll) & Monotonic Clock
     CoreSyscallSpec { tenon_name: "reactor_new", c_symbol: "tenon_reactor_new", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "reactor_add", c_symbol: "tenon_reactor_add", arity: 4, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Bool" },
@@ -563,6 +587,8 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "reactor_close", c_symbol: "tenon_reactor_close", arity: 1, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "time_now_ms", c_symbol: "tenon_time_now_ms", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "time_now_ns", c_symbol: "tenon_time_now_ns", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "time_unix_secs", c_symbol: "tenon_time_unix_secs", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "time_local_offset_secs", c_symbol: "tenon_time_local_offset_secs", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     // 9. S3 SIMD vector operations
     CoreSyscallSpec { tenon_name: "simd_f32x4_new", c_symbol: "tenon_simd_f32x4_new", arity: 4, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Float32x4" },
     CoreSyscallSpec { tenon_name: "simd_f32x4_splat", c_symbol: "tenon_simd_f32x4_splat", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "Float32x4" },
@@ -649,7 +675,10 @@ pub(crate) fn is_rc_type_expr(
                         | "BytesSlice"
                         | "AtomicInt"
                         | "Mutex"
+                        | "Cell"
                         | "Channel"
+                        | "Weak"
+                        | "Future"
                 )
         }
     }
@@ -714,6 +743,9 @@ struct FnMeta {
 #[derive(Clone, Copy)]
 struct RtFuncs {
     assert_fail: FuncId,
+    rt_panic: FuncId,
+    trace_push: FuncId,
+    trace_pop: FuncId,
     has_host_error: FuncId,
     rc_alloc: FuncId,
     rc_set_rc_mask: FuncId,
@@ -735,6 +767,8 @@ struct RtFuncs {
     async_yield_create: FuncId,
     async_poll_frame: FuncId,
     async_block_on: FuncId,
+    async_take_result: FuncId,
+    async_wait_hint: FuncId,
     cstruct_alloc: FuncId,
     cstruct_data_ptr: FuncId,
     raw_memcpy: FuncId,
@@ -775,6 +809,7 @@ impl Drop for JitModuleArena {
 pub struct JitProgram {
     arena: std::sync::Arc<JitModuleArena>,
     func_ptrs: BTreeMap<String, usize>,
+    drop_registrations: Vec<(i64, usize, bool)>,
     pub compiled_fns: Vec<String>,
     pub derived_parsers: Vec<String>,
 }
@@ -852,7 +887,8 @@ impl JitProgram {
     pub fn compile(program: &Program) -> Result<Self, String> {
         let prepared = prepare_program_for_codegen(program)?;
         let program = &prepared.program;
-        let check_host_errors = program_calls_builtin(program, "tg_host_unsupported");
+        let check_host_errors = program_calls_builtin(program, "tg_host_unsupported")
+            || program_calls_builtin(program, "panic");
         let dyn_interfaces = &prepared.dyn_interfaces;
         let vtable_ifaces: BTreeMap<String, String> = prepared
             .vtables
@@ -886,6 +922,10 @@ impl JitProgram {
             jit_builder.memory_provider(Box::new(arena));
         }
         jit_builder.symbol("tenon_rt_assert_fail", tenon_rt_assert_fail as *const u8);
+        jit_builder.symbol("tenon_rt_panic", perceus::tenon_rt_panic as *const u8);
+        jit_builder.symbol("tenon_rt_overflow_trap", perceus::tenon_rt_overflow_trap as *const u8);
+        jit_builder.symbol("tenon_trace_push", perceus::tenon_trace_push as *const u8);
+        jit_builder.symbol("tenon_trace_pop", perceus::tenon_trace_pop as *const u8);
         jit_builder.symbol("tenon_rt_has_host_error", perceus::tenon_rt_has_host_error as *const u8);
         jit_builder.symbol("tenon_rt_print_int", tenon_rt_print_int as *const u8);
         jit_builder.symbol("tenon_rc_alloc", tenon_rc_alloc as *const u8);
@@ -907,6 +947,8 @@ impl JitProgram {
         jit_builder.symbol("tenon_async_yield_create", tenon_async_yield_create as *const u8);
         jit_builder.symbol("tenon_async_poll_frame", tenon_async_poll_frame as *const u8);
         jit_builder.symbol("tenon_async_block_on", tenon_async_block_on as *const u8);
+        jit_builder.symbol("tenon_async_take_result", tenon_async_take_result as *const u8);
+        jit_builder.symbol("tenon_async_wait_hint", tenon_async_wait_hint as *const u8);
 
         jit_builder.symbol("tenon_byte_at", syscalls::tenon_byte_at as *const u8);
         jit_builder.symbol("tenon_str_slice", syscalls::tenon_str_slice as *const u8);
@@ -924,15 +966,37 @@ impl JitProgram {
         jit_builder.symbol("tenon_float_is_finite", syscalls::tenon_float_is_finite as *const u8);
         jit_builder.symbol("tenon_float_bits", syscalls::tenon_float_bits as *const u8);
         jit_builder.symbol("tenon_sys_write_stdout", syscalls::tenon_sys_write_stdout as *const u8);
+        jit_builder.symbol("tenon_sys_write_stderr", syscalls::tenon_sys_write_stderr as *const u8);
         jit_builder.symbol("tenon_sys_read_line", syscalls::tenon_sys_read_line as *const u8);
         jit_builder.symbol("tenon_sys_is_eof", syscalls::tenon_sys_is_eof as *const u8);
         jit_builder.symbol("tenon_sys_env", syscalls::tenon_sys_env as *const u8);
+        jit_builder.symbol("tenon_sys_set_env", syscalls::tenon_sys_set_env as *const u8);
         jit_builder.symbol("tenon_sys_cwd", syscalls::tenon_sys_cwd as *const u8);
         jit_builder.symbol("tenon_sys_read_file", syscalls::tenon_sys_read_file as *const u8);
         jit_builder.symbol("tenon_sys_file_ok", syscalls::tenon_sys_file_ok as *const u8);
         jit_builder.symbol("tenon_sys_write_file", syscalls::tenon_sys_write_file as *const u8);
         jit_builder.symbol("tenon_sys_exec", syscalls::tenon_sys_exec as *const u8);
+        jit_builder.symbol("tenon_sys_exec_args", syscalls::tenon_sys_exec_args as *const u8);
+        jit_builder.symbol("tenon_sys_exec_stderr", syscalls::tenon_sys_exec_stderr as *const u8);
         jit_builder.symbol("tenon_sys_exec_exit_code", syscalls::tenon_sys_exec_exit_code as *const u8);
+        jit_builder.symbol("tenon_sys_fs_open", syscalls::tenon_sys_fs_open as *const u8);
+        jit_builder.symbol("tenon_sys_fs_read_bytes", syscalls::tenon_sys_fs_read_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_write_bytes", syscalls::tenon_sys_fs_write_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_seek", syscalls::tenon_sys_fs_seek as *const u8);
+        jit_builder.symbol("tenon_sys_fs_flush", syscalls::tenon_sys_fs_flush as *const u8);
+        jit_builder.symbol("tenon_sys_fs_close", syscalls::tenon_sys_fs_close as *const u8);
+        jit_builder.symbol("tenon_sys_fs_read_file_bytes", syscalls::tenon_sys_fs_read_file_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_write_file_bytes", syscalls::tenon_sys_fs_write_file_bytes as *const u8);
+        jit_builder.symbol("tenon_sys_fs_exists", syscalls::tenon_sys_fs_exists as *const u8);
+        jit_builder.symbol("tenon_sys_fs_is_dir", syscalls::tenon_sys_fs_is_dir as *const u8);
+        jit_builder.symbol("tenon_sys_fs_is_file", syscalls::tenon_sys_fs_is_file as *const u8);
+        jit_builder.symbol("tenon_sys_fs_file_size", syscalls::tenon_sys_fs_file_size as *const u8);
+        jit_builder.symbol("tenon_sys_fs_mtime_ms", syscalls::tenon_sys_fs_mtime_ms as *const u8);
+        jit_builder.symbol("tenon_sys_fs_mkdir_all", syscalls::tenon_sys_fs_mkdir_all as *const u8);
+        jit_builder.symbol("tenon_sys_fs_remove_file", syscalls::tenon_sys_fs_remove_file as *const u8);
+        jit_builder.symbol("tenon_sys_fs_remove_dir_all", syscalls::tenon_sys_fs_remove_dir_all as *const u8);
+        jit_builder.symbol("tenon_sys_fs_rename", syscalls::tenon_sys_fs_rename as *const u8);
+        jit_builder.symbol("tenon_sys_fs_read_dir", syscalls::tenon_sys_fs_read_dir as *const u8);
         jit_builder.symbol("tenon_sys_http_open", syscalls::tenon_sys_http_open as *const u8);
         jit_builder.symbol("tenon_sys_http_sse_open", syscalls::tenon_sys_http_sse_open as *const u8);
         jit_builder.symbol("tenon_sys_http_sse_next_line", syscalls::tenon_sys_http_sse_next_line as *const u8);
@@ -1032,6 +1096,13 @@ impl JitProgram {
         jit_builder.symbol("tenon_mutex_unlock", systems::tenon_mutex_unlock as *const u8);
         jit_builder.symbol("tenon_mutex_get", systems::tenon_mutex_get as *const u8);
         jit_builder.symbol("tenon_mutex_set", systems::tenon_mutex_set as *const u8);
+        jit_builder.symbol("tenon_cell_new", perceus::tenon_cell_new as *const u8);
+        jit_builder.symbol("tenon_cell_get", perceus::tenon_cell_get as *const u8);
+        jit_builder.symbol("tenon_cell_set", perceus::tenon_cell_set as *const u8);
+        jit_builder.symbol("tenon_rc_register_drop", perceus::tenon_rc_register_drop as *const u8);
+        jit_builder.symbol("tenon_weak_new", perceus::tenon_weak_new as *const u8);
+        jit_builder.symbol("tenon_weak_upgrade", perceus::tenon_weak_upgrade as *const u8);
+        jit_builder.symbol("tenon_weak_is_alive", perceus::tenon_weak_is_alive as *const u8);
         jit_builder.symbol("tenon_chan_new", systems::tenon_chan_new as *const u8);
         jit_builder.symbol("tenon_chan_send", systems::tenon_chan_send as *const u8);
         jit_builder.symbol("tenon_chan_recv", systems::tenon_chan_recv as *const u8);
@@ -1049,6 +1120,15 @@ impl JitProgram {
         jit_builder.symbol("tenon_net_write", systems::tenon_net_write as *const u8);
         jit_builder.symbol("tenon_net_write_text", systems::tenon_net_write_text as *const u8);
         jit_builder.symbol("tenon_net_close", systems::tenon_net_close as *const u8);
+        jit_builder.symbol("tenon_net_udp_bind", systems::tenon_net_udp_bind as *const u8);
+        jit_builder.symbol("tenon_net_udp_local_port", systems::tenon_net_udp_local_port as *const u8);
+        jit_builder.symbol("tenon_net_udp_send_to", systems::tenon_net_udp_send_to as *const u8);
+        jit_builder.symbol("tenon_net_udp_recv_from", systems::tenon_net_udp_recv_from as *const u8);
+        jit_builder.symbol("tenon_net_udp_last_peer", systems::tenon_net_udp_last_peer as *const u8);
+        jit_builder.symbol("tenon_net_dns_lookup", systems::tenon_net_dns_lookup as *const u8);
+        jit_builder.symbol("tenon_net_unix_listen", systems::tenon_net_unix_listen as *const u8);
+        jit_builder.symbol("tenon_net_unix_accept", systems::tenon_net_unix_accept as *const u8);
+        jit_builder.symbol("tenon_net_unix_connect", systems::tenon_net_unix_connect as *const u8);
         jit_builder.symbol("tenon_reactor_new", systems::tenon_reactor_new as *const u8);
         jit_builder.symbol("tenon_reactor_add", systems::tenon_reactor_add as *const u8);
         jit_builder.symbol("tenon_reactor_del", systems::tenon_reactor_del as *const u8);
@@ -1056,6 +1136,8 @@ impl JitProgram {
         jit_builder.symbol("tenon_reactor_close", systems::tenon_reactor_close as *const u8);
         jit_builder.symbol("tenon_time_now_ms", systems::tenon_time_now_ms as *const u8);
         jit_builder.symbol("tenon_time_now_ns", systems::tenon_time_now_ns as *const u8);
+        jit_builder.symbol("tenon_time_unix_secs", systems::tenon_time_unix_secs as *const u8);
+        jit_builder.symbol("tenon_time_local_offset_secs", systems::tenon_time_local_offset_secs as *const u8);
         jit_builder.symbol("tenon_simd_f32x4_new", systems::tenon_simd_f32x4_new as *const u8);
         jit_builder.symbol("tenon_simd_f32x4_splat", systems::tenon_simd_f32x4_splat as *const u8);
         jit_builder.symbol("tenon_simd_f32x4_lane", systems::tenon_simd_f32x4_lane as *const u8);
@@ -1274,18 +1356,54 @@ impl JitProgram {
         func_ids.insert("print_int".into(), print_int_id);
         declare_core_syscalls(&mut module, rt.str_concat, rt.raw_memcpy, &mut func_ids, &mut fn_metas)?;
 
-        // Declare resolved `extern "C"` functions with exact C ABI Cranelift signatures!
+        // Declare resolved `extern "C"` functions with exact C ABI Cranelift signatures
+        // (including by-value `@repr(C)` structs: AAPCS64 HFA/16B/sret, SysV x86_64 eightbyte pairs/byval/sret, Win64)!
         let mut extern_func_ids: BTreeMap<String, FuncId> = BTreeMap::new();
         for (ename, ef) in &extern_fns {
+            let ret_cstruct = ef.ret_ty.as_ref().and_then(|rt| {
+                jit_c_struct_layout_of_ty(rt, &alias_bases, &layout_engine)
+            });
             if resolved_externs.contains(ename) {
                 let mut sig = module.make_signature();
-                for p in &ef.params {
-                    sig.params.push(AbiParam::new(c_abi_clif_type(&p.ty, &alias_bases)));
-                }
-                if let Some(rt_ty) = &ef.ret_ty {
+                if let Some(ref rlay) = ret_cstruct {
+                    match jit_classify_c_struct_abi(rlay, &alias_bases, &layout_engine) {
+                        JitCStructAbi::Direct(ref rtys) => {
+                            for &t in rtys {
+                                sig.returns.push(AbiParam::new(t));
+                            }
+                        }
+                        JitCStructAbi::Indirect { .. } => {
+                            sig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
+                        }
+                    }
+                } else if let Some(rt_ty) = &ef.ret_ty {
                     let rb = resolve_alias_ty(rt_ty, &alias_bases);
                     if !matches!(&rb, TypeExpr::Named { name, .. } if name == "CVoid") {
                         sig.returns.push(AbiParam::new(c_abi_clif_type(&rb, &alias_bases)));
+                    }
+                }
+                for p in &ef.params {
+                    if let Some(play) = jit_c_struct_layout_of_ty(&p.ty, &alias_bases, &layout_engine) {
+                        match jit_classify_c_struct_abi(&play, &alias_bases, &layout_engine) {
+                            JitCStructAbi::Direct(ref ptys) => {
+                                for &t in ptys {
+                                    sig.params.push(AbiParam::new(t));
+                                }
+                            }
+                            JitCStructAbi::Indirect { size, use_byval, .. } => {
+                                if use_byval {
+                                    let aligned = ((size + 7) & !7).max(8) as u32;
+                                    sig.params.push(AbiParam::special(
+                                        types::I64,
+                                        ArgumentPurpose::StructArgument(aligned),
+                                    ));
+                                } else {
+                                    sig.params.push(AbiParam::new(types::I64));
+                                }
+                            }
+                        }
+                    } else {
+                        sig.params.push(AbiParam::new(c_abi_clif_type(&p.ty, &alias_bases)));
                     }
                 }
                 let fid = module
@@ -1299,7 +1417,7 @@ impl JitProgram {
                     params_inout: vec![false; ef.params.len()],
                     param_tys: ef.params.iter().map(|p| p.ty.clone()).collect(),
                     ret_ty: ef.ret_ty.clone(),
-                    returns_rc: false,
+                    returns_rc: ret_cstruct.is_some(),
                 },
             );
         }
@@ -1410,6 +1528,114 @@ impl JitProgram {
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut compiled_fns = Vec::new();
 
+        // Synthesize C-ABI callback trampolines (`__tenon_ccb_<fn>`) for every `c_fn_ptr(fn)` target!
+        let mut c_callback_ids: BTreeMap<String, FuncId> = BTreeMap::new();
+        for cb_name in &prepared.c_callbacks {
+            let Some(fdecl) = fns.iter().find(|f| &f.name == cb_name) else {
+                continue;
+            };
+            let Some(&target_fid) = func_ids.get(cb_name) else {
+                continue;
+            };
+            let mut csig = module.make_signature();
+            for p in &fdecl.params {
+                let pb = resolve_alias_ty(&p.ty, &alias_bases);
+                let cty = match scalar_kind_of_ty(&pb, &alias_bases) {
+                    Some(ScalarKind::I8 | ScalarKind::U8) => types::I8,
+                    Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => types::I16,
+                    Some(ScalarKind::I32 | ScalarKind::U32) => types::I32,
+                    Some(ScalarKind::F32) => types::F32,
+                    Some(ScalarKind::F64) => types::F64,
+                    _ if matches!(&pb, TypeExpr::Named { name, .. } if name == "Bool") => types::I8,
+                    _ => types::I64,
+                };
+                csig.params.push(AbiParam::new(cty));
+            }
+            if let Some(rt) = &fdecl.ret_ty {
+                let rb = resolve_alias_ty(rt, &alias_bases);
+                if !matches!(&rb, TypeExpr::Named { name, .. } if name == "CVoid") {
+                    let cty = match scalar_kind_of_ty(&rb, &alias_bases) {
+                        Some(ScalarKind::I8 | ScalarKind::U8) => types::I8,
+                        Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => types::I16,
+                        Some(ScalarKind::I32 | ScalarKind::U32) => types::I32,
+                        Some(ScalarKind::F32) => types::F32,
+                        Some(ScalarKind::F64) => types::F64,
+                        _ if matches!(&rb, TypeExpr::Named { name, .. } if name == "Bool") => types::I8,
+                        _ => types::I64,
+                    };
+                    csig.returns.push(AbiParam::new(cty));
+                }
+            }
+            let ccb_sym = format!("__tenon_ccb_{}", cb_name);
+            let ccb_fid = module
+                .declare_function(&ccb_sym, Linkage::Local, &csig)
+                .map_err(|e| e.to_string())?;
+            ctx.func.signature = csig;
+            {
+                let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                let entry_block = builder.create_block();
+                builder.append_block_params_for_function_params(entry_block);
+                builder.switch_to_block(entry_block);
+                builder.seal_block(entry_block);
+                let raw_params: Vec<Value> = builder.block_params(entry_block).to_vec();
+                let mut tn_args = Vec::with_capacity(fdecl.params.len());
+                for (p, &pv) in fdecl.params.iter().zip(raw_params.iter()) {
+                    let pb = resolve_alias_ty(&p.ty, &alias_bases);
+                    let v64 = match scalar_kind_of_ty(&pb, &alias_bases) {
+                        Some(ScalarKind::I8 | ScalarKind::I16 | ScalarKind::I32) => {
+                            builder.ins().sextend(types::I64, pv)
+                        }
+                        Some(ScalarKind::U8 | ScalarKind::U16 | ScalarKind::U32 | ScalarKind::F16 | ScalarKind::BF16) => {
+                            builder.ins().uextend(types::I64, pv)
+                        }
+                        Some(ScalarKind::F32) => {
+                            let i32v = builder.ins().bitcast(types::I32, MemFlags::new(), pv);
+                            builder.ins().uextend(types::I64, i32v)
+                        }
+                        Some(ScalarKind::F64) => builder.ins().bitcast(types::I64, MemFlags::new(), pv),
+                        _ if matches!(&pb, TypeExpr::Named { name, .. } if name == "Bool") => {
+                            builder.ins().uextend(types::I64, pv)
+                        }
+                        _ => pv,
+                    };
+                    tn_args.push(v64);
+                }
+                let local_target = module.declare_func_in_func(target_fid, builder.func);
+                let call = builder.ins().call(local_target, &tn_args);
+                let raw_ret = builder.inst_results(call)[0];
+                if let Some(rt) = &fdecl.ret_ty {
+                    let rb = resolve_alias_ty(rt, &alias_bases);
+                    if matches!(&rb, TypeExpr::Named { name, .. } if name == "CVoid") {
+                        builder.ins().return_(&[]);
+                    } else {
+                        let cret = match scalar_kind_of_ty(&rb, &alias_bases) {
+                            Some(ScalarKind::I8 | ScalarKind::U8) => builder.ins().ireduce(types::I8, raw_ret),
+                            Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => builder.ins().ireduce(types::I16, raw_ret),
+                            Some(ScalarKind::I32 | ScalarKind::U32) => builder.ins().ireduce(types::I32, raw_ret),
+                            Some(ScalarKind::F32) => {
+                                let i32v = builder.ins().ireduce(types::I32, raw_ret);
+                                builder.ins().bitcast(types::F32, MemFlags::new(), i32v)
+                            }
+                            Some(ScalarKind::F64) => builder.ins().bitcast(types::F64, MemFlags::new(), raw_ret),
+                            _ if matches!(&rb, TypeExpr::Named { name, .. } if name == "Bool") => {
+                                builder.ins().ireduce(types::I8, raw_ret)
+                            }
+                            _ => raw_ret,
+                        };
+                        builder.ins().return_(&[cret]);
+                    }
+                } else {
+                    builder.ins().return_(&[]);
+                }
+                builder.finalize();
+            }
+            module
+                .define_function(ccb_fid, &mut ctx)
+                .map_err(|e| format!("Cranelift C callback trampoline failed for `{}`: {}", cb_name, e))?;
+            module.clear_context(&mut ctx);
+            c_callback_ids.insert(cb_name.clone(), ccb_fid);
+        }
+
         for f in &fns {
             let id = func_ids[&f.name];
             ctx.func.signature = module
@@ -1465,7 +1691,10 @@ impl JitProgram {
                     layout_engine: &layout_engine,
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
+                    c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
+                    source_files: &program.source_files,
+                    trace_active: !f.name.starts_with("__"),
                     vars,
                     var_types,
                     inout_vars,
@@ -1480,8 +1709,14 @@ impl JitProgram {
                     check_host_errors,
                     terminated: false,
                 };
+                if lower.trace_active {
+                    lower.emit_trace_push(&f.name, f.span);
+                }
                 let ret_val = lower.lower_block(&f.body, fn_returns_rc, f.ret_ty.as_ref())?;
                 if !lower.terminated {
+                    if lower.trace_active {
+                        lower.call_rt_0_void(lower.rt.trace_pop);
+                    }
                     lower.builder.ins().return_(&[ret_val]);
                 }
                 builder.finalize();
@@ -1547,7 +1782,10 @@ impl JitProgram {
                     layout_engine: &layout_engine,
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
+                    c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
+                    source_files: &program.source_files,
+                    trace_active: false,
                     vars,
                     var_types,
                     inout_vars: BTreeSet::new(),
@@ -1636,28 +1874,28 @@ impl JitProgram {
             compiled_fns.push(pname);
         }
 
-        // Stackless `async fn` state machines
+        // Stackless `async fn` CFG state machines (supports `await` inside while/for/if/match)
+        let fn_ret_tys: BTreeMap<String, Option<TypeExpr>> = fn_metas
+            .iter()
+            .map(|(k, m)| (k.clone(), m.ret_ty.clone()))
+            .collect();
         for f in &async_fns {
             let poll_name = format!("{}__poll", f.name);
             let create_id = func_ids[&f.name];
             let poll_id = func_ids[&poll_name];
 
-            let mut frame_slots: BTreeMap<String, i64> = BTreeMap::new();
-            let mut next_slot = 4i64;
-            for p in &f.params {
-                frame_slots.insert(p.name.clone(), next_slot);
-                next_slot += 1;
-            }
-            for s in &f.body.stmts {
-                if let Stmt::Let { name, .. } = s {
-                    if !frame_slots.contains_key(name) {
-                        frame_slots.insert(name.clone(), next_slot);
-                        next_slot += 1;
-                    }
-                }
-            }
-            let segments = split_async_segments(&f.body, &mut frame_slots, &mut next_slot);
-            let total_slots = next_slot;
+            let cfg = async_cfg::build_async_cfg(
+                f,
+                &alias_bases,
+                &record_names,
+                &enum_names,
+                &enum_tags,
+                &fn_ret_tys,
+            );
+            let fn_returns_rc = f
+                .ret_ty
+                .as_ref()
+                .is_some_and(|t| is_rc_type_expr(t, &alias_bases, &record_names, &enum_names));
 
             ctx.func.signature = module
                 .declarations()
@@ -1673,15 +1911,24 @@ impl JitProgram {
 
                 let poll_local = module.declare_func_in_func(poll_id, builder.func);
                 let poll_ptr = builder.ins().func_addr(types::I64, poll_local);
-                let slots_v = builder.ins().iconst(types::I64, total_slots);
+                let slots_v = builder.ins().iconst(types::I64, cfg.total_slots);
                 let alloc_callee = module.declare_func_in_func(rt.async_frame_alloc, builder.func);
                 let call = builder.ins().call(alloc_callee, &[slots_v, poll_ptr]);
                 let frame = builder.inst_results(call)[0];
+                if cfg.rc_mask != 0 {
+                    let mask_v = builder.ins().iconst(types::I64, cfg.rc_mask as i64);
+                    let mask_callee = module.declare_func_in_func(rt.rc_set_rc_mask, builder.func);
+                    builder.ins().call(mask_callee, &[frame, mask_v]);
+                }
 
-                let set_callee = module.declare_func_in_func(rt.rc_set_field, builder.func);
+                let set_callee = module.declare_func_in_func(rt.rc_set_field_raw, builder.func);
+                let inc_callee = module.declare_func_in_func(rt.rc_inc, builder.func);
                 for (idx, p) in f.params.iter().enumerate() {
                     let pv = builder.block_params(entry)[idx];
-                    let slot = builder.ins().iconst(types::I64, frame_slots[&p.name]);
+                    if cfg.rc_vars.contains(&p.name) {
+                        builder.ins().call(inc_callee, &[pv]);
+                    }
+                    let slot = builder.ins().iconst(types::I64, cfg.frame_slots[&p.name]);
                     builder.ins().call(set_callee, &[frame, slot, pv]);
                 }
                 builder.ins().return_(&[frame]);
@@ -1724,17 +1971,20 @@ impl JitProgram {
                     layout_engine: &layout_engine,
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
+                    c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
+                    source_files: &program.source_files,
+                    trace_active: false,
                     vars: BTreeMap::new(),
-                    var_types: BTreeMap::new(),
+                    var_types: cfg.var_types.clone(),
                     inout_vars: BTreeSet::new(),
-                    owned_rc_vars: BTreeSet::new(),
+                    owned_rc_vars: cfg.rc_vars.clone(),
                     borrowed_rc_vars: BTreeSet::new(),
                     rc_scopes: Vec::new(),
                     temp_rc_scopes: Vec::new(),
                     loop_stack: Vec::new(),
-                    fn_returns_rc: false,
-                    fn_ret_ty: None,
+                    fn_returns_rc,
+                    fn_ret_ty: f.ret_ty.clone(),
                     self_var: None,
                     check_host_errors,
                     terminated: false,
@@ -1742,7 +1992,7 @@ impl JitProgram {
 
                 let z0 = lower.builder.ins().iconst(types::I64, 0);
                 let cur_state = lower.call_rt_2_vals(rt.rc_get_field, frame, z0);
-                for (vname, &slot) in &frame_slots {
+                for (vname, &slot) in &cfg.frame_slots {
                     let sv = lower.builder.ins().iconst(types::I64, slot);
                     let val = lower.call_rt_2_vals(rt.rc_get_field, frame, sv);
                     let var = lower.builder.declare_var(types::I64);
@@ -1751,107 +2001,159 @@ impl JitProgram {
                     vars.insert(vname.clone(), var);
                 }
 
-                let n_awaits = segments.await_steps.len();
-                let mut start_blocks = Vec::new();
-                let mut poll_blocks = Vec::new();
-                for _ in 0..n_awaits {
-                    start_blocks.push(lower.builder.create_block());
-                    poll_blocks.push(lower.builder.create_block());
+                let mut bb_blocks: Vec<ClifBlock> = Vec::with_capacity(cfg.blocks.len());
+                for _ in 0..cfg.blocks.len() {
+                    bb_blocks.push(lower.builder.create_block());
                 }
-                let final_block = lower.builder.create_block();
-
-                for s in 0..n_awaits {
-                    let st_start = lower.builder.ins().iconst(types::I64, (2 * s) as i64);
-                    let cmp_s = lower.builder.ins().icmp(IntCC::Equal, cur_state, st_start);
-                    let next_chk1 = lower.builder.create_block();
-                    lower
-                        .builder
-                        .ins()
-                        .brif(cmp_s, start_blocks[s], &[], next_chk1, &[]);
-                    lower.builder.switch_to_block(next_chk1);
-
-                    let st_poll = lower.builder.ins().iconst(types::I64, (2 * s + 1) as i64);
-                    let cmp_p = lower.builder.ins().icmp(IntCC::Equal, cur_state, st_poll);
-                    let next_chk2 = lower.builder.create_block();
-                    lower
-                        .builder
-                        .ins()
-                        .brif(cmp_p, poll_blocks[s], &[], next_chk2, &[]);
-                    lower.builder.switch_to_block(next_chk2);
+                let mut poll_blocks: BTreeMap<usize, (i64, ClifBlock)> = BTreeMap::new();
+                let mut next_poll_state = 1i64;
+                for (bi, blk) in cfg.blocks.iter().enumerate() {
+                    if matches!(blk.term, async_cfg::AsyncCfgTerm::Await { .. }) {
+                        poll_blocks.insert(bi, (next_poll_state, lower.builder.create_block()));
+                        next_poll_state += 1;
+                    }
                 }
-                lower.builder.ins().jump(final_block, &[]);
+                let done_block = lower.builder.create_block();
 
-                for (s, step) in segments.await_steps.iter().enumerate() {
-                    lower.builder.switch_to_block(start_blocks[s]);
+                let st0 = lower.builder.ins().iconst(types::I64, 0);
+                let cmp0 = lower.builder.ins().icmp(IntCC::Equal, cur_state, st0);
+                let mut next_chk = lower.builder.create_block();
+                lower.builder.ins().brif(cmp0, bb_blocks[0], &[], next_chk, &[]);
+                lower.builder.switch_to_block(next_chk);
+                for &(pstate, pblk) in poll_blocks.values() {
+                    let sv = lower.builder.ins().iconst(types::I64, pstate);
+                    let cmp = lower.builder.ins().icmp(IntCC::Equal, cur_state, sv);
+                    next_chk = lower.builder.create_block();
+                    lower.builder.ins().brif(cmp, pblk, &[], next_chk, &[]);
+                    lower.builder.switch_to_block(next_chk);
+                }
+                lower.builder.ins().jump(done_block, &[]);
+
+                lower.builder.switch_to_block(done_block);
+                let done_ret = lower.builder.ins().iconst(types::I64, 1);
+                lower.builder.ins().return_(&[done_ret]);
+
+                for (bi, blk) in cfg.blocks.iter().enumerate() {
+                    lower.builder.switch_to_block(bb_blocks[bi]);
                     lower.terminated = false;
-                    let pre_blk = Block {
-                        stmts: step.pre_stmts.clone(),
+                    let sync_blk = Block {
+                        stmts: blk.stmts.clone(),
                         tail: None,
                         span: f.span,
                     };
-                    let _ = lower.lower_block(&pre_blk, false, None)?;
-                    for (vname, &slot) in &frame_slots {
-                        let cur_v = lower.builder.use_var(vars[vname]);
-                        lower.call_rt_3_void(rt.rc_set_field, frame, slot, cur_v);
+                    let _ = lower.lower_block(&sync_blk, false, None)?;
+                    if lower.terminated {
+                        continue;
                     }
-                    let child_frame = lower.lower_expr_owned(&step.child_expr, None)?;
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 3, child_frame);
-                    let poll_state = lower.builder.ins().iconst(types::I64, (2 * s + 1) as i64);
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 0, poll_state);
-                    lower.builder.ins().jump(poll_blocks[s], &[]);
+                    match &blk.term {
+                        async_cfg::AsyncCfgTerm::Goto(target) => {
+                            lower.builder.ins().jump(bb_blocks[*target], &[]);
+                        }
+                        async_cfg::AsyncCfgTerm::Branch {
+                            cond,
+                            then_bb,
+                            else_bb,
+                        } => {
+                            let mut ctemps = Vec::new();
+                            let cv = lower.lower_expr_borrowed(cond, &mut ctemps)?;
+                            if !lower.terminated {
+                                lower.flush_temps(&ctemps);
+                                let zero = lower.builder.ins().iconst(types::I64, 0);
+                                let is_t = lower.builder.ins().icmp(IntCC::NotEqual, cv, zero);
+                                lower.builder.ins().brif(
+                                    is_t,
+                                    bb_blocks[*then_bb],
+                                    &[],
+                                    bb_blocks[*else_bb],
+                                    &[],
+                                );
+                            }
+                        }
+                        async_cfg::AsyncCfgTerm::Await {
+                            child_expr,
+                            bind_var,
+                            next_bb,
+                        } => {
+                            let (pstate, pblk) = poll_blocks[&bi];
+                            for (vname, &slot) in &cfg.frame_slots {
+                                let cur_v = lower.builder.use_var(vars[vname]);
+                                lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, cur_v);
+                            }
+                            let child_frame = lower.lower_expr_owned(child_expr, None)?;
+                            if lower.terminated {
+                                continue;
+                            }
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 3, child_frame);
+                            let ps_v = lower.builder.ins().iconst(types::I64, pstate);
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 0, ps_v);
+                            lower.builder.ins().jump(pblk, &[]);
 
-                    lower.builder.switch_to_block(poll_blocks[s]);
-                    lower.terminated = false;
-                    let slot3 = lower.builder.ins().iconst(types::I64, 3);
-                    let cframe = lower.call_rt_2_vals(rt.rc_get_field, frame, slot3);
-                    let ready = lower.call_rt_1(rt.async_poll_frame, cframe);
-                    let zero = lower.builder.ins().iconst(types::I64, 0);
-                    let is_ready = lower.builder.ins().icmp(IntCC::NotEqual, ready, zero);
-                    let resume_b = lower.builder.create_block();
-                    let pending_b = lower.builder.create_block();
-                    lower
-                        .builder
-                        .ins()
-                        .brif(is_ready, resume_b, &[], pending_b, &[]);
+                            lower.builder.switch_to_block(pblk);
+                            lower.terminated = false;
+                            let slot3 = lower.builder.ins().iconst(types::I64, 3);
+                            let cframe = lower.call_rt_2_vals(rt.rc_get_field, frame, slot3);
+                            let ready = lower.call_rt_1(rt.async_poll_frame, cframe);
+                            let zero = lower.builder.ins().iconst(types::I64, 0);
+                            let is_ready = lower.builder.ins().icmp(IntCC::NotEqual, ready, zero);
+                            let resume_b = lower.builder.create_block();
+                            let pending_b = lower.builder.create_block();
+                            lower.builder.ins().brif(is_ready, resume_b, &[], pending_b, &[]);
 
-                    lower.builder.switch_to_block(pending_b);
-                    let pend_ret = lower.builder.ins().iconst(types::I64, 0);
-                    lower.builder.ins().return_(&[pend_ret]);
+                            lower.builder.switch_to_block(pending_b);
+                            let pend_ret = lower.builder.ins().iconst(types::I64, 0);
+                            lower.builder.ins().return_(&[pend_ret]);
 
-                    lower.builder.switch_to_block(resume_b);
-                    let slot2 = lower.builder.ins().iconst(types::I64, 2);
-                    let child_res = lower.call_rt_2_vals(rt.rc_get_field, cframe, slot2);
-                    lower.call_rt_1_void(rt.rc_dec, cframe);
-                    let zclear = lower.builder.ins().iconst(types::I64, 0);
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 3, zclear);
-                    if let Some(bname) = &step.bind_var {
-                        let slot = frame_slots[bname];
-                        lower.call_rt_3_void(rt.rc_set_field, frame, slot, child_res);
-                        lower.builder.def_var(vars[bname], child_res);
+                            lower.builder.switch_to_block(resume_b);
+                            let slot2 = lower.builder.ins().iconst(types::I64, 2);
+                            let child_res = lower.call_rt_2_vals(rt.rc_get_field, cframe, slot2);
+                            lower.call_rt_1_void(rt.rc_dec, cframe);
+                            let zclear = lower.builder.ins().iconst(types::I64, 0);
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 3, zclear);
+                            if let Some(bname) = bind_var {
+                                let slot = cfg.frame_slots[bname];
+                                if cfg.rc_vars.contains(bname) {
+                                    let old_v = lower.builder.use_var(vars[bname]);
+                                    lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, child_res);
+                                    lower.builder.def_var(vars[bname], child_res);
+                                    lower.call_rt_1_void(rt.rc_dec, old_v);
+                                } else {
+                                    lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, child_res);
+                                    lower.builder.def_var(vars[bname], child_res);
+                                }
+                            }
+                            lower.builder.ins().jump(bb_blocks[*next_bb], &[]);
+                        }
+                        async_cfg::AsyncCfgTerm::Return(val_opt) => {
+                            let final_val = match val_opt {
+                                Some(e) => {
+                                    if fn_returns_rc {
+                                        lower.lower_expr_owned(e, f.ret_ty.as_ref())?
+                                    } else {
+                                        let mut temps = Vec::new();
+                                        let v = lower.lower_expr_borrowed(e, &mut temps)?;
+                                        if !lower.terminated {
+                                            lower.flush_temps(&temps);
+                                        }
+                                        v
+                                    }
+                                }
+                                None => lower.builder.ins().iconst(types::I64, 0),
+                            };
+                            if lower.terminated {
+                                continue;
+                            }
+                            for (vname, &slot) in &cfg.frame_slots {
+                                let cur_v = lower.builder.use_var(vars[vname]);
+                                lower.call_rt_3_void(rt.rc_set_field_raw, frame, slot, cur_v);
+                            }
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 2, final_val);
+                            let done_st = lower.builder.ins().iconst(types::I64, -1);
+                            lower.call_rt_3_void(rt.rc_set_field_raw, frame, 0, done_st);
+                            let ready_ret = lower.builder.ins().iconst(types::I64, 1);
+                            lower.builder.ins().return_(&[ready_ret]);
+                        }
                     }
-                    let next_state = lower.builder.ins().iconst(types::I64, (2 * (s + 1)) as i64);
-                    lower.call_rt_3_void(rt.rc_set_field, frame, 0, next_state);
-                    let target_b = if s + 1 < n_awaits {
-                        start_blocks[s + 1]
-                    } else {
-                        final_block
-                    };
-                    lower.builder.ins().jump(target_b, &[]);
                 }
-
-                lower.builder.switch_to_block(final_block);
-                lower.terminated = false;
-                let final_blk = Block {
-                    stmts: segments.final_stmts.clone(),
-                    tail: segments.final_tail.clone().map(Box::new),
-                    span: f.span,
-                };
-                let final_val = lower.lower_block(&final_blk, true, None)?;
-                lower.call_rt_3_void(rt.rc_set_field, frame, 2, final_val);
-                let done_st = lower.builder.ins().iconst(types::I64, -1);
-                lower.call_rt_3_void(rt.rc_set_field, frame, 0, done_st);
-                let ready_ret = lower.builder.ins().iconst(types::I64, 1);
-                lower.builder.ins().return_(&[ready_ret]);
 
                 lower.builder.seal_all_blocks();
                 builder.finalize();
@@ -1871,6 +2173,24 @@ impl JitProgram {
                 func_ptrs.insert(name.clone(), module.get_finalized_function(*fid) as usize);
             }
         }
+        let mut drop_registrations = Vec::new();
+        for ds in &prepared.drop_impls {
+            let Some(&fn_addr) = func_ptrs.get(&ds.fn_name) else {
+                continue;
+            };
+            if let Some(rl) = records.get(&ds.target_type) {
+                if rl.c_layout.is_none() {
+                    drop_registrations.push((rl.tag, fn_addr, ds.is_inout_self));
+                }
+            }
+            for (vname, vl) in &enum_variants {
+                if !vname.contains('.') && vl.enum_name == ds.target_type {
+                    if let Some(&vtag) = enum_tags.get(vname) {
+                        drop_registrations.push((vtag, fn_addr, ds.is_inout_self));
+                    }
+                }
+            }
+        }
         let arena = std::sync::Arc::new(JitModuleArena {
             module: Some(module),
             _interned_strings: interned_strings,
@@ -1878,6 +2198,7 @@ impl JitProgram {
         Ok(Self {
             arena,
             func_ptrs,
+            drop_registrations,
             compiled_fns,
             derived_parsers,
         })
@@ -1892,6 +2213,9 @@ impl JitProgram {
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
         let exec_state = perceus::new_jit_exec();
+        for &(tag, fn_addr, is_inout) in &self.drop_registrations {
+            exec_state.register_drop(tag, fn_addr as i64, is_inout);
+        }
         let _exec_guard = perceus::enter_jit_exec(exec_state.clone());
         let f: extern "C" fn() -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f();
@@ -1914,6 +2238,9 @@ impl JitProgram {
             .ok_or_else(|| format!("function `{}` not compiled", name))?;
         let _jit_guard = systems::enter_jit_owner(self.arena.clone());
         let exec_state = perceus::new_jit_exec();
+        for &(tag, fn_addr, is_inout) in &self.drop_registrations {
+            exec_state.register_drop(tag, fn_addr as i64, is_inout);
+        }
         let _exec_guard = perceus::enter_jit_exec(exec_state.clone());
         let f: extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(addr) };
         let res = f(a, b);
@@ -1953,6 +2280,9 @@ fn declare_sig(
 fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
     Ok(RtFuncs {
         assert_fail: declare_sig(module, "tenon_rt_assert_fail", 1, false)?,
+        rt_panic: declare_sig(module, "tenon_rt_panic", 3, true)?,
+        trace_push: declare_sig(module, "tenon_trace_push", 3, false)?,
+        trace_pop: declare_sig(module, "tenon_trace_pop", 0, false)?,
         has_host_error: declare_sig(module, "tenon_rt_has_host_error", 0, true)?,
         rc_alloc: declare_sig(module, "tenon_rc_alloc", 2, true)?,
         rc_set_rc_mask: declare_sig(module, "tenon_rc_set_rc_mask", 2, false)?,
@@ -1974,6 +2304,8 @@ fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
         async_yield_create: declare_sig(module, "tenon_async_yield_create", 1, true)?,
         async_poll_frame: declare_sig(module, "tenon_async_poll_frame", 1, true)?,
         async_block_on: declare_sig(module, "tenon_async_block_on", 1, true)?,
+        async_take_result: declare_sig(module, "tenon_async_take_result", 1, true)?,
+        async_wait_hint: declare_sig(module, "tenon_async_wait_hint", 1, true)?,
         cstruct_alloc: declare_sig(module, "tenon_cstruct_alloc", 1, true)?,
         cstruct_data_ptr: declare_sig(module, "tenon_cstruct_data_ptr", 1, true)?,
         raw_memcpy: declare_sig(module, "tenon_raw_memcpy", 3, true)?,
@@ -1998,6 +2330,163 @@ fn c_abi_clif_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> Type 
             _ => types::I64,
         },
         _ => types::I64,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum JitCStructAbi {
+    Direct(Vec<Type>),
+    Indirect { size: usize, use_byval: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JitCAbiLeafKind {
+    Int,
+    F32,
+    F64,
+}
+
+fn jit_c_struct_layout_of_ty(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    layout_engine: &LayoutEngine,
+) -> Option<StructByteLayout> {
+    match resolve_alias_ty(ty, aliases) {
+        TypeExpr::Named { name, args, .. } if args.is_empty() => {
+            layout_engine.struct_layout(&name)
+        }
+        _ => None,
+    }
+}
+
+fn jit_collect_c_abi_leaves(
+    ty: &TypeExpr,
+    base_off: usize,
+    aliases: &BTreeMap<String, TypeExpr>,
+    layout_engine: &LayoutEngine,
+    out: &mut Vec<(usize, usize, JitCAbiLeafKind)>,
+) {
+    match resolve_alias_ty(ty, aliases) {
+        TypeExpr::Named { name, args, .. } => {
+            if args.is_empty() {
+                if let Some(sub) = layout_engine.struct_layout(&name) {
+                    for f in &sub.fields {
+                        jit_collect_c_abi_leaves(&f.ty, base_off + f.byte_offset, aliases, layout_engine, out);
+                    }
+                    return;
+                }
+            }
+            match ScalarKind::from_name(&name) {
+                Some(ScalarKind::F32) => out.push((base_off, 4, JitCAbiLeafKind::F32)),
+                Some(ScalarKind::F64) => out.push((base_off, 8, JitCAbiLeafKind::F64)),
+                Some(sk) => out.push((base_off, sk.byte_size(), JitCAbiLeafKind::Int)),
+                None => {
+                    let sz = if name == "Bool" { 1 } else { 8 };
+                    out.push((base_off, sz, JitCAbiLeafKind::Int));
+                }
+            }
+        }
+        TypeExpr::Array { elem, len, .. } => {
+            let esz = layout_engine.size_and_align(&elem).0.max(1);
+            for i in 0..len {
+                jit_collect_c_abi_leaves(&elem, base_off + i * esz, aliases, layout_engine, out);
+            }
+        }
+        _ => out.push((base_off, 8, JitCAbiLeafKind::Int)),
+    }
+}
+
+fn jit_classify_c_struct_abi(
+    lay: &StructByteLayout,
+    aliases: &BTreeMap<String, TypeExpr>,
+    layout_engine: &LayoutEngine,
+) -> JitCStructAbi {
+    let sz = lay.size.max(1);
+    let mut leaves = Vec::new();
+    for f in &lay.fields {
+        jit_collect_c_abi_leaves(&f.ty, f.byte_offset, aliases, layout_engine, &mut leaves);
+    }
+    if cfg!(target_arch = "aarch64") {
+        if !lay.is_packed && !lay.is_union && !leaves.is_empty() && leaves.len() <= 4 {
+            if leaves.iter().all(|&(_, _, k)| k == JitCAbiLeafKind::F32) && sz == leaves.len() * 4 {
+                return JitCStructAbi::Direct(vec![types::F32; leaves.len()]);
+            }
+            if leaves.iter().all(|&(_, _, k)| k == JitCAbiLeafKind::F64) && sz == leaves.len() * 8 {
+                return JitCStructAbi::Direct(vec![types::F64; leaves.len()]);
+            }
+        }
+        if sz <= 1 {
+            JitCStructAbi::Direct(vec![types::I8])
+        } else if sz <= 2 {
+            JitCStructAbi::Direct(vec![types::I16])
+        } else if sz <= 4 {
+            JitCStructAbi::Direct(vec![types::I32])
+        } else if sz <= 8 {
+            JitCStructAbi::Direct(vec![types::I64])
+        } else if sz <= 16 {
+            JitCStructAbi::Direct(vec![types::I64, types::I64])
+        } else {
+            JitCStructAbi::Indirect { size: sz, use_byval: false }
+        }
+    } else if cfg!(target_os = "windows") {
+        match sz {
+            1 => JitCStructAbi::Direct(vec![types::I8]),
+            2 => JitCStructAbi::Direct(vec![types::I16]),
+            4 => JitCStructAbi::Direct(vec![types::I32]),
+            8 => JitCStructAbi::Direct(vec![types::I64]),
+            _ => JitCStructAbi::Indirect { size: sz, use_byval: false },
+        }
+    } else {
+        // SysV x86_64
+        if sz > 16 || lay.is_packed {
+            return JitCStructAbi::Indirect { size: sz, use_byval: true };
+        }
+        let classify_eb = |eb_idx: usize| -> Type {
+            let start = eb_idx * 8;
+            let end = sz.min(start + 8);
+            let mut any_int = false;
+            let mut f32_cnt = 0usize;
+            let mut f64_cnt = 0usize;
+            let mut max_end = start;
+            for &(off, lsz, kind) in &leaves {
+                let lend = off + lsz;
+                if lend > start && off < end {
+                    if lend.min(end) > max_end {
+                        max_end = lend.min(end);
+                    }
+                    match kind {
+                        JitCAbiLeafKind::Int => any_int = true,
+                        JitCAbiLeafKind::F32 => f32_cnt += 1,
+                        JitCAbiLeafKind::F64 => f64_cnt += 1,
+                    }
+                }
+            }
+            if !any_int && (f32_cnt > 0 || f64_cnt > 0) {
+                if f64_cnt > 0 || f32_cnt >= 2 {
+                    types::F64
+                } else {
+                    types::F32
+                }
+            } else {
+                let span = max_end.saturating_sub(start).max(1);
+                if span <= 1 {
+                    types::I8
+                } else if span <= 2 {
+                    types::I16
+                } else if span <= 4 {
+                    types::I32
+                } else {
+                    types::I64
+                }
+            }
+        };
+        let eb0 = classify_eb(0);
+        if sz <= 8 {
+            JitCStructAbi::Direct(vec![eb0])
+        } else {
+            let eb1 = classify_eb(1);
+            JitCStructAbi::Direct(vec![eb0, eb1])
+        }
     }
 }
 
@@ -2043,96 +2532,6 @@ fn declare_core_syscalls(
     Ok(())
 }
 
-pub(crate) struct AsyncAwaitStep {
-    pub pre_stmts: Vec<Stmt>,
-    pub bind_var: Option<String>,
-    pub child_expr: Expr,
-}
-
-pub(crate) struct AsyncSegments {
-    pub await_steps: Vec<AsyncAwaitStep>,
-    pub final_stmts: Vec<Stmt>,
-    pub final_tail: Option<Expr>,
-}
-
-pub(crate) fn split_async_segments(
-    body: &Block,
-    frame_slots: &mut BTreeMap<String, i64>,
-    next_slot: &mut i64,
-) -> AsyncSegments {
-    let mut await_steps = Vec::new();
-    let mut cur_stmts = Vec::new();
-
-    for stmt in &body.stmts {
-        match stmt {
-            Stmt::Let {
-                name,
-                value:
-                    Expr {
-                        kind: ExprKind::Await(inner),
-                        ..
-                    },
-                ..
-            } => {
-                if !frame_slots.contains_key(name) {
-                    frame_slots.insert(name.clone(), *next_slot);
-                    *next_slot += 1;
-                }
-                await_steps.push(AsyncAwaitStep {
-                    pre_stmts: std::mem::take(&mut cur_stmts),
-                    bind_var: Some(name.clone()),
-                    child_expr: (**inner).clone(),
-                });
-            }
-            Stmt::Expr {
-                expr:
-                    Expr {
-                        kind: ExprKind::Await(inner),
-                        ..
-                    },
-                ..
-            } => {
-                await_steps.push(AsyncAwaitStep {
-                    pre_stmts: std::mem::take(&mut cur_stmts),
-                    bind_var: None,
-                    child_expr: (**inner).clone(),
-                });
-            }
-            other => cur_stmts.push(other.clone()),
-        }
-    }
-
-    let final_tail = match body.tail.as_deref() {
-        Some(Expr {
-            kind: ExprKind::Await(inner),
-            span,
-        }) => {
-            let synth = "__await_tail".to_string();
-            if !frame_slots.contains_key(&synth) {
-                frame_slots.insert(synth.clone(), *next_slot);
-                *next_slot += 1;
-            }
-            await_steps.push(AsyncAwaitStep {
-                pre_stmts: std::mem::take(&mut cur_stmts),
-                bind_var: Some(synth.clone()),
-                child_expr: (**inner).clone(),
-            });
-            Some(Expr {
-                kind: ExprKind::Ident(synth),
-                span: *span,
-            })
-        }
-        Some(e) => Some(e.clone()),
-        None => None,
-    };
-
-    AsyncSegments {
-        await_steps,
-        final_stmts: cur_stmts,
-        final_tail,
-    }
-}
-
 struct LoopCtx {
     hdr_blk: ClifBlock,
     exit_blk: ClifBlock,
@@ -2166,7 +2565,10 @@ struct FnLower<'a, 'b> {
     layout_engine: &'a LayoutEngine,
     extern_fns: &'a BTreeMap<String, ExternFnDecl>,
     extern_func_ids: &'a BTreeMap<String, FuncId>,
+    c_callback_ids: &'a BTreeMap<String, FuncId>,
     interned_strings: &'a mut Vec<Box<[u8]>>,
+    source_files: &'a [String],
+    trace_active: bool,
     vars: BTreeMap<String, Variable>,
     var_types: BTreeMap<String, TypeExpr>,
     inout_vars: BTreeSet<String>,
@@ -2209,6 +2611,46 @@ impl<'a, 'b> FnLower<'a, 'b> {
         let callee = self.module.declare_func_in_func(id, self.builder.func);
         let call = self.builder.ins().call(callee, &[]);
         self.builder.inst_results(call)[0]
+    }
+
+    fn call_rt_0_void(&mut self, id: FuncId) {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(callee, &[]);
+    }
+
+    fn call_rt_3(&mut self, id: FuncId, a: Value, b: Value, c: Value) -> Value {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        let call = self.builder.ins().call(callee, &[a, b, c]);
+        self.builder.inst_results(call)[0]
+    }
+
+    fn call_rt_3_vals_void(&mut self, id: FuncId, a: Value, b: Value, c: Value) {
+        let callee = self.module.declare_func_in_func(id, self.builder.func);
+        self.builder.ins().call(callee, &[a, b, c]);
+    }
+
+    fn intern_cstr_ptr(&mut self, s: &str) -> Value {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let boxed = bytes.into_boxed_slice();
+        let ptr = boxed.as_ptr() as usize as i64;
+        self.interned_strings.push(boxed);
+        self.builder.ins().iconst(types::I64, ptr)
+    }
+
+    fn source_file_for_span(&self, span: Span) -> &str {
+        self.source_files
+            .get(span.file_id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("<input>")
+    }
+
+    fn emit_trace_push(&mut self, fn_name: &str, span: Span) {
+        let fn_ptr = self.intern_cstr_ptr(fn_name);
+        let file = self.source_file_for_span(span).to_string();
+        let file_ptr = self.intern_cstr_ptr(&file);
+        let line_v = self.builder.ins().iconst(types::I64, span.line as i64);
+        self.call_rt_3_vals_void(self.rt.trace_push, fn_ptr, file_ptr, line_v);
     }
 
     fn call_rt_1(&mut self, id: FuncId, a: Value) -> Value {
@@ -2293,6 +2735,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
         }
         self.emit_cleanup_temp_scopes_from(0);
         self.emit_cleanup_scopes_from(0, None);
+        if self.trace_active {
+            self.call_rt_0_void(self.rt.trace_pop);
+        }
         let ret_zero = self.builder.ins().iconst(types::I64, 0);
         self.builder.ins().return_(&[ret_zero]);
         self.builder.switch_to_block(ok_blk);
@@ -2736,7 +3181,25 @@ impl<'a, 'b> FnLower<'a, 'b> {
     ) -> Result<Value, String> {
         let tscope = self.temp_rc_scopes.len();
         self.temp_rc_scopes.push(Vec::new());
-        let mut c_args = Vec::with_capacity(args.len());
+
+        let ret_cstruct = ef
+            .ret_ty
+            .as_ref()
+            .and_then(|rt| jit_c_struct_layout_of_ty(rt, self.alias_bases, self.layout_engine));
+        let ret_abi = ret_cstruct
+            .as_ref()
+            .map(|lay| jit_classify_c_struct_abi(lay, self.alias_bases, self.layout_engine));
+
+        let mut c_args = Vec::with_capacity(args.len() + 2);
+        let mut sret_obj: Option<Value> = None;
+        if let (Some(rlay), Some(JitCStructAbi::Indirect { .. })) = (&ret_cstruct, &ret_abi) {
+            let sz_v = self.builder.ins().iconst(types::I64, rlay.size.max(1) as i64);
+            let out_obj = self.call_rt_1(self.rt.cstruct_alloc, sz_v);
+            let out_ptr = self.call_rt_1(self.rt.cstruct_data_ptr, out_obj);
+            c_args.push(out_ptr);
+            sret_obj = Some(out_obj);
+        }
+
         for (i, a) in args.iter().enumerate() {
             let mut atemps = Vec::new();
             let raw = self.lower_expr_borrowed(&a.value, &mut atemps)?;
@@ -2746,9 +3209,42 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             self.temp_rc_scopes[tscope].extend(atemps);
             let pty = ef.params.get(i).map(|p| &p.ty);
-            let cval = if let Some(pt) = pty {
+            if let Some(pt) = pty {
+                if let Some(play) = jit_c_struct_layout_of_ty(pt, self.alias_bases, self.layout_engine) {
+                    let src_ptr = self.call_rt_1(self.rt.cstruct_data_ptr, raw);
+                    let sz = play.size.max(1);
+                    let padded = ((sz + 7) & !7).max(16) as u32;
+                    let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        padded,
+                        3,
+                    ));
+                    let slot_addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+                    let zero64 = self.builder.ins().iconst(types::I64, 0);
+                    let mut zoff = 0i32;
+                    while (zoff as u32) < padded {
+                        self.builder.ins().stack_store(zero64, slot, zoff);
+                        zoff += 8;
+                    }
+                    let sz_v = self.builder.ins().iconst(types::I64, sz as i64);
+                    let _ = self.call_rt_3(self.rt.raw_memcpy, slot_addr, src_ptr, sz_v);
+                    match jit_classify_c_struct_abi(&play, self.alias_bases, self.layout_engine) {
+                        JitCStructAbi::Direct(ref ptys) => {
+                            let mut off = 0i32;
+                            for &cty in ptys {
+                                let v = self.builder.ins().stack_load(cty, slot, off);
+                                c_args.push(v);
+                                off += cty.bytes() as i32;
+                            }
+                        }
+                        JitCStructAbi::Indirect { .. } => {
+                            c_args.push(slot_addr);
+                        }
+                    }
+                    continue;
+                }
                 let pb = resolve_alias_ty(pt, self.alias_bases);
-                match scalar_kind_of_ty(&pb, self.alias_bases) {
+                let cval = match scalar_kind_of_ty(&pb, self.alias_bases) {
                     Some(ScalarKind::I8 | ScalarKind::U8) => self.builder.ins().ireduce(types::I8, raw),
                     Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => self.builder.ins().ireduce(types::I16, raw),
                     Some(ScalarKind::I32 | ScalarKind::U32) => self.builder.ins().ireduce(types::I32, raw),
@@ -2761,17 +3257,44 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         self.builder.ins().ireduce(types::I8, raw)
                     }
                     _ => raw,
-                }
+                };
+                c_args.push(cval);
             } else {
-                raw
-            };
-            c_args.push(cval);
+                c_args.push(raw);
+            }
         }
         let temps = self.temp_rc_scopes.pop().unwrap();
         let callee = self.module.declare_func_in_func(fid, self.builder.func);
         let call = self.builder.ins().call(callee, &c_args);
         let results = self.builder.inst_results(call).to_vec();
         self.flush_temps(&temps);
+
+        if let Some(out_obj) = sret_obj {
+            return Ok(out_obj);
+        }
+        if let (Some(rlay), Some(JitCStructAbi::Direct(rtys))) = (&ret_cstruct, &ret_abi) {
+            let sz = rlay.size.max(1);
+            let padded = ((sz + 7) & !7).max(16) as u32;
+            let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                padded,
+                3,
+            ));
+            let mut off = 0i32;
+            for (idx, &cty) in rtys.iter().enumerate() {
+                if let Some(&rv) = results.get(idx) {
+                    self.builder.ins().stack_store(rv, slot, off);
+                }
+                off += cty.bytes() as i32;
+            }
+            let sz_v = self.builder.ins().iconst(types::I64, sz as i64);
+            let out_obj = self.call_rt_1(self.rt.cstruct_alloc, sz_v);
+            let dst_ptr = self.call_rt_1(self.rt.cstruct_data_ptr, out_obj);
+            let slot_addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+            let _ = self.call_rt_3(self.rt.raw_memcpy, dst_ptr, slot_addr, sz_v);
+            return Ok(out_obj);
+        }
+
         if let (Some(&rval), Some(rt)) = (results.first(), &ef.ret_ty) {
             let rb = resolve_alias_ty(rt, self.alias_bases);
             let out = match scalar_kind_of_ty(&rb, self.alias_bases) {
@@ -2971,13 +3494,13 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             }
                         }
                     }
-                    if f == "Ok" && args.len() == 1 {
+                    if f == "Ok" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Result", vec![self.infer_expr_type_with(&args[0].value, extra_vars), named_ty("Any")]);
                     }
-                    if f == "Err" && args.len() == 1 {
+                    if f == "Err" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Result", vec![named_ty("Any"), self.infer_expr_type_with(&args[0].value, extra_vars)]);
                     }
-                    if f == "Some" && args.len() == 1 {
+                    if f == "Some" && args.len() == 1 && !self.fn_metas.contains_key(f) {
                         return generic_ty("Option", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
                     }
                     if f == "push" && args.len() == 2 {
@@ -2993,11 +3516,33 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     if f == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
-                    if f == "mutex_get" && args.len() == 1 {
+                    if f == "block_on" && args.len() == 1 {
+                        return self.infer_expr_type_with(&args[0].value, extra_vars);
+                    }
+                    if f == "async_task" && args.len() == 1 {
+                        return generic_ty("Future", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if f == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if f == "future_result" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: fa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
+                    }
+                    if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
                         {
-                            if name == "Mutex" && !ma.is_empty() {
+                            if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                 return ma[0].clone();
                             }
                         }
@@ -3011,6 +3556,25 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             }
                         }
                         return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_new" && args.len() == 1 {
+                        return generic_ty("Weak", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "weak_upgrade" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: wa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if f == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if f == "c_fn_ptr" && args.len() == 1 {
+                        return generic_ty("Ptr", vec![named_ty("CVoid")]);
                     }
                     if (f == "ptr_read" || f == "volatile_read") && args.len() == 1 {
                         let pty = self.infer_expr_type_with(&args[0].value, extra_vars);
@@ -3204,12 +3768,29 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(f) => {
-                    if f == "mutex_get" {
+                    if f == "block_on" {
+                        return args
+                            .first()
+                            .is_some_and(|a| self.type_is_rc(&self.infer_expr_type(&a.value)));
+                    }
+                    if f == "future_result" {
+                        if let Some(a0) = args.first() {
+                            if let TypeExpr::Named { name, args: fa, .. } =
+                                resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
+                            {
+                                if name == "Future" && !fa.is_empty() {
+                                    return self.type_is_rc(&fa[0]);
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
                                 resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
                             {
-                                if name == "Mutex" && !ma.is_empty() {
+                                if (name == "Mutex" || name == "Cell") && !ma.is_empty() {
                                     return self.type_is_rc(&ma[0]);
                                 }
                             }
@@ -3227,7 +3808,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     matches!(
                         f.as_str(),
-                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "__box_dyn" | "__make_closure"
+                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "async_task" | "__box_dyn" | "__make_closure"
                     )
                         || (self.enum_tags.contains_key(f) && !self.func_ids.contains_key(f))
                         || self.fn_metas.get(f).is_some_and(|m| m.returns_rc)
@@ -3473,7 +4054,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     let effective_ty = ty.clone().unwrap_or_else(|| self.infer_expr_type(value));
                     let produces_rc = self.type_is_rc(&effective_ty) || self.expr_produces_rc(value);
                     let mut v = if produces_rc {
-                        self.lower_expr_owned(value, ty.as_ref())?
+                        self.lower_expr_owned(value, ty.as_ref().or(Some(&effective_ty)))?
                     } else {
                         let mut temps = Vec::new();
                         let val = self.lower_expr_borrowed(value, &mut temps)?;
@@ -4073,6 +4654,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     self.emit_cleanup_temp_scopes_from(0);
                     self.emit_cleanup_scopes_from(0, move_skip_var);
+                    if self.trace_active {
+                        self.call_rt_0_void(self.rt.trace_pop);
+                    }
                     self.builder.ins().return_(&[v]);
                     self.terminated = true;
                     last = v;
@@ -4237,7 +4821,12 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                 }
                 let val = self.load_ident_val(s)?;
-                if self.is_rc_ident(s) {
+                let any_into_rc = self
+                    .var_types
+                    .get(s)
+                    .is_some_and(|t| matches!(t, TypeExpr::Named { name, .. } if name == "Any"))
+                    && expected_ty.is_some_and(|et| self.type_is_rc(et));
+                if self.is_rc_ident(s) || any_into_rc {
                     Ok(self.call_rt_1(self.rt.rc_inc, val))
                 } else {
                     Ok(val)
@@ -4376,9 +4965,19 @@ impl<'a, 'b> FnLower<'a, 'b> {
                 cond,
                 then_block,
                 else_branch,
-            } => self.lower_if(cond, then_block, else_branch.as_deref(), true, expected_ty),
+            } => {
+                let fallback = expected_ty.is_none().then(|| self.infer_expr_type(expr));
+                self.lower_if(
+                    cond,
+                    then_block,
+                    else_branch.as_deref(),
+                    true,
+                    expected_ty.or(fallback.as_ref()),
+                )
+            }
             ExprKind::Match { scrutinee, arms } => {
-                self.lower_match(scrutinee, arms, true, expected_ty)
+                let fallback = expected_ty.is_none().then(|| self.infer_expr_type(expr));
+                self.lower_match(scrutinee, arms, true, expected_ty.or(fallback.as_ref()))
             }
             ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, true, expected_ty),
             _ => self.lower_expr_fresh(expr, expected_ty),
@@ -4517,7 +5116,8 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let want_owned = self.expr_produces_rc(expr);
-                let v = self.lower_match(scrutinee, arms, want_owned, None)?;
+                let inferred = want_owned.then(|| self.infer_expr_type(expr));
+                let v = self.lower_match(scrutinee, arms, want_owned, inferred.as_ref())?;
                 if want_owned && !self.terminated {
                     temps.push(v);
                 }
@@ -6162,6 +6762,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         self.flush_temps(&ptemps);
                         return Ok(self.builder.ins().iconst(types::I64, 0));
                     }
+                    if fname == "c_fn_ptr" && args.len() == 1 {
+                        if let ExprKind::Ident(target) = &args[0].value.kind {
+                            let ccb_fid = *self.c_callback_ids.get(target).ok_or_else(|| {
+                                format!("`c_fn_ptr({})` target trampoline not generated", target)
+                            })?;
+                            let fref = self.module.declare_func_in_func(ccb_fid, self.builder.func);
+                            return Ok(self.builder.ins().func_addr(types::I64, fref));
+                        }
+                        return Err("`c_fn_ptr` requires a top-level function identifier".into());
+                    }
                     if let Some(ef) = self.extern_fns.get(fname).cloned() {
                         let fid = *self.extern_func_ids.get(fname).ok_or_else(|| {
                             format!(
@@ -6241,6 +6851,30 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         }
                         return Ok(self.call_rt_1(self.rt.list_pop_shrink, xs));
                     }
+                    if fname == "__rc_tag" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(v);
+                        }
+                        let tag = self.call_rt_1(self.rt.rc_get_tag, v);
+                        self.flush_temps(&temps);
+                        return Ok(tag);
+                    }
+                    if fname == "panic" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let msg = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(msg);
+                        }
+                        let file_s = self.source_file_for_span(expr.span).to_string();
+                        let fptr = self.intern_cstr_ptr(&file_s);
+                        let line_v = self.builder.ins().iconst(types::I64, expr.span.line as i64);
+                        let ret = self.call_rt_3(self.rt.rt_panic, msg, fptr, line_v);
+                        self.flush_temps(&temps);
+                        self.emit_check_host_error_abort(ret, false);
+                        return Ok(ret);
+                    }
                     if fname == "yield_val" && args.len() == 1 {
                         let mut temps = Vec::new();
                         let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
@@ -6260,6 +6894,43 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             || self.expr_produces_rc(expr);
                         self.emit_check_host_error_abort(res, ret_is_rc);
                         return Ok(res);
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return self.lower_expr_owned(&args[0].value, None);
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(fut);
+                        }
+                        let ready = self.call_rt_1(self.rt.async_poll_frame, fut);
+                        self.flush_temps(&temps);
+                        let zero = self.builder.ins().iconst(types::I64, 0);
+                        let b = self.builder.ins().icmp(IntCC::NotEqual, ready, zero);
+                        let out = self.builder.ins().uextend(types::I64, b);
+                        self.emit_check_host_error_abort(out, false);
+                        return Ok(out);
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(fut);
+                        }
+                        let res = self.call_rt_1(self.rt.async_take_result, fut);
+                        self.flush_temps(&temps);
+                        return Ok(res);
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(fut);
+                        }
+                        let hint = self.call_rt_1(self.rt.async_wait_hint, fut);
+                        self.flush_temps(&temps);
+                        return Ok(hint);
                     }
                     if let Some(&tag) = self.enum_tags.get(fname) {
                         if !self.func_ids.contains_key(fname) {

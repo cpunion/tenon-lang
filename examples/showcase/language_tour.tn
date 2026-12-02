@@ -38,8 +38,12 @@ pub pure fn average_score(scores List[Percentage]) Percentage
     sum / len(scores)
 }
 
-/// Static NaN-freedom: `FiniteFloat` / `NonNegFloat` reject NaN/Inf & div-by-zero at compile time!
-pub pure fn weighted_blend(a NonNegFloat, b NonNegFloat, weight FiniteFloat where self > 0.0) FiniteFloat {
+/// Static NaN/Inf-freedom: bounded `FiniteFloat` proves `(a + b) / weight` never overflows or divides by zero!
+pub pure fn weighted_blend(
+    a FiniteFloat where 0.0 <= self && self <= 1000000.0,
+    b FiniteFloat where 0.0 <= self && self <= 1000000.0,
+    weight FiniteFloat where 0.001 <= self && self <= 1000000.0
+) FiniteFloat {
     (a + b) / weight
 }
 

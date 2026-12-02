@@ -12,14 +12,9 @@
 pub record AgentSession {
     @field(1) session_id Text
 
-    @axis(Intent) {
-        @field(2) active_branch Int64 where self >= 1
-        @field(3) conv_gen      Int64 where self >= 1
-    }
-
-    @axis(Execution) {
-        @field(4) exec_epoch    Int64 where self >= 0
-    }
+    @axis(Intent) @field(2) active_branch Int64 where self >= 1
+    @axis(Intent) @field(3) conv_gen      Int64 where self >= 1
+    @axis(Execution) @field(4) exec_epoch Int64 where self >= 0
 }
 
 @stream(durability = Volatile, db_writes = 0, slow_consumer = DropAndResync)

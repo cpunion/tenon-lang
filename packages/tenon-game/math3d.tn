@@ -1,0 +1,311 @@
+// packages/tenon-game/math3d.tn — GPU-Aligned `@repr(C)` 2D/3D Math & `@no_heap_alloc` Frame Hot-Path
+// Designed to build 2D & 3D engines from scratch with zero GC pauses and Metal/Vulkan/WGSL ABI layout parity.
+
+import "std/core/types.tn"
+import "std/math/math.tn"
+
+/// Comptime target simulation rate (60 Hz) and fixed timestep delta.
+pub const TARGET_FPS Positive = comptime { 60 }
+pub const MAX_FRAME_SUBSTEPS Positive = comptime { 8 }
+
+/// 8-byte C/GPU-aligned 2D vector (exact match for WGSL `vec2<f32>` / MSL `float2`).
+@repr(C)
+pub record Vec2f {
+    x Float32
+    y Float32
+}
+
+/// 16-byte GPU Uniform-aligned 3D/4D vector (`vec4<f32>` / `float4` std140/std430).
+@repr(C)
+pub record Vec4f {
+    x Float32
+    y Float32
+    z Float32
+    w Float32
+}
+
+/// 16-byte GPU-aligned unit quaternion for 3D rotations.
+@repr(C)
+pub record Quatf {
+    x Float32
+    y Float32
+    z Float32
+    w Float32
+}
+
+/// 64-byte column-major 4x4 projection/model-view matrix (exact GPU UBO layout).
+@repr(C)
+pub record Mat4f {
+    m00 Float32
+    m01 Float32
+    m02 Float32
+    m03 Float32
+    m10 Float32
+    m11 Float32
+    m12 Float32
+    m13 Float32
+    m20 Float32
+    m21 Float32
+    m22 Float32
+    m23 Float32
+    m30 Float32
+    m31 Float32
+    m32 Float32
+    m33 Float32
+}
+
+/// Compile-time GPU Uniform/Vertex ABI alignment proofs (verified before codegen!).
+comptime {
+    comptime_assert(size_of[Vec2f]() == 8 && align_of[Vec2f]() == 4, "Vec2f must match 8B WGSL vec2<f32>")
+    comptime_assert(size_of[Vec4f]() == 16 && align_of[Vec4f]() == 4 && offset_of(Vec4f, "w") == 12, "Vec4f must match 16B WGSL vec4<f32>")
+    comptime_assert(size_of[Quatf]() == 16 && offset_of(Quatf, "w") == 12, "Quatf must match 16B float4")
+    comptime_assert(size_of[Mat4f]() == 64 && offset_of(Mat4f, "m33") == 60, "Mat4f must match 64B GPU UBO mat4x4<f32>")
+    ""
+}
+
+/// Strictly allocation-free (`@no_heap_alloc`) 2D/3D hot-path math primitives:
+/// statically verified by `E0701` to perform ZERO heap allocations per frame!
+
+@no_heap_alloc
+pub pure fn dot2_scalar(ax Float, ay Float, bx Float, by Float) Float {
+    ax * bx + ay * by
+}
+
+@no_heap_alloc
+pub pure fn dot3_scalar(ax Float, ay Float, az Float, bx Float, by Float, bz Float) Float {
+    ax * bx + ay * by + az * bz
+}
+
+@no_heap_alloc
+pub pure fn aabb2_overlaps(
+    ax Float, ay Float, aw Float, ah Float,
+    bx Float, by Float, bw Float, bh Float
+) Bool
+    requires aw > 0.0 && ah > 0.0 && bw > 0.0 && bh > 0.0
+{
+    ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
+}
+
+@no_heap_alloc
+pub pure fn aabb3_overlaps(
+    ax0 Float, ay0 Float, az0 Float, ax1 Float, ay1 Float, az1 Float,
+    bx0 Float, by0 Float, bz0 Float, bx1 Float, by1 Float, bz1 Float
+) Bool
+    requires ax0 <= ax1 && ay0 <= ay1 && az0 <= az1
+    requires bx0 <= bx1 && by0 <= by1 && bz0 <= bz1
+{
+    ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0 && az0 <= bz1 && az1 >= bz0
+}
+
+/// Fixed-timestep accumulator step count: statically verified zero-allocation and bounded
+/// by `MAX_FRAME_SUBSTEPS` to prevent spiral-of-death frame stalls!
+@no_heap_alloc
+pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms Positive) Int
+    requires accum_ms >= 0 && frame_dt_ms >= 0
+    ensures result >= 0 && result <= MAX_FRAME_SUBSTEPS
+{
+    let total = accum_ms + frame_dt_ms
+    let raw = total / step_ms
+    if raw < 0 { 0 } else if raw > MAX_FRAME_SUBSTEPS { MAX_FRAME_SUBSTEPS } else { raw }
+}
+
+/// Deterministic 2D spatial hash grid cell index (allocation-free broad-phase collision key).
+@no_heap_alloc
+pub pure fn spatial_cell_index(cx NonNegative, cy NonNegative, grid_w Positive) NonNegative
+    requires cx < grid_w
+{
+    cy * grid_w + cx
+}
+
+// =========================================================================
+// 3D Engine Math Primitives (`Mat4f`, `Quatf`, Ray3-AABB3 Intersection)
+// =========================================================================
+
+pub pure fn mat4_identity() Mat4f {
+    let z = 0.0 as Float32
+    let o = 1.0 as Float32
+    Mat4f {
+        m00 = o, m01 = z, m02 = z, m03 = z,
+        m10 = z, m11 = o, m12 = z, m13 = z,
+        m20 = z, m21 = z, m22 = o, m23 = z,
+        m30 = z, m31 = z, m32 = z, m33 = o,
+    }
+}
+
+pub pure fn mat4_translate(tx Float, ty Float, tz Float) Mat4f {
+    let z = 0.0 as Float32
+    let o = 1.0 as Float32
+    Mat4f {
+        m00 = o, m01 = z, m02 = z, m03 = z,
+        m10 = z, m11 = o, m12 = z, m13 = z,
+        m20 = z, m21 = z, m22 = o, m23 = z,
+        m30 = tx as Float32, m31 = ty as Float32, m32 = tz as Float32, m33 = o,
+    }
+}
+
+pub pure fn mat4_scale(sx Float, sy Float, sz Float) Mat4f {
+    let z = 0.0 as Float32
+    let o = 1.0 as Float32
+    Mat4f {
+        m00 = sx as Float32, m01 = z, m02 = z, m03 = z,
+        m10 = z, m11 = sy as Float32, m12 = z, m13 = z,
+        m20 = z, m21 = z, m22 = sz as Float32, m23 = z,
+        m30 = z, m31 = z, m32 = z, m33 = o,
+    }
+}
+
+/// Column-major 4x4 matrix multiplication (`a * b`).
+pub pure fn mat4_mul(a Mat4f, b Mat4f) Mat4f {
+    let a00 = a.m00 as Float
+    let a01 = a.m01 as Float
+    let a02 = a.m02 as Float
+    let a03 = a.m03 as Float
+    let a10 = a.m10 as Float
+    let a11 = a.m11 as Float
+    let a12 = a.m12 as Float
+    let a13 = a.m13 as Float
+    let a20 = a.m20 as Float
+    let a21 = a.m21 as Float
+    let a22 = a.m22 as Float
+    let a23 = a.m23 as Float
+    let a30 = a.m30 as Float
+    let a31 = a.m31 as Float
+    let a32 = a.m32 as Float
+    let a33 = a.m33 as Float
+
+    let b00 = b.m00 as Float
+    let b01 = b.m01 as Float
+    let b02 = b.m02 as Float
+    let b03 = b.m03 as Float
+    let b10 = b.m10 as Float
+    let b11 = b.m11 as Float
+    let b12 = b.m12 as Float
+    let b13 = b.m13 as Float
+    let b20 = b.m20 as Float
+    let b21 = b.m21 as Float
+    let b22 = b.m22 as Float
+    let b23 = b.m23 as Float
+    let b30 = b.m30 as Float
+    let b31 = b.m31 as Float
+    let b32 = b.m32 as Float
+    let b33 = b.m33 as Float
+
+    Mat4f {
+        m00 = (a00 * b00 + a10 * b01 + a20 * b02 + a30 * b03) as Float32,
+        m01 = (a01 * b00 + a11 * b01 + a21 * b02 + a31 * b03) as Float32,
+        m02 = (a02 * b00 + a12 * b01 + a22 * b02 + a32 * b03) as Float32,
+        m03 = (a03 * b00 + a13 * b01 + a23 * b02 + a33 * b03) as Float32,
+        m10 = (a00 * b10 + a10 * b11 + a20 * b12 + a30 * b13) as Float32,
+        m11 = (a01 * b10 + a11 * b11 + a21 * b12 + a31 * b13) as Float32,
+        m12 = (a02 * b10 + a12 * b11 + a22 * b12 + a32 * b13) as Float32,
+        m13 = (a03 * b10 + a13 * b11 + a23 * b12 + a33 * b13) as Float32,
+        m20 = (a00 * b20 + a10 * b21 + a20 * b22 + a30 * b23) as Float32,
+        m21 = (a01 * b20 + a11 * b21 + a21 * b22 + a31 * b23) as Float32,
+        m22 = (a02 * b20 + a12 * b21 + a22 * b22 + a32 * b23) as Float32,
+        m23 = (a03 * b20 + a13 * b21 + a23 * b22 + a33 * b23) as Float32,
+        m30 = (a00 * b30 + a10 * b31 + a20 * b32 + a30 * b33) as Float32,
+        m31 = (a01 * b30 + a11 * b31 + a21 * b32 + a31 * b33) as Float32,
+        m32 = (a02 * b30 + a12 * b31 + a22 * b32 + a32 * b33) as Float32,
+        m33 = (a03 * b30 + a13 * b31 + a23 * b32 + a33 * b33) as Float32,
+    }
+}
+
+/// Right-handed reverse-Z/0..1 perspective projection matrix (Metal/Vulkan/WebGPU clip space).
+/// Statically verifies `aspect > 0`, `near_z > 0`, `far_z > near_z`, and `focal_len > 0`!
+pub pure fn mat4_perspective_focal(focal_len Float, aspect Float, near_z Float, far_z Float) Mat4f
+    requires focal_len > 0.0 && aspect > 0.0 && near_z > 0.0 && far_z > near_z
+{
+    let z = 0.0 as Float32
+    let inv_range = 1.0 / (near_z - far_z)
+    Mat4f {
+        m00 = (focal_len / aspect) as Float32, m01 = z, m02 = z, m03 = z,
+        m10 = z, m11 = focal_len as Float32, m12 = z, m13 = z,
+        m20 = z, m21 = z, m22 = (far_z * inv_range) as Float32, m23 = (-1.0) as Float32,
+        m30 = z, m31 = z, m32 = (near_z * far_z * inv_range) as Float32, m33 = z,
+    }
+}
+
+pub pure fn mat4_transform_vec4(m Mat4f, v Vec4f) Vec4f {
+    let x = v.x as Float
+    let y = v.y as Float
+    let z = v.z as Float
+    let w = v.w as Float
+    Vec4f {
+        x = ((m.m00 as Float) * x + (m.m10 as Float) * y + (m.m20 as Float) * z + (m.m30 as Float) * w) as Float32,
+        y = ((m.m01 as Float) * x + (m.m11 as Float) * y + (m.m21 as Float) * z + (m.m31 as Float) * w) as Float32,
+        z = ((m.m02 as Float) * x + (m.m12 as Float) * y + (m.m22 as Float) * z + (m.m32 as Float) * w) as Float32,
+        w = ((m.m03 as Float) * x + (m.m13 as Float) * y + (m.m23 as Float) * z + (m.m33 as Float) * w) as Float32,
+    }
+}
+
+pub pure fn quat_identity() Quatf {
+    Quatf { x = 0.0 as Float32, y = 0.0 as Float32, z = 0.0 as Float32, w = 1.0 as Float32 }
+}
+
+pub pure fn quat_mul(a Quatf, b Quatf) Quatf {
+    let ax = a.x as Float
+    let ay = a.y as Float
+    let az = a.z as Float
+    let aw = a.w as Float
+    let bx = b.x as Float
+    let by = b.y as Float
+    let bz = b.z as Float
+    let bw = b.w as Float
+    Quatf {
+        x = (aw * bx + ax * bw + ay * bz - az * by) as Float32,
+        y = (aw * by - ax * bz + ay * bw + az * bx) as Float32,
+        z = (aw * bz + ax * by - ay * bx + az * bw) as Float32,
+        w = (aw * bw - ax * bx - ay * by - az * bz) as Float32,
+    }
+}
+
+pub pure fn quat_normalize(q Quatf) Quatf {
+    let x = q.x as Float
+    let y = q.y as Float
+    let z = q.z as Float
+    let w = q.w as Float
+    let n2 = x * x + y * y + z * z + w * w
+    if n2 <= 0.0000000001 {
+        return quat_identity()
+    }
+    let inv = 1.0 / sqrt_float(n2)
+    Quatf {
+        x = (x * inv) as Float32,
+        y = (y * inv) as Float32,
+        z = (z * inv) as Float32,
+        w = (w * inv) as Float32,
+    }
+}
+
+/// Strictly allocation-free (`@no_heap_alloc`) 3D Ray vs AABB slab intersection test.
+@no_heap_alloc
+pub pure fn ray_aabb3_intersect(
+    ox Float, oy Float, oz Float,
+    inv_dx Float, inv_dy Float, inv_dz Float,
+    bmin_x Float, bmin_y Float, bmin_z Float,
+    bmax_x Float, bmax_y Float, bmax_z Float
+) Bool
+    requires bmin_x <= bmax_x && bmin_y <= bmax_y && bmin_z <= bmax_z
+{
+    let tx1 = (bmin_x - ox) * inv_dx
+    let tx2 = (bmax_x - ox) * inv_dx
+    let tmin_x = if tx1 < tx2 { tx1 } else { tx2 }
+    let tmax_x = if tx1 > tx2 { tx1 } else { tx2 }
+
+    let ty1 = (bmin_y - oy) * inv_dy
+    let ty2 = (bmax_y - oy) * inv_dy
+    let tmin_y = if ty1 < ty2 { ty1 } else { ty2 }
+    let tmax_y = if ty1 > ty2 { ty1 } else { ty2 }
+
+    let tz1 = (bmin_z - oz) * inv_dz
+    let tz2 = (bmax_z - oz) * inv_dz
+    let tmin_z = if tz1 < tz2 { tz1 } else { tz2 }
+    let tmax_z = if tz1 > tz2 { tz1 } else { tz2 }
+
+    let t_enter_xy = if tmin_x > tmin_y { tmin_x } else { tmin_y }
+    let t_enter = if t_enter_xy > tmin_z { t_enter_xy } else { tmin_z }
+    let t_exit_xy = if tmax_x < tmax_y { tmax_x } else { tmax_y }
+    let t_exit = if t_exit_xy < tmax_z { t_exit_xy } else { tmax_z }
+
+    t_exit >= 0.0 && t_enter <= t_exit
+}

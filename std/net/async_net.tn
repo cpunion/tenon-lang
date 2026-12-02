@@ -1,7 +1,69 @@
-// std/net/async_net.tn — Stackless `async/await` Fused with OS `kqueue`/`epoll` Reactor
-// Suspends stackless coroutines at OS readiness boundaries with zero heap leaks (`live_objects == 0`).
+// std/net/async_net.tn — Multi-Task OS Reactor-Driven Async Runtime (`kqueue`/`epoll`/`WSAPoll`)
+// Combines CFG stackless coroutines (`async`/`await`) with a non-blocking single-Reactor event loop,
+// timer multiplexing, `CancelToken`, `join2`, `select2`, `with_timeout`, and `run_all` (`live_objects == 0`).
 
+import "std/core/ops.tn"
 import "std/net/reactor.tn"
+
+// =========================================================================
+// 1. Structured Wait Hints (Packed into `yield_val(hint)` for AsyncExecutor)
+// =========================================================================
+
+pub const WAIT_KIND_YIELD Int = 0
+pub const WAIT_KIND_READ  Int = 1
+pub const WAIT_KIND_WRITE Int = 2
+pub const WAIT_KIND_TIMER Int = 3
+
+const WAIT_TAG_SHIFT Int = 56
+const WAIT_VAL_MASK  Int = 72057594037927935 // (1 << 56) - 1
+
+pub pure fn wait_yield() Int { 0 }
+
+pub pure fn wait_read(fd Int) Int {
+    if fd < 0 { 0 } else { (WAIT_KIND_READ << WAIT_TAG_SHIFT) | (fd & WAIT_VAL_MASK) }
+}
+
+pub pure fn wait_write(fd Int) Int {
+    if fd < 0 { 0 } else { (WAIT_KIND_WRITE << WAIT_TAG_SHIFT) | (fd & WAIT_VAL_MASK) }
+}
+
+pub pure fn wait_timer(deadline_ms Int) Int {
+    if deadline_ms <= 0 { 0 } else { (WAIT_KIND_TIMER << WAIT_TAG_SHIFT) | (deadline_ms & WAIT_VAL_MASK) }
+}
+
+pub pure fn wait_hint_kind(hint Int) Int {
+    (hint >> WAIT_TAG_SHIFT) & 7
+}
+
+pub pure fn wait_hint_payload(hint Int) Int {
+    hint & WAIT_VAL_MASK
+}
+
+// =========================================================================
+// 2. Cooperative Cancellation Token (Thread-Safe, Zero-Leak RC)
+// =========================================================================
+
+pub record CancelToken {
+    flag AtomicInt
+}
+
+impl CancelToken {
+    pub fn new() CancelToken {
+        CancelToken { flag = atomic_new(0) }
+    }
+
+    pub fn cancel(self) {
+        let _ = atomic_store(self.flag, 1, 3)
+    }
+
+    pub fn is_cancelled(self) Bool {
+        atomic_load(self.flag, 2) != 0
+    }
+}
+
+// =========================================================================
+// 3. Non-Blocking Coroutine I/O & Timer Primitives
+// =========================================================================
 
 fn poll_fd_ready(rfd Int, fd Int, events Int, timeout_ms Int) Int {
     let _ = reactor_add(rfd, fd, events, fd)
@@ -10,13 +72,62 @@ fn poll_fd_ready(rfd Int, fd Int, events Int, timeout_ms Int) Int {
     len(evs)
 }
 
-pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
+/// Non-blocking Reactor-multiplexed timer sleep (ZERO `thread_sleep_ms` blocking in `AsyncExecutor`!).
+pub async fn async_sleep_ms(ms Int) Int {
+    let deadline = time_now_ms() + ms
+    while time_now_ms() < deadline {
+        let _ = await yield_val(wait_timer(deadline))
+    }
+    ms
+}
+
+/// Pure Reactor-driven non-blocking TCP accept (suspends on `wait_read(listen_fd)`).
+pub async fn async_accept_nb(listen_fd Int, timeout_ms Int) Int {
     let _ = net_set_nonblocking(listen_fd, true)
-    let ready = await yield_val(listen_fd)
-    let _ = ready
     let deadline = time_now_ms() + timeout_ms
     var client_fd = net_tcp_accept(listen_fd)
     while client_fd < 0 && time_now_ms() < deadline {
+        let _ = await yield_val(wait_read(listen_fd))
+        client_fd = net_tcp_accept(listen_fd)
+    }
+    if client_fd >= 0 {
+        let _ = net_set_nonblocking(client_fd, true)
+        let _ = net_set_nodelay(client_fd, true)
+    }
+    client_fd
+}
+
+/// Pure Reactor-driven non-blocking TCP read (suspends on `wait_read(fd)` until bytes arrive or timeout).
+pub async fn async_tcp_read(fd Int, max_bytes Int, timeout_ms Int) Bytes {
+    let _ = net_set_nonblocking(fd, true)
+    let deadline = time_now_ms() + timeout_ms
+    var buf = net_read(fd, max_bytes)
+    while bytes_len(buf) == 0 && time_now_ms() < deadline {
+        let _ = await yield_val(wait_read(fd))
+        buf = net_read(fd, max_bytes)
+    }
+    buf
+}
+
+/// Pure Reactor-driven non-blocking TCP write (suspends on `wait_write(fd)` if socket buffer is full).
+pub async fn async_tcp_write(fd Int, data Bytes, timeout_ms Int) Int {
+    let _ = net_set_nonblocking(fd, true)
+    let deadline = time_now_ms() + timeout_ms
+    var n = net_write(fd, data)
+    while n < 0 && time_now_ms() < deadline {
+        let _ = await yield_val(wait_write(fd))
+        n = net_write(fd, data)
+    }
+    n
+}
+
+/// Backwards-compatible Reactor-coupled TCP accept.
+pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
+    let _ = net_set_nonblocking(listen_fd, true)
+    let deadline = time_now_ms() + timeout_ms
+    var client_fd = net_tcp_accept(listen_fd)
+    while client_fd < 0 && time_now_ms() < deadline {
+        let _ = await yield_val(wait_read(listen_fd))
         let _ = poll_fd_ready(rfd, listen_fd, EVENT_READ, 20)
         client_fd = net_tcp_accept(listen_fd)
     }
@@ -28,28 +139,21 @@ pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
 }
 
 pub async fn async_wait_readable(rfd Int, fd Int, timeout_ms Int) Int {
-    let y = await yield_val(fd)
+    let y = await yield_val(wait_read(fd))
     let _ = y
     poll_fd_ready(rfd, fd, EVENT_READ, timeout_ms)
 }
 
 pub async fn async_wait_writable(rfd Int, fd Int, timeout_ms Int) Int {
-    let y = await yield_val(fd)
+    let y = await yield_val(wait_write(fd))
     let _ = y
     poll_fd_ready(rfd, fd, EVENT_WRITE, timeout_ms)
 }
 
-pub async fn async_sleep_ms(ms Int) Int {
-    let y = await yield_val(ms)
-    let _ = y
-    let _ = thread_sleep_ms(ms)
-    ms
-}
-
-/// Multiplexes readiness across two descriptors in a single OS `kqueue`/`epoll` wait.
+/// Multiplexes readiness across two descriptors in a single OS `kqueue`/`epoll`/`WSAPoll` wait.
 /// Returns the ready `fd`, or `-1` on timeout.
 pub async fn async_select_readable2(rfd Int, fd1 Int, fd2 Int, timeout_ms Int) Int {
-    let y = await yield_val(fd1)
+    let y = await yield_val(wait_read(fd1))
     let _ = y
     let _ = reactor_add(rfd, fd1, EVENT_READ, fd1)
     let _ = reactor_add(rfd, fd2, EVENT_READ, fd2)
@@ -60,5 +164,160 @@ pub async fn async_select_readable2(rfd Int, fd1 Int, fd2 Int, timeout_ms Int) I
         event_token(evs[0])
     } else {
         -1
+    }
+}
+
+// =========================================================================
+// 4. Multi-Task OS Reactor Async Executor (`run_all`, `join2`, `select2`, `with_timeout`)
+// =========================================================================
+
+pub record AsyncExecutor {
+    reactor Reactor
+}
+
+fn park_on_hints(reactor Reactor, hints List[Int]) {
+    var reg_fds List[Int] = []
+    var min_wait = 50
+    var has_yield = false
+    var has_timer = false
+    let now = time_now_ms()
+
+    var i = 0
+    while i < len(hints) {
+        let h = hints[i]
+        let kind = wait_hint_kind(h)
+        let payload = wait_hint_payload(h)
+        if kind == WAIT_KIND_YIELD {
+            has_yield = true
+        } else if kind == WAIT_KIND_READ {
+            let _ = reactor.register(payload, EVENT_READ, payload)
+            reg_fds = push(reg_fds, payload)
+        } else if kind == WAIT_KIND_WRITE {
+            let _ = reactor.register(payload, EVENT_WRITE, payload)
+            reg_fds = push(reg_fds, payload)
+        } else if kind == WAIT_KIND_TIMER {
+            has_timer = true
+            let rem = payload - now
+            if rem <= 0 {
+                has_yield = true
+            } else if rem < min_wait {
+                min_wait = rem
+            }
+        }
+        i += 1
+    }
+
+    if !has_yield {
+        if len(reg_fds) > 0 {
+            let _ = reactor.wait(min_wait, 64)
+        } else if has_timer && min_wait > 0 {
+            let _ = reactor.wait(min_wait, 1)
+        }
+    }
+
+    var j = 0
+    while j < len(reg_fds) {
+        let _ = reactor.unregister(reg_fds[j])
+        j += 1
+    }
+}
+
+impl AsyncExecutor {
+    pub fn new() Result[AsyncExecutor, Text] {
+        match reactor_open() {
+            Ok(r) => Ok(AsyncExecutor { reactor = r })
+            Err(e) => Err(e)
+        }
+    }
+
+    /// Runs `N` concurrent `Future[Int]` tasks to completion on a single OS Reactor,
+    /// multiplexing socket readiness and non-blocking timers in one unified event loop.
+    pub fn run_all(self, tasks List[Future[Int]]) List[Int] {
+        let n = len(tasks)
+        var done = list_filled(n, 0)
+        var results = list_filled(n, 0)
+        var remaining = n
+        while remaining > 0 {
+            var hints List[Int] = []
+            var i = 0
+            while i < n {
+                if done[i] == 0 {
+                    let f = tasks[i]
+                    if future_poll(f) {
+                        results[i] = future_result(f)
+                        done[i] = 1
+                        remaining -= 1
+                    } else {
+                        hints = push(hints, future_wait_hint(f))
+                    }
+                }
+                i += 1
+            }
+            if remaining > 0 && len(hints) > 0 {
+                park_on_hints(self.reactor, hints)
+            }
+        }
+        results
+    }
+
+    /// Runs two heterogeneous futures concurrently on the shared Reactor until both finish.
+    pub fn join2[A, B](self, fa Future[A], fb Future[B]) (A, B) {
+        var done_a = false
+        var done_b = false
+        var res_a Option[A] = None
+        var res_b Option[B] = None
+        while !done_a || !done_b {
+            var hints List[Int] = []
+            if !done_a {
+                if future_poll(fa) {
+                    res_a = Some(future_result(fa))
+                    done_a = true
+                } else {
+                    hints = push(hints, future_wait_hint(fa))
+                }
+            }
+            if !done_b {
+                if future_poll(fb) {
+                    res_b = Some(future_result(fb))
+                    done_b = true
+                } else {
+                    hints = push(hints, future_wait_hint(fb))
+                }
+            }
+            if (!done_a || !done_b) && len(hints) > 0 {
+                park_on_hints(self.reactor, hints)
+            }
+        }
+        let va = match res_a { Some(x) => x None => { panic("join2: missing A") } }
+        let vb = match res_b { Some(y) => y None => { panic("join2: missing B") } }
+        (va, vb)
+    }
+
+    /// Races two heterogeneous futures concurrently on the shared Reactor.
+    /// Returns `Ok(a)` if `fa` wins or `Err(b)` if `fb` wins; deterministically drops the loser (`live_objects == 0`).
+    pub fn select2[A, B](self, fa Future[A], fb Future[B]) Result[A, B] {
+        while true {
+            var hints List[Int] = []
+            if future_poll(fa) {
+                return Ok(future_result(fa))
+            }
+            hints = push(hints, future_wait_hint(fa))
+            if future_poll(fb) {
+                return Err(future_result(fb))
+            }
+            hints = push(hints, future_wait_hint(fb))
+            park_on_hints(self.reactor, hints)
+        }
+        panic("select2 unreachable")
+    }
+
+    /// Races a future against a non-blocking Reactor deadline timer.
+    /// Returns `Some(val)` if `fut` completes in time, or `None` (cleanly dropping `fut`) on timeout.
+    pub fn with_timeout[T](self, fut Future[T], timeout_ms Int) Option[T] {
+        let timer = async_task(async_sleep_ms(timeout_ms))
+        match self.select2(fut, timer) {
+            Ok(v) => Some(v)
+            Err(_) => None
+        }
     }
 }

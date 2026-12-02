@@ -70,7 +70,7 @@ impl Tool for ShellTool {
 
 ### 迁移用普通纯函数，显式登记版本与承诺
 
-**2026-11-30 确认的设计方向。** 作者用普通 `pure fn` 实现转换，并显式登记实体、起止版本、对应函数及此次发布承诺的性质。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容。两个入口应依据同一套规则检查实际迁移逻辑。登记的具体写法和各类发布默认要求的承诺仍待定稿。
+**2026-12-02 已定稿实现（详见 [ADR-0006](0006-syntax-convergence.md)）。** 作者用普通 `pure fn` 实现转换，并在升级函数上使用 `@migration(entity = "Order", from = "v1", to = "v2", down = downgrade, reup = reupgrade, retain = ["note"], allow_loss = [...])` 显式登记实体、起止版本、降级/再升级函数与字段保留策略，零新增关键字。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容；两个入口在 `tenon evolve check` 中共用同一套前端静态审计与 Z3 双向透镜验证规则。
 
 例如，旧版订单允许金额为 0，新版要求金额大于 0。下面是可运行的普通函数片段，`OrderV1` 和 `OrderV2` 各有一个满足相应约束的 `amount` 字段。两个旧订单的金额 0 和 1 升级后都是 1，归档枚举保留回滚所需的区别。
 
@@ -93,9 +93,19 @@ pure fn downgrade(cur OrderV2, mark Archive) OrderV1 {
 }
 ```
 
-若登记“全部旧值可升级”，验证器需要验证每个合法旧值均能完成转换并满足新版约束。若还登记“原样回滚”，则对每个旧值 `x`，取函数实际返回的 `(y, archive) = upgrade(x)`，验证 `downgrade(y, archive) == x`。新版有额外字段时，还需规定降级期间怎样保存该字段，以及旧版继续写入后再次升级能读回什么。[现有版本对示例](../../examples/evolution/order_v2.tn)
+若登记“全部旧值可升级”，验证器需要验证每个合法旧值均能完成转换并满足新版约束。若还登记“原样回滚”，则对每个旧值 `x`，取函数实际返回的 `(y, archive) = upgrade(x)`，验证 `downgrade(y, archive) == x`。
 
-**基线与验收。** 在 `aa34847`，普通函数示例在 JIT 和 LLVM AOT 上均可区分旧金额 0 和 1，升级后金额改为 5 再降级也保留 5。独立测试现有 `evolution` 订单示例时，省略恢复旧金额 0 的归档，`tenon evolve check` 仍报告 `roundtrip_proved=true` 和 `safe_to_release=true`。当前提取器把升级条件当作归档存在的条件。新旧入口的验收都应包含这个反例，并核对实际归档内容与所有承诺恢复的字段。当前对新增 `note` 的检查核对 `retain` 或 `allow_loss` 声明，物理保留还需存储适配器的读写与恢复用例。[基线验证器](https://github.com/cpunion/tenon-lang/blob/aa34847a7e6623e64960ee1ec58c547cf6a8fb2c/crates/tenon-verify/src/evolve.rs#L347-L516)
+**在线回滚对新数据的默认承诺（已确认：方案 A · 字段级正交保留 + 再升级合并）。** 针对真实读写场景「v2 写入 `note = Some("vip")` → 回滚到 v1 → v1 将 `amount` 改为 `5` → 再次升级到 v2」：
+- **默认承诺**：再升级后 v2 **同时保留原 `note = Some("vip")` 与 v1 新改的 `amount = 5`**（归档仅在 `amount` 仍为升级填充值 `1` 时恢复旧 `0`，v1 改写为 `5` 后以新值为准）。
+- **对归档格式与存储适配器的约束**：v2 新增的保留字段（`retained_v2_fields`）与 v1 窄化残差归档（`downgrade_archive`）在物理上正交存储（独立列/旁表），v1 写操作仅更新 v1 拥有字段、不擦除已保留的 v2 列。
+- **跨字段耦合与验证器义务**：若新增字段与旧字段存在耦合不变量，须在 `reup(current_v1, retained_v2..., prev_arch)` 中显式修复或声明 `allow_loss(field)`。验证器静态证明 `reup` 产出合法 `V2`、保留所有未声明丢失的 `retain` 字段、保留已满足 `V2` 的 v1 写入，且再次回滚仍满足 `down(reup(current)) == current`。[现有版本对示例](../../examples/evolution/order_v2.tn)
+
+**验证器修复与验收。** 迁移验证器已重写为读取实际 AST 返回值的符号求值与 Z3 证明引擎（[evolve.rs](../../crates/tenon-verify/src/evolve.rs)），统一覆盖 `evolution` 块与普通 `pure fn` 入口（`verify_pure_migration_fns`）：
+- 按真实返回的归档载荷与 `down()` 的实际 `match` 模式/守卫/形参名求值，不再硬编码 `amount` 或把升级条件冒充归档存在性；
+- 省略恢复旧金额 `0` 的归档时，返回 `roundtrip_proved=false`、`safe_to_release=false` 并输出 Z3 反例 `amount = 0`；
+- 全字段检查 `Totality`（Law 1）、`Round-Trip`（Law 2）、新增字段 `retain`/`allow_loss` 覆盖（Law 3a）与 `reup` 合并保留（Law 3b），对不可编码谓词/表达式严格 fail-closed，且不允许 `WideningBackwardSafe` 绕过失败的显式透镜。允许字段丢失时，降级结果仍须满足完整 V1 约束。整数转换按目标位宽和符号求值；可建模的纯函数按调用路径检查前置条件和函数体。
+
+SQLite 订单回归使用导出的扩表 DDL 及示例中的 `up`、`down`、`reup` 函数体。每个版本重新打开同一个磁盘数据库，最后读回金额 5、备注 `vip`，并确认旧的零金额归档已清除。该记录覆盖单行、顺序写入的 SQLite 适配场景。[存储回归](../../crates/tenon-cli/tests/evolution_storage.rs)
 
 ---
 

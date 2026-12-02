@@ -85,11 +85,15 @@
       "patterns": [
         {
           "name": "keyword.control.tenon",
-          "match": "\\b(if|else|match|while|for|in|return|break|continue|defer|await|assert|implements)\\b"
+          "match": "\\b(if|else|match|while|for|in|return|break|continue|defer|await|assert|mutate)\\b"
         },
         {
           "name": "keyword.declaration.tenon",
-          "match": "\\b(fn|pure|comptime|macro|attr|record|enum|interface|impl|type|const|union|bitfield|import|as|extern|evolution|protocol|stream|view|subscriber|test|let|var|lemma|ghost)\\b"
+          "match": "\\b(fn|pure|comptime|record|enum|interface|impl|type|const|union|bitfield|import|as|extern|test|let|var)\\b"
+        },
+        {
+          "name": "keyword.other.contextual.tenon",
+          "match": "\\b(macro|attr|evolution|protocol|stream|view|subscriber|lemma|ghost|quote)\\b"
         },
         {
           "name": "storage.modifier.tenon",
@@ -109,7 +113,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.tenon",
-          "match": "\\b(Int|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Byte|ISize|USize|CInt|CUInt|CChar|CSize|CVoid|Float|Float32|Float64|Bool|Text|Bytes|BytesSlice|Unit|Any)\\b"
+          "match": "\\b(Int|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Byte|ISize|USize|CInt|CUInt|CChar|CSize|CVoid|Float|Float16|BFloat16|Float32|Float64|Bool|Text|Bytes|BytesSlice|Unit|Any)\\b"
         },
         {
           "name": "support.type.simd.tenon",
@@ -117,7 +121,7 @@
         },
         {
           "name": "support.type.container.tenon",
-          "match": "\\b(List|Map|Option|Result|Store|Handle|Channel|Mutex|AtomicInt|Ptr|MutPtr|Thread)\\b"
+          "match": "\\b(List|Map|Option|Result|Store|Handle|Channel|Mutex|AtomicInt|Ptr|MutPtr|Thread|Future|Weak|Cell|Slice)\\b"
         },
         {
           "name": "entity.name.type.tenon",
@@ -145,7 +149,7 @@
       "patterns": [
         {
           "name": "keyword.operator.tenon",
-          "match": "(==|!=|<=|>=|&&|\\|\\||<<|>>|=>|->|\\?|[=+\\-*/%&|^!<>:])"
+          "match": "(\\+\\+|==|!=|<=|>=|&&|\\|\\||<<|>>|=>|->|\\?|[=+\\-*/%&|^!<>:])"
         }
       ]
     }

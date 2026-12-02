@@ -305,27 +305,98 @@ fn maybe_record_proved_cert(hash: &str, script: &str) {
     });
 }
 
+const VC_CACHE_FILENAME: &str = "vc_cache_v8.tsv";
+const MAX_VC_DISK_ENTRIES: usize = 8192;
+
 fn disk_cache_path() -> Option<PathBuf> {
     if std::env::var_os("TENON_NO_DISK_CACHE").is_some() {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v7.json"))
+    Some(cwd.join(".tenon-cache").join(VC_CACHE_FILENAME))
+}
+
+fn encode_vc_tsv(map: &BTreeMap<String, SmtOutcome>) -> String {
+    let mut out = String::with_capacity(map.len() * 72);
+    // Keep at most MAX_VC_DISK_ENTRIES deterministic entries to bound disk footprint.
+    let skip = map.len().saturating_sub(MAX_VC_DISK_ENTRIES);
+    for (k, v) in map.iter().skip(skip) {
+        match v {
+            SmtOutcome::Proved => {
+                out.push_str(k);
+                out.push_str("\tP\n");
+            }
+            SmtOutcome::Unknown(reason) => {
+                out.push_str(k);
+                out.push_str("\tK\t");
+                out.push_str(&reason.replace(['\t', '\n', '\r'], " "));
+                out.push('\n');
+            }
+            SmtOutcome::Counterexample(model) => {
+                out.push_str(k);
+                out.push_str("\tC\t");
+                if let Ok(js) = serde_json::to_string(model) {
+                    out.push_str(&js);
+                } else {
+                    out.push_str("{}");
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn decode_vc_tsv(text: &str) -> BTreeMap<String, SmtOutcome> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(hash) = parts.next() else { continue };
+        let Some(tag) = parts.next() else { continue };
+        if hash.is_empty() {
+            continue;
+        }
+        let outcome = match tag {
+            "P" => SmtOutcome::Proved,
+            "K" => SmtOutcome::Unknown(parts.next().unwrap_or_default().to_string()),
+            "C" => {
+                let model = parts
+                    .next()
+                    .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(s).ok())
+                    .unwrap_or_default();
+                SmtOutcome::Counterexample(model)
+            }
+            _ => continue,
+        };
+        map.insert(hash.to_string(), outcome);
+    }
+    map
+}
+
+fn prune_stale_vc_cache_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("vc_cache_v") && s != VC_CACHE_FILENAME && !s.ends_with(".tmp") {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
     VC_CACHE.get_or_init(|| {
         let mut map = BTreeMap::new();
         if let Some(p) = disk_cache_path() {
-            if let Ok(bytes) = std::fs::read(&p) {
-                if let Ok(loaded) = serde_json::from_slice::<BTreeMap<String, SmtOutcome>>(&bytes) {
-                    map = loaded;
-                }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                map = decode_vc_tsv(&text);
             }
         }
         Mutex::new(map)
     })
 }
+
+static VC_CACHE_DIRTY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
     let Some(path) = disk_cache_path() else {
@@ -337,12 +408,40 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v7.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let payload = encode_vc_tsv(map);
+    let tmp = parent.join(format!("vc_cache_v8.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+        prune_stale_vc_cache_files(parent);
     }
+}
+
+/// Inserts a newly solved VC into the in-memory cache and marks the disk cache dirty,
+/// batching disk persistence every 64 misses instead of O(N^2) per-query rewrites.
+fn insert_vc_cache(hash: String, outcome: SmtOutcome) {
+    let snapshot = {
+        let mut guard = cache().lock().unwrap();
+        guard.insert(hash, outcome);
+        let dirty = VC_CACHE_DIRTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if dirty >= 64 {
+            VC_CACHE_DIRTY.store(0, std::sync::atomic::Ordering::Relaxed);
+            Some(guard.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(map) = snapshot {
+        persist_disk_cache(&map);
+    }
+}
+
+/// Flushes any buffered VC cache entries to `.tenon-cache/vc_cache_v7.json` atomically.
+pub fn flush_vc_disk_cache() {
+    if VC_CACHE_DIRTY.swap(0, std::sync::atomic::Ordering::AcqRel) == 0 {
+        return;
+    }
+    let snapshot = cache().lock().unwrap().clone();
+    persist_disk_cache(&snapshot);
 }
 
 pub fn vc_cache_len() -> usize {
@@ -1046,8 +1145,12 @@ impl SmtQuery {
             all_vars.entry(sv.clone()).or_insert(SmtSort::IntSet);
         }
 
+        let mut emitted_consts: BTreeSet<String> = BTreeSet::new();
         for (name, sort) in &all_vars {
-            out.push_str(&format!("(declare-const {} {})\n", smt_ident(name), sort.as_str()));
+            let sym = smt_ident(name);
+            if emitted_consts.insert(sym.clone()) {
+                out.push_str(&format!("(declare-const {} {})\n", sym, sort.as_str()));
+            }
         }
         for lv in &auto_len_vars {
             out.push_str(&format!("(assert (>= {} 0))\n", smt_ident(lv)));
@@ -1091,9 +1194,7 @@ impl SmtQuery {
         }
         // Only cache definite answers (Proved / Counterexample); never cache transient errors!
         if matches!(outcome, SmtOutcome::Proved | SmtOutcome::Counterexample(_)) {
-            let mut guard = cache().lock().unwrap();
-            guard.insert(hash, outcome.clone());
-            persist_disk_cache(&guard);
+            insert_vc_cache(hash, outcome.clone());
         }
         outcome
     }
@@ -4056,9 +4157,7 @@ pub fn solve_raw_smtlib(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOu
         maybe_record_proved_cert(&hash, script);
     }
     if matches!(outcome, SmtOutcome::Proved | SmtOutcome::Counterexample(_)) {
-        let mut guard = cache().lock().unwrap();
-        guard.insert(hash, outcome.clone());
-        persist_disk_cache(&guard);
+        insert_vc_cache(hash, outcome.clone());
     }
     outcome
 }

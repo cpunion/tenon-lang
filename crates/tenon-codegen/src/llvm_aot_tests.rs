@@ -3617,3 +3617,4986 @@ pub fn main() Int {
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "main() => 34");
     let _ = fs::remove_file(bin);
 }
+
+#[test]
+fn evolve_round7_jit_aot_verifier_parity_for_int64_arith_and_record_alias_eq() {
+    let cases = [
+        (
+            "lhs_int_lit_plus_int64",
+            r#"
+impl Eq for Int {
+    pure fn eq(self, other Int) Bool { false }
+}
+
+impl Eq for Int64 {
+    pure fn eq(self, other Int64) Bool { true }
+}
+
+pub pure fn compute() Int {
+    let a Int64 = 3
+    let b = 1 + a
+    if b.eq(b) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "record_alias_eq_dispatch",
+            r#"
+pub record R {
+    x Int
+}
+
+pub type RR = R
+
+impl Eq for R {
+    pure fn eq(self, other R) Bool { false }
+}
+
+impl Eq for RR {
+    pure fn eq(self, other RR) Bool { true }
+}
+
+pub pure fn compute() Int {
+    let a RR = R { x = 3 }
+    if a.eq(a) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "record_base_eq_control",
+            r#"
+pub record R {
+    x Int
+}
+
+pub type RR = R
+
+impl Eq for R {
+    pure fn eq(self, other R) Bool { false }
+}
+
+impl Eq for RR {
+    pure fn eq(self, other RR) Bool { true }
+}
+
+pub pure fn compute() Int {
+    let a R = R { x = 3 }
+    if a.eq(a) { 7 } else { 0 }
+}
+"#,
+            0i64,
+            7i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT execution
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            let jit_val = jit
+                .call_0("main")
+                .unwrap_or_else(|e| panic!("JIT run failed for {label}: {e}"));
+            assert_eq!(
+                jit_val, expected,
+                "JIT result mismatch for {label}: got {jit_val}, want {expected}"
+            );
+        }
+
+        // 2. LLVM AOT -O2 execution
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r7_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT compile/run failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(
+            run.status.success(),
+            "LLVM AOT exited non-zero for {label}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier MUST prove `flag == expected` AND reject `flag == wrong`!
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+
+@evolve("parity.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{
+        Box@v2 {{ v = o.v, flag = compute() }}
+    }}
+    down(n Box@v2) Box@v1
+        allow_loss(n.flag)
+    {{
+        Box@v1 {{ v = n.v }}
+    }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+
+        let rep_ok = tenon_verify::check_evolution(&v1, &make_v2(expected));
+        assert!(
+            rep_ok.safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}: {:?}",
+            rep_ok
+        );
+        let rep_bad = tenon_verify::check_evolution(&v1, &make_v2(wrong));
+        assert!(
+            !rep_bad.safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}: {:?}",
+            rep_bad
+        );
+    }
+}
+
+#[test]
+fn evolve_round8_jit_aot_verifier_parity_for_if_match_alias_and_mixed_int() {
+    let cases = [
+        (
+            "if_false_rr_then_r_else",
+            r#"
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let a RR = R { x = 3 }
+    let b R = R { x = 4 }
+    let c = if false { a } else { b }
+    if c.eq(c) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "match_false_rr_first_r_second",
+            r#"
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let a RR = R { x = 3 }
+    let b R = R { x = 4 }
+    let c = match false {
+        true => a
+        false => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "explicit_cast_i64_plus_i8_cast",
+            r#"
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    (a + (b as Int64)) as Int
+}
+"#,
+            7i64,
+            0i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity8.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
+        }
+
+        // 2. LLVM AOT -O2
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r8_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity8.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}"
+        );
+    }
+
+    // Also confirm `Int64 + Int8` fails BOTH normal compiler (`E0205`) AND evolution verifier!
+    let mixed_prog = parse(
+        r#"
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    (a + b) as Int
+}
+pub fn main() Int { compute() }
+"#,
+    )
+    .unwrap();
+    let vrep = tenon_verify::check_program(&mixed_prog);
+    assert!(
+        !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+        "normal compiler must reject Int64 + Int8 with E0205: {:?}",
+        vrep.diagnostics
+    );
+    let mixed_v2 = parse(
+        r#"
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    (a + b) as Int
+}
+@evolve("parity8.Box")
+pub record Box {
+    @field(1) v Int
+    @field(2) flag Int where self == 7
+}
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        !tenon_verify::check_evolution(&v1, &mixed_v2).safe_to_release,
+        "evolution verifier must also reject Int64 + Int8 matching E0205"
+    );
+}
+
+#[test]
+fn evolve_round9_jit_aot_verifier_parity_for_match_binding_compound_lit_eq_param_and_u8_const() {
+    let cases = [
+        (
+            "match_first_arm_pattern_binding_rr",
+            r#"
+pub record R { x Int }
+pub type RR = R
+pub enum Payload { Empty, Value(RR) }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let p = Payload.Empty
+    let b R = R { x = 4 }
+    let c = match p {
+        Value(z) => z
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "compound_lhs_int_lit_plus_int8",
+            r#"
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int8 { pure fn eq(self, other Int8) Bool { true } }
+pub pure fn compute() Int {
+    let a Int8 = 3
+    let b = (1 + 2) + a
+    if b.eq(b) { 7 } else { 0 }
+}
+"#,
+            0i64,
+            7i64,
+        ),
+        (
+            "inherent_int64_eq_taking_int8",
+            r#"
+impl Int64 {
+    pure fn eq(self, other Int8) Bool { true }
+}
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let b Int8 = 3
+    if a.eq(b) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "u8_plus_nonneg_const_expr",
+            r#"
+pub pure fn compute() Int {
+    let a UInt8 = 4
+    (a + (1 + 2)) as Int
+}
+"#,
+            7i64,
+            0i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity9.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
+        }
+
+        // 2. LLVM AOT -O2
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r9_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity9.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}"
+        );
+    }
+
+    // Confirm `Int64.eq(self, other Int8)` rejects explicit `Int64` arg in BOTH compiler (`E0205`) & verifier!
+    let bad_eq_prog = parse(
+        r#"
+impl Int64 {
+    pure fn eq(self, other Int8) Bool { true }
+}
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let c Int64 = 3
+    if a.eq(c) { 7 } else { 0 }
+}
+pub fn main() Int { compute() }
+"#,
+    )
+    .unwrap();
+    let vrep = tenon_verify::check_program(&bad_eq_prog);
+    assert!(
+        !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+        "normal compiler must reject Int64 arg passed to Int64.eq(self, other Int8) with E0205: {:?}",
+        vrep.diagnostics
+    );
+    let bad_eq_v2 = parse(
+        r#"
+impl Int64 {
+    pure fn eq(self, other Int8) Bool { true }
+}
+pub pure fn compute() Int {
+    let a Int64 = 4
+    let c Int64 = 3
+    if a.eq(c) { 7 } else { 0 }
+}
+@evolve("parity9.Box")
+pub record Box {
+    @field(1) v Int
+    @field(2) flag Int where self == 7
+}
+evolution Box: v1 <-> v2 {
+    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
+}
+"#,
+    )
+    .unwrap();
+    assert!(
+        !tenon_verify::check_evolution(&v1, &bad_eq_v2).safe_to_release,
+        "evolution verifier must reject Int64 arg passed to Int64.eq(self, other Int8)"
+    );
+}
+
+#[test]
+fn evolve_round10_jit_aot_verifier_parity_for_u64_cmp_opt_res_match_inherent_eq_and_param_compat() {
+    let cases = [
+        (
+            "compound_lhs_u64_gt_zero",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    let b = (0 + 0) + a
+    if b > 0 { 7 } else { 0 }
+}
+"#,
+            0i64,
+            7i64,
+        ),
+        (
+            "single_lhs_u64_gt_zero_control",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    let b = 0 + a
+    if b > 0 { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "match_option_rr_param_with_none",
+            r#"
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[RR]) Int {
+    let b R = R { x = 4 }
+    let c = match p {
+        Some(z) => z
+        None => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "match_result_rr_param_with_err",
+            r#"
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Result[RR, Int]) Int {
+    let b R = R { x = 4 }
+    let c = match p {
+        Ok(z) => z
+        Err(_) => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(Err(5)) }
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "inherent_eq_beats_impl_eq_dot_eq",
+            r#"
+pub record R { x Int }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl R { pure fn eq(self, other R) Bool { true } }
+pub pure fn compute() Int {
+    let a = R { x = 1 }
+    if a.eq(a) { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "inherent_eq_beats_impl_eq_op_eq",
+            r#"
+pub record R { x Int }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl R { pure fn eq(self, other R) Bool { true } }
+pub pure fn compute() Int {
+    let a = R { x = 1 }
+    if a == a { 7 } else { 0 }
+}
+"#,
+            7i64,
+            0i64,
+        ),
+        (
+            "helper_arg_compound_untyped_lhs_i8",
+            r#"
+pub pure fn id_i8(x Int8) Int { x as Int }
+pub pure fn compute() Int {
+    let a Int8 = 3
+    id_i8((1 + 1) + a)
+}
+"#,
+            5i64,
+            0i64,
+        ),
+    ];
+
+    let v1 = parse(
+        r#"
+@evolve("parity10.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    for (label, shared_defs, expected, wrong) in cases {
+        let exec_prog = parse(&format!(
+            "{shared_defs}\npub fn main() Int {{ compute() }}\n"
+        ))
+        .unwrap();
+
+        // 1. Cranelift JIT
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&exec_prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
+        }
+
+        // 2. LLVM AOT -O2
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r10_parity_{}_{}",
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&exec_prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}"
+        );
+
+        // 3. Evolution verifier
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity10.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(wrong)).safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}"
+        );
+    }
+
+    // Confirm Option[Int64] -> Option[Int8] & (Int64, Int) -> (Int8, Int) fail BOTH compiler (E0205) & verifier!
+    for (label, body) in [
+        (
+            "opt_i64_to_i8",
+            r#"
+pub pure fn take_opt(x Option[Int8]) Int { match x { Some(v) => v as Int  None => 0 } }
+pub pure fn compute() Int { let a Option[Int64] = Some(1); take_opt(a) }
+"#,
+        ),
+        (
+            "tup_i64_to_i8",
+            r#"
+pub pure fn take_tup(p (Int8, Int)) Int { (p.0 as Int) + p.1 }
+pub pure fn compute() Int { let t (Int64, Int) = (1, 2); take_tup(t) }
+"#,
+        ),
+    ] {
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+            "normal compiler must reject {label} with E0205: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity10.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching E0205"
+        );
+    }
+}
+
+#[test]
+fn evolve_round11_jit_aot_verifier_parity_for_if_sign_nested_match_two_ifaces_and_e0205() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity11.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    // Positive 3-way parity cases: Cranelift JIT, LLVM AOT -O2, and evolution verifier MUST agree!
+    let positive_cases: [(&str, &str, i64, i64); 9] = [
+        (
+            "if_false_u64_then_i64_else",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    let b = (0 + 0) + a
+    if (if false { a } else { b }) > 0 { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "if_false_i64_then_u64_else",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    let b = (0 + 0) + a
+    if (if false { b } else { a }) > 0 { 7 } else { 0 }
+}
+"#,
+            0,
+            7,
+        ),
+        (
+            "nested_match_option_rr_none",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Int, p Option[RR]) Int {
+    let b R = R { x = 4 }
+    let c = match k {
+        1 => match p {
+            Some(z) => z
+            _ => b
+        }
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(2, None) }
+"#,
+            7,
+            0,
+        ),
+        (
+            "two_ifaces_other_first_method",
+            r#"
+interface Other { fn eq(self, other Self) Bool }
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+impl Other for R { pure fn eq(self, other R) Bool { true } }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+pub pure fn compute() Int {
+    let a = R { x = 1 }
+    if a.eq(a) { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "two_ifaces_other_first_op",
+            r#"
+interface Other { fn eq(self, other Self) Bool }
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+impl Other for R { pure fn eq(self, other R) Bool { true } }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+pub pure fn compute() Int {
+    let a = R { x = 1 }
+    if a == a { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "two_ifaces_eq_first_op",
+            r#"
+interface Other { fn eq(self, other Self) Bool }
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Other for R { pure fn eq(self, other R) Bool { true } }
+pub pure fn compute() Int {
+    let a = R { x = 1 }
+    if a == a { 7 } else { 0 }
+}
+"#,
+            0,
+            7,
+        ),
+        (
+            "explicit_cast_opt_i8",
+            r#"
+pub pure fn take_opt(x Option[Int8]) Int { match x { Some(v) => v as Int  None => 0 } }
+pub pure fn compute() Int { let a Option[Int8] = Some(1 as Int8); take_opt(a) }
+"#,
+            1,
+            0,
+        ),
+        (
+            "explicit_cast_tup_i8",
+            r#"
+pub pure fn take_tup(p (Int8, Int)) Int { (p.0 as Int) + p.1 }
+pub pure fn compute() Int { let t (Int8, Int) = (1 as Int8, 2); take_tup(t) }
+"#,
+            3,
+            0,
+        ),
+        (
+            "explicit_cast_b_as_u64_eq_a",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    let b = (0 + 0) + a
+    if (b as UInt64) == a { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        // 1. Cranelift JIT
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+
+        // 2. LLVM AOT -O2
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r11_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        let first_line = aot_out.lines().next().unwrap_or("").trim();
+        assert_eq!(
+            first_line,
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity11.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject opposite result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity cases: BOTH normal compiler (E0205) AND evolution verifier MUST reject!
+    for (label, body) in [
+        (
+            "opt_bool_none_to_i8",
+            r#"
+pub pure fn take_opt(x Option[Int8]) Int { match x { Some(v) => v as Int  None => 0 } }
+pub pure fn compute() Int { let a Option[Bool] = None; take_opt(a) }
+"#,
+        ),
+        (
+            "res_i8_text_ok_to_i8_bool",
+            r#"
+pub pure fn take_res(r Result[Int8, Bool]) Int { match r { Ok(v) => v as Int  Err(_) => 0 } }
+pub pure fn compute() Int { let r Result[Int8, Text] = Ok(1 as Int8); take_res(r) }
+"#,
+        ),
+        (
+            "opt_i8_untyped_some_1",
+            r#"
+pub pure fn take_opt(x Option[Int8]) Int { match x { Some(v) => v as Int  None => 0 } }
+pub pure fn compute() Int { let a Option[Int8] = Some(1); take_opt(a) }
+"#,
+        ),
+        (
+            "tup_i8_untyped_1_2",
+            r#"
+pub pure fn take_tup(p (Int8, Int)) Int { (p.0 as Int) + p.1 }
+pub pure fn compute() Int { let t (Int8, Int) = (1, 2); take_tup(t) }
+"#,
+        ),
+        (
+            "compound_b_eq_a",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    let b = (0 + 0) + a
+    if b == a { 7 } else { 0 }
+}
+"#,
+        ),
+        (
+            "compound_inline_eq_a",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    if ((0 + 0) + a) == a { 7 } else { 0 }
+}
+"#,
+        ),
+    ] {
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+            "normal compiler must reject {label} with E0205: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity11.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching E0205"
+        );
+    }
+}
+
+#[test]
+fn evolve_round12_jit_aot_verifier_parity_for_tuple_match_if_none_let_tuple_ret_enum_and_match_i8() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity12.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    // Positive 3-way parity cases: Cranelift JIT, LLVM AOT -O2, normal compiler, and evolution verifier MUST agree!
+    let positive_cases: [(&str, &str, i64, i64); 5] = [
+        (
+            "match_returning_tuple_dot0_alias_eq",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[RR]) Int {
+    let b R = R { x = 4 }
+    let t = match p {
+        Some(z) => (z, 1)
+        _ => (b, 1)
+    }
+    if t.0.eq(t.0) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+        ),
+        (
+            "if_false_typed_none_else_some_b_alias_eq",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn compute() Int {
+    let a Option[RR] = None
+    let b R = R { x = 4 }
+    let t = if false { a } else { Some(b) }
+    match t {
+        Some(x) => if x.eq(x) { 7 } else { 0 }
+        None => 0
+    }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "match_first_arm_let_tuple_destructure_alias_eq",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[RR]) Int {
+    let b R = R { x = 4 }
+    let c = match p {
+        Some(z) => {
+            let (inner, _i) = (z, 1)
+            inner
+        }
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+        ),
+        (
+            "enum_payload_explicit_i8_cast",
+            r#"
+pub enum Payload { Value(Int8) }
+pub pure fn compute() Int {
+    let p = Payload.Value(7 as Int8)
+    match p { Value(x) => x as Int }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "match_expected_i8_arg",
+            r#"
+pub pure fn id_i8(v Int8) Int { v as Int }
+pub pure fn compute() Int {
+    id_i8(match true {
+        true => 3
+        _ => 4
+    })
+}
+"#,
+            3,
+            4,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r12_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity12.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity cases: BOTH normal compiler (E0205) AND evolution verifier MUST reject!
+    for (label, body) in [
+        (
+            "helper_ret_i64_as_i8",
+            r#"
+pub pure fn f(x Int64) Int8 { x }
+pub pure fn compute() Int { f(7 as Int64) as Int }
+"#,
+        ),
+        (
+            "helper_ret_tuple_i64_as_i8",
+            r#"
+pub pure fn f(x Int64) (Int8, Int) { (x, 1) }
+pub pure fn compute() Int { f(7 as Int64).0 as Int }
+"#,
+        ),
+        (
+            "helper_ret_opt_bool_as_opt_i8",
+            r#"
+pub pure fn f(x Option[Bool]) Option[Int8] { x }
+pub pure fn compute() Int {
+    let a Option[Bool] = None
+    match f(a) { Some(v) => v as Int  None => 0 }
+}
+"#,
+        ),
+        (
+            "enum_payload_i64_to_i8",
+            r#"
+pub enum Payload { Value(Int8) }
+pub pure fn compute() Int {
+    let p = Payload.Value(7 as Int64)
+    match p { Value(x) => x as Int }
+}
+"#,
+        ),
+        (
+            "enum_payload_untyped_lit_to_i8",
+            r#"
+pub enum Payload { Value(Int8) }
+pub pure fn compute() Int {
+    let p = Payload.Value(7)
+    match p { Value(x) => x as Int }
+}
+"#,
+        ),
+    ] {
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0205"),
+            "normal compiler must reject {label} with E0205: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity12.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching E0205"
+        );
+    }
+}
+
+#[test]
+fn evolve_round13_jit_aot_verifier_parity_for_some_first_let_tuple_ann_arity_and_nested_i8_ret() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity13.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    // Positive 3-way parity cases: Cranelift JIT, LLVM AOT -O2, normal compiler, and evolution verifier MUST agree!
+    let positive_cases: [(&str, &str, i64, i64); 6] = [
+        (
+            "some_alias_first_then_branch_true",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Bool, a RR, t Option[R]) Int {
+    let q = if k { Some(a) } else { t }
+    match q {
+        Some(x) => if x.eq(x) { 7 } else { 0 }
+        None => 7
+    }
+}
+pub pure fn compute() Int {
+    let a RR = R { x = 1 }
+    let t Option[R] = Some(R { x = 2 })
+    pick(true, a, t)
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "some_alias_first_else_branch_false",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Bool, a RR, t Option[R]) Int {
+    let q = if k { Some(a) } else { t }
+    match q {
+        Some(x) => if x.eq(x) { 7 } else { 0 }
+        None => 7
+    }
+}
+pub pure fn compute() Int {
+    let a RR = R { x = 1 }
+    let t Option[R] = Some(R { x = 2 })
+    pick(false, a, t)
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "let_tuple_explicit_rr_annotation_dead_arm",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[R]) Int {
+    let b R = R { x = 4 }
+    let c = match p {
+        Some(z) => {
+            let (inner, _i) (RR, Int) = (z, 1)
+            inner
+        }
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+        ),
+        (
+            "let_tuple_explicit_r_annotation_control",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(p Option[R]) Int {
+    let b R = R { x = 4 }
+    let c = match p {
+        Some(z) => {
+            let (inner, _i) (R, Int) = (z, 1)
+            inner
+        }
+        _ => b
+    }
+    if c.eq(c) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            0,
+            7,
+        ),
+        (
+            "ret_i8_bare_lit_plus_compound_rhs",
+            r#"
+pub pure fn f() Int8 {
+    let a Int8 = 3
+    1 + ((1 + 1) + a)
+}
+pub pure fn compute() Int { f() as Int }
+"#,
+            6,
+            0,
+        ),
+        (
+            "builtin_some_valid_arity",
+            r#"
+pub pure fn compute() Int {
+    let q = Some(1)
+    match q { None => 0  _ => 7 }
+}
+"#,
+            7,
+            0,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r13_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity13.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity cases: BOTH normal compiler (E0202) AND evolution verifier MUST reject bad arity!
+    for (label, body) in [
+        (
+            "some_two_args",
+            r#"
+pub pure fn compute() Int {
+    let q = Some(1, 2)
+    match q { None => 0  _ => 7 }
+}
+"#,
+        ),
+        (
+            "some_zero_args",
+            r#"
+pub pure fn compute() Int {
+    let q = Some()
+    match q { None => 0  _ => 7 }
+}
+"#,
+        ),
+        (
+            "ok_two_args",
+            r#"
+pub pure fn compute() Int {
+    let q = Ok(1, 2)
+    match q { Err(_) => 0  _ => 7 }
+}
+"#,
+        ),
+    ] {
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == "E0202"),
+            "normal compiler must reject {label} with E0202: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity13.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching E0202"
+        );
+    }
+}
+
+#[test]
+fn evolve_round14_jit_aot_verifier_parity_for_u64_pat_result_any_bitwise_arm_and_none_call() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity14.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    let positive_cases: [(&str, &str, i64, i64, bool); 9] = [
+        (
+            "u64_match_neg1",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt64
+    match a { -1 => 7  _ => 0 }
+}
+"#,
+            7,
+            0,
+            true,
+        ),
+        (
+            "u8_match_neg1_no_match",
+            r#"
+pub pure fn compute() Int {
+    let a = (-1) as UInt8
+    match a { -1 => 7  _ => 0 }
+}
+"#,
+            0,
+            7,
+            true,
+        ),
+        (
+            "result_if_ok_any_else_rr_true",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Bool, t Result[Int, RR]) Int {
+    let b R = R { x = 4 }
+    let q = if k { Ok(1) } else { t }
+    let y = match q { Err(v) => v  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let rr RR = R { x = 1 }
+    let t Result[Int, RR] = Err(rr)
+    pick(true, t)
+}
+"#,
+            0,
+            7,
+            true,
+        ),
+        (
+            "result_if_ok_any_else_rr_false_ok",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Bool, t Result[Int, RR]) Int {
+    let b R = R { x = 4 }
+    let q = if k { Ok(1) } else { t }
+    let y = match q { Err(v) => v  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let t Result[Int, RR] = Ok(2)
+    pick(false, t)
+}
+"#,
+            0,
+            7,
+            true,
+        ),
+        (
+            "result_if_ok_any_else_rr_false_err",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Bool, t Result[Int, RR]) Int {
+    let b R = R { x = 4 }
+    let q = if k { Ok(1) } else { t }
+    let y = match q { Err(v) => v  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let rr RR = R { x = 1 }
+    let t Result[Int, RR] = Err(rr)
+    pick(false, t)
+}
+"#,
+            0,
+            7,
+            true,
+        ),
+        (
+            "result_if_annotated_ok_rr_false",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+pub record R { x Int }
+pub type RR = R
+impl Eq for R { pure fn eq(self, other R) Bool { false } }
+impl Eq for RR { pure fn eq(self, other RR) Bool { true } }
+pub pure fn pick(k Bool, t Result[Int, RR]) Int {
+    let b R = R { x = 4 }
+    let q = if k { let r Result[Int, RR] = Ok(1); r } else { t }
+    let y = match q { Err(v) => v  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let rr RR = R { x = 1 }
+    let t Result[Int, RR] = Err(rr)
+    pick(false, t)
+}
+"#,
+            7,
+            0,
+            true,
+        ),
+        (
+            "dead_arm_bitand_int64",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(p Option[Int64]) Int {
+    let b Int = 1
+    let y = match p { Some(z) => z & z  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+            true,
+        ),
+        (
+            "dead_arm_shl_int64",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(p Option[Int64]) Int {
+    let b Int = 1
+    let y = match p { Some(z) => z << 0  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+            true,
+        ),
+        (
+            "dead_arm_bitnot_int64",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(p Option[Int64]) Int {
+    let b Int = 1
+    let y = match p { Some(z) => ~z  _ => b }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int { pick(None) }
+"#,
+            7,
+            0,
+            true,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong, run_inproc_jit)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        if *run_inproc_jit {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r14_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity14.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity: `None()` and `Option.None()` fail BOTH normal compiler (E0201/E0207) & verifier!
+    for (label, expected_code, body) in [
+        (
+            "none_call",
+            "E0201",
+            r#"
+pub pure fn compute() Int {
+    let q Option[Int] = None()
+    match q { Some(x) => x  None => 7 }
+}
+"#,
+        ),
+        (
+            "option_none_call",
+            "E0207",
+            r#"
+pub pure fn compute() Int {
+    let q Option[Int] = Option.None()
+    match q { Some(x) => x  None => 7 }
+}
+"#,
+        ),
+    ] {
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == expected_code),
+            "normal compiler must reject {label} with {expected_code}: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity14.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching {expected_code}"
+        );
+    }
+}
+
+#[test]
+fn evolve_round15_jit_aot_verifier_parity_for_nested_any_dead_none_and_user_fn_none() {
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity15.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    let positive_cases: [(&str, &str, i64, i64); 2] = [
+        (
+            "nested_match_preserves_any_from_result_err",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(t Result[Int, Int64], p Option[Int]) Int {
+    let b Int = 1
+    let q = if false { Ok(1) } else { t }
+    let y = match q {
+        Err(v) => match p {
+            Some(_) => v
+            _ => b
+        }
+        _ => b
+    }
+    if y.eq(y) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let t Result[Int, Int64] = Err(5 as Int64)
+    pick(t, None)
+}
+"#,
+            0,
+            7,
+        ),
+        (
+            "user_defined_pure_fn_none",
+            r#"
+pub pure fn None() Option[Int] { Some(7) }
+pub pure fn compute() Int {
+    let q = None()
+    match q {
+        Some(x) => x
+        None => 0
+    }
+}
+"#,
+            7,
+            0,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r15_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity15.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity: dead match arm calling `None()` / `Option.None()` fails BOTH compiler & verifier!
+    for (label, expected_code, dead_arm) in [
+        ("dead_arm_none_call", "E0201", "None()"),
+        ("dead_arm_option_none_call", "E0207", "Option.None()"),
+    ] {
+        let body = format!(
+            r#"
+pub pure fn compute() Int {{
+    let p Option[Int] = None
+    let q = match p {{
+        None => None
+        Some(_) => {dead_arm}
+    }}
+    match q {{ Some(x) => x  None => 7 }}
+}}
+"#
+        );
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == expected_code),
+            "normal compiler must reject {label} with {expected_code}: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity15.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching {expected_code}"
+        );
+    }
+}
+
+#[test]
+fn evolve_round16_jit_aot_verifier_parity_for_tuple_any_if_true_any_user_some_ok_and_dead_cast_let()
+{
+    use tenon_syntax::parse;
+
+    let v1 = parse(
+        r#"
+@evolve("parity16.Box")
+pub record Box {
+    @field(1) v Int
+}
+"#,
+    )
+    .unwrap();
+
+    let positive_cases: [(&str, &str, i64, i64); 5] = [
+        (
+            "tuple_payload_preserves_any_in_nested_match",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(t Result[Int, (Int64, Int)], p Option[Int]) Int {
+    let b (Int, Int) = (1, 2)
+    let q = if false { Ok(1) } else { t }
+    let y = match q {
+        Err(v) => match p {
+            Some(_) => v
+            _ => b
+        }
+        _ => b
+    }
+    if y.0.eq(y.0) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let t Result[Int, (Int64, Int)] = Err((5 as Int64, 6))
+    pick(t, None)
+}
+"#,
+            0,
+            7,
+        ),
+        (
+            "if_true_any_falls_back_to_else_int64",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn pick(t Result[Int, Int64], p Option[Int]) Int {
+    let b Int64 = 3 as Int64
+    let c Int = 1
+    let q = if false { Ok(1) } else { t }
+    let z = match q {
+        Err(v) => {
+            let y = if true { v } else { b }
+            match p {
+                Some(_) => y
+                _ => c
+            }
+        }
+        _ => c
+    }
+    if z.eq(z) { 7 } else { 0 }
+}
+pub pure fn compute() Int {
+    let t Result[Int, Int64] = Err(5 as Int64)
+    pick(t, None)
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "user_fn_some_inferred_as_declared_option_int64",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn Some(x Int) Option[Int64] { None }
+pub pure fn compute() Int {
+    let b Int64 = 1 as Int64
+    let p = Some(7)
+    let y = match p {
+        Some(v) => v
+        _ => b
+    }
+    if y.eq(y) { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "user_fn_ok_inferred_as_declared_result_int64_int",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn Ok(x Int) Result[Int64, Int] { Err(0) }
+pub pure fn compute() Int {
+    let b Int64 = 1 as Int64
+    let p = Ok(7)
+    let y = match p {
+        Ok(v) => v
+        _ => b
+    }
+    if y.eq(y) { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+        (
+            "user_fn_err_inferred_as_declared_result_int_int64",
+            r#"
+interface Eq { fn eq(self, other Self) Bool }
+impl Eq for Int { pure fn eq(self, other Int) Bool { false } }
+impl Eq for Int64 { pure fn eq(self, other Int64) Bool { true } }
+pub pure fn Err(x Int) Result[Int, Int64] { Ok(0) }
+pub pure fn compute() Int {
+    let b Int64 = 1 as Int64
+    let p = Err(7)
+    let y = match p {
+        Err(v) => v
+        _ => b
+    }
+    if y.eq(y) { 7 } else { 0 }
+}
+"#,
+            7,
+            0,
+        ),
+    ];
+
+    for (idx, (label, shared_defs, expected, wrong)) in positive_cases.iter().enumerate() {
+        let run_src = format!("{shared_defs}\npub fn main() Int {{ compute() }}\n");
+        let prog = parse(&run_src).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            vrep.ok,
+            "normal compiler must accept {label}: {:?}",
+            vrep.diagnostics
+        );
+        {
+            let _guard = crate::tests::PERCEUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let jit = crate::JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
+            assert_eq!(
+                jit.call_0("main").unwrap(),
+                *expected,
+                "Cranelift JIT mismatch for {label}"
+            );
+        }
+        let bin = std::env::temp_dir().join(format!(
+            "tenon_evolve_r16_parity_{}_{}_{}",
+            idx,
+            label,
+            std::process::id()
+        ));
+        let opts = BuildOptions {
+            opt_level: "O2".into(),
+            ..Default::default()
+        };
+        let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+            .unwrap_or_else(|e| panic!("LLVM AOT failed for {label}: {e}"));
+        let _ = fs::remove_file(&bin);
+        assert!(run.status.success(), "LLVM AOT exited non-zero for {label}");
+        let aot_out = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(
+            aot_out.lines().next().unwrap_or("").trim(),
+            format!("main() => {expected}"),
+            "LLVM AOT -O2 mismatch for {label}: {aot_out}"
+        );
+
+        let make_v2 = |target: i64| {
+            parse(&format!(
+                r#"
+{shared_defs}
+@evolve("parity16.Box")
+pub record Box {{
+    @field(1) v Int
+    @field(2) flag Int where self == {target}
+}}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+            ))
+            .unwrap()
+        };
+        assert!(
+            tenon_verify::check_evolution(&v1, &make_v2(*expected)).safe_to_release,
+            "verifier must prove true runtime result `{expected}` for {label}"
+        );
+        assert!(
+            !tenon_verify::check_evolution(&v1, &make_v2(*wrong)).safe_to_release,
+            "verifier must reject wrong result `{wrong}` for {label}"
+        );
+    }
+
+    // Negative parity: dead arm `None() as Int` (E0201) and annotated `let` with `Option.None()` (E0207).
+    for (label, expected_code, dead_arm) in [
+        ("dead_arm_cast_none_call", "E0201", "None() as Int"),
+        (
+            "dead_arm_annotated_let_option_none",
+            "E0207",
+            "{ let q Option[Int] = Option.None(); 7 }",
+        ),
+    ] {
+        let body = format!(
+            r#"
+pub pure fn compute() Int {{
+    let p Option[Int] = None
+    match p {{
+        None => 7
+        Some(_) => {dead_arm}
+    }}
+}}
+"#
+        );
+        let prog = parse(&format!("{body}\npub fn main() Int {{ compute() }}\n")).unwrap();
+        let vrep = tenon_verify::check_program(&prog);
+        assert!(
+            !vrep.ok && vrep.diagnostics.iter().any(|d| d.code == expected_code),
+            "normal compiler must reject {label} with {expected_code}: {:?}",
+            vrep.diagnostics
+        );
+        let v2 = parse(&format!(
+            r#"
+{body}
+@evolve("parity16.Box")
+pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
+evolution Box: v1 <-> v2 {{
+    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
+}}
+"#
+        ))
+        .unwrap();
+        assert!(
+            !tenon_verify::check_evolution(&v1, &v2).safe_to_release,
+            "evolution verifier must also reject {label} matching {expected_code}"
+        );
+    }
+}
+
+#[test]
+fn adr0004_generic_refinements_tuple_exhaustiveness_and_state_machine_replay() {
+    use tenon_syntax::parse;
+
+    // 1. Positive end-to-end (verify + Cranelift JIT + LLVM AOT -O2):
+    //    - Generic refinement alias with interface bounds: `NonNegative[Int]` + `as?`
+    //    - Complete tuple match exhaustiveness on `(Door, DoorEvent)`
+    //    - Associated types `type Event` / `type Rejection` on `StateMachine` + generic `replay`
+    let positive_src = r#"
+interface Zero {
+    pure fn zero() Self
+}
+interface PartialOrd {
+    pure fn partial_cmp(self, other Self) Option[Int]
+}
+impl Zero for Int {
+    pure fn zero() Int { 0 }
+}
+impl PartialOrd for Int {
+    pure fn partial_cmp(self, other Int) Option[Int] {
+        if self < other { return Some(-1) }
+        if self > other { return Some(1) }
+        Some(0)
+    }
+}
+
+type NonNegative[T Zero + PartialOrd] = T where self >= 0
+
+record RetryPolicy {
+    retries NonNegative[Int]
+}
+
+pure fn retry_policy(raw Int) Result[RetryPolicy, Text] {
+    let n = (raw as? NonNegative[Int])?
+    Ok(RetryPolicy { retries = n })
+}
+
+enum Door { Closed, Open }
+enum DoorEvent { Push, Pull }
+enum DoorError { AlreadyClosed, AlreadyOpen }
+
+interface StateMachine {
+    type Event
+    type Rejection
+    pure fn step(self, event Self.Event) Result[Self, Self.Rejection]
+}
+
+impl StateMachine for Door {
+    type Event = DoorEvent
+    type Rejection = DoorError
+
+    @strict_match
+    pure fn step(self, event DoorEvent) Result[Door, DoorError] {
+        match (self, event) {
+            (Closed, Push) => Ok(Open)
+            (Open, Pull) => Ok(Closed)
+            (Closed, Pull) => Err(AlreadyClosed)
+            (Open, Push) => Err(AlreadyOpen)
+        }
+    }
+}
+
+pure fn replay[M StateMachine](initial M, events List[M.Event]) Result[M, M.Rejection] {
+    var state = initial
+    for event in events {
+        state = state.step(event)?
+    }
+    Ok(state)
+}
+
+pub fn main() Int {
+    let r1 = match retry_policy(5) {
+        Ok(p) => p.retries
+        Err(_) => -100
+    }
+    let r2 = match retry_policy(-3) {
+        Ok(_) => -200
+        Err(_) => 10
+    }
+    let d1 = match replay(Closed, [Push, Pull]) {
+        Ok(Closed) => 100
+        Ok(Open) => 1
+        Err(_) => 2
+    }
+    let d2 = match replay(Closed, [Pull]) {
+        Err(AlreadyClosed) => 1000
+        Err(AlreadyOpen) => 3
+        Ok(_) => 4
+    }
+    r1 + r2 + d1 + d2
+}
+"#;
+    let prog = parse(positive_src).unwrap();
+    let vrep = tenon_verify::check_program(&prog);
+    assert!(
+        vrep.ok,
+        "ADR-0004 positive program must verify cleanly: {:?}",
+        vrep.diagnostics
+    );
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for ADR-0004: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1115);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_adr0004_{}", std::process::id()));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+        .unwrap_or_else(|e| panic!("LLVM AOT failed for ADR-0004: {e}"));
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success());
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1115",
+        "LLVM AOT output mismatch: {aot_out}"
+    );
+
+    // 2. Negative control: `NonNegative[Bool]` violates `Zero + PartialOrd` bounds -> E0505!
+    let bad_bound = parse(
+        r#"
+interface Zero { pure fn zero() Self }
+interface PartialOrd { pure fn partial_cmp(self, other Self) Option[Int] }
+type NonNegative[T Zero + PartialOrd] = T where self >= 0
+record Bad { x NonNegative[Bool] }
+"#,
+    )
+    .unwrap();
+    let rep_bound = tenon_verify::check_program(&bad_bound);
+    assert!(
+        !rep_bound.ok && rep_bound.diagnostics.iter().any(|d| d.code == "E0505"),
+        "NonNegative[Bool] must fail with E0505: {:?}",
+        rep_bound.diagnostics
+    );
+
+    // 3. Negative control: Tuple match missing `(Closed, Timeout)` and `(Open, Timeout)` -> E0301!
+    let bad_tuple_match = parse(
+        r#"
+enum Door { Closed, Open }
+enum DoorEvent { Push, Pull, Timeout }
+pure fn step(s Door, e DoorEvent) Int {
+    match (s, e) {
+        (Closed, Push) => 1
+        (Open, Pull) => 2
+        (Closed, Pull) => 3
+        (Open, Push) => 4
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep_tup = tenon_verify::check_program(&bad_tuple_match);
+    assert!(
+        !rep_tup.ok
+            && rep_tup.diagnostics.iter().any(|d| d.code == "E0301"
+                && d.message.contains("(Closed, Timeout)")
+                && d.message.contains("(Open, Timeout)")),
+        "tuple match must report missing (Closed, Timeout) and (Open, Timeout): {:?}",
+        rep_tup.diagnostics
+    );
+
+    // 4. Negative control: Guarded payload arm `Pay(amount) if amount > 0` without fallback -> E0301!
+    let bad_guard = parse(
+        r#"
+enum Cmd { Pay(Int), Cancel }
+pure fn handle(c Cmd) Int {
+    match c {
+        Pay(amount) if amount > 0 => amount
+        Cancel => 0
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep_guard = tenon_verify::check_program(&bad_guard);
+    assert!(
+        !rep_guard.ok
+            && rep_guard
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0301" && d.message.contains("Pay(_)")),
+        "guarded Pay arm must report missing Pay(_): {:?}",
+        rep_guard.diagnostics
+    );
+
+    // 5. Negative control: `@strict_match` rejects catch-all `_` -> E0302!
+    let bad_strict = parse(
+        r#"
+enum Door { Closed, Open }
+@strict_match
+pure fn f(d Door) Int {
+    match d {
+        Closed => 1
+        _ => 2
+    }
+}
+"#,
+    )
+    .unwrap();
+    let rep_strict = tenon_verify::check_program(&bad_strict);
+    assert!(
+        !rep_strict.ok && rep_strict.diagnostics.iter().any(|d| d.code == "E0302"),
+        "@strict_match must reject catch-all wildcard with E0302: {:?}",
+        rep_strict.diagnostics
+    );
+
+    // 6. Negative control: missing associated type binding in `impl StateMachine` -> E0501!
+    let bad_assoc = parse(
+        r#"
+enum Door { Closed, Open }
+enum DoorEvent { Push, Pull }
+enum DoorError { AlreadyClosed }
+interface StateMachine {
+    type Event
+    type Rejection
+    pure fn step(self, event Self.Event) Result[Self, Self.Rejection]
+}
+impl StateMachine for Door {
+    type Rejection = DoorError
+    pure fn step(self, event DoorEvent) Result[Door, DoorError] { Ok(self) }
+}
+"#,
+    )
+    .unwrap();
+    let rep_assoc = tenon_verify::check_program(&bad_assoc);
+    assert!(
+        !rep_assoc.ok
+            && rep_assoc
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "E0501" && d.message.contains("Event")),
+        "missing associated type `Event` must fail with E0501: {:?}",
+        rep_assoc.diagnostics
+    );
+}
+
+#[test]
+fn adr0004_hygienic_quote_macros_and_adr0005_user_extensible_derive() {
+    use tenon_syntax::parse;
+
+    // 1. Hygienic macros (`add_one`, `quote expr` / `unquote`, nested hygiene,
+    //    single evaluation of side-effecting args, top-level `quote items`)
+    //    + user-defined `@derive_impl(RedactedDebug)` with `@redact` attribute reflection!
+    let src = r#"
+pub macro add_one(x) { { let tmp = 1; x + tmp } }
+
+pub macro add_one_quoted(x) {
+    quote expr {
+        let tmp = 1
+        unquote(x) + tmp
+    }
+}
+
+pub macro double_once(x) {
+    quote expr {
+        let val = unquote(x)
+        val + val
+    }
+}
+
+pub macro retry(attempts, body) {
+    quote expr {
+        var i = 0
+        var last = Err("no attempts")
+        while i < unquote(attempts) {
+            let res = unquote(body)
+            match res {
+                Ok(v) => {
+                    last = Ok(v)
+                    break
+                }
+                Err(e) => {
+                    last = Err(e)
+                }
+            }
+            i += 1
+        }
+        last
+    }
+}
+
+pub macro gen_answer() {
+    quote items {
+        pub pure fn generated_answer() Int {
+            let tmp = 6
+            tmp * 7
+        }
+    }
+}
+
+gen_answer!()
+
+pub record Counter {
+    n Int
+}
+
+pub fn bump(inout c Counter) Int {
+    c.n = c.n + 1
+    c.n
+}
+
+pub fn read_once(inout reads Counter) Result[Int, Text] {
+    reads.n = reads.n + 1
+    if reads.n < 3 {
+        Err("transient")
+    } else {
+        Ok(77)
+    }
+}
+
+pub fn load_with_retry(inout loads Counter, inout reads Counter) Result[Int, Text] {
+    loads.n = loads.n + 1
+    retry!(3, read_once(reads))
+}
+
+pub interface RedactedDebug {
+    pure fn redacted_debug(self) Text
+}
+
+@derive_impl(RedactedDebug)
+pub comptime fn derive_redacted_debug(info TypeInfo) Text {
+    var body = "\"" ++ info.name ++ "(\""
+    var i = 0
+    while i < info.field_count {
+        let f = info.fields[i]
+        let sep = if i > 0 { ", " } else { "" }
+        if has_attr(f, "redact") {
+            body = body ++ " ++ \"" ++ sep ++ f.name ++ "=***\""
+        } else {
+            body = body ++ " ++ \"" ++ sep ++ f.name ++ "=\" ++ self." ++ f.name
+        }
+        i += 1
+    }
+    body = body ++ " ++ \")\""
+    "impl RedactedDebug for " ++ info.name ++ " { pure fn redacted_debug(self) Text { " ++ body ++ " } }"
+}
+
+@derive(RedactedDebug)
+pub record Account {
+    name Text
+    @redact token Text
+}
+
+pub fn main() Int {
+    let tmp = 40
+    let val = 999
+    let a = add_one!(tmp)
+    let b = add_one_quoted!(add_one_quoted!(tmp))
+    var ctr = Counter { n = 10 }
+    let doubled = double_once!(bump(ctr))
+    let c = generated_answer()
+    let acc = Account { name = "Ada", token = "secret" }
+    let dbg = acc.redacted_debug()
+    let raw_ok = acc.token == "secret"
+    var loads = Counter { n = 0 }
+    var reads = Counter { n = 0 }
+    let load_res = load_with_retry(loads, reads)
+    let retry_ok = match load_res {
+        Ok(v) => v == 77 && loads.n == 1 && reads.n == 3
+        Err(_) => false
+    }
+    let d = if dbg == "Account(name=Ada, token=***)" && raw_ok && retry_ok && ctr.n == 11 && val == 999 { 1000 } else { 0 }
+    a + b + doubled + c + d
+}
+"#;
+    let prog = parse(src).unwrap();
+    let vrep = tenon_verify::check_program(&prog);
+    assert!(
+        vrep.ok,
+        "hygienic quote + user @derive_impl program must verify cleanly: {:?}",
+        vrep.diagnostics
+    );
+
+    // Expected: a=41 + b=42 + doubled=22 (bump called once -> 11, 11+11=22) + c=42 + d=1000 = 1147
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for ADR-0004/0005: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1147);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_adr0004_0005_{}", std::process::id()));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts)
+        .unwrap_or_else(|e| panic!("LLVM AOT failed for ADR-0004/0005: {e}"));
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success());
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1147",
+        "LLVM AOT output mismatch: {aot_out}"
+    );
+
+    // 2. Negative controls: fragment kind mismatch in BOTH directions!
+    let err1 = parse(
+        r#"
+pub macro items_m() { quote items { pub pure fn f() Int { 1 } } }
+pub fn main() Int { items_m!() }
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err1.contains("fragment kind mismatch"),
+        "expected fragment kind mismatch error, got: {err1}"
+    );
+
+    let err2 = parse(
+        r#"
+pub macro expr_m() { quote expr { 1 + 2 } }
+expr_m!()
+"#,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err2.contains("fragment kind mismatch"),
+        "expected fragment kind mismatch error, got: {err2}"
+    );
+}
+
+#[test]
+fn stdlib_iterators_unicode_and_freestanding_profile() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/core/iter.tn"
+import "std/core/freestanding.tn"
+import "std/collections/deque.tn"
+import "std/collections/map.tn"
+import "std/collections/set.tn"
+import "std/collections/ordered_map.tn"
+import "std/collections/ordered_set.tn"
+import "std/text/unicode.tn"
+
+@no_heap_alloc
+pure fn embedded_crc_test() Int {
+    // IEEE 802.3 CRC-32 of ASCII "123456789" MUST equal 0xCBF43926 (3421780262)
+    var c = 4294967295
+    c = crc32_ieee_byte(c, 49)
+    c = crc32_ieee_byte(c, 50)
+    c = crc32_ieee_byte(c, 51)
+    c = crc32_ieee_byte(c, 52)
+    c = crc32_ieee_byte(c, 53)
+    c = crc32_ieee_byte(c, 54)
+    c = crc32_ieee_byte(c, 55)
+    c = crc32_ieee_byte(c, 56)
+    c = crc32_ieee_byte(c, 57)
+    (c ^ 4294967295) & 4294967295
+}
+
+@no_heap_alloc
+pure fn embedded_arena_and_q16_test() Int {
+    var cursor NonNegative = 0
+    let o1 = arena_alloc_offset(cursor, 64, 5, 4)
+    let o2 = arena_alloc_offset(cursor, 64, 16, 8)
+    let o3 = arena_alloc_offset(cursor, 64, 100, 8)
+    let q = q16_to_int_trunc(q16_mul(q16_from_int(6), q16_from_int(7)))
+    if o1 == 0 && o2 == 8 && o3 == -1 && arena_remaining(cursor, 64) == 40 && q == 42 {
+        100
+    } else {
+        0
+    }
+}
+
+pub fn main() Int {
+    // 1. Lazy zero-allocation iterator pipeline over RangeIter + Filter + Map + Skip + Take + Zip + Deque.iter()
+    // range 1..20 -> even: [2,4,6,8,10,12,14,16,18] -> *3: [6,12,18,24,30,...] -> skip 1: [12,18,24,...] -> take 3: [12,18,24]
+    let r = range_iter(1, 20)
+    let evens = filter_iter(r, |x| (x % 2) == 0)
+    let tripled = map_iter(evens, |x| x * 3)
+    let skipped = skip_iter(tripled, 1)
+    let taken = take_iter(skipped, 3)
+
+    var dq = Deque[Int].new()
+    dq.push_back(100)
+    dq.push_back(200)
+    dq.push_back(300)
+    dq.push_back(400)
+    let dq_it = dq.iter()
+
+    var zipped = zip_iter(taken, dq_it)
+    // Pairs: (12, 100), (18, 200), (24, 300) => sum(a + b) = 12+100 + 18+200 + 24+300 = 654
+    let pipe_sum = iter_fold(zipped, 0, |acc, pair| acc + pair.0 + pair.1)
+
+    // 1b. Unified `.iter()` across List, Map, Set, OrderedMap (O(log n)-space sorted!), and OrderedSet
+    let xs List[Int] = [1, 2, 3, 4]
+    var xs_it = xs.iter()
+    let list_it_sum = iter_fold(xs_it, 0, |a, x| a + x)
+
+    var m = Map[Int, Int].new()
+    m.set(1, 10)
+    m.set(2, 20)
+    var m_it = m.iter()
+    let map_it_sum = iter_fold(m_it, 0, |a, kv| a + kv.0 + kv.1)
+
+    var s = Set[Int].new()
+    let _ = s.insert(5)
+    let _ = s.insert(7)
+    var s_it = s.iter()
+    let set_it_sum = iter_fold(s_it, 0, |a, v| a + v)
+
+    var om = OrderedMap[Int, Int].new()
+    om.set(30, 3)
+    om.set(10, 1)
+    om.set(20, 2)
+    var om_it = om.iter()
+    // Ascending key order: (10,1), (20,2), (30,3) -> base-100 positional check: 1*1 + 2*10 + 3*100 = 321!
+    let om_collected = iter_collect(om_it)
+    let om_sorted_ok = len(om_collected) == 3 && om_collected[0].0 == 10 && om_collected[1].0 == 20 && om_collected[2].0 == 30
+
+    var os = OrderedSet[Int].new()
+    let _ = os.insert(9)
+    let _ = os.insert(2)
+    let _ = os.insert(5)
+    var os_it = os.iter()
+    let os_list = iter_collect(os_it)
+    let os_sorted_ok = len(os_list) == 3 && os_list[0] == 2 && os_list[1] == 5 && os_list[2] == 9
+
+    let coll_iter_ok = list_it_sum == 10 && map_it_sum == 33 && set_it_sum == 12 && om_sorted_ok && os_sorted_ok
+
+    // 2. Unicode SpecialCasing full case folding & uppercase
+    let fold_ok = utf8_eq_ignore_case("Straße", "STRASSE") &&
+        utf8_eq_ignore_case("ΌΣΟΣ", "όσος") &&
+        utf8_eq_ignore_case("ﬁle", "FILE")
+    let up_ok = match utf8_to_upper("straße") {
+        Ok(u) => u == "STRASSE"
+        Err(_) => false
+    }
+
+    // 3. UAX #29 Extended Grapheme Cluster segmentation:
+    //    - 'e' + U+0301 (combining acute) => 1 grapheme
+    //    - "a\r\nb" (CRLF stays single grapheme) => 3 graphemes
+    //    - 👨‍👩‍👧‍👦 (ZWJ family emoji: 7 codepoints) => 1 grapheme
+    //    - 🇺🇸🇨🇳 (4 regional indicators) => 2 graphemes
+    let e_acute = match utf8_from_chars([101, 769]) {
+        Ok(s) => s
+        Err(_) => ""
+    }
+    let g_comb = utf8_grapheme_count(e_acute).unwrap_or(0)
+    let g_crlf = utf8_grapheme_count("a\r\nb").unwrap_or(0)
+    let g_zwj  = utf8_grapheme_count("👨‍👩‍👧‍👦").unwrap_or(0)
+    let g_flag = utf8_grapheme_count("🇺🇸🇨🇳").unwrap_or(0)
+    let uax_ok = g_comb == 1 && g_crlf == 3 && g_zwj == 1 && g_flag == 2
+
+    // 4. Freestanding @no_heap_alloc CRC-32 + bump arena + Q16.16 + raw-pointer ring buffer
+    let crc_ok = embedded_crc_test() == 3421780262
+    let arena_score = embedded_arena_and_q16_test()
+    var raw = bytes_filled(8, 0)
+    let p = bytes_ptr(raw)
+    let mp = p as MutPtr[UInt8]
+    var rhead NonNegative = 0
+    var rtail NonNegative = 0
+    let p1 = ring_push_u8(mp, 8, rhead, rtail, 65)
+    let p2 = ring_push_u8(mp, 8, rhead, rtail, 66)
+    let b1 = ring_pop_u8(p, 8, rhead, rtail)
+    let b2 = ring_pop_u8(p, 8, rhead, rtail)
+    let b3 = ring_pop_u8(p, 8, rhead, rtail)
+    let ring_ok = p1 && p2 && b1 == 65 && b2 == 66 && b3 == -1
+
+    let bonus = if coll_iter_ok && fold_ok && up_ok && uax_ok && crc_ok && ring_ok { 1000 } else { 0 }
+    // Expected: 654 + 100 + 1000 = 1754
+    pipe_sum + arena_score + bonus
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_stdlib_step8_{}.tn", pid));
+    fs::write(&entry, src).expect("write step8 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load step8 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step8 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for step8: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1754);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_stdlib_step8_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT step8");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success(), "AOT step8 exited non-zero");
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1754",
+        "LLVM AOT step8 output mismatch: {aot_out}"
+    );
+
+    // Negative control: violating `@no_heap_alloc` inside a freestanding embedded function must fail with E0701!
+    let bad_embed = tenon_syntax::parse(
+        r#"
+@no_heap_alloc
+pure fn bad_embedded(x Int) Int {
+    let heap_list = [x, x + 1]
+    heap_list[0]
+}
+"#,
+    )
+    .unwrap();
+    let bad_rep = tenon_verify::check_program(&bad_embed);
+    assert!(
+        !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0701"),
+        "expected E0701 @no_heap_alloc violation, got {:?}",
+        bad_rep.diagnostics
+    );
+}
+
+#[test]
+fn phase3_numerics_linalg_fft_training_vjp_interop_and_dp_allreduce() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root_dir = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/math/numerics.tn"
+import "std/math/linalg.tn"
+import "std/math/fft.tn"
+import "std/nn/train.tn"
+import "std/nn/interop.tn"
+
+pure fn rmsnorm_scalar_loss(x List[Float], w List[Float], dy List[Float], rows Positive, k Positive, eps PosFloat) Float {
+    let y = match rmsnorm_forward(x, w, rows, k, eps) {
+        Ok(v) => v
+        Err(_) => []
+    }
+    var s = 0.0
+    var i = 0
+    while i < len(y) {
+        s = s + y[i] * dy[i]
+        i += 1
+    }
+    s
+}
+
+pub fn main() Int {
+    // =========================================================================
+    // Stage 1: Dtype Promotion, Checked Shape & Precision-Explicit MatMul
+    // =========================================================================
+    let promo_ok = match promote_dtype(Float16D, BFloat16D) {
+        Ok(d) => dtype_eq(d, Float32D)
+        Err(_) => false
+    }
+    let promo_reject_ok = match promote_dtype(Int64D, UInt64D) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let numel_ok = match checked_numel([]) { Ok(v) => v == 1, Err(_) => false } &&
+        match checked_numel([3, 0, 5]) { Ok(v) => v == 0, Err(_) => false } &&
+        match checked_numel([-1, 4]) { Ok(_) => false, Err(_) => true }
+
+    // 2^24 cancellation test: [2^24, 1, -2^24] · [1, 1, 1]
+    // StrictFloat32 => 0.0, WideFloat64 => 1.0!
+    let va List[Float32] = [16777216.0 as Float32, 1.0 as Float32, -16777216.0 as Float32]
+    let vb List[Float32] = [1.0 as Float32, 1.0 as Float32, 1.0 as Float32]
+    let m32 = match matmul_f32_contract(va, vb, 1, 3, 1, StrictFloat32) {
+        Ok(v) => v[0] as Float
+        Err(_) => -99.0
+    }
+    let m64 = match matmul_f32_contract(va, vb, 1, 3, 1, WideFloat64) {
+        Ok(v) => v[0] as Float
+        Err(_) => -99.0
+    }
+    let empty_mean_err = match reduce_mean_f64([]) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let s1_ok = promo_ok && promo_reject_ok && numel_ok &&
+        approx_eq_tol(m32, 0.0, 0.000001, 0.0) &&
+        approx_eq_tol(m64, 1.0, 0.000001, 0.0) &&
+        reduce_sum_f64_kahan([]) == 0.0 && empty_mean_err
+
+    // =========================================================================
+    // Stage 2: ExecutionPlan/StageReceipt, LU & Cholesky Solve, FFT/DFT
+    // =========================================================================
+    let caps List[DeviceCap] = [
+        DeviceCap { name = "metal0", supports_f64 = false, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 1048576, is_gpu = true },
+        DeviceCap { name = "cpu0", supports_f64 = true, supports_f16 = true, supports_bf16 = true, max_mem_bytes = 16777216, is_gpu = false },
+    ]
+    let graph List[OpRequirement] = [
+        OpRequirement { node_id = 0, op_name = "proj_f32", required_dtype = Float32D, required_accum = StrictFloat32, workspace_bytes = 1024, tensor_bytes = 4096 },
+        OpRequirement { node_id = 1, op_name = "totals_f64", required_dtype = Float32D, required_accum = WideFloat64, workspace_bytes = 2048, tensor_bytes = 8192 },
+    ]
+    let allow_pol = PlacementPolicy { keep_on_device = false, forbid_host_copy = false, pinned_device = "" }
+    let forbid_pol = PlacementPolicy { keep_on_device = false, forbid_host_copy = true, pinned_device = "" }
+    let plan_ok = match plan_graph(graph, caps, "metal0", allow_pol) {
+        Ok(p) => len(p.stages) == 2 && p.stages[0].backend_name == "metal0" && p.stages[1].backend_name == "cpu0" && p.total_copied_bytes == 8192
+        Err(_) => false
+    }
+    let forbid_ok = match plan_graph(graph, caps, "metal0", forbid_pol) {
+        Ok(_) => false
+        Err(_) => true
+    }
+
+    // LU solve: [2,1,-1; -3,-1,2; -2,1,2] x = [8,-11,-3] => x = [2, 3, -1]
+    let lu_a List[Float] = [2.0, 1.0, -1.0, -3.0, -1.0, 2.0, -2.0, 1.0, 2.0]
+    let lu_b List[Float] = [8.0, -11.0, -3.0]
+    let lu_ok = match lu_solve(lu_a, lu_b, 3) {
+        Ok(r) => approx_eq_tol(r.x[0], 2.0, 0.0000000001, 0.0000000001) &&
+            approx_eq_tol(r.x[1], 3.0, 0.0000000001, 0.0000000001) &&
+            approx_eq_tol(r.x[2], -1.0, 0.0000000001, 0.0000000001) &&
+            r.scaled_residual < 0.000000000001
+        Err(_) => false
+    }
+    let lu_sing_ok = match lu_solve([1.0, 2.0, 2.0, 4.0], [1.0, 2.0], 2) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    // Cholesky solve on SPD matrix
+    let spd_a List[Float] = [4.0, 12.0, -16.0, 12.0, 37.0, -43.0, -16.0, -43.0, 98.0]
+    let spd_b List[Float] = [20.0, 62.0, -59.0]
+    let chol_ok = match cholesky_solve(spd_a, spd_b, 3) {
+        Ok(r) => r.scaled_residual < 0.000000000001
+        Err(_) => false
+    }
+    let chol_neg_ok = match cholesky_solve([1.0, 2.0, 2.0, 1.0], [1.0, 1.0], 2) {
+        Ok(_) => false
+        Err(_) => true
+    }
+
+    // FFT radix-2 vs direct DFT reference + IFFT roundtrip + Parseval + odd-length DFT
+    let sig List[Complex] = [
+        c_new(1.0, 0.0), c_new(2.0, -1.0), c_new(-0.5, 0.5), c_new(0.25, 1.0),
+        c_new(-1.5, 0.0), c_new(0.75, -0.25), c_new(0.0, 2.0), c_new(1.25, -0.5),
+    ]
+    let dft8 = dft_reference(sig, false)
+    let fft8 = match fft_radix2(sig, false) {
+        Ok(v) => v
+        Err(_) => []
+    }
+    let ifft8 = match fft_radix2(fft8, true) {
+        Ok(v) => v
+        Err(_) => []
+    }
+    var fft_match = len(fft8) == 8 && len(ifft8) == 8
+    var fi = 0
+    while fi < 8 && fft_match {
+        if !approx_eq_tol(fft8[fi].re, dft8[fi].re, 0.0000000001, 0.0000000001) ||
+            !approx_eq_tol(fft8[fi].im, dft8[fi].im, 0.0000000001, 0.0000000001) ||
+            !approx_eq_tol(ifft8[fi].re, sig[fi].re, 0.0000000001, 0.0000000001) ||
+            !approx_eq_tol(ifft8[fi].im, sig[fi].im, 0.0000000001, 0.0000000001)
+        {
+            fft_match = false
+        }
+        fi += 1
+    }
+    let parseval_ok = approx_eq_tol(fft_energy(sig), fft_energy(fft8) / 8.0, 0.0000000001, 0.0000000001)
+    let odd_sig List[Complex] = [c_new(1.0, 0.0), c_new(-2.0, 1.0), c_new(0.5, -0.5), c_new(3.0, 0.0), c_new(-1.0, 2.0)]
+    let odd_rt = dft_reference(dft_reference(odd_sig, false), true)
+    let odd_ok = approx_eq_tol(odd_rt[2].re, 0.5, 0.0000000001, 0.0000000001) &&
+        approx_eq_tol(odd_rt[2].im, -0.5, 0.0000000001, 0.0000000001)
+    let fft_nonpow2_err = match fft_radix2(odd_sig, false) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    let s2_ok = plan_ok && forbid_ok && lu_ok && lu_sing_ok && chol_ok && chol_neg_ok &&
+        fft_match && parseval_ok && odd_ok && fft_nonpow2_err
+
+    // =========================================================================
+    // Stage 3: Custom RMSNorm VJP Finite-Diff Check (odd K=5), Mixed-Precision
+    //          Overflow-Skip + Recomputation + Checkpoint, DLPack, SafeTensors, ONNX
+    // =========================================================================
+    let rx List[Float] = [0.002, -0.003, 0.005, -0.001, 0.004, -0.004, 0.002, -0.001, 0.003, -0.002]
+    let rw List[Float] = [1.1, 0.9, 1.3, 0.8, 1.2]
+    let rdy List[Float] = [0.5, -0.3, 0.7, -0.2, 0.4, -0.6, 0.1, 0.8, -0.5, 0.2]
+    let reps PosFloat = 0.00001
+    let rg = match rmsnorm_vjp(rx, rw, rdy, 2, 5, reps) {
+        Ok(g) => g
+        Err(_) => RmsNormGrad { dx = [], dw = [] }
+    }
+    var vjp_fd_ok = len(rg.dx) == 10 && len(rg.dw) == 5
+    let fd_h = 0.000001
+    var xi = 0
+    while xi < 10 && vjp_fd_ok {
+        var xp = rx
+        var xm = rx
+        xp[xi] = rx[xi] + fd_h
+        xm[xi] = rx[xi] - fd_h
+        let num_dx = (rmsnorm_scalar_loss(xp, rw, rdy, 2, 5, reps) - rmsnorm_scalar_loss(xm, rw, rdy, 2, 5, reps)) / (2.0 * fd_h)
+        if !approx_eq_tol(rg.dx[xi], num_dx, 0.00001, 0.0001) {
+            vjp_fd_ok = false
+        }
+        xi += 1
+    }
+    var wi = 0
+    while wi < 5 && vjp_fd_ok {
+        var wp = rw
+        var wm = rw
+        wp[wi] = rw[wi] + fd_h
+        wm[wi] = rw[wi] - fd_h
+        let num_dw = (rmsnorm_scalar_loss(rx, wp, rdy, 2, 5, reps) - rmsnorm_scalar_loss(rx, wm, rdy, 2, 5, reps)) / (2.0 * fd_h)
+        if !approx_eq_tol(rg.dw[wi], num_dw, 0.00001, 0.0001) {
+            vjp_fd_ok = false
+        }
+        wi += 1
+    }
+    let bad_ops List[OpRegistration] = [OpRegistration { name = "custom_no_grad", version = 1, has_vjp = false, supports_f32 = true, supports_f64 = false }]
+    let vjp_reg_ok = match validate_training_ops([rmsnorm_op_spec()]) { Ok(c) => c == 1, Err(_) => false } &&
+        match validate_training_ops(bad_ops) { Ok(_) => false, Err(_) => true }
+
+    // Mixed-precision step + overflow skip + checkpoint save/restore
+    let tgt List[Float] = [0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5, 0.5, -0.5]
+    var w_train = rw
+    var adam_st = adamw_state_new(5)
+    var scale = 1024.0
+    var consumed NonNegative = 0
+    var committed NonNegative = 0
+    let rkey = rng_key_new(2026)
+    let st1 = match rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, false) {
+        Ok(rec) => !rec.skipped_overflow && rec.consumed_batches == 1 && rec.committed_steps == 1
+        Err(_) => false
+    }
+    let w_before_ovf = w_train[0]
+    let st2 = match rmsnorm_amp_train_step(rx, tgt, 2, 5, reps, w_train, adam_st, scale, consumed, committed, rkey, 0.8, 0.01, true) {
+        Ok(rec) => rec.skipped_overflow && rec.consumed_batches == 2 && rec.committed_steps == 1 &&
+            approx_eq_tol(rec.scale, 512.0, 0.001, 0.0) && approx_eq_tol(w_train[0], w_before_ovf, 0.0000000001, 0.0)
+        Err(_) => false
+    }
+    let ckpt = checkpoint_save(committed, consumed, scale, 2026, w_train, adam_st)
+    let ckpt_ok = match checkpoint_validate_restore(ckpt, 5) {
+        Ok(c) => c.committed_steps == 1 && c.consumed_batches == 2
+        Err(_) => false
+    }
+
+    // DLPack + SafeTensors + ONNX interop validation
+    let valid_dl = DLViewDesc {
+        dtype = Float16D, device_type = 1, shape = [2, 4], strides = [4, 1],
+        byte_offset = 0, buffer_bytes = 16, writable = true,
+        producer_stream_id = 0, consumer_stream_id = 0, stream_synced = true, active_consumers = 2,
+    }
+    let bcast_dl = DLViewDesc {
+        dtype = Float16D, device_type = 1, shape = [2, 4], strides = [0, 1],
+        byte_offset = 0, buffer_bytes = 16, writable = true,
+        producer_stream_id = 0, consumer_stream_id = 0, stream_synced = true, active_consumers = 1,
+    }
+    let unsync_dl = DLViewDesc {
+        dtype = Float16D, device_type = 1, shape = [2, 4], strides = [4, 1],
+        byte_offset = 0, buffer_bytes = 16, writable = false,
+        producer_stream_id = 1, consumer_stream_id = 2, stream_synced = false, active_consumers = 1,
+    }
+    let (c_rem1, free1) = dlpack_release_consumer(2)
+    let (c_rem2, free2) = dlpack_release_consumer(1)
+    let dl_ok = match dlpack_validate_zero_copy(valid_dl, true, false) { Ok(b) => b == 16, Err(_) => false } &&
+        match dlpack_validate_zero_copy(bcast_dl, true, false) { Ok(_) => false, Err(_) => true } &&
+        match dlpack_validate_zero_copy(unsync_dl, false, false) { Ok(_) => false, Err(_) => true } &&
+        c_rem1 == 1 && !free1 && c_rem2 == 0 && free2
+
+    let st_raw = safetensors_encode_f16(["w"], [[2]], [[1.5 as Float16, -2.5 as Float16]])
+    let st_ok = match safetensors_parse(st_raw) {
+        Ok(sf) => len(sf.entries) == 1 && sf.entries[0].dtype == "F16" && len(sf.entries[0].shape) == 1 && sf.entries[0].shape[0] == 2 &&
+            match safetensors_get_f16(sf, "w") {
+                Ok(xs) => len(xs) == 2 && approx_eq_tol(xs[0] as Float, 1.5, 0.001, 0.0) && approx_eq_tol(xs[1] as Float, -2.5, 0.001, 0.0)
+                Err(_) => false
+            }
+        Err(_) => false
+    }
+    let onnx_good List[OnnxNodeDesc] = [
+        OnnxNodeDesc { node_id = 0, op_type = "MatMul", opset = 19, is_quantized = false, has_scale = false, has_zero_point = false },
+        OnnxNodeDesc { node_id = 1, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = true },
+    ]
+    let onnx_bad List[OnnxNodeDesc] = [
+        OnnxNodeDesc { node_id = 0, op_type = "QuantizeLinear", opset = 19, is_quantized = true, has_scale = true, has_zero_point = false },
+    ]
+    let onnx_ok = match onnx_validate_graph(onnx_good, 13, 21) { Ok(c) => c == 2, Err(_) => false } &&
+        match onnx_validate_graph(onnx_bad, 13, 21) { Ok(_) => false, Err(_) => true }
+    let s3_ok = vjp_fd_ok && vjp_reg_ok && st1 && st2 && ckpt_ok && dl_ok && st_ok && onnx_ok
+
+    // =========================================================================
+    // Stage 4: Two-Rank Weighted AllReduce + Overflow Consensus + Failure Recovery
+    // =========================================================================
+    // Rank 0 processed 3 samples (avg grad [2.0, 4.0]), Rank 1 processed 1 sample (avg grad [6.0, 0.0])
+    // Weighted global grad MUST equal [(3*2 + 1*6)/4, (3*4 + 1*0)/4] = [3.0, 3.0]!
+    let dp_ok_ranks List[RankGrad] = [
+        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = false },
+    ]
+    let dp_ovf_ranks List[RankGrad] = [
+        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = true, device_lost = false },
+    ]
+    let dp_fail_ranks List[RankGrad] = [
+        RankGrad { rank = 0, valid_samples = 3, grads = [2.0, 4.0], has_overflow = false, device_lost = false },
+        RankGrad { rank = 1, valid_samples = 1, grads = [6.0, 0.0], has_overflow = false, device_lost = true },
+    ]
+    let dp_sync_ok = match dp_allreduce_weighted(dp_ok_ranks) {
+        Synced(g, total) => total == 4 && approx_eq_tol(g[0], 3.0, 0.0000000001, 0.0) && approx_eq_tol(g[1], 3.0, 0.0000000001, 0.0)
+        _ => false
+    }
+    let dp_ovf_ok = match dp_allreduce_weighted(dp_ovf_ranks) {
+        AllRanksSkipOverflow => true
+        _ => false
+    }
+    let dp_fail_ok = match dp_allreduce_weighted(dp_fail_ranks) {
+        GroupAbortRecover(r, _) => r == 1
+        _ => false
+    }
+    let s4_ok = dp_sync_ok && dp_ovf_ok && dp_fail_ok
+
+    var score = 0
+    if s1_ok { score += 1000 }
+    if s2_ok { score += 200 }
+    if s3_ok { score += 30 }
+    if s4_ok { score += 4 }
+    score
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_phase3_{}.tn", pid));
+    fs::write(&entry, src).expect("write phase3 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load phase3 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "phase3 verify failed: {:?}", rep.diagnostics);
+
+    // Expected: 1000 (Stage 1) + 200 (Stage 2) + 30 (Stage 3) + 4 (Stage 4) = 1234
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for phase3: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 1234);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_phase3_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT phase3");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success(), "AOT phase3 exited non-zero");
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        aot_out.lines().next().unwrap_or("").trim(),
+        "main() => 1234",
+        "LLVM AOT phase3 output mismatch: {aot_out}"
+    );
+}
+
+#[test]
+fn step1_for_iterator_op_overload_and_mutable_closures() {
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = r#"
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/core/iter.tn"
+import "std/collections/map.tn"
+import "std/collections/set.tn"
+import "std/collections/deque.tn"
+import "std/collections/ordered_map.tn"
+
+pub record Vec2 {
+    x Int
+    y Int
+}
+
+impl Add for Vec2 {
+    pub pure fn add(self, other Vec2) Vec2 {
+        Vec2 { x = self.x + other.x, y = self.y + other.y }
+    }
+}
+
+impl Sub for Vec2 {
+    pub pure fn sub(self, other Vec2) Vec2 {
+        Vec2 { x = self.x - other.x, y = self.y - other.y }
+    }
+}
+
+impl Mul for Vec2 {
+    pub pure fn mul(self, other Vec2) Vec2 {
+        Vec2 { x = self.x * other.x, y = self.y * other.y }
+    }
+}
+
+impl Div for Vec2 {
+    pub pure fn div(self, other Vec2) Vec2 {
+        let dx = if other.x == 0 { 1 } else { other.x }
+        let dy = if other.y == 0 { 1 } else { other.y }
+        Vec2 { x = self.x / dx, y = self.y / dy }
+    }
+}
+
+impl Neg for Vec2 {
+    pub pure fn neg(self) Vec2 {
+        Vec2 { x = -self.x, y = -self.y }
+    }
+}
+
+pub record Grid {
+    cells List[Int]
+}
+
+impl Index for Grid {
+    type Key = Int
+    type Output = Int
+    pub pure fn index(self, key Int) Int {
+        if key >= 0 && key < len(self.cells) {
+            self.cells[key]
+        } else {
+            -1
+        }
+    }
+}
+
+pub record StepIter {
+    cur Int
+    limit Int
+    step Int
+}
+
+impl Iterator for StepIter {
+    type Item = Int
+    pub pure fn next(inout self) Option[Int] {
+        if self.cur >= self.limit {
+            None
+        } else {
+            let v = self.cur
+            self.cur += self.step
+            Some(v)
+        }
+    }
+}
+
+pub fn main() Int {
+    // 1. `for ... in` over Iterator protocol (List.iter, Map.iter tuple destructure,
+    //    OrderedMap.iter, Set.iter, Deque.iter, and custom StepIter with break/continue)
+    var s1 = 0
+    let nums List[Int] = [10, 20, 30, 40]
+    for x in nums.iter() {
+        if x == 20 { continue }
+        if x == 40 { break }
+        s1 += x
+    }
+    // s1 == 10 + 30 == 40
+    var m Map[Text, Int] = Map.new()
+    m.set("a", 5)
+    m.set("b", 7)
+    var map_sum = 0
+    for (k, v) in m.iter() {
+        if len(k) == 1 {
+            map_sum += v
+        }
+    }
+    // map_sum == 12
+    var om OrderedMap[Int, Int] = OrderedMap.new()
+    om.set(3, 30)
+    om.set(1, 10)
+    om.set(2, 20)
+    var om_weighted = 0
+    var pos = 1
+    for (k, v) in om.iter() {
+        om_weighted += k * pos + v
+        pos += 1
+    }
+    // sorted order: (1,10)*pos1=11, (2,20)*pos2=24, (3,30)*pos3=39 => 74
+    var st Set[Int] = Set.new()
+    st.insert(2)
+    st.insert(4)
+    st.insert(6)
+    var set_sum = 0
+    for v in st.iter() {
+        set_sum += v
+    }
+    var dq Deque[Int] = Deque.new()
+    dq.push_back(3)
+    dq.push_back(5)
+    var dq_sum = 0
+    for v in dq.iter() {
+        dq_sum += v
+    }
+    var custom_sum = 0
+    for v in StepIter { cur = 1, limit = 10, step = 3 } {
+        custom_sum += v
+    }
+    // 1 + 4 + 7 = 12
+    let p1_ok = s1 == 40 && map_sum == 12 && om_weighted == 74 && set_sum == 12 && dq_sum == 8 && custom_sum == 12
+
+    // 2. Operator overloading: +, -, *, /, unary -, and []
+    let a = Vec2 { x = 10, y = 20 }
+    let b = Vec2 { x = 2, y = 5 }
+    let c = (a + b) - Vec2 { x = 4, y = 5 }
+    // c = (8, 20)
+    let d = (c * b) / Vec2 { x = 4, y = 10 }
+    // d = (16/4, 100/10) = (4, 10)
+    let e = -d
+    // e = (-4, -10)
+    let g = Grid { cells = [11, 22, 33] }
+    let g_ok = g[0] == 11 && g[2] == 33 && g[9] == -1
+    let p2_ok = e.x == -4 && e.y == -10 && g_ok
+
+    // 3. Mutable closure capture (primitive `var`, RC `Text`, RC `List` with `inout` method, shared across closures)
+    var count = 0
+    var tag Text = "go"
+    var acc List[Int] = []
+    let inc = |delta Int| {
+        count += delta
+        tag = tag ++ "!"
+        acc.push(count)
+        count
+    }
+    let peek = || {
+        count * 10 + len(tag) + len(acc)
+    }
+    let r1 = inc(3)
+    let r2 = inc(4)
+    count += 1
+    let r3 = peek()
+    // r1 == 3, r2 == 7, count == 8, tag == "go!!" (len 4), acc == [3, 7] (len 2)
+    // r3 == 8*10 + 4 + 2 == 86
+    let p3_ok = r1 == 3 && r2 == 7 && count == 8 && tag == "go!!" && len(acc) == 2 && acc[0] == 3 && acc[1] == 7 && r3 == 86
+
+    var score = 0
+    if p1_ok { score += 100 }
+    if p2_ok { score += 20 }
+    if p3_ok { score += 3 }
+    score
+}
+"#;
+    let pid = std::process::id();
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_step1_gp_{}.tn", pid));
+    fs::write(&entry, src).expect("write step1 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load step1 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step1 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for step1: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 123);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step1 JIT leaked Perceus objects: {:?}", stats);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_step1_gp_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT step1");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success(), "AOT step1 exited non-zero: {}", String::from_utf8_lossy(&run.stderr));
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        aot_out.contains("main() => 123") && aot_out.contains("live_objects=0"),
+        "LLVM AOT step1 output mismatch: {aot_out}"
+    );
+}
+
+#[test]
+fn step2_os_fs_net_compress_timezone_e2e() {
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let pid = std::process::id();
+    let tmp_base = std::env::temp_dir().join(format!("tenon_step2_{}", pid));
+    let _ = fs::remove_dir_all(&tmp_base);
+    let tmp_base_str = tmp_base.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"
+import "std/core/types.tn"
+import "std/os/fs.tn"
+import "std/os/io.tn"
+import "std/os/env.tn"
+import "std/os/process.tn"
+import "std/os/net.tn"
+import "std/time/time.tn"
+import "std/encoding/compress.tn"
+
+pub fn main() Int {{
+    let base = "{tmp_base_str}"
+    let sub = base ++ "/nested/dir"
+    let mk_ok = fs_mkdir_all(sub)
+
+    // 1. Streaming binary File open/write/seek/read/flush/close + stat + rename + read_dir
+    let fpath = sub ++ "/bin.dat"
+    var f_ok = false
+    match File.open(fpath, "c") {{
+        Ok(f) => {{
+            let payload = text_to_bytes("ABCDEFGH")
+            let w1 = match f.write(payload) {{ Ok(n) => n, Err(_) => -1 }}
+            let fl = f.flush()
+            let s1 = match f.seek(2, SEEK_START) {{ Ok(p) => p, Err(_) => -1 }}
+            let chunk = f.read(4)
+            let s2 = match f.seek(-2, SEEK_END) {{ Ok(p) => p, Err(_) => -1 }}
+            let tail = f.read(2)
+            let cl = f.close()
+            f_ok = w1 == 8 && fl && s1 == 2 && bytes_to_text(chunk) == "CDEF" && s2 == 6 && bytes_to_text(tail) == "GH" && cl
+        }}
+        Err(_) => {{ f_ok = false }}
+    }}
+    let st = fs_stat(fpath)
+    let rpath = sub ++ "/bin_renamed.dat"
+    let ren_ok = fs_rename(fpath, rpath)
+    let entries = fs_read_dir(sub)
+    let fs_ok = mk_ok && f_ok && st.exists && st.is_file && !st.is_dir && st.size == 8 && st.mtime_ms > 0 && ren_ok && len(entries) == 1 && entries[0] == "bin_renamed.dat"
+
+    // 2. Env.set + Direct non-shell Process.spawn_capture (stdout & stderr separate!)
+    let env_ok = Env.set("TENON_STEP2_KEY", "hello_env") && match Env.get("TENON_STEP2_KEY") {{
+        Some(v) => v == "hello_env"
+        None => false
+    }}
+    let cmd = Process.spawn_capture("/bin/echo", ["alpha;not_shell", "beta"])
+    let proc_ok = env_ok && cmd.is_ok() && cmd.stdout == "alpha;not_shell beta\n" && cmd.stderr == ""
+
+    // 3. UDP loopback + DNS lookup + Unix Domain Socket loopback
+    var udp_ok = false
+    match udp_bind("127.0.0.1:0") {{
+        Ok(srv) => {{
+            let port = srv.local_port()
+            match udp_bind("127.0.0.1:0") {{
+                Ok(cli) => {{
+                    let sent = cli.send_to(text_to_bytes("ping-udp"), "127.0.0.1:" ++ int_to_text(port))
+                    let (recv_b, peer) = srv.recv_from(64)
+                    udp_ok = sent == 8 && bytes_to_text(recv_b) == "ping-udp" && len(peer) > 0
+                    cli.close()
+                }}
+                Err(_) => {{}}
+            }}
+            srv.close()
+        }}
+        Err(_) => {{}}
+    }}
+    let dns = dns_lookup("localhost")
+    let dns_ok = len(dns) >= 1
+
+    var unix_ok = false
+    let sock_path = base ++ "/ipc.sock"
+    match unix_listen(sock_path) {{
+        Ok(ul) => {{
+            match unix_connect(sock_path) {{
+                Ok(uc) => {{
+                    match ul.accept() {{
+                        Ok(us) => {{
+                            let wn = uc.write(text_to_bytes("unix-hi"))
+                            let rb = us.read(32)
+                            unix_ok = wn == 7 && bytes_to_text(rb) == "unix-hi"
+                            us.close()
+                        }}
+                        Err(_) => {{}}
+                    }}
+                    uc.close()
+                }}
+                Err(_) => {{}}
+            }}
+            ul.close()
+        }}
+        Err(_) => {{}}
+    }}
+    let net_ok = udp_ok && dns_ok && unix_ok
+
+    // 4. TimeZone (IANA + US DST winter vs summer) & ZonedDateTime RFC3339
+    let wall_ok = now_unix_secs() > 1700000000
+    let tz_ny = match TimeZone.from_iana("America/New_York") {{
+        Ok(tz) => tz
+        Err(_) => TimeZone.utc()
+    }}
+    let tz_sh = match TimeZone.from_iana("Asia/Shanghai") {{
+        Ok(tz) => tz
+        Err(_) => TimeZone.utc()
+    }}
+    // 2025-01-15T12:00:00Z (winter -> EST -05:00) vs 2025-07-15T12:00:00Z (summer -> EDT -04:00)
+    let winter_ts = datetime_to_unix_secs(DateTime {{ year = 2025, month = 1, day = 15, hour = 12, minute = 0, second = 0 }})
+    let summer_ts = datetime_to_unix_secs(DateTime {{ year = 2025, month = 7, day = 15, hour = 12, minute = 0, second = 0 }})
+    let z_win = ZonedDateTime.from_unix_secs(winter_ts, tz_ny)
+    let z_sum = ZonedDateTime.from_unix_secs(summer_ts, tz_ny)
+    let z_sh = z_sum.in_zone(tz_sh)
+    let parsed_ok = match ZonedDateTime.parse_rfc3339_zoned("2025-07-15T20:00:00+08:00") {{
+        Ok(zp) => zp.to_unix_secs() == summer_ts
+        Err(_) => false
+    }}
+    let tz_ok = wall_ok && z_win.to_rfc3339() == "2025-01-15T07:00:00-05:00" &&
+        z_sum.to_rfc3339() == "2025-07-15T08:00:00-04:00" &&
+        z_sh.to_rfc3339() == "2025-07-15T20:00:00+08:00" &&
+        parsed_ok
+
+    // 5. Pure Tenon GZIP & Zlib compression + real OS `/usr/bin/gzip` roundtrip interop!
+    let msg = "Tenon verified compression: repeat repeat repeat repeat repeat 0123456789 0123456789!"
+    let raw = text_to_bytes(msg)
+    let gz = gzip_compress(raw)
+    let gz_smaller = bytes_len(gz) < bytes_len(raw)
+    let gz_rt = match gzip_decompress(gz) {{
+        Ok(b) => bytes_to_text(b) == msg
+        Err(_) => false
+    }}
+    let zl = zlib_compress(raw)
+    let zl_rt = match zlib_decompress(zl) {{
+        Ok(b) => bytes_to_text(b) == msg
+        Err(_) => false
+    }}
+    // Write Tenon `.gz` -> decompress with real system `gzip -dc`
+    let gz_path = sub ++ "/tenon_out.gz"
+    let _ = fs_write_bytes(gz_path, gz)
+    let sys_gunzip = Process.spawn_capture("/usr/bin/gzip", ["-dc", gz_path])
+    let interop_out_ok = sys_gunzip.is_ok() && sys_gunzip.stdout == msg
+    // Compress a text file with real system `gzip -k -f` -> decompress with Tenon `gzip_decompress`!
+    let sys_plain = sub ++ "/sys_in.txt"
+    let _ = fs_write(sys_plain, msg ++ msg ++ msg)
+    let sys_gzip = Process.spawn_capture("/usr/bin/gzip", ["-k", "-f", sys_plain])
+    let interop_in_ok = sys_gzip.is_ok() && match fs_read_bytes(sys_plain ++ ".gz") {{
+        Ok(sys_gz_bytes) => match gzip_decompress(sys_gz_bytes) {{
+            Ok(dec) => bytes_to_text(dec) == (msg ++ msg ++ msg)
+            Err(_) => false
+        }}
+        Err(_) => false
+    }}
+    let comp_ok = gz_smaller && gz_rt && zl_rt && interop_out_ok && interop_in_ok
+
+    let clean_ok = fs_remove_dir_all(base) && !fs_exists(base)
+
+    var score = 0
+    if fs_ok && clean_ok {{ score += 10000 }}
+    if proc_ok {{ score += 2000 }}
+    if net_ok {{ score += 300 }}
+    if tz_ok {{ score += 40 }}
+    if comp_ok {{ score += 5 }}
+    println("SCORE=" ++ int_to_text(score))
+    if score == 12345 {{ 0 }} else {{ score }}
+}}
+"#,
+        tmp_base_str = tmp_base_str
+    );
+
+    let entry = root_dir
+        .join("target")
+        .join(format!("test_step2_os_{}.tn", pid));
+    fs::write(&entry, &src).expect("write step2 test");
+    let prog = tenon_syntax::load_program_with_imports(&entry).expect("load step2 test");
+    let _ = fs::remove_file(&entry);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step2 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for step2: {e}"));
+        assert_eq!(jit.call_0("main").unwrap(), 0);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step2 JIT leaked Perceus objects: {:?}", stats);
+    }
+
+    let bin = std::env::temp_dir().join(format!("tenon_step2_os_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("LLVM AOT step2");
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_dir_all(&tmp_base);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("SCORE=12345"),
+        "AOT step2 mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn step3_runtime_panic_and_assert_stack_backtrace() {
+    let src = r#"
+pub fn leaf(tag Text) Int {
+    let msg = "boom:" ++ tag
+    panic(msg)
+    0
+}
+
+pub fn middle(n Int) Int {
+    let tmp List[Int] = [1, 2, n]
+    leaf(if len(tmp) == 3 { "depth3" } else { "other" })
+}
+
+pub fn main() Int {
+    middle(42)
+}
+"#;
+    let prog = tenon_syntax::parse(src).expect("parse step3 panic");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step3 verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT unwinds cleanly with full stack backtrace & ZERO leaked Perceus objects!
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step3");
+        let err = jit.call_0("main").expect_err("panic must return Err in JIT");
+        assert!(
+            err.contains("TENON PANIC: boom:depth3")
+                && err.contains("stack backtrace:")
+                && err.contains("leaf")
+                && err.contains("middle")
+                && err.contains("main"),
+            "JIT panic backtrace missing expected frames: {err}"
+        );
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT panic leaked Perceus objects: {:?}", stats);
+    }
+
+    // 2. LLVM AOT -O2 prints full Tenon stack backtrace to stderr and exits 101!
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_step3_panic_{}", pid));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT step3 panic");
+    let _ = fs::remove_file(&bin);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert_eq!(run.status.code(), Some(101), "expected exit 101, stderr={stderr}");
+    assert!(
+        stderr.contains("TENON PANIC: boom:depth3")
+            && stderr.contains("stack backtrace:")
+            && stderr.contains("leaf")
+            && stderr.contains("middle")
+            && stderr.contains("main"),
+        "AOT panic backtrace missing expected frames: {stderr}"
+    );
+}
+
+#[test]
+fn step4_cfg_async_await_in_control_flow() {
+    let src = r#"
+pub async fn async_double(x Int) Int {
+    let y = await yield_val(x)
+    y * 2
+}
+
+pub async fn async_while_and_rc(n Int, prefix Text) Text {
+    var acc Text = prefix
+    var i = 0
+    while i < n {
+        i += 1
+        if i == 2 {
+            continue
+        }
+        let v = await async_double(i)
+        if v >= 8 {
+            break
+        }
+        acc = acc ++ "!"
+    }
+    acc
+}
+
+pub async fn async_if_match_and_expr(opt Option[Int], flag Bool) Int {
+    // 1. `await` inside `if`/`else` expression
+    let branch_v = if flag {
+        await async_double(10)
+    } else {
+        await async_double(3)
+    }
+    // 2. `await` inside `match` arm + early return
+    let match_v = match opt {
+        Some(k) => {
+            let dk = await async_double(k)
+            if dk < 0 {
+                return -99
+            }
+            dk + 1
+        }
+        None => await yield_val(5)
+    }
+    // 3. Multiple `await`s inside one expression
+    let expr_v = (await async_double(2)) + (await async_double(3))
+    // 4. `await` inside `for` loop
+    var fsum = 0
+    let xs List[Int] = [1, 2, 3]
+    for item in xs {
+        fsum += await async_double(item)
+    }
+    branch_v + match_v + expr_v + fsum
+}
+
+pub fn main() Int {
+    // n=5: i=1 (v=2, "!"), i=2 (continue), i=3 (v=6, "!"), i=4 (v=8, break) => "go!!" (len 4)
+    let s = block_on(async_while_and_rc(5, "go"))
+    // branch_v = 20, match_v = 15 (k=7 -> 14+1), expr_v = 4+6=10, fsum = 2+4+6=12 => 57
+    let v1 = block_on(async_if_match_and_expr(Some(7), true))
+    // early return path: k=-1 -> dk=-2 < 0 => -99
+    let v2 = block_on(async_if_match_and_expr(Some(-1), false))
+    // None path: branch_v=6, match_v=5, expr_v=10, fsum=12 => 33
+    let v3 = block_on(async_if_match_and_expr(None, false))
+    if s == "go!!" && v1 == 57 && v2 == -99 && v3 == 33 {
+        420
+    } else {
+        -1
+    }
+}
+"#;
+    let prog = tenon_syntax::parse(src).expect("parse step4 async cfg");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step4 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step4");
+        assert_eq!(jit.call_0("main").unwrap(), 420);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step4 JIT leaked Perceus objects: {:?}", stats);
+        assert!(stats.async_suspends > 0, "expected async suspensions: {:?}", stats);
+    }
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_step4_async_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT step4");
+    let _ = fs::remove_file(&bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("main() => 420") && aot_out.contains("live_objects=0"),
+        "AOT step4 mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn step5_drop_raii_and_weak_cycle_breaking() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = r#"
+import "std/core/ops.tn"
+
+record Resource {
+    id Int,
+    log AtomicInt,
+}
+
+impl Drop for Resource {
+    pub fn drop(inout self) {
+        let _ = atomic_fetch_add(self.log, self.id, 0)
+    }
+}
+
+record Guard[T] {
+    val T,
+    log AtomicInt,
+}
+
+impl[T] Drop for Guard[T] {
+    pub fn drop(inout self) {
+        let _ = atomic_fetch_add(self.log, 1000, 0)
+    }
+}
+
+enum Handle {
+    Open(Int, AtomicInt),
+    Closed(AtomicInt),
+}
+
+impl Drop for Handle {
+    pub fn drop(inout self) {
+        match self {
+            Open(code, log) => {
+                let _ = atomic_fetch_add(log, code, 0)
+            }
+            Closed(log) => {
+                let _ = atomic_fetch_add(log, 1, 0)
+            }
+        }
+    }
+}
+
+record Node {
+    id Int,
+    dropped AtomicInt,
+    children Mutex[List[Node]],
+    parent Mutex[Option[Weak[Node]]],
+}
+
+impl Drop for Node {
+    pub fn drop(inout self) {
+        let _ = atomic_fetch_add(self.dropped, self.id, 0)
+    }
+}
+
+fn early_return_resource(log AtomicInt, trigger Bool) Int {
+    let r = Resource { id = 7, log = log }
+    if trigger {
+        return r.id
+    }
+    0
+}
+
+fn run_cycle_test(dropped AtomicInt) Int {
+    let root = Node {
+        id = 100,
+        dropped = dropped,
+        children = mutex_new([]),
+        parent = mutex_new(None),
+    }
+    let child = Node {
+        id = 200,
+        dropped = dropped,
+        children = mutex_new([]),
+        parent = mutex_new(Some(weak_new(root))),
+    }
+    let _ = mutex_lock(root.children)
+    let _ = mutex_set(root.children, [child])
+    let _ = mutex_unlock(root.children)
+
+    // Verify child can upgrade Weak[Node] -> Some(root) while root is alive
+    let _ = mutex_lock(root.children)
+    let kids = mutex_get(root.children)
+    let _ = mutex_unlock(root.children)
+    var seen_parent = 0
+    if len(kids) == 1 {
+        let c0 = kids[0]
+        let _ = mutex_lock(c0.parent)
+        let opt_w = mutex_get(c0.parent)
+        let _ = mutex_unlock(c0.parent)
+        match opt_w {
+            Some(w) => {
+                if w.is_alive() {
+                    match w.upgrade() {
+                        Some(p) => { seen_parent = p.id }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    seen_parent
+}
+
+pub fn main() Int {
+    let log = atomic_new(0)
+    // 1. Scope exit + variable reassignment: 10 + 20 = 30
+    {
+        var r = Resource { id = 10, log = log }
+        r = Resource { id = 20, log = log }
+    }
+    let after_basic = atomic_load(log, 0)
+    if after_basic != 30 { return -1 }
+
+    // 2. Early return drops local Resource: +7 => 37
+    let rv = early_return_resource(log, true)
+    if rv != 7 || atomic_load(log, 0) != 37 { return -2 }
+
+    // 3. Nested containers List[Resource] + Option[Resource]: +3 + 4 + 5 = 49
+    {
+        let xs List[Resource] = [
+            Resource { id = 3, log = log },
+            Resource { id = 4, log = log },
+        ]
+        let opt Option[Resource] = Some(Resource { id = 5, log = log })
+        if len(xs) != 2 || opt.is_none() { return -3 }
+    }
+    if atomic_load(log, 0) != 49 { return -4 }
+
+    // 4. Generic `impl[T] Drop for Guard[T]` (Int and Text instantiations): +2000 => 2049
+    {
+        let g1 Guard[Int] = Guard { val = 42, log = log }
+        let g2 Guard[Text] = Guard { val = "hi", log = log }
+        if g1.val != 42 || len(g2.val) != 2 { return -5 }
+    }
+    if atomic_load(log, 0) != 2049 { return -6 }
+
+    // 5. Enum `impl Drop for Handle`: +50 + 1 = 2100
+    {
+        let h1 = Handle.Open(50, log)
+        let h2 = Handle.Closed(log)
+        match h1 { Open(_, _) => {} Closed(_) => { return -7 } }
+        match h2 { Closed(_) => {} Open(_, _) => { return -8 } }
+    }
+    if atomic_load(log, 0) != 2100 { return -9 }
+
+    // 6. Weak[Resource] liveness & upgrade before/after strong drop
+    var saved Option[Weak[Resource]] = None
+    {
+        let target = Resource { id = 9, log = log }
+        let w = weak_new(target)
+        if !w.is_alive() { return -10 }
+        match w.upgrade() {
+            Some(u) => { if u.id != 9 { return -11 } }
+            None => { return -12 }
+        }
+        saved = Some(w)
+    }
+    // `target` dropped (+9 => 2109), weak reference must now be dead
+    if atomic_load(log, 0) != 2109 { return -13 }
+    match saved {
+        Some(w) => {
+            if w.is_alive() { return -14 }
+            match w.upgrade() {
+                Some(_) => { return -15 }
+                None => {}
+            }
+        }
+        None => { return -16 }
+    }
+
+    // 7. Parent <-> Child graph with Weak[Node] breaks reference cycle & invokes Drop on both
+    let node_drops = atomic_new(0)
+    let seen = run_cycle_test(node_drops)
+    if seen != 100 { return -17 }
+    if atomic_load(node_drops, 0) != 300 { return -18 }
+
+    555
+}
+"#;
+    let tmp_file = root.join(format!("test_step5_drop_weak_{}.tn", std::process::id()));
+    fs::write(&tmp_file, src).expect("write step5 source");
+    let prog = tenon_syntax::load_program_with_imports(&tmp_file)
+        .expect("parse+load step5 drop/weak");
+    let _ = fs::remove_file(&tmp_file);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "step5 verify failed: {:?}", rep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step5");
+        let jit_res = jit.call_0("main").expect("JIT call main step5");
+        assert_eq!(jit_res, 555, "step5 JIT result mismatch");
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step5 JIT leaked Perceus objects: {:?}", stats);
+    }
+
+    let pid = std::process::id();
+    let bin = std::env::temp_dir().join(format!("tenon_step5_drop_weak_{}", pid));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &bin, &opts).expect("AOT step5");
+    let _ = fs::remove_file(&bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("main() => 555") && aot_out.contains("live_objects=0"),
+        "AOT step5 mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn step6_c_abi_byval_structs_and_callbacks() {
+    // Part A: Real libc `qsort` with Tenon callback `c_fn_ptr(cmp_i32)` on BOTH Cranelift JIT AND LLVM AOT -O2!
+    let qsort_src = r#"
+extern "C" fn qsort(base MutPtr[CVoid], nmemb UInt64, size UInt64, compar Ptr[CVoid])
+
+fn cmp_i32(a Ptr[Int32], b Ptr[Int32]) Int32 {
+    let va = unsafe { ptr_read(a) }
+    let vb = unsafe { ptr_read(b) }
+    if va < vb { return -1 as Int32 }
+    if va > vb { return 1 as Int32 }
+    0 as Int32
+}
+
+pub fn main() Int {
+    var arr [Int32; 5] = [42 as Int32, -7 as Int32, 19 as Int32, 3 as Int32, 100 as Int32]
+    unsafe {
+        qsort(mut_ptr_of(arr), 5 as UInt64, 4 as UInt64, c_fn_ptr(cmp_i32))
+    }
+    if arr[0] == (-7 as Int32) && arr[1] == (3 as Int32) && arr[2] == (19 as Int32) && arr[3] == (42 as Int32) && arr[4] == (100 as Int32) {
+        777
+    } else {
+        -1
+    }
+}
+"#;
+    let qprog = tenon_syntax::parse(qsort_src).expect("parse step6 qsort");
+    let qrep = tenon_verify::check_program(&qprog);
+    assert!(qrep.ok, "step6 qsort verify failed: {:?}", qrep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&qprog).expect("JIT compile step6 qsort");
+        assert_eq!(jit.call_0("main").unwrap(), 777);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step6 JIT qsort leaked objects: {:?}", stats);
+    }
+
+    let pid = std::process::id();
+    let qbin = std::env::temp_dir().join(format!("tenon_step6_qsort_{}", pid));
+    let mut qopts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    qopts.apply_verified_mir(&qrep.mir);
+    let (_, qrun) = compile_and_run_for_test(&qprog, &qbin, &qopts).expect("AOT step6 qsort");
+    let _ = fs::remove_file(&qbin);
+    let qout = String::from_utf8_lossy(&qrun.stdout);
+    assert!(
+        qrun.status.success() && qout.contains("main() => 777") && qout.contains("live_objects=0"),
+        "AOT step6 qsort mismatch: status={:?} stdout={} stderr={}",
+        qrun.status,
+        qout,
+        String::from_utf8_lossy(&qrun.stderr)
+    );
+
+    // Part B: Full C ABI by-value @repr(C) structs (8B int, 16B HFA, 16B int, 16B mixed, 32B sret/byval),
+    // C->Tenon callbacks taking/returning by-value structs, and @export by-value structs!
+    let c_helper = r#"
+#include <stdint.h>
+
+typedef struct { int32_t x; int32_t y; } Vec2;
+typedef struct { double x; double y; } Point2D;
+typedef struct { int64_t a; int64_t b; } Pair64;
+typedef struct { int32_t tag; double val; } Mixed;
+typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; } Big4;
+
+extern Vec2 tenon_export_vec2(Vec2 v);
+extern Big4 tenon_export_big4(Big4 b);
+
+Vec2 c_add_vec2(Vec2 a, Vec2 b) {
+    Vec2 r = { a.x + b.x, a.y + b.y };
+    return r;
+}
+
+Point2D c_scale_point(Point2D p, double s) {
+    Point2D r = { p.x * s, p.y * s };
+    return r;
+}
+
+Pair64 c_swap_pair(Pair64 p) {
+    Pair64 r = { p.b, p.a };
+    return r;
+}
+
+Mixed c_bump_mixed(Mixed m, int32_t d) {
+    Mixed r = { m.tag + d, m.val + (double)d };
+    return r;
+}
+
+Big4 c_add_big4(Big4 a, Big4 b) {
+    Big4 r = { a.a + b.a, a.b + b.b, a.c + b.c, a.d + b.d };
+    return r;
+}
+
+int32_t c_apply_i32(int32_t x, int32_t (*cb)(int32_t)) {
+    return cb(x) + cb(x + 1);
+}
+
+Vec2 c_map_vec2(Vec2 v, Vec2 (*cb)(Vec2)) {
+    return cb(v);
+}
+
+Big4 c_map_big4(Big4 b, Big4 (*cb)(Big4)) {
+    return cb(b);
+}
+
+int64_t c_call_tenon_exports(void) {
+    Vec2 v = { 10, 20 };
+    Vec2 vr = tenon_export_vec2(v);
+    Big4 b = { 1, 2, 3, 4 };
+    Big4 br = tenon_export_big4(b);
+    return (int64_t)vr.x + (int64_t)vr.y + br.a + br.b + br.c + br.d;
+}
+"#;
+    let c_path = std::env::temp_dir().join(format!("tenon_step6_cabi_{}.c", pid));
+    fs::write(&c_path, c_helper).expect("write step6 C helper");
+
+    let abi_src = r#"
+@repr(C)
+record Vec2 { x Int32, y Int32 }
+
+@repr(C)
+record Point2D { x Float64, y Float64 }
+
+@repr(C)
+record Pair64 { a Int64, b Int64 }
+
+@repr(C)
+record Mixed { tag Int32, val Float64 }
+
+@repr(C)
+record Big4 { a Int64, b Int64, c Int64, d Int64 }
+
+extern "C" fn c_add_vec2(a Vec2, b Vec2) Vec2
+extern "C" fn c_scale_point(p Point2D, s Float64) Point2D
+extern "C" fn c_swap_pair(p Pair64) Pair64
+extern "C" fn c_bump_mixed(m Mixed, d Int32) Mixed
+extern "C" fn c_add_big4(a Big4, b Big4) Big4
+extern "C" fn c_apply_i32(x Int32, cb Ptr[CVoid]) Int32
+extern "C" fn c_map_vec2(v Vec2, cb Ptr[CVoid]) Vec2
+extern "C" fn c_map_big4(b Big4, cb Ptr[CVoid]) Big4
+extern "C" fn c_call_tenon_exports() Int64
+
+fn cb_triple(x Int32) Int32 {
+    x * (3 as Int32)
+}
+
+fn cb_flip_vec2(v Vec2) Vec2 {
+    Vec2 { x = v.y * (2 as Int32), y = v.x + (5 as Int32) }
+}
+
+fn cb_inc_big4(b Big4) Big4 {
+    Big4 { a = b.a + 10, b = b.b + 20, c = b.c + 30, d = b.d + 40 }
+}
+
+@export("tenon_export_vec2")
+pub fn exp_vec2(v Vec2) Vec2 {
+    Vec2 { x = v.x + (1 as Int32), y = v.y + (2 as Int32) }
+}
+
+@export("tenon_export_big4")
+pub fn exp_big4(b Big4) Big4 {
+    Big4 { a = b.a * 10, b = b.b * 10, c = b.c * 10, d = b.d * 10 }
+}
+
+pub fn main() Int {
+    let v = unsafe { c_add_vec2(Vec2 { x = 3 as Int32, y = 4 as Int32 }, Vec2 { x = 10 as Int32, y = 20 as Int32 }) }
+    if v.x != (13 as Int32) || v.y != (24 as Int32) { return -1 }
+
+    let pt = unsafe { c_scale_point(Point2D { x = 1.5, y = -2.25 }, 4.0) }
+    if pt.x != 6.0 || pt.y != -9.0 { return -2 }
+
+    let pr = unsafe { c_swap_pair(Pair64 { a = 111, b = 222 }) }
+    if pr.a != 222 || pr.b != 111 { return -3 }
+
+    let mx = unsafe { c_bump_mixed(Mixed { tag = 7 as Int32, val = 2.5 }, 3 as Int32) }
+    if mx.tag != (10 as Int32) || mx.val != 5.5 { return -4 }
+
+    let bg = unsafe {
+        c_add_big4(
+            Big4 { a = 1, b = 2, c = 3, d = 4 },
+            Big4 { a = 10, b = 20, c = 30, d = 40 },
+        )
+    }
+    if bg.a != 11 || bg.b != 22 || bg.c != 33 || bg.d != 44 { return -5 }
+
+    // Callbacks: scalar, 8B by-value struct, 32B sret/byval struct
+    let r_cb = unsafe { c_apply_i32(4 as Int32, c_fn_ptr(cb_triple)) }
+    // 4*3 + 5*3 = 27
+    if r_cb != (27 as Int32) { return -6 }
+
+    let v_cb = unsafe { c_map_vec2(Vec2 { x = 7 as Int32, y = 9 as Int32 }, c_fn_ptr(cb_flip_vec2)) }
+    if v_cb.x != (18 as Int32) || v_cb.y != (12 as Int32) { return -7 }
+
+    let b_cb = unsafe { c_map_big4(Big4 { a = 1, b = 2, c = 3, d = 4 }, c_fn_ptr(cb_inc_big4)) }
+    if b_cb.a != 11 || b_cb.b != 22 || b_cb.c != 33 || b_cb.d != 44 { return -8 }
+
+    // C calling @export Tenon functions with by-value Vec2 & Big4:
+    // (11 + 22) + (10 + 20 + 30 + 40) = 133
+    let exp_sum = unsafe { c_call_tenon_exports() }
+    if exp_sum != 133 { return -9 }
+
+    666
+}
+"#;
+    let aprog = tenon_syntax::parse(abi_src).expect("parse step6 c abi");
+    let arep = tenon_verify::check_program(&aprog);
+    assert!(arep.ok, "step6 c abi verify failed: {:?}", arep.diagnostics);
+
+    let abin = std::env::temp_dir().join(format!("tenon_step6_cabi_{}", pid));
+    let mut aopts = BuildOptions {
+        opt_level: "O2".into(),
+        extra_c_sources: vec![c_path.clone()],
+        ..Default::default()
+    };
+    aopts.apply_verified_mir(&arep.mir);
+    let (_, arun) = compile_and_run_for_test(&aprog, &abin, &aopts).expect("AOT step6 c abi");
+    let _ = fs::remove_file(&abin);
+    let _ = fs::remove_file(&c_path);
+    let aout = String::from_utf8_lossy(&arun.stdout);
+    assert!(
+        arun.status.success() && aout.contains("main() => 666") && aout.contains("live_objects=0"),
+        "AOT step6 c abi mismatch: status={:?} stdout={} stderr={}",
+        arun.status,
+        aout,
+        String::from_utf8_lossy(&arun.stderr)
+    );
+}
+
+#[test]
+fn step7_incremental_package_build_cache() {
+    let pid = std::process::id();
+    let ws = std::env::temp_dir().join(format!("tenon_step7_inc_ws_{}", pid));
+    let _ = fs::remove_dir_all(&ws);
+    let math_dir = ws.join("pkg_math");
+    let app_dir = ws.join("app_main");
+    let cache_dir = ws.join("cache");
+    fs::create_dir_all(&math_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(
+        math_dir.join("tenon.toml"),
+        "[package]\nname = \"pkg_math\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        math_dir.join("math.tn"),
+        "pub pure fn triple_plus(x Int) Int {\n    x * 3 + 12\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("tenon.toml"),
+        "[package]\nname = \"app_main\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_math]\npath = \"../pkg_math\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("main.tn"),
+        "import pkg_math\n\npub fn main() Int {\n    pkg_math.triple_plus(10)\n}\n",
+    )
+    .unwrap();
+
+    let bin = ws.join("app_bin");
+    let cache_disabled = std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
+        || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1");
+
+    // Helper to load, verify, build, and run
+    let build_and_run = |expected_val: i64| -> BuildArtifact {
+        let prog = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production)
+            .expect("load multi-pkg workspace");
+        let rep = tenon_verify::check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+        let mut opts = BuildOptions {
+            opt_level: "O2".into(),
+            build_cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        opts.apply_verified_mir(&rep.mir);
+        let art = compile_with_options(&prog, &bin, &opts).expect("AOT incremental compile");
+        let run = Command::new(&bin).output().expect("run incremental binary");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success()
+                && stdout.contains(&format!("main() => {}", expected_val)),
+            "unexpected run output (expected {}): status={:?} stdout={} stderr={}",
+            expected_val,
+            run.status,
+            stdout,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        art
+    };
+
+    // 1. Cold build: compiles pkg_math unit + app_main unit + runtime (>= 3 compiled, 0 cached)
+    let a1 = build_and_run(42);
+    if !cache_disabled {
+        assert_eq!(a1.cached_objects, 0, "cold build should have 0 cache hits: {:?}", a1);
+        assert!(a1.compiled_objects >= 3, "expected >= 3 units compiled (2 pkgs + rt): {:?}", a1);
+    }
+
+    // 2. Unchanged rebuild: 100% cache hit (0 compiled!)
+    let a2 = build_and_run(42);
+    if !cache_disabled {
+        assert_eq!(a2.compiled_objects, 0, "unchanged rebuild should compile 0 objects: {:?}", a2);
+        assert!(a2.cached_objects >= 3, "unchanged rebuild should hit >= 3 objects: {:?}", a2);
+    }
+
+    // 3. Edit ONLY app_main/main.tn (do NOT touch pkg_math): pkg_math + rt HIT cache, ONLY app_main recompiles!
+    fs::write(
+        app_dir.join("main.tn"),
+        "import pkg_math\n\npub fn main() Int {\n    pkg_math.triple_plus(29)\n}\n",
+    )
+    .unwrap();
+    let a3 = build_and_run(99);
+    if !cache_disabled {
+        assert_eq!(a3.compiled_objects, 1, "editing only app_main should recompile exactly 1 unit: {:?}", a3);
+        assert!(a3.cached_objects >= 2, "pkg_math + rt should remain cached: {:?}", a3);
+    }
+
+    // 4. Edit pkg_math/math.tn: pkg_math invalidates cleanly and produces updated result!
+    fs::write(
+        math_dir.join("math.tn"),
+        "pub pure fn triple_plus(x Int) Int {\n    x * 4 + 1\n}\n",
+    )
+    .unwrap();
+    let a4 = build_and_run(117);
+    if !cache_disabled {
+        assert!(a4.compiled_objects >= 1, "editing pkg_math must invalidate and recompile: {:?}", a4);
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn stdlib_raii_drop_handles_auto_close_and_byte_io_zero_leaks() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "tenon_raii_stdlib_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let test_file = tmp_dir.join("raii_drop.bin");
+    let test_file_str = test_file.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"import "std/core/ops.tn"
+import "std/os/fs.tn"
+import "std/os/net.tn"
+import "std/net/reactor.tn"
+
+fn generic_write[W ByteWriter](w W, data Bytes) Int {{
+    w.write_bytes(data)
+}}
+
+fn generic_read[R ByteReader](r R, max_bytes Int) Bytes {{
+    r.read_bytes(max_bytes)
+}}
+
+fn open_and_auto_drop_file(path Text) AtomicInt {{
+    match File.open(path, "wb") {{
+        Ok(f) => {{
+            let st = f.open_state
+            let _ = generic_write(f, text_to_bytes("RAII_OK"))
+            // Deliberately do NOT call f.close(): Drop must flush & close automatically!
+            st
+        }}
+        Err(_) => atomic_new(-1)
+    }}
+}}
+
+fn open_and_auto_drop_sockets() (AtomicInt, AtomicInt, AtomicInt) {{
+    let st_tcp = match tcp_listen("127.0.0.1:0") {{
+        Ok(l) => l.open_state
+        Err(_) => atomic_new(-1)
+    }}
+    let st_udp = match udp_bind("127.0.0.1:0") {{
+        Ok(u) => u.open_state
+        Err(_) => atomic_new(-1)
+    }}
+    let st_rx = match reactor_open() {{
+        Ok(r) => r.open_state
+        Err(_) => atomic_new(-1)
+    }}
+    (st_tcp, st_udp, st_rx)
+}}
+
+pub fn main() Int {{
+    let path = "{path}"
+    let file_state = open_and_auto_drop_file(path)
+    // Auto-drop MUST have flipped open_state to 0
+    if atomic_load(file_state, 2) != 0 {{
+        return -1
+    }}
+
+    // Read back via ByteReader + explicit idempotent close (followed by Drop at scope exit)
+    let read_ok = match File.open(path, "rb") {{
+        Ok(rf) => {{
+            if !rf.is_open() {{ return -2 }}
+            let got = generic_read(rf, 32)
+            let c1 = rf.close()
+            let c2 = rf.close() // idempotent double-close must return false and not crash!
+            if !c1 || c2 || rf.is_open() {{ return -3 }}
+            if bytes_to_text(got) == "RAII_OK" {{ 1 }} else {{ 0 }}
+        }}
+        Err(_) => 0
+    }}
+    if read_ok != 1 {{
+        return -4
+    }}
+
+    let (st_tcp, st_udp, st_rx) = open_and_auto_drop_sockets()
+    if atomic_load(st_tcp, 2) != 0 {{ return -5 }}
+    if atomic_load(st_udp, 2) != 0 {{ return -6 }}
+    if atomic_load(st_rx, 2) != 0 {{ return -7 }}
+
+    let _ = fs_remove_file(path)
+    0
+}}
+"#,
+        path = test_file_str
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let main_path = root.join(format!("test_raii_stdlib_{}.tn", std::process::id()));
+    std::fs::write(&main_path, &src).unwrap();
+    let prog = tenon_syntax::load_program_with_imports(&main_path)
+        .expect("load_program_with_imports failed");
+    let _ = std::fs::remove_file(&main_path);
+    let report = tenon_verify::check_program(&prog);
+    assert!(
+        report.ok,
+        "verifier failed: {:?}",
+        report.diagnostics
+    );
+
+    // 1. Cranelift JIT verification (zero leaks)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT failed");
+        let jit_res = jit.call_0("main").expect("JIT call main failed");
+        assert_eq!(jit_res, 0, "JIT unexpected result");
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT leaked objects: {:?}", stats);
+    }
+
+    // 2. LLVM AOT -O2 verification (zero leaks)
+    let bin = tmp_dir.join("raii_stdlib_bin");
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&report.mir);
+    let _art = compile_with_options(&prog, &bin, &opts).expect("AOT build failed");
+    let run = Command::new(&bin)
+        .env("TENON_PRINT_STATS", "1")
+        .output()
+        .expect("AOT run failed");
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    let aot_err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && (aot_out.contains("live_objects=0") || aot_err.contains("live_objects=0")),
+        "AOT failed: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        aot_err
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn multi_task_reactor_async_executor_join_select_timeout_tcp_zero_leaks() {
+    let src = r#"import "std/text/text.tn"
+import "std/os/net.tn"
+import "std/net/async_net.tn"
+
+async fn slow_worker_with_rc(label Text, ms Int) Text {
+    let tag = "slow:" ++ label
+    let _ = await async_sleep_ms(ms)
+    tag
+}
+
+async fn fast_label(name Text) Text {
+    let _ = await async_sleep_ms(10)
+    "fast:" ++ name
+}
+
+async fn cancellable_counter(tok CancelToken) Int {
+    var ticks = 0
+    while !tok.is_cancelled() && ticks < 100 {
+        let _ = await yield_val(0)
+        ticks += 1
+        if ticks == 5 {
+            tok.cancel()
+        }
+    }
+    ticks
+}
+
+async fn async_echo_server_task(listen_fd Int) Int {
+    let cfd = await async_accept_nb(listen_fd, 2000)
+    if cfd < 0 { return -1 }
+    let req = await async_tcp_read(cfd, 64, 2000)
+    let n = await async_tcp_write(cfd, req, 2000)
+    let _ = net_close(cfd)
+    n
+}
+
+async fn async_echo_client_task(port Int) Int {
+    let _ = await async_sleep_ms(10)
+    let fd = net_tcp_connect(f"127.0.0.1:{int_to_text(port)}")
+    if fd < 0 { return -2 }
+    let _ = await async_tcp_write(fd, text_to_bytes("ASYNC_REACTOR_OK"), 2000)
+    let resp = await async_tcp_read(fd, 64, 2000)
+    let _ = net_close(fd)
+    if bytes_to_text(resp) == "ASYNC_REACTOR_OK" { bytes_len(resp) } else { -3 }
+}
+
+pub fn main() Int {
+    let exec = match AsyncExecutor.new() {
+        Ok(e) => e
+        Err(_) => { return -10 }
+    }
+
+    // 1. Concurrent TCP echo server + client + non-blocking timers on ONE AsyncExecutor!
+    let listener = match tcp_listen("127.0.0.1:0") {
+        Ok(l) => l
+        Err(_) => { return -11 }
+    }
+    let port = listener.local_port()
+    let tok = CancelToken.new()
+    let results = exec.run_all([
+        async_task(async_echo_server_task(listener.fd)),
+        async_task(async_echo_client_task(port)),
+        async_task(async_sleep_ms(15)),
+        async_task(cancellable_counter(tok)),
+    ])
+    if len(results) != 4 { return -12 }
+    if results[0] != 16 || results[1] != 16 || results[2] != 15 || results[3] != 5 {
+        return -13
+    }
+
+    // 2. Heterogeneous join2[Text, Int] (RC + scalar!)
+    let (lbl, ms) = exec.join2(
+        async_task(fast_label("tenon")),
+        async_task(async_sleep_ms(12)),
+    )
+    if lbl != "fast:tenon" || ms != 12 {
+        return -14
+    }
+
+    // 3. with_timeout cancels & deterministically drops slow future + RC locals + child timer!
+    let t0 = time_now_ms()
+    let timed = exec.with_timeout(async_task(slow_worker_with_rc("never", 5000)), 20)
+    let elapsed = time_now_ms() - t0
+    match timed {
+        Some(_) => { return -15 }
+        None => {}
+    }
+    if elapsed >= 2500 {
+        return -16
+    }
+
+    // 4. select2 where fast Text future wins over slow Int timer
+    match exec.select2(async_task(fast_label("win")), async_task(async_sleep_ms(5000))) {
+        Ok(s) => {
+            if s != "fast:win" { return -17 }
+        }
+        Err(_) => { return -18 }
+    }
+
+    0
+}
+"#;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let main_path = root.join(format!("test_async_exec_{}.tn", std::process::id()));
+    std::fs::write(&main_path, src).unwrap();
+    let prog = tenon_syntax::load_program_with_imports(&main_path)
+        .expect("load async executor test");
+    let _ = std::fs::remove_file(&main_path);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "async executor verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT verification (zero leaks including cancelled slow futures!)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT async executor");
+        let r = jit.call_0("main").expect("JIT call main async executor");
+        assert_eq!(r, 0, "JIT async executor returned error code {}", r);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT async executor leaked objects: {:?}", stats);
+    }
+
+    // 2. LLVM AOT -O2 verification (zero leaks!)
+    let bin = std::env::temp_dir().join(format!("tenon_async_exec_{}", std::process::id()));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let _art = compile_with_options(&prog, &bin, &opts).expect("AOT async executor compile");
+    let run = Command::new(&bin)
+        .env("TENON_PRINT_STATS", "1")
+        .output()
+        .expect("AOT async executor run");
+    let _ = fs::remove_file(&bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    let aot_err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && (aot_out.contains("live_objects=0") || aot_err.contains("live_objects=0")),
+        "AOT async executor failed: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        aot_err
+    );
+}
+
+#[test]
+fn step4_jit_repr_c_byval_structs_and_debug_multi_unit_cache() {
+    // Part A: Real `clang -shared` C library with by-value HFA (`Vec2`), 16B (`Pair16`), and >16B (`Big32` sret/indirect)
+    // invoked directly from Cranelift JIT via `@link("<dylib>") extern "C"` (`live_objects == 0`)!
+    let ws = std::env::temp_dir().join(format!(
+        "tenon_step4_jit_ffi_dbg_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(&ws).unwrap();
+
+    let c_src = r#"
+#include <stdint.h>
+
+typedef struct { float x; float y; } Vec2;
+typedef struct { int64_t a; int32_t b; int32_t c; } Pair16;
+typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; } Big32;
+
+Vec2 c_jit_add_vec2(Vec2 u, Vec2 v) {
+    Vec2 r = { u.x + v.x, u.y + v.y };
+    return r;
+}
+
+Pair16 c_jit_mix_pair16(Pair16 p, int32_t k) {
+    Pair16 r = { p.a + k, p.b * 2, p.c + p.b };
+    return r;
+}
+
+Big32 c_jit_shift_big32(Big32 x, int64_t delta) {
+    Big32 r = { x.a + delta, x.b + delta * 2, x.c + delta * 3, x.d + delta * 4 };
+    return r;
+}
+"#;
+    let c_file = ws.join("ffi_jit_test.c");
+    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let dylib_path = ws.join(format!("libffi_jit_test.{}", dylib_ext));
+    fs::write(&c_file, c_src).unwrap();
+    let cc = Command::new("clang")
+        .args(["-shared", "-fPIC", "-O2", c_file.to_str().unwrap(), "-o", dylib_path.to_str().unwrap()])
+        .output()
+        .expect("clang -shared");
+    assert!(
+        cc.status.success(),
+        "clang -shared failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let tn_src = format!(
+        r#"@repr(C)
+pub record Vec2 {{
+    x Float32
+    y Float32
+}}
+
+@repr(C)
+pub record Pair16 {{
+    a Int64
+    b Int32
+    c Int32
+}}
+
+@repr(C)
+pub record Big32 {{
+    a Int64
+    b Int64
+    c Int64
+    d Int64
+}}
+
+@link("{dylib}")
+extern "C" {{
+    fn c_jit_add_vec2(u Vec2, v Vec2) Vec2
+    fn c_jit_mix_pair16(p Pair16, k Int32) Pair16
+    fn c_jit_shift_big32(x Big32, delta Int64) Big32
+}}
+
+pub fn main() Int {{
+    let v = unsafe {{
+        c_jit_add_vec2(Vec2 {{ x = 1.5 as Float32, y = 2.25 as Float32 }}, Vec2 {{ x = 2.5 as Float32, y = 3.75 as Float32 }})
+    }}
+    let vx = (v.x as Float64) as Int
+    let vy = (v.y as Float64) as Int
+    if vx != 4 || vy != 6 {{ return -1 }}
+
+    let p = unsafe {{
+        c_jit_mix_pair16(Pair16 {{ a = 100 as Int64, b = 7 as Int32, c = 3 as Int32 }}, 5 as Int32)
+    }}
+    if (p.a as Int) != 105 || (p.b as Int) != 14 || (p.c as Int) != 10 {{ return -2 }}
+
+    let b = unsafe {{
+        c_jit_shift_big32(Big32 {{ a = 1 as Int64, b = 2 as Int64, c = 3 as Int64, d = 4 as Int64 }}, 10 as Int64)
+    }}
+    let sum = (b.a as Int) + (b.b as Int) + (b.c as Int) + (b.d as Int)
+    if sum != 110 {{ return -3 }}
+    vx * 100 + vy * 10 + (p.b as Int) + sum
+}}
+"#,
+        dylib = dylib_path.to_string_lossy().replace('\\', "/")
+    );
+
+    let prog = tenon_syntax::parse(&tn_src).expect("parse JIT repr(C) test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "JIT repr(C) verify failed: {:?}", rep.diagnostics);
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile repr(C) FFI");
+        let r = jit.call_0("main").expect("JIT call main repr(C) FFI");
+        // 4*100 + 6*10 + 14 + 110 = 584
+        assert_eq!(r, 584, "JIT by-value @repr(C) struct FFI mismatch");
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT repr(C) FFI leaked objects: {:?}", stats);
+    }
+
+    // Part B: `-g` debug info builds MUST split by package & hit incremental `.o` cache on unchanged packages!
+    let cache_disabled = std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
+        || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1");
+    let dbg_ws = ws.join("dbg_multi");
+    let lib_dir = dbg_ws.join("pkg_lib");
+    let app_dir = dbg_ws.join("pkg_app");
+    let cache_dir = dbg_ws.join("obj_cache");
+    fs::create_dir_all(&lib_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(lib_dir.join("tenon.toml"), "[package]\nname = \"pkg_lib\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(lib_dir.join("lib.tn"), "pub pure fn sq(x Int) Int { x * x }\n").unwrap();
+    fs::write(app_dir.join("tenon.toml"), "[package]\nname = \"pkg_app\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_lib]\npath = \"../pkg_lib\"\n").unwrap();
+    fs::write(app_dir.join("main.tn"), "import pkg_lib\n\npub fn main() Int { pkg_lib.sq(7) }\n").unwrap();
+
+    let bin = dbg_ws.join("dbg_app");
+    let run_dbg = |expected: i64| -> BuildArtifact {
+        let p = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production).unwrap();
+        let r = tenon_verify::check_program(&p);
+        assert!(r.ok, "dbg verify failed: {:?}", r.diagnostics);
+        let mut opts = BuildOptions {
+            opt_level: "O0".into(),
+            debug_info: true,
+            build_cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        opts.apply_verified_mir(&r.mir);
+        let art = compile_with_options(&p, &bin, &opts).expect("AOT -g multi-unit compile");
+        let run = Command::new(&bin).output().expect("run -g binary");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && out.contains(&format!("main() => {}", expected)),
+            "-g binary output mismatch: status={:?} stdout={} stderr={}",
+            run.status,
+            out,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        art
+    };
+
+    let d1 = run_dbg(49);
+    if !cache_disabled {
+        assert_eq!(d1.cached_objects, 0);
+        assert!(d1.compiled_objects >= 3, "expected >=3 units with -g: {:?}", d1);
+    }
+    // Edit ONLY pkg_app/main.tn: pkg_lib + runtime MUST hit `-g` `.o` cache!
+    fs::write(app_dir.join("main.tn"), "import pkg_lib\n\npub fn main() Int { pkg_lib.sq(9) }\n").unwrap();
+    let d2 = run_dbg(81);
+    if !cache_disabled {
+        assert_eq!(d2.compiled_objects, 1, "-g edit of pkg_app must recompile ONLY 1 unit: {:?}", d2);
+        assert!(d2.cached_objects >= 2, "-g pkg_lib + rt must remain cached: {:?}", d2);
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn step5_parallel_build_size_optimization_and_cache_gc() {
+    let ws = std::env::temp_dir().join(format!(
+        "tenon_step5_size_gc_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    let pa = ws.join("pkg_a");
+    let pb = ws.join("pkg_b");
+    let app = ws.join("pkg_app");
+    let cache_dir = ws.join("obj_cache");
+    for d in [&pa, &pb, &app] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(pa.join("tenon.toml"), "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(pa.join("a.tn"), "pub pure fn f_a(x Int) Int { x * 3 + 1 }\npub pure fn dead_a(x Int) Int { x * 999 }\n").unwrap();
+    fs::write(pb.join("tenon.toml"), "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(pb.join("b.tn"), "pub pure fn f_b(x Int) Int { x + 20 }\npub pure fn dead_b(x Int) Int { x * 888 }\n").unwrap();
+    fs::write(
+        app.join("tenon.toml"),
+        "[package]\nname = \"pkg_app\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_a]\npath = \"../pkg_a\"\n\n[dependencies.pkg_b]\npath = \"../pkg_b\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("main.tn"),
+        "import pkg_a\nimport pkg_b\n\npub fn main() Int { pkg_a.f_a(pkg_b.f_b(5)) }\n",
+    )
+    .unwrap();
+
+    let prog = tenon_syntax::load_package(&app.join("main.tn"), tenon_syntax::LoadMode::Production).unwrap();
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Build with `-O0 -g` (debug)
+    let bin_dbg = ws.join("bin_dbg");
+    let mut opts_dbg = BuildOptions {
+        opt_level: "O0".into(),
+        debug_info: true,
+        build_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    opts_dbg.apply_verified_mir(&rep.mir);
+    let art_dbg = compile_with_options(&prog, &bin_dbg, &opts_dbg).expect("debug build");
+
+    // 2. Build with `--size` (`-Oz` + section GC + dead_strip + strip)
+    let bin_sz = ws.join("bin_size");
+    let mut opts_sz = BuildOptions {
+        optimize_size: true,
+        strip_symbols: true,
+        build_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    opts_sz.apply_verified_mir(&rep.mir);
+    let art_sz = compile_with_options(&prog, &bin_sz, &opts_sz).expect("size build");
+    assert_eq!(art_sz.opt_level, "-Oz");
+    assert!(
+        art_sz.binary_bytes <= art_dbg.binary_bytes,
+        "expected --size binary ({} B) <= debug binary ({} B)",
+        art_sz.binary_bytes,
+        art_dbg.binary_bytes
+    );
+
+    let run = Command::new(&bin_sz).output().expect("run size binary");
+    let out = String::from_utf8_lossy(&run.stdout);
+    // f_a(f_b(5)) = f_a(25) = 76
+    assert!(
+        run.status.success() && out.contains("main() => 76"),
+        "size binary output mismatch: status={:?} stdout={}",
+        run.status,
+        out
+    );
+
+    // 3. Cache GC removes orphan tmp/ll files and enforces byte budget via LRU eviction!
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join("unit_tmp_999.ll"), "orphan ll").unwrap();
+    fs::write(cache_dir.join("stale_a.o"), vec![0u8; 4096]).unwrap();
+    fs::write(cache_dir.join("stale_b.o"), vec![0u8; 4096]).unwrap();
+    let (before_files, before_bytes) = cache_dir_stats(&cache_dir);
+    assert!(before_files >= 3 && before_bytes >= 8192);
+    let (removed, freed) = prune_build_cache(&cache_dir, 4096).expect("prune cache");
+    assert!(removed >= 2 && freed > 0, "expected >=2 files pruned: removed={} freed={}", removed, freed);
+    let (_, after_bytes) = cache_dir_stats(&cache_dir);
+    assert!(after_bytes <= 4096, "expected cache <= 4096 bytes after GC, got {}", after_bytes);
+    assert!(!cache_dir.join("unit_tmp_999.ll").exists(), "orphan .ll must be removed");
+
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn standalone_object_build_omits_runtime_trace_hooks() {
+    let src = "pub pure fn add1(x Int) Int { x + 1 }\npub fn main() Int { add1(41) }\n";
+    let prog = tenon_syntax::parse(src).unwrap();
+    let opts = BuildOptions {
+        output_kind: OutputKind::Object,
+        opt_level: "O0".into(),
+        ..Default::default()
+    };
+    let combined = emit_llvm_ir_with_build_options(&prog, &opts).expect("emit object IR");
+    assert!(
+        !combined.contains("call void @tenon_trace_push")
+            && !combined.contains("call void @tenon_trace_pop"),
+        "standalone OutputKind::Object IR must not call tenon_trace_push/pop without tenon_rt"
+    );
+}

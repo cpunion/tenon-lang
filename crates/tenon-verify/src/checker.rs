@@ -48,7 +48,6 @@ pub struct CheckReport {
     pub ok: bool,
     pub proofs: Vec<ProofRecord>,
     pub diagnostics: Vec<Diagnostic>,
-    pub sql_checks: BTreeMap<String, String>,
     pub manifest: Option<DistributedAppManifest>,
     /// Byte offsets (`span.start`) of `target[index]` expressions statically proved in-bounds (`0 <= i < len(target)`).
     #[serde(default)]
@@ -119,9 +118,6 @@ pub fn check_program(program: &Program) -> CheckReport {
         }
     };
 
-    // Derive SQL CHECK constraints for visible refined records
-    let sql_checks = derive_sqlite_checks(program);
-
     // Polish verification diagnostics: sanitize counterexample models to business-level
     // variables (stripping internal SSA/temp symbols & unrelated global constants, formatting
     // flattened fields as `order.qty`) and explicitly classify concrete refutation vs
@@ -149,11 +145,13 @@ pub fn check_program(program: &Program) -> CheckReport {
         fn_summaries: ctx.fn_summaries,
     };
 
+    // Flush batched SMT VC disk cache once at the end of module verification (eliminates O(N^2) writes).
+    crate::smt::flush_vc_disk_cache();
+
     CheckReport {
         ok: ctx.diagnostics.is_empty(),
         proofs: ctx.proofs,
         diagnostics: ctx.diagnostics,
-        sql_checks,
         manifest,
         proved_safe_indices: ctx.proved_safe_indices,
         infallible_casts: ctx.infallible_casts,
@@ -167,6 +165,57 @@ pub fn check_program(program: &Program) -> CheckReport {
 pub fn check_type_subsumption(program: &Program, src_ty: &TypeExpr, dst_ty: &TypeExpr) -> CastVerdict {
     let ctx = CheckerCtx::new(program);
     ctx.eval_type_subsumption(src_ty, dst_ty)
+}
+
+/// Shared compiler-frontend static type/name/call/method oracle used by `evolve.rs` so
+/// evolution verification reuses the exact frontend checker (`E02xx`/`E03xx`/`E05xx`) and
+/// expression type inference instead of maintaining a divergent static checker.
+pub(crate) struct FrontendTypeOracle {
+    ctx: CheckerCtx,
+}
+
+impl FrontendTypeOracle {
+    pub(crate) fn new(program: &Program) -> Self {
+        let mut expanded = program.clone();
+        tenon_syntax::expand_derives(&mut expanded);
+        let mut ctx = CheckerCtx::new(&expanded);
+        // Standalone evolution files often implement `Eq` without importing `std/core/ops.tn`;
+        // register the standard prelude `Eq` interface if the file did not define one explicitly.
+        if !ctx.interfaces.contains_key("Eq") {
+            if let Ok(prelude) = tenon_syntax::parse("interface Eq { fn eq(self, other Self) Bool }") {
+                if let Some(Item::Interface(iface)) = prelude.items.into_iter().next() {
+                    ctx.interfaces.insert("Eq".into(), iface);
+                }
+            }
+        }
+        Self { ctx }
+    }
+
+    /// Runs the compiler frontend static checker and returns unconditional static
+    /// type/name/arity/method/exhaustiveness/interface diagnostics (`E02xx`/`E03xx`/`E05xx`).
+    pub(crate) fn audit_static_diagnostics(&mut self, program: &Program) -> Vec<Diagnostic> {
+        self.ctx.diagnostics.clear();
+        self.ctx.check_all(program);
+        self.ctx
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.code.starts_with("E02")
+                    || d.code.starts_with("E03")
+                    || d.code.starts_with("E05")
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn infer_expr_type(
+        &self,
+        expr: &Expr,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> TypeExpr {
+        self.ctx.infer_expr_type(expr, var_types)
+    }
 }
 
 /// Synthesizes runnable minimal `test fn` regression tests directly from Z3 counterexamples
@@ -397,15 +446,6 @@ fn collect_expr_user_idents(e: &Expr, out: &mut BTreeSet<String>) {
             out.insert(var.clone());
             collect_expr_user_idents(lo, out);
             collect_expr_user_idents(hi, out);
-            collect_expr_user_idents(body, out);
-        }
-        ExprKind::Forall { binders, guard, body } => {
-            for (b, _) in binders {
-                out.insert(b.clone());
-            }
-            if let Some(g) = guard {
-                collect_expr_user_idents(g, out);
-            }
             collect_expr_user_idents(body, out);
         }
         ExprKind::Lambda { params, body, .. } => {
@@ -704,6 +744,8 @@ struct CheckerCtx {
     inherent_methods: BTreeMap<(String, String), FnDecl>,
     interface_impls: BTreeMap<(String, String), ImplDecl>,
     impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>>,
+    /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
+    type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
     pure_fns: BTreeMap<String, FnDecl>,
     smt_pure_fns: BTreeMap<String, FnDecl>,
     no_heap_fns: BTreeSet<String>,
@@ -725,6 +767,8 @@ struct CheckerCtx {
     cur_shadowed_consts: BTreeSet<String>,
     cur_used_idents: BTreeSet<String>,
     cur_call_ret_syms: BTreeMap<(usize, usize), String>,
+    cur_outer_mutable_vars: BTreeSet<String>,
+    cur_closure_mutated_vars: BTreeSet<String>,
     cur_file_id: u32,
     file_packages: Vec<u32>,
     test_file_ids: BTreeSet<u32>,
@@ -788,6 +832,23 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
                 if let Some(rep) = subst.get(name) {
                     return rep.clone();
                 }
+                if let Some((head, assoc)) = name.split_once('.') {
+                    if let Some(TypeExpr::Named {
+                        name: hname,
+                        args: hargs,
+                        ..
+                    }) = subst.get(head)
+                    {
+                        if hargs.is_empty() {
+                            return TypeExpr::Named {
+                                name: format!("{hname}.{assoc}"),
+                                version: None,
+                                args: Vec::new(),
+                                span: *span,
+                            };
+                        }
+                    }
+                }
             }
             TypeExpr::Named {
                 name: name.clone(),
@@ -822,9 +883,18 @@ fn subst_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExp
     }
 }
 
-fn subst_fn_self(f: &FnDecl, self_ty: &TypeExpr) -> FnDecl {
+fn subst_fn_with_assoc(
+    f: &FnDecl,
+    self_ty: &TypeExpr,
+    assoc_bindings: &[(String, TypeExpr)],
+) -> FnDecl {
     let mut subst = BTreeMap::new();
     subst.insert("Self".into(), self_ty.clone());
+    let tname = type_head_name(self_ty);
+    for (aname, aty) in assoc_bindings {
+        subst.insert(format!("Self.{aname}"), aty.clone());
+        subst.insert(format!("{tname}.{aname}"), aty.clone());
+    }
     let mut out = f.clone();
     for p in &mut out.params {
         p.ty = subst_type_expr(&p.ty, &subst);
@@ -835,7 +905,15 @@ fn subst_fn_self(f: &FnDecl, self_ty: &TypeExpr) -> FnDecl {
     out
 }
 
-fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDecl {
+fn subst_fn_self(f: &FnDecl, self_ty: &TypeExpr) -> FnDecl {
+    subst_fn_with_assoc(f, self_ty, &[])
+}
+
+fn iface_method_to_fn_decl_with_assoc(
+    m: &InterfaceMethodDecl,
+    self_ty: &TypeExpr,
+    assoc_bindings: &[(String, TypeExpr)],
+) -> FnDecl {
     let f = FnDecl {
         attrs: m.attrs.clone(),
         is_pub: true,
@@ -859,7 +937,11 @@ fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDec
         }),
         span: m.span,
     };
-    subst_fn_self(&f, self_ty)
+    subst_fn_with_assoc(&f, self_ty, assoc_bindings)
+}
+
+fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDecl {
+    iface_method_to_fn_decl_with_assoc(m, self_ty, &[])
 }
 
 impl CheckerCtx {
@@ -877,6 +959,8 @@ impl CheckerCtx {
         let mut inherent_methods = BTreeMap::new();
         let mut interface_impls = BTreeMap::new();
         let mut impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>> = BTreeMap::new();
+        let mut type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)> =
+            BTreeMap::new();
         let mut pure_fns = BTreeMap::new();
         let mut no_heap_fns = BTreeSet::new();
         let mut fip_fns = BTreeSet::new();
@@ -895,11 +979,6 @@ impl CheckerCtx {
                         linear_records.insert(r.name.clone());
                     }
                     records.insert(r.name.clone(), r.clone());
-                    for m in &r.methods {
-                        let sub = subst_fn_self(m, &named_ty(&r.name));
-                        inherent_methods.insert((r.name.clone(), m.name.clone()), sub.clone());
-                        all_fns.insert(format!("{}.{}", r.name, m.name), sub);
-                    }
                 }
                 Item::Enum(e) => {
                     enums.insert(e.name.clone(), e.clone());
@@ -953,13 +1032,37 @@ impl CheckerCtx {
         for item in &program.items {
             if let Item::Impl(imp) = item {
                 let tname = type_head_name(&imp.target_ty);
+                for (aname, aty) in &imp.assoc_bindings {
+                    type_assoc_types.insert(
+                        (tname.clone(), aname.clone()),
+                        (imp.type_params.clone(), aty.clone()),
+                    );
+                }
                 if let Some(iface_ty) = &imp.interface {
                     let iname = type_head_name(iface_ty);
                     interface_impls.insert((iname.clone(), tname.clone()), imp.clone());
                     let mut provided = BTreeSet::new();
                     for m in &imp.methods {
                         provided.insert(m.name.clone());
-                        let sub = subst_fn_self(m, &imp.target_ty);
+                        let mut sub = subst_fn_with_assoc(m, &imp.target_ty, &imp.assoc_bindings);
+                        let mut combined_tps = Vec::new();
+                        for tp in &imp.type_params {
+                            if !combined_tps.contains(tp) {
+                                combined_tps.push(tp.clone());
+                            }
+                        }
+                        for tp in &sub.type_params {
+                            if !combined_tps.contains(tp) {
+                                combined_tps.push(tp.clone());
+                            }
+                        }
+                        sub.type_params = combined_tps;
+                        for (tp, bs) in &imp.type_param_bounds {
+                            sub.type_param_bounds
+                                .entry(tp.clone())
+                                .or_default()
+                                .extend(bs.iter().cloned());
+                        }
                         impl_methods
                             .entry((tname.clone(), m.name.clone()))
                             .or_default()
@@ -969,7 +1072,29 @@ impl CheckerCtx {
                     if let Some(idecl) = interfaces.get(&iname) {
                         for im in &idecl.methods {
                             if !provided.contains(&im.name) && im.default_body.is_some() {
-                                let sub = iface_method_to_fn_decl(im, &imp.target_ty);
+                                let mut sub = iface_method_to_fn_decl_with_assoc(
+                                    im,
+                                    &imp.target_ty,
+                                    &imp.assoc_bindings,
+                                );
+                                let mut combined_tps = Vec::new();
+                                for tp in &imp.type_params {
+                                    if !combined_tps.contains(tp) {
+                                        combined_tps.push(tp.clone());
+                                    }
+                                }
+                                for tp in &sub.type_params {
+                                    if !combined_tps.contains(tp) {
+                                        combined_tps.push(tp.clone());
+                                    }
+                                }
+                                sub.type_params = combined_tps;
+                                for (tp, bs) in &imp.type_param_bounds {
+                                    sub.type_param_bounds
+                                        .entry(tp.clone())
+                                        .or_default()
+                                        .extend(bs.iter().cloned());
+                                }
                                 impl_methods
                                     .entry((tname.clone(), im.name.clone()))
                                     .or_default()
@@ -1135,6 +1260,7 @@ impl CheckerCtx {
             inherent_methods,
             interface_impls,
             impl_methods,
+            type_assoc_types,
             pure_fns,
             smt_pure_fns,
             no_heap_fns,
@@ -1156,6 +1282,8 @@ impl CheckerCtx {
             cur_shadowed_consts: BTreeSet::new(),
             cur_used_idents: BTreeSet::new(),
             cur_call_ret_syms: BTreeMap::new(),
+            cur_outer_mutable_vars: BTreeSet::new(),
+            cur_closure_mutated_vars: BTreeSet::new(),
             cur_file_id: 0,
             file_packages: program.file_packages.clone(),
             test_file_ids: program.test_file_ids.iter().copied().collect(),
@@ -1246,7 +1374,52 @@ impl CheckerCtx {
                 }
             }
             match item {
-                Item::Record(r) => self.check_gpu_struct_decl(r),
+                Item::Record(r) => {
+                    self.check_gpu_struct_decl(r);
+                    let prev_tp = self.cur_type_params.clone();
+                    let prev_bounds = self.cur_type_param_bounds.clone();
+                    for tp in &r.type_params {
+                        self.cur_type_params.insert(tp.clone());
+                    }
+                    for (k, v) in &r.type_param_bounds {
+                        self.cur_type_param_bounds.insert(k.clone(), v.clone());
+                    }
+                    for f in &r.fields {
+                        self.check_type_bounds(&f.ty, f.span);
+                    }
+                    self.cur_type_params = prev_tp;
+                    self.cur_type_param_bounds = prev_bounds;
+                }
+                Item::Enum(e) => {
+                    let prev_tp = self.cur_type_params.clone();
+                    let prev_bounds = self.cur_type_param_bounds.clone();
+                    for tp in &e.type_params {
+                        self.cur_type_params.insert(tp.clone());
+                    }
+                    for (k, v) in &e.type_param_bounds {
+                        self.cur_type_param_bounds.insert(k.clone(), v.clone());
+                    }
+                    for v in &e.variants {
+                        for f in &v.fields {
+                            self.check_type_bounds(&f.ty, f.span);
+                        }
+                    }
+                    self.cur_type_params = prev_tp;
+                    self.cur_type_param_bounds = prev_bounds;
+                }
+                Item::TypeAlias(ta) => {
+                    let prev_tp = self.cur_type_params.clone();
+                    let prev_bounds = self.cur_type_param_bounds.clone();
+                    for tp in &ta.type_params {
+                        self.cur_type_params.insert(tp.clone());
+                    }
+                    for (k, v) in &ta.type_param_bounds {
+                        self.cur_type_param_bounds.insert(k.clone(), v.clone());
+                    }
+                    self.check_type_bounds(&ta.base, ta.span);
+                    self.cur_type_params = prev_tp;
+                    self.cur_type_param_bounds = prev_bounds;
+                }
                 Item::Bitfield(bf) => self.check_bitfield_decl(bf),
                 Item::Const(c) => self.check_const_decl(c),
                 Item::Fn(f) => self.check_fn(f),
@@ -1580,6 +1753,125 @@ impl CheckerCtx {
         }
     }
 
+    fn resolve_iterator_elem_ty(&self, iter_ty: &TypeExpr) -> Option<TypeExpr> {
+        let base = self.resolve_base_type(iter_ty);
+        match &base {
+            TypeExpr::Array { .. } => return None,
+            TypeExpr::Named { name, .. }
+                if matches!(name.as_str(), "Range" | "List" | "Map" | "Any") =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let sig = self.resolve_method_sig(iter_ty, "next")?;
+        if sig.params.len() != 1 {
+            return None;
+        }
+        let mut ret = sig.ret_ty?;
+        if let Some(item_ty) = self.resolve_assoc_for_type(iter_ty, "Item", 0) {
+            let mut sub = BTreeMap::new();
+            sub.insert("Self.Item".into(), item_ty);
+            ret = subst_type_expr(&ret, &sub);
+        }
+        match self.resolve_base_type(&ret) {
+            TypeExpr::Named { name, args, .. } if name == "Option" && args.len() == 1 => {
+                Some(args[0].clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_op_method(&self, recv_ty: &TypeExpr, method: &str) -> Option<FnDecl> {
+        let base = self.resolve_base_type(recv_ty);
+        match &base {
+            TypeExpr::Array { .. } | TypeExpr::Tuple(_, _) | TypeExpr::Fn { .. } => return None,
+            TypeExpr::Named { name, .. } => {
+                if self.scalar_kind_of_ty(&base).is_some()
+                    || self.bitfields.contains_key(name)
+                    || matches!(
+                        name.as_str(),
+                        "Bool" | "Text" | "Bytes" | "List" | "Any" | "Ptr" | "MutPtr" | "CStr"
+                    )
+                {
+                    return None;
+                }
+            }
+            TypeExpr::Dyn { .. } => {}
+        }
+        let mut sig = self.resolve_method_sig(recv_ty, method)?;
+        let mut sub = BTreeMap::new();
+        for assoc in ["Key", "Output", "Item"] {
+            if let Some(aty) = self.resolve_assoc_for_type(recv_ty, assoc, 0) {
+                sub.insert(format!("Self.{assoc}"), aty);
+            }
+        }
+        if !sub.is_empty() {
+            for p in &mut sig.params {
+                p.ty = subst_type_expr(&p.ty, &sub);
+            }
+            if let Some(rt) = &sig.ret_ty {
+                sig.ret_ty = Some(subst_type_expr(rt, &sub));
+            }
+        }
+        Some(sig)
+    }
+
+    fn resolve_assoc_for_type(
+        &self,
+        concrete_ty: &TypeExpr,
+        assoc: &str,
+        depth: usize,
+    ) -> Option<TypeExpr> {
+        if depth > 8 {
+            return None;
+        }
+        let base = self.resolve_base_type(concrete_ty);
+        let TypeExpr::Named { name, args, .. } = &base else {
+            return None;
+        };
+        let (impl_tps, raw_aty) = self.type_assoc_types.get(&(name.clone(), assoc.to_string()))?;
+        if impl_tps.is_empty() {
+            return Some(raw_aty.clone());
+        }
+        let mut local_subst = BTreeMap::new();
+        for (tp, ta) in impl_tps.iter().zip(args.iter()) {
+            local_subst.insert(tp.clone(), ta.clone());
+        }
+        self.expand_assoc_projections_depth(&mut local_subst, depth + 1);
+        Some(subst_type_expr(raw_aty, &local_subst))
+    }
+
+    fn expand_assoc_projections(&self, subst: &mut BTreeMap<String, TypeExpr>) {
+        self.expand_assoc_projections_depth(subst, 0);
+    }
+
+    fn expand_assoc_projections_depth(&self, subst: &mut BTreeMap<String, TypeExpr>, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let base_bindings: Vec<(String, TypeExpr)> = subst
+            .iter()
+            .filter(|(k, _)| !k.contains('.'))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let assoc_names: Vec<String> = self
+            .type_assoc_types
+            .keys()
+            .map(|(_, a)| a.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for (tp, concrete_ty) in base_bindings {
+            for assoc in &assoc_names {
+                if let Some(resolved) = self.resolve_assoc_for_type(&concrete_ty, assoc, depth + 1)
+                {
+                    subst.insert(format!("{tp}.{assoc}"), resolved);
+                }
+            }
+        }
+    }
+
     fn instantiate_container_method(&self, m: &FnDecl, _tn: &str, type_args: &[TypeExpr]) -> FnDecl {
         if type_args.is_empty() || m.type_params.is_empty() {
             return m.clone();
@@ -1588,6 +1880,7 @@ impl CheckerCtx {
         for (tp, ta) in m.type_params.iter().zip(type_args.iter()) {
             subst.insert(tp.clone(), ta.clone());
         }
+        self.expand_assoc_projections(&mut subst);
         let mut out = m.clone();
         for p in &mut out.params {
             p.ty = subst_type_expr(&p.ty, &subst);
@@ -1693,6 +1986,9 @@ impl CheckerCtx {
                 self.unify_type_pattern(&p.ty, &aty, &m.type_params, &mut subst);
             }
         }
+        // Expand associated type projections `T.Assoc` BEFORE lambda unification so unannotated
+        // lambdas like `|acc, x| acc + x` receive concrete `I.Item` parameter types!
+        self.expand_assoc_projections(&mut subst);
         // Pass 2: unify lambda arguments using expected parameter types after substituting Pass 1!
         for (p, a) in explicit_params.iter().zip(args.iter()) {
             if matches!(a.value.kind, ExprKind::Lambda { .. }) {
@@ -1704,6 +2000,7 @@ impl CheckerCtx {
         for tp in &m.type_params {
             subst.entry(tp.clone()).or_insert_with(|| named_ty("Any"));
         }
+        self.expand_assoc_projections(&mut subst);
         let mut out = m.clone();
         for p in &mut out.params {
             p.ty = subst_type_expr(&p.ty, &subst);
@@ -1724,26 +2021,41 @@ impl CheckerCtx {
         self.instantiate_method_from_args(m, false, args, var_types)
     }
 
+    fn is_const_param_kind_name(name: &str) -> bool {
+        ScalarKind::from_name(name).is_some()
+            || matches!(name, "Bool" | "Text" | "DType" | "Shape")
+    }
+
     fn check_type_bounds(&mut self, ty: &TypeExpr, span: Span) {
         match ty {
             TypeExpr::Named { name, args, .. } => {
                 if let Some(rec) = self.records.get(name).cloned() {
                     for (tp, ta) in rec.type_params.iter().zip(args.iter()) {
-                        if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
+                        let ta_name = ta.display_name();
+                        if ta_name != "Any"
+                            && !self.cur_type_params.contains(&ta_name)
+                            && !ta_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                        {
                             if let Some(bounds) = rec.type_param_bounds.get(tp) {
                                 for b in bounds {
+                                    if Self::is_const_param_kind_name(b) {
+                                        continue;
+                                    }
                                     if !self.type_implements(ta, b) {
                                         self.diagnostics.push(Diagnostic {
                                             code: "E0505".into(),
                                             message: format!(
                                                 "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
-                                                ta.display_name(),
+                                                ta_name,
                                                 b,
                                                 tp,
                                                 name
                                             ),
                                             span,
-                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta_name)],
                                             counterexample: BTreeMap::new(),
                                         });
                                     }
@@ -1754,23 +2066,82 @@ impl CheckerCtx {
                 }
                 if let Some(en) = self.enums.get(name).cloned() {
                     for (tp, ta) in en.type_params.iter().zip(args.iter()) {
-                        if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
+                        let ta_name = ta.display_name();
+                        if ta_name != "Any"
+                            && !self.cur_type_params.contains(&ta_name)
+                            && !ta_name
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                        {
                             if let Some(bounds) = en.type_param_bounds.get(tp) {
                                 for b in bounds {
+                                    if Self::is_const_param_kind_name(b) {
+                                        continue;
+                                    }
                                     if !self.type_implements(ta, b) {
                                         self.diagnostics.push(Diagnostic {
                                             code: "E0505".into(),
                                             message: format!(
                                                 "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
-                                                ta.display_name(),
+                                                ta_name,
                                                 b,
                                                 tp,
                                                 name
                                             ),
                                             span,
-                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta_name)],
                                             counterexample: BTreeMap::new(),
                                         });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(alias) = self.type_aliases.get(name).cloned() {
+                    if !alias.type_params.is_empty() && !alias.type_param_bounds.is_empty() {
+                        let (bindings, _) = resolve_type_args(
+                            &alias.type_params,
+                            &alias.type_param_defaults,
+                            alias.variadic_param.as_deref(),
+                            args,
+                        );
+                        for tp in &alias.type_params {
+                            if let Some(ta) = bindings.get(tp) {
+                                let ta_name = ta.display_name();
+                                if ta_name != "Any"
+                                    && !self.cur_type_params.contains(&ta_name)
+                                    && !ta_name
+                                        .chars()
+                                        .next()
+                                        .is_some_and(|c| c.is_ascii_digit() || c == '-')
+                                {
+                                    if let Some(bounds) = alias.type_param_bounds.get(tp) {
+                                        for b in bounds {
+                                            if Self::is_const_param_kind_name(b) {
+                                                continue;
+                                            }
+                                            if !self.type_implements(ta, b) {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0505".into(),
+                                                    message: format!(
+                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
+                                                        ta_name,
+                                                        b,
+                                                        tp,
+                                                        name
+                                                    ),
+                                                    span,
+                                                    notes: vec![format!(
+                                                        "add `impl {} for {} {{ ... }}`",
+                                                        b,
+                                                        ta_name
+                                                    )],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1832,6 +2203,8 @@ impl CheckerCtx {
                     | "AtomicInt"
                     | "Mutex"
                     | "Channel"
+                    | "Weak"
+                    | "Future"
                     | "Simd"
             )
     }
@@ -1867,10 +2240,30 @@ impl CheckerCtx {
                 .iter()
                 .map(|m| (m.name.clone(), m.clone()))
                 .collect();
+            let bound_assocs: BTreeSet<&str> = imp
+                .assoc_bindings
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .collect();
+            for req_assoc in &idecl.assoc_types {
+                if !bound_assocs.contains(req_assoc.as_str()) {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0501".into(),
+                        message: format!(
+                            "missing associated type `{}` in `impl {} for {}`",
+                            req_assoc, iname, tname
+                        ),
+                        span: imp.span,
+                        notes: vec![format!("add `type {} = ...` in `impl {} for {}`", req_assoc, iname, tname)],
+                        counterexample: BTreeMap::new(),
+                    });
+                }
+            }
 
             // 1. Verify all required interface methods are implemented & conform to signature, effects, and Liskov contracts!
             for im in &idecl.methods {
-                let expected = iface_method_to_fn_decl(im, &imp.target_ty);
+                let expected =
+                    iface_method_to_fn_decl_with_assoc(im, &imp.target_ty, &imp.assoc_bindings);
                 let Some(impl_m) = provided_map.get(&im.name) else {
                     if im.default_body.is_none() {
                         self.diagnostics.push(Diagnostic {
@@ -1886,7 +2279,8 @@ impl CheckerCtx {
                     }
                     continue;
                 };
-                let mut concrete_m = subst_fn_self(impl_m, &imp.target_ty);
+                let mut concrete_m =
+                    subst_fn_with_assoc(impl_m, &imp.target_ty, &imp.assoc_bindings);
 
                 // Signature compatibility: arity, `inout`, parameter types, return type
                 if concrete_m.params.len() != expected.params.len() {
@@ -2046,6 +2440,17 @@ impl CheckerCtx {
 
     fn resolve_base_type(&self, ty: &TypeExpr) -> TypeExpr {
         if let TypeExpr::Named { name, args, version, span } = ty {
+            if args.is_empty() {
+                if let Some((head, assoc)) = name.split_once('.') {
+                    if let Some((impl_tps, resolved)) =
+                        self.type_assoc_types.get(&(head.to_string(), assoc.to_string()))
+                    {
+                        if impl_tps.is_empty() {
+                            return self.resolve_base_type(resolved);
+                        }
+                    }
+                }
+            }
             if let Some(alias) = self.type_aliases.get(name) {
                 let instantiated = instantiate_alias_base(alias, args);
                 return self.resolve_base_type(&instantiated);
@@ -2574,7 +2979,6 @@ impl CheckerCtx {
             ExprKind::ComptimeFor { .. } | ExprKind::MacroCall { .. } => {
                 expected.cloned().unwrap_or_else(|| named_ty("Any"))
             }
-            ExprKind::TypeImplements { .. } => named_ty("Bool"),
             ExprKind::Tuple(elems) => TypeExpr::Tuple(
                 elems.iter().map(|e| self.infer_expr_type(e, var_types)).collect(),
                 expr.span,
@@ -2640,6 +3044,11 @@ impl CheckerCtx {
             ExprKind::Unary { op, expr: inner } => match op {
                 UnOp::Neg | UnOp::BitNot => {
                     let it = self.infer_expr_type_expected(inner, expected, var_types);
+                    if matches!(op, UnOp::Neg) {
+                        if let Some(m) = self.resolve_op_method(&it, "neg") {
+                            return m.ret_ty.unwrap_or(it);
+                        }
+                    }
                     if self.scalar_kind_of_ty(&it).is_some() {
                         it
                     } else if matches!(op, UnOp::Neg) && self.is_float_ty(&it) {
@@ -2663,6 +3072,18 @@ impl CheckerCtx {
                 | BinOp::Shl
                 | BinOp::Shr => {
                     let lt = self.infer_expr_type_expected(left, expected, var_types);
+                    let op_method = match op {
+                        BinOp::Add => Some("add"),
+                        BinOp::Sub => Some("sub"),
+                        BinOp::Mul => Some("mul"),
+                        BinOp::Div => Some("div"),
+                        _ => None,
+                    };
+                    if let Some(mname) = op_method {
+                        if let Some(m) = self.resolve_op_method(&lt, mname) {
+                            return m.ret_ty.unwrap_or(lt);
+                        }
+                    }
                     let rt = self.infer_expr_type_expected(right, Some(&lt), var_types);
                     if matches!(left.kind, ExprKind::Int(_) | ExprKind::Float(_))
                         && self.scalar_kind_of_ty(&rt).is_some()
@@ -2720,13 +3141,17 @@ impl CheckerCtx {
                 named_ty("Any")
             }
             ExprKind::Index { target, .. } => {
-                let t = self.resolve_base_type(&self.infer_expr_type(target, var_types));
+                let raw_t = self.infer_expr_type(target, var_types);
+                let t = self.resolve_base_type(&raw_t);
                 match t {
                     TypeExpr::Array { elem, .. } => *elem,
                     TypeExpr::Named { name, args, .. } if name == "List" && !args.is_empty() => {
                         args[0].clone()
                     }
-                    _ => named_ty("Any"),
+                    _ => self
+                        .resolve_op_method(&raw_t, "index")
+                        .and_then(|m| m.ret_ty)
+                        .unwrap_or_else(|| named_ty("Any")),
                 }
             }
             ExprKind::Call { callee, args } => match &callee.kind {
@@ -2905,6 +3330,39 @@ impl CheckerCtx {
                     if fname == "mutex_new" && args.len() == 1 {
                         return generic_ty("Mutex", vec![self.infer_expr_type(&args[0].value, var_types)]);
                     }
+                    if fname == "weak_new" && args.len() == 1 {
+                        return generic_ty("Weak", vec![self.infer_expr_type(&args[0].value, var_types)]);
+                    }
+                    if fname == "weak_upgrade" && args.len() == 1 {
+                        let wt = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
+                        if let TypeExpr::Named { name, args: wa, .. } = wt {
+                            if name == "Weak" && !wa.is_empty() {
+                                return generic_ty("Option", vec![wa[0].clone()]);
+                            }
+                        }
+                        return generic_ty("Option", vec![named_ty("Any")]);
+                    }
+                    if fname == "weak_is_alive" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return generic_ty("Future", vec![self.infer_expr_type(&args[0].value, var_types)]);
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        let ft = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
+                        if let TypeExpr::Named { name, args: fa, .. } = ft {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
+                    }
                     if fname == "mutex_get" && args.len() == 1 {
                         let mt = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
                         if let TypeExpr::Named { name, args: ma, .. } = mt {
@@ -2926,19 +3384,19 @@ impl CheckerCtx {
                     if let Some(ef) = self.extern_fns.get(fname) {
                         return ef.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
                     }
-                    if fname == "Ok" && args.len() == 1 {
+                    if fname == "Ok" && args.len() == 1 && !self.all_fns.contains_key(fname) {
                         return generic_ty(
                             "Result",
                             vec![self.infer_expr_type(&args[0].value, var_types), named_ty("Any")],
                         );
                     }
-                    if fname == "Err" && args.len() == 1 {
+                    if fname == "Err" && args.len() == 1 && !self.all_fns.contains_key(fname) {
                         return generic_ty(
                             "Result",
                             vec![named_ty("Any"), self.infer_expr_type(&args[0].value, var_types)],
                         );
                     }
-                    if fname == "Some" && args.len() == 1 {
+                    if fname == "Some" && args.len() == 1 && !self.all_fns.contains_key(fname) {
                         return generic_ty(
                             "Option",
                             vec![self.infer_expr_type(&args[0].value, var_types)],
@@ -2972,12 +3430,16 @@ impl CheckerCtx {
                             generic_ty("List", vec![named_ty("Any")])
                         } else if b.ret_type == "List[Int]" {
                             generic_ty("List", vec![named_ty("Int")])
+                        } else if b.ret_type == "List[Text]" {
+                            generic_ty("List", vec![named_ty("Text")])
                         } else if b.ret_type == "List[Float32]" {
                             generic_ty("List", vec![named_ty("Float32")])
                         } else if b.ret_type == "Option[Any]" {
                             generic_ty("Option", vec![named_ty("Any")])
                         } else if b.ret_type == "Result[Any, Any]" {
                             generic_ty("Result", vec![named_ty("Any"), named_ty("Any")])
+                        } else if b.ret_type == "Ptr[CVoid]" {
+                            generic_ty("Ptr", vec![named_ty("CVoid")])
                         } else if b.ret_type == "Ptr[UInt8]" {
                             generic_ty("Ptr", vec![named_ty("UInt8")])
                         } else if b.ret_type == "MutPtr[UInt8]" {
@@ -2990,6 +3452,8 @@ impl CheckerCtx {
                             generic_ty("Mutex", vec![named_ty("Any")])
                         } else if b.ret_type == "Channel[Any]" {
                             generic_ty("Channel", vec![named_ty("Any")])
+                        } else if b.ret_type == "Weak[Any]" {
+                            generic_ty("Weak", vec![named_ty("Any")])
                         } else {
                             named_ty(b.ret_type)
                         };
@@ -3461,10 +3925,6 @@ impl CheckerCtx {
                 value: *value,
                 unit: unit.clone(),
             },
-            ExprKind::TypeImplements { ty, interface } => ExprKind::TypeImplements {
-                ty: ty.clone(),
-                interface: interface.clone(),
-            },
             ExprKind::Ident(s) => {
                 if let Some(mapped) = env_map.get(s) {
                     ExprKind::Ident(mapped.clone())
@@ -3691,24 +4151,7 @@ impl CheckerCtx {
                     body: Box::new(self.alpha_rename_expr(body, &q_map, old_map, used_names)),
                 }
             }
-            ExprKind::Forall {
-                binders,
-                guard,
-                body,
-            } => {
-                let mut f_map = env_map.clone();
-                let new_binders = binders
-                    .iter()
-                    .map(|(n, ty)| (self.alpha_bind_name(n, &mut f_map, used_names), ty.clone()))
-                    .collect();
-                ExprKind::Forall {
-                    binders: new_binders,
-                    guard: guard
-                        .as_deref()
-                        .map(|g| Box::new(self.alpha_rename_expr(g, &f_map, old_map, used_names))),
-                    body: Box::new(self.alpha_rename_expr(body, &f_map, old_map, used_names)),
-                }
-            }
+            ExprKind::QuoteExpr(_) | ExprKind::QuoteItems(_) => expr.kind.clone(),
         };
         Expr {
             kind,
@@ -3729,6 +4172,8 @@ impl CheckerCtx {
         let prev_shadowed_consts = std::mem::take(&mut self.cur_shadowed_consts);
         let prev_used_idents = std::mem::take(&mut self.cur_used_idents);
         let prev_call_ret_syms = std::mem::take(&mut self.cur_call_ret_syms);
+        let prev_outer_mutable_vars = std::mem::take(&mut self.cur_outer_mutable_vars);
+        let prev_closure_mutated_vars = std::mem::take(&mut self.cur_closure_mutated_vars);
         let prev_file_id = self.cur_file_id;
         self.in_unsafe = f.is_unsafe;
         self.in_ghost = f.is_ghost;
@@ -3740,6 +4185,12 @@ impl CheckerCtx {
         }
         for (k, v) in &f.type_param_bounds {
             self.cur_type_param_bounds.insert(k.clone(), v.clone());
+        }
+        for p in &f.params {
+            self.check_type_bounds(&p.ty, p.span);
+        }
+        if let Some(rt) = &f.ret_ty {
+            self.check_type_bounds(rt, f.span);
         }
 
         // Pre-populate `cur_used_idents` BEFORE creating ANY verifier-synthesized symbols
@@ -3895,6 +4346,7 @@ impl CheckerCtx {
             }
         }
         let param_names: BTreeSet<String> = f_canon.params.iter().map(|p| p.name.clone()).collect();
+        collect_lambda_mutated_vars_block(&f_canon.body, &mut self.cur_closure_mutated_vars);
 
         // 1. Register parameters, mutability, dyn object-safety, refinements, `old(...)` snapshots & record invariants
         for p in &f_canon.params {
@@ -4427,6 +4879,8 @@ impl CheckerCtx {
         self.cur_shadowed_consts = prev_shadowed_consts;
         self.cur_used_idents = prev_used_idents;
         self.cur_call_ret_syms = prev_call_ret_syms;
+        self.cur_outer_mutable_vars = prev_outer_mutable_vars;
+        self.cur_closure_mutated_vars = prev_closure_mutated_vars;
         self.cur_file_id = prev_file_id;
     }
 
@@ -4596,7 +5050,7 @@ impl CheckerCtx {
                 }
             }
             ExprKind::Call { callee, args } => {
-                let is_block_on = matches!(&callee.kind, ExprKind::Ident(s) if s == "block_on");
+                let is_block_on = matches!(&callee.kind, ExprKind::Ident(s) if s == "block_on" || s == "async_task");
                 if let ExprKind::Ident(fname) = &callee.kind {
                     if self.async_fns.contains(fname) && !in_async && !inside_block_on {
                         self.diagnostics.push(Diagnostic {
@@ -5033,7 +5487,14 @@ impl CheckerCtx {
         active_mutate: &mut Option<String>,
         saw_return: &mut bool,
     ) -> Option<Expr> {
+        let saved_outer_mut = self.cur_outer_mutable_vars.clone();
+        self.cur_outer_mutable_vars = mutable_vars.clone();
         for stmt in &blk.stmts {
+            self.cur_outer_mutable_vars = mutable_vars.clone();
+            if !self.cur_closure_mutated_vars.is_empty() {
+                let cmv = self.cur_closure_mutated_vars.clone();
+                self.widen_mutated_targets(&cmv, env, smt_int_vars, smt_premises, var_types);
+            }
             match stmt {
                 Stmt::Let {
                     name,
@@ -5206,7 +5667,7 @@ impl CheckerCtx {
                         };
                     let pre_list_filled_n: Option<AbsInt> = match &value.kind {
                         ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
+                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
                                 && args.len() == 2 =>
                         {
                             Some(env.eval_abs_int(&args[0].value, None))
@@ -5423,100 +5884,17 @@ impl CheckerCtx {
                         }
                     }
                     // Track symbolic List / Bytes lengths `__len__<name>` for bounds-check elimination!
-                    match &value.kind {
-                        ExprKind::List(elems) => {
-                            let lk = format!("__len__{}", name);
-                            let n = elems.len() as i64;
-                            env.set_int(lk.clone(), AbsInt::exact(n as i128));
-                            smt_int_vars.insert(lk.clone());
-                            smt_premises.push((
-                                Expr {
-                                    kind: ExprKind::Binary {
-                                        op: BinOp::Eq,
-                                        left: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
-                                        right: Box::new(Expr { kind: ExprKind::Int(n), span: *span }),
-                                    },
-                                    span: *span,
-                                },
-                                BTreeMap::new(),
-                            ));
-                        }
-                        ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
-                                && args.len() == 2 =>
-                        {
-                            let lk = format!("__len__{}", name);
-                            let n_abs = pre_list_filled_n.unwrap_or_else(AbsInt::top);
-                            let non_neg_iv = Interval {
-                                min: n_abs.interval.min.max(0),
-                                max: n_abs.interval.max.max(0),
-                            };
-                            env.set_int(lk.clone(), AbsInt::top().refine_interval(non_neg_iv));
-                            smt_int_vars.insert(lk.clone());
-                            if n_abs.interval.min >= 0 {
-                                if let ExprKind::Ident(nvar) = &args[0].value.kind {
-                                    env.diffs.insert((lk.clone(), nvar.clone()), 0);
-                                    env.diffs.insert((nvar.clone(), lk.clone()), 0);
-                                    if let Some(prods) = env.product_lbs.get(nvar).cloned() {
-                                        for (a, b) in prods {
-                                            env.record_product_lb(lk.clone(), a, b);
-                                        }
-                                    }
-                                } else if let ExprKind::Binary {
-                                    op: BinOp::Mul,
-                                    left: ma,
-                                    right: mb,
-                                } = &args[0].value.kind
-                                {
-                                    if let (Some(a), Some(b)) = (
-                                        expr_simple_path(ma),
-                                        expr_simple_path(mb),
-                                    ) {
-                                        env.record_product_lb(lk.clone(), a, b);
-                                    }
-                                }
-                                if self.expr_smt_encodable(&args[0].value) {
-                                    smt_premises.push((
-                                        Expr {
-                                            kind: ExprKind::Binary {
-                                                op: BinOp::Eq,
-                                                left: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
-                                                right: Box::new(args[0].value.clone()),
-                                            },
-                                            span: *span,
-                                        },
-                                        BTreeMap::new(),
-                                    ));
-                                }
-                                // `__arr__<name>` has SMT sort `(Array Int Int)`, so only emit
-                                // `((as const (Array Int Int)) val)` for integer-typed element lists!
-                                let fill_elem_ty = self.infer_expr_type(&args[1].value, var_types);
-                                if self.is_int_ty(&fill_elem_ty)
-                                    && self.expr_smt_encodable(&args[1].value)
-                                {
-                                    let ak = format!("__arr__{}", name);
-                                    smt_premises.push((
-                                        Expr {
-                                            kind: ExprKind::Binary {
-                                                op: BinOp::Eq,
-                                                left: Box::new(Expr { kind: ExprKind::Ident(ak), span: *span }),
-                                                right: Box::new(Expr {
-                                                    kind: ExprKind::Call {
-                                                        callee: Box::new(Expr { kind: ExprKind::Ident("__smt_const_array".into()), span: *span }),
-                                                        args: vec![CallArg { name: None, value: args[1].value.clone() }],
-                                                    },
-                                                    span: *span,
-                                                }),
-                                            },
-                                            span: *span,
-                                        },
-                                        BTreeMap::new(),
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.track_let_list_length(
+                        name,
+                        value,
+                        &effective_ty,
+                        pre_list_filled_n,
+                        *span,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                    );
                     // Transfer unified call postcondition return symbol (`__call_ret_*` -> `name`)
                     // instantiated ONCE during `check_expr(value)` -> `apply_call_postconditions`.
                     if let Some(crs) = call_ret_sym {
@@ -6753,7 +7131,27 @@ impl CheckerCtx {
                         {
                             mut_scan_types.insert(v.clone(), args[0].clone());
                         }
-                        _ => {}
+                        _ => {
+                            if let Some(elem_ty) = self.resolve_iterator_elem_ty(&iter_ty) {
+                                match binding {
+                                    ForBinding::Ident(v) if v != "_" => {
+                                        mut_scan_types.insert(v.clone(), elem_ty);
+                                    }
+                                    ForBinding::Tuple(names) => {
+                                        if let TypeExpr::Tuple(elems, _) = self.resolve_base_type(&elem_ty) {
+                                            for (i, n) in names.iter().enumerate() {
+                                                if n != "_" {
+                                                    if let Some(et) = elems.get(i) {
+                                                        mut_scan_types.insert(n.clone(), et.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                     }
                     let mut mutated = BTreeSet::new();
                     self.collect_mutated_targets_in_block(body, &mut_scan_types, &mut mutated);
@@ -7020,16 +7418,88 @@ impl CheckerCtx {
                             }
                         },
                         other => {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0205".into(),
-                                message: format!(
-                                    "cannot iterate over `{}` in `for` loop (expected Range, List, or Map)",
-                                    other.display_name()
-                                ),
-                                span: *span,
-                                notes: vec![],
-                                counterexample: BTreeMap::new(),
-                            });
+                            if let Some(elem_ty) = self.resolve_iterator_elem_ty(other) {
+                                match binding {
+                                    ForBinding::Ident(v) => {
+                                        if v != "_" {
+                                            body_types.insert(v.clone(), elem_ty.clone());
+                                            body_mut.remove(v);
+                                            self.assume_type_facts(
+                                                v,
+                                                &elem_ty,
+                                                &mut body_env,
+                                                &mut body_vars,
+                                                &mut body_premises,
+                                            );
+                                        }
+                                    }
+                                    ForBinding::Tuple(names) => {
+                                        let eb = self.resolve_base_type(&elem_ty);
+                                        match eb {
+                                            TypeExpr::Tuple(elems, _) => {
+                                                if elems.len() != names.len() {
+                                                    self.diagnostics.push(Diagnostic {
+                                                        code: "E0205".into(),
+                                                        message: format!(
+                                                            "for-loop tuple pattern expects {} element(s), found {}",
+                                                            elems.len(),
+                                                            names.len()
+                                                        ),
+                                                        span: *span,
+                                                        notes: vec![],
+                                                        counterexample: BTreeMap::new(),
+                                                    });
+                                                }
+                                                for (i, n) in names.iter().enumerate() {
+                                                    if n != "_" {
+                                                        let ety = elems.get(i).cloned().unwrap_or_else(|| named_ty("Any"));
+                                                        body_types.insert(n.clone(), ety.clone());
+                                                        body_mut.remove(n);
+                                                        self.assume_type_facts(
+                                                            n,
+                                                            &ety,
+                                                            &mut body_env,
+                                                            &mut body_vars,
+                                                            &mut body_premises,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            TypeExpr::Named { ref name, .. } if name == "Any" => {
+                                                for n in names {
+                                                    if n != "_" {
+                                                        body_types.insert(n.clone(), named_ty("Any"));
+                                                        body_mut.remove(n);
+                                                    }
+                                                }
+                                            }
+                                            other_el => {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0205".into(),
+                                                    message: format!(
+                                                        "cannot destructure iterator item `{}` as tuple in `for` loop",
+                                                        other_el.display_name()
+                                                    ),
+                                                    span: *span,
+                                                    notes: vec![],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0205".into(),
+                                    message: format!(
+                                        "cannot iterate over `{}` in `for` loop (expected Range, List, Map, or Iterator)",
+                                        other.display_name()
+                                    ),
+                                    span: *span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
                         }
                     }
                     let _ = self.check_block(
@@ -7087,7 +7557,12 @@ impl CheckerCtx {
                 Stmt::Break { .. } | Stmt::Continue { .. } => {}
             }
         }
-        if let Some(tail) = &blk.tail {
+        let ret_tail = if let Some(tail) = &blk.tail {
+            self.cur_outer_mutable_vars = mutable_vars.clone();
+            if !self.cur_closure_mutated_vars.is_empty() {
+                let cmv = self.cur_closure_mutated_vars.clone();
+                self.widen_mutated_targets(&cmv, env, smt_int_vars, smt_premises, var_types);
+            }
             if let ExprKind::Lambda { params, ret_ty, body } = &tail.kind {
                 let exp = match cur_fn.ret_ty.as_ref().map(|t| self.resolve_base_type(t)) {
                     Some(t @ TypeExpr::Fn { .. }) => Some(t),
@@ -7107,9 +7582,12 @@ impl CheckerCtx {
                     saw_return,
                 );
             }
-            return Some((**tail).clone());
-        }
-        None
+            Some((**tail).clone())
+        } else {
+            None
+        };
+        self.cur_outer_mutable_vars = saved_outer_mut;
+        ret_tail
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7153,9 +7631,11 @@ impl CheckerCtx {
 
         for f in &rec.fields {
             let mut field_preds: Vec<Expr> = Vec::new();
-            if let Some(alias) = self.type_aliases.get(&f.ty.display_name()) {
-                if let Some(ap) = &alias.predicate {
-                    field_preds.push(ap.clone());
+            if let TypeExpr::Named { name: fnm, .. } = &f.ty {
+                if let Some(alias) = self.type_aliases.get(fnm) {
+                    if let Some(ap) = &alias.predicate {
+                        field_preds.push(ap.clone());
+                    }
                 }
             }
             if let Some(pred) = &f.predicate {
@@ -7419,7 +7899,35 @@ impl CheckerCtx {
                         saw_return,
                     );
                 }
-                let mut lt = self.resolve_base_type(&self.infer_expr_type(left, var_types));
+                let raw_lt = self.infer_expr_type(left, var_types);
+                let user_op_method = match op {
+                    BinOp::Add => self.resolve_op_method(&raw_lt, "add"),
+                    BinOp::Sub => self.resolve_op_method(&raw_lt, "sub"),
+                    BinOp::Mul => self.resolve_op_method(&raw_lt, "mul"),
+                    BinOp::Div => self.resolve_op_method(&raw_lt, "div"),
+                    _ => None,
+                };
+                if let Some(ref om) = user_op_method {
+                    if let Some(rhs_param) = om.params.get(1) {
+                        let actual_rt = self.infer_expr_type_expected(right, Some(&rhs_param.ty), var_types);
+                        if !self.types_compatible(&rhs_param.ty, &actual_rt) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "operator `{}` on `{}` expects `{}`, found `{}`",
+                                    om.name,
+                                    raw_lt.display_name(),
+                                    rhs_param.ty.display_name(),
+                                    actual_rt.display_name()
+                                ),
+                                span: right.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+                let mut lt = self.resolve_base_type(&raw_lt);
                 let mut rt = self.resolve_base_type(&self.infer_expr_type(right, var_types));
                 if is_untyped_int_expr(left) && self.is_int_ty(&rt) {
                     lt = rt.clone();
@@ -7540,7 +8048,7 @@ impl CheckerCtx {
                     }
                     _ => {}
                 }
-                if matches!(op, BinOp::Div | BinOp::Mod) && !l_float && !r_float {
+                if matches!(op, BinOp::Div | BinOp::Mod) && !l_float && !r_float && user_op_method.is_none() {
                     let denom = env.eval_abs_int(right, None);
                     if !denom.non_zero {
                         let ne_zero = Expr {
@@ -7853,7 +8361,8 @@ impl CheckerCtx {
                         counterexample: BTreeMap::new(),
                     });
                 } else if let TypeExpr::Named { name: dst_name, .. } = ty {
-                    // If target is a refined type alias (e.g. `Range2to6`), `x as Range2to6` MUST be proved statically!
+                    self.check_type_bounds(ty, expr.span);
+                    // If target is a refined type alias (e.g. `Range2to6` or `NonNegative[Int]`), `x as T` MUST be proved statically!
                     if self.type_aliases.get(dst_name).and_then(|a| a.predicate.as_ref()).is_some() {
                         match self.eval_refinement_cast(inner, ty, env, smt_int_vars, smt_premises) {
                             CastVerdict::Infallible => {
@@ -7892,6 +8401,7 @@ impl CheckerCtx {
                 }
             }
             ExprKind::TryCast { expr: inner, ty } => {
+                self.check_type_bounds(ty, expr.span);
                 self.check_expr(
                     inner,
                     cur_fn,
@@ -9022,6 +9532,49 @@ impl CheckerCtx {
                                     counterexample: BTreeMap::new(),
                                 });
                             }
+                            if fname == "c_fn_ptr" && args.len() == 1 {
+                                match &args[0].value.kind {
+                                    ExprKind::Ident(target_fn) => {
+                                        if let Some(fdecl) = self.all_fns.get(target_fn) {
+                                            if !fdecl.type_params.is_empty()
+                                                || fdecl.is_async
+                                                || fdecl.params.iter().any(|p| p.is_inout)
+                                            {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0801".into(),
+                                                    message: format!(
+                                                        "`c_fn_ptr({})` requires a concrete synchronous function without `inout` parameters",
+                                                        target_fn
+                                                    ),
+                                                    span: args[0].value.span,
+                                                    notes: vec![],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        } else {
+                                            self.diagnostics.push(Diagnostic {
+                                                code: "E0801".into(),
+                                                message: format!(
+                                                    "`c_fn_ptr` target `{}` is not a top-level function",
+                                                    target_fn
+                                                ),
+                                                span: args[0].value.span,
+                                                notes: vec!["pass the name of a top-level `fn` (capturing closures cannot be converted to C function pointers)".into()],
+                                                counterexample: BTreeMap::new(),
+                                            });
+                                        }
+                                    }
+                                    _ => {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0801".into(),
+                                            message: "`c_fn_ptr` expects a top-level function identifier".into(),
+                                            span: args[0].value.span,
+                                            notes: vec![],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                }
+                            }
                             if fname == "offset_of" && args.len() == 2 {
                                 match (&args[0].value.kind, &args[1].value.kind) {
                                     (ExprKind::Ident(tname), ExprKind::Str(field_name)) => {
@@ -9299,7 +9852,7 @@ impl CheckerCtx {
                     saw_return,
                 );
                 let st = self.infer_expr_type(scrutinee, var_types);
-                self.check_match_exhaustiveness(&st, arms, expr.span);
+                self.check_match_exhaustiveness(&st, arms, cur_fn, expr.span);
                 // Running fallthrough state across match arms so side effects from a failed
                 // earlier arm guard (`pat1 if { x = 2; false } => ...`) are soundly merged
                 // before checking subsequent arms!
@@ -9438,197 +9991,295 @@ impl CheckerCtx {
         }
     }
 
-    fn patterns_exhaust_type(&self, ty: &TypeExpr, pats: &[&Pattern]) -> bool {
-        if pats.is_empty() {
-            return false;
-        }
-        if pats
-            .iter()
-            .any(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Ident(_, _)))
-        {
-            return true;
-        }
+    fn finite_constructors_for_type(&self, ty: &TypeExpr) -> Option<Vec<(String, Vec<TypeExpr>)>> {
         let base = self.resolve_base_type(ty);
         match &base {
-            TypeExpr::Tuple(elem_tys, _) => {
-                let tuple_rows: Vec<&[Pattern]> = pats
-                    .iter()
-                    .filter_map(|p| match p {
-                        Pattern::Tuple(ps, _) if ps.len() == elem_tys.len() => Some(ps.as_slice()),
-                        _ => None,
-                    })
-                    .collect();
-                if tuple_rows.is_empty() {
-                    return false;
-                }
-                if tuple_rows
-                    .iter()
-                    .any(|row| row.iter().all(pattern_is_irrefutable))
-                {
-                    return true;
-                }
-                for col_idx in 0..elem_tys.len() {
-                    let col: Vec<&Pattern> = tuple_rows
-                        .iter()
-                        .filter(|r| {
-                            r.iter()
-                                .enumerate()
-                                .all(|(j, sp)| j == col_idx || pattern_is_irrefutable(sp))
-                        })
-                        .map(|r| &r[col_idx])
-                        .collect();
-                    if self.patterns_exhaust_type(&elem_tys[col_idx], &col) {
-                        return true;
-                    }
-                }
-                false
-            }
             TypeExpr::Named { name: tname, .. } => {
-                let required: Option<Vec<String>> = if tname == "Option" {
-                    Some(vec!["Some".into(), "None".into()])
+                if tname == "Option" {
+                    Some(vec![
+                        (
+                            "Some".into(),
+                            self.resolve_variant_payload_tys(&base, "Some"),
+                        ),
+                        ("None".into(), vec![]),
+                    ])
                 } else if tname == "Result" {
-                    Some(vec!["Ok".into(), "Err".into()])
+                    Some(vec![
+                        ("Ok".into(), self.resolve_variant_payload_tys(&base, "Ok")),
+                        ("Err".into(), self.resolve_variant_payload_tys(&base, "Err")),
+                    ])
                 } else if tname == "Bool" {
-                    Some(vec!["true".into(), "false".into()])
+                    Some(vec![("true".into(), vec![]), ("false".into(), vec![])])
                 } else if let Some(ed) = self.enums.get(tname) {
-                    Some(ed.variants.iter().map(|v| v.name.clone()).collect())
+                    Some(
+                        ed.variants
+                            .iter()
+                            .map(|v| {
+                                (
+                                    v.name.clone(),
+                                    self.resolve_variant_payload_tys(&base, &v.name),
+                                )
+                            })
+                            .collect(),
+                    )
                 } else {
                     None
-                };
-                let Some(req_variants) = required else {
-                    return false;
-                };
-                req_variants
-                    .iter()
-                    .all(|vname| self.variant_covered_by(&base, tname, vname, pats))
+                }
             }
+            _ => None,
+        }
+    }
+
+    fn type_has_finite_structure(&self, ty: &TypeExpr) -> bool {
+        let base = self.resolve_base_type(ty);
+        match &base {
+            TypeExpr::Tuple(elems, _) => elems.iter().any(|e| self.type_has_finite_structure(e)),
+            _ => self.finite_constructors_for_type(&base).is_some(),
+        }
+    }
+
+    fn pat_is_wildcard_for_exhaustiveness(&self, pat: &Pattern) -> bool {
+        match pat {
+            Pattern::Wildcard(_) => true,
+            Pattern::Ident(s, _) => s != "None" && !self.enum_variants.contains_key(s),
             _ => false,
         }
     }
 
-    fn variant_covered_by(
+    /// Maranget-style recursive pattern-matrix witness finder for tuples, nested tuples,
+    /// enums, Option, Result, Bool, and payload variants. Returns up to `max_witnesses`
+    /// concrete missing pattern vectors (one string per column in `tys`).
+    fn find_missing_pattern_rows(
         &self,
-        scrutinee_base: &TypeExpr,
-        tname: &str,
-        vname: &str,
-        pats: &[&Pattern],
-    ) -> bool {
-        if tname == "Bool" {
-            let target = vname == "true";
-            return pats
-                .iter()
-                .any(|p| matches!(p, Pattern::Bool(b, _) if *b == target));
+        tys: &[TypeExpr],
+        rows: &[Vec<Pattern>],
+        max_witnesses: usize,
+        depth: usize,
+    ) -> Vec<Vec<String>> {
+        if max_witnesses == 0 || depth > 12 {
+            return Vec::new();
         }
-        let mut multi_rows: Vec<&[Pattern]> = Vec::new();
-        for p in pats {
-            match p {
-                Pattern::Variant { name, .. } => {
-                    let short = name.rsplit('.').next().unwrap_or(name);
-                    if short == vname {
-                        return true;
+        if tys.is_empty() {
+            return if rows.is_empty() {
+                vec![Vec::new()]
+            } else {
+                Vec::new()
+            };
+        }
+        if rows.is_empty() {
+            return vec![vec!["_".into(); tys.len()]];
+        }
+        let head_ty = self.resolve_base_type(&tys[0]);
+        let tail_tys = &tys[1..];
+        let wild = Pattern::Wildcard(Span::default());
+
+        // Case 1: Tuple column — unpack tuple elements into leading columns and re-wrap witnesses.
+        if let TypeExpr::Tuple(elem_tys, _) = &head_ty {
+            let k = elem_tys.len();
+            let mut sub_tys = Vec::with_capacity(k + tail_tys.len());
+            sub_tys.extend(elem_tys.iter().cloned());
+            sub_tys.extend(tail_tys.iter().cloned());
+
+            let mut sub_rows = Vec::with_capacity(rows.len());
+            for row in rows {
+                let mut nr = Vec::with_capacity(k + row.len().saturating_sub(1));
+                match &row[0] {
+                    Pattern::Tuple(ps, _) if ps.len() == k => {
+                        nr.extend(ps.iter().cloned());
                     }
-                }
-                Pattern::VariantMulti { name, patterns, .. } => {
-                    let short = name.rsplit('.').next().unwrap_or(name);
-                    if short == vname {
-                        if patterns.iter().all(pattern_is_irrefutable) {
-                            return true;
+                    p if self.pat_is_wildcard_for_exhaustiveness(p) => {
+                        for _ in 0..k {
+                            nr.push(wild.clone());
                         }
-                        multi_rows.push(patterns.as_slice());
+                    }
+                    _ => continue,
+                }
+                nr.extend(row[1..].iter().cloned());
+                sub_rows.push(nr);
+            }
+            let sub_missing =
+                self.find_missing_pattern_rows(&sub_tys, &sub_rows, max_witnesses, depth + 1);
+            return sub_missing
+                .into_iter()
+                .map(|mut w| {
+                    let rest = w.split_off(k);
+                    let tup = format!("({})", w.join(", "));
+                    let mut out = Vec::with_capacity(1 + rest.len());
+                    out.push(tup);
+                    out.extend(rest);
+                    out
+                })
+                .collect();
+        }
+
+        // Case 2: Finite enum / Option / Result / Bool column — specialize per constructor.
+        if let Some(ctors) = self.finite_constructors_for_type(&head_ty) {
+            let is_bool = matches!(&head_ty, TypeExpr::Named { name, .. } if name == "Bool");
+            let mut missing = Vec::new();
+            for (cname, payload_tys) in ctors {
+                if missing.len() >= max_witnesses {
+                    break;
+                }
+                let arity = payload_tys.len();
+                let mut sub_tys = Vec::with_capacity(arity + tail_tys.len());
+                sub_tys.extend(payload_tys.iter().cloned());
+                sub_tys.extend(tail_tys.iter().cloned());
+
+                let mut sub_rows = Vec::new();
+                for row in rows {
+                    let p0 = &row[0];
+                    if self.pat_is_wildcard_for_exhaustiveness(p0) {
+                        let mut nr = vec![wild.clone(); arity];
+                        nr.extend(row[1..].iter().cloned());
+                        sub_rows.push(nr);
+                        continue;
+                    }
+                    if is_bool {
+                        if let Pattern::Bool(b, _) = p0 {
+                            if (*b && cname == "true") || (!*b && cname == "false") {
+                                sub_rows.push(row[1..].to_vec());
+                            }
+                        }
+                        continue;
+                    }
+                    match p0 {
+                        Pattern::Variant { name, binding, .. } => {
+                            let short = name.rsplit('.').next().unwrap_or(name);
+                            if short == cname {
+                                let mut nr = Vec::with_capacity(arity + row.len().saturating_sub(1));
+                                if arity == 1 {
+                                    if let Some(bn) = binding {
+                                        nr.push(Pattern::Ident(bn.clone(), Span::default()));
+                                    } else {
+                                        nr.push(wild.clone());
+                                    }
+                                } else {
+                                    for _ in 0..arity {
+                                        nr.push(wild.clone());
+                                    }
+                                }
+                                nr.extend(row[1..].iter().cloned());
+                                sub_rows.push(nr);
+                            }
+                        }
+                        Pattern::VariantMulti { name, patterns, .. } => {
+                            let short = name.rsplit('.').next().unwrap_or(name);
+                            if short == cname && patterns.len() == arity {
+                                let mut nr = Vec::with_capacity(arity + row.len().saturating_sub(1));
+                                nr.extend(patterns.iter().cloned());
+                                nr.extend(row[1..].iter().cloned());
+                                sub_rows.push(nr);
+                            }
+                        }
+                        Pattern::Ident(s, _) if s == &cname => {
+                            let mut nr = vec![wild.clone(); arity];
+                            nr.extend(row[1..].iter().cloned());
+                            sub_rows.push(nr);
+                        }
+                        _ => {}
                     }
                 }
-                _ => {}
+
+                let rem = max_witnesses - missing.len();
+                let sub_missing =
+                    self.find_missing_pattern_rows(&sub_tys, &sub_rows, rem, depth + 1);
+                for mut w in sub_missing {
+                    let rest = w.split_off(arity);
+                    let head_str = if arity == 0 {
+                        cname.clone()
+                    } else {
+                        format!("{}({})", cname, w.join(", "))
+                    };
+                    let mut out = Vec::with_capacity(1 + rest.len());
+                    out.push(head_str);
+                    out.extend(rest);
+                    missing.push(out);
+                }
             }
+            return missing;
         }
-        if multi_rows.is_empty() {
-            return false;
-        }
-        let ptys = self.resolve_variant_payload_tys(scrutinee_base, vname);
-        if ptys.is_empty() {
-            return true;
-        }
-        if ptys.len() == 1 {
-            let sub: Vec<&Pattern> = multi_rows.iter().filter_map(|r| r.first()).collect();
-            return self.patterns_exhaust_type(&ptys[0], &sub);
-        }
-        for col_idx in 0..ptys.len() {
-            let col: Vec<&Pattern> = multi_rows
-                .iter()
-                .filter(|r| {
-                    r.len() == ptys.len()
-                        && r.iter()
-                            .enumerate()
-                            .all(|(j, sp)| j == col_idx || pattern_is_irrefutable(sp))
-                })
-                .map(|r| &r[col_idx])
-                .collect();
-            if self.patterns_exhaust_type(&ptys[col_idx], &col) {
-                return true;
-            }
-        }
-        false
+
+        // Case 3: Infinite domain (Int, Text, Float, Record, etc.) — default matrix of wildcard rows.
+        let default_rows: Vec<Vec<Pattern>> = rows
+            .iter()
+            .filter(|r| self.pat_is_wildcard_for_exhaustiveness(&r[0]))
+            .map(|r| r[1..].to_vec())
+            .collect();
+        let sub_missing =
+            self.find_missing_pattern_rows(tail_tys, &default_rows, max_witnesses, depth + 1);
+        sub_missing
+            .into_iter()
+            .map(|rest| {
+                let mut out = Vec::with_capacity(1 + rest.len());
+                out.push("_".into());
+                out.extend(rest);
+                out
+            })
+            .collect()
     }
 
-    fn check_match_exhaustiveness(&mut self, scrutinee_ty: &TypeExpr, arms: &[MatchArm], span: Span) {
+    fn check_match_exhaustiveness(
+        &mut self,
+        scrutinee_ty: &TypeExpr,
+        arms: &[MatchArm],
+        cur_fn: &FnDecl,
+        span: Span,
+    ) {
         let base = self.resolve_base_type(scrutinee_ty);
-        let TypeExpr::Named { name: tname, .. } = &base else {
+        if !self.type_has_finite_structure(&base) {
             return;
-        };
+        }
 
-        let required: Option<Vec<String>> = if tname == "Option" {
-            Some(vec!["Some".into(), "None".into()])
-        } else if tname == "Result" {
-            Some(vec!["Ok".into(), "Err".into()])
-        } else if tname == "Bool" {
-            Some(vec!["true".into(), "false".into()])
-        } else if let Some(ed) = self.enums.get(tname) {
-            Some(ed.variants.iter().map(|v| v.name.clone()).collect())
-        } else {
-            None
-        };
+        let strict_match = cur_fn.attrs.iter().any(|a| a.name == "strict_match");
+        if strict_match {
+            for arm in arms {
+                if arm.guard.is_none()
+                    && arm
+                        .patterns
+                        .iter()
+                        .any(|p| self.pat_is_wildcard_for_exhaustiveness(p))
+                {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0302".into(),
+                        message: format!(
+                            "`@strict_match` forbids catch-all wildcard pattern on `{}`: enumerate all cases explicitly",
+                            base.display_name()
+                        ),
+                        span: arm.span,
+                        notes: vec![
+                            "remove the catch-all `_` arm or remove `@strict_match` if a fallback policy is intended".into(),
+                        ],
+                        counterexample: BTreeMap::new(),
+                    });
+                }
+            }
+        }
 
-        let Some(req_variants) = required else {
-            return;
-        };
-
-        let unguarded: Vec<&Pattern> = arms
+        let unguarded_rows: Vec<Vec<Pattern>> = arms
             .iter()
             .filter(|a| a.guard.is_none())
             .flat_map(|a| a.patterns.iter())
+            .map(|p| vec![p.clone()])
             .collect();
 
-        let has_wildcard = unguarded.iter().any(|p| match p {
-            Pattern::Wildcard(_) | Pattern::Ident(_, _) => true,
-            Pattern::Tuple(ps, _) => ps.iter().all(pattern_is_irrefutable),
-            _ => false,
-        });
-
-        if has_wildcard {
-            self.proofs.push(ProofRecord {
-                obligation: format!("exhaustive match on `{}` (wildcard)", tname),
-                tier: ProofTier::L0Fast,
-                span,
-            });
-            return;
-        }
-
-        let missing: Vec<String> = req_variants
-            .into_iter()
-            .filter(|v| !self.variant_covered_by(&base, tname, v, &unguarded))
-            .collect();
+        let missing = self.find_missing_pattern_rows(&[base.clone()], &unguarded_rows, 16, 0);
         if missing.is_empty() {
             self.proofs.push(ProofRecord {
-                obligation: format!("exhaustive match on `{}`", tname),
+                obligation: format!("exhaustive match on `{}`", base.display_name()),
                 tier: ProofTier::L0Fast,
                 span,
             });
         } else {
+            let formatted: Vec<String> = missing
+                .into_iter()
+                .filter_map(|mut row| row.pop())
+                .collect();
             self.diagnostics.push(Diagnostic {
                 code: "E0301".into(),
                 message: format!(
-                    "non-exhaustive `match` on `{}`: missing variant(s) {}",
-                    tname,
-                    missing.join(", ")
+                    "non-exhaustive `match` on `{}`: missing pattern(s) {}",
+                    base.display_name(),
+                    formatted.join(", ")
                 ),
                 span,
                 notes: vec!["handle all variants explicitly or add a wildcard `_ => ...` arm".into()],
@@ -10298,6 +10949,7 @@ impl CheckerCtx {
                     self.unify_type_pattern(&p.ty, &aty, &fdecl.type_params, &mut inferred_tp);
                 }
             }
+            self.expand_assoc_projections(&mut inferred_tp);
             for (p, a) in fdecl.params.iter().zip(args.iter()) {
                 if matches!(a.value.kind, ExprKind::Lambda { .. }) {
                     let expected_pty = subst_type_expr(&p.ty, &inferred_tp);
@@ -10305,6 +10957,7 @@ impl CheckerCtx {
                     self.unify_type_pattern(&p.ty, &aty, &fdecl.type_params, &mut inferred_tp);
                 }
             }
+            self.expand_assoc_projections(&mut inferred_tp);
             for (tp, concrete_ty) in &inferred_tp {
                 if let Some(bounds) = fdecl.type_param_bounds.get(tp) {
                     for b in bounds {
@@ -10798,7 +11451,10 @@ impl CheckerCtx {
             body: Block { stmts: vec![], tail: None, span },
             span,
         };
-        let mut lam_mut = BTreeSet::new();
+        let mut lam_mut = self.cur_outer_mutable_vars.clone();
+        for p in params {
+            lam_mut.remove(&p.name);
+        }
         let mut lam_saw_return = false;
         self.check_expr(
             body,
@@ -11407,8 +12063,16 @@ impl CheckerCtx {
         let val_sym = self.alloc_val_symbol();
         let mut check_env = env.clone();
         check_env.remove_var_and_fields(&val_sym);
-        let abs = env.eval_abs_int(expr, None);
-        check_env.set_int(val_sym.clone(), abs);
+        let call_ret_opt = self
+            .cur_call_ret_syms
+            .get(&(expr.span.start, expr.span.end))
+            .cloned();
+        if let Some(crs) = &call_ret_opt {
+            check_env.rename_symbol(crs, &val_sym);
+        } else {
+            let abs = env.eval_abs_int(expr, None);
+            check_env.set_int(val_sym.clone(), abs);
+        }
         if let ExprKind::Ident(vname) = &expr.kind {
             let extra: Vec<String> = env
                 .proved_calls
@@ -11451,7 +12115,10 @@ impl CheckerCtx {
                 for (p, s) in smt_premises {
                     let _ = q.add_premise_expr(p, s);
                 }
-                if q.add_binding_eq(&val_sym, expr, &BTreeMap::new()).is_err() {
+                if let Some(crs) = &call_ret_opt {
+                    q.declare_int(crs.clone());
+                    q.premises.push(format!("(= {} {})", val_sym, crs));
+                } else if q.add_binding_eq(&val_sym, expr, &BTreeMap::new()).is_err() {
                     self.diagnostics.push(Diagnostic {
                         code: "E0411".into(),
                         message: format!("unproved refinement `{}` for {} (Fail-Closed)", name, context),
@@ -11571,6 +12238,59 @@ impl CheckerCtx {
                         }
                     }
                 }
+            } else {
+                // Propagate symbolic length `__len__<ret_sym>` for direct List/Text/Bytes returns!
+                let rlk = format!("__len__{}", ret_sym);
+                match &te.kind {
+                    ExprKind::List(elems) => {
+                        check_env.set_int(rlk, AbsInt::exact(elems.len() as i128));
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
+                            && args.len() == 2 =>
+                    {
+                        let n_abs = env.eval_abs_int(&args[0].value, None);
+                        if n_abs.interval.min >= 0 {
+                            check_env.set_int(rlk.clone(), n_abs);
+                            if let ExprKind::Ident(nvar) = &args[0].value.kind {
+                                check_env.diffs.insert((rlk.clone(), nvar.clone()), 0);
+                                check_env.diffs.insert((nvar.clone(), rlk.clone()), 0);
+                            }
+                        }
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "push")
+                            && args.len() == 2 =>
+                    {
+                        if let Some(fp) = expr_simple_path(&args[0].value) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            let sl_abs = env.get_int(&slk);
+                            check_env.set_int(
+                                rlk,
+                                AbsInt::top().refine_interval(sl_abs.interval.add(Interval::exact(1))),
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(fp) = expr_simple_path(te) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            check_env.set_int(rlk.clone(), env.get_int(&slk));
+                            check_env.diffs.insert((rlk.clone(), slk.clone()), 0);
+                            check_env.diffs.insert((slk.clone(), rlk.clone()), 0);
+                            if let Some(prods) = env.product_lbs.get(&slk).cloned() {
+                                for (a, b) in prods {
+                                    check_env.record_product_lb(rlk.clone(), a, b);
+                                }
+                            }
+                        } else if let Some(crs) = self
+                            .cur_call_ret_syms
+                            .get(&(te.span.start, te.span.end))
+                            .cloned()
+                        {
+                            check_env.rename_symbol(&crs, &ret_sym);
+                        }
+                    }
+                }
             }
         }
 
@@ -11645,12 +12365,89 @@ impl CheckerCtx {
                         q.premises.push(format!("(= {} {})", rlk, slk));
                     }
                 }
-            } else if q.add_binding_eq(&ret_sym, te, &BTreeMap::new()).is_ok() {
-                // bound structurally via `(= <ret_sym> <te>)`
-            } else if q.is_block_declared(&f.body, &BTreeMap::new())
-                && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
-            {
-                q.premises.push(format!("(= {} {})", ret_sym, body_smt));
+            } else {
+                // Propagate symbolic length `__len__<ret_sym>` into SMT premises for direct List/Text/Bytes returns!
+                let rlk = format!("__len__{}", ret_sym);
+                match &te.kind {
+                    ExprKind::List(elems) => {
+                        q.declare_int(rlk.clone());
+                        q.premises.push(format!("(= {} {})", rlk, elems.len()));
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
+                            && args.len() == 2 =>
+                    {
+                        if let Ok(n_smt) = q.encode_expr(&args[0].value, &BTreeMap::new()) {
+                            q.declare_int(rlk.clone());
+                            q.premises.push(format!("(= {} (ite (>= {} 0) {} 0))", rlk, n_smt, n_smt));
+                        }
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "push")
+                            && args.len() == 2 =>
+                    {
+                        if let Some(fp) = expr_simple_path(&args[0].value) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            q.declare_int(rlk.clone());
+                            q.declare_int(slk.clone());
+                            q.premises.push(format!("(= {} (+ {} 1))", rlk, slk));
+                        }
+                    }
+                    _ => {
+                        if let Some(fp) = expr_simple_path(te) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            q.declare_int(rlk.clone());
+                            q.declare_int(slk.clone());
+                            q.premises.push(format!("(= {} {})", rlk, slk));
+                        } else if let Some(crs) = self
+                            .cur_call_ret_syms
+                            .get(&(te.span.start, te.span.end))
+                            .cloned()
+                        {
+                            let slk = format!("__len__{}", crs);
+                            q.declare_int(rlk.clone());
+                            q.declare_int(slk.clone());
+                            q.premises.push(format!("(= {} {})", rlk, slk));
+                            if q.is_expr_declared(
+                                &Expr {
+                                    kind: ExprKind::Ident(crs.clone()),
+                                    span: te.span,
+                                },
+                                &BTreeMap::new(),
+                            ) {
+                                q.premises.push(format!("(= {} {})", ret_sym, crs));
+                            }
+                            // Also propagate Record field values & field lengths when tail-calling a Record-returning fn!
+                            if let Some(rt) = &f.ret_ty {
+                                if let TypeExpr::Named { name: rname, .. } = self.resolve_base_type(rt) {
+                                    if let Some(rec) = self.records.get(&rname).cloned() {
+                                        for fld in &rec.fields {
+                                            let r_fld = format!("{}__{}", ret_sym, fld.name);
+                                            let c_fld = format!("{}__{}", crs, fld.name);
+                                            if self.is_int_ty(&fld.ty) {
+                                                q.declare_int(r_fld.clone());
+                                                q.declare_int(c_fld.clone());
+                                                q.premises.push(format!("(= {} {})", r_fld, c_fld));
+                                            }
+                                            let r_flk = format!("__len__{}__{}", ret_sym, fld.name);
+                                            let c_flk = format!("__len__{}__{}", crs, fld.name);
+                                            q.declare_int(r_flk.clone());
+                                            q.declare_int(c_flk.clone());
+                                            q.premises.push(format!("(= {} {})", r_flk, c_flk));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if q.add_binding_eq(&ret_sym, te, &BTreeMap::new()).is_ok() {
+                    // bound structurally via `(= <ret_sym> <te>)`
+                } else if q.is_block_declared(&f.body, &BTreeMap::new())
+                    && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
+                {
+                    q.premises.push(format!("(= {} {})", ret_sym, body_smt));
+                }
             }
         } else if q.is_block_declared(&f.body, &BTreeMap::new())
             && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
@@ -12147,6 +12944,204 @@ impl CheckerCtx {
         CastVerdict::Fallible
     }
 
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn track_let_list_length(
+        &self,
+        name: &str,
+        value: &Expr,
+        effective_ty: &TypeExpr,
+        pre_list_filled_n: Option<AbsInt>,
+        span: Span,
+        env: &mut L0Env,
+        smt_int_vars: &mut BTreeSet<String>,
+        smt_premises: &mut Vec<(Expr, BTreeMap<String, String>)>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) {
+        match &value.kind {
+            ExprKind::List(elems) => {
+                let lk = format!("__len__{}", name);
+                let n = elems.len() as i64;
+                env.set_int(lk.clone(), AbsInt::exact(n as i128));
+                smt_int_vars.insert(lk.clone());
+                smt_premises.push((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                            right: Box::new(Expr { kind: ExprKind::Int(n), span }),
+                        },
+                        span,
+                    },
+                    BTreeMap::new(),
+                ));
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "bytes_new")
+                    && args.is_empty() =>
+            {
+                let lk = format!("__len__{}", name);
+                env.set_int(lk.clone(), AbsInt::exact(0));
+                smt_int_vars.insert(lk.clone());
+                smt_premises.push((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                            right: Box::new(Expr { kind: ExprKind::Int(0), span }),
+                        },
+                        span,
+                    },
+                    BTreeMap::new(),
+                ));
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
+                    && args.len() == 2 =>
+            {
+                let lk = format!("__len__{}", name);
+                let n_abs = pre_list_filled_n.unwrap_or_else(AbsInt::top);
+                let non_neg_iv = Interval {
+                    min: n_abs.interval.min.max(0),
+                    max: n_abs.interval.max.max(0),
+                };
+                env.set_int(lk.clone(), AbsInt::top().refine_interval(non_neg_iv));
+                smt_int_vars.insert(lk.clone());
+                if n_abs.interval.min >= 0 {
+                    if let ExprKind::Ident(nvar) = &args[0].value.kind {
+                        env.diffs.insert((lk.clone(), nvar.clone()), 0);
+                        env.diffs.insert((nvar.clone(), lk.clone()), 0);
+                        if let Some(prods) = env.product_lbs.get(nvar).cloned() {
+                            for (a, b) in prods {
+                                env.record_product_lb(lk.clone(), a, b);
+                            }
+                        }
+                    } else if let ExprKind::Binary {
+                        op: BinOp::Mul,
+                        left: ma,
+                        right: mb,
+                    } = &args[0].value.kind
+                    {
+                        if let (Some(a), Some(b)) = (expr_simple_path(ma), expr_simple_path(mb)) {
+                            env.record_product_lb(lk.clone(), a, b);
+                        }
+                    }
+                    if self.expr_smt_encodable(&args[0].value) {
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                    right: Box::new(args[0].value.clone()),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                    let fill_elem_ty = self.infer_expr_type(&args[1].value, var_types);
+                    if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
+                        && self.is_int_ty(&fill_elem_ty)
+                        && self.expr_smt_encodable(&args[1].value)
+                    {
+                        let ak = format!("__arr__{}", name);
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(ak), span }),
+                                    right: Box::new(Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Ident("__smt_const_array".into()),
+                                                span,
+                                            }),
+                                            args: vec![CallArg {
+                                                name: None,
+                                                value: args[1].value.clone(),
+                                            }],
+                                        },
+                                        span,
+                                    }),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "push")
+                    && args.len() == 2 =>
+            {
+                if let Some(sp_src) = expr_simple_path(&args[0].value) {
+                    if sp_src != name {
+                        let lk = format!("__len__{}", name);
+                        let slk = format!("__len__{}", sp_src.replace('.', "__"));
+                        let sl_abs = env.get_int(&slk);
+                        env.set_int(
+                            lk.clone(),
+                            AbsInt::top().refine_interval(sl_abs.interval.add(Interval::exact(1))),
+                        );
+                        smt_int_vars.insert(lk.clone());
+                        smt_int_vars.insert(slk.clone());
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                    right: Box::new(Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Add,
+                                            left: Box::new(Expr { kind: ExprKind::Ident(slk), span }),
+                                            right: Box::new(Expr { kind: ExprKind::Int(1), span }),
+                                        },
+                                        span,
+                                    }),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                if let Some(sp_src) = expr_simple_path(value) {
+                    let eff_name = effective_ty.display_name();
+                    if sp_src != name
+                        && (eff_name.starts_with("List[") || eff_name == "Text" || eff_name == "Bytes")
+                    {
+                        let lk = format!("__len__{}", name);
+                        let slk = format!("__len__{}", sp_src.replace('.', "__"));
+                        env.set_int(lk.clone(), env.get_int(&slk));
+                        env.diffs.insert((lk.clone(), slk.clone()), 0);
+                        env.diffs.insert((slk.clone(), lk.clone()), 0);
+                        if let Some(prods) = env.product_lbs.get(&slk).cloned() {
+                            for (a, b) in prods {
+                                env.record_product_lb(lk.clone(), a, b);
+                            }
+                        }
+                        smt_int_vars.insert(lk.clone());
+                        smt_int_vars.insert(slk.clone());
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                    right: Box::new(Expr { kind: ExprKind::Ident(slk), span }),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn transfer_call_ret_sym(
         &mut self,
         call_ret: &str,
@@ -12257,7 +13252,10 @@ impl CheckerCtx {
         // - Binds `"result"` LAST so a callee parameter named `result` can NEVER overwrite it
         // - Rewrites `old(...)` to this call's pre-call SSA snapshots and drops any unresolved `old(...)`
         //   (so caller entry `old__x` is NEVER conflated with callee `old(x)`)!
-        if arity_ok && !fdecl.ensures.is_empty() {
+        let ret_has_refinement = ret_ty.is_some_and(|rt| {
+            matches!(rt, TypeExpr::Named { name, .. } if self.type_aliases.get(name).is_some_and(|a| a.predicate.is_some()))
+        });
+        if arity_ok && (!fdecl.ensures.is_empty() || ret_has_refinement) {
             let call_ret = self.fresh_internal_name("__call_ret");
             if let Some(rt) = ret_ty {
                 self.assume_type_facts(&call_ret, rt, env, smt_int_vars, smt_premises);
@@ -12724,7 +13722,27 @@ impl CheckerCtx {
                             {
                                 fvt.insert(v.clone(), args[0].clone());
                             }
-                            _ => {}
+                            _ => {
+                                if let Some(elem_ty) = self.resolve_iterator_elem_ty(&iter_ty) {
+                                    match binding {
+                                        ForBinding::Ident(v) if v != "_" => {
+                                            fvt.insert(v.clone(), elem_ty);
+                                        }
+                                        ForBinding::Tuple(names) => {
+                                            if let TypeExpr::Tuple(elems, _) = self.resolve_base_type(&elem_ty) {
+                                                for (i, n) in names.iter().enumerate() {
+                                                    if n != "_" {
+                                                        if let Some(et) = elems.get(i) {
+                                                            fvt.insert(n.clone(), et.clone());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                         }
                         fvt
                     });
@@ -13026,8 +14044,7 @@ fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str)
         | ExprKind::Float(_)
         | ExprKind::Bool(_)
         | ExprKind::Str(_)
-        | ExprKind::UnitValue { .. }
-        | ExprKind::TypeImplements { .. } => true,
+        | ExprKind::UnitValue { .. } => true,
         ExprKind::Ident(s) => {
             if s == old_name {
                 *s = new_name.to_string();
@@ -13165,27 +14182,6 @@ fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str)
                 true
             }
         }
-        ExprKind::Forall {
-            binders,
-            guard,
-            body,
-        } => {
-            if binders.iter().any(|(n, _)| n == new_name) {
-                return false;
-            }
-            if binders
-                .iter()
-                .any(|(n, _)| crate::l0::key_matches_var(old_name, n))
-            {
-                return true;
-            }
-            if let Some(g) = guard {
-                if !rename_ident_in_expr_checked(g, old_name, new_name) {
-                    return false;
-                }
-            }
-            rename_ident_in_expr_checked(body, old_name, new_name)
-        }
         ExprKind::If {
             cond,
             then_block,
@@ -13238,7 +14234,9 @@ fn rename_ident_in_expr_checked(expr: &mut Expr, old_name: &str, new_name: &str)
         | ExprKind::Comptime(_)
         | ExprKind::ComptimeIf { .. }
         | ExprKind::ComptimeFor { .. }
-        | ExprKind::MacroCall { .. } => false,
+        | ExprKind::MacroCall { .. }
+        | ExprKind::QuoteExpr(_)
+        | ExprKind::QuoteItems(_) => false,
     }
 }
 
@@ -13337,12 +14335,6 @@ fn rewrite_old_to_prev_in_expr(expr: &mut Expr, old_map: &BTreeMap<String, Strin
             rewrite_old_to_prev_in_expr(hi, old_map);
             rewrite_old_to_prev_in_expr(body, old_map);
         }
-        ExprKind::Forall { guard, body, .. } => {
-            if let Some(g) = guard {
-                rewrite_old_to_prev_in_expr(g, old_map);
-            }
-            rewrite_old_to_prev_in_expr(body, old_map);
-        }
         _ => {}
     }
 }
@@ -13420,9 +14412,6 @@ fn expr_contains_old(expr: &Expr) -> bool {
         }
         ExprKind::Quantifier { lo, hi, body, .. } => {
             expr_contains_old(lo) || expr_contains_old(hi) || expr_contains_old(body)
-        }
-        ExprKind::Forall { guard, body, .. } => {
-            guard.as_deref().is_some_and(expr_contains_old) || expr_contains_old(body)
         }
         ExprKind::Lambda { body, .. } => expr_contains_old(body),
         _ => false,
@@ -13726,89 +14715,6 @@ fn substitute_self_fields(expr: &Expr) -> Expr {
     Expr {
         kind,
         span: expr.span,
-    }
-}
-
-/// Automatically derive SQLite CHECK clauses from direct scalar predicates on records.
-pub fn derive_sqlite_checks(program: &Program) -> BTreeMap<String, String> {
-    let mut aliases: BTreeMap<String, Expr> = BTreeMap::new();
-    for item in &program.items {
-        if let Item::TypeAlias(ta) = item {
-            if let Some(p) = &ta.predicate {
-                aliases.insert(ta.name.clone(), p.clone());
-            }
-        }
-    }
-    let mut checks = BTreeMap::new();
-    for item in &program.items {
-        if let Item::Record(r) = item {
-            let mut clauses = Vec::new();
-            for f in &r.fields {
-                if let Some(ap) = aliases.get(&f.ty.display_name()) {
-                    if let Some(sql) = expr_to_sql(ap, Some(&f.name)) {
-                        clauses.push(format!("({})", sql));
-                    }
-                }
-                if let Some(pred) = &f.predicate {
-                    if let Some(sql) = expr_to_sql(pred, Some(&f.name)) {
-                        clauses.push(format!("({})", sql));
-                    }
-                }
-            }
-            for wc in &r.where_clauses {
-                if let Some(sql) = expr_to_sql(&substitute_self_fields(wc), None) {
-                    clauses.push(format!("({})", sql));
-                }
-            }
-            if !clauses.is_empty() {
-                checks.insert(r.name.clone(), format!("CHECK (({}) IS 1)", clauses.join(" AND ")));
-            }
-        }
-    }
-    checks
-}
-
-fn expr_to_sql(expr: &Expr, self_col: Option<&str>) -> Option<String> {
-    match &expr.kind {
-        ExprKind::Int(n) => Some(n.to_string()),
-        ExprKind::Bool(b) => Some(if *b { "1".into() } else { "0".into() }),
-        ExprKind::Ident(s) => {
-            let col = if s == "self" {
-                self_col?
-            } else {
-                s.as_str()
-            };
-            Some(format!("\"{}\"", col))
-        }
-        ExprKind::Unary { op, expr } => {
-            let inner = expr_to_sql(expr, self_col)?;
-            match op {
-                UnOp::Neg => Some(format!("(-{})", inner)),
-                UnOp::Not => Some(format!("(NOT {})", inner)),
-                UnOp::BitNot => None,
-            }
-        }
-        ExprKind::Binary { op, left, right } => {
-            let l = expr_to_sql(left, self_col)?;
-            let r = expr_to_sql(right, self_col)?;
-            let sym = match op {
-                BinOp::And => "AND",
-                BinOp::Or => "OR",
-                BinOp::Eq => "=",
-                BinOp::Ne => "!=",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Mod => "%",
-                _ => return None,
-            };
-            Some(format!("({} {} {})", l, sym, r))
-        }
-        _ => None,
     }
 }
 
@@ -14475,15 +15381,6 @@ fn collect_all_idents_expr(expr: &Expr, out: &mut BTreeSet<String>) {
             collect_all_idents_expr(hi, out);
             collect_all_idents_expr(body, out);
         }
-        ExprKind::Forall { binders, guard, body } => {
-            for (n, _) in binders {
-                out.insert(n.clone());
-            }
-            if let Some(g) = guard {
-                collect_all_idents_expr(g, out);
-            }
-            collect_all_idents_expr(body, out);
-        }
         _ => {}
     }
 }
@@ -14671,12 +15568,6 @@ fn collect_expr_var_refs(
         ExprKind::Quantifier { lo, hi, body, .. } => {
             collect_expr_var_refs(lo, subst, out);
             collect_expr_var_refs(hi, subst, out);
-            collect_expr_var_refs(body, subst, out);
-        }
-        ExprKind::Forall { guard, body, .. } => {
-            if let Some(g) = guard {
-                collect_expr_var_refs(g, subst, out);
-            }
             collect_expr_var_refs(body, subst, out);
         }
         ExprKind::Lambda { body, .. } => {
@@ -14976,16 +15867,6 @@ fn inline_int_consts_in_expr(
             let mut q_bound = bound.clone();
             q_bound.insert(var.clone());
             inline_int_consts_in_expr(body, consts, &q_bound);
-        }
-        ExprKind::Forall { binders, guard, body } => {
-            let mut f_bound = bound.clone();
-            for (n, _) in binders {
-                f_bound.insert(n.clone());
-            }
-            if let Some(g) = guard {
-                inline_int_consts_in_expr(g, consts, &f_bound);
-            }
-            inline_int_consts_in_expr(body, consts, &f_bound);
         }
         _ => {}
     }
@@ -15835,5 +16716,232 @@ fn collect_masked_loop_var_updates(blk: &Block, var_name: &str, found: &mut Opti
     }
     if let Some(t) = &blk.tail {
         visit_expr(t, var_name, found);
+    }
+}
+
+fn assign_target_root_ident(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) => Some(s.clone()),
+        ExprKind::Field { target, .. }
+        | ExprKind::TupleIndex { target, .. }
+        | ExprKind::Index { target, .. } => assign_target_root_ident(target),
+        _ => None,
+    }
+}
+
+fn collect_assigned_idents_block(blk: &Block, local_bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    let mut bound = local_bound.clone();
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { name, value, .. } => {
+                collect_assigned_idents_expr(value, &bound, out);
+                bound.insert(name.clone());
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                collect_assigned_idents_expr(value, &bound, out);
+                for n in names {
+                    bound.insert(n.clone());
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                if let Some(root) = assign_target_root_ident(target) {
+                    if !bound.contains(&root) {
+                        out.insert(root);
+                    }
+                }
+                collect_assigned_idents_expr(target, &bound, out);
+                collect_assigned_idents_expr(value, &bound, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_assigned_idents_expr(cond, &bound, out);
+                collect_assigned_idents_block(body, &bound, out);
+            }
+            Stmt::For { binding, iter, body, .. } => {
+                collect_assigned_idents_expr(iter, &bound, out);
+                let mut fb = bound.clone();
+                match binding {
+                    ForBinding::Ident(v) => { fb.insert(v.clone()); }
+                    ForBinding::Tuple(vs) => { for v in vs { fb.insert(v.clone()); } }
+                }
+                collect_assigned_idents_block(body, &fb, out);
+            }
+            Stmt::Mutate { target, body, .. } => {
+                if !bound.contains(target) {
+                    out.insert(target.clone());
+                }
+                collect_assigned_idents_block(body, &bound, out);
+            }
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_assigned_idents_block(body, &bound, out);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => collect_assigned_idents_expr(e, &bound, out),
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_assigned_idents_expr(t, &bound, out);
+    }
+}
+
+fn collect_assigned_idents_expr(expr: &Expr, bound: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_assigned_idents_block(b, bound, out);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_assigned_idents_expr(cond, bound, out);
+            collect_assigned_idents_block(then_block, bound, out);
+            if let Some(eb) = else_branch {
+                collect_assigned_idents_expr(eb, bound, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_assigned_idents_expr(scrutinee, bound, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_assigned_idents_expr(g, bound, out);
+                }
+                collect_assigned_idents_expr(&a.body, bound, out);
+            }
+        }
+        ExprKind::Lambda { params, body, .. } => {
+            let mut lb = bound.clone();
+            for p in params {
+                lb.insert(p.name.clone());
+            }
+            collect_assigned_idents_expr(body, &lb, out);
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
+            collect_assigned_idents_expr(left, bound, out);
+            collect_assigned_idents_expr(right, bound, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::Old(e)
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. } => collect_assigned_idents_expr(e, bound, out),
+        ExprKind::Index { target, index } => {
+            collect_assigned_idents_expr(target, bound, out);
+            collect_assigned_idents_expr(index, bound, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_assigned_idents_expr(callee, bound, out);
+            for a in args {
+                collect_assigned_idents_expr(&a.value, bound, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_assigned_idents_expr(v, bound, out);
+            }
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_assigned_idents_expr(e, bound, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_lambda_mutated_vars_block(blk: &Block, out: &mut BTreeSet<String>) {
+    for s in &blk.stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } => {
+                collect_lambda_mutated_vars_expr(value, out);
+            }
+            Stmt::Assign { target, value, .. } => {
+                collect_lambda_mutated_vars_expr(target, out);
+                collect_lambda_mutated_vars_expr(value, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_lambda_mutated_vars_expr(cond, out);
+                collect_lambda_mutated_vars_block(body, out);
+            }
+            Stmt::For { iter, body, .. } => {
+                collect_lambda_mutated_vars_expr(iter, out);
+                collect_lambda_mutated_vars_block(body, out);
+            }
+            Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                collect_lambda_mutated_vars_block(body, out);
+            }
+            Stmt::Return { value: Some(e), .. }
+            | Stmt::Assert { cond: e, .. }
+            | Stmt::Expr { expr: e, .. } => collect_lambda_mutated_vars_expr(e, out),
+            _ => {}
+        }
+    }
+    if let Some(t) = &blk.tail {
+        collect_lambda_mutated_vars_expr(t, out);
+    }
+}
+
+fn collect_lambda_mutated_vars_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Lambda { params, body, .. } => {
+            let bound: BTreeSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            collect_assigned_idents_expr(body, &bound, out);
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_lambda_mutated_vars_block(b, out);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            collect_lambda_mutated_vars_expr(cond, out);
+            collect_lambda_mutated_vars_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_lambda_mutated_vars_expr(eb, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_lambda_mutated_vars_expr(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_lambda_mutated_vars_expr(g, out);
+                }
+                collect_lambda_mutated_vars_expr(&a.body, out);
+            }
+        }
+        ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
+            collect_lambda_mutated_vars_expr(left, out);
+            collect_lambda_mutated_vars_expr(right, out);
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Try(e)
+        | ExprKind::Await(e)
+        | ExprKind::Old(e)
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::TryCast { expr: e, .. }
+        | ExprKind::Field { target: e, .. }
+        | ExprKind::TupleIndex { target: e, .. }
+        | ExprKind::GenericInst { expr: e, .. }
+        | ExprKind::ArrayRepeat { value: e, .. } => collect_lambda_mutated_vars_expr(e, out),
+        ExprKind::Index { target, index } => {
+            collect_lambda_mutated_vars_expr(target, out);
+            collect_lambda_mutated_vars_expr(index, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_lambda_mutated_vars_expr(callee, out);
+            for a in args {
+                collect_lambda_mutated_vars_expr(&a.value, out);
+            }
+        }
+        ExprKind::RecordLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_lambda_mutated_vars_expr(v, out);
+            }
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_lambda_mutated_vars_expr(e, out);
+            }
+        }
+        _ => {}
     }
 }
