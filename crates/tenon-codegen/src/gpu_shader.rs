@@ -31,6 +31,14 @@ fn map_gpu_scalar(name: &str, target: ShaderTarget) -> &'static str {
         ("Int32" | "Int" | "Int64", ShaderTarget::Wgsl) => "i32",
         ("UInt32" | "UInt64" | "USize", ShaderTarget::Msl) => "uint",
         ("UInt32" | "UInt64" | "USize", ShaderTarget::Wgsl) => "u32",
+        ("UInt8" | "Bytes", ShaderTarget::Msl) => "uchar",
+        ("UInt8" | "Bytes", ShaderTarget::Wgsl) => "u32",
+        ("Int8", ShaderTarget::Msl) => "char",
+        ("Int8", ShaderTarget::Wgsl) => "i32",
+        ("UInt16", ShaderTarget::Msl) => "ushort",
+        ("UInt16", ShaderTarget::Wgsl) => "u32",
+        ("Int16", ShaderTarget::Msl) => "short",
+        ("Int16", ShaderTarget::Wgsl) => "i32",
         ("Bool", _) => "bool",
         _ => match target {
             ShaderTarget::Msl => "float",
@@ -55,7 +63,7 @@ fn map_type_name(ty: &TypeExpr, target: ShaderTarget) -> String {
             }
             if matches!(
                 name.as_str(),
-                "Float16" | "BFloat16" | "Float32" | "Float" | "Float64" | "Int32" | "Int" | "Int64" | "UInt32" | "UInt64" | "USize" | "Bool"
+                "Float16" | "BFloat16" | "Float32" | "Float" | "Float64" | "Int32" | "Int" | "Int64" | "UInt32" | "UInt64" | "USize" | "UInt8" | "Int8" | "UInt16" | "Int16" | "Bytes" | "Bool"
             ) {
                 map_gpu_scalar(name, target).to_string()
             } else {
@@ -502,6 +510,11 @@ impl<'a> ShaderEmitCtx<'a> {
                             | "gpu_sin"
                             | "gpu_pow"
                             | "gpu_tanh"
+                            | "gpu_simd_sum"
+                            | "gpu_simd_max"
+                            | "gpu_u16_bits_to_f32"
+                            | "gpu_u8_to_i8_f32"
+                            | "gpu_fma"
                             | "sqrt"
                     ) {
                         return map_gpu_scalar("Float32", self.target).into();
@@ -850,6 +863,58 @@ impl<'a> ShaderEmitCtx<'a> {
                                 if self.target == ShaderTarget::Msl { "tgid" } else { "wgid" }
                             );
                         }
+                        "gpu_lane_id" => {
+                            return if self.target == ShaderTarget::Msl {
+                                "(int)(lane_id)".into()
+                            } else {
+                                "i32(lid.x & 31u)".into()
+                            };
+                        }
+                        "gpu_simdgroup_id" => {
+                            return if self.target == ShaderTarget::Msl {
+                                "(int)(sg_id)".into()
+                            } else {
+                                "i32(lid.x >> 5u)".into()
+                            };
+                        }
+                        "gpu_simd_sum" => {
+                            let av = eval_args(self, out);
+                            return if self.target == ShaderTarget::Msl {
+                                format!("simd_sum({})", av.join(", "))
+                            } else {
+                                av.first().cloned().unwrap_or_else(|| "0.0".into())
+                            };
+                        }
+                        "gpu_simd_max" => {
+                            let av = eval_args(self, out);
+                            return if self.target == ShaderTarget::Msl {
+                                format!("simd_max({})", av.join(", "))
+                            } else {
+                                av.first().cloned().unwrap_or_else(|| "0.0".into())
+                            };
+                        }
+                        "gpu_u16_bits_to_f32" => {
+                            let av = eval_args(self, out);
+                            let a0 = av.first().cloned().unwrap_or_else(|| "0".into());
+                            return if self.target == ShaderTarget::Msl {
+                                format!("((float)as_type<half>((ushort)({})))", a0)
+                            } else {
+                                format!("unpack2x16float(u32({})).x", a0)
+                            };
+                        }
+                        "gpu_u8_to_i8_f32" => {
+                            let av = eval_args(self, out);
+                            let a0 = av.first().cloned().unwrap_or_else(|| "0".into());
+                            return if self.target == ShaderTarget::Msl {
+                                format!("((float)(char)({}))", a0)
+                            } else {
+                                format!("f32((i32({}) << 24) >> 24)", a0)
+                            };
+                        }
+                        "gpu_fma" => {
+                            let av = eval_args(self, out);
+                            return format!("fma({})", av.join(", "));
+                        }
                         "gpu_barrier" => {
                             return match self.target {
                                 ShaderTarget::Msl => {
@@ -1098,6 +1163,13 @@ impl<'a> ShaderEmitCtx<'a> {
                                 | "gpu_group_id_x"
                                 | "gpu_group_id_y"
                                 | "gpu_group_id_z"
+                                | "gpu_lane_id"
+                                | "gpu_simdgroup_id"
+                                | "gpu_simd_sum"
+                                | "gpu_simd_max"
+                                | "gpu_u16_bits_to_f32"
+                                | "gpu_u8_to_i8_f32"
+                                | "gpu_fma"
                                 | "gpu_exp"
                                 | "gpu_sqrt"
                                 | "gpu_rsqrt"
@@ -2205,6 +2277,8 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                 block_uses_builtin(&f.body, &["gpu_local_id_x", "gpu_local_id_y", "gpu_local_id_z"]);
             let uses_group =
                 block_uses_builtin(&f.body, &["gpu_group_id_x", "gpu_group_id_y", "gpu_group_id_z"]);
+            let uses_lane = block_uses_builtin(&f.body, &["gpu_lane_id"]);
+            let uses_sg = block_uses_builtin(&f.body, &["gpu_simdgroup_id"]);
             let mut shared_arrs = Vec::new();
             collect_shared_arrays(&f.body, &mut shared_arrs);
 
@@ -2227,6 +2301,12 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     }
                     if uses_group {
                         pstrs.push("    uint3 tgid [[threadgroup_position_in_grid]]".to_string());
+                    }
+                    if uses_lane {
+                        pstrs.push("    uint lane_id [[thread_index_in_simdgroup]]".to_string());
+                    }
+                    if uses_sg {
+                        pstrs.push("    uint sg_id [[simdgroup_index_in_threadgroup]]".to_string());
                     }
                     out.push_str(&pstrs.join(",\n"));
                     out.push_str("\n) {\n");

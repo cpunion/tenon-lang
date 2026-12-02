@@ -669,6 +669,49 @@ pub extern "C" fn tenon_gpu_tanh(bits: i64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_lid_z() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_wgid_z() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_lane_id() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_sg_id() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_simd_sum(bits: i64) -> i64 { bits }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_simd_max(bits: i64) -> i64 { bits }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_u16_bits_to_f32(u: i64) -> i64 {
+    let h = (u & 0xFFFF) as u16;
+    let s = ((h >> 15) as u32) << 31;
+    let e = ((h >> 10) & 31) as u32;
+    let mut m = (h & 1023) as u32;
+    let f32_bits = if e == 0 {
+        if m == 0 { s } else {
+            let mut sh = 0u32;
+            while (m & 1024) == 0 { m <<= 1; sh += 1; }
+            s | ((127 - 14 - sh) << 23) | ((m & 1023) << 13)
+        }
+    } else if e == 31 {
+        s | (255 << 23) | (m << 13)
+    } else {
+        s | ((e + 112) << 23) | (m << 13)
+    };
+    f32_bits as i64
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_u8_to_i8_f32(b: i64) -> i64 {
+    ((b as u8) as i8 as f32).to_bits() as i64
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_fma(a: i64, b: i64, c: i64) -> i64 {
+    let fa = f32::from_bits(a as u32);
+    let fb = f32::from_bits(b as u32);
+    let fc = f32::from_bits(c as u32);
+    fa.mul_add(fb, fc).to_bits() as i64
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn tenon_text_cstr_ptr(s: i64) -> i64 {
     if s == 0 {
         return c"".as_ptr() as i64;

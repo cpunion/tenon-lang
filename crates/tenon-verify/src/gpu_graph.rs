@@ -499,6 +499,7 @@ fn gpu_coord_of_builtin(fname: &str) -> Option<GpuCoord> {
         "gpu_group_id_x" => Some(GpuCoord::GroupX),
         "gpu_group_id_y" => Some(GpuCoord::GroupY),
         "gpu_group_id_z" => Some(GpuCoord::GroupZ),
+        "gpu_lane_id" | "gpu_simdgroup_id" => Some(GpuCoord::LocalX),
         _ => None,
     }
 }
@@ -712,6 +713,13 @@ fn is_known_safe_kernel_builtin(fname: &str) -> bool {
             | "gpu_group_id_x"
             | "gpu_group_id_y"
             | "gpu_group_id_z"
+            | "gpu_lane_id"
+            | "gpu_simdgroup_id"
+            | "gpu_simd_sum"
+            | "gpu_simd_max"
+            | "gpu_u16_bits_to_f32"
+            | "gpu_u8_to_i8_f32"
+            | "gpu_fma"
             | "gpu_barrier"
             | "gpu_shared_f32"
             | "gpu_shared_f16"
