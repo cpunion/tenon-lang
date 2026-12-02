@@ -228,6 +228,28 @@ jobs:
           ./target/release/tenon check examples/showcase/language_tour.tn
           ./target/release/tenon run examples/showcase/language_tour.tn | grep -q "live_objects=0"
 
+      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Tenon Forge, Tenon AI Studio)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/tenon check --mir-verify apps/prism-tempo
+          ./target/release/tenon test apps/prism-tempo
+          ./target/release/tenon check --mir-verify apps/tenon-forge
+          ./target/release/tenon test apps/tenon-forge
+          ./target/release/tenon build --opt O3 -o "$RUNNER_TEMP/tenon_forge_srv" apps/tenon-forge/server/main.tn
+          FORGE_SELF_BENCH=1 "$RUNNER_TEMP/tenon_forge_srv"
+          ./target/release/tenon check --mir-verify apps/tenon-ai-studio
+          ./target/release/tenon test apps/tenon-ai-studio
+          python3 -m py_compile apps/tenon-ai-studio/diffusion_worker.py
+          if [ "${RUNNER_OS:-}" = "Linux" ] || command -v wasm-ld >/dev/null 2>&1; then
+            bash apps/prism-tempo/build_web.sh
+          fi
+          if [ "${RUNNER_OS:-}" = "macOS" ]; then
+            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/prism-tempo/desktop/metal_3d_engine.m -o "$RUNNER_TEMP/metal_3d_engine.o"
+            ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/prism_tempo_desktop" apps/prism-tempo/desktop/desktop_main.tn
+            ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/tenon_ai_studio" apps/tenon-ai-studio/metal_server/main.tn
+          fi
+
       - name: Verify binary size report (--size --report-size) and LLDB/GDB pretty-printer self-tests
         run: |
           ./target/release/tenon build examples/systems_test.tn --size --report-size -o "$RUNNER_TEMP/systems_size"
