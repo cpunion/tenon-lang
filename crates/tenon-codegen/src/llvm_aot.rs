@@ -11038,15 +11038,89 @@ impl<'a> LlvmFnGen<'a> {
                             call_args.push(format!("i64 {}", data_val));
                         }
 
-                        for a in args {
-                            let mut atemps = Vec::new();
-                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
-                            if self.terminated {
-                                self.temp_rc_scopes.pop();
-                                return Ok("0".into());
+                        let mut writebacks: Vec<(String, String)> = Vec::new();
+                        let mut field_writebacks: Vec<(String, usize, String)> = Vec::new();
+                        for (idx, a) in args.iter().enumerate() {
+                            let is_inout = dm.params_inout.get(idx).copied().unwrap_or(false);
+                            if is_inout {
+                                match &a.value.kind {
+                                    ExprKind::Ident(vn) => {
+                                        let cur = self.load_ident_val(vn)?;
+                                        self.slot_id += 1;
+                                        let tmp_slot = format!("%dyn_io_{}_{}", self.slot_id, idx);
+                                        self.entry_allocas.push_str(&format!(
+                                            "  {} = alloca i64\n  store i64 0, ptr {}\n",
+                                            tmp_slot, tmp_slot
+                                        ));
+                                        let addr_i = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  store i64 {}, ptr {}\n  {} = ptrtoint ptr {} to i64\n",
+                                            cur, tmp_slot, addr_i, tmp_slot
+                                        ));
+                                        call_args.push(format!("i64 {}", addr_i));
+                                        writebacks.push((vn.clone(), tmp_slot));
+                                    }
+                                    ExprKind::Field { target: obj, field }
+                                        if matches!(&obj.kind, ExprKind::Ident(_)) =>
+                                    {
+                                        let ExprKind::Ident(vn) = &obj.kind else {
+                                            unreachable!()
+                                        };
+                                        let (fidx, _) = self.resolve_field_layout(obj, field)?;
+                                        let cur_obj = self.load_ident_val(vn)?;
+                                        let uniq_obj = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                            uniq_obj, cur_obj
+                                        ));
+                                        let vslot = self.var_ptrs[vn].clone();
+                                        if self.inout_vars.contains(vn) {
+                                            let ai = self.fresh_tmp();
+                                            let ap = self.fresh_tmp();
+                                            self.code.push_str(&format!(
+                                                "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                                ai, vslot, ap, ai, uniq_obj, ap
+                                            ));
+                                        } else {
+                                            self.code.push_str(&format!(
+                                                "  store i64 {}, ptr {}\n",
+                                                uniq_obj, vslot
+                                            ));
+                                        }
+                                        let cur_fv = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
+                                            cur_fv, uniq_obj, fidx
+                                        ));
+                                        self.slot_id += 1;
+                                        let tmp_slot = format!("%dyn_iof_{}_{}", self.slot_id, idx);
+                                        self.entry_allocas.push_str(&format!(
+                                            "  {} = alloca i64\n  store i64 0, ptr {}\n",
+                                            tmp_slot, tmp_slot
+                                        ));
+                                        let addr_i = self.fresh_tmp();
+                                        self.code.push_str(&format!(
+                                            "  store i64 {}, ptr {}\n  {} = ptrtoint ptr {} to i64\n",
+                                            cur_fv, tmp_slot, addr_i, tmp_slot
+                                        ));
+                                        call_args.push(format!("i64 {}", addr_i));
+                                        field_writebacks.push((uniq_obj, fidx, tmp_slot));
+                                    }
+                                    _ => {
+                                        self.temp_rc_scopes.pop();
+                                        return Err("dyn method inout arg must be variable or record field".into());
+                                    }
+                                }
+                            } else {
+                                let mut atemps = Vec::new();
+                                let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                                if self.terminated {
+                                    self.temp_rc_scopes.pop();
+                                    return Ok("0".into());
+                                }
+                                self.temp_rc_scopes[tscope].extend(atemps);
+                                call_args.push(format!("i64 {}", av));
                             }
-                            self.temp_rc_scopes[tscope].extend(atemps);
-                            call_args.push(format!("i64 {}", av));
                         }
                         let temps = self.temp_rc_scopes.pop().unwrap();
 
@@ -11071,6 +11145,30 @@ impl<'a> LlvmFnGen<'a> {
                             ));
                         }
                         self.flush_temps(&temps);
+                        for (vn, tmp_slot) in writebacks {
+                            let updated = self.fresh_tmp();
+                            let vslot = self.var_ptrs[&vn].clone();
+                            self.code
+                                .push_str(&format!("  {} = load i64, ptr {}\n", updated, tmp_slot));
+                            if self.inout_vars.contains(&vn) {
+                                let ai = self.fresh_tmp();
+                                let ap = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                    ai, vslot, ap, ai, updated, ap
+                                ));
+                            } else {
+                                self.code
+                                    .push_str(&format!("  store i64 {}, ptr {}\n", updated, vslot));
+                            }
+                        }
+                        for (uniq_obj, fidx, tmp_slot) in field_writebacks {
+                            let updated = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = load i64, ptr {}\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                updated, tmp_slot, uniq_obj, fidx, updated
+                            ));
+                        }
                         return Ok(res);
                     }
                     Err(format!(
