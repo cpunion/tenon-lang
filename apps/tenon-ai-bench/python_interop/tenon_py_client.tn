@@ -1,0 +1,106 @@
+// apps/tenon-ai-bench/python_interop/tenon_py_client.tn
+// Tenon Host Client invoking Python PyTorch MPS Workers (`py_llm_worker.py` & `py_sd_worker.py`)
+// over localhost HTTP/1.1 — measures full end-to-end IPC + Python MPS inference latency!
+
+import "std/core/types.tn"
+import "std/os/io.tn"
+import "std/os/net.tn"
+import "std/text/text.tn"
+
+pure fn text_to_raw_bytes(s Text) Bytes {
+    let n = len(s)
+    var b = bytes_new(0)
+    var i = 0
+    while i < n {
+        b = bytes_push(b, byte_at(s, i))
+        i += 1
+    }
+    b
+}
+
+fn http_post_json(addr Text, path Text, body Text) Result[Text, Text] {
+    let stream = match tcp_connect(addr) {
+        Ok(c) => c
+        Err(code) => { return Err("TCP connect failed (" ++ int_to_text(code) ++ ") to " ++ addr) }
+    }
+    let req = "POST " ++ path ++ " HTTP/1.1\r\n" ++
+        "Host: " ++ addr ++ "\r\n" ++
+        "Content-Type: application/json\r\n" ++
+        "Content-Length: " ++ int_to_text(len(body)) ++ "\r\n" ++
+        "Connection: close\r\n\r\n" ++ body
+    let _ = stream.write(text_to_raw_bytes(req))
+    var resp = ""
+    var reads = 0
+    while reads < 256 {
+        let chunk = stream.read(8192)
+        if bytes_len(chunk) == 0 { break }
+        resp = resp ++ bytes_to_text(chunk)
+        reads += 1
+    }
+    stream.close()
+    Ok(resp)
+}
+
+pure fn extract_http_body(resp Text) Text {
+    let sep = "\r\n\r\n"
+    let n = len(resp)
+    var i = 0
+    while i + 4 <= n {
+        if str_slice(resp, i, i + 4) == sep {
+            return str_slice(resp, i + 4, n)
+        }
+        i += 1
+    }
+    resp
+}
+
+pure fn py_fmt1(v Float) Text {
+    let s = float_to_int(v * 10.0 + 0.5)
+    int_to_text(s / 10) ++ "." ++ int_to_text(s % 10)
+}
+
+pub fn main() Int {
+    let llm_addr_env = sys_env("PY_LLM_ADDR")
+    let llm_addr = if len(llm_addr_env) > 0 { llm_addr_env } else { "127.0.0.1:18901" }
+    let sd_addr_env = sys_env("PY_SD_ADDR")
+    let sd_addr = if len(sd_addr_env) > 0 { sd_addr_env } else { "127.0.0.1:18902" }
+
+    let llm_prompt = "In two concise sentences, explain why formal verification makes systems software safer."
+    let sd_prompt = "A cinematic sunset over a glowing neon cyberpunk city, ultra detailed, 8k"
+
+    println("=== TENON -> PYTHON PYTORCH MPS INTEROP CLIENT (END-TO-END HTTP IPC) ===")
+
+    // 1. Call Python MPS LLM Worker
+    let t0 = time_now_ns()
+    let llm_body = "{\"prompt\":\"" ++ llm_prompt ++ "\",\"max_tokens\":64}"
+    let llm_res = match http_post_json(llm_addr, "/generate", llm_body) {
+        Ok(r) => extract_http_body(r)
+        Err(e) => { println("LLM IPC ERROR: " ++ e); return 1 }
+    }
+    let llm_e2e_ms = int_to_float(time_now_ns() - t0) / 1000000.0
+    println("LLM E2E (Tenon -> Python MPS -> Tenon): " ++ py_fmt1(llm_e2e_ms) ++ " ms")
+    println("LLM_JSON=" ++ llm_res)
+
+    // 2. Call Python MPS SD-Turbo Worker (1-step)
+    let t1 = time_now_ns()
+    let sd1_body = "{\"prompt\":\"" ++ sd_prompt ++ "\",\"steps\":1,\"seed\":42,\"out_path\":\"/tmp/py_sd_1step.png\"}"
+    let sd1_res = match http_post_json(sd_addr, "/generate", sd1_body) {
+        Ok(r) => extract_http_body(r)
+        Err(e) => { println("SD1 IPC ERROR: " ++ e); return 1 }
+    }
+    let sd1_e2e_ms = int_to_float(time_now_ns() - t1) / 1000000.0
+    println("SD-Turbo 1-step E2E (Tenon -> Python MPS -> Tenon): " ++ py_fmt1(sd1_e2e_ms) ++ " ms")
+    println("SD1_JSON=" ++ sd1_res)
+
+    // 3. Call Python MPS SD-Turbo Worker (4-step)
+    let t2 = time_now_ns()
+    let sd4_body = "{\"prompt\":\"" ++ sd_prompt ++ "\",\"steps\":4,\"seed\":42,\"out_path\":\"/tmp/py_sd_4step.png\"}"
+    let sd4_res = match http_post_json(sd_addr, "/generate", sd4_body) {
+        Ok(r) => extract_http_body(r)
+        Err(e) => { println("SD4 IPC ERROR: " ++ e); return 1 }
+    }
+    let sd4_e2e_ms = int_to_float(time_now_ns() - t2) / 1000000.0
+    println("SD-Turbo 4-step E2E (Tenon -> Python MPS -> Tenon): " ++ py_fmt1(sd4_e2e_ms) ++ " ms")
+    println("SD4_JSON=" ++ sd4_res)
+    0
+}
