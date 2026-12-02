@@ -2206,6 +2206,7 @@ impl CheckerCtx {
                     | "Mutex"
                     | "Channel"
                     | "Weak"
+                    | "Future"
                     | "Simd"
             )
     }
@@ -3345,6 +3346,24 @@ impl CheckerCtx {
                     }
                     if fname == "weak_is_alive" && args.len() == 1 {
                         return named_ty("Bool");
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return generic_ty("Future", vec![self.infer_expr_type(&args[0].value, var_types)]);
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        let ft = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
+                        if let TypeExpr::Named { name, args: fa, .. } = ft {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
                     }
                     if fname == "mutex_get" && args.len() == 1 {
                         let mt = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
@@ -5033,7 +5052,7 @@ impl CheckerCtx {
                 }
             }
             ExprKind::Call { callee, args } => {
-                let is_block_on = matches!(&callee.kind, ExprKind::Ident(s) if s == "block_on");
+                let is_block_on = matches!(&callee.kind, ExprKind::Ident(s) if s == "block_on" || s == "async_task");
                 if let ExprKind::Ident(fname) = &callee.kind {
                     if self.async_fns.contains(fname) && !in_async && !inside_block_on {
                         self.diagnostics.push(Diagnostic {

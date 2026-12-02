@@ -1182,3 +1182,38 @@ pub extern "C" fn tenon_async_block_on(frame: i64) -> i64 {
         }
     }
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_async_take_result(frame: i64) -> i64 {
+    if frame == 0 {
+        return 0;
+    }
+    let res = tenon_rc_get_field(frame, 2);
+    tenon_rc_set_field_raw(frame, 2, 0);
+    res
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_async_wait_hint(frame: i64) -> i64 {
+    let yield_ptr = tenon_async_yield_poll as *const u8 as usize as i64;
+    let mut cur = frame;
+    for _ in 0..64 {
+        if cur == 0 {
+            return 0;
+        }
+        let tag = tenon_rc_get_tag(cur);
+        if tag != TAG_ASYNC_FRAME as i64 {
+            return 0;
+        }
+        let pp = tenon_rc_get_field(cur, 1);
+        if pp == yield_ptr {
+            return tenon_rc_get_field(cur, 4);
+        }
+        let child = tenon_rc_get_field(cur, 3);
+        if child == 0 || child == cur {
+            return 0;
+        }
+        cur = child;
+    }
+    0
+}

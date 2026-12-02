@@ -2724,6 +2724,8 @@ pub fn emit_llvm_ir_units_with_build_options(
         ir.push_str("declare i64 @tenon_async_yield_create(i64)\n");
         ir.push_str("declare i64 @tenon_async_poll_frame(i64)\n");
         ir.push_str("declare i64 @tenon_async_block_on(i64)\n");
+        ir.push_str("declare i64 @tenon_async_take_result(i64)\n");
+        ir.push_str("declare i64 @tenon_async_wait_hint(i64)\n");
         ir.push_str("declare i64 @tenon_cstruct_alloc(i64)\n");
         ir.push_str("declare i64 @tenon_cstruct_data_ptr(i64)\n");
         if acc.fn_defs.contains("@tenon_preempt_flag") {
@@ -5762,6 +5764,25 @@ impl<'a> LlvmFnGen<'a> {
                     if f == "block_on" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
+                    if f == "async_task" && args.len() == 1 {
+                        return generic_ty("Future", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if f == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if f == "future_result" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: fa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
+                    }
                     if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
@@ -6001,6 +6022,18 @@ impl<'a> LlvmFnGen<'a> {
                             .first()
                             .is_some_and(|a| self.type_is_rc(&self.infer_expr_type(&a.value)));
                     }
+                    if f == "future_result" {
+                        if let Some(a0) = args.first() {
+                            if let TypeExpr::Named { name, args: fa, .. } =
+                                resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
+                            {
+                                if name == "Future" && !fa.is_empty() {
+                                    return self.type_is_rc(&fa[0]);
+                                }
+                            }
+                        }
+                        return false;
+                    }
                     if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
@@ -6024,7 +6057,7 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     matches!(
                         f.as_str(),
-                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "__box_dyn" | "__make_closure"
+                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "async_task" | "__box_dyn" | "__make_closure"
                     )
                         || (self.enum_tags.contains_key(f) && !self.fn_metas.contains_key(f))
                         || self.fn_metas.get(f).is_some_and(|m| m.returns_rc)
@@ -11873,6 +11906,53 @@ impl<'a> LlvmFnGen<'a> {
                             res, f
                         ));
                         return Ok(res);
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return self.lower_expr_owned(&args[0].value, None);
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let rdy = self.fresh_tmp();
+                        let cmp = self.fresh_tmp();
+                        let out = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_async_poll_frame(i64 {})\n  {} = icmp ne i64 {}, 0\n  {} = zext i1 {} to i64\n",
+                            rdy, fut, cmp, rdy, out, cmp
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(out);
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let res = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_async_take_result(i64 {})\n",
+                            res, fut
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(res);
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok("0".into());
+                        }
+                        let hint = self.fresh_tmp();
+                        self.code.push_str(&format!(
+                            "  {} = call i64 @tenon_async_wait_hint(i64 {})\n",
+                            hint, fut
+                        ));
+                        self.flush_temps(&temps);
+                        return Ok(hint);
                     }
                     if let Some(&csym) = self.syscall_map.get(fname) {
                         let tscope = self.temp_rc_scopes.len();

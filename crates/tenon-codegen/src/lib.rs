@@ -678,6 +678,7 @@ pub(crate) fn is_rc_type_expr(
                         | "Cell"
                         | "Channel"
                         | "Weak"
+                        | "Future"
                 )
         }
     }
@@ -766,6 +767,8 @@ struct RtFuncs {
     async_yield_create: FuncId,
     async_poll_frame: FuncId,
     async_block_on: FuncId,
+    async_take_result: FuncId,
+    async_wait_hint: FuncId,
     cstruct_alloc: FuncId,
     cstruct_data_ptr: FuncId,
     raw_memcpy: FuncId,
@@ -944,6 +947,8 @@ impl JitProgram {
         jit_builder.symbol("tenon_async_yield_create", tenon_async_yield_create as *const u8);
         jit_builder.symbol("tenon_async_poll_frame", tenon_async_poll_frame as *const u8);
         jit_builder.symbol("tenon_async_block_on", tenon_async_block_on as *const u8);
+        jit_builder.symbol("tenon_async_take_result", tenon_async_take_result as *const u8);
+        jit_builder.symbol("tenon_async_wait_hint", tenon_async_wait_hint as *const u8);
 
         jit_builder.symbol("tenon_byte_at", syscalls::tenon_byte_at as *const u8);
         jit_builder.symbol("tenon_str_slice", syscalls::tenon_str_slice as *const u8);
@@ -2263,6 +2268,8 @@ fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
         async_yield_create: declare_sig(module, "tenon_async_yield_create", 1, true)?,
         async_poll_frame: declare_sig(module, "tenon_async_poll_frame", 1, true)?,
         async_block_on: declare_sig(module, "tenon_async_block_on", 1, true)?,
+        async_take_result: declare_sig(module, "tenon_async_take_result", 1, true)?,
+        async_wait_hint: declare_sig(module, "tenon_async_wait_hint", 1, true)?,
         cstruct_alloc: declare_sig(module, "tenon_cstruct_alloc", 1, true)?,
         cstruct_data_ptr: declare_sig(module, "tenon_cstruct_data_ptr", 1, true)?,
         raw_memcpy: declare_sig(module, "tenon_raw_memcpy", 3, true)?,
@@ -3241,6 +3248,25 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     if f == "block_on" && args.len() == 1 {
                         return self.infer_expr_type_with(&args[0].value, extra_vars);
                     }
+                    if f == "async_task" && args.len() == 1 {
+                        return generic_ty("Future", vec![self.infer_expr_type_with(&args[0].value, extra_vars)]);
+                    }
+                    if f == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if f == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if f == "future_result" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: fa, .. } =
+                            resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
+                        {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
+                    }
                     if (f == "mutex_get" || f == "__cell_get") && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
                             resolve_alias_ty(&self.infer_expr_type_with(&args[0].value, extra_vars), self.alias_bases)
@@ -3476,6 +3502,18 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             .first()
                             .is_some_and(|a| self.type_is_rc(&self.infer_expr_type(&a.value)));
                     }
+                    if f == "future_result" {
+                        if let Some(a0) = args.first() {
+                            if let TypeExpr::Named { name, args: fa, .. } =
+                                resolve_alias_ty(&self.infer_expr_type(&a0.value), self.alias_bases)
+                            {
+                                if name == "Future" && !fa.is_empty() {
+                                    return self.type_is_rc(&fa[0]);
+                                }
+                            }
+                        }
+                        return false;
+                    }
                     if f == "mutex_get" || f == "__cell_get" {
                         if let Some(a0) = args.first() {
                             if let TypeExpr::Named { name, args: ma, .. } =
@@ -3499,7 +3537,7 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     matches!(
                         f.as_str(),
-                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "__box_dyn" | "__make_closure"
+                        "Ok" | "Err" | "Some" | "push" | "list_filled" | "list_pop_shrink" | "yield_val" | "async_task" | "__box_dyn" | "__make_closure"
                     )
                         || (self.enum_tags.contains_key(f) && !self.func_ids.contains_key(f))
                         || self.fn_metas.get(f).is_some_and(|m| m.returns_rc)
@@ -6585,6 +6623,43 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             || self.expr_produces_rc(expr);
                         self.emit_check_host_error_abort(res, ret_is_rc);
                         return Ok(res);
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return self.lower_expr_owned(&args[0].value, None);
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(fut);
+                        }
+                        let ready = self.call_rt_1(self.rt.async_poll_frame, fut);
+                        self.flush_temps(&temps);
+                        let zero = self.builder.ins().iconst(types::I64, 0);
+                        let b = self.builder.ins().icmp(IntCC::NotEqual, ready, zero);
+                        let out = self.builder.ins().uextend(types::I64, b);
+                        self.emit_check_host_error_abort(out, false);
+                        return Ok(out);
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(fut);
+                        }
+                        let res = self.call_rt_1(self.rt.async_take_result, fut);
+                        self.flush_temps(&temps);
+                        return Ok(res);
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        let mut temps = Vec::new();
+                        let fut = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
+                        if self.terminated {
+                            return Ok(fut);
+                        }
+                        let hint = self.call_rt_1(self.rt.async_wait_hint, fut);
+                        self.flush_temps(&temps);
+                        return Ok(hint);
                     }
                     if let Some(&tag) = self.enum_tags.get(fname) {
                         if !self.func_ids.contains_key(fname) {

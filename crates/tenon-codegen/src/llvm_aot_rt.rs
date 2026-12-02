@@ -1646,6 +1646,29 @@ int64_t tenon_async_block_on(int64_t frame) {
     }
 }
 
+int64_t tenon_async_take_result(int64_t frame) {
+    if (frame == 0) return 0;
+    int64_t res = tenon_rc_get_field(frame, 2);
+    tenon_rc_set_field(frame, 2, 0);
+    return res;
+}
+
+int64_t tenon_async_wait_hint(int64_t frame) {
+    int64_t yield_ptr = (int64_t)(uintptr_t)&tenon_async_yield_poll;
+    int64_t cur = frame;
+    for (int depth = 0; depth < 64 && cur != 0; depth++) {
+        TenonObj* obj = (TenonObj*)(uintptr_t)cur;
+        if (obj->tag != 6) return 0;
+        if (obj->fields[1] == yield_ptr) {
+            return obj->fields[4];
+        }
+        int64_t child = obj->fields[3];
+        if (child == 0 || child == cur) return 0;
+        cur = child;
+    }
+    return 0;
+}
+
 extern int64_t tenon_fn_main(void);
 "#;
 

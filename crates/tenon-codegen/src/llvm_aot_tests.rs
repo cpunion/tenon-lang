@@ -8178,3 +8178,151 @@ pub fn main() Int {{
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn multi_task_reactor_async_executor_join_select_timeout_tcp_zero_leaks() {
+    let src = r#"import "std/text/text.tn"
+import "std/os/net.tn"
+import "std/net/async_net.tn"
+
+async fn slow_worker_with_rc(label Text, ms Int) Text {
+    let tag = "slow:" ++ label
+    let _ = await async_sleep_ms(ms)
+    tag
+}
+
+async fn fast_label(name Text) Text {
+    let _ = await async_sleep_ms(10)
+    "fast:" ++ name
+}
+
+async fn cancellable_counter(tok CancelToken) Int {
+    var ticks = 0
+    while !tok.is_cancelled() && ticks < 100 {
+        let _ = await yield_val(0)
+        ticks += 1
+        if ticks == 5 {
+            tok.cancel()
+        }
+    }
+    ticks
+}
+
+async fn async_echo_server_task(listen_fd Int) Int {
+    let cfd = await async_accept_nb(listen_fd, 2000)
+    if cfd < 0 { return -1 }
+    let req = await async_tcp_read(cfd, 64, 2000)
+    let n = await async_tcp_write(cfd, req, 2000)
+    let _ = net_close(cfd)
+    n
+}
+
+async fn async_echo_client_task(port Int) Int {
+    let _ = await async_sleep_ms(10)
+    let fd = net_tcp_connect(f"127.0.0.1:{int_to_text(port)}")
+    if fd < 0 { return -2 }
+    let _ = await async_tcp_write(fd, text_to_bytes("ASYNC_REACTOR_OK"), 2000)
+    let resp = await async_tcp_read(fd, 64, 2000)
+    let _ = net_close(fd)
+    if bytes_to_text(resp) == "ASYNC_REACTOR_OK" { bytes_len(resp) } else { -3 }
+}
+
+pub fn main() Int {
+    let exec = match AsyncExecutor.new() {
+        Ok(e) => e
+        Err(_) => { return -10 }
+    }
+
+    // 1. Concurrent TCP echo server + client + non-blocking timers on ONE AsyncExecutor!
+    let listener = match tcp_listen("127.0.0.1:0") {
+        Ok(l) => l
+        Err(_) => { return -11 }
+    }
+    let port = listener.local_port()
+    let tok = CancelToken.new()
+    let results = exec.run_all([
+        async_task(async_echo_server_task(listener.fd)),
+        async_task(async_echo_client_task(port)),
+        async_task(async_sleep_ms(15)),
+        async_task(cancellable_counter(tok)),
+    ])
+    if len(results) != 4 { return -12 }
+    if results[0] != 16 || results[1] != 16 || results[2] != 15 || results[3] != 5 {
+        return -13
+    }
+
+    // 2. Heterogeneous join2[Text, Int] (RC + scalar!)
+    let (lbl, ms) = exec.join2(
+        async_task(fast_label("tenon")),
+        async_task(async_sleep_ms(12)),
+    )
+    if lbl != "fast:tenon" || ms != 12 {
+        return -14
+    }
+
+    // 3. with_timeout cancels & deterministically drops slow future + RC locals + child timer!
+    let t0 = time_now_ms()
+    let timed = exec.with_timeout(async_task(slow_worker_with_rc("never", 5000)), 20)
+    let elapsed = time_now_ms() - t0
+    match timed {
+        Some(_) => { return -15 }
+        None => {}
+    }
+    if elapsed >= 2500 {
+        return -16
+    }
+
+    // 4. select2 where fast Text future wins over slow Int timer
+    match exec.select2(async_task(fast_label("win")), async_task(async_sleep_ms(5000))) {
+        Ok(s) => {
+            if s != "fast:win" { return -17 }
+        }
+        Err(_) => { return -18 }
+    }
+
+    0
+}
+"#;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let main_path = root.join(format!("test_async_exec_{}.tn", std::process::id()));
+    std::fs::write(&main_path, src).unwrap();
+    let prog = tenon_syntax::load_program_with_imports(&main_path)
+        .expect("load async executor test");
+    let _ = std::fs::remove_file(&main_path);
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "async executor verify failed: {:?}", rep.diagnostics);
+
+    // 1. Cranelift JIT verification (zero leaks including cancelled slow futures!)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT async executor");
+        let r = jit.call_0("main").expect("JIT call main async executor");
+        assert_eq!(r, 0, "JIT async executor returned error code {}", r);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT async executor leaked objects: {:?}", stats);
+    }
+
+    // 2. LLVM AOT -O2 verification (zero leaks!)
+    let bin = std::env::temp_dir().join(format!("tenon_async_exec_{}", std::process::id()));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let _art = compile_with_options(&prog, &bin, &opts).expect("AOT async executor compile");
+    let run = Command::new(&bin)
+        .env("TENON_PRINT_STATS", "1")
+        .output()
+        .expect("AOT async executor run");
+    let _ = fs::remove_file(&bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    let aot_err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && (aot_out.contains("live_objects=0") || aot_err.contains("live_objects=0")),
+        "AOT async executor failed: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        aot_err
+    );
+}

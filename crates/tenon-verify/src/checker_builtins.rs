@@ -16,6 +16,10 @@ pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
     BuiltinSig { name: "list_pop_shrink", arity: 1, is_pure: true, allocates: true, param_types: &["Any"], ret_type: "List[Any]" },
     BuiltinSig { name: "yield_val", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Any" },
     BuiltinSig { name: "block_on", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Any" },
+    BuiltinSig { name: "async_task", arity: 1, is_pure: false, allocates: true, param_types: &["Any"], ret_type: "Future[Any]" },
+    BuiltinSig { name: "future_poll", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Bool" },
+    BuiltinSig { name: "future_result", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Any" },
+    BuiltinSig { name: "future_wait_hint", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Int" },
     BuiltinSig { name: "panic", arity: 1, is_pure: true, allocates: false, param_types: &["Text"], ret_type: "Any" },
     // Polymorphic Option / Result constructors
     BuiltinSig { name: "Ok", arity: 1, is_pure: true, allocates: true, param_types: &["Any"], ret_type: "Result[Any, Any]" },

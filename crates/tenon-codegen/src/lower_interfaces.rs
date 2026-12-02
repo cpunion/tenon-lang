@@ -578,6 +578,7 @@ impl LowerCtx {
                         | "Cell"
                         | "Channel"
                         | "Weak"
+                        | "Future"
                 ) || SimdKind::from_name(&name).is_some()
                     || self.records.contains_key(&name)
                     || self.generic_records.contains_key(&name)
@@ -617,6 +618,7 @@ impl LowerCtx {
                     | "Mutex"
                     | "Channel"
                     | "Weak"
+                    | "Future"
                     | "Simd"
             )
     }
@@ -1011,6 +1013,28 @@ impl LowerCtx {
                     }
                     if fname == "weak_is_alive" && args.len() == 1 {
                         return named_ty("Bool");
+                    }
+                    if fname == "async_task" && args.len() == 1 {
+                        return generic_ty(
+                            "Future",
+                            vec![self.infer_expr_ty(&args[0].value, var_types)],
+                        );
+                    }
+                    if fname == "future_poll" && args.len() == 1 {
+                        return named_ty("Bool");
+                    }
+                    if fname == "future_wait_hint" && args.len() == 1 {
+                        return named_ty("Int");
+                    }
+                    if fname == "future_result" && args.len() == 1 {
+                        if let TypeExpr::Named { name, args: fa, .. } =
+                            self.resolve_alias(&self.infer_expr_ty(&args[0].value, var_types))
+                        {
+                            if name == "Future" && !fa.is_empty() {
+                                return fa[0].clone();
+                            }
+                        }
+                        return named_ty("Any");
                     }
                     if fname == "c_fn_ptr" && args.len() == 1 {
                         return generic_ty("Ptr", vec![named_ty("CVoid")]);

@@ -1418,7 +1418,9 @@ pub(crate) fn build_async_cfg(
     }
 
     let mut rc_vars = BTreeSet::new();
-    let mut rc_mask: u64 = 0;
+    // Bit 3 tracks the active suspended child future (`fields[3]`), so cancelling/dropping
+    // a pending parent future deterministically drops its entire suspended child chain (`live_objects == 0`).
+    let mut rc_mask: u64 = 1u64 << 3;
     for (vname, &slot) in &builder.frame_slots {
         if let Some(ty) = builder.var_types.get(vname) {
             if is_rc_type_expr(ty, alias_bases, record_names, enum_names) {
