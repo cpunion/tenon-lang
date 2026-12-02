@@ -1,11 +1,16 @@
 // Tenon Standard Library — Real OS TCP, UDP, DNS & Unix Domain Sockets
+// All OS socket handles implement deterministic RAII `Drop` with idempotent double-close protection.
+
+import "std/core/ops.tn"
 
 pub record TcpStream {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 pub record TcpListener {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 pub fn tcp_listen(addr Text) Result[TcpListener, Int] {
@@ -13,7 +18,7 @@ pub fn tcp_listen(addr Text) Result[TcpListener, Int] {
     if fd < 0 {
         return Err(fd)
     }
-    Ok(TcpListener { fd = fd })
+    Ok(TcpListener { fd = fd, open_state = atomic_new(1) })
 }
 
 pub fn tcp_connect(addr Text) Result[TcpStream, Int] {
@@ -21,10 +26,18 @@ pub fn tcp_connect(addr Text) Result[TcpStream, Int] {
     if fd < 0 {
         return Err(fd)
     }
-    Ok(TcpStream { fd = fd })
+    Ok(TcpStream { fd = fd, open_state = atomic_new(1) })
 }
 
 impl TcpListener {
+    pub fn invalid() TcpListener {
+        TcpListener { fd = -1, open_state = atomic_new(0) }
+    }
+
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn local_port(self) Int {
         net_tcp_local_port(self.fd)
     }
@@ -34,7 +47,7 @@ impl TcpListener {
         if cfd < 0 {
             return Err(cfd)
         }
-        Ok(TcpStream { fd = cfd })
+        Ok(TcpStream { fd = cfd, open_state = atomic_new(1) })
     }
 
     pub fn set_nonblocking(self, nb Bool) Bool {
@@ -42,11 +55,29 @@ impl TcpListener {
     }
 
     pub fn close(self) {
-        let _ = net_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
+    }
+}
+
+impl Drop for TcpListener {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
     }
 }
 
 impl TcpStream {
+    pub fn invalid() TcpStream {
+        TcpStream { fd = -1, open_state = atomic_new(0) }
+    }
+
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn read(self, max_bytes Int) Bytes {
         net_read(self.fd, max_bytes)
     }
@@ -60,13 +91,36 @@ impl TcpStream {
     }
 
     pub fn close(self) {
-        let _ = net_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
+    }
+}
+
+impl ByteReader for TcpStream {
+    fn read_bytes(self, max_bytes Int) Bytes {
+        self.read(max_bytes)
+    }
+}
+
+impl ByteWriter for TcpStream {
+    fn write_bytes(self, data Bytes) Int {
+        self.write(data)
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
     }
 }
 
 /// Real OS UDP Datagram Socket.
 pub record UdpSocket {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 pub fn udp_bind(addr Text) Result[UdpSocket, Int] {
@@ -74,10 +128,14 @@ pub fn udp_bind(addr Text) Result[UdpSocket, Int] {
     if fd < 0 {
         return Err(fd)
     }
-    Ok(UdpSocket { fd = fd })
+    Ok(UdpSocket { fd = fd, open_state = atomic_new(1) })
 }
 
 impl UdpSocket {
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn local_port(self) Int {
         net_udp_local_port(self.fd)
     }
@@ -97,7 +155,17 @@ impl UdpSocket {
     }
 
     pub fn close(self) {
-        let _ = net_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
+    }
+}
+
+impl Drop for UdpSocket {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
     }
 }
 
@@ -108,11 +176,13 @@ pub fn dns_lookup(host Text) List[Text] {
 
 /// Unix Domain Stream Socket Listener & Stream (macOS/Linux).
 pub record UnixListener {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 pub record UnixStream {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 pub fn unix_listen(path Text) Result[UnixListener, Int] {
@@ -120,7 +190,7 @@ pub fn unix_listen(path Text) Result[UnixListener, Int] {
     if fd < 0 {
         return Err(fd)
     }
-    Ok(UnixListener { fd = fd })
+    Ok(UnixListener { fd = fd, open_state = atomic_new(1) })
 }
 
 pub fn unix_connect(path Text) Result[UnixStream, Int] {
@@ -128,24 +198,42 @@ pub fn unix_connect(path Text) Result[UnixStream, Int] {
     if fd < 0 {
         return Err(fd)
     }
-    Ok(UnixStream { fd = fd })
+    Ok(UnixStream { fd = fd, open_state = atomic_new(1) })
 }
 
 impl UnixListener {
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn accept(self) Result[UnixStream, Int] {
         let cfd = net_unix_accept(self.fd)
         if cfd < 0 {
             return Err(cfd)
         }
-        Ok(UnixStream { fd = cfd })
+        Ok(UnixStream { fd = cfd, open_state = atomic_new(1) })
     }
 
     pub fn close(self) {
-        let _ = net_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
+    }
+}
+
+impl Drop for UnixListener {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
     }
 }
 
 impl UnixStream {
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn read(self, max_bytes Int) Bytes {
         net_read(self.fd, max_bytes)
     }
@@ -155,6 +243,28 @@ impl UnixStream {
     }
 
     pub fn close(self) {
-        let _ = net_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
+    }
+}
+
+impl ByteReader for UnixStream {
+    fn read_bytes(self, max_bytes Int) Bytes {
+        self.read(max_bytes)
+    }
+}
+
+impl ByteWriter for UnixStream {
+    fn write_bytes(self, data Bytes) Int {
+        self.write(data)
+    }
+}
+
+impl Drop for UnixStream {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = net_close(self.fd)
+        }
     }
 }

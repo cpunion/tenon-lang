@@ -418,6 +418,16 @@ pub interface Writer {
     }
 }
 
+/// Orthogonal binary stream reader interface (`File`, `TcpStream`, `UnixStream`).
+pub interface ByteReader {
+    fn read_bytes(self, max_bytes Int) Bytes
+}
+
+/// Orthogonal binary stream writer interface (`File`, `TcpStream`, `UnixStream`).
+pub interface ByteWriter {
+    fn write_bytes(self, data Bytes) Int
+}
+
 impl[T] List[T] {
     pub pure fn filled(count NonNegative, init T) List[T] {
         list_filled(count, init)

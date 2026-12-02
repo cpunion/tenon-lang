@@ -3,6 +3,7 @@
 // system CA peer verification (`SSL_VERIFY_PEER`), PEM certificate/key loading,
 // non-blocking Reactor (`SSL_ERROR_WANT_READ`/`SSL_ERROR_WANT_WRITE`), and HTTPS helpers.
 
+import "std/core/ops.tn"
 import "std/net/reactor.tn"
 import "std/net/http.tn"
 
@@ -71,12 +72,14 @@ extern "C" fn SSL_shutdown(ssl MutPtr[CVoid]) CInt
 extern "C" fn SSL_free(ssl MutPtr[CVoid])
 
 pub record TlsContext {
-    raw MutPtr[CVoid]
+    raw        MutPtr[CVoid]
+    open_state AtomicInt
 }
 
 pub record TlsStream {
-    raw MutPtr[CVoid]
-    fd  Int
+    raw        MutPtr[CVoid]
+    fd         Int
+    open_state AtomicInt
 }
 
 pub fn tls_openssl_version() Int {
@@ -92,7 +95,7 @@ pub fn tls_client_context() Result[TlsContext, Text] {
         if ptr_is_null(ctx) {
             Err("SSL_CTX_new(TLS_client_method) failed")
         } else {
-            Ok(TlsContext { raw = ctx })
+            Ok(TlsContext { raw = ctx, open_state = atomic_new(1) })
         }
     }
 }
@@ -104,7 +107,7 @@ pub fn tls_server_context() Result[TlsContext, Text] {
         if ptr_is_null(ctx) {
             Err("SSL_CTX_new(TLS_server_method) failed")
         } else {
-            Ok(TlsContext { raw = ctx })
+            Ok(TlsContext { raw = ctx, open_state = atomic_new(1) })
         }
     }
 }
@@ -152,7 +155,7 @@ impl TlsContext {
                 SSL_free(ssl)
                 return Err("TLS handshake SSL_connect failed")
             }
-            Ok(TlsStream { raw = ssl, fd = sock_fd })
+            Ok(TlsStream { raw = ssl, fd = sock_fd, open_state = atomic_new(1) })
         }
     }
 
@@ -172,14 +175,32 @@ impl TlsContext {
                 SSL_free(ssl)
                 return Err("TLS handshake SSL_accept failed")
             }
-            Ok(TlsStream { raw = ssl, fd = sock_fd })
+            Ok(TlsStream { raw = ssl, fd = sock_fd, open_state = atomic_new(1) })
         }
     }
 
+    pub fn is_open(self) Bool {
+        atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn close(self) {
-        unsafe {
-            if !ptr_is_null(self.raw) {
-                SSL_CTX_free(self.raw)
+        if atomic_swap(self.open_state, 0, 3) != 0 {
+            unsafe {
+                if !ptr_is_null(self.raw) {
+                    SSL_CTX_free(self.raw)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TlsContext {
+    fn drop(inout self) {
+        if atomic_swap(self.open_state, 0, 3) != 0 {
+            unsafe {
+                if !ptr_is_null(self.raw) {
+                    SSL_CTX_free(self.raw)
+                }
             }
         }
     }
@@ -267,11 +288,30 @@ impl TlsStream {
         }
     }
 
+    pub fn is_open(self) Bool {
+        atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn close(self) {
-        unsafe {
-            if !ptr_is_null(self.raw) {
-                let _ = SSL_shutdown(self.raw)
-                SSL_free(self.raw)
+        if atomic_swap(self.open_state, 0, 3) != 0 {
+            unsafe {
+                if !ptr_is_null(self.raw) {
+                    let _ = SSL_shutdown(self.raw)
+                    SSL_free(self.raw)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for TlsStream {
+    fn drop(inout self) {
+        if atomic_swap(self.open_state, 0, 3) != 0 {
+            unsafe {
+                if !ptr_is_null(self.raw) {
+                    let _ = SSL_shutdown(self.raw)
+                    SSL_free(self.raw)
+                }
             }
         }
     }

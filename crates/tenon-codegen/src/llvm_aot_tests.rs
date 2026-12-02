@@ -8040,3 +8040,141 @@ fn step7_incremental_package_build_cache() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn stdlib_raii_drop_handles_auto_close_and_byte_io_zero_leaks() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "tenon_raii_stdlib_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let test_file = tmp_dir.join("raii_drop.bin");
+    let test_file_str = test_file.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"import "std/core/ops.tn"
+import "std/os/fs.tn"
+import "std/os/net.tn"
+import "std/net/reactor.tn"
+
+fn generic_write[W ByteWriter](w W, data Bytes) Int {{
+    w.write_bytes(data)
+}}
+
+fn generic_read[R ByteReader](r R, max_bytes Int) Bytes {{
+    r.read_bytes(max_bytes)
+}}
+
+fn open_and_auto_drop_file(path Text) AtomicInt {{
+    match File.open(path, "wb") {{
+        Ok(f) => {{
+            let st = f.open_state
+            let _ = generic_write(f, text_to_bytes("RAII_OK"))
+            // Deliberately do NOT call f.close(): Drop must flush & close automatically!
+            st
+        }}
+        Err(_) => atomic_new(-1)
+    }}
+}}
+
+fn open_and_auto_drop_sockets() (AtomicInt, AtomicInt, AtomicInt) {{
+    let st_tcp = match tcp_listen("127.0.0.1:0") {{
+        Ok(l) => l.open_state
+        Err(_) => atomic_new(-1)
+    }}
+    let st_udp = match udp_bind("127.0.0.1:0") {{
+        Ok(u) => u.open_state
+        Err(_) => atomic_new(-1)
+    }}
+    let st_rx = match reactor_open() {{
+        Ok(r) => r.open_state
+        Err(_) => atomic_new(-1)
+    }}
+    (st_tcp, st_udp, st_rx)
+}}
+
+pub fn main() Int {{
+    let path = "{path}"
+    let file_state = open_and_auto_drop_file(path)
+    // Auto-drop MUST have flipped open_state to 0
+    if atomic_load(file_state, 2) != 0 {{
+        return -1
+    }}
+
+    // Read back via ByteReader + explicit idempotent close (followed by Drop at scope exit)
+    let read_ok = match File.open(path, "rb") {{
+        Ok(rf) => {{
+            if !rf.is_open() {{ return -2 }}
+            let got = generic_read(rf, 32)
+            let c1 = rf.close()
+            let c2 = rf.close() // idempotent double-close must return false and not crash!
+            if !c1 || c2 || rf.is_open() {{ return -3 }}
+            if bytes_to_text(got) == "RAII_OK" {{ 1 }} else {{ 0 }}
+        }}
+        Err(_) => 0
+    }}
+    if read_ok != 1 {{
+        return -4
+    }}
+
+    let (st_tcp, st_udp, st_rx) = open_and_auto_drop_sockets()
+    if atomic_load(st_tcp, 2) != 0 {{ return -5 }}
+    if atomic_load(st_udp, 2) != 0 {{ return -6 }}
+    if atomic_load(st_rx, 2) != 0 {{ return -7 }}
+
+    let _ = fs_remove_file(path)
+    0
+}}
+"#,
+        path = test_file_str
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let main_path = root.join(format!("test_raii_stdlib_{}.tn", std::process::id()));
+    std::fs::write(&main_path, &src).unwrap();
+    let prog = tenon_syntax::load_program_with_imports(&main_path)
+        .expect("load_program_with_imports failed");
+    let _ = std::fs::remove_file(&main_path);
+    let report = tenon_verify::check_program(&prog);
+    assert!(
+        report.ok,
+        "verifier failed: {:?}",
+        report.diagnostics
+    );
+
+    // 1. Cranelift JIT verification (zero leaks)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT failed");
+        let jit_res = jit.call_0("main").expect("JIT call main failed");
+        assert_eq!(jit_res, 0, "JIT unexpected result");
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT leaked objects: {:?}", stats);
+    }
+
+    // 2. LLVM AOT -O2 verification (zero leaks)
+    let bin = tmp_dir.join("raii_stdlib_bin");
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&report.mir);
+    let _art = compile_with_options(&prog, &bin, &opts).expect("AOT build failed");
+    let run = Command::new(&bin)
+        .env("TENON_PRINT_STATS", "1")
+        .output()
+        .expect("AOT run failed");
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    let aot_err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && (aot_out.contains("live_objects=0") || aot_err.contains("live_objects=0")),
+        "AOT failed: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        aot_err
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

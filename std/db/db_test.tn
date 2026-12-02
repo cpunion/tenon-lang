@@ -139,7 +139,7 @@ test fn test_postgres_wire_v3_and_live_scram_extended_query_server() {
         Ok(c) => c
         Err(_) => {
             assert false
-            PgClient { fd = -1, rxbuf = bytes_new(0) }
+            PgClient.invalid()
         }
     }
     var cli = mut_cli

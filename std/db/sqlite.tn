@@ -1,5 +1,6 @@
 // std/db/sqlite.tn — Production SQLite3 C-FFI Driver + Refinement-to-SQL `CHECK` DDL Builder
 
+import "std/core/ops.tn"
 import "std/text/builder.tn"
 
 @link("sqlite3")
@@ -34,7 +35,8 @@ pub const SQLITE_ROW  Int = 100
 pub const SQLITE_DONE Int = 101
 
 pub record SqliteDb {
-    raw MutPtr[CVoid]
+    raw        MutPtr[CVoid]
+    open_state AtomicInt
 }
 
 /// Builds a `CREATE TABLE IF NOT EXISTS` DDL embedding Tenon refinement `CHECK(...)` constraints.
@@ -71,7 +73,7 @@ pub fn sqlite_open(path Text) Result[SqliteDb, Text] {
         if rc != SQLITE_OK || ptr_is_null(db) {
             Err("sqlite3_open failed")
         } else {
-            Ok(SqliteDb { raw = db })
+            Ok(SqliteDb { raw = db, open_state = atomic_new(1) })
         }
     }
 }
@@ -134,10 +136,28 @@ impl SqliteDb {
         }
     }
 
+    pub fn is_open(self) Bool {
+        atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn close(self) {
-        unsafe {
-            if !ptr_is_null(self.raw) {
-                let _ = sqlite3_close(self.raw)
+        if atomic_swap(self.open_state, 0, 3) != 0 {
+            unsafe {
+                if !ptr_is_null(self.raw) {
+                    let _ = sqlite3_close(self.raw)
+                }
+            }
+        }
+    }
+}
+
+impl Drop for SqliteDb {
+    fn drop(inout self) {
+        if atomic_swap(self.open_state, 0, 3) != 0 {
+            unsafe {
+                if !ptr_is_null(self.raw) {
+                    let _ = sqlite3_close(self.raw)
+                }
             }
         }
     }

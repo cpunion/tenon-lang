@@ -2,6 +2,7 @@
 // Structured `FsError`, `FileSystem` interface, `OsFs` & pure in-memory `MemFs` (supports `dyn FileSystem`).
 
 import "std/core/types.tn"
+import "std/core/ops.tn"
 import "std/text/text.tn"
 import "std/collections/map.tn"
 
@@ -97,9 +98,11 @@ pub const SEEK_START   Int = 0
 pub const SEEK_CURRENT Int = 1
 pub const SEEK_END     Int = 2
 
-/// Streaming binary file handle (`open`, `read`, `write`, `seek`, `flush`, `close`).
+/// Streaming binary file handle (`open`, `read`, `write`, `seek`, `flush`, `close`)
+/// with deterministic RAII `Drop` automatic close and double-close protection.
 pub record File {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 impl File {
@@ -108,7 +111,11 @@ impl File {
         if h < 0 {
             return Err(IoFailure("failed to open `" ++ path ++ "` with mode `" ++ mode ++ "`"))
         }
-        Ok(File { fd = h })
+        Ok(File { fd = h, open_state = atomic_new(1) })
+    }
+
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
     }
 
     pub fn read(self, max_bytes Int) Bytes {
@@ -136,7 +143,30 @@ impl File {
     }
 
     pub fn close(self) Bool {
-        sys_fs_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            return sys_fs_close(self.fd)
+        }
+        false
+    }
+}
+
+impl ByteReader for File {
+    fn read_bytes(self, max_bytes Int) Bytes {
+        self.read(max_bytes)
+    }
+}
+
+impl ByteWriter for File {
+    fn write_bytes(self, data Bytes) Int {
+        sys_fs_write_bytes(self.fd, data)
+    }
+}
+
+impl Drop for File {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = sys_fs_close(self.fd)
+        }
     }
 }
 

@@ -361,7 +361,7 @@ pub fn main() Int {
         Ok(l) => l
         Err(_) => {
             assert false
-            TcpListener { fd = -1 }
+            TcpListener.invalid()
         }
     }
     let port = listener.local_port()
@@ -384,7 +384,7 @@ pub fn main() Int {
         Ok(c) => c
         Err(_) => {
             assert false
-            TcpStream { fd = -1 }
+            TcpStream.invalid()
         }
     }
     let payload = text_to_bytes("PING_TENON")

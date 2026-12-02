@@ -1,19 +1,23 @@
-// std/net/reactor.tn — High-Performance OS Event Reactor (`kqueue` on macOS/BSD, `epoll` on Linux)
+// std/net/reactor.tn — High-Performance OS Event Reactor (`kqueue` on macOS/BSD, `epoll` on Linux, `WSAPoll` on Windows)
+// Implements deterministic RAII `Drop` with idempotent double-close protection.
+
+import "std/core/ops.tn"
 
 pub const EVENT_READ  Int = 1
 pub const EVENT_WRITE Int = 2
 pub const EVENT_EOF   Int = 4
 
 pub record Reactor {
-    fd Int
+    fd         Int
+    open_state AtomicInt
 }
 
 pub fn reactor_open() Result[Reactor, Text] {
     let fd = reactor_new()
     if fd < 0 {
-        Err("failed to create OS reactor (kqueue/epoll)")
+        Err("failed to create OS reactor (kqueue/epoll/WSAPoll)")
     } else {
-        Ok(Reactor { fd = fd })
+        Ok(Reactor { fd = fd, open_state = atomic_new(1) })
     }
 }
 
@@ -38,6 +42,14 @@ pub pure fn event_is_eof(packed Int) Bool {
 }
 
 impl Reactor {
+    pub fn invalid() Reactor {
+        Reactor { fd = -1, open_state = atomic_new(0) }
+    }
+
+    pub fn is_open(self) Bool {
+        self.fd >= 0 && atomic_load(self.open_state, 2) != 0
+    }
+
     pub fn register(self, sock_fd Int, events Int, token Int) Bool {
         reactor_add(self.fd, sock_fd, events, token)
     }
@@ -51,6 +63,16 @@ impl Reactor {
     }
 
     pub fn close(self) {
-        let _ = reactor_close(self.fd)
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = reactor_close(self.fd)
+        }
+    }
+}
+
+impl Drop for Reactor {
+    fn drop(inout self) {
+        if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
+            let _ = reactor_close(self.fd)
+        }
     }
 }
