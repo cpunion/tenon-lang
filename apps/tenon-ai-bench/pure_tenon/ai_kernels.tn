@@ -112,13 +112,21 @@ pub fn k_q8_0_gemv(w List[UInt8], x List[Float32], inout out List[Float32], p Gp
             let hi = w[base + 1] as Int
             let scale = gpu_u16_bits_to_f32(lo | (hi << 8))
             let xbase = b * 32
-            var bsum Float32 = 0.0 as Float32
+            var s0 Float32 = 0.0 as Float32
+            var s1 Float32 = 0.0 as Float32
+            var s2 Float32 = 0.0 as Float32
+            var s3 Float32 = 0.0 as Float32
             var j = 0
             while j < 32 {
-                bsum = gpu_fma(gpu_u8_to_i8_f32(w[base + 2 + j] as Int), x[xbase + j], bsum)
-                j += 1
+                let p = base + 2 + j
+                let xp = xbase + j
+                s0 = gpu_fma(gpu_u8_to_i8_f32(w[p] as Int), x[xp], s0)
+                s1 = gpu_fma(gpu_u8_to_i8_f32(w[p + 1] as Int), x[xp + 1], s1)
+                s2 = gpu_fma(gpu_u8_to_i8_f32(w[p + 2] as Int), x[xp + 2], s2)
+                s3 = gpu_fma(gpu_u8_to_i8_f32(w[p + 3] as Int), x[xp + 3], s3)
+                j += 4
             }
-            acc = gpu_fma(bsum, scale, acc)
+            acc = gpu_fma((s0 + s1) + (s2 + s3), scale, acc)
             b += 32
         }
         let total = gpu_simd_sum(acc)
