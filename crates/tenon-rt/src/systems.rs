@@ -687,9 +687,15 @@ pub extern "C" fn tenon_gpu_mma_load_a(_r: i64, _b: i64, _o: i64, _st: i64, _tr:
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_gpu_mma_load_b(_r: i64, _b: i64, _o: i64, _st: i64, _tr: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_mma_load_c(_c: i64, _b: i64, _o: i64, _st: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
 pub extern "C" fn tenon_gpu_mma_mad(_c: i64, _a: i64, _b: i64) -> i64 { 0 }
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_gpu_mma_store_sh(_c: i64, _b: i64, _o: i64, _st: i64) -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_simd_barrier() -> i64 { 0 }
+#[unsafe(no_mangle)]
+pub extern "C" fn tenon_gpu_u16_bits_to_f16(u: i64) -> i64 { tenon_gpu_u16_bits_to_f32(u) }
 #[unsafe(no_mangle)]
 pub extern "C" fn tenon_gpu_u16_bits_to_f32(u: i64) -> i64 {
     let h = (u & 0xFFFF) as u16;

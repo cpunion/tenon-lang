@@ -519,6 +519,9 @@ impl<'a> ShaderEmitCtx<'a> {
                     ) {
                         return map_gpu_scalar("Float32", self.target).into();
                     }
+                    if f.as_str() == "gpu_u16_bits_to_f16" {
+                        return map_gpu_scalar("Float16", self.target).into();
+                    }
                 }
                 map_gpu_scalar("Int32", self.target).into()
             }
@@ -902,6 +905,15 @@ impl<'a> ShaderEmitCtx<'a> {
                                 format!("unpack2x16float(u32({})).x", a0)
                             };
                         }
+                        "gpu_u16_bits_to_f16" => {
+                            let av = eval_args(self, out);
+                            let a0 = av.first().cloned().unwrap_or_else(|| "0".into());
+                            return if self.target == ShaderTarget::Msl {
+                                format!("as_type<half>((ushort)({}))", a0)
+                            } else {
+                                format!("f16(unpack2x16float(u32({})).x)", a0)
+                            };
+                        }
                         "gpu_u8_to_i8_f32" => {
                             let av = eval_args(self, out);
                             let a0 = av.first().cloned().unwrap_or_else(|| "0".into());
@@ -944,6 +956,16 @@ impl<'a> ShaderEmitCtx<'a> {
                             }
                             return "0".into();
                         }
+                        "gpu_mma_load_c" => {
+                            let av = eval_args(self, out);
+                            if av.len() == 4 && self.target == ShaderTarget::Msl {
+                                return format!(
+                                    "simdgroup_load(_tn_mma_c[{}], &({}[{}]), (ulong)({}))",
+                                    av[0], av[1], av[2], av[3]
+                                );
+                            }
+                            return "0".into();
+                        }
                         "gpu_mma_mad" => {
                             let av = eval_args(self, out);
                             if av.len() == 3 && self.target == ShaderTarget::Msl {
@@ -968,6 +990,14 @@ impl<'a> ShaderEmitCtx<'a> {
                             return match self.target {
                                 ShaderTarget::Msl => {
                                     "threadgroup_barrier(mem_flags::mem_threadgroup)".into()
+                                }
+                                ShaderTarget::Wgsl => "workgroupBarrier()".into(),
+                            };
+                        }
+                        "gpu_simd_barrier" => {
+                            return match self.target {
+                                ShaderTarget::Msl => {
+                                    "simdgroup_barrier(mem_flags::mem_threadgroup)".into()
                                 }
                                 ShaderTarget::Wgsl => "workgroupBarrier()".into(),
                             };
@@ -1217,6 +1247,7 @@ impl<'a> ShaderEmitCtx<'a> {
                                 | "gpu_simd_sum"
                                 | "gpu_simd_max"
                                 | "gpu_u16_bits_to_f32"
+                                | "gpu_u16_bits_to_f16"
                                 | "gpu_u8_to_i8_f32"
                                 | "gpu_fma"
                                 | "gpu_exp"
@@ -2335,6 +2366,7 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     "gpu_mma_zero",
                     "gpu_mma_load_a",
                     "gpu_mma_load_b",
+                    "gpu_mma_load_c",
                     "gpu_mma_mad",
                     "gpu_mma_store_sh",
                 ],
@@ -3423,10 +3455,14 @@ pub fn k_test_mma(a List[Float32], b List[Float16], inout out List[Float32], n U
     let _ = gpu_barrier()
     let _ = gpu_mma_zero(0)
     let _ = gpu_mma_load_a(0, sa, 0, 8, 0)
-    let _ = gpu_mma_load_b(0, sb, 0, 8, 1)
+    let _ = gpu_mma_load_b(0, b, 0, 8, 1)
     let _ = gpu_mma_mad(0, 0, 0)
     let _ = gpu_mma_store_sh(0, sc, 0, 8)
+    let _ = gpu_simd_barrier()
+    let _ = gpu_mma_load_c(0, sc, 0, 8)
+    let _ = gpu_mma_store_sh(0, sc, 0, 8)
     let _ = gpu_barrier()
+    let _h = gpu_u16_bits_to_f16(15360)
     let gid = gpu_group_id_x() * 64 + tid
     if gid < (n as Int) && tid < 64 {
         out[gid] = sc[tid]
@@ -3441,9 +3477,12 @@ pub fn k_test_mma(a List[Float32], b List[Float16], inout out List[Float32], n U
             mma_msl.contains("#include <metal_simdgroup_matrix>")
                 && mma_msl.contains("simdgroup_float8x8 _tn_mma_c[16];")
                 && mma_msl.contains("simdgroup_load(_tn_mma_a[0], &(sa[0]), (ulong)(8), ulong2(0, 0), (0 != 0));")
-                && mma_msl.contains("simdgroup_load(_tn_mma_b[0], &(sb[0]), (ulong)(8), ulong2(0, 0), (1 != 0));")
+                && mma_msl.contains("simdgroup_load(_tn_mma_b[0], &(b[0]), (ulong)(8), ulong2(0, 0), (1 != 0));")
                 && mma_msl.contains("simdgroup_multiply_accumulate(_tn_mma_c[0], _tn_mma_a[0], _tn_mma_b[0], _tn_mma_c[0]);")
-                && mma_msl.contains("simdgroup_store(_tn_mma_c[0], &(sc[0]), (ulong)(8));"),
+                && mma_msl.contains("simdgroup_store(_tn_mma_c[0], &(sc[0]), (ulong)(8));")
+                && mma_msl.contains("simdgroup_barrier(mem_flags::mem_threadgroup);")
+                && mma_msl.contains("simdgroup_load(_tn_mma_c[0], &(sc[0]), (ulong)(8));")
+                && mma_msl.contains("as_type<half>((ushort)(15360))"),
             "expected hardware MMA intrinsics in MSL:\n{}",
             mma_msl
         );
