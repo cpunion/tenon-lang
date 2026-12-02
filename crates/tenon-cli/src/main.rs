@@ -3279,31 +3279,42 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
         }
         "publish" => {
             let dir = PathBuf::from(args.get(1).filter(|a| !a.starts_with('-')).map(|s| s.as_str()).unwrap_or("."));
-            let reg_spec = args
+            let allow_private = args.iter().any(|a| a == "--allow-private");
+            let reg_arg = args
                 .windows(2)
                 .find(|w| w[0] == "--registry")
-                .map(|w| w[1].clone())
-                .or_else(|| env::var("TENON_REGISTRY").ok().filter(|s| !s.trim().is_empty()))
-                .unwrap_or_else(|| default_registry_dir().to_string_lossy().to_string());
-            let toml_path = dir.join("tenon.toml");
-            let Ok(toml_src) = fs::read_to_string(&toml_path) else {
-                eprintln!("error: missing `{}`", toml_path.display());
+                .map(|w| w[1].clone());
+            let Ok(Some(manifest)) = tenon_syntax::TenonManifest::load_from_dir(&dir) else {
+                eprintln!("error: missing `{}`", dir.join("tenon.toml").display());
                 return ExitCode::from(1);
             };
-            let mut pkg_name = String::new();
-            let mut pkg_ver = "0.1.0".to_string();
-            for line in toml_src.lines() {
-                let t = line.trim();
-                if let Some(v) = t.strip_prefix("name =") {
-                    pkg_name = v.trim().trim_matches('"').to_string();
-                } else if let Some(v) = t.strip_prefix("version =") {
-                    pkg_ver = v.trim().trim_matches('"').to_string();
-                }
-            }
+            let pkg_name = manifest.name.clone();
+            let pkg_ver = if manifest.version.is_empty() {
+                "0.1.0".to_string()
+            } else {
+                manifest.version.clone()
+            };
             if pkg_name.is_empty() {
                 eprintln!("error: `tenon.toml` missing package `name`");
                 return ExitCode::from(1);
             }
+            let raw_reg = reg_arg
+                .clone()
+                .or_else(|| env::var("TENON_REGISTRY").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| default_registry_dir().to_string_lossy().to_string());
+            let reg_allowed = !manifest.publish_registries.is_empty()
+                && reg_arg
+                    .as_deref()
+                    .is_some_and(|r| manifest.publish_registries.iter().any(|a| a == r));
+            if manifest.private && !reg_allowed && !allow_private {
+                eprintln!(
+                    "error: package `{}` is marked `private = true` / `publish = false` (add registry to `publish_registries` or pass `--allow-private`)",
+                    pkg_name
+                );
+                return ExitCode::from(1);
+            }
+            let (resolved_reg, auth_env) = manifest.resolve_registry(&raw_reg);
+            let reg_spec = resolved_reg.to_string();
             if reg_spec.starts_with("http://") || reg_spec.starts_with("https://") {
                 let (digest, bundle_json) = match tenon_syntax::pack_package_json(&dir, &pkg_name, &pkg_ver) {
                     Ok(v) => v,
@@ -3314,11 +3325,13 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 };
                 let base = reg_spec.trim_end_matches('/');
                 let put_url = format!("{}/packages/{}/{}", base, pkg_name, pkg_ver);
-                match tenon_syntax::http_request(
+                let token = tenon_syntax::resolve_auth_token(base, auth_env, false);
+                match tenon_syntax::http_request_with_auth(
                     "PUT",
                     &put_url,
                     Some(bundle_json.as_bytes()),
                     Some("application/json"),
+                    token.as_deref(),
                 ) {
                     Ok((code, body)) if (200..300).contains(&code) => {
                         println!(
@@ -3393,8 +3406,10 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 .or_else(|| env::var("TENON_REGISTRY").ok().filter(|s| !s.trim().is_empty()))
                 .unwrap_or_else(|| default_registry_dir().to_string_lossy().to_string());
             let entries: Vec<serde_json::Value> = if reg_spec.starts_with("http://") || reg_spec.starts_with("https://") {
-                let idx_url = format!("{}/index.json", reg_spec.trim_end_matches('/'));
-                match tenon_syntax::http_request("GET", &idx_url, None, None) {
+                let base = reg_spec.trim_end_matches('/');
+                let idx_url = format!("{}/index.json", base);
+                let token = tenon_syntax::resolve_auth_token(base, None, false);
+                match tenon_syntax::http_request_with_auth("GET", &idx_url, None, None, token.as_deref()) {
                     Ok((200, body)) => serde_json::from_slice(&body).unwrap_or_default(),
                     Ok((code, _)) => {
                         eprintln!("error: HTTP registry `{}` returned status {}", idx_url, code);
@@ -3432,6 +3447,57 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        "login" => {
+            let reg = args
+                .windows(2)
+                .find(|w| w[0] == "--registry" || w[0] == "--host")
+                .map(|w| w[1].clone())
+                .or_else(|| args.get(1).filter(|a| !a.starts_with('-')).cloned());
+            let tok = args
+                .windows(2)
+                .find(|w| w[0] == "--token")
+                .map(|w| w[1].clone())
+                .or_else(|| env::var("TENON_REGISTRY_TOKEN").ok());
+            let (Some(scope), Some(token)) = (reg, tok) else {
+                eprintln!("usage: tenon pkg login --registry <url-or-host> --token <token>");
+                return ExitCode::from(2);
+            };
+            match tenon_syntax::save_credential(&scope, &token) {
+                Ok(p) => {
+                    println!("Saved credential for `{}` -> `{}` (mode 0600)", scope, p.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "logout" => {
+            let reg = args
+                .windows(2)
+                .find(|w| w[0] == "--registry" || w[0] == "--host")
+                .map(|w| w[1].clone())
+                .or_else(|| args.get(1).filter(|a| !a.starts_with('-')).cloned());
+            let Some(scope) = reg else {
+                eprintln!("usage: tenon pkg logout --registry <url-or-host>");
+                return ExitCode::from(2);
+            };
+            match tenon_syntax::remove_credential(&scope) {
+                Ok(true) => {
+                    println!("Removed credential for `{}`", scope);
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    println!("No stored credential found for `{}`", scope);
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
         "serve" => {
             let reg = args
                 .windows(2)
@@ -3443,6 +3509,11 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 .find(|w| w[0] == "--addr")
                 .map(|w| w[1].clone())
                 .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+            let required_token = args
+                .windows(2)
+                .find(|w| w[0] == "--token")
+                .map(|w| w[1].clone())
+                .or_else(|| env::var("TENON_REGISTRY_SERVER_TOKEN").ok().filter(|s| !s.trim().is_empty()));
             let _ = fs::create_dir_all(&reg);
             let listener = match std::net::TcpListener::bind(&addr) {
                 Ok(l) => l,
@@ -3452,12 +3523,13 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 }
             };
             println!(
-                "Tenon HTTP Package Registry serving `{}` on http://{}",
+                "Tenon HTTP Package Registry serving `{}` on http://{}{}",
                 reg.display(),
-                listener.local_addr().map(|a| a.to_string()).unwrap_or(addr)
+                listener.local_addr().map(|a| a.to_string()).unwrap_or(addr),
+                if required_token.is_some() { " (Bearer auth enabled)" } else { "" }
             );
             for stream in listener.incoming().flatten() {
-                handle_registry_http_conn(stream, &reg);
+                handle_registry_http_conn(stream, &reg, required_token.as_deref());
             }
             ExitCode::SUCCESS
         }
@@ -3584,10 +3656,41 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 .windows(2)
                 .find(|w| w[0] == "--registry")
                 .map(|w| w[1].clone());
-            match tenon_syntax::sync_all_dependencies(&dir, reg.as_deref()) {
+            let offline = args.iter().any(|a| a == "--offline");
+            match tenon_syntax::sync_dependencies_with_options(&dir, reg.as_deref(), offline) {
                 Ok(synced) => {
-                    println!("Synced {} remote dependency(ies) in `{}`", synced.len(), dir.display());
+                    println!(
+                        "Synced {} dependency(ies) in `{}`{}",
+                        synced.len(),
+                        dir.display(),
+                        if offline { " (offline)" } else { "" }
+                    );
                     for (name, p) in synced {
+                        println!("  {} -> {}", name, p.display());
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "vendor" => {
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let reg = args
+                .windows(2)
+                .find(|w| w[0] == "--registry")
+                .map(|w| w[1].clone());
+            match tenon_syntax::vendor_dependencies(&dir, reg.as_deref()) {
+                Ok(vendored) => {
+                    println!("Vendored {} dependency(ies) into `{}`", vendored.len(), dir.join(".tenon/deps").display());
+                    for (name, p) in vendored {
                         println!("  {} -> {}", name, p.display());
                     }
                     ExitCode::SUCCESS
@@ -3631,13 +3734,17 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
         }
         other => {
-            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|add|sync|publish|search|serve|check|info)", other);
+            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|add|sync|vendor|publish|search|login|logout|serve|check|info)", other);
             ExitCode::from(2)
         }
     }
 }
 
-fn handle_registry_http_conn(mut stream: std::net::TcpStream, reg_dir: &Path) {
+fn handle_registry_http_conn(
+    mut stream: std::net::TcpStream,
+    reg_dir: &Path,
+    required_token: Option<&str>,
+) {
     use std::io::{Read, Write};
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
     let mut buf = Vec::new();
@@ -3692,6 +3799,25 @@ fn handle_registry_http_conn(mut stream: std::net::TcpStream, reg_dir: &Path) {
         let _ = stream.write_all(data);
         let _ = stream.flush();
     };
+
+    if let Some(expected_tok) = required_token {
+        let mut auth_ok = false;
+        for line in hdr_str.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("authorization") {
+                    if let Some(provided) = v.trim().strip_prefix("Bearer ") {
+                        if provided.trim() == expected_tok {
+                            auth_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !auth_ok {
+            write_resp(&mut stream, "401 Unauthorized", "text/plain", b"Bearer token required");
+            return;
+        }
+    }
 
     if method == "GET" && path == "/index.json" {
         let idx = fs::read(reg_dir.join("index.json")).unwrap_or_else(|_| b"[]".to_vec());
@@ -4477,8 +4603,11 @@ mod pkg_registry_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
+    static PKG_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn step7_http_and_git_remote_package_registry() {
+        let _pkg_lock = PKG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let pid = std::process::id();
         let root = std::env::temp_dir().join(format!("tenon_step7_pkg_reg_{}", pid));
         let _ = fs::remove_dir_all(&root);
@@ -4505,7 +4634,7 @@ mod pkg_registry_tests {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        handle_registry_http_conn(stream, &reg_bg);
+                        handle_registry_http_conn(stream, &reg_bg, None);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4641,6 +4770,249 @@ mod pkg_registry_tests {
         match prev_cache {
             Some(v) => unsafe { env::set_var("TENON_CACHE_DIR", v); },
             None => unsafe { env::remove_var("TENON_CACHE_DIR"); },
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pkg_private_auth_transitive_semver_conflict_patch_and_vendor() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let _pkg_lock = PKG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "tenon_pkg_private_e2e_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let reg_dir = root.join("private_reg");
+        let cache_dir = root.join("cache");
+        let creds_file = root.join("credentials.toml");
+        fs::create_dir_all(&reg_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let prev_cache = env::var("TENON_CACHE_DIR").ok();
+        let prev_creds = env::var("TENON_CREDENTIALS_FILE").ok();
+        let prev_tok = env::var("TENON_REGISTRY_TOKEN").ok();
+        unsafe {
+            env::set_var("TENON_CACHE_DIR", &cache_dir);
+            env::set_var("TENON_CREDENTIALS_FILE", &creds_file);
+            env::remove_var("TENON_REGISTRY_TOKEN");
+        }
+
+        // 1. Start authenticated private HTTP registry (Bearer token required!)
+        let secret_token = "corp_secret_tok_987654";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind private reg");
+        let addr = listener.local_addr().unwrap();
+        let reg_url = format!("http://{}", addr);
+        let _ = listener.set_nonblocking(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let reg_bg = reg_dir.clone();
+        let tok_bg = secret_token.to_string();
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        handle_registry_http_conn(stream, &reg_bg, Some(&tok_bg));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 2. Create pkg_c@1.9.0, pkg_c@1.10.0 (with companion .c file!), pkg_c@2.0.0, and private guard test
+        let pkg_c_19 = root.join("src_c_19");
+        let pkg_c_110 = root.join("src_c_110");
+        let pkg_c_20 = root.join("src_c_20");
+        let pkg_priv = root.join("src_priv");
+        for d in [&pkg_c_19, &pkg_c_110, &pkg_c_20, &pkg_priv] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(pkg_c_19.join("tenon.toml"), "[package]\nname = \"pkg_c\"\nversion = \"1.9.0\"\n").unwrap();
+        fs::write(pkg_c_19.join("c.tn"), "pub pure fn c_ver() Int { 19 }\n").unwrap();
+
+        fs::write(
+            pkg_c_110.join("tenon.toml"),
+            format!(
+                "[package]\nname = \"pkg_c\"\nversion = \"1.10.0\"\nprivate = true\npublish_registries = [\"corp\"]\n\n[registries.corp]\nurl = \"{}\"\n",
+                reg_url
+            ),
+        )
+        .unwrap();
+        fs::write(pkg_c_110.join("c.tn"), "pub pure fn c_ver() Int { 110 }\n").unwrap();
+        fs::write(pkg_c_110.join("native_helper.c"), "int c_native_magic(void) { return 777; }\n").unwrap();
+
+        fs::write(pkg_c_20.join("tenon.toml"), "[package]\nname = \"pkg_c\"\nversion = \"2.0.0\"\n").unwrap();
+        fs::write(pkg_c_20.join("c.tn"), "pub pure fn c_ver() Int { 200 }\n").unwrap();
+
+        fs::write(pkg_priv.join("tenon.toml"), "[package]\nname = \"secret_only\"\nversion = \"0.1.0\"\nprivate = true\n").unwrap();
+        fs::write(pkg_priv.join("s.tn"), "pub pure fn s() Int { 1 }\n").unwrap();
+
+        // 2a. Unauthenticated publish MUST fail (401 Unauthorized)
+        assert_ne!(
+            cmd_pkg(&["publish".into(), pkg_c_19.to_string_lossy().into_owned(), "--registry".into(), reg_url.clone()]),
+            ExitCode::SUCCESS,
+            "unauthenticated publish to private registry MUST fail"
+        );
+
+        // 2b. Login via `tenon pkg login` -> stores 0600 token in credentials.toml
+        assert_eq!(
+            cmd_pkg(&["login".into(), "--registry".into(), reg_url.clone(), "--token".into(), secret_token.into()]),
+            ExitCode::SUCCESS
+        );
+
+        // 2c. Private package without allow-listed registry MUST be blocked from accidental publish!
+        assert_ne!(
+            cmd_pkg(&["publish".into(), pkg_priv.to_string_lossy().into_owned(), "--registry".into(), reg_url.clone()]),
+            ExitCode::SUCCESS,
+            "private=true package MUST be blocked unless allow-listed or --allow-private"
+        );
+
+        // 2d. Publish pkg_c@1.9.0, pkg_c@1.10.0 (via named `corp` allow-list!), pkg_c@2.0.0
+        assert_eq!(
+            cmd_pkg(&["publish".into(), pkg_c_19.to_string_lossy().into_owned(), "--registry".into(), reg_url.clone()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_pkg(&["publish".into(), pkg_c_110.to_string_lossy().into_owned(), "--registry".into(), "corp".into()]),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            cmd_pkg(&["publish".into(), pkg_c_20.to_string_lossy().into_owned(), "--registry".into(), reg_url.clone()]),
+            ExitCode::SUCCESS
+        );
+
+        // 3. Publish pkg_b@1.0.0 depending transitively on pkg_c ^1.0.0
+        let pkg_b = root.join("src_b");
+        fs::create_dir_all(&pkg_b).unwrap();
+        fs::write(
+            pkg_b.join("tenon.toml"),
+            format!(
+                "[package]\nname = \"pkg_b\"\nversion = \"1.0.0\"\n\n[dependencies.pkg_c]\nversion = \"^1.0.0\"\nregistry = \"{}\"\n",
+                reg_url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            pkg_b.join("b.tn"),
+            "import pkg_c\npub pure fn from_b() Int { pkg_c.c_ver() + 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cmd_pkg(&["publish".into(), pkg_b.to_string_lossy().into_owned(), "--registry".into(), reg_url.clone()]),
+            ExitCode::SUCCESS
+        );
+
+        // 4. Consumer app depends ONLY on pkg_b (via named `[registries.corp]`) -> transitive sync pulls pkg_b@1.0.0 AND pkg_c@1.10.0 (> 1.9.0!) + companion .c file!
+        let app_dir = root.join("app_transitive");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("tenon.toml"),
+            format!(
+                "[package]\nname = \"app_transitive\"\nversion = \"0.1.0\"\n\n[registries.corp]\nurl = \"{}\"\n\n[dependencies.pkg_b]\nversion = \"^1.0.0\"\nregistry = \"corp\"\n",
+                reg_url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("main.tn"),
+            "import pkg_b\npub fn main() Int { pkg_b.from_b() }\n",
+        )
+        .unwrap();
+
+        let synced = tenon_syntax::sync_dependencies_with_options(&app_dir, None, false)
+            .expect("transitive private sync failed");
+        assert_eq!(synced.len(), 2, "expected pkg_b + transitive pkg_c: {:?}", synced);
+        let c_synced_dir = synced.iter().find(|(n, _)| n == "pkg_c").unwrap().1.clone();
+        assert!(
+            c_synced_dir.to_string_lossy().contains("1.10.0"),
+            "SemVer must select 1.10.0 over 1.9.0, got {:?}",
+            c_synced_dir
+        );
+        assert!(
+            c_synced_dir.join("native_helper.c").is_file(),
+            "companion FFI .c file must be packed & unpacked with registry bundle"
+        );
+
+        // Lockfile captures full 3-package transitive graph!
+        let (lock_txt, lock_cnt) = tenon_syntax::generate_lockfile(&app_dir).expect("lockfile");
+        assert_eq!(lock_cnt, 3, "expected app + pkg_b + pkg_c in lockfile:\n{}", lock_txt);
+        fs::write(app_dir.join("tenon.lock"), &lock_txt).unwrap();
+        assert_eq!(tenon_syntax::verify_lockfile(&app_dir).unwrap(), 3);
+
+        // Compile & JIT -> must return 110 + 1 = 111 (proving 1.10.0 was loaded transitively!)
+        let prog = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production)
+            .expect("load transitive app");
+        let rep = tenon_verify::check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+        let jit = tenon_codegen::JitProgram::compile(&prog).expect("JIT transitive app");
+        assert_eq!(jit.call_0("main").unwrap(), 111);
+
+        // 5. Vendor + Offline sync works without network!
+        let vendored = tenon_syntax::vendor_dependencies(&app_dir, None).expect("vendor deps");
+        assert_eq!(vendored.len(), 2);
+        assert!(app_dir.join(".tenon/deps/pkg_c/native_helper.c").is_file());
+        tenon_syntax::sync_dependencies_with_options(&app_dir, None, true)
+            .expect("offline sync must succeed with vendored deps");
+
+        // 6. Diamond SemVer conflict (`pkg_b` needs `pkg_c ^1.0.0`, `app_conflict` needs `pkg_c ^2.0.0`) -> MUST fail fast!
+        let conflict_dir = root.join("app_conflict");
+        fs::create_dir_all(&conflict_dir).unwrap();
+        fs::write(
+            conflict_dir.join("tenon.toml"),
+            format!(
+                "[package]\nname = \"app_conflict\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_b]\nversion = \"^1.0.0\"\nregistry = \"{0}\"\n\n[dependencies.pkg_c]\nversion = \"^2.0.0\"\nregistry = \"{0}\"\n",
+                reg_url
+            ),
+        )
+        .unwrap();
+        let conflict_err = tenon_syntax::sync_dependencies_with_options(&conflict_dir, None, false)
+            .expect_err("diamond SemVer conflict MUST error");
+        assert!(
+            conflict_err.contains("conflict"),
+            "expected diamond conflict diagnostic, got: {}",
+            conflict_err
+        );
+
+        // 7. Root `[patch.pkg_c]` cleanly overrides transitive `pkg_c` without touching `pkg_b`!
+        let patch_c = root.join("local_patch_c");
+        fs::create_dir_all(&patch_c).unwrap();
+        fs::write(patch_c.join("tenon.toml"), "[package]\nname = \"pkg_c\"\nversion = \"1.10.1\"\n").unwrap();
+        fs::write(patch_c.join("c.tn"), "pub pure fn c_ver() Int { 500 }\n").unwrap();
+        fs::write(
+            app_dir.join("tenon.toml"),
+            format!(
+                "[package]\nname = \"app_transitive\"\nversion = \"0.1.0\"\n\n[registries.corp]\nurl = \"{}\"\n\n[dependencies.pkg_b]\nversion = \"^1.0.0\"\nregistry = \"corp\"\n\n[patch.pkg_c]\npath = \"../local_patch_c\"\n",
+                reg_url
+            ),
+        )
+        .unwrap();
+        let patched_prog = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production)
+            .expect("load patched app");
+        let patched_jit = tenon_codegen::JitProgram::compile(&patched_prog).expect("JIT patched app");
+        assert_eq!(patched_jit.call_0("main").unwrap(), 501, "[patch.pkg_c] must override transitive dep");
+
+        // Logout & restore env
+        assert_eq!(cmd_pkg(&["logout".into(), "--registry".into(), reg_url.clone()]), ExitCode::SUCCESS);
+        match prev_cache {
+            Some(v) => unsafe { env::set_var("TENON_CACHE_DIR", v); },
+            None => unsafe { env::remove_var("TENON_CACHE_DIR"); },
+        }
+        match prev_creds {
+            Some(v) => unsafe { env::set_var("TENON_CREDENTIALS_FILE", v); },
+            None => unsafe { env::remove_var("TENON_CREDENTIALS_FILE"); },
+        }
+        match prev_tok {
+            Some(v) => unsafe { env::set_var("TENON_REGISTRY_TOKEN", v); },
+            None => unsafe { env::remove_var("TENON_REGISTRY_TOKEN"); },
         }
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();

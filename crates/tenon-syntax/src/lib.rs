@@ -14,11 +14,14 @@ pub use derive::expand_derives;
 pub use layout::*;
 pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{
-    DepSpec, LoadMode, LockedPackage, TenonManifest, discover_test_packages,
-    find_enclosing_manifest, format_dep_tree, generate_lockfile, hash_package_dir, http_request,
-    is_test_source_file, load_package, load_package_with_config, load_package_with_overlays,
-    pack_package_json, resolve_dep_dir, semver_matches, sync_all_dependencies,
-    sync_git_dependencies, tenon_cache_root, unpack_package_json, verify_lockfile,
+    DepSpec, LoadMode, LockedPackage, RegistryConfig, TenonManifest, compare_semver,
+    credentials_file_path, discover_test_packages, find_enclosing_manifest,
+    find_enclosing_workspace, format_dep_tree, generate_lockfile, hash_package_dir, http_request,
+    http_request_with_auth, is_test_source_file, load_credentials, load_package,
+    load_package_with_config, load_package_with_overlays, pack_package_json, remove_credential,
+    resolve_auth_token, resolve_dep_dir, save_credential, semver_matches, sync_all_dependencies,
+    sync_dependencies_with_options, sync_git_dependencies, tenon_cache_root, unpack_package_json,
+    vendor_dependencies, verify_lockfile,
 };
 pub use span::{ParseError, Span};
 
