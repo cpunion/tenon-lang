@@ -4056,7 +4056,25 @@ impl LowerCtx {
                 ExprKind::Await(Box::new(self.lower_expr(inner, var_types, ret_ty, None)))
             }
             ExprKind::Call { callee, args } => {
-                match &callee.kind {
+                return self.lower_expr_call(callee, args, var_types, ret_ty, expected_ty, sp);
+            }
+            other => other.clone(),
+        };
+        Expr { kind, span: sp }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::borrowed_box, clippy::ptr_arg)]
+    fn lower_expr_call(
+        &mut self,
+        callee: &Box<Expr>,
+        args: &Vec<CallArg>,
+        var_types: &BTreeMap<String, TypeExpr>,
+        ret_ty: Option<&TypeExpr>,
+        expected_ty: Option<&TypeExpr>,
+        sp: Span,
+    ) -> Expr {
+        let kind = match &callee.kind {
                     // 1. Explicit generic call `decode[Order](raw)` or layout/ptr/chan intrinsics
                     ExprKind::GenericInst { expr: inner, type_args } => {
                         if let ExprKind::Ident(fname) = &inner.kind {
@@ -5001,10 +5019,7 @@ impl LowerCtx {
                             }
                         }
                     }
-                }
-            }
-            other => other.clone(),
-        };
+                };
         Expr { kind, span: sp }
     }
 

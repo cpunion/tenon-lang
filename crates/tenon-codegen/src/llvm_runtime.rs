@@ -1452,6 +1452,7 @@ pub(crate) const TENON_AOT_NET_C: &str = r#"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <time.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
 #endif
