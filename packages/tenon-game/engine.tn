@@ -1,0 +1,149 @@
+// packages/tenon-game/engine.tn — Zero-GC Generational ECS World, Fixed-Timestep & RenderGraph Core
+// Built on `std/collections/store.tn` (ABA-safe generational handles) with deterministic Perceus RC.
+
+import "std/core/types.tn"
+import "std/collections/store.tn"
+
+pub record Transform2D {
+    x Float
+    y Float
+    w Float
+    h Float
+}
+
+pub record Velocity2D {
+    vx Float
+    vy Float
+}
+
+pub record Entity2D {
+    id  Handle
+    pos Transform2D
+    vel Velocity2D
+}
+
+/// Zero-GC, ABA-safe Generational ECS World for 2D/3D game loops.
+pub record GameWorld {
+    transforms Store[Transform2D]
+    velocities Store[Velocity2D]
+    entities   List[Handle]
+    tick       NonNegative
+}
+
+impl GameWorld {
+    pub pure fn new() GameWorld {
+        GameWorld {
+            transforms = Store.new(),
+            velocities = Store.new(),
+            entities = [],
+            tick = 0,
+        }
+    }
+
+    pub pure fn entity_count(self) NonNegative {
+        self.transforms.len()
+    }
+
+    pub fn spawn(inout self, pos Transform2D, vel Velocity2D) Handle {
+        var h = Handle { index = 0, gen = 0 }
+        mutate self {
+            h = self.transforms.insert(pos)
+            let _ = self.velocities.insert(vel)
+            self.entities = push(self.entities, h)
+        }
+        h
+    }
+
+    pub fn despawn(inout self, h Handle) Bool {
+        var removed = false
+        mutate self {
+            removed = self.transforms.remove(h)
+            let _ = self.velocities.remove(h)
+        }
+        removed
+    }
+
+    pub pure fn is_alive(self, h Handle) Bool {
+        self.transforms.is_valid(h)
+    }
+
+    pub pure fn get_transform(self, h Handle) Option[Transform2D] {
+        self.transforms.get(h)
+    }
+
+    /// Advances all living entities by one fixed physics timestep `dt` (pure COW in-place reuse).
+    pub fn step_physics(inout self, dt Float) NonNegative
+        requires dt >= 0.0
+    {
+        var updated NonNegative = 0
+        mutate self {
+            var i = 0
+            let n = len(self.entities)
+            while i < n {
+                let h = self.entities[i]
+                match self.transforms.get(h) {
+                    Some(tr) => {
+                        match self.velocities.get(h) {
+                            Some(v) => {
+                                let next_tr = Transform2D {
+                                    x = tr.x + v.vx * dt,
+                                    y = tr.y + v.vy * dt,
+                                    w = tr.w,
+                                    h = tr.h,
+                                }
+                                let _ = self.transforms.set(h, next_tr)
+                                updated += 1
+                            }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                i += 1
+            }
+            self.tick += 1
+        }
+        updated
+    }
+
+    /// Broad-phase pairwise AABB collision count across active entities (calls `@no_heap_alloc` kernel).
+    pub pure fn count_aabb_collisions(self) NonNegative {
+        var hits NonNegative = 0
+        let n = len(self.entities)
+        var i = 0
+        while i < n {
+            match self.transforms.get(self.entities[i]) {
+                Some(a) => {
+                    var j = i + 1
+                    while j < n {
+                        match self.transforms.get(self.entities[j]) {
+                            Some(b) => {
+                                if a.w > 0.0 && a.h > 0.0 && b.w > 0.0 && b.h > 0.0 {
+                                    if aabb2_overlaps(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h) {
+                                        hits += 1
+                                    }
+                                }
+                            }
+                            None => {}
+                        }
+                        j += 1
+                    }
+                }
+                None => {}
+            }
+            i += 1
+        }
+        hits
+    }
+}
+
+/// Verified GPU RenderPass descriptor (prevents zero-sized viewport or invalid MSAA sample count).
+pub record RenderPassSpec {
+    name     Text
+    width    Positive
+    height   Positive
+    samples  Int where self == 1 || self == 2 || self == 4 || self == 8
+    clear_r  Float
+    clear_g  Float
+    clear_b  Float
+}

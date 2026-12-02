@@ -1841,6 +1841,9 @@ fn run_polyglot_export(
             .map_err(|e| e.to_string())?;
         fs::write(&py_i, tenon_codegen::polyglot::emit_python_pyi(prog, &mod_name))
             .map_err(|e| e.to_string())?;
+        let py_proj = export_dir.join("pyproject.toml");
+        fs::write(&py_proj, tenon_codegen::polyglot::emit_python_pyproject(&mod_name))
+            .map_err(|e| e.to_string())?;
         let py_incs = detect_python_includes();
         if !py_incs.is_empty() {
             let mut cmd = std::process::Command::new("clang");

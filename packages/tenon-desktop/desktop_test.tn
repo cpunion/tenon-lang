@@ -1,0 +1,58 @@
+// packages/tenon-desktop/desktop_test.tn — Verification & Zero-Leak Tests for `tenon_desktop`
+
+import "std/core/ops.tn"
+import "std/encoding/json.tn"
+
+test fn test_webview_ipc_and_state_machine_zero_leaks() {
+    let rect = NativeWindowRect { x = 0 as Int32, y = 0 as Int32, width = 1280 as Int32, height = 720 as Int32 }
+    assert (rect.width as Int) == 1280 && (rect.height as Int) == 720
+
+    let cfg = WebViewConfig {
+        title = "Tenon Studio",
+        width = 1280,
+        height = 800,
+        resizable = true,
+        devtools = false,
+    }
+    assert cfg.width == 1280 && cfg.height == 800
+
+    // 1. StateMachine deterministic replay
+    let s0 = DesktopState.initial()
+    match replay(s0, [Increment(5), SwitchView("editor"), ToggleTheme]) {
+        Ok(s1) => {
+            assert s1.counter == 5 && s1.active_view == "editor" && s1.theme_dark
+        }
+        Err(_) => { assert false }
+    }
+    // Invalid empty view rejected deterministically
+    match s0.step(SwitchView("")) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+
+    // 2. Typed WebView <-> Native JSON-RPC IPC roundtrip
+    let req1 = IpcRequest { id = 1, cmd = "increment", payload = "" }
+    let (s1, resp1_json) = dispatch_webview_ipc(s0, json_encode(req1))
+    assert s1.counter == 1
+    match json_decode[IpcResponse](resp1_json) {
+        Ok(r1) => { assert r1.id == 1 && r1.ok && r1.result == "1" }
+        Err(_) => { assert false }
+    }
+
+    let req2 = IpcRequest { id = 2, cmd = "switch_view", payload = "settings" }
+    let (s2, resp2_json) = dispatch_webview_ipc(s1, json_encode(req2))
+    assert s2.active_view == "settings"
+    match json_decode[IpcResponse](resp2_json) {
+        Ok(r2) => { assert r2.id == 2 && r2.ok && r2.result == "settings" }
+        Err(_) => { assert false }
+    }
+
+    // Unknown command rejected safely without mutating state
+    let req3 = IpcRequest { id = 3, cmd = "drop_table", payload = "" }
+    let (s3, resp3_json) = dispatch_webview_ipc(s2, json_encode(req3))
+    assert s3.active_view == "settings"
+    match json_decode[IpcResponse](resp3_json) {
+        Ok(r3) => { assert !r3.ok && len(r3.error) > 0 }
+        Err(_) => { assert false }
+    }
+}

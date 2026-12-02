@@ -1,0 +1,45 @@
+// packages/tenon-web/web_test.tn — Verification & Zero-Leak Tests for `tenon_web`
+
+import "std/core/ops.tn"
+import "std/encoding/json.tn"
+
+test fn test_rate_limiter_sql_safety_json_and_workflow() {
+    // 1. Formally verified RateLimiter invariants
+    let rl0 = RateLimiter.new(10, 3)
+    let (rl1, ok1) = rl0.try_acquire(7)
+    assert ok1 && rl1.tokens == 3
+    let (rl2, ok2) = rl1.try_acquire(5)
+    assert !ok2 && rl2.tokens == 3
+    let rl3 = rl2.refill(10)
+    assert rl3.tokens == 10
+
+    // 2. Parameterized SQL builder prevents injection & preserves exact parameter arity
+    let q = build_select_by_keys("users", ["id", "email"], ["tenant_id", "active"], ["acme", "1"])
+    assert q.sql == "SELECT id, email FROM users WHERE tenant_id = $1 AND active = $2"
+    assert len(q.params) == 2
+
+    // 3. Derived JSON + JsonSchema on refined ApiEnvelope
+    let env = ApiEnvelope { status = 200, code = "OK", message = "ready" }
+    let encoded = json_encode(env)
+    match json_decode[ApiEnvelope](encoded) {
+        Ok(dec) => {
+            assert dec.status == 200 && dec.code == "OK" && dec.message == "ready"
+        }
+        Err(_) => { assert false }
+    }
+    let schema = json_stringify(ApiEnvelope.json_schema())
+    assert len(schema) > 20
+
+    // 4. Deterministic StateMachine replay for order lifecycle
+    let w0 = OrderWorkflow { order_id = 101, stage = Pending }
+    match replay(w0, [Authorize, Capture]) {
+        Ok(wf) => {
+            assert match wf.stage { Captured => true _ => false }
+        }
+        Err(_) => { assert false }
+    }
+    match replay(w0, [Capture]) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+}

@@ -1,0 +1,158 @@
+// packages/tenon-desktop/webview_bridge.tn — Verified Native GUI + WebView Hybrid IPC Bridge
+// Standalone ecosystem package (extractable to independent Git repo per ADR-0008).
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/encoding/json.tn"
+import "std/text/text.tn"
+
+/// Comptime IPC payload safety limit (1 MiB) enforced on every WebView <-> Native message.
+pub const MAX_IPC_PAYLOAD_BYTES Positive = comptime { 1048576 }
+
+/// GPU/OS-ready native window descriptor with statically verified positive dimensions.
+@repr(C)
+pub record NativeWindowRect {
+    x      Int32
+    y      Int32
+    width  Int32 where self > 0
+    height Int32 where self > 0
+}
+
+/// Verified WebView shell configuration.
+pub record WebViewConfig {
+    title     Text
+    width     Positive
+    height    Positive
+    resizable Bool
+    devtools  Bool
+}
+
+/// Typed JSON-RPC request envelope sent from WebView JS -> Tenon Native Backend.
+@derive(ToJson, FromJson, JsonSchema)
+pub record IpcRequest {
+    id      Positive
+    cmd     Text
+    payload Text
+}
+
+/// Typed JSON-RPC response envelope sent from Tenon Native Backend -> WebView JS.
+@derive(ToJson, FromJson, JsonSchema)
+pub record IpcResponse {
+    id     Positive
+    ok     Bool
+    result Text
+    error  Text
+}
+
+/// Deterministic Hybrid Desktop App State (verified via `StateMachine` interface!).
+pub record DesktopState {
+    counter     Int
+    active_view Text
+    theme_dark  Bool
+}
+
+pub enum DesktopAction {
+    Increment(Int)
+    SwitchView(Text)
+    ToggleTheme
+    Reset
+}
+
+impl DesktopState {
+    pub pure fn initial() DesktopState {
+        DesktopState { counter = 0, active_view = "home", theme_dark = false }
+    }
+}
+
+impl StateMachine for DesktopState {
+    type Event = DesktopAction
+    type Rejection = Text
+
+    pure fn step(self, act DesktopAction) Result[DesktopState, Text] {
+        match act {
+            Increment(delta) => {
+                if delta < -1000 || delta > 1000 {
+                    Err("increment delta out of verified safe bounds [-1000..=1000]")
+                } else {
+                    Ok(DesktopState {
+                        counter = self.counter + delta,
+                        active_view = self.active_view,
+                        theme_dark = self.theme_dark,
+                    })
+                }
+            }
+            SwitchView(v) => {
+                if len(v) == 0 {
+                    Err("view name must be non-empty")
+                } else {
+                    Ok(DesktopState {
+                        counter = self.counter,
+                        active_view = v,
+                        theme_dark = self.theme_dark,
+                    })
+                }
+            }
+            ToggleTheme => Ok(DesktopState {
+                counter = self.counter,
+                active_view = self.active_view,
+                theme_dark = !self.theme_dark,
+            })
+            Reset => Ok(DesktopState.initial())
+        }
+    }
+}
+
+/// Handles a raw JSON message from WebView JS with fail-closed bounds + schema validation,
+/// updates `DesktopState` deterministically, and returns `(next_state, json_response)`.
+pub pure fn dispatch_webview_ipc(state DesktopState, raw_json Text) (DesktopState, Text) {
+    if len(raw_json) > MAX_IPC_PAYLOAD_BYTES {
+        let resp = IpcResponse { id = 1, ok = false, result = "", error = "IPC payload exceeds 1 MiB limit" }
+        return (state, json_encode(resp))
+    }
+    match json_decode[IpcRequest](raw_json) {
+        Err(e) => {
+            let resp = IpcResponse { id = 1, ok = false, result = "", error = "invalid IPC envelope: " ++ e.message }
+            (state, json_encode(resp))
+        }
+        Ok(req) => {
+            if req.cmd == "increment" {
+                match state.step(Increment(1)) {
+                    Ok(ns) => {
+                        let resp = IpcResponse { id = req.id, ok = true, result = int_to_text(ns.counter), error = "" }
+                        (ns, json_encode(resp))
+                    }
+                    Err(e) => {
+                        let resp = IpcResponse { id = req.id, ok = false, result = "", error = e }
+                        (state, json_encode(resp))
+                    }
+                }
+            } else if req.cmd == "switch_view" {
+                match state.step(SwitchView(req.payload)) {
+                    Ok(ns) => {
+                        let resp = IpcResponse { id = req.id, ok = true, result = ns.active_view, error = "" }
+                        (ns, json_encode(resp))
+                    }
+                    Err(e) => {
+                        let resp = IpcResponse { id = req.id, ok = false, result = "", error = e }
+                        (state, json_encode(resp))
+                    }
+                }
+            } else if req.cmd == "toggle_theme" {
+                match state.step(ToggleTheme) {
+                    Ok(ns) => {
+                        let mode = if ns.theme_dark { "dark" } else { "light" }
+                        let resp = IpcResponse { id = req.id, ok = true, result = mode, error = "" }
+                        (ns, json_encode(resp))
+                    }
+                    Err(e) => {
+                        let resp = IpcResponse { id = req.id, ok = false, result = "", error = e }
+                        (state, json_encode(resp))
+                    }
+                }
+            } else {
+                let resp = IpcResponse { id = req.id, ok = false, result = "", error = "unknown IPC command: " ++ req.cmd }
+                (state, json_encode(resp))
+            }
+        }
+    }
+}

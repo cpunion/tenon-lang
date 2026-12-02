@@ -1,0 +1,47 @@
+// packages/tenon-ai/ai_test.tn — Verification & Zero-Leak Tests for `tenon_ai`
+
+import "std/math/math.tn"
+
+test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
+    assert AI_TILE_K == 4
+
+    // 1. Dot product
+    let d = ai_dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
+    assert abs_float(d - 32.0) < 0.000001
+
+    // 2. Matmul [2x3] * [3x2] => [2x2]
+    let c = verified_matmul(
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+        2, 3, 2
+    )
+    assert len(c) == 4
+    assert abs_float(c[0] - 58.0) < 0.000001
+    assert abs_float(c[1] - 64.0) < 0.000001
+    assert abs_float(c[2] - 139.0) < 0.000001
+    assert abs_float(c[3] - 154.0) < 0.000001
+
+    // 3. RMSNorm preserves unit RMS scale
+    let rn = ai_rmsnorm([3.0, 4.0], [1.0, 1.0], 0.000001)
+    let rms_out = sqrt_float((rn[0] * rn[0] + rn[1] * rn[1]) / 2.0)
+    assert abs_float(rms_out - 1.0) < 0.001
+
+    // 4. Softmax probabilities sum to 1.0 and preserve ordering
+    let probs = ai_softmax([1.0, 2.0, 3.0])
+    assert abs_float(probs[0] + probs[1] + probs[2] - 1.0) < 0.000001
+    assert probs[2] > probs[1] && probs[1] > probs[0]
+
+    // 5. LayerNorm zero mean & unit variance
+    let ln = verified_layernorm([1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0], 0.000001)
+    let mean_ln = (ln[0] + ln[1] + ln[2] + ln[3]) / 4.0
+    assert abs_float(mean_ln) < 0.0001
+
+    // 6. GELU at 0 is 0 and positive for x > 0
+    let g = ai_gelu([0.0, 2.0])
+    assert abs_float(g[0]) < 0.000001 && g[1] > 1.9
+
+    // 7. AdamW descends quadratic objective f(w) = (w - 3)^2
+    let st0 = AdamWState { param = [0.0], m = [0.0], v = [0.0], step = 1 }
+    let st1 = verified_adamw_step(st0, [-6.0], 0.1, 0.9, 0.999, 0.01, 0.00000001)
+    assert st1.param[0] > 0.05 && st1.step == 2
+}

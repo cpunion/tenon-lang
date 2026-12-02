@@ -1,0 +1,6 @@
+# Tenon First-Party Ecosystem Workspace (ADR-0008)
+# Each package under `packages/` is a self-contained `tenon.toml` module that can be
+# versioned, published to public/private registries, or split into an independent Git repo.
+
+[workspace]
+members = ["packages/tenon-ai", "packages/tenon-web", "packages/tenon-desktop", "packages/tenon-game"]

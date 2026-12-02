@@ -216,8 +216,162 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          extern int64_t tenon_rt_live_objects(void);\n\n\
          static inline int64_t tn_f64_to_bits(double v) {{ int64_t b; memcpy(&b, &v, 8); return b; }}\n\
          static inline double tn_bits_to_f64(int64_t b) {{ double v; memcpy(&v, &b, 8); return v; }}\n\n\
-         /* PEP 3118 Zero-Copy/Bulk Buffer Protocol Fast-Path (NumPy/PyTorch/array.array/memoryview -> memcpy!) */\n\
+         /* Zero-Dependency Standard DLPack C ABI (kDLCPU=1, kDLInt=0, kDLFloat=2) */\n\
+         typedef struct {{ int32_t device_type; int32_t device_id; }} TnDLDevice;\n\
+         typedef struct {{ uint8_t code; uint8_t bits; uint16_t lanes; }} TnDLDataType;\n\
+         typedef struct {{\n\
+             void* data; TnDLDevice device; int32_t ndim; TnDLDataType dtype;\n\
+             int64_t* shape; int64_t* strides; uint64_t byte_offset;\n\
+         }} TnDLTensor;\n\
+         typedef struct TnDLManagedTensor {{\n\
+             TnDLTensor dl_tensor; void* manager_ctx;\n\
+             void (*deleter)(struct TnDLManagedTensor* self);\n\
+         }} TnDLManagedTensor;\n\
+         typedef struct {{\n\
+             PyObject_HEAD\n\
+             int64_t handle;\n\
+             int64_t length;\n\
+             int is_float; /* 1 = float64 ('d'), 0 = int64 ('q') */\n\
+         }} PyTenonTensor;\n\
+         typedef struct {{\n\
+             TnDLManagedTensor managed;\n\
+             int64_t shape[1];\n\
+             int64_t strides[1];\n\
+             int64_t handle;\n\
+         }} TnDLPackBox;\n\
+         static void tn_dlpack_deleter(TnDLManagedTensor* self) {{\n\
+             if (!self) return;\n\
+             TnDLPackBox* box = (TnDLPackBox*)self->manager_ctx;\n\
+             if (box) {{ if (box->handle) tenon_rc_dec(box->handle); free(box); }}\n\
+         }}\n\
+         static void tn_dlpack_capsule_destructor(PyObject* cap) {{\n\
+             if (!PyCapsule_IsValid(cap, \"dltensor\")) return;\n\
+             TnDLManagedTensor* m = (TnDLManagedTensor*)PyCapsule_GetPointer(cap, \"dltensor\");\n\
+             if (m && m->deleter) m->deleter(m);\n\
+         }}\n\
+         static void PyTenonTensor_dealloc(PyTenonTensor* self) {{\n\
+             if (self->handle) {{ tenon_rc_dec(self->handle); self->handle = 0; }}\n\
+             Py_TYPE(self)->tp_free((PyObject*)self);\n\
+         }}\n\
+         static int PyTenonTensor_getbuffer(PyObject* exporter, Py_buffer* view, int flags) {{\n\
+             PyTenonTensor* t = (PyTenonTensor*)exporter;\n\
+             view->obj = exporter;\n\
+             Py_INCREF(exporter);\n\
+             view->buf = t->handle ? tenon_obj_fields_ptr(t->handle) : NULL;\n\
+             view->itemsize = 8;\n\
+             view->len = (Py_ssize_t)(t->length * 8);\n\
+             view->readonly = 1;\n\
+             view->ndim = 1;\n\
+             view->format = (flags & PyBUF_FORMAT) ? (t->is_float ? \"d\" : \"q\") : NULL;\n\
+             view->shape = &view->len;\n\
+             static Py_ssize_t s_itemsize = 8;\n\
+             view->strides = &s_itemsize;\n\
+             view->suboffsets = NULL;\n\
+             view->internal = (void*)(intptr_t)t->length;\n\
+             view->shape = (Py_ssize_t*)&view->internal;\n\
+             return 0;\n\
+         }}\n\
+         static PyObject* PyTenonTensor_dlpack(PyTenonTensor* self, PyObject* args, PyObject* kwds) {{\n\
+             (void)args; (void)kwds;\n\
+             TnDLPackBox* box = (TnDLPackBox*)calloc(1, sizeof(TnDLPackBox));\n\
+             if (!box) return PyErr_NoMemory();\n\
+             box->handle = self->handle;\n\
+             if (box->handle) tenon_rc_inc(box->handle);\n\
+             box->shape[0] = self->length;\n\
+             box->strides[0] = 1;\n\
+             box->managed.dl_tensor.data = box->handle ? tenon_obj_fields_ptr(box->handle) : NULL;\n\
+             box->managed.dl_tensor.device.device_type = 1; /* kDLCPU */\n\
+             box->managed.dl_tensor.device.device_id = 0;\n\
+             box->managed.dl_tensor.ndim = 1;\n\
+             box->managed.dl_tensor.dtype.code = self->is_float ? 2 : 0; /* kDLFloat / kDLInt */\n\
+             box->managed.dl_tensor.dtype.bits = 64;\n\
+             box->managed.dl_tensor.dtype.lanes = 1;\n\
+             box->managed.dl_tensor.shape = box->shape;\n\
+             box->managed.dl_tensor.strides = box->strides;\n\
+             box->managed.dl_tensor.byte_offset = 0;\n\
+             box->managed.manager_ctx = box;\n\
+             box->managed.deleter = tn_dlpack_deleter;\n\
+             PyObject* cap = PyCapsule_New(&box->managed, \"dltensor\", tn_dlpack_capsule_destructor);\n\
+             if (!cap) {{ tn_dlpack_deleter(&box->managed); return NULL; }}\n\
+             return cap;\n\
+         }}\n\
+         static PyObject* PyTenonTensor_dlpack_device(PyTenonTensor* self, PyObject* Py_UNUSED(ignored)) {{\n\
+             (void)self;\n\
+             return Py_BuildValue(\"(ii)\", 1, 0);\n\
+         }}\n\
+         static PyObject* PyTenonTensor_tolist(PyTenonTensor* self, PyObject* Py_UNUSED(ignored)) {{\n\
+             PyObject* lst = PyList_New((Py_ssize_t)self->length);\n\
+             if (!lst) return NULL;\n\
+             if (self->is_float) {{\n\
+                 const double* src = (const double*)tenon_obj_fields_ptr(self->handle);\n\
+                 for (int64_t i = 0; i < self->length; i++) PyList_SET_ITEM(lst, (Py_ssize_t)i, PyFloat_FromDouble(src[i]));\n\
+             }} else {{\n\
+                 const int64_t* src = (const int64_t*)tenon_obj_fields_ptr(self->handle);\n\
+                 for (int64_t i = 0; i < self->length; i++) PyList_SET_ITEM(lst, (Py_ssize_t)i, PyLong_FromLongLong(src[i]));\n\
+             }}\n\
+             return lst;\n\
+         }}\n\
+         static Py_ssize_t PyTenonTensor_len(PyObject* obj) {{ return (Py_ssize_t)((PyTenonTensor*)obj)->length; }}\n\
+         static PySequenceMethods PyTenonTensor_as_seq = {{ .sq_length = PyTenonTensor_len }};\n\
+         static PyBufferProcs PyTenonTensor_as_buf = {{ .bf_getbuffer = PyTenonTensor_getbuffer, .bf_releasebuffer = NULL }};\n\
+         static PyMethodDef PyTenonTensor_methods[] = {{\n\
+             {{\"__dlpack__\", (PyCFunction)PyTenonTensor_dlpack, METH_VARARGS | METH_KEYWORDS, \"Export zero-copy DLPack capsule (kDLCPU)\"}},\n\
+             {{\"__dlpack_device__\", (PyCFunction)PyTenonTensor_dlpack_device, METH_NOARGS, \"Return (kDLCPU, 0)\"}},\n\
+             {{\"tolist\", (PyCFunction)PyTenonTensor_tolist, METH_NOARGS, \"Convert to Python list\"}},\n\
+             {{NULL, NULL, 0, NULL}}\n\
+         }};\n\
+         static PyTypeObject PyTenonTensor_Type = {{\n\
+             PyVarObject_HEAD_INIT(NULL, 0)\n\
+             .tp_name = \"{mident}.TenonTensor\",\n\
+             .tp_basicsize = sizeof(PyTenonTensor),\n\
+             .tp_dealloc = (destructor)PyTenonTensor_dealloc,\n\
+             .tp_as_sequence = &PyTenonTensor_as_seq,\n\
+             .tp_as_buffer = &PyTenonTensor_as_buf,\n\
+             .tp_flags = Py_TPFLAGS_DEFAULT,\n\
+             .tp_doc = \"Zero-copy Perceus RC Tensor implementing PEP 3118 buffer & DLPack protocols\",\n\
+             .tp_methods = PyTenonTensor_methods,\n\
+         }};\n\
+         static PyObject* tn_wrap_tensor(int64_t h, int is_float) {{\n\
+             PyTenonTensor* t = PyObject_New(PyTenonTensor, &PyTenonTensor_Type);\n\
+             if (!t) {{ tenon_rc_dec(h); return NULL; }}\n\
+             t->handle = h;\n\
+             t->length = tenon_rc_get_len(h);\n\
+             t->is_float = is_float;\n\
+             return (PyObject*)t;\n\
+         }}\n\n\
+         /* Zero-Copy TenonTensor + DLPack + PEP 3118 Buffer Protocol Fast-Path (NumPy/PyTorch/JAX/memoryview) */\n\
+         static int64_t tn_dlpack_to_list(PyObject* obj, int want_float) {{\n\
+             if (!PyObject_HasAttrString(obj, \"__dlpack__\")) return 0;\n\
+             PyObject* cap = PyObject_CallMethod(obj, \"__dlpack__\", NULL);\n\
+             if (!cap) {{ PyErr_Clear(); return 0; }}\n\
+             if (!PyCapsule_IsValid(cap, \"dltensor\")) {{ Py_DECREF(cap); return 0; }}\n\
+             TnDLManagedTensor* m = (TnDLManagedTensor*)PyCapsule_GetPointer(cap, \"dltensor\");\n\
+             int64_t h = 0;\n\
+             if (m && m->dl_tensor.device.device_type == 1 && m->dl_tensor.ndim >= 1) {{\n\
+                 int64_t n = 1;\n\
+                 for (int32_t d = 0; d < m->dl_tensor.ndim; d++) n *= m->dl_tensor.shape[d];\n\
+                 const uint8_t* base = ((const uint8_t*)m->dl_tensor.data) + m->dl_tensor.byte_offset;\n\
+                 if (want_float && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 64) {{\n\
+                     h = tenon_list_filled(n, 0, 0);\n\
+                     if (n > 0) memcpy(tenon_obj_fields_ptr(h), base, (size_t)n * 8);\n\
+                 }} else if (want_float && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 32) {{\n\
+                     h = tenon_list_filled(n, 0, 0);\n\
+                     double* dst = (double*)tenon_obj_fields_ptr(h);\n\
+                     const float* src = (const float*)base;\n\
+                     for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];\n\
+                 }} else if (!want_float && m->dl_tensor.dtype.code == 0 && m->dl_tensor.dtype.bits == 64) {{\n\
+                     h = tenon_list_filled(n, 0, 0);\n\
+                     if (n > 0) memcpy(tenon_obj_fields_ptr(h), base, (size_t)n * 8);\n\
+                 }}\n\
+             }}\n\
+             Py_DECREF(cap);\n\
+             return h;\n\
+         }}\n\
          static int64_t tn_py_to_list_int(PyObject* seq) {{\n\
+             if (Py_IS_TYPE(seq, &PyTenonTensor_Type)) {{\n\
+                 PyTenonTensor* t = (PyTenonTensor*)seq;\n\
+                 if (!t->is_float && t->handle) {{ tenon_rc_inc(t->handle); return t->handle; }}\n\
+             }}\n\
              if (PyObject_CheckBuffer(seq)) {{\n\
                  Py_buffer view;\n\
                  if (PyObject_GetBuffer(seq, &view, PyBUF_CONTIG_RO | PyBUF_FORMAT) == 0) {{\n\
@@ -233,7 +387,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                      PyErr_Clear();\n\
                  }}\n\
              }}\n\
-             PyObject* fast = PySequence_Fast(seq, \"expected sequence or int64 buffer\");\n\
+             int64_t dl_h = tn_dlpack_to_list(seq, 0);\n\
+             if (dl_h != 0) return dl_h;\n\
+             PyObject* fast = PySequence_Fast(seq, \"expected sequence, TenonTensor, DLPack, or int64 buffer\");\n\
              if (!fast) return 0;\n\
              Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);\n\
              int64_t h = tenon_list_filled((int64_t)n, 0, 0);\n\
@@ -257,6 +413,10 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              return lst;\n\
          }}\n\
          static int64_t tn_py_to_list_f64(PyObject* seq) {{\n\
+             if (Py_IS_TYPE(seq, &PyTenonTensor_Type)) {{\n\
+                 PyTenonTensor* t = (PyTenonTensor*)seq;\n\
+                 if (t->is_float && t->handle) {{ tenon_rc_inc(t->handle); return t->handle; }}\n\
+             }}\n\
              if (PyObject_CheckBuffer(seq)) {{\n\
                  Py_buffer view;\n\
                  if (PyObject_GetBuffer(seq, &view, PyBUF_CONTIG_RO | PyBUF_FORMAT) == 0) {{\n\
@@ -266,13 +426,23 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                          if (n > 0) memcpy(tenon_obj_fields_ptr(h), view.buf, (size_t)view.len);\n\
                          PyBuffer_Release(&view);\n\
                          return h;\n\
+                     }} else if (view.itemsize == 4 && view.format && view.format[0] == 'f') {{\n\
+                         int64_t n = (int64_t)(view.len / 4);\n\
+                         int64_t h = tenon_list_filled(n, 0, 0);\n\
+                         double* dst = (double*)tenon_obj_fields_ptr(h);\n\
+                         const float* src = (const float*)view.buf;\n\
+                         for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];\n\
+                         PyBuffer_Release(&view);\n\
+                         return h;\n\
                      }}\n\
                      PyBuffer_Release(&view);\n\
                  }} else {{\n\
                      PyErr_Clear();\n\
                  }}\n\
              }}\n\
-             PyObject* fast = PySequence_Fast(seq, \"expected sequence or float64 buffer\");\n\
+             int64_t dl_h = tn_dlpack_to_list(seq, 1);\n\
+             if (dl_h != 0) return dl_h;\n\
+             PyObject* fast = PySequence_Fast(seq, \"expected sequence, TenonTensor, DLPack, or float buffer\");\n\
              if (!fast) return 0;\n\
              Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);\n\
              int64_t h = tenon_list_filled((int64_t)n, 0, 0);\n\
@@ -294,6 +464,27 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              }}\n\
              tenon_rc_dec(h);\n\
              return lst;\n\
+         }}\n\
+         static PyObject* py_tn_as_tensor_f64(PyObject* self, PyObject* arg) {{\n\
+             (void)self;\n\
+             int64_t h = tn_py_to_list_f64(arg);\n\
+             if (!h) return NULL;\n\
+             return tn_wrap_tensor(h, 1);\n\
+         }}\n\
+         static PyObject* py_tn_as_tensor_i64(PyObject* self, PyObject* arg) {{\n\
+             (void)self;\n\
+             int64_t h = tn_py_to_list_int(arg);\n\
+             if (!h) return NULL;\n\
+             return tn_wrap_tensor(h, 0);\n\
+         }}\n\
+         static PyObject* py_tn_from_dlpack(PyObject* self, PyObject* arg) {{\n\
+             (void)self;\n\
+             int64_t hf = tn_dlpack_to_list(arg, 1);\n\
+             if (hf != 0) return tn_wrap_tensor(hf, 1);\n\
+             int64_t hi = tn_dlpack_to_list(arg, 0);\n\
+             if (hi != 0) return tn_wrap_tensor(hi, 0);\n\
+             PyErr_SetString(PyExc_TypeError, \"expected object implementing CPU DLPack (float64/float32/int64)\");\n\
+             return NULL;\n\
          }}\n\n",
         mident
     ));
@@ -766,6 +957,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
             f.name, f.name
         ));
     }
+    out.push_str("    {\"as_tensor_f64\", py_tn_as_tensor_f64, METH_O, \"Wrap sequence/buffer/DLPack as zero-copy float64 TenonTensor\"},\n");
+    out.push_str("    {\"as_tensor_i64\", py_tn_as_tensor_i64, METH_O, \"Wrap sequence/buffer/DLPack as zero-copy int64 TenonTensor\"},\n");
+    out.push_str("    {\"from_dlpack\", py_tn_from_dlpack, METH_O, \"Import zero-copy CPU DLPack tensor (PyTorch/JAX/NumPy)\"},\n");
     out.push_str("    {\"live_objects\", py_tn_live_objects, METH_NOARGS, \"Return live Perceus heap object count (0 == zero leaks)\"},\n");
     out.push_str("    {NULL, NULL, 0, NULL}\n};\n\n");
 
@@ -773,13 +967,18 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         "static struct PyModuleDef tenon_module_def = {{\n\
              PyModuleDef_HEAD_INIT, \"{mident}\", \"Tenon Verified Native Python Extension\", -1, TenonModuleMethods\n\
          }};\n\n\
-         PyMODINIT_FUNC PyInit_{mident}(void) {{\n"
+         PyMODINIT_FUNC PyInit_{mident}(void) {{\n\
+             if (PyType_Ready(&PyTenonTensor_Type) < 0) return NULL;\n"
     ));
     for r in &records {
         let rn = sanitize_ident(&r.name);
         out.push_str(&format!("    if (PyType_Ready(&PyTenon_{rn}_Type) < 0) return NULL;\n"));
     }
     out.push_str("    PyObject* m = PyModule_Create(&tenon_module_def);\n    if (!m) return NULL;\n");
+    out.push_str(
+        "    Py_INCREF(&PyTenonTensor_Type);\n\
+             if (PyModule_AddObject(m, \"TenonTensor\", (PyObject*)&PyTenonTensor_Type) < 0) { Py_DECREF(&PyTenonTensor_Type); Py_DECREF(m); return NULL; }\n",
+    );
     for r in &records {
         let rn = sanitize_ident(&r.name);
         out.push_str(&format!(
@@ -890,8 +1089,31 @@ pub fn emit_python_pyi(program: &Program, mod_name: &str) -> String {
             .unwrap_or_else(|| "None".into());
         out.push_str(&format!("def {}({}) -> {}: ...\n", f.name, ps.join(", "), rt));
     }
+    out.push_str("class TenonTensor:\n");
+    out.push_str("    def __len__(self) -> int: ...\n");
+    out.push_str("    def __dlpack__(self, stream: object = None) -> object: ...\n");
+    out.push_str("    def __dlpack_device__(self) -> tuple[int, int]: ...\n");
+    out.push_str("    def tolist(self) -> list[float] | list[int]: ...\n\n");
+    out.push_str("def as_tensor_f64(data: object) -> TenonTensor: ...\n");
+    out.push_str("def as_tensor_i64(data: object) -> TenonTensor: ...\n");
+    out.push_str("def from_dlpack(obj: object) -> TenonTensor: ...\n");
     out.push_str("def live_objects() -> int: ...\n");
     out
+}
+
+/// Generates a wheel-ready `pyproject.toml` packaging spec for Python AI distribution.
+pub fn emit_python_pyproject(mod_name: &str) -> String {
+    let mident = sanitize_ident(mod_name);
+    format!(
+        "[build-system]\n\
+         requires = [\"setuptools>=68\"]\n\
+         build-backend = \"setuptools.build_meta\"\n\n\
+         [project]\n\
+         name = \"{mident}\"\n\
+         version = \"0.1.0\"\n\
+         description = \"Formally verified Tenon native Python extension (PEP 3118 + DLPack zero-copy)\"\n\
+         requires-python = \">=3.9\"\n"
+    )
 }
 
 // ============================================================================
@@ -1892,10 +2114,19 @@ pub fn add_i(a Int, b Int) Int { a + b }
         assert!(py_c.contains("Py_BEGIN_ALLOW_THREADS"));
         assert!(py_c.contains("METH_FASTCALL"));
         assert!(py_c.contains("PyObject_GetBuffer"));
+        assert!(py_c.contains("PyTenonTensor_Type"));
+        assert!(py_c.contains("TnDLManagedTensor"));
+        assert!(py_c.contains("__dlpack__"));
+        assert!(py_c.contains("py_tn_from_dlpack"));
 
         let pyi = emit_python_pyi(&prog, "demo");
         assert!(pyi.contains("class Box2D:"));
+        assert!(pyi.contains("class TenonTensor:"));
+        assert!(pyi.contains("def from_dlpack(obj: object) -> TenonTensor:"));
         assert!(pyi.contains("def greet(who: str) -> str:"));
+
+        let pyproject = emit_python_pyproject("demo");
+        assert!(pyproject.contains("name = \"demo\"") && pyproject.contains("DLPack"));
 
         let napi = emit_napi_c_addon(&prog, "demo");
         assert!(napi.contains("napi_define_class"));

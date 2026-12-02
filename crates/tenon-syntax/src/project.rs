@@ -73,11 +73,34 @@ impl TenonManifest {
             Patch(String),
         }
         let mut sec = Section::Root;
+        let mut raw_lines: Vec<(usize, String)> = Vec::new();
+        let mut pending_key_val: Option<(usize, String)> = None;
         for (idx, raw_line) in src.lines().enumerate() {
             let line = strip_toml_comment(raw_line).trim();
             if line.is_empty() {
                 continue;
             }
+            if let Some((start_idx, mut acc)) = pending_key_val.take() {
+                acc.push(' ');
+                acc.push_str(line);
+                if acc.contains(']') {
+                    raw_lines.push((start_idx, acc));
+                } else {
+                    pending_key_val = Some((start_idx, acc));
+                }
+                continue;
+            }
+            if !line.starts_with('[') && line.contains('=') && line.contains('[') && !line.contains(']') {
+                pending_key_val = Some((idx, line.to_string()));
+                continue;
+            }
+            raw_lines.push((idx, line.to_string()));
+        }
+        if let Some((start_idx, acc)) = pending_key_val {
+            raw_lines.push((start_idx, acc));
+        }
+        for (idx, line_owned) in raw_lines {
+            let line = line_owned.as_str();
             if line.starts_with('[') && line.ends_with(']') {
                 let header = line[1..line.len() - 1].trim();
                 if header == "module" || header == "package" {
@@ -281,6 +304,15 @@ pub fn find_enclosing_manifest(start: &Path) -> Result<Option<TenonManifest>, St
     let mut cur = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     for _ in 0..16 {
         if let Some(m) = TenonManifest::load_from_dir(&cur)? {
+            // Skip pure workspace-root manifests (`[workspace]` without `[package] name`):
+            // those are resolved by `find_enclosing_workspace` and must NOT turn unrelated
+            // standalone `.tn` files (e.g. `examples/*.tn`) into directory packages!
+            if m.name.is_empty() && !m.workspace_members.is_empty() {
+                if !cur.pop() {
+                    break;
+                }
+                continue;
+            }
             return Ok(Some(m));
         }
         if !cur.pop() {
