@@ -196,10 +196,10 @@ static const char* kPrism3DMSL =
 "    float3 col = in.color.rgb;\n"
 "    float alpha = in.color.a;\n"
 "\n"
-"    if (m == 4 || m == 5 || m == 6) {\n"
+"    if (m == 4 || m == 5 || m == 7) {\n"
 "        // Emissive glowing slow-mo bullet / laser ribbon\n"
 "        col = col * (1.28f + 0.45f * fresnel);\n"
-"    } else if (m == 2 || m == 8) {\n"
+"    } else if (m == 1 || m == 8) {\n"
 "        // Translucent Fresnel Glass Partition / Shatter Crystal Shard\n"
 "        float spec = pow(max(dot(N, H1), 0.0f), 48.0f);\n"
 "        float2 edge = abs(in.local_uv.xy - 0.5f);\n"
@@ -207,12 +207,12 @@ static const char* kPrism3DMSL =
 "        col = mix(col * (0.72f + 0.4f * ndl1), float3(0.88f, 0.97f, 1.0f), clamp(fresnel * 0.85f + frame * 0.45f, 0.0f, 1.0f));\n"
 "        col += float3(1.0f, 1.0f, 1.0f) * spec * 0.85f;\n"
 "        alpha = clamp(alpha + fresnel * 0.42f + frame * 0.25f, 0.24f, 0.92f);\n"
-"    } else if (m == 3 || m == 9 || m == 7) {\n"
+"    } else if (m == 2 || m == 3 || m == 9) {\n"
 "        // Faceted Crystalline Crimson Enemy / Gold Boss / Red Shard\n"
 "        float spec = pow(max(dot(N, H1), 0.0f), 32.0f);\n"
 "        float hemi = 0.34f + 0.20f * N.y;\n"
 "        col = col * (hemi + 0.78f * ndl1 + 0.28f * ndl2) + float3(1.0f, 0.85f, 0.82f) * spec * 0.55f + col * fresnel * 0.45f;\n"
-"    } else if (m == 1 || m == 10) {\n"
+"    } else if (m == 6 || m == 10) {\n"
 "        // Brushed Dark Obsidian / Weapon Steel\n"
 "        float spec = pow(max(dot(N, H1), 0.0f), 40.0f);\n"
 "        float hemi = 0.28f + 0.16f * N.y;\n"
@@ -562,16 +562,16 @@ static void encode_frame(
         vm.yaw = (float)yaw;
         if (weapon_id == 3) { // Katana blade
             vm.sx = 0.032f; vm.sy = 0.04f; vm.sz = 0.68f;
-            vm.r = 0.86f; vm.g = 0.93f; vm.b = 1.0f; vm.a = 1.0f; vm.mat = 10.0f;
+            vm.r = 0.86f; vm.g = 0.93f; vm.b = 1.0f; vm.a = 1.0f; vm.mat = 6.0f;
         } else if (weapon_id == 2) { // Shotgun
             vm.sx = 0.075f; vm.sy = 0.085f; vm.sz = 0.56f;
-            vm.r = 0.16f; vm.g = 0.20f; vm.b = 0.27f; vm.a = 1.0f; vm.mat = 10.0f;
+            vm.r = 0.16f; vm.g = 0.20f; vm.b = 0.27f; vm.a = 1.0f; vm.mat = 6.0f;
         } else if (weapon_id == 4) { // Glass Bottle
             vm.sx = 0.09f; vm.sy = 0.22f; vm.sz = 0.09f;
-            vm.r = 0.24f; vm.g = 0.88f; vm.b = 0.96f; vm.a = 0.78f; vm.mat = 2.0f;
+            vm.r = 0.24f; vm.g = 0.88f; vm.b = 0.96f; vm.a = 0.78f; vm.mat = 1.0f;
         } else { // Sleek Tactical Pistol (slide + glowing cyan sight)
             vm.sx = 0.055f; vm.sy = 0.075f; vm.sz = 0.30f;
-            vm.r = 0.14f; vm.g = 0.17f; vm.b = 0.23f; vm.a = 1.0f; vm.mat = 10.0f;
+            vm.r = 0.14f; vm.g = 0.17f; vm.b = 0.23f; vm.a = 1.0f; vm.mat = 6.0f;
             PrismBox12 sight = vm;
             sight.cx += ux * 0.044f - fx * 0.08f;
             sight.cy += uy * 0.044f - fy * 0.08f;

@@ -12,6 +12,8 @@ test fn test_prism_tempo_3d_core_shatter_slowmo_and_bot_campaign() {
     // 2. Verify SUPERHOT time-freeze slows down when idle and snaps to 1.0x when moving/firing
     var w = prism_new_world(202602, 1)
     assert w.arena == 1 && prism_alive_enemies(w.enemies) == 3
+    // Guard against LLVM -O3 TBAA regressions on flat-POD `List[GlassPane]` indexing (must emit glass box #23!)
+    assert len(prism_emit_scene_boxes(w)) == 23 * 12
     let idle = FrameInput { dt = 0.016, move_x = 0.0, move_z = 0.0, dyaw = 0.0, dpitch = 0.0, buttons = 0 }
     w = prism_step(w, idle)
     assert w.time_scale < 0.08
