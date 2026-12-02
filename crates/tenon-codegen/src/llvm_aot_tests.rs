@@ -7936,3 +7936,107 @@ pub fn main() Int {
         String::from_utf8_lossy(&arun.stderr)
     );
 }
+
+#[test]
+fn step7_incremental_package_build_cache() {
+    let pid = std::process::id();
+    let ws = std::env::temp_dir().join(format!("tenon_step7_inc_ws_{}", pid));
+    let _ = fs::remove_dir_all(&ws);
+    let math_dir = ws.join("pkg_math");
+    let app_dir = ws.join("app_main");
+    let cache_dir = ws.join("cache");
+    fs::create_dir_all(&math_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+
+    fs::write(
+        math_dir.join("tenon.toml"),
+        "[package]\nname = \"pkg_math\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        math_dir.join("math.tn"),
+        "pub pure fn triple_plus(x Int) Int {\n    x * 3 + 12\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("tenon.toml"),
+        "[package]\nname = \"app_main\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_math]\npath = \"../pkg_math\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("main.tn"),
+        "import pkg_math\n\npub fn main() Int {\n    pkg_math.triple_plus(10)\n}\n",
+    )
+    .unwrap();
+
+    let bin = ws.join("app_bin");
+    let cache_disabled = std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
+        || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1");
+
+    // Helper to load, verify, build, and run
+    let build_and_run = |expected_val: i64| -> BuildArtifact {
+        let prog = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production)
+            .expect("load multi-pkg workspace");
+        let rep = tenon_verify::check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+        let mut opts = BuildOptions {
+            opt_level: "O2".into(),
+            build_cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        opts.apply_verified_mir(&rep.mir);
+        let art = compile_with_options(&prog, &bin, &opts).expect("AOT incremental compile");
+        let run = Command::new(&bin).output().expect("run incremental binary");
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success()
+                && stdout.contains(&format!("main() => {}", expected_val)),
+            "unexpected run output (expected {}): status={:?} stdout={} stderr={}",
+            expected_val,
+            run.status,
+            stdout,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        art
+    };
+
+    // 1. Cold build: compiles pkg_math unit + app_main unit + runtime (>= 3 compiled, 0 cached)
+    let a1 = build_and_run(42);
+    if !cache_disabled {
+        assert_eq!(a1.cached_objects, 0, "cold build should have 0 cache hits: {:?}", a1);
+        assert!(a1.compiled_objects >= 3, "expected >= 3 units compiled (2 pkgs + rt): {:?}", a1);
+    }
+
+    // 2. Unchanged rebuild: 100% cache hit (0 compiled!)
+    let a2 = build_and_run(42);
+    if !cache_disabled {
+        assert_eq!(a2.compiled_objects, 0, "unchanged rebuild should compile 0 objects: {:?}", a2);
+        assert!(a2.cached_objects >= 3, "unchanged rebuild should hit >= 3 objects: {:?}", a2);
+    }
+
+    // 3. Edit ONLY app_main/main.tn (do NOT touch pkg_math): pkg_math + rt HIT cache, ONLY app_main recompiles!
+    fs::write(
+        app_dir.join("main.tn"),
+        "import pkg_math\n\npub fn main() Int {\n    pkg_math.triple_plus(29)\n}\n",
+    )
+    .unwrap();
+    let a3 = build_and_run(99);
+    if !cache_disabled {
+        assert_eq!(a3.compiled_objects, 1, "editing only app_main should recompile exactly 1 unit: {:?}", a3);
+        assert!(a3.cached_objects >= 2, "pkg_math + rt should remain cached: {:?}", a3);
+    }
+
+    // 4. Edit pkg_math/math.tn: pkg_math invalidates cleanly and produces updated result!
+    fs::write(
+        math_dir.join("math.tn"),
+        "pub pure fn triple_plus(x Int) Int {\n    x * 4 + 1\n}\n",
+    )
+    .unwrap();
+    let a4 = build_and_run(117);
+    if !cache_disabled {
+        assert!(a4.compiled_objects >= 1, "editing pkg_math must invalidate and recompile: {:?}", a4);
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}

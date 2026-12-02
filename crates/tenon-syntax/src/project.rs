@@ -21,6 +21,7 @@ pub struct DepSpec {
     pub git: Option<String>,
     pub rev: Option<String>,
     pub version: Option<String>,
+    pub registry: Option<String>,
     pub configuration: BTreeMap<String, String>,
 }
 
@@ -93,6 +94,7 @@ impl TenonManifest {
                         "git" => entry.git = Some(val),
                         "rev" | "tag" | "branch" => entry.rev = Some(val),
                         "version" => entry.version = Some(val),
+                        "registry" => entry.registry = Some(val),
                         _ => {}
                     }
                 }
@@ -1034,12 +1036,13 @@ fn resolve_dotted_import(
                 return Ok(res);
             }
         }
-        // 3. Declared dependency in `tenon.toml`: `<dep_name>.<rest>`
+        // 3. Declared dependency in `tenon.toml`: `<dep_name>.<rest>` (supports path, git, and registry deps!)
         if let Some(dep) = m.dependencies.get(root_seg) {
-            let dep_base = m.root_dir.join(&dep.path);
-            let dep_canon = fs::canonicalize(&dep_base).unwrap_or(dep_base);
-            if let Some(res) = resolve_under_base(&dep_canon, tail, allow_item_leaf) {
-                return Ok(res);
+            if let Some(dep_base) = resolve_dep_dir(&m.root_dir, root_seg, dep) {
+                let dep_canon = fs::canonicalize(&dep_base).unwrap_or(dep_base);
+                if let Some(res) = resolve_under_base(&dep_canon, tail, allow_item_leaf) {
+                    return Ok(res);
+                }
             }
         }
     }
@@ -1462,7 +1465,7 @@ pub struct LockedPackage {
     pub deps: Vec<String>,
 }
 
-fn hash_package_dir(dir: &Path) -> Result<String, String> {
+pub fn hash_package_dir(dir: &Path) -> Result<String, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     collect_pkg_files(dir, dir, &mut files)?;
     files.sort();
@@ -1562,12 +1565,18 @@ fn resolve_locked_graph(
                 });
             }
         } else if let Some(git_url) = &spec.git {
-            let mut h = Sha256::new();
-            h.update(git_url.as_bytes());
-            if let Some(r) = &spec.rev {
-                h.update(b"@");
-                h.update(r.as_bytes());
-            }
+            let synced_dir = resolve_dep_dir(dir, dep_name, spec);
+            let sha = if let Some(d) = synced_dir.as_ref().filter(|p| p.is_dir()) {
+                hash_package_dir(d)?
+            } else {
+                let mut h = Sha256::new();
+                h.update(git_url.as_bytes());
+                if let Some(r) = &spec.rev {
+                    h.update(b"@");
+                    h.update(r.as_bytes());
+                }
+                format!("{:x}", h.finalize())
+            };
             visited.entry(dep_name.clone()).or_insert(LockedPackage {
                 name: dep_name.clone(),
                 version: spec.version.clone().unwrap_or_else(|| "0.0.0".into()),
@@ -1576,7 +1585,25 @@ fn resolve_locked_graph(
                     git_url,
                     spec.rev.as_ref().map(|r| format!("#{}", r)).unwrap_or_default()
                 ),
-                sha256: format!("{:x}", h.finalize()),
+                sha256: sha,
+                deps: vec![],
+            });
+        } else if let Some(ver) = &spec.version {
+            let synced_dir = resolve_dep_dir(dir, dep_name, spec);
+            let sha = if let Some(d) = synced_dir.as_ref().filter(|p| p.is_dir()) {
+                hash_package_dir(d)?
+            } else {
+                "unsynced".into()
+            };
+            let reg_label = spec
+                .registry
+                .as_deref()
+                .unwrap_or("default");
+            visited.entry(dep_name.clone()).or_insert(LockedPackage {
+                name: dep_name.clone(),
+                version: ver.clone(),
+                source: format!("registry:{}#{}", reg_label, ver),
+                sha256: sha,
                 deps: vec![],
             });
         }
@@ -1723,35 +1750,361 @@ pub fn semver_matches(constraint: &str, version: &str) -> bool {
     true
 }
 
-/// Fetches remote `git` dependencies declared in `tenon.toml` into `~/.tenon/cache/git/`
-/// (with offline cache reuse when the target checkout already exists).
-pub fn sync_git_dependencies(pkg_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    let canon = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
-    let manifest = TenonManifest::load_from_dir(&canon)?
-        .ok_or_else(|| format!("no `tenon.toml` found in `{}`", canon.display()))?;
+/// Returns the Tenon package cache root (`TENON_CACHE_DIR` or `$HOME/.tenon/cache`).
+pub fn tenon_cache_root() -> PathBuf {
+    if let Ok(d) = std::env::var("TENON_CACHE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
     let home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    let cache_root = home.join(".tenon").join("cache").join("git");
+    home.join(".tenon").join("cache")
+}
+
+fn sanitize_slug(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Resolves the local filesystem directory of a declared dependency (path, git, or registry).
+pub fn resolve_dep_dir(root_dir: &Path, dep_name: &str, spec: &DepSpec) -> Option<PathBuf> {
+    if !spec.path.is_empty() {
+        return Some(root_dir.join(&spec.path));
+    }
+    let local_vendor = root_dir.join(".tenon").join("deps").join(dep_name);
+    if local_vendor.is_dir() {
+        return Some(local_vendor);
+    }
+    if spec.git.is_some() {
+        let rev_slug = sanitize_slug(spec.rev.as_deref().unwrap_or("HEAD"));
+        return Some(
+            tenon_cache_root()
+                .join("git")
+                .join(format!("{}-{}", dep_name, rev_slug)),
+        );
+    }
+    if let Some(ver) = &spec.version {
+        let ver_slug = sanitize_slug(ver);
+        let exact = tenon_cache_root()
+            .join("registry")
+            .join(format!("{}-{}", dep_name, ver_slug));
+        if exact.is_dir() {
+            return Some(exact);
+        }
+        // Fallback: check any synced semver-matching version in cache
+        let reg_cache = tenon_cache_root().join("registry");
+        if let Ok(rd) = fs::read_dir(&reg_cache) {
+            let prefix = format!("{}-", dep_name);
+            let mut matches: Vec<(String, PathBuf)> = Vec::new();
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                        if let Some(v) = fname.strip_prefix(&prefix) {
+                            if semver_matches(ver, v) {
+                                matches.push((v.to_string(), p));
+                            }
+                        }
+                    }
+                }
+            }
+            matches.sort_by(|a, b| a.0.cmp(&b.0));
+            if let Some((_, best)) = matches.pop() {
+                return Some(best);
+            }
+        }
+        return Some(exact);
+    }
+    None
+}
+
+/// Minimal HTTP/1.1 client (pure `std::net::TcpStream` for `http://`, `curl` fallback for `https://`).
+pub fn http_request(
+    method: &str,
+    url: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
+    if url.starts_with("https://") {
+        let mut cmd = std::process::Command::new("curl");
+        cmd.args(["-sS", "-X", method, "-w", "\n%{http_code}"]);
+        if let Some(ct) = content_type {
+            cmd.args(["-H", &format!("Content-Type: {}", ct)]);
+        }
+        let mut tmp_body: Option<PathBuf> = None;
+        if let Some(b) = body {
+            let p = std::env::temp_dir().join(format!(
+                "tenon_http_body_{}.bin",
+                std::process::id()
+            ));
+            fs::write(&p, b).map_err(|e| e.to_string())?;
+            cmd.args(["--data-binary", &format!("@{}", p.display())]);
+            tmp_body = Some(p);
+        }
+        cmd.arg(url);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to invoke curl for `{}`: {}", url, e))?;
+        if let Some(p) = tmp_body {
+            let _ = fs::remove_file(p);
+        }
+        if !out.status.success() {
+            return Err(format!(
+                "HTTPS {} `{}` failed: {}",
+                method,
+                url,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let raw = out.stdout;
+        if let Some(nl) = raw.iter().rposition(|&c| c == b'\n') {
+            let code_s = String::from_utf8_lossy(&raw[nl + 1..]).trim().to_string();
+            let status: u16 = code_s.parse().unwrap_or(200);
+            return Ok((status, raw[..nl].to_vec()));
+        }
+        return Ok((200, raw));
+    }
+
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported URL scheme `{}` (expected http:// or https://)", url))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let connect_addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:80", host_port)
+    };
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(&connect_addr)
+        .map_err(|e| format!("failed to connect to `{}`: {}", connect_addr, e))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        method, path, host_port
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {}\r\n", ct));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP write failed: {}", e))?;
+    if let Some(b) = body {
+        stream
+            .write_all(b)
+            .map_err(|e| format!("HTTP body write failed: {}", e))?;
+    }
+    let _ = stream.flush();
+
+    let mut resp = Vec::new();
+    stream
+        .read_to_end(&mut resp)
+        .map_err(|e| format!("HTTP read failed: {}", e))?;
+    let hdr_end = resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("malformed HTTP response from `{}`", url))?;
+    let header_str = String::from_utf8_lossy(&resp[..hdr_end]);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(500);
+    let is_chunked = header_str
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    let raw_body = &resp[hdr_end + 4..];
+    let decoded = if is_chunked {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw_body.len() {
+            let Some(rn) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+                break;
+            };
+            let len_str = String::from_utf8_lossy(&raw_body[pos..pos + rn]);
+            let chunk_len = usize::from_str_radix(len_str.split(';').next().unwrap_or("").trim(), 16)
+                .unwrap_or(0);
+            pos += rn + 2;
+            if chunk_len == 0 || pos + chunk_len > raw_body.len() {
+                break;
+            }
+            out.extend_from_slice(&raw_body[pos..pos + chunk_len]);
+            pos += chunk_len + 2;
+        }
+        out
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status, decoded))
+}
+
+/// Packs a Tenon package directory into a canonical JSON bundle `{name, version, digest, files}`
+/// and returns `(sha256_digest, bundle_json)`.
+pub fn pack_package_json(dir: &Path, name: &str, version: &str) -> Result<(String, String), String> {
+    let digest = hash_package_dir(dir)?;
+    let mut files_list: Vec<PathBuf> = Vec::new();
+    collect_pkg_files(dir, dir, &mut files_list)?;
+    files_list.sort();
+    let mut file_map = serde_json::Map::new();
+    for f in files_list {
+        let rel = f
+            .strip_prefix(dir)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = fs::read_to_string(&f)
+            .map_err(|e| format!("failed to read `{}`: {}", f.display(), e))?;
+        file_map.insert(rel, serde_json::Value::String(content));
+    }
+    let bundle = serde_json::json!({
+        "name": name,
+        "version": version,
+        "digest": digest,
+        "files": file_map,
+    });
+    let json = serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+    Ok((digest, json))
+}
+
+/// Unpacks a Tenon package JSON bundle safely into `dest` and verifies SHA-256 integrity (Fail-Closed).
+pub fn unpack_package_json(
+    json_bytes: &[u8],
+    dest: &Path,
+    expected_digest: Option<&str>,
+) -> Result<String, String> {
+    let val: serde_json::Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("invalid package bundle JSON: {}", e))?;
+    let files = val
+        .get("files")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "package bundle missing `files` map".to_string())?;
+    let bundle_digest = val.get("digest").and_then(|v| v.as_str());
+
+    let staging = dest.with_extension("staging");
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)
+        .map_err(|e| format!("failed to create staging dir `{}`: {}", staging.display(), e))?;
+    for (rel, content_v) in files {
+        if rel.is_empty()
+            || rel.starts_with('/')
+            || rel.starts_with('\\')
+            || rel.contains("..")
+            || rel.contains(':')
+        {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("FAIL-CLOSED: unsafe package path `{}` rejected", rel));
+        }
+        let Some(content) = content_v.as_str() else {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("invalid non-string file payload for `{}`", rel));
+        };
+        let target = staging.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&target, content).map_err(|e| e.to_string())?;
+    }
+    let actual_digest = hash_package_dir(&staging)?;
+    if let Some(exp) = expected_digest {
+        if !exp.is_empty() && actual_digest != exp {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "FAIL-CLOSED: package SHA-256 mismatch (expected {}, got {})",
+                exp, actual_digest
+            ));
+        }
+    }
+    if let Some(bd) = bundle_digest {
+        if !bd.is_empty() && actual_digest != bd {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "FAIL-CLOSED: package bundle self-digest mismatch (expected {}, got {})",
+                bd, actual_digest
+            ));
+        }
+    }
+    let _ = fs::remove_dir_all(dest);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&staging, dest)
+        .map_err(|e| format!("failed to finalize unpacked package `{}`: {}", dest.display(), e))?;
+    Ok(actual_digest)
+}
+
+fn copy_tree_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    let rd = fs::read_dir(src).map_err(|e| e.to_string())?;
+    for entry in rd.flatten() {
+        let sp = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with('.') || name_s == "target" {
+            continue;
+        }
+        let dp = dst.join(&name);
+        if sp.is_dir() {
+            copy_tree_recursive(&sp, &dp)?;
+        } else if sp.is_file() {
+            fs::copy(&sp, &dp).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Fetches remote `git` AND HTTP/local registry dependencies declared in `tenon.toml`
+/// into `$TENON_CACHE_DIR` / `~/.tenon/cache/{git,registry}/` with SHA-256 verification.
+pub fn sync_all_dependencies(
+    pkg_dir: &Path,
+    default_registry: Option<&str>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let canon = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+    let manifest = TenonManifest::load_from_dir(&canon)?
+        .ok_or_else(|| format!("no `tenon.toml` found in `{}`", canon.display()))?;
+    let cache_root = tenon_cache_root();
+    let git_cache_root = cache_root.join("git");
+    let reg_cache_root = cache_root.join("registry");
     let mut synced = Vec::new();
+
     for (dep_name, spec) in &manifest.dependencies {
+        if !spec.path.is_empty() {
+            continue;
+        }
         if let Some(git_url) = &spec.git {
-            fs::create_dir_all(&cache_root)
-                .map_err(|e| format!("failed to create cache dir `{}`: {}", cache_root.display(), e))?;
-            let rev_slug = spec
-                .rev
-                .as_deref()
-                .unwrap_or("HEAD")
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-                .collect::<String>();
-            let dest = cache_root.join(format!("{}-{}", dep_name, rev_slug));
+            fs::create_dir_all(&git_cache_root)
+                .map_err(|e| format!("failed to create cache dir `{}`: {}", git_cache_root.display(), e))?;
+            let rev_slug = sanitize_slug(spec.rev.as_deref().unwrap_or("HEAD"));
+            let dest = git_cache_root.join(format!("{}-{}", dep_name, rev_slug));
             if !dest.exists() {
-                let st = std::process::Command::new("git")
-                    .args(["clone", "--depth", "1", git_url, &dest.to_string_lossy()])
+                let mut clone_cmd = std::process::Command::new("git");
+                clone_cmd.arg("clone");
+                if spec.rev.is_none() {
+                    clone_cmd.args(["--depth", "1"]);
+                }
+                clone_cmd.args([git_url.as_str(), &dest.to_string_lossy()]);
+                let st = clone_cmd
                     .output()
                     .map_err(|e| format!("failed to invoke git clone for `{}`: {}", dep_name, e))?;
                 if !st.status.success() {
+                    let _ = fs::remove_dir_all(&dest);
                     return Err(format!(
                         "git clone `{}` failed: {}",
                         git_url,
@@ -1759,14 +2112,151 @@ pub fn sync_git_dependencies(pkg_dir: &Path) -> Result<Vec<(String, PathBuf)>, S
                     ));
                 }
                 if let Some(rev) = &spec.rev {
-                    let _ = std::process::Command::new("git")
+                    let co = std::process::Command::new("git")
                         .current_dir(&dest)
                         .args(["checkout", rev])
-                        .output();
+                        .output()
+                        .map_err(|e| format!("failed to invoke git checkout `{}`: {}", rev, e))?;
+                    if !co.status.success() {
+                        let _ = fs::remove_dir_all(&dest);
+                        return Err(format!(
+                            "git checkout `{}` for `{}` failed: {}",
+                            rev,
+                            dep_name,
+                            String::from_utf8_lossy(&co.stderr).trim()
+                        ));
+                    }
                 }
             }
             synced.push((dep_name.clone(), dest));
+        } else if let Some(ver_req) = &spec.version {
+            fs::create_dir_all(&reg_cache_root)
+                .map_err(|e| format!("failed to create cache dir `{}`: {}", reg_cache_root.display(), e))?;
+            let env_reg = std::env::var("TENON_REGISTRY").ok();
+            let home_default = std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join(".tenon").join("registry").to_string_lossy().to_string())
+                .unwrap_or_else(|_| std::env::temp_dir().join("tenon_registry").to_string_lossy().to_string());
+            let reg = spec
+                .registry
+                .as_deref()
+                .or(default_registry)
+                .or(env_reg.as_deref())
+                .unwrap_or(&home_default);
+
+            if reg.starts_with("http://") || reg.starts_with("https://") {
+                let base = reg.trim_end_matches('/');
+                let idx_url = format!("{}/index.json", base);
+                let (code, idx_body) = http_request("GET", &idx_url, None, None)?;
+                if code != 200 {
+                    return Err(format!("registry `{}` returned HTTP {} for index.json", base, code));
+                }
+                let entries: Vec<serde_json::Value> = serde_json::from_slice(&idx_body)
+                    .map_err(|e| format!("invalid registry index.json: {}", e))?;
+                let matched = entries
+                    .into_iter()
+                    .filter(|e| {
+                        e.get("name").and_then(|v| v.as_str()) == Some(dep_name.as_str())
+                            && e.get("version")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|v| semver_matches(ver_req, v))
+                    })
+                    .max_by(|a, b| {
+                        let va = a.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                        let vb = b.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                        va.cmp(vb)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "package `{}@{}` not found in HTTP registry `{}`",
+                            dep_name, ver_req, base
+                        )
+                    })?;
+                let resolved_ver = matched
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(ver_req)
+                    .to_string();
+                let expected_digest = matched.get("digest").and_then(|v| v.as_str());
+                let dest = reg_cache_root.join(format!("{}-{}", dep_name, sanitize_slug(&resolved_ver)));
+                let need_fetch = if dest.is_dir() {
+                    match (expected_digest, hash_package_dir(&dest).ok()) {
+                        (Some(exp), Some(cur)) if !exp.is_empty() => cur != exp,
+                        _ => false,
+                    }
+                } else {
+                    true
+                };
+                if need_fetch {
+                    let pkg_url = format!("{}/packages/{}/{}", base, dep_name, resolved_ver);
+                    let (pcode, pbody) = http_request("GET", &pkg_url, None, None)?;
+                    if pcode != 200 {
+                        return Err(format!(
+                            "registry `{}` returned HTTP {} for `{}@{}`",
+                            base, pcode, dep_name, resolved_ver
+                        ));
+                    }
+                    unpack_package_json(&pbody, &dest, expected_digest)?;
+                }
+                synced.push((dep_name.clone(), dest));
+            } else {
+                let reg_dir = PathBuf::from(reg);
+                let idx_path = reg_dir.join("index.json");
+                let idx_src = fs::read_to_string(&idx_path).map_err(|e| {
+                    format!("failed to read registry index `{}`: {}", idx_path.display(), e)
+                })?;
+                let entries: Vec<serde_json::Value> = serde_json::from_str(&idx_src)
+                    .map_err(|e| format!("invalid registry index `{}`: {}", idx_path.display(), e))?;
+                let matched = entries
+                    .into_iter()
+                    .filter(|e| {
+                        e.get("name").and_then(|v| v.as_str()) == Some(dep_name.as_str())
+                            && e.get("version")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|v| semver_matches(ver_req, v))
+                    })
+                    .max_by(|a, b| {
+                        let va = a.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                        let vb = b.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                        va.cmp(vb)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "package `{}@{}` not found in local registry `{}`",
+                            dep_name, ver_req, reg_dir.display()
+                        )
+                    })?;
+                let resolved_ver = matched
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(ver_req)
+                    .to_string();
+                let expected_digest = matched.get("digest").and_then(|v| v.as_str());
+                let src_pkg = reg_dir.join("packages").join(dep_name).join(&resolved_ver);
+                let dest = reg_cache_root.join(format!("{}-{}", dep_name, sanitize_slug(&resolved_ver)));
+                if !dest.is_dir() {
+                    copy_tree_recursive(&src_pkg, &dest)?;
+                }
+                if let Some(exp) = expected_digest {
+                    if exp.len() == 64 {
+                        let actual = hash_package_dir(&dest)?;
+                        if actual != exp {
+                            let _ = fs::remove_dir_all(&dest);
+                            return Err(format!(
+                                "FAIL-CLOSED: local registry SHA-256 mismatch for `{}@{}` (expected {}, got {})",
+                                dep_name, resolved_ver, exp, actual
+                            ));
+                        }
+                    }
+                }
+                synced.push((dep_name.clone(), dest));
+            }
         }
     }
     Ok(synced)
+}
+
+/// Fetches remote `git` dependencies declared in `tenon.toml` into `~/.tenon/cache/git/`
+/// (compatible wrapper around `sync_all_dependencies`).
+pub fn sync_git_dependencies(pkg_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    sync_all_dependencies(pkg_dir, None)
 }

@@ -2536,6 +2536,14 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
         };
     }
 
+    if opts.build_cache_dir.is_none() {
+        let project_root = Path::new(&file)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        opts.build_cache_dir = Some(project_root.join(".tenon-cache").join("build"));
+    }
+
     match tenon_codegen::llvm_aot::compile_with_options(&prog, Path::new(&out_bin), &opts) {
         Ok(art) => {
             let kind_str = match opts.output_kind {
@@ -2550,7 +2558,7 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
                 .map(|rt| format!(", target={}{}", rt.llvm_target, if rt.freestanding { " [freestanding]" } else { "" }))
                 .unwrap_or_default();
             println!(
-                "LLVM AOT Built `{}` -> `{}` ({} bytes {}, {} bytes LLVM IR, opt={}, debug={}{}, {} proofs verified, {} bounds checks eliminated, {} overflow-free ops)",
+                "LLVM AOT Built `{}` -> `{}` ({} bytes {}, {} bytes LLVM IR, opt={}, debug={}{}, cache={}/{} obj, {} proofs verified, {} bounds checks eliminated, {} overflow-free ops)",
                 file,
                 art.output_path,
                 art.binary_bytes,
@@ -2559,6 +2567,8 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
                 art.opt_level,
                 opts.debug_info,
                 target_info,
+                art.cached_objects,
+                art.cached_objects + art.compiled_objects,
                 report.proofs.len(),
                 report.mir.proved_safe_indices.len(),
                 report.mir.proved_no_overflow.len()
@@ -3239,7 +3249,7 @@ fn copy_pkg_tree(src: &Path, dst: &Path) -> io::Result<()> {
 
 fn cmd_pkg(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("usage: tenon pkg <init|lock|verify|tree|add|sync|publish|search|check> [dir]");
+        eprintln!("usage: tenon pkg <init|lock|verify|tree|add|sync|publish|search|serve|check> [dir]");
         return ExitCode::from(2);
     }
     match args[0].as_str() {
@@ -3269,11 +3279,12 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
         }
         "publish" => {
             let dir = PathBuf::from(args.get(1).filter(|a| !a.starts_with('-')).map(|s| s.as_str()).unwrap_or("."));
-            let reg = args
+            let reg_spec = args
                 .windows(2)
                 .find(|w| w[0] == "--registry")
-                .map(|w| PathBuf::from(&w[1]))
-                .unwrap_or_else(default_registry_dir);
+                .map(|w| w[1].clone())
+                .or_else(|| env::var("TENON_REGISTRY").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| default_registry_dir().to_string_lossy().to_string());
             let toml_path = dir.join("tenon.toml");
             let Ok(toml_src) = fs::read_to_string(&toml_path) else {
                 eprintln!("error: missing `{}`", toml_path.display());
@@ -3293,37 +3304,81 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 eprintln!("error: `tenon.toml` missing package `name`");
                 return ExitCode::from(1);
             }
-            let digest = fnv_hex_dir(&dir);
-            let pkg_dst = reg.join("packages").join(&pkg_name).join(&pkg_ver);
-            if let Err(e) = copy_pkg_tree(&dir, &pkg_dst) {
-                eprintln!("error: failed to publish package files: {}", e);
-                return ExitCode::from(1);
+            if reg_spec.starts_with("http://") || reg_spec.starts_with("https://") {
+                let (digest, bundle_json) = match tenon_syntax::pack_package_json(&dir, &pkg_name, &pkg_ver) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("error: failed to pack package: {}", e);
+                        return ExitCode::from(1);
+                    }
+                };
+                let base = reg_spec.trim_end_matches('/');
+                let put_url = format!("{}/packages/{}/{}", base, pkg_name, pkg_ver);
+                match tenon_syntax::http_request(
+                    "PUT",
+                    &put_url,
+                    Some(bundle_json.as_bytes()),
+                    Some("application/json"),
+                ) {
+                    Ok((code, body)) if (200..300).contains(&code) => {
+                        println!(
+                            "Published `{}@{}` (sha256={}) -> `{}`",
+                            pkg_name,
+                            pkg_ver,
+                            &digest[..16.min(digest.len())],
+                            put_url
+                        );
+                        let _ = body;
+                        ExitCode::SUCCESS
+                    }
+                    Ok((code, body)) => {
+                        eprintln!(
+                            "error: HTTP registry rejected publish ({}): {}",
+                            code,
+                            String::from_utf8_lossy(&body)
+                        );
+                        ExitCode::from(1)
+                    }
+                    Err(e) => {
+                        eprintln!("error: HTTP publish failed: {}", e);
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                let reg = PathBuf::from(&reg_spec);
+                let digest = tenon_syntax::hash_package_dir(&dir)
+                    .unwrap_or_else(|_| fnv_hex_dir(&dir));
+                let pkg_dst = reg.join("packages").join(&pkg_name).join(&pkg_ver);
+                if let Err(e) = copy_pkg_tree(&dir, &pkg_dst) {
+                    eprintln!("error: failed to publish package files: {}", e);
+                    return ExitCode::from(1);
+                }
+                let idx_path = reg.join("index.json");
+                let mut entries: Vec<serde_json::Value> = fs::read_to_string(&idx_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                entries.retain(|e| {
+                    !(e.get("name").and_then(|v| v.as_str()) == Some(pkg_name.as_str())
+                        && e.get("version").and_then(|v| v.as_str()) == Some(pkg_ver.as_str()))
+                });
+                entries.push(serde_json::json!({
+                    "name": pkg_name,
+                    "version": pkg_ver,
+                    "digest": digest,
+                    "path": pkg_dst.display().to_string(),
+                }));
+                let _ = fs::create_dir_all(&reg);
+                let _ = fs::write(&idx_path, serde_json::to_string_pretty(&entries).unwrap());
+                println!(
+                    "Published `{}@{}` (digest={}) -> `{}`",
+                    pkg_name,
+                    pkg_ver,
+                    &digest[..16.min(digest.len())],
+                    pkg_dst.display()
+                );
+                ExitCode::SUCCESS
             }
-            let idx_path = reg.join("index.json");
-            let mut entries: Vec<serde_json::Value> = fs::read_to_string(&idx_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            entries.retain(|e| {
-                !(e.get("name").and_then(|v| v.as_str()) == Some(pkg_name.as_str())
-                    && e.get("version").and_then(|v| v.as_str()) == Some(pkg_ver.as_str()))
-            });
-            entries.push(serde_json::json!({
-                "name": pkg_name,
-                "version": pkg_ver,
-                "digest": digest,
-                "path": pkg_dst.display().to_string(),
-            }));
-            let _ = fs::create_dir_all(&reg);
-            let _ = fs::write(&idx_path, serde_json::to_string_pretty(&entries).unwrap());
-            println!(
-                "Published `{}@{}` (digest={}) -> `{}`",
-                pkg_name,
-                pkg_ver,
-                &digest[..16],
-                pkg_dst.display()
-            );
-            ExitCode::SUCCESS
         }
         "search" => {
             let query = args
@@ -3331,29 +3386,78 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 .filter(|a| !a.starts_with('-'))
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            let reg = args
+            let reg_spec = args
                 .windows(2)
                 .find(|w| w[0] == "--registry")
-                .map(|w| PathBuf::from(&w[1]))
-                .unwrap_or_else(default_registry_dir);
-            let idx_path = reg.join("index.json");
-            let entries: Vec<serde_json::Value> = fs::read_to_string(&idx_path)
-                .ok()
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
+                .map(|w| w[1].clone())
+                .or_else(|| env::var("TENON_REGISTRY").ok().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| default_registry_dir().to_string_lossy().to_string());
+            let entries: Vec<serde_json::Value> = if reg_spec.starts_with("http://") || reg_spec.starts_with("https://") {
+                let idx_url = format!("{}/index.json", reg_spec.trim_end_matches('/'));
+                match tenon_syntax::http_request("GET", &idx_url, None, None) {
+                    Ok((200, body)) => serde_json::from_slice(&body).unwrap_or_default(),
+                    Ok((code, _)) => {
+                        eprintln!("error: HTTP registry `{}` returned status {}", idx_url, code);
+                        return ExitCode::from(1);
+                    }
+                    Err(e) => {
+                        eprintln!("error: failed to query HTTP registry `{}`: {}", idx_url, e);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                let idx_path = PathBuf::from(&reg_spec).join("index.json");
+                fs::read_to_string(&idx_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default()
+            };
             let mut found = 0usize;
             for e in entries {
                 let nm = e.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let ver = e.get("version").and_then(|v| v.as_str()).unwrap_or("");
                 let dig = e.get("digest").and_then(|v| v.as_str()).unwrap_or("");
-                let pth = e.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let pth = e
+                    .get("path")
+                    .or_else(|| e.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 if query.is_empty() || nm.to_ascii_lowercase().contains(&query) {
-                    println!("  {:<24} {:<10} digest={}  path={}", nm, ver, &dig[..dig.len().min(16)], pth);
+                    println!("  {:<24} {:<10} digest={}  src={}", nm, ver, &dig[..dig.len().min(16)], pth);
                     found += 1;
                 }
             }
             if found == 0 {
-                println!("No packages matching `{}` in registry `{}`.", query, reg.display());
+                println!("No packages matching `{}` in registry `{}`.", query, reg_spec);
+            }
+            ExitCode::SUCCESS
+        }
+        "serve" => {
+            let reg = args
+                .windows(2)
+                .find(|w| w[0] == "--registry")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(default_registry_dir);
+            let addr = args
+                .windows(2)
+                .find(|w| w[0] == "--addr")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| "127.0.0.1:8787".to_string());
+            let _ = fs::create_dir_all(&reg);
+            let listener = match std::net::TcpListener::bind(&addr) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("error: failed to bind registry server on `{}`: {}", addr, e);
+                    return ExitCode::from(1);
+                }
+            };
+            println!(
+                "Tenon HTTP Package Registry serving `{}` on http://{}",
+                reg.display(),
+                listener.local_addr().map(|a| a.to_string()).unwrap_or(addr)
+            );
+            for stream in listener.incoming().flatten() {
+                handle_registry_http_conn(stream, &reg);
             }
             ExitCode::SUCCESS
         }
@@ -3403,13 +3507,15 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
         }
         "add" => {
             if args.len() < 2 {
-                eprintln!("usage: tenon pkg add <name> --path <dir> [--version <v>] [--git <url>] [--dir <pkg_dir>]");
+                eprintln!("usage: tenon pkg add <name> [--path <dir>] [--git <url> [--rev <r>]] [--version <v>] [--registry <url>] [--dir <pkg_dir>]");
                 return ExitCode::from(2);
             }
             let dep_name = &args[1];
             let mut dep_path = String::new();
             let mut dep_git: Option<String> = None;
+            let mut dep_rev: Option<String> = None;
             let mut dep_ver: Option<String> = None;
+            let mut dep_reg: Option<String> = None;
             let mut pkg_dir = PathBuf::from(".");
             let mut i = 2usize;
             while i < args.len() {
@@ -3422,8 +3528,16 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                         dep_git = Some(args[i + 1].clone());
                         i += 2;
                     }
+                    "--rev" if i + 1 < args.len() => {
+                        dep_rev = Some(args[i + 1].clone());
+                        i += 2;
+                    }
                     "--version" if i + 1 < args.len() => {
                         dep_ver = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--registry" if i + 1 < args.len() => {
+                        dep_reg = Some(args[i + 1].clone());
                         i += 2;
                     }
                     "--dir" if i + 1 < args.len() => {
@@ -3442,8 +3556,14 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             if let Some(g) = dep_git {
                 block.push_str(&format!("git = \"{}\"\n", g));
             }
+            if let Some(r) = dep_rev {
+                block.push_str(&format!("rev = \"{}\"\n", r));
+            }
             if let Some(v) = dep_ver {
                 block.push_str(&format!("version = \"{}\"\n", v));
+            }
+            if let Some(reg) = dep_reg {
+                block.push_str(&format!("registry = \"{}\"\n", reg));
             }
             existing.push_str(&block);
             if let Err(e) = fs::write(&toml_path, existing) {
@@ -3454,10 +3574,19 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "sync" => {
-            let dir = PathBuf::from(args.get(1).map(|s| s.as_str()).unwrap_or("."));
-            match tenon_syntax::sync_git_dependencies(&dir) {
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let reg = args
+                .windows(2)
+                .find(|w| w[0] == "--registry")
+                .map(|w| w[1].clone());
+            match tenon_syntax::sync_all_dependencies(&dir, reg.as_deref()) {
                 Ok(synced) => {
-                    println!("Synced {} remote git dependency(ies) in `{}`", synced.len(), dir.display());
+                    println!("Synced {} remote dependency(ies) in `{}`", synced.len(), dir.display());
                     for (name, p) in synced {
                         println!("  {} -> {}", name, p.display());
                     }
@@ -3502,10 +3631,130 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
         }
         other => {
-            eprintln!("unknown `tenon pkg` command `{}` (expected lock|verify|tree|add|sync|check|info)", other);
+            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|add|sync|publish|search|serve|check|info)", other);
             ExitCode::from(2)
         }
     }
+}
+
+fn handle_registry_http_conn(mut stream: std::net::TcpStream, reg_dir: &Path) {
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: usize = 0;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_len {
+                        break;
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let Some(he) = header_end else {
+        return;
+    };
+    let hdr_str = String::from_utf8_lossy(&buf[..he - 4]);
+    let req_line = hdr_str.lines().next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    let body = &buf[he..buf.len().min(he + content_len)];
+
+    let write_resp = |stream: &mut std::net::TcpStream, status: &str, ctype: &str, data: &[u8]| {
+        let head = format!(
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            status,
+            ctype,
+            data.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(data);
+        let _ = stream.flush();
+    };
+
+    if method == "GET" && path == "/index.json" {
+        let idx = fs::read(reg_dir.join("index.json")).unwrap_or_else(|_| b"[]".to_vec());
+        write_resp(&mut stream, "200 OK", "application/json", &idx);
+        return;
+    }
+    if let Some(rest) = path.strip_prefix("/packages/") {
+        if let Some((pkg_name, pkg_ver)) = rest.split_once('/') {
+            if pkg_name.contains("..") || pkg_ver.contains("..") || pkg_name.is_empty() || pkg_ver.is_empty() {
+                write_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid package path");
+                return;
+            }
+            let bundle_path = reg_dir
+                .join("bundles")
+                .join(pkg_name)
+                .join(format!("{}.json", pkg_ver));
+            if method == "GET" {
+                match fs::read(&bundle_path) {
+                    Ok(bytes) => write_resp(&mut stream, "200 OK", "application/json", &bytes),
+                    Err(_) => write_resp(&mut stream, "404 Not Found", "text/plain", b"not found"),
+                }
+                return;
+            }
+            if method == "PUT" || method == "POST" {
+                let parsed: Result<serde_json::Value, _> = serde_json::from_slice(body);
+                let Ok(val) = parsed else {
+                    write_resp(&mut stream, "400 Bad Request", "text/plain", b"invalid json");
+                    return;
+                };
+                let digest = val
+                    .get("digest")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(p) = bundle_path.parent() {
+                    let _ = fs::create_dir_all(p);
+                }
+                if fs::write(&bundle_path, body).is_err() {
+                    write_resp(&mut stream, "500 Internal Server Error", "text/plain", b"write failed");
+                    return;
+                }
+                let idx_path = reg_dir.join("index.json");
+                let mut entries: Vec<serde_json::Value> = fs::read_to_string(&idx_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                entries.retain(|e| {
+                    !(e.get("name").and_then(|v| v.as_str()) == Some(pkg_name)
+                        && e.get("version").and_then(|v| v.as_str()) == Some(pkg_ver))
+                });
+                entries.push(serde_json::json!({
+                    "name": pkg_name,
+                    "version": pkg_ver,
+                    "digest": digest,
+                    "url": format!("/packages/{}/{}", pkg_name, pkg_ver),
+                }));
+                let _ = fs::write(&idx_path, serde_json::to_string_pretty(&entries).unwrap());
+                write_resp(&mut stream, "200 OK", "application/json", b"{\"ok\":true}");
+                return;
+            }
+        }
+    }
+    write_resp(&mut stream, "404 Not Found", "text/plain", b"not found");
 }
 
 fn cmd_new(args: &[String]) -> ExitCode {
@@ -4219,5 +4468,182 @@ fn default_agent_manifest() -> tenon_verify::DistributedAppManifest {
             uses_anti_join_overlay: true,
         }],
         subscribers: vec![],
+    }
+}
+
+#[cfg(test)]
+mod pkg_registry_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn step7_http_and_git_remote_package_registry() {
+        let pid = std::process::id();
+        let root = std::env::temp_dir().join(format!("tenon_step7_pkg_reg_{}", pid));
+        let _ = fs::remove_dir_all(&root);
+        let reg_dir = root.join("registry");
+        let cache_dir = root.join("cache");
+        let pub_pkg = root.join("reg_math");
+        let git_pkg = root.join("git_util_repo");
+        let app_dir = root.join("consumer_app");
+        fs::create_dir_all(&reg_dir).unwrap();
+        fs::create_dir_all(&pub_pkg).unwrap();
+        fs::create_dir_all(&git_pkg).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+
+        // 1. Start live local HTTP package registry server
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind http registry");
+        let addr = listener.local_addr().unwrap();
+        let reg_url = format!("http://{}", addr);
+        let _ = listener.set_nonblocking(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let reg_bg = reg_dir.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        handle_registry_http_conn(stream, &reg_bg);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // 2. Create and publish `reg_math@1.2.0` to HTTP registry
+        fs::write(
+            pub_pkg.join("tenon.toml"),
+            "[package]\nname = \"reg_math\"\nversion = \"1.2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pub_pkg.join("math.tn"),
+            "pub pure fn add_hundred(x Int) Int { x + 100 }\n",
+        )
+        .unwrap();
+        let pub_rc = cmd_pkg(&[
+            "publish".into(),
+            pub_pkg.to_string_lossy().into_owned(),
+            "--registry".into(),
+            reg_url.clone(),
+        ]);
+        assert_eq!(pub_rc, ExitCode::SUCCESS, "HTTP publish failed");
+
+        let search_rc = cmd_pkg(&[
+            "search".into(),
+            "reg_math".into(),
+            "--registry".into(),
+            reg_url.clone(),
+        ]);
+        assert_eq!(search_rc, ExitCode::SUCCESS, "HTTP search failed");
+
+        // 3. Create real local Git repo with 2 commits; pin app to commit 1 (non-HEAD!)
+        fs::write(
+            git_pkg.join("tenon.toml"),
+            "[package]\nname = \"git_util\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            git_pkg.join("util.tn"),
+            "pub pure fn base_val() Int { 10 }\n",
+        )
+        .unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&git_pkg)
+                .env("GIT_AUTHOR_NAME", "Tenon Test")
+                .env("GIT_AUTHOR_EMAIL", "test@tenon.local")
+                .env("GIT_COMMITTER_NAME", "Tenon Test")
+                .env("GIT_COMMITTER_EMAIL", "test@tenon.local")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "v1"]);
+        let rev1 = run_git(&["rev-parse", "HEAD"]);
+        // Commit 2 changes return value to 999 so pinning rev1 proves exact checkout!
+        fs::write(
+            git_pkg.join("util.tn"),
+            "pub pure fn base_val() Int { 999 }\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "v2"]);
+
+        // 4. Create consumer_app depending on BOTH HTTP registry dep & pinned Git dep
+        fs::write(
+            app_dir.join("tenon.toml"),
+            format!(
+                "[package]\nname = \"consumer_app\"\nversion = \"0.1.0\"\n\n[dependencies.reg_math]\nversion = \"^1.0.0\"\nregistry = \"{}\"\n\n[dependencies.git_util]\ngit = \"{}\"\nrev = \"{}\"\n",
+                reg_url,
+                git_pkg.display(),
+                rev1
+            ),
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("main.tn"),
+            "import reg_math\nimport git_util\n\npub fn main() Int {\n    reg_math.add_hundred(git_util.base_val())\n}\n",
+        )
+        .unwrap();
+
+        // Sync both remote deps into isolated cache dir
+        // Safety: test-scoped cache env var
+        let prev_cache = env::var("TENON_CACHE_DIR").ok();
+        unsafe { env::set_var("TENON_CACHE_DIR", &cache_dir); }
+
+        let synced = tenon_syntax::sync_all_dependencies(&app_dir, Some(&reg_url))
+            .expect("sync HTTP + git dependencies");
+        assert_eq!(synced.len(), 2, "expected 2 synced deps: {:?}", synced);
+
+        // Lock & verify lockfile
+        let (lock_txt, lock_cnt) = tenon_syntax::generate_lockfile(&app_dir).expect("generate lockfile");
+        assert_eq!(lock_cnt, 3, "consumer_app + reg_math + git_util");
+        fs::write(app_dir.join("tenon.lock"), &lock_txt).unwrap();
+        assert_eq!(tenon_syntax::verify_lockfile(&app_dir).unwrap(), 3);
+
+        // Load, formally verify, JIT, and verify exact result `10 + 100 == 110`!
+        let prog = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production)
+            .expect("load consumer_app with remote deps");
+        let rep = tenon_verify::check_program(&prog);
+        assert!(rep.ok, "consumer_app verify failed: {:?}", rep.diagnostics);
+        let jit = tenon_codegen::JitProgram::compile(&prog).expect("JIT consumer_app");
+        assert_eq!(jit.call_0("main").unwrap(), 110);
+
+        // Tamper with synced registry dependency -> verify_lockfile MUST Fail-Closed!
+        let reg_cached_math = synced
+            .iter()
+            .find(|(n, _)| n == "reg_math")
+            .unwrap()
+            .1
+            .join("math.tn");
+        fs::write(&reg_cached_math, "pub pure fn add_hundred(x Int) Int { x + 9999 }\n").unwrap();
+        assert!(
+            tenon_syntax::verify_lockfile(&app_dir).is_err(),
+            "tampered registry package MUST fail lockfile SHA-256 verification"
+        );
+
+        // Restore env & shut down server
+        match prev_cache {
+            Some(v) => unsafe { env::set_var("TENON_CACHE_DIR", v); },
+            None => unsafe { env::remove_var("TENON_CACHE_DIR"); },
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -18,6 +18,7 @@ use crate::{
     is_f32_type_expr, is_float_type_expr, is_rc_type_expr, is_text_type_expr, named_ty,
     parse_syscall_ret_ty, resolve_alias_ty, scalar_kind_of_ty,
 };
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +70,8 @@ pub struct BuildOptions {
     pub pgo_gen: Option<PathBuf>,
     /// Optional PGO profile data path (`--pgo-use <profdata>` -> `-fprofile-instr-use`).
     pub pgo_use: Option<PathBuf>,
+    /// Optional persistent directory for content-addressed incremental `.o` build cache.
+    pub build_cache_dir: Option<PathBuf>,
 }
 
 impl Default for BuildOptions {
@@ -94,6 +97,7 @@ impl Default for BuildOptions {
             linker: None,
             pgo_gen: None,
             pgo_use: None,
+            build_cache_dir: None,
         }
     }
 }
@@ -119,6 +123,8 @@ pub struct BuildArtifact {
     pub llvm_ir_bytes: usize,
     pub binary_bytes: u64,
     pub opt_level: String,
+    pub cached_objects: usize,
+    pub compiled_objects: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +183,137 @@ fn ir_uses_net_runtime(ir: &str) -> bool {
         || ir.contains("call i64 @tenon_time_")
 }
 
+fn sha256_hex_parts(parts: &[&[u8]]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p);
+        h.update(b"\x00");
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn resolve_build_cache_dir(opts: &BuildOptions) -> Option<PathBuf> {
+    if std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
+        || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1")
+    {
+        return None;
+    }
+    if let Some(d) = &opts.build_cache_dir {
+        return Some(d.clone());
+    }
+    if let Ok(d) = std::env::var("TENON_BUILD_CACHE_DIR") {
+        if !d.trim().is_empty() {
+            return Some(PathBuf::from(d));
+        }
+    }
+    Some(std::env::temp_dir().join("tenon_build_cache"))
+}
+
+fn strip_llvm_param_names(params: &str) -> String {
+    if params.trim().is_empty() {
+        return String::new();
+    }
+    let mut out_parts = Vec::new();
+    for raw in params.split(',') {
+        let mut kept = Vec::new();
+        for tok in raw.split_whitespace() {
+            if !tok.starts_with('%') {
+                kept.push(tok);
+            }
+        }
+        out_parts.push(kept.join(" "));
+    }
+    out_parts.join(", ")
+}
+
+fn extract_sym_decls_from_ir(ir_chunk: &str) -> Vec<(String, String)> {
+    let mut decls = Vec::new();
+    for line in ir_chunk.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("define ") {
+            let after_link = rest
+                .strip_prefix("internal ")
+                .or_else(|| rest.strip_prefix("hidden "))
+                .or_else(|| rest.strip_prefix("private "))
+                .or_else(|| rest.strip_prefix("dso_local "))
+                .unwrap_or(rest);
+            if let Some(at_pos) = after_link.find('@') {
+                let ret_ty = after_link[..at_pos].trim();
+                let from_at = &after_link[at_pos..];
+                if let Some(lparen) = from_at.find('(') {
+                    let sym = from_at[..lparen].trim();
+                    let after_lp = &from_at[lparen + 1..];
+                    if let Some(rparen) = after_lp.find(')') {
+                        let params_clean = strip_llvm_param_names(&after_lp[..rparen]);
+                        decls.push((
+                            sym.to_string(),
+                            format!("declare {} {}({})\n", ret_ty, sym, params_clean),
+                        ));
+                    }
+                }
+            }
+        } else if trimmed.starts_with("@__vtable__") {
+            if let Some((sym_part, rhs)) = trimmed.split_once('=') {
+                let sym = sym_part.trim();
+                if let Some(cpos) = rhs.find("constant ") {
+                    let after_c = &rhs[cpos + "constant ".len()..];
+                    if let Some(rbrack) = after_c.find(']') {
+                        let arr_ty = &after_c[..=rbrack];
+                        decls.push((
+                            sym.to_string(),
+                            format!("{} = external constant {}\n", sym, arr_ty),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    decls
+}
+
+fn ir_mentions_sym(ir: &str, sym: &str) -> bool {
+    let bytes = ir.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = ir[start..].find(sym) {
+        let abs = start + pos;
+        let end = abs + sym.len();
+        let boundary_ok = end >= bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.');
+        if boundary_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn hash_c_source_tree(csrc: &Path, visited: &mut BTreeSet<PathBuf>, h: &mut Sha256) {
+    let canon = fs::canonicalize(csrc).unwrap_or_else(|_| csrc.to_path_buf());
+    if !visited.insert(canon.clone()) {
+        return;
+    }
+    h.update(canon.to_string_lossy().as_bytes());
+    h.update(b"\x00");
+    if let Ok(bytes) = fs::read(&canon) {
+        h.update(&bytes);
+        h.update(b"\x00");
+        if let Some(parent) = canon.parent() {
+            let text = String::from_utf8_lossy(&bytes);
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("#include \"") {
+                    if let Some((inc, _)) = rest.split_once('"') {
+                        let cand = parent.join(inc);
+                        if cand.is_file() {
+                            hash_c_source_tree(&cand, visited, h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn ir_uses_systems_core(ir: &str) -> bool {
     ir.contains("call i64 @tenon_bytes_")
         || ir.contains("call i64 @tenon_list_data_ptr")
@@ -226,18 +363,10 @@ pub fn compile_with_options(
         fs::write(hpath, header).map_err(|e| e.to_string())?;
     }
 
-    let ir = emit_llvm_ir_with_build_options(program, opts)?;
     let pid = std::process::id();
     let seq = AOT_TMP_SEQ.fetch_add(1, Ordering::SeqCst);
     let tmp_ll = std::env::temp_dir().join(format!("tenon_aot_{}_{}.ll", pid, seq));
     let tmp_rt = std::env::temp_dir().join(format!("tenon_rt_{}_{}.c", pid, seq));
-
-    fs::write(&tmp_ll, &ir).map_err(|e| e.to_string())?;
-    let uses_os = ir_uses_os_syscalls(&ir);
-    let uses_http = ir_uses_http_syscalls(&ir);
-    let uses_sync = ir_uses_sync_runtime(&ir);
-    let uses_net = ir_uses_net_runtime(&ir);
-    let uses_sys_core = ir_uses_systems_core(&ir);
 
     let is_freestanding = opts
         .resolved_target
@@ -248,6 +377,35 @@ pub fn compile_with_options(
         .as_ref()
         .map(|t| t.is_host())
         .unwrap_or_else(|| opts.target_triple.is_none());
+    let emit_obj_only_early = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e == "o" || e == "obj");
+    let split_by_package = opts.output_kind == OutputKind::Executable
+        && is_host_target
+        && !is_freestanding
+        && !emit_obj_only_early
+        && !opts.debug_info
+        && opts.emit_ll_path.is_none()
+        && opts.pgo_gen.is_none()
+        && opts.pgo_use.is_none();
+
+    let ir_units = emit_llvm_ir_units_with_build_options(program, opts, split_by_package)?;
+    let total_ir_bytes: usize = ir_units.iter().map(|(_, u)| u.len()).sum();
+    let ir = if ir_units.len() == 1 {
+        ir_units[0].1.clone()
+    } else {
+        String::new()
+    };
+    if ir_units.len() == 1 {
+        fs::write(&tmp_ll, &ir).map_err(|e| e.to_string())?;
+    }
+    let uses_os = ir_units.iter().any(|(_, u)| ir_uses_os_syscalls(u));
+    let uses_http = ir_units.iter().any(|(_, u)| ir_uses_http_syscalls(u));
+    let uses_sync = ir_units.iter().any(|(_, u)| ir_uses_sync_runtime(u));
+    let uses_net = ir_units.iter().any(|(_, u)| ir_uses_net_runtime(u));
+    let uses_sys_core = ir_units.iter().any(|(_, u)| ir_uses_systems_core(u));
+
     let target_clang_args: Vec<String> = if let Some(rt) = &opts.resolved_target {
         rt.clang_compile_args()
     } else if let Some(triple) = &opts.target_triple {
@@ -365,13 +523,6 @@ pub fn compile_with_options(
             .is_some_and(|e| e == "m" || e == "mm")
     });
 
-    // Content-addressed compiled object cache for the Tenon C runtime (`rt_c`)!
-    // Avoids recompiling ~1,500 lines of runtime C on repeated `tenon build` and `cargo test` runs.
-    let mut rt_hash: u64 = 0xcbf29ce484222325;
-    for &b in rt_c.as_bytes() {
-        rt_hash ^= b as u64;
-        rt_hash = rt_hash.wrapping_mul(0x100000001b3);
-    }
     let has_thin_lto_linker = cfg!(target_os = "macos")
         || Command::new("ld.lld")
             .arg("--version")
@@ -383,43 +534,69 @@ pub fn compile_with_options(
         && opts.target_triple.is_none()
         && !has_objc_sources
         && has_thin_lto_linker;
-    let rt_cache_key = format!(
-        "tenon_rt_cache_{:016x}_{}_{}_{}_{}.o",
-        rt_hash,
-        opt_flag.trim_start_matches('-'),
-        if opts.debug_info { "g" } else { "ng" },
-        if use_thin_lto { "lto" } else { "nolto" },
-        opts.target_triple.as_deref().unwrap_or("host").replace(['/', ':', ' '], "_")
+
+    // Content-addressed SHA-256 incremental object cache (respects TENON_NO_CACHE=1 / TENON_NO_DISK_CACHE=1)
+    let cache_dir = resolve_build_cache_dir(opts);
+    if let Some(cd) = &cache_dir {
+        let _ = fs::create_dir_all(cd);
+    }
+    let flags_sig = format!(
+        "opt={}|dbg={}|lto={}|triple={}|args={}|sysroot={}",
+        opt_flag,
+        opts.debug_info,
+        use_thin_lto,
+        opts.target_triple.as_deref().unwrap_or("host"),
+        target_clang_args.join(" "),
+        opts.sysroot
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default()
     );
-    let rt_cache_obj = std::env::temp_dir().join(&rt_cache_key);
+
+    let mut cached_objects = 0usize;
+    let mut compiled_objects = 0usize;
+    let mut temp_objs_to_clean: Vec<PathBuf> = Vec::new();
+
     let rt_input_path = if opts.output_kind == OutputKind::Executable && is_host_target {
-        if !rt_cache_obj.exists() {
-            let rt_tmp_obj = std::env::temp_dir().join(format!("tenon_rt_build_{}_{}.o", pid, seq));
-            let mut crt = Command::new("clang");
-            crt.arg(opt_flag).arg("-c");
-            if use_thin_lto {
-                crt.arg("-flto=thin");
+        if let Some(cd) = &cache_dir {
+            let rt_key = sha256_hex_parts(&[b"rt-v1", rt_c.as_bytes(), flags_sig.as_bytes()]);
+            let rt_cache_obj = cd.join(format!("rt_{}.o", &rt_key[..24]));
+            if rt_cache_obj.is_file() {
+                cached_objects += 1;
+                rt_cache_obj
+            } else {
+                let rt_tmp_obj = cd.join(format!("rt_tmp_{}_{}.o", pid, seq));
+                let mut crt = Command::new("clang");
+                crt.arg(opt_flag).arg("-c");
+                if use_thin_lto {
+                    crt.arg("-flto=thin");
+                }
+                for ta in &target_clang_args {
+                    crt.arg(ta);
+                }
+                if let Some(sr) = &opts.sysroot {
+                    crt.arg("--sysroot").arg(sr);
+                }
+                if opts.debug_info {
+                    crt.arg("-g");
+                }
+                crt.args([tmp_rt.to_str().unwrap(), "-o", rt_tmp_obj.to_str().unwrap()]);
+                if crt.output().is_ok_and(|o| o.status.success()) {
+                    compiled_objects += 1;
+                    let _ = fs::rename(&rt_tmp_obj, &rt_cache_obj);
+                }
+                if rt_cache_obj.is_file() {
+                    rt_cache_obj
+                } else {
+                    tmp_rt.clone()
+                }
             }
-            for ta in &target_clang_args {
-                crt.arg(ta);
-            }
-            if let Some(sr) = &opts.sysroot {
-                crt.arg("--sysroot").arg(sr);
-            }
-            if opts.debug_info {
-                crt.arg("-g");
-            }
-            crt.args([tmp_rt.to_str().unwrap(), "-o", rt_tmp_obj.to_str().unwrap()]);
-            if crt.output().is_ok_and(|o| o.status.success()) {
-                let _ = fs::rename(&rt_tmp_obj, &rt_cache_obj);
-            }
-        }
-        if rt_cache_obj.exists() {
-            rt_cache_obj.clone()
         } else {
+            compiled_objects += 1;
             tmp_rt.clone()
         }
     } else {
+        compiled_objects += 1;
         tmp_rt.clone()
     };
 
@@ -664,6 +841,145 @@ pub fn compile_with_options(
                     Ok(())
                 }
             } else {
+            // Package-level & single-unit content-addressed `.o` incremental compilation
+            let mut compiled_ir_inputs: Vec<PathBuf> = Vec::new();
+            let mut compiled_c_inputs: Vec<PathBuf> = Vec::new();
+            let use_obj_cache = !emit_obj_only
+                && opts.output_kind == OutputKind::Executable
+                && is_host_target
+                && opts.pgo_gen.is_none()
+                && opts.pgo_use.is_none()
+                && (cache_dir.is_some() || ir_units.len() > 1);
+
+            if use_obj_cache {
+                for (u_idx, (pkg_id, unit_ir)) in ir_units.iter().enumerate() {
+                    let ukey = sha256_hex_parts(&[b"ir-v1", unit_ir.as_bytes(), flags_sig.as_bytes()]);
+                    if let Some(cd) = &cache_dir {
+                        let cached_o = cd.join(format!("unit_{}_{}.o", pkg_id, &ukey[..24]));
+                        if cached_o.is_file() {
+                            cached_objects += 1;
+                            compiled_ir_inputs.push(cached_o);
+                            continue;
+                        }
+                        let tmp_u_ll = cd.join(format!("unit_tmp_{}_{}_{}.ll", pid, seq, u_idx));
+                        let tmp_u_o = cd.join(format!("unit_tmp_{}_{}_{}.o", pid, seq, u_idx));
+                        fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
+                        let mut cu = Command::new("clang");
+                        cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+                        if use_thin_lto {
+                            cu.arg("-flto=thin");
+                        }
+                        for ta in &target_clang_args {
+                            cu.arg(ta);
+                        }
+                        if let Some(sr) = &opts.sysroot {
+                            cu.arg("--sysroot").arg(sr);
+                        }
+                        if opts.debug_info {
+                            cu.arg("-g");
+                        }
+                        cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
+                        let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
+                        let _ = fs::remove_file(&tmp_u_ll);
+                        if !ou.status.success() {
+                            let _ = fs::remove_file(&tmp_u_o);
+                            return Err(format!(
+                                "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
+                                pkg_id,
+                                String::from_utf8_lossy(&ou.stdout),
+                                String::from_utf8_lossy(&ou.stderr)
+                            ));
+                        }
+                        compiled_objects += 1;
+                        let _ = fs::rename(&tmp_u_o, &cached_o);
+                        compiled_ir_inputs.push(cached_o);
+                    } else {
+                        let tmp_u_ll = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.ll", pid, seq, u_idx));
+                        let tmp_u_o = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.o", pid, seq, u_idx));
+                        fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
+                        let mut cu = Command::new("clang");
+                        cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+                        if use_thin_lto {
+                            cu.arg("-flto=thin");
+                        }
+                        for ta in &target_clang_args {
+                            cu.arg(ta);
+                        }
+                        if let Some(sr) = &opts.sysroot {
+                            cu.arg("--sysroot").arg(sr);
+                        }
+                        if opts.debug_info {
+                            cu.arg("-g");
+                        }
+                        cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
+                        let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
+                        let _ = fs::remove_file(&tmp_u_ll);
+                        if !ou.status.success() {
+                            let _ = fs::remove_file(&tmp_u_o);
+                            return Err(format!(
+                                "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
+                                pkg_id,
+                                String::from_utf8_lossy(&ou.stdout),
+                                String::from_utf8_lossy(&ou.stderr)
+                            ));
+                        }
+                        compiled_objects += 1;
+                        temp_objs_to_clean.push(tmp_u_o.clone());
+                        compiled_ir_inputs.push(tmp_u_o);
+                    }
+                }
+                for (c_idx, csrc) in all_c_sources.iter().enumerate() {
+                    if let Some(cd) = &cache_dir {
+                        let mut h = Sha256::new();
+                        h.update(b"csrc-v1\x00");
+                        h.update(flags_sig.as_bytes());
+                        h.update(b"\x00");
+                        let mut visited = BTreeSet::new();
+                        hash_c_source_tree(csrc, &mut visited, &mut h);
+                        let ckey = format!("{:x}", h.finalize());
+                        let cached_co = cd.join(format!("csrc_{}.o", &ckey[..24]));
+                        if cached_co.is_file() {
+                            cached_objects += 1;
+                            compiled_c_inputs.push(cached_co);
+                            continue;
+                        }
+                        let tmp_co = cd.join(format!("csrc_tmp_{}_{}_{}.o", pid, seq, c_idx));
+                        let mut cc = Command::new("clang");
+                        cc.arg(opt_flag).arg("-c");
+                        for ta in &target_clang_args {
+                            cc.arg(ta);
+                        }
+                        if let Some(sr) = &opts.sysroot {
+                            cc.arg("--sysroot").arg(sr);
+                        }
+                        if apple_target && csrc.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "m" || e == "mm") {
+                            cc.arg("-fobjc-arc");
+                        }
+                        if opts.debug_info {
+                            cc.arg("-g");
+                        }
+                        cc.args([csrc.to_str().unwrap(), "-o", tmp_co.to_str().unwrap()]);
+                        let oc = cc.output().map_err(|e| format!("clang -c ({}) failed: {}", csrc.display(), e))?;
+                        if !oc.status.success() {
+                            let _ = fs::remove_file(&tmp_co);
+                            return Err(format!(
+                                "LLVM clang -c ({}) failed:\n{}",
+                                csrc.display(),
+                                String::from_utf8_lossy(&oc.stderr)
+                            ));
+                        }
+                        compiled_objects += 1;
+                        let _ = fs::rename(&tmp_co, &cached_co);
+                        compiled_c_inputs.push(cached_co);
+                    } else {
+                        compiled_objects += 1;
+                        compiled_c_inputs.push(csrc.clone());
+                    }
+                }
+            } else {
+                compiled_objects += 1 + all_c_sources.len();
+            }
+
             let mut cmd = Command::new("clang");
             cmd.arg(opt_flag);
             for ta in &target_clang_args {
@@ -695,19 +1011,29 @@ pub fn compile_with_options(
                         cmd.arg("-fuse-ld=lld");
                     }
                 }
-                if has_objc_sources && apple_target {
+                if has_objc_sources && apple_target && !use_obj_cache {
                     cmd.arg("-fobjc-arc");
                 }
                 if is_target_gpu_bundle && !is_target_win_bundle && opts.output_kind == OutputKind::Executable && !opts.debug_info {
                     cmd.arg("-s");
                 }
-                cmd.args([
-                    "-Wno-override-module",
-                    tmp_ll.to_str().unwrap(),
-                    rt_input_path.to_str().unwrap(),
-                ]);
-                for csrc in &all_c_sources {
-                    cmd.arg(csrc.to_str().unwrap());
+                cmd.arg("-Wno-override-module");
+                if use_obj_cache {
+                    for uo in &compiled_ir_inputs {
+                        cmd.arg(uo.to_str().unwrap());
+                    }
+                    cmd.arg(rt_input_path.to_str().unwrap());
+                    for co in &compiled_c_inputs {
+                        cmd.arg(co.to_str().unwrap());
+                    }
+                } else {
+                    cmd.args([
+                        tmp_ll.to_str().unwrap(),
+                        rt_input_path.to_str().unwrap(),
+                    ]);
+                    for csrc in &all_c_sources {
+                        cmd.arg(csrc.to_str().unwrap());
+                    }
                 }
                 for dir in &opts.link_dirs {
                     cmd.arg(format!("-L{}", dir));
@@ -755,14 +1081,19 @@ pub fn compile_with_options(
 
     let _ = fs::remove_file(&tmp_ll);
     let _ = fs::remove_file(&tmp_rt);
+    for p in &temp_objs_to_clean {
+        let _ = fs::remove_file(p);
+    }
     res?;
 
     let binary_bytes = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
     Ok(BuildArtifact {
         output_path: output_path.display().to_string(),
-        llvm_ir_bytes: ir.len(),
+        llvm_ir_bytes: total_ir_bytes,
         binary_bytes,
         opt_level: opt_flag.to_string(),
+        cached_objects,
+        compiled_objects,
     })
 }
 
@@ -1356,7 +1687,7 @@ fn llvm_c_decl_sig(
 fn emit_c_abi_wrapper(
     f: &FnDecl,
     cname: &str,
-    internal: bool,
+    linkage: &str,
     arch: CAbiArch,
     aliases: &BTreeMap<String, TypeExpr>,
     records: &BTreeMap<String, LlvmRecordLayout>,
@@ -1544,7 +1875,6 @@ fn emit_c_abi_wrapper(
             }
         }
     }
-    let linkage = if internal { "internal " } else { "" };
     format!(
         "define {}{} @{}({}) {{\nentry:\n{}}}\n",
         linkage,
@@ -1569,6 +1899,15 @@ pub fn emit_llvm_ir_with_build_options(
     program: &Program,
     opts: &BuildOptions,
 ) -> Result<String, String> {
+    let mut units = emit_llvm_ir_units_with_build_options(program, opts, false)?;
+    Ok(units.pop().map(|(_, ir)| ir).unwrap_or_default())
+}
+
+pub fn emit_llvm_ir_units_with_build_options(
+    program: &Program,
+    opts: &BuildOptions,
+    split_by_package: bool,
+) -> Result<Vec<(u32, String)>, String> {
     let debug_info = opts.debug_info;
     let proved_safe_indices = &opts.proved_safe_indices;
     let proved_no_overflow = &opts.proved_no_overflow;
@@ -1903,7 +2242,66 @@ pub fn emit_llvm_ir_with_build_options(
         }
     }
 
+    struct IrUnitAcc {
+        fn_defs: String,
+        string_globals: Vec<(String, String)>,
+        string_intern: BTreeMap<String, String>,
+        unit_enum_tags: BTreeSet<i64>,
+    }
+
+    let pkg_of_fn = |f: &FnDecl| -> u32 {
+        program
+            .file_packages
+            .get(f.span.file_id as usize)
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut distinct_pkgs: BTreeSet<u32> = BTreeSet::new();
+    if split_by_package && !debug_info {
+        for f in &sync_fns {
+            distinct_pkgs.insert(pkg_of_fn(f));
+        }
+        for f in &async_fns {
+            distinct_pkgs.insert(pkg_of_fn(f));
+        }
+    }
+    let multi_unit = split_by_package && !debug_info && distinct_pkgs.len() >= 2;
+    let root_pkg_id = if multi_unit {
+        sync_fns
+            .iter()
+            .find(|f| f.name == "main")
+            .map(|f| pkg_of_fn(f))
+            .or_else(|| distinct_pkgs.iter().next_back().copied())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let mut units: BTreeMap<u32, IrUnitAcc> = BTreeMap::new();
+    fn get_unit<'a>(units: &'a mut BTreeMap<u32, IrUnitAcc>, pkg_id: u32) -> &'a mut IrUnitAcc {
+        units.entry(pkg_id).or_insert_with(|| IrUnitAcc {
+            fn_defs: String::new(),
+            string_globals: Vec::new(),
+            string_intern: BTreeMap::new(),
+            unit_enum_tags: BTreeSet::new(),
+        })
+    }
+    let _ = get_unit(&mut units, root_pkg_id);
+    // Keep unused single-unit scratch vars eliminated cleanly
+    let _ = (&mut fn_defs, &mut string_globals, &mut string_intern, &mut unit_enum_tags);
+
+    let is_bare_target = opts
+        .resolved_target
+        .as_ref()
+        .is_some_and(|t| t.freestanding || t.is_wasm());
+    let enable_trace_flag = !is_bare_target && (opts.opt_level != "O3" || debug_info);
+
     for f in &sync_fns {
+        let uid = if multi_unit { pkg_of_fn(f) } else { 0 };
+        let spfx = if multi_unit {
+            format!(".u{}.str.", uid)
+        } else {
+            ".str.".to_string()
+        };
         let sp_id = if debug_info {
             let id = next_md_id;
             next_md_id += 1;
@@ -1924,6 +2322,7 @@ pub fn emit_llvm_ir_with_build_options(
         } else {
             None
         };
+        let acc = get_unit(&mut units, uid);
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -1948,9 +2347,9 @@ pub fn emit_llvm_ir_with_build_options(
             &opt_unboxed_fns,
             &opt_unboxed_methods,
             checked_overflow,
-            &mut string_globals,
-            &mut string_intern,
-            &mut unit_enum_tags,
+            &mut acc.string_globals,
+            &mut acc.string_intern,
+            &mut acc.unit_enum_tags,
             sp_id,
             &mut dbg_locs,
             &mut next_md_id,
@@ -1959,11 +2358,9 @@ pub fn emit_llvm_ir_with_build_options(
         cg.drop_tags = &drop_tags;
         cg.has_drops = !drop_registrations.is_empty();
         cg.c_abi_arch = c_abi_arch;
-        let is_bare_target = opts
-            .resolved_target
-            .as_ref()
-            .is_some_and(|t| t.freestanding || t.is_wasm());
-        cg.enable_trace = !is_bare_target && (opts.opt_level != "O3" || debug_info);
+        cg.cross_unit_linkage = multi_unit;
+        cg.string_prefix = spfx.clone();
+        cg.enable_trace = enable_trace_flag;
         let is_user_pub_method = f.is_pub
             && f.name.starts_with("__m__")
             && (f.span.file_id == 0
@@ -1972,8 +2369,8 @@ pub fn emit_llvm_ir_with_build_options(
                     .source_files
                     .get(f.span.file_id as usize)
                     .is_some_and(|p| !p.contains("/std/") && !p.starts_with("std/")));
-        fn_defs.push_str(&cg.emit_sync_fn(f, is_user_pub_method)?);
-        fn_defs.push('\n');
+        acc.fn_defs.push_str(&cg.emit_sync_fn(f, is_user_pub_method)?);
+        acc.fn_defs.push('\n');
         if let Some(sret_lay) = sret_pod_fns.get(&f.name).cloned() {
             let mut cg_sret = LlvmFnGen::new(
                 &alias_bases,
@@ -1999,15 +2396,19 @@ pub fn emit_llvm_ir_with_build_options(
                 &opt_unboxed_fns,
                 &opt_unboxed_methods,
                 checked_overflow,
-                &mut string_globals,
-                &mut string_intern,
-                &mut unit_enum_tags,
+                &mut acc.string_globals,
+                &mut acc.string_intern,
+                &mut acc.unit_enum_tags,
                 None,
                 &mut dbg_locs,
                 &mut next_md_id,
             );
-            fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
-            fn_defs.push('\n');
+            cg_sret.drop_tags = &drop_tags;
+            cg_sret.c_abi_arch = c_abi_arch;
+            cg_sret.cross_unit_linkage = multi_unit;
+            cg_sret.string_prefix = spfx.clone();
+            acc.fn_defs.push_str(&cg_sret.emit_sret_pod_fn(f, &sret_lay)?);
+            acc.fn_defs.push('\n');
         }
         if opt_unboxed_fns.contains(&f.name) {
             let mut cg_opt = LlvmFnGen::new(
@@ -2034,40 +2435,45 @@ pub fn emit_llvm_ir_with_build_options(
                 &opt_unboxed_fns,
                 &opt_unboxed_methods,
                 checked_overflow,
-                &mut string_globals,
-                &mut string_intern,
-                &mut unit_enum_tags,
+                &mut acc.string_globals,
+                &mut acc.string_intern,
+                &mut acc.unit_enum_tags,
                 None,
                 &mut dbg_locs,
                 &mut next_md_id,
             );
-            fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
-            fn_defs.push('\n');
+            cg_opt.drop_tags = &drop_tags;
+            cg_opt.c_abi_arch = c_abi_arch;
+            cg_opt.cross_unit_linkage = multi_unit;
+            cg_opt.string_prefix = spfx.clone();
+            acc.fn_defs.push_str(&cg_opt.emit_opt_unboxed_fn(f)?);
+            acc.fn_defs.push('\n');
         }
         if let Some(cname) = extract_export_name(&f.attrs, &f.name) {
-            fn_defs.push_str(&emit_c_abi_wrapper(
+            acc.fn_defs.push_str(&emit_c_abi_wrapper(
                 f,
                 &cname,
-                false,
+                "",
                 c_abi_arch,
                 &alias_bases,
                 &records,
                 !drop_registrations.is_empty(),
             ));
-            fn_defs.push('\n');
+            acc.fn_defs.push('\n');
         }
         if prepared.c_callbacks.contains(&f.name) {
             let ccb_sym = format!("__tenon_ccb_{}", sanitize(&f.name));
-            fn_defs.push_str(&emit_c_abi_wrapper(
+            let ccb_link = if multi_unit { "hidden " } else { "internal " };
+            acc.fn_defs.push_str(&emit_c_abi_wrapper(
                 f,
                 &ccb_sym,
-                true,
+                ccb_link,
                 c_abi_arch,
                 &alias_bases,
                 &records,
                 false,
             ));
-            fn_defs.push('\n');
+            acc.fn_defs.push('\n');
         }
     }
 
@@ -2075,6 +2481,12 @@ pub fn emit_llvm_ir_with_build_options(
         if layout.fields.is_empty() || layout.c_layout.is_some() {
             continue;
         }
+        let acc = get_unit(&mut units, root_pkg_id);
+        let spfx = if multi_unit {
+            format!(".u{}.str.", root_pkg_id)
+        } else {
+            ".str.".to_string()
+        };
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -2099,18 +2511,29 @@ pub fn emit_llvm_ir_with_build_options(
             &opt_unboxed_fns,
             &opt_unboxed_methods,
             checked_overflow,
-            &mut string_globals,
-            &mut string_intern,
-            &mut unit_enum_tags,
+            &mut acc.string_globals,
+            &mut acc.string_intern,
+            &mut acc.unit_enum_tags,
             None,
             &mut dbg_locs,
             &mut next_md_id,
         );
-        fn_defs.push_str(&cg.emit_record_parser(rname, layout)?);
-        fn_defs.push('\n');
+        cg.drop_tags = &drop_tags;
+        cg.c_abi_arch = c_abi_arch;
+        cg.cross_unit_linkage = multi_unit;
+        cg.string_prefix = spfx;
+        acc.fn_defs.push_str(&cg.emit_record_parser(rname, layout)?);
+        acc.fn_defs.push('\n');
     }
 
     for f in &async_fns {
+        let uid = if multi_unit { pkg_of_fn(f) } else { 0 };
+        let spfx = if multi_unit {
+            format!(".u{}.str.", uid)
+        } else {
+            ".str.".to_string()
+        };
+        let acc = get_unit(&mut units, uid);
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -2135,9 +2558,9 @@ pub fn emit_llvm_ir_with_build_options(
             &opt_unboxed_fns,
             &opt_unboxed_methods,
             checked_overflow,
-            &mut string_globals,
-            &mut string_intern,
-            &mut unit_enum_tags,
+            &mut acc.string_globals,
+            &mut acc.string_intern,
+            &mut acc.unit_enum_tags,
             None,
             &mut dbg_locs,
             &mut next_md_id,
@@ -2145,22 +2568,72 @@ pub fn emit_llvm_ir_with_build_options(
         cg.drop_tags = &drop_tags;
         cg.has_drops = !drop_registrations.is_empty();
         cg.c_abi_arch = c_abi_arch;
-        fn_defs.push_str(&cg.emit_async_fn(f)?);
-        fn_defs.push('\n');
+        cg.cross_unit_linkage = multi_unit;
+        cg.string_prefix = spfx;
+        acc.fn_defs.push_str(&cg.emit_async_fn(f)?);
+        acc.fn_defs.push('\n');
     }
 
-    let uses_sync = ir_uses_sync_runtime(&fn_defs);
+    let uses_sync = units.values().any(|u| ir_uses_sync_runtime(&u.fn_defs));
 
-    let mut ir = String::new();
-    ir.push_str("; Generated by Tenon LLVM 22 AOT Release Backend\n");
-    if let Some(triple) = target_triple {
-        ir.push_str(&format!("target triple = \"{}\"\n", triple));
+    let mut root_extra_defs = String::new();
+    for vt in &prepared.vtables {
+        let entries: Vec<String> = vt
+            .fn_names
+            .iter()
+            .map(|fn_name| format!("ptr @tenon_fn_{}", sanitize(fn_name)))
+            .collect();
+        let vt_link = if multi_unit { "hidden" } else { "private" };
+        root_extra_defs.push_str(&format!(
+            "@{} = {} constant [{} x ptr] [{}]\n",
+            sanitize(&vt.sym_name),
+            vt_link,
+            entries.len(),
+            entries.join(", ")
+        ));
     }
-    ir.push('\n');
-    ir.push_str("declare void @llvm.assume(i1)\n");
-    ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
-    ir.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
-    // Emit only the LLVM bit/saturating/SIMD intrinsics actually referenced in `fn_defs`
+    if !prepared.vtables.is_empty() {
+        root_extra_defs.push('\n');
+    }
+    if !drop_registrations.is_empty() {
+        let drop_link = if multi_unit { "hidden" } else { "internal" };
+        root_extra_defs.push_str(&format!("define {} void @__tenon_init_drops() {{\nentry:\n", drop_link));
+        for (i, (tag, fn_name, is_inout)) in drop_registrations.iter().enumerate() {
+            let ptmp = format!("%dp{}", i);
+            root_extra_defs.push_str(&format!(
+                "  {} = ptrtoint ptr @tenon_fn_{} to i64\n",
+                ptmp,
+                sanitize(fn_name)
+            ));
+            root_extra_defs.push_str(&format!(
+                "  call void @tenon_rc_register_drop(i64 {}, i64 {}, i64 {})\n",
+                tag,
+                ptmp,
+                if *is_inout { 1 } else { 0 }
+            ));
+        }
+        root_extra_defs.push_str("  ret void\n}\n\n");
+    }
+
+    let mut all_sym_decls: BTreeMap<String, String> = BTreeMap::new();
+    let mut unit_defined_syms: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+    if multi_unit {
+        for (&uid, acc) in &units {
+            let mut defs = BTreeSet::new();
+            for (sym, decl) in extract_sym_decls_from_ir(&acc.fn_defs) {
+                defs.insert(sym.clone());
+                all_sym_decls.entry(sym).or_insert(decl);
+            }
+            if uid == root_pkg_id {
+                for (sym, decl) in extract_sym_decls_from_ir(&root_extra_defs) {
+                    defs.insert(sym.clone());
+                    all_sym_decls.entry(sym).or_insert(decl);
+                }
+            }
+            unit_defined_syms.insert(uid, defs);
+        }
+    }
+
     let optional_intrinsics: &[(&str, &str)] = &[
         ("@llvm.ctlz.i64", "declare i64 @llvm.ctlz.i64(i64, i1)\n"),
         ("@llvm.cttz.i64", "declare i64 @llvm.cttz.i64(i64, i1)\n"),
@@ -2201,190 +2674,185 @@ pub fn emit_llvm_ir_with_build_options(
         ("@llvm.smul.with.overflow.i64", "declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n"),
         ("@llvm.vector.reduce.add.v16i8", "declare i8 @llvm.vector.reduce.add.v16i8(<16 x i8>)\n"),
     ];
-    for (needle, decl) in optional_intrinsics {
-        if fn_defs.contains(needle) {
-            ir.push_str(decl);
-        }
-    }
-    ir.push_str("declare void @tenon_rt_assert_fail(i64) cold\n");
-    ir.push_str("declare void @tenon_rt_overflow_trap(i64) cold\n");
-    ir.push_str("declare i64 @tenon_rt_panic(i64, i64, i64) cold\n");
-    ir.push_str("declare void @tenon_trace_push(i64, i64, i64)\n");
-    ir.push_str("declare void @tenon_trace_pop()\n");
-    ir.push_str("declare i64 @tenon_rt_print_int(i64)\n");
-    ir.push_str("declare i64 @tenon_rc_alloc(i64, i64)\n");
-    ir.push_str("declare void @tenon_rc_set_rc_mask(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_rc_inc(i64)\n");
-    ir.push_str("declare void @tenon_rc_dec(i64)\n");
-    ir.push_str("declare void @tenon_rc_free_obj(i64) cold\n");
-    ir.push_str("declare i64 @tenon_rc_ensure_unique(i64) cold\n");
-    ir.push_str("declare i64 @tenon_rc_get_field(i64, i64)\n");
-    ir.push_str("declare void @tenon_rc_set_field(i64, i64, i64)\n");
-    ir.push_str("declare void @tenon_rc_set_field_raw(i64, i64, i64)\n");
-    ir.push_str("declare i64 @tenon_rc_get_tag(i64)\n");
-    ir.push_str("declare i64 @tenon_rc_get_len(i64)\n");
-    ir.push_str("declare void @tenon_rc_register_drop(i64, i64, i64)\n");
-    ir.push_str("declare i64 @tenon_text_new(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_text_eq(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_list_push(i64, i64) cold\n");
-    ir.push_str("declare i64 @tenon_list_filled(i64, i64, i64)\n");
-    ir.push_str("declare i64 @tenon_flat_list_filled(i64, i64, ptr)\n");
-    ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr) cold\n");
-    ir.push_str("declare i64 @tenon_flat_pod_list_filled(i64, i64, ptr)\n");
-    ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr) cold\n");
-    ir.push_str("declare i64 @tenon_arena_enter()\n");
-    ir.push_str("declare void @tenon_arena_exit(i64)\n");
-    ir.push_str("declare i64 @tenon_list_pop_shrink(i64) cold\n");
-    ir.push_str("declare i64 @tenon_async_frame_alloc(i64, i64)\n");
-    ir.push_str("declare i64 @tenon_async_yield_create(i64)\n");
-    ir.push_str("declare i64 @tenon_async_poll_frame(i64)\n");
-    ir.push_str("declare i64 @tenon_async_block_on(i64)\n");
-    ir.push_str("declare i64 @tenon_cstruct_alloc(i64)\n");
-    ir.push_str("declare i64 @tenon_cstruct_data_ptr(i64)\n");
-    if fn_defs.contains("@tenon_preempt_flag") {
-        ir.push_str("@tenon_preempt_flag = external global i32\n");
-        ir.push_str("declare void @tenon_sched_preempt_point() cold\n");
-    }
-    if fn_defs.contains("@tenon_sched_spawn_owned") {
-        ir.push_str("declare i64 @tenon_sched_spawn_owned(i64)\n");
-    }
-    for spec in CORE_SYSCALLS {
-        let params = vec!["i64"; spec.arity].join(", ");
-        ir.push_str(&format!("declare i64 @{}({})\n", spec.c_symbol, params));
-    }
-    for ef in extern_fns.values() {
-        let (ret_llvm, ptypes) = llvm_c_decl_sig(
-            &ef.params,
-            ef.ret_ty.as_ref(),
-            ef.is_variadic,
-            c_abi_arch,
-            &alias_bases,
-            &records,
-        );
-        ir.push_str(&format!(
-            "declare {} @{}({})\n",
-            ret_llvm,
-            ef.name,
-            ptypes.join(", ")
-        ));
-    }
-    if uses_sync {
-        ir.push_str(TENON_ATOMIC_RC_IR_HELPERS);
-    } else {
-        ir.push_str(TENON_NONATOMIC_RC_IR_HELPERS);
-    }
-    ir.push_str(TENON_INLINE_IR_HELPERS);
-    ir.push('\n');
 
-    for (gname, text) in &string_globals {
-        let blen = text.len();
-        let words = ((blen + 8) / 8).max(1);
-        if blen == 0 {
+    let mut out_units: Vec<(u32, String)> = Vec::with_capacity(units.len());
+    for (uid, acc) in units {
+        let mut ir = String::new();
+        ir.push_str("; Generated by Tenon LLVM 22 AOT Release Backend\n");
+        if let Some(triple) = target_triple {
+            ir.push_str(&format!("target triple = \"{}\"\n", triple));
+        }
+        ir.push('\n');
+        ir.push_str("declare void @llvm.assume(i1)\n");
+        ir.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+        ir.push_str("declare i32 @memcmp(ptr, ptr, i64)\n");
+        for (needle, decl) in optional_intrinsics {
+            if acc.fn_defs.contains(needle) {
+                ir.push_str(decl);
+            }
+        }
+        ir.push_str("declare void @tenon_rt_assert_fail(i64) cold\n");
+        ir.push_str("declare void @tenon_rt_overflow_trap(i64) cold\n");
+        ir.push_str("declare i64 @tenon_rt_panic(i64, i64, i64) cold\n");
+        ir.push_str("declare void @tenon_trace_push(i64, i64, i64)\n");
+        ir.push_str("declare void @tenon_trace_pop()\n");
+        ir.push_str("declare i64 @tenon_rt_print_int(i64)\n");
+        ir.push_str("declare i64 @tenon_rc_alloc(i64, i64)\n");
+        ir.push_str("declare void @tenon_rc_set_rc_mask(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_rc_inc(i64)\n");
+        ir.push_str("declare void @tenon_rc_dec(i64)\n");
+        ir.push_str("declare void @tenon_rc_free_obj(i64) cold\n");
+        ir.push_str("declare i64 @tenon_rc_ensure_unique(i64) cold\n");
+        ir.push_str("declare i64 @tenon_rc_get_field(i64, i64)\n");
+        ir.push_str("declare void @tenon_rc_set_field(i64, i64, i64)\n");
+        ir.push_str("declare void @tenon_rc_set_field_raw(i64, i64, i64)\n");
+        ir.push_str("declare i64 @tenon_rc_get_tag(i64)\n");
+        ir.push_str("declare i64 @tenon_rc_get_len(i64)\n");
+        ir.push_str("declare void @tenon_rc_register_drop(i64, i64, i64)\n");
+        ir.push_str("declare i64 @tenon_text_new(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_text_eq(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_list_push(i64, i64) cold\n");
+        ir.push_str("declare i64 @tenon_list_filled(i64, i64, i64)\n");
+        ir.push_str("declare i64 @tenon_flat_list_filled(i64, i64, ptr)\n");
+        ir.push_str("declare i64 @tenon_flat_list_push(i64, i64, ptr) cold\n");
+        ir.push_str("declare i64 @tenon_flat_pod_list_filled(i64, i64, ptr)\n");
+        ir.push_str("declare i64 @tenon_flat_pod_list_push(i64, i64, ptr) cold\n");
+        ir.push_str("declare i64 @tenon_arena_enter()\n");
+        ir.push_str("declare void @tenon_arena_exit(i64)\n");
+        ir.push_str("declare i64 @tenon_list_pop_shrink(i64) cold\n");
+        ir.push_str("declare i64 @tenon_async_frame_alloc(i64, i64)\n");
+        ir.push_str("declare i64 @tenon_async_yield_create(i64)\n");
+        ir.push_str("declare i64 @tenon_async_poll_frame(i64)\n");
+        ir.push_str("declare i64 @tenon_async_block_on(i64)\n");
+        ir.push_str("declare i64 @tenon_cstruct_alloc(i64)\n");
+        ir.push_str("declare i64 @tenon_cstruct_data_ptr(i64)\n");
+        if acc.fn_defs.contains("@tenon_preempt_flag") {
+            ir.push_str("@tenon_preempt_flag = external global i32\n");
+            ir.push_str("declare void @tenon_sched_preempt_point() cold\n");
+        }
+        if acc.fn_defs.contains("@tenon_sched_spawn_owned") {
+            ir.push_str("declare i64 @tenon_sched_spawn_owned(i64)\n");
+        }
+        for spec in CORE_SYSCALLS {
+            let params = vec!["i64"; spec.arity].join(", ");
+            ir.push_str(&format!("declare i64 @{}({})\n", spec.c_symbol, params));
+        }
+        for ef in extern_fns.values() {
+            let (ret_llvm, ptypes) = llvm_c_decl_sig(
+                &ef.params,
+                ef.ret_ty.as_ref(),
+                ef.is_variadic,
+                c_abi_arch,
+                &alias_bases,
+                &records,
+            );
             ir.push_str(&format!(
-                "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [1 x i8] }} {{ i64 -1, i64 5, i64 0, i64 1, i64 0, [1 x i8] zeroinitializer }}, align 8\n",
-                gname
+                "declare {} @{}({})\n",
+                ret_llvm,
+                ef.name,
+                ptypes.join(", ")
             ));
+        }
+        if multi_unit {
+            let defined = unit_defined_syms.get(&uid);
+            let combined_ref = if uid == root_pkg_id {
+                format!("{}\n{}", acc.fn_defs, root_extra_defs)
+            } else {
+                acc.fn_defs.clone()
+            };
+            for (sym, decl_line) in &all_sym_decls {
+                if !defined.is_some_and(|d| d.contains(sym)) && ir_mentions_sym(&combined_ref, sym) {
+                    ir.push_str(decl_line);
+                }
+            }
+        }
+        if uses_sync {
+            ir.push_str(TENON_ATOMIC_RC_IR_HELPERS);
         } else {
-            let escaped = escape_llvm_bytes(text.as_bytes());
-            ir.push_str(&format!(
-                "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [{} x i8] }} {{ i64 -1, i64 5, i64 {}, i64 {}, i64 0, [{} x i8] c\"{}\\00\" }}, align 8\n",
-                gname,
-                blen + 1,
-                blen,
-                words,
-                blen + 1,
-                escaped
-            ));
+            ir.push_str(TENON_NONATOMIC_RC_IR_HELPERS);
         }
-    }
-    if !string_globals.is_empty() {
+        ir.push_str(TENON_INLINE_IR_HELPERS);
         ir.push('\n');
-    }
 
-    for &tag in &unit_enum_tags {
-        ir.push_str(&format!(
-            "@.unit_enum.{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, i64 }} {{ i64 -1, i64 {}, i64 0, i64 1, i64 0, i64 0 }}, align 8\n",
-            tag, tag
-        ));
-    }
-    if !unit_enum_tags.is_empty() {
-        ir.push('\n');
-    }
+        for (gname, text) in &acc.string_globals {
+            let blen = text.len();
+            let words = ((blen + 8) / 8).max(1);
+            if blen == 0 {
+                ir.push_str(&format!(
+                    "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [1 x i8] }} {{ i64 -1, i64 5, i64 0, i64 1, i64 0, [1 x i8] zeroinitializer }}, align 8\n",
+                    gname
+                ));
+            } else {
+                let escaped = escape_llvm_bytes(text.as_bytes());
+                ir.push_str(&format!(
+                    "@{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, [{} x i8] }} {{ i64 -1, i64 5, i64 {}, i64 {}, i64 0, [{} x i8] c\"{}\\00\" }}, align 8\n",
+                    gname,
+                    blen + 1,
+                    blen,
+                    words,
+                    blen + 1,
+                    escaped
+                ));
+            }
+        }
+        if !acc.string_globals.is_empty() {
+            ir.push('\n');
+        }
 
-    for vt in &prepared.vtables {
-        let entries: Vec<String> = vt
-            .fn_names
-            .iter()
-            .map(|fn_name| format!("ptr @tenon_fn_{}", sanitize(fn_name)))
-            .collect();
-        ir.push_str(&format!(
-            "@{} = private constant [{} x ptr] [{}]\n",
-            sanitize(&vt.sym_name),
-            entries.len(),
-            entries.join(", ")
-        ));
-    }
-    if !prepared.vtables.is_empty() {
-        ir.push('\n');
-    }
-
-    if !drop_registrations.is_empty() {
-        ir.push_str("define internal void @__tenon_init_drops() {\nentry:\n");
-        for (i, (tag, fn_name, is_inout)) in drop_registrations.iter().enumerate() {
-            let ptmp = format!("%dp{}", i);
+        for &tag in &acc.unit_enum_tags {
             ir.push_str(&format!(
-                "  {} = ptrtoint ptr @tenon_fn_{} to i64\n",
-                ptmp,
-                sanitize(fn_name)
-            ));
-            ir.push_str(&format!(
-                "  call void @tenon_rc_register_drop(i64 {}, i64 {}, i64 {})\n",
-                tag,
-                ptmp,
-                if *is_inout { 1 } else { 0 }
+                "@.unit_enum.{} = private unnamed_addr constant {{ i64, i64, i64, i64, i64, i64 }} {{ i64 -1, i64 {}, i64 0, i64 1, i64 0, i64 0 }}, align 8\n",
+                tag, tag
             ));
         }
-        ir.push_str("  ret void\n}\n\n");
+        if !acc.unit_enum_tags.is_empty() {
+            ir.push('\n');
+        }
+
+        if uid == root_pkg_id {
+            ir.push_str(&root_extra_defs);
+        }
+
+        ir.push_str(&acc.fn_defs);
+        ir.push_str(TENON_TBAA_METADATA);
+
+        if debug_info && uid == root_pkg_id {
+            let primary_file_id = dbg_files.first().map(|(id, _, _)| *id).unwrap_or(110);
+            ir.push_str("\n!llvm.dbg.cu = !{!100}\n");
+            ir.push_str("!llvm.module.flags = !{!101, !102}\n");
+            ir.push_str(&format!(
+                "!100 = distinct !DICompileUnit(language: DW_LANG_C99, file: !{}, producer: \"Tenon LLVM 22 AOT\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n",
+                primary_file_id
+            ));
+            ir.push_str("!101 = !{i32 7, !\"Dwarf Version\", i32 4}\n");
+            ir.push_str("!102 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
+            ir.push_str("!103 = !DISubroutineType(types: !104)\n");
+            ir.push_str("!104 = !{null}\n");
+            for (fid, fname, dir) in &dbg_files {
+                ir.push_str(&format!(
+                    "!{} = !DIFile(filename: \"{}\", directory: \"{}\")\n",
+                    fid,
+                    fname.replace('\\', "\\\\").replace('"', "\\\""),
+                    dir.replace('\\', "\\\\").replace('"', "\\\"")
+                ));
+            }
+            for (sp_id, name, linkage, file_id, line) in &dbg_subprograms {
+                ir.push_str(&format!(
+                    "!{} = distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{}, file: !{}, line: {}, type: !103, scopeLine: {}, spFlags: DISPFlagDefinition, unit: !100)\n",
+                    sp_id, name, linkage, file_id, file_id, line, line
+                ));
+            }
+            for (loc_id, line, col, scope_id) in &dbg_locs {
+                ir.push_str(&format!(
+                    "!{} = !DILocation(line: {}, column: {}, scope: !{})\n",
+                    loc_id, line, col, scope_id
+                ));
+            }
+        }
+        out_units.push((uid, ir));
     }
 
-    ir.push_str(&fn_defs);
-    ir.push_str(TENON_TBAA_METADATA);
-
-    if debug_info {
-        let primary_file_id = dbg_files.first().map(|(id, _, _)| *id).unwrap_or(110);
-        ir.push_str("\n!llvm.dbg.cu = !{!100}\n");
-        ir.push_str("!llvm.module.flags = !{!101, !102}\n");
-        ir.push_str(&format!(
-            "!100 = distinct !DICompileUnit(language: DW_LANG_C99, file: !{}, producer: \"Tenon LLVM 22 AOT\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n",
-            primary_file_id
-        ));
-        ir.push_str("!101 = !{i32 7, !\"Dwarf Version\", i32 4}\n");
-        ir.push_str("!102 = !{i32 2, !\"Debug Info Version\", i32 3}\n");
-        ir.push_str("!103 = !DISubroutineType(types: !104)\n");
-        ir.push_str("!104 = !{null}\n");
-        for (fid, fname, dir) in &dbg_files {
-            ir.push_str(&format!(
-                "!{} = !DIFile(filename: \"{}\", directory: \"{}\")\n",
-                fid,
-                fname.replace('\\', "\\\\").replace('"', "\\\""),
-                dir.replace('\\', "\\\\").replace('"', "\\\"")
-            ));
-        }
-        for (sp_id, name, linkage, file_id, line) in &dbg_subprograms {
-            ir.push_str(&format!(
-                "!{} = distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{}, file: !{}, line: {}, type: !103, scopeLine: {}, spFlags: DISPFlagDefinition, unit: !100)\n",
-                sp_id, name, linkage, file_id, file_id, line, line
-            ));
-        }
-        for (loc_id, line, col, scope_id) in &dbg_locs {
-            ir.push_str(&format!(
-                "!{} = !DILocation(line: {}, column: {}, scope: !{})\n",
-                loc_id, line, col, scope_id
-            ));
-        }
-    }
-
-    Ok(ir)
+    Ok(out_units)
 }
 
 fn escape_llvm_bytes(bytes: &[u8]) -> String {
@@ -2471,6 +2939,8 @@ struct LlvmFnGen<'a> {
     drop_tags: &'a BTreeSet<i64>,
     has_drops: bool,
     c_abi_arch: CAbiArch,
+    cross_unit_linkage: bool,
+    string_prefix: String,
     enable_trace: bool,
     trace_active: bool,
     terminated: bool,
@@ -2575,6 +3045,8 @@ impl<'a> LlvmFnGen<'a> {
             drop_tags: &EMPTY_DROP_TAGS,
             has_drops: false,
             c_abi_arch: CAbiArch::from_triple(None),
+            cross_unit_linkage: false,
+            string_prefix: ".str.".to_string(),
             enable_trace: false,
             trace_active: false,
             terminated: false,
@@ -2645,7 +3117,7 @@ impl<'a> LlvmFnGen<'a> {
         if let Some(g) = self.string_intern.get(s) {
             return g.clone();
         }
-        let gname = format!(".str.{}", self.string_globals.len());
+        let gname = format!("{}{}", self.string_prefix, self.string_globals.len());
         self.string_globals.push((gname.clone(), s.to_string()));
         self.string_intern.insert(s.to_string(), gname.clone());
         gname
@@ -5849,6 +6321,8 @@ impl<'a> LlvmFnGen<'a> {
 
         let linkage = if f.name == "main" || export_external {
             ""
+        } else if self.cross_unit_linkage {
+            "hidden "
         } else {
             "internal "
         };
@@ -5971,8 +6445,10 @@ impl<'a> LlvmFnGen<'a> {
             self.code.push_str("  ret void\n");
         }
         let fn_attrs = llvm_specialized_fn_attrs(f);
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         Ok(format!(
-            "define internal void @{}({}){} {{\nentry:\n{}{}}}\n",
+            "define {}void @{}({}){} {{\nentry:\n{}{}}}\n",
+            linkage,
             llvm_sret_symbol(&f.name),
             param_list.join(", "),
             fn_attrs,
@@ -6037,8 +6513,10 @@ impl<'a> LlvmFnGen<'a> {
                 .push_str("  ret { i1, i64 } { i1 false, i64 0 }\n");
         }
         let fn_attrs = llvm_specialized_fn_attrs(f);
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         Ok(format!(
-            "define internal {{ i1, i64 }} @{}({}){} {{\nentry:\n{}{}}}\n",
+            "define {}{{ i1, i64 }} @{}({}){} {{\nentry:\n{}{}}}\n",
+            linkage,
             llvm_opt_unboxed_symbol(&f.name),
             param_list.join(", "),
             fn_attrs,
@@ -6144,8 +6622,10 @@ impl<'a> LlvmFnGen<'a> {
             ok_obj, TAG_OK, ok_obj, ok_obj, rec, ok_obj
         ));
 
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         Ok(format!(
-            "define internal i64 @tenon_fn_{}__parse({}) {{\nentry:\n{}{}}}\n",
+            "define {}i64 @tenon_fn_{}__parse({}) {{\nentry:\n{}{}}}\n",
+            linkage,
             sanitize(rname),
             param_list.join(", "),
             self.entry_allocas,
@@ -6204,8 +6684,10 @@ impl<'a> LlvmFnGen<'a> {
             ));
         }
         ctor_body.push_str("  ret i64 %fr\n");
+        let linkage = if self.cross_unit_linkage { "hidden " } else { "internal " };
         let ctor_ir = format!(
-            "define internal i64 @tenon_fn_{}({}) {{\nentry:\n{}}}\n\n",
+            "define {}i64 @tenon_fn_{}({}) {{\nentry:\n{}}}\n\n",
+            linkage,
             sname,
             ctor_params.join(", "),
             ctor_body
@@ -6370,8 +6852,8 @@ impl<'a> LlvmFnGen<'a> {
         }
 
         let poll_ir = format!(
-            "define internal i64 @tenon_fn_{}__poll(i64 %frame) {{\nentry:\n{}{}}}\n",
-            sname, self.entry_allocas, self.code
+            "define {}i64 @tenon_fn_{}__poll(i64 %frame) {{\nentry:\n{}{}}}\n",
+            linkage, sname, self.entry_allocas, self.code
         );
         Ok(format!("{}{}", ctor_ir, poll_ir))
     }

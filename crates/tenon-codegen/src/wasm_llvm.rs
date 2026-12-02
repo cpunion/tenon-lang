@@ -965,6 +965,8 @@ pub fn compile_program_to_wasm32_llvm(
         llvm_ir_bytes: ir.len(),
         binary_bytes,
         opt_level: opts.opt_level.clone(),
+        cached_objects: 0,
+        compiled_objects: 1,
     })
 }
 
