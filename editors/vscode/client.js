@@ -111,14 +111,19 @@ async function activate(context) {
       }
       outputChannel.appendLine(stdout);
       const debugType = vscode.extensions.getExtension('vadimcn.vscode-lldb') ? 'lldb' : 'cppdbg';
-      await vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0], {
+      const lldbScript = path.resolve(__dirname, '..', 'lldb_tenon.py');
+      const launchCfg = {
         name: `Tenon Debug (${path.basename(filePath)})`,
         type: debugType,
         request: 'launch',
         program: outBin,
         cwd: path.dirname(filePath),
         MIMode: 'lldb',
-      });
+      };
+      if (debugType === 'lldb' && fs.existsSync(lldbScript)) {
+        launchCfg.initCommands = [`command script import "${lldbScript}"`];
+      }
+      await vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0], launchCfg);
     });
   });
   context.subscriptions.push(debugCmd);

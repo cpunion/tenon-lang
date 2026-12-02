@@ -31,7 +31,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y z3 cvc5 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev
+          sudo apt-get install -y z3 cvc5 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev python3-dev
 
       - name: Install Z3 & LLVM (macOS)
         if: runner.os == 'macOS'
@@ -219,6 +219,44 @@ jobs:
       - name: Verify Stage-3 -> Stage-4 Bit-Exact Fixed-Point Self-Hosting Bootstrap (0% Rust)
         run: ./examples/bootstrap/stage3/verify_fixed_point.sh
 
+      - name: Verify standalone ecosystem workspace packages (tenon-ai, tenon-web, tenon-desktop, tenon-game)
+        run: |
+          ./target/release/tenon check --workspace
+          ./target/release/tenon test --workspace
+
+      - name: Verify binary size report (--size --report-size) and LLDB pretty-printer self-test
+        run: |
+          ./target/release/tenon build examples/systems_test.tn --size --report-size -o "$RUNNER_TEMP/systems_size"
+          "$RUNNER_TEMP/systems_size"
+          python3 editors/lldb_tenon.py
+
+      - name: Verify Polyglot Python N-D DLPack, @repr(C) structs & --emit-abi-json
+        run: |
+          set -euo pipefail
+          python3 -c "import sysconfig; print(sysconfig.get_path('include'))"
+          ./target/release/tenon build packages/tenon-ai/kernels.tn --export python --export-dir "$RUNNER_TEMP/export_kernels" --emit-abi-json "$RUNNER_TEMP/ai_abi.json"
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, os, sys
+          tmp = sys.argv[1]
+          abi = json.load(open(os.path.join(tmp, "ai_abi.json")))
+          assert abi["abi_version"] == 1
+          assert any(fn["name"] == "ai_gelu" for fn in abi["functions"])
+          sys.path.insert(0, os.path.join(tmp, "export_kernels"))
+          import kernels as m
+          t = m.as_tensor_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], (2, 3))
+          assert t.shape == (2, 3) and t.ndim == 2
+          assert memoryview(t).shape == (2, 3)
+          t2 = t.reshape((3, 2))
+          assert t2.shape == (3, 2)
+          t3 = m.from_dlpack(t2)
+          assert t3.shape == (3, 2)
+          out = m.ai_gelu(t)
+          assert len(out) == 6
+          del t, t2, t3, out
+          assert m.live_objects() == 0, f"expected live_objects() == 0, got {m.live_objects()}"
+          print("Polyglot Python N-D DLPack + ABI JSON OK (live_objects=0)")
+          PY
+
       - name: Verify VS Code extension & live LSP 1.5 protocol tests
         run: |
           cd editors/vscode
@@ -230,6 +268,10 @@ jobs:
           clang -O2 -Wall -Wextra -c std/gpu/window/glfw_vulkan_window.c -o /tmp/glfw_win.o
           clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
           /tmp/rocm-self-test
+          if [ "${RUNNER_OS:-}" = "macOS" ]; then
+            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c packages/tenon-desktop/webview_macos.m -o /tmp/webview_macos.o
+            rm -f /tmp/webview_macos.o
+          fi
           rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o
 
   rocm-hiprtc:
