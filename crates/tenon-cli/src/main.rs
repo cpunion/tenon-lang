@@ -272,6 +272,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let mut format = "text".to_string();
     let as_json = args.iter().any(|a| a == "--json");
     let profile_proofs = args.iter().any(|a| a == "--profile-proofs");
+    let workspace_mode = args.iter().any(|a| a == "--workspace");
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -287,7 +288,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 format = args[i + 1].clone();
                 i += 2;
             }
-            "--json" | "--profile-proofs" => i += 1,
+            "--json" | "--profile-proofs" | "--workspace" => i += 1,
             s if !s.starts_with('-') && file_opt.is_none() => {
                 file_opt = Some(s);
                 i += 1;
@@ -295,8 +296,32 @@ fn cmd_check(args: &[String]) -> ExitCode {
             _ => i += 1,
         }
     }
+    if workspace_mode {
+        let start = Path::new(file_opt.unwrap_or("."));
+        let members = match tenon_syntax::resolve_workspace_member_dirs(start) {
+            Ok(ms) => ms,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        };
+        let mut all_ok = true;
+        let forwarded: Vec<String> = args
+            .iter()
+            .filter(|a| a.as_str() != "--workspace" && Some(a.as_str()) != file_opt)
+            .cloned()
+            .collect();
+        for m in &members {
+            let mut m_args = vec![m.to_string_lossy().to_string()];
+            m_args.extend(forwarded.iter().cloned());
+            if cmd_check(&m_args) != ExitCode::SUCCESS {
+                all_ok = false;
+            }
+        }
+        return if all_ok { ExitCode::SUCCESS } else { ExitCode::from(1) };
+    }
     let Some(file) = file_opt else {
-        eprintln!("usage: tenon check <file.tn> [--json] [--profile-proofs] [--format text|json|sarif] [--emit-proofs <dir>] [--emit-repro-test <out.tn>]");
+        eprintln!("usage: tenon check <file.tn|pkg_dir|--workspace> [--json] [--profile-proofs] [--format text|json|sarif] [--emit-proofs <dir>] [--emit-repro-test <out.tn>]");
         return ExitCode::from(2);
     };
 
@@ -582,6 +607,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut target: Option<String> = None;
     let mut filter = String::new();
     let mut recursive = false;
+    let mut workspace_mode = false;
     let mut check_leaks = true;
 
     let mut i = 0;
@@ -589,6 +615,10 @@ fn cmd_test(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "-r" | "--recursive" => {
                 recursive = true;
+                i += 1;
+            }
+            "--workspace" => {
+                workspace_mode = true;
                 i += 1;
             }
             "--filter" | "-f" => {
@@ -624,7 +654,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
             }
             other => {
                 eprintln!("unknown option `{}` for `tenon test`", other);
-                eprintln!("usage: tenon test [file.tn|pkg_dir] [--filter <substr>] [-r|--recursive]");
+                eprintln!("usage: tenon test [file.tn|pkg_dir] [--workspace] [--filter <substr>] [-r|--recursive]");
                 return ExitCode::from(2);
             }
         }
@@ -632,7 +662,19 @@ fn cmd_test(args: &[String]) -> ExitCode {
 
     let root_str = target.unwrap_or_else(|| ".".to_string());
     let root_path = Path::new(&root_str);
-    let packages: Vec<PathBuf> = if recursive {
+    let packages: Vec<PathBuf> = if workspace_mode {
+        match tenon_syntax::resolve_workspace_member_dirs(root_path) {
+            Ok(ps) if !ps.is_empty() => ps,
+            Ok(_) => {
+                eprintln!("No workspace members found under `{}`.", root_str);
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return ExitCode::from(1);
+            }
+        }
+    } else if recursive {
         match discover_test_packages(root_path) {
             Ok(ps) if !ps.is_empty() => ps,
             Ok(_) => {
@@ -3645,22 +3687,41 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "lock" => {
-            let dir = PathBuf::from(args.get(1).map(|s| s.as_str()).unwrap_or("."));
-            match tenon_syntax::generate_lockfile(&dir) {
-                Ok((content, count)) => {
-                    let lock_path = dir.join("tenon.lock");
-                    if let Err(e) = fs::write(&lock_path, content) {
-                        eprintln!("failed to write `{}`: {}", lock_path.display(), e);
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match tenon_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
                         return ExitCode::from(1);
                     }
-                    println!("Locked {} package(s) -> `{}`", count, lock_path.display());
-                    ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    ExitCode::from(1)
+            } else {
+                vec![dir]
+            };
+            for tdir in targets {
+                match tenon_syntax::generate_lockfile(&tdir) {
+                    Ok((content, count)) => {
+                        let lock_path = tdir.join("tenon.lock");
+                        if let Err(e) = fs::write(&lock_path, content) {
+                            eprintln!("failed to write `{}`: {}", lock_path.display(), e);
+                            return ExitCode::from(1);
+                        }
+                        println!("Locked {} package(s) -> `{}`", count, lock_path.display());
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
                 }
             }
+            ExitCode::SUCCESS
         }
         "verify" => {
             let dir = PathBuf::from(args.get(1).map(|s| s.as_str()).unwrap_or("."));
@@ -3757,6 +3818,7 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         "sync" => {
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
             let dir = PathBuf::from(
                 args.get(1)
                     .filter(|a| !a.starts_with('-'))
@@ -3768,24 +3830,37 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 .find(|w| w[0] == "--registry")
                 .map(|w| w[1].clone());
             let offline = args.iter().any(|a| a == "--offline");
-            match tenon_syntax::sync_dependencies_with_options(&dir, reg.as_deref(), offline) {
-                Ok(synced) => {
-                    println!(
-                        "Synced {} dependency(ies) in `{}`{}",
-                        synced.len(),
-                        dir.display(),
-                        if offline { " (offline)" } else { "" }
-                    );
-                    for (name, p) in synced {
-                        println!("  {} -> {}", name, p.display());
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match tenon_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
                     }
-                    ExitCode::SUCCESS
                 }
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    ExitCode::from(1)
+            } else {
+                vec![dir]
+            };
+            for tdir in targets {
+                match tenon_syntax::sync_dependencies_with_options(&tdir, reg.as_deref(), offline) {
+                    Ok(synced) => {
+                        println!(
+                            "Synced {} dependency(ies) in `{}`{}",
+                            synced.len(),
+                            tdir.display(),
+                            if offline { " (offline)" } else { "" }
+                        );
+                        for (name, p) in synced {
+                            println!("  {} -> {}", name, p.display());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
                 }
             }
+            ExitCode::SUCCESS
         }
         "vendor" => {
             let dir = PathBuf::from(

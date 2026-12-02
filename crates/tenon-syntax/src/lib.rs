@@ -14,14 +14,14 @@ pub use derive::expand_derives;
 pub use layout::*;
 pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{
-    DepSpec, LoadMode, LockedPackage, RegistryConfig, TenonManifest, compare_semver,
-    credentials_file_path, discover_test_packages, find_enclosing_manifest,
+    DepSpec, LoadMode, LockedPackage, RegistryConfig, TenonManifest, build_git_auth_args,
+    compare_semver, credentials_file_path, discover_test_packages, find_enclosing_manifest,
     find_enclosing_workspace, format_dep_tree, generate_lockfile, hash_package_dir, http_request,
     http_request_with_auth, is_test_source_file, load_credentials, load_package,
     load_package_with_config, load_package_with_overlays, pack_package_json, remove_credential,
-    resolve_auth_token, resolve_dep_dir, save_credential, semver_matches, sync_all_dependencies,
-    sync_dependencies_with_options, sync_git_dependencies, tenon_cache_root, unpack_package_json,
-    vendor_dependencies, verify_lockfile,
+    resolve_auth_token, resolve_dep_dir, resolve_workspace_member_dirs, save_credential,
+    semver_matches, sync_all_dependencies, sync_dependencies_with_options, sync_git_dependencies,
+    tenon_cache_root, unpack_package_json, vendor_dependencies, verify_lockfile,
 };
 pub use span::{ParseError, Span};
 
@@ -584,5 +584,55 @@ comptime {
             })
             .collect();
         assert_eq!(eq_impls.len(), 1, "user @derive_impl(Eq) must override derive.rs without duplicate impl");
+    }
+
+    #[test]
+    fn binary_package_bundle_private_git_auth_and_workspace_members() {
+        // 1. Workspace member discovery on repo root `tenon.toml`
+        let ws_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..");
+        let members = resolve_workspace_member_dirs(&ws_root)
+            .expect("workspace member dirs must resolve cleanly");
+        assert!(
+            members.len() >= 4,
+            "expected at least 4 ecosystem workspace members, got {:?}",
+            members
+        );
+
+        // 2. Private Git HTTPS auth args (zero secret leak into URLs) vs SSH passthrough
+        let bearer = build_git_auth_args("https://git.corp.internal/org/repo.git", Some("ghp_secret123"));
+        assert_eq!(bearer, vec!["-c", "http.extraHeader=Authorization: Bearer ghp_secret123"]);
+        let basic = build_git_auth_args("https://git.corp.internal/org/repo.git", Some("x-access-token:tok"));
+        assert_eq!(basic.len(), 2);
+        assert!(basic[1].starts_with("http.extraHeader=Authorization: Basic "));
+        assert!(build_git_auth_args("git@git.corp.internal:org/repo.git", Some("tok")).is_empty());
+        assert!(build_git_auth_args("https://git.corp.internal/org/repo.git", None).is_empty());
+
+        // 3. Binary + UTF-8 package bundle round-trip + SHA-256 tamper rejection
+        let tmp = std::env::temp_dir().join(format!("tenon_bin_pkg_test_{}", std::process::id()));
+        let src_dir = tmp.join("src_pkg");
+        let dst_dir = tmp.join("dst_pkg");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(src_dir.join("assets")).unwrap();
+        std::fs::write(
+            src_dir.join("tenon.toml"),
+            "[package]\nname = \"binpkg\"\nversion = \"0.1.0\"\ninclude = [\"assets/blob.bin\"]\n",
+        )
+        .unwrap();
+        std::fs::write(src_dir.join("lib.tn"), "pub pure fn id(x Int) Int { x }\n").unwrap();
+        let raw_bin: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0x42, 0x13, 0x37];
+        std::fs::write(src_dir.join("assets/blob.bin"), &raw_bin).unwrap();
+
+        let (digest, bundle_json) = pack_package_json(&src_dir, "binpkg", "0.1.0")
+            .expect("pack_package_json must encode binary assets via base64");
+        assert!(bundle_json.contains("\"encoding\": \"base64\""));
+        let unpacked_digest = unpack_package_json(bundle_json.as_bytes(), &dst_dir, Some(&digest))
+            .expect("unpack_package_json must decode binary assets and verify SHA-256");
+        assert_eq!(unpacked_digest, digest);
+        assert_eq!(std::fs::read(dst_dir.join("assets/blob.bin")).unwrap(), raw_bin);
+
+        // Tamper with expected digest -> MUST fail closed
+        assert!(unpack_package_json(bundle_json.as_bytes(), &dst_dir, Some("0000000000000000")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -257,6 +257,56 @@ pub fn find_enclosing_workspace(start: &Path) -> Result<Option<TenonManifest>, S
     Ok(None)
 }
 
+/// Resolve all member package directories declared in the enclosing `[workspace] members = [...]`
+/// manifest (supports exact relative paths as well as `dir/*` wildcard suffixes).
+pub fn resolve_workspace_member_dirs(start: &Path) -> Result<Vec<PathBuf>, String> {
+    let ws = find_enclosing_workspace(start)?.ok_or_else(|| {
+        format!(
+            "no `[workspace]` manifest with `members` found enclosing `{}`",
+            start.display()
+        )
+    })?;
+    if ws.workspace_members.is_empty() {
+        return Err(format!(
+            "workspace manifest `{}` declares no `members`",
+            ws.root_dir.join("tenon.toml").display()
+        ));
+    }
+    let mut out = Vec::new();
+    for pat in &ws.workspace_members {
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let parent = ws.root_dir.join(prefix);
+            let mut subdirs: Vec<PathBuf> = fs::read_dir(&parent)
+                .map_err(|e| format!("failed to read workspace glob `{}`: {}", parent.display(), e))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join("tenon.toml").is_file())
+                .collect();
+            subdirs.sort();
+            for d in subdirs {
+                let canon = fs::canonicalize(&d).unwrap_or(d);
+                if !out.contains(&canon) {
+                    out.push(canon);
+                }
+            }
+        } else {
+            let mdir = ws.root_dir.join(pat);
+            if !mdir.is_dir() {
+                return Err(format!(
+                    "workspace member `{}` does not exist (`{}`)",
+                    pat,
+                    mdir.display()
+                ));
+            }
+            let canon = fs::canonicalize(&mdir).unwrap_or(mdir);
+            if !out.contains(&canon) {
+                out.push(canon);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn strip_toml_comment(line: &str) -> &str {
     let mut in_str = false;
     let mut escaped = false;
@@ -2430,6 +2480,7 @@ pub fn http_request_with_auth(
 }
 
 /// Packs a Tenon package directory into a canonical JSON bundle `{name, version, digest, files}`
+/// supporting BOTH UTF-8 source files AND arbitrary binary assets (`{"encoding":"base64","data":...}`),
 /// and returns `(sha256_digest, bundle_json)`.
 pub fn pack_package_json(dir: &Path, name: &str, version: &str) -> Result<(String, String), String> {
     let digest = hash_package_dir(dir)?;
@@ -2443,9 +2494,23 @@ pub fn pack_package_json(dir: &Path, name: &str, version: &str) -> Result<(Strin
             .unwrap_or(&f)
             .to_string_lossy()
             .replace('\\', "/");
-        let content = fs::read_to_string(&f)
+        let raw = fs::read(&f)
             .map_err(|e| format!("failed to read `{}`: {}", f.display(), e))?;
-        file_map.insert(rel, serde_json::Value::String(content));
+        match String::from_utf8(raw) {
+            Ok(content) => {
+                file_map.insert(rel, serde_json::Value::String(content));
+            }
+            Err(e) => {
+                let b64 = base64_encode_bytes(&e.into_bytes());
+                file_map.insert(
+                    rel,
+                    serde_json::json!({
+                        "encoding": "base64",
+                        "data": b64,
+                    }),
+                );
+            }
+        }
     }
     let bundle = serde_json::json!({
         "name": name,
@@ -2457,7 +2522,8 @@ pub fn pack_package_json(dir: &Path, name: &str, version: &str) -> Result<(Strin
     Ok((digest, json))
 }
 
-/// Unpacks a Tenon package JSON bundle safely into `dest` and verifies SHA-256 integrity (Fail-Closed).
+/// Unpacks a Tenon package JSON bundle (supporting UTF-8 and base64 binary assets) safely into `dest`
+/// and verifies SHA-256 integrity (Fail-Closed).
 pub fn unpack_package_json(
     json_bytes: &[u8],
     dest: &Path,
@@ -2485,15 +2551,31 @@ pub fn unpack_package_json(
             let _ = fs::remove_dir_all(&staging);
             return Err(format!("FAIL-CLOSED: unsafe package path `{}` rejected", rel));
         }
-        let Some(content) = content_v.as_str() else {
+        let bytes: Vec<u8> = if let Some(content) = content_v.as_str() {
+            content.as_bytes().to_vec()
+        } else if let Some(obj) = content_v.as_object() {
+            let enc = obj.get("encoding").and_then(|v| v.as_str()).unwrap_or("");
+            let data = obj.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            if enc != "base64" {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!("unsupported payload encoding `{}` for `{}`", enc, rel));
+            }
+            match base64_decode_str(data) {
+                Ok(bs) => bs,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(format!("invalid base64 payload for `{}`: {}", rel, e));
+                }
+            }
+        } else {
             let _ = fs::remove_dir_all(&staging);
-            return Err(format!("invalid non-string file payload for `{}`", rel));
+            return Err(format!("invalid file payload for `{}`", rel));
         };
         let target = staging.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::write(&target, content).map_err(|e| e.to_string())?;
+        fs::write(&target, &bytes).map_err(|e| e.to_string())?;
     }
     let actual_digest = hash_package_dir(&staging)?;
     if let Some(exp) = expected_digest {
@@ -2557,6 +2639,64 @@ fn base64_encode_bytes(input: &[u8]) -> String {
         out.push(if chunk.len() > 2 { TBL[(triple & 0x3F) as usize] as char } else { '=' });
     }
     out
+}
+
+fn base64_decode_str(input: &str) -> Result<Vec<u8>, String> {
+    let val_of = |c: u8| -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            other => Err(format!("invalid base64 byte 0x{:02x}", other)),
+        }
+    };
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if clean.len() % 4 != 0 {
+        return Err("base64 length must be a multiple of 4".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks(4) {
+        let v0 = val_of(chunk[0])?;
+        let v1 = val_of(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { val_of(chunk[2])? };
+        let v3 = if pad3 { 0 } else { val_of(chunk[3])? };
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !pad2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !pad3 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Builds zero-leak `git -c http.extraHeader=...` arguments for authenticated HTTPS clones
+/// without ever embedding credentials in remote URLs or `.git/config`.
+pub fn build_git_auth_args(git_url: &str, token: Option<&str>) -> Vec<String> {
+    if !(git_url.starts_with("http://") || git_url.starts_with("https://")) {
+        return Vec::new();
+    }
+    let Some(tok) = token.filter(|t| !t.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let hdr = if tok.contains(':') {
+        format!(
+            "http.extraHeader=Authorization: Basic {}",
+            base64_encode_bytes(tok.as_bytes())
+        )
+    } else {
+        format!("http.extraHeader=Authorization: Bearer {}", tok)
+    };
+    vec!["-c".to_string(), hdr]
 }
 
 /// Fetches direct AND transitive `git` / HTTP / local registry dependencies declared in `tenon.toml`
@@ -2666,18 +2806,9 @@ pub fn sync_dependencies_with_options(
                     }
                     let mut clone_cmd = std::process::Command::new("git");
                     clone_cmd.env("GIT_TERMINAL_PROMPT", "0");
-                    if git_url.starts_with("http://") || git_url.starts_with("https://") {
-                        if let Some(tok) = resolve_auth_token(git_url, spec.auth_env.as_deref(), true) {
-                            let hdr = if tok.contains(':') {
-                                format!(
-                                    "http.extraHeader=Authorization: Basic {}",
-                                    base64_encode_bytes(tok.as_bytes())
-                                )
-                            } else {
-                                format!("http.extraHeader=Authorization: Bearer {}", tok)
-                            };
-                            clone_cmd.args(["-c", &hdr]);
-                        }
+                    let tok = resolve_auth_token(git_url, spec.auth_env.as_deref(), true);
+                    for a in build_git_auth_args(git_url, tok.as_deref()) {
+                        clone_cmd.arg(a);
                     }
                     clone_cmd.arg("clone");
                     if spec.rev.is_none() {
