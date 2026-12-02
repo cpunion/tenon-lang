@@ -72,6 +72,109 @@ pub fn solve_distributed_manifest(
                 if r.attrs.iter().any(|a| a.name == "partition") {
                     partitioned_entities.push(r.name.clone());
                 }
+                if r.attrs.iter().any(|a| a.name == "stream") {
+                    let durability = attr_ident_or_str(&r.attrs, "stream", "durability")
+                        .unwrap_or_else(|| "Volatile".into());
+                    let db_writes = attr_int(&r.attrs, "stream", "db_writes").unwrap_or(0);
+                    let slow_consumer = attr_ident_or_str(&r.attrs, "stream", "slow_consumer")
+                        .unwrap_or_else(|| "DropAndResync".into());
+                    if durability == "Volatile" && db_writes > 0 {
+                        errors.push(Diagnostic {
+                            code: "P2010".into(),
+                            message: format!(
+                                "volatile stream `{}` forbids per-delta DB writes (found db_writes = {})",
+                                r.name, db_writes
+                            ),
+                            span: r.span,
+                            notes: vec!["set `db_writes = 0` to keep hot token streams off AuthorityTxn".into()],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    streams.push(ResolvedStreamSpec {
+                        name: r.name.clone(),
+                        durability,
+                        db_writes_per_delta: db_writes as u64,
+                        slow_consumer_policy: slow_consumer,
+                    });
+                }
+                if let Some(sv) = r.attrs.iter().find(|a| a.name == "sync_view" || a.name == "view") {
+                    let sync_id = sv
+                        .args
+                        .first()
+                        .and_then(|arg| match &arg.value.kind {
+                            ExprKind::Str(s) if arg.key.is_none() => Some(s.clone()),
+                            _ => None,
+                        })
+                        .or_else(|| attr_ident_or_str(&r.attrs, &sv.name, "sync_id"))
+                        .unwrap_or_else(|| r.name.clone());
+                    let durability = attr_ident_or_str(&r.attrs, &sv.name, "durability")
+                        .unwrap_or_else(|| "Reconstructible".into());
+                    let max_items = attr_int(&r.attrs, &sv.name, "max_items")
+                        .or_else(|| attr_int(&r.attrs, &sv.name, "window"))
+                        .unwrap_or(64) as u64;
+                    let max_frame = attr_bytes(&r.attrs, &sv.name, "max_frame").unwrap_or(4 * 1024 * 1024);
+                    let max_payload = attr_bytes(&r.attrs, &sv.name, "max_payload").unwrap_or(max_frame);
+                    let journal_budget = attr_bytes(&r.attrs, &sv.name, "journal_budget");
+                    let offline_recovery = attr_ident_or_str(&r.attrs, &sv.name, "offline_recovery")
+                        .unwrap_or_else(|| "BoundedReset".into());
+                    if journal_budget.is_some() && offline_recovery == "NeverReset" {
+                        errors.push(Diagnostic {
+                            code: "P2014".into(),
+                            message: format!(
+                                "unsatisfiable sync protocol constraints on `{}`: `offline_recovery = NeverReset` contradicts bounded `journal_budget`",
+                                r.name
+                            ),
+                            span: r.span,
+                            notes: vec![
+                                "under arbitrary offline duration, a bounded journal will advance `floor` past stale checkpoints".into(),
+                                "change `offline_recovery` to `BoundedReset` (enables 410 reset_required + staging rebuild)".into(),
+                            ],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    let archetype = if durability == "Volatile" {
+                        SyncArchetypeKind::VolatilePrefixDelta
+                    } else if durability == "ImmutableByDigest" {
+                        SyncArchetypeKind::DigestRefBlob
+                    } else if max_payload > max_frame || journal_budget.is_some() {
+                        SyncArchetypeKind::FencedIncremental
+                    } else {
+                        SyncArchetypeKind::SnapshotReplace
+                    };
+                    views.push(ResolvedViewSpec {
+                        name: r.name.clone(),
+                        sync_id,
+                        archetype,
+                        max_items,
+                        max_payload_bytes: max_payload,
+                        max_frame_bytes: max_frame,
+                        journal_budget_bytes: journal_budget,
+                        bounded_reset: offline_recovery == "BoundedReset",
+                        uses_anti_join_overlay: attr_ident_or_str(&r.attrs, &sv.name, "anti_join").is_some(),
+                    });
+                }
+                if r.attrs.iter().any(|a| a.name == "subscriber" || a.name == "client_binding" || a.name == "channel_binding") {
+                    let bound_view = attr_ident_or_str(&r.attrs, "subscriber", "bind")
+                        .or_else(|| attr_ident_or_str(&r.attrs, "client_binding", "bind"))
+                        .unwrap_or_default();
+                    if r.attrs.iter().any(|a| a.name == "client_binding" || a.name == "subscriber") {
+                        let coalesce_ms = attr_int(&r.attrs, "subscriber", "coalesce_ms")
+                            .or_else(|| attr_int(&r.attrs, "client_binding", "coalesce_ms"))
+                            .map(|v| v as u64);
+                        subscribers.push(ResolvedSubscriberSpec {
+                            name: r.name.clone(),
+                            kind: "client".into(),
+                            channel_id: None,
+                            bound_view: bound_view.clone(),
+                            coalesce_ms,
+                            throttle_ms: None,
+                            split_bytes: None,
+                            debounce_cards_ms: None,
+                            dead_stream_eliminated: false,
+                            persist_overlay_forbidden: true,
+                        });
+                    }
+                }
             }
             Item::Stream(s) => {
                 let durability = attr_ident_or_str(&s.attrs, "stream", "durability")
@@ -275,8 +378,15 @@ fn attr_int(attrs: &[Attr], attr_name: &str, key: &str) -> Option<i64> {
     let arg = a.args.iter().find(|x| x.key.as_deref() == Some(key))?;
     match &arg.value.kind {
         ExprKind::Int(n) => Some(*n),
+        ExprKind::UnitValue { value, .. } => Some(*value),
         _ => None,
     }
+}
+
+fn attr_bytes(attrs: &[Attr], attr_name: &str, key: &str) -> Option<u64> {
+    let a = attrs.iter().find(|x| x.name == attr_name)?;
+    let arg = a.args.iter().find(|x| x.key.as_deref() == Some(key))?;
+    expr_bytes(&arg.value)
 }
 
 fn prop_str(props: &[(String, Expr)], key: &str) -> Option<String> {
@@ -336,4 +446,44 @@ fn find_pacing_call_ms(pacing: &[(String, Expr)], fn_name: &str) -> Option<u64> 
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attribute_converged_stream_view_subscriber_records_pass_and_catch_contradictions() {
+        let good = parse(
+            r#"
+@stream(durability = "Volatile", db_writes = 0, slow_consumer = "DropAndResync")
+pub record TokenStream { seq Int }
+
+@sync_view("session.msg_list", max_items = 50, max_payload = 16MiB, max_frame = 4MiB, journal_budget = 16MiB, offline_recovery = "BoundedReset")
+pub record MsgView { count Int }
+
+@subscriber(bind = "MsgView", coalesce_ms = 33)
+pub record WebClient { id Int }
+"#,
+        )
+        .unwrap();
+        let manifest = solve_distributed_manifest(&good)
+            .expect("valid attribute-based sync manifest must solve")
+            .expect("must produce manifest");
+        assert_eq!(manifest.streams.len(), 1);
+        assert_eq!(manifest.views.len(), 1);
+        assert_eq!(manifest.views[0].archetype, SyncArchetypeKind::FencedIncremental);
+        assert_eq!(manifest.subscribers.len(), 1);
+        assert_eq!(manifest.subscribers[0].coalesce_ms, Some(33));
+
+        let bad = parse(
+            r#"
+@sync_view("bad.view", journal_budget = 4MiB, offline_recovery = "NeverReset")
+pub record BadView { x Int }
+"#,
+        )
+        .unwrap();
+        let errs = solve_distributed_manifest(&bad).unwrap_err();
+        assert!(errs.iter().any(|d| d.code == "P2014"), "expected P2014, got {:?}", errs);
+    }
 }
