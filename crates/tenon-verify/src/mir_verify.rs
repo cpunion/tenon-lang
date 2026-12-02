@@ -1034,6 +1034,40 @@ pub struct HybridVerifySummary {
 pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport, HybridVerifySummary) {
     let mut report = crate::checker::check_program(program);
     let mir_rep = verify_program_via_mir(program);
+    let mir_prog = lower_program_to_mir(program);
+    let mut decl_map: BTreeMap<String, &FnDecl> = BTreeMap::new();
+    let mut type_aliases: BTreeMap<String, &TypeAliasDecl> = BTreeMap::new();
+    let mut global_consts: BTreeMap<String, &ConstDecl> = BTreeMap::new();
+    let mut records: BTreeMap<String, &RecordDecl> = BTreeMap::new();
+    for item in &program.items {
+        match item {
+            Item::Fn(f) => {
+                decl_map.insert(f.name.clone(), f);
+            }
+            Item::TypeAlias(ta) => {
+                type_aliases.insert(ta.name.clone(), ta);
+            }
+            Item::Const(c) => {
+                global_consts.insert(c.name.clone(), c);
+            }
+            Item::Record(r) => {
+                records.insert(r.name.clone(), r);
+            }
+            _ => {}
+        }
+    }
+    let mir_fn_map: BTreeMap<String, &MirFunction> = mir_prog
+        .functions
+        .iter()
+        .map(|mf| (mf.name.clone(), mf))
+        .collect();
+    let ext_ctx = crate::mir_verify_ext::ExtMirCtx {
+        decl_map: &decl_map,
+        type_aliases: &type_aliases,
+        global_consts: &global_consts,
+        records: &records,
+    };
+
     let mut summary = HybridVerifySummary::default();
     let fn_spans: BTreeMap<String, Span> = program
         .items
@@ -1044,7 +1078,43 @@ pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport,
         })
         .collect();
 
+    let mut handled_fns: BTreeSet<String> = BTreeSet::new();
+    let mut effective_results: Vec<MirFnVerifyResult> = Vec::with_capacity(mir_rep.results.len());
     for r in mir_rep.results {
+        handled_fns.insert(r.fn_name.clone());
+        let final_outcome = match r.outcome {
+            MirVerifyOutcome::Unsupported(_) => {
+                if let (Some(&fdecl), Some(&mf)) = (decl_map.get(&r.fn_name), mir_fn_map.get(&r.fn_name)) {
+                    crate::mir_verify_ext::verify_single_fn_via_mir_ext(fdecl, mf, &ext_ctx)
+                } else {
+                    r.outcome
+                }
+            }
+            other => other,
+        };
+        effective_results.push(MirFnVerifyResult {
+            fn_name: r.fn_name,
+            outcome: final_outcome,
+        });
+    }
+    // Also cover functions with float/list/refined-record return refinements that Milestone-3 skipped!
+    for mf in &mir_prog.functions {
+        if handled_fns.contains(&mf.name) {
+            continue;
+        }
+        let Some(&fdecl) = decl_map.get(&mf.name) else {
+            continue;
+        };
+        let outcome = crate::mir_verify_ext::verify_single_fn_via_mir_ext(fdecl, mf, &ext_ctx);
+        if !matches!(outcome, MirVerifyOutcome::Unsupported(_)) {
+            effective_results.push(MirFnVerifyResult {
+                fn_name: mf.name.clone(),
+                outcome,
+            });
+        }
+    }
+
+    for r in effective_results {
         match r.outcome {
             MirVerifyOutcome::Proved => {
                 summary.mir_proved += 1;

@@ -2910,7 +2910,7 @@ fn cmd_cache(args: &[String]) -> ExitCode {
 
 fn cmd_pkg(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("usage: tenon pkg <init|lock|verify|tree|update|audit|add|sync|vendor|publish|search|login|logout|serve|check> [dir] [--workspace]");
+        eprintln!("usage: tenon pkg <init|lock|verify|tree|update|audit|export-repo|add|sync|vendor|publish|search|login|logout|serve|check> [dir] [--workspace]");
         return ExitCode::from(2);
     }
     match args[0].as_str() {
@@ -3419,6 +3419,61 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         }
+        "export-repo" => {
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let out_base = args
+                .windows(2)
+                .find(|w| w[0] == "--out" || w[0] == "-o")
+                .map(|w| PathBuf::from(&w[1]));
+            let Some(out_root) = out_base else {
+                eprintln!("usage: tenon pkg export-repo [dir] [--workspace] --out <dest_dir>");
+                return ExitCode::from(2);
+            };
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match tenon_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                vec![dir]
+            };
+            for tdir in targets {
+                let dest = if workspace_mode {
+                    let sub = tdir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("package");
+                    out_root.join(sub)
+                } else {
+                    out_root.clone()
+                };
+                match tenon_syntax::export_standalone_package_repo(&tdir, &dest) {
+                    Ok((pkg_name, locked, digest)) => {
+                        println!(
+                            "Exported standalone repo `{}` (locked={}, sha256={}) -> `{}`",
+                            pkg_name,
+                            locked,
+                            &digest[..16.min(digest.len())],
+                            dest.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
         "add" => {
             if args.len() < 2 {
                 eprintln!("usage: tenon pkg add <name> [--path <dir>] [--git <url> [--rev <r>]] [--version <v>] [--registry <url>] [--dir <pkg_dir>]");
@@ -3590,7 +3645,7 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
         }
         other => {
-            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|update|audit|add|sync|vendor|publish|search|login|logout|serve|check|info)", other);
+            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|update|audit|export-repo|add|sync|vendor|publish|search|login|logout|serve|check|info)", other);
             ExitCode::from(2)
         }
     }

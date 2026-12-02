@@ -1,3 +1,4 @@
 [package]
 name = "tenon_ai"
 version = "0.1.0"
+include = ["nccl_shim.c"]

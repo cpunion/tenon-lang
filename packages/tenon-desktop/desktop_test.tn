@@ -3,6 +3,7 @@
 import "std/core/ops.tn"
 import "std/encoding/json.tn"
 import "std/ui/scene.tn"
+import "std/ui/font_raster.tn"
 
 test fn test_webview_ipc_and_state_machine_zero_leaks() {
     let rect = NativeWindowRect { x = 0 as Int32, y = 0 as Int32, width = 1280 as Int32, height = 720 as Int32 }
@@ -101,4 +102,29 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
     }
     let clipped = scene_clip_quads(SceneGraph { width = 200, height = 200, quads = [q0] }, ClipRect { x = 50.0, y = 50.0, w = 100.0, h = 100.0 })
     assert len(clipped.quads) == 1 && (clipped.quads[0].w as Float) == 50.0
+
+    // 6. Verified Glyph Bitmap Rasterizer & Pixel Atlas Blitting (`std/ui/font_raster.tn`)
+    let atlas0 = glyph_atlas_buffer_new(64, 64)
+    match rasterize_text_run(atlas0, "HI HAT", 10.0, 20.0, 2.0) {
+        Ok(run) => {
+            assert len(run.quads) == 6
+            // 'H' appears twice -> deduplicated into only 5 unique glyph rects in shelf packer!
+            assert len(run.atlas.packer.glyphs) == 5
+            assert len(run.atlas.pixels) == 64 * 64
+            // Top-left pixel of 'H' at (0, 0) must be lit (255)!
+            assert run.atlas.pixels[0] == 255
+        }
+        Err(_) => { assert false }
+    }
+
+    // 7. Interactive Bidirectional Desktop WebView Session (`tenon://` assets + JS push log)
+    let sess0 = desktop_app_session_new("Tenon Studio Pro")
+    match resolve_virtual_asset(sess0.assets, "tenon://app/index.html") {
+        Ok(a) => { assert a.body.contains("bridge.js") }
+        Err(_) => { assert false }
+    }
+    let (sess1, _) = desktop_session_handle_ipc(sess0, json_encode(IpcRequest { id = 10, cmd = "increment", payload = "" }))
+    let (sess2, _) = desktop_session_handle_ipc(sess1, json_encode(IpcRequest { id = 11, cmd = "switch_view", payload = "inspector" }))
+    assert sess2.ipc_handled == 2 && sess2.state.counter == 1 && sess2.state.active_view == "inspector"
+    assert len(sess2.js_eval_log) == 2 && sess2.js_eval_log[0].contains("window.__tenonOnReply(")
 }

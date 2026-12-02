@@ -6,6 +6,7 @@ import "std/db/pool.tn"
 import "std/db/postgres.tn"
 import "std/db/sqlite.tn"
 import "std/net/http2.tn"
+import "std/net/tls.tn"
 import "std/net/ws.tn"
 
 fn borrow_and_auto_return(pool ConnPool[Int]) Int {
@@ -180,4 +181,116 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     // 13. WebSocket RFC 6455 accept key & frame round-trip
     let ws_acc = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
     assert ws_acc == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    // 14. TLS ALPN RFC 7301 wire-format encoding (`["h2", "http/1.1"]`)
+    match tls_encode_alpn_wire(["h2", "http/1.1"]) {
+        Ok(wire) => {
+            assert bytes_len(wire) == 12
+            assert (bytes_get(wire, 0) as Int) == 2 && (bytes_get(wire, 1) as Int) == 104
+            assert (bytes_get(wire, 3) as Int) == 8 && (bytes_get(wire, 4) as Int) == 104
+        }
+        Err(_) => { assert false }
+    }
+
+    // 15. RFC 7541 HPACK Static + Bounded Dynamic Table Round-Trip & Eviction Invariant
+    let enc_tbl0 = hpack_table_new(128)
+    let dec_tbl0 = hpack_table_new(128)
+    let req_hdrs = [
+        H2Header { name = ":method", value = "POST" },
+        H2Header { name = ":path", value = "/v1/orders" },
+        H2Header { name = "x-tenant", value = "acme" }
+    ]
+    let he1 = hpack_encode_headers(enc_tbl0, req_hdrs)
+    match hpack_decode_headers(dec_tbl0, he1.block) {
+        Ok(hd1) => {
+            assert len(hd1.headers) == 3
+            assert hd1.headers[0].name == ":method" && hd1.headers[0].value == "POST"
+            assert hd1.headers[1].value == "/v1/orders" && hd1.headers[2].value == "acme"
+            assert hd1.table.current_bytes <= hd1.table.max_bytes
+            // Second request reuses dynamic table entries (much smaller wire size!)
+            let he2 = hpack_encode_headers(he1.table, req_hdrs)
+            assert bytes_len(he2.block) < bytes_len(he1.block)
+            match hpack_decode_headers(hd1.table, he2.block) {
+                Ok(hd2) => { assert len(hd2.headers) == 3 && hd2.headers[2].value == "acme" }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // 16. Full RFC 9113 HTTP/2 Multiplexed Connection State Machine + 32-Stream Concurrency Stress Test!
+    var srv = h2_conn_new()
+    var cli_hpack = hpack_table_new(4096)
+
+    // Handshake SETTINGS + PING ACK
+    let set_bytes = h2_encode_setting(H2_SETTING_MAX_CONCURRENT_STREAMS, 64)
+    match h2_decode_frame(set_bytes, 0) {
+        Ok(sf) => {
+            match h2_conn_process_frame(srv, sf) {
+                Ok(sr) => {
+                    srv = sr.conn
+                    assert srv.max_concurrent_streams == 64 && bytes_len(sr.outbound_frames) == 9
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+    let ping_bytes = h2_encode_ping(false, text_to_bytes("12345678"))
+    match h2_decode_frame(ping_bytes, 0) {
+        Ok(pf) => {
+            match h2_conn_process_frame(srv, pf) {
+                Ok(pr) => {
+                    srv = pr.conn
+                    assert bytes_len(pr.outbound_frames) == 17
+                }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+
+    // Multiplex 32 concurrent streams (interleaved HEADERS + DATA + flow-control WINDOW_UPDATE + responses)
+    var s_idx = 0
+    while s_idx < 32 {
+        let sid Positive = 1 + s_idx * 2
+        let he = hpack_encode_headers(cli_hpack, [
+            H2Header { name = ":method", value = "GET" },
+            H2Header { name = ":path", value = "/health" }
+        ])
+        cli_hpack = he.table
+        let hf_bytes = h2_encode_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, sid, he.block)
+        let df_bytes = h2_encode_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, sid, text_to_bytes("ping"))
+        match h2_decode_frame(hf_bytes, 0) {
+            Ok(hf) => {
+                match h2_conn_process_frame(srv, hf) {
+                    Ok(r1) => { srv = r1.conn }
+                    Err(_) => { assert false }
+                }
+            }
+            Err(_) => { assert false }
+        }
+        match h2_decode_frame(df_bytes, 0) {
+            Ok(df) => {
+                match h2_conn_process_frame(srv, df) {
+                    Ok(r2) => {
+                        srv = r2.conn
+                        assert r2.completed_sid == sid && bytes_len(r2.outbound_frames) == 26
+                    }
+                    Err(_) => { assert false }
+                }
+            }
+            Err(_) => { assert false }
+        }
+        let resp_hdrs = [H2Header { name = ":status", value = "200" }]
+        match h2_conn_encode_response(srv, sid, resp_hdrs, text_to_bytes("ok")) {
+            Ok(r3) => {
+                srv = r3.conn
+                assert bytes_len(r3.outbound_frames) > 18
+            }
+            Err(_) => { assert false }
+        }
+        s_idx += 1
+    }
+    assert srv.last_stream_id == 63 && h2_count_active_streams(srv.streams) == 0
 }

@@ -224,6 +224,9 @@ jobs:
           ./target/release/tenon check --mir-verify --workspace
           ./target/release/tenon test --workspace
           ./target/release/tenon pkg audit --workspace
+          ./target/release/tenon pkg export-repo --workspace --out "$RUNNER_TEMP/split_repos"
+          ./target/release/tenon check examples/showcase/language_tour.tn
+          ./target/release/tenon run examples/showcase/language_tour.tn | grep -q "live_objects=0"
 
       - name: Verify binary size report (--size --report-size) and LLDB/GDB pretty-printer self-tests
         run: |
@@ -277,13 +280,14 @@ jobs:
           clang -O2 -Wall -Wextra -c std/gpu/window/glfw_vulkan_window.c -o /tmp/glfw_win.o
           clang -O2 -Wall -Wextra -Werror -c packages/tenon-desktop/webview_linux.c -o /tmp/webview_linux.o
           clang -O2 -Wall -Wextra -Werror -c packages/tenon-desktop/webview_windows.c -o /tmp/webview_windows.o
+          clang -O2 -Wall -Wextra -Werror -c packages/tenon-ai/nccl_shim.c -o /tmp/nccl_shim.o
           clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
           /tmp/rocm-self-test
           if [ "${RUNNER_OS:-}" = "macOS" ]; then
             clang -O2 -fobjc-arc -Wall -Wextra -Werror -c packages/tenon-desktop/webview_macos.m -o /tmp/webview_macos.o
             rm -f /tmp/webview_macos.o
           fi
-          rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o /tmp/webview_linux.o /tmp/webview_windows.o /tmp/rocm-self-test
+          rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o /tmp/webview_linux.o /tmp/webview_windows.o /tmp/nccl_shim.o /tmp/rocm-self-test
 
   rocm-hiprtc:
     name: Compile ROCm kernels with HIPRTC
