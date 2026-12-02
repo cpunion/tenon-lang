@@ -402,6 +402,103 @@ pure fn _tg_exp_f64(x Float) Float {
     r * r
 }
 
+pure fn _tg_sin_f64(x Float) Float {
+    let two_pi = 6.283185307179586
+    let pi = 3.141592653589793
+    var t = x
+    let turns = (t / two_pi) as Int
+    t = t - (turns as Float) * two_pi
+    if t > pi { t = t - two_pi }
+    if t < -pi { t = t + two_pi }
+    let t2 = t * t
+    var term = t
+    var sum = t
+    var k = 1
+    while k <= 11 {
+        let d1 = (2 * k) as Float
+        let d2 = (2 * k + 1) as Float
+        term = -term * t2 / (d1 * d2)
+        sum = sum + term
+        k += 1
+    }
+    sum
+}
+
+pure fn _tg_cos_f64(x Float) Float {
+    _tg_sin_f64(x + 1.5707963267948966)
+}
+
+pure fn _tg_gqa_attention_impl[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
+    requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
+    requires len(q.data) == q.rows * q.cols
+    ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
+{
+    let s = q.rows
+    let dq = q.cols
+    let dk = k.cols
+    let count = s * dq
+    var out List[DType] = list_filled(count, q.data[0])
+    comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        if len(k.data) != s * dk || len(v.data) != s * dk {
+            let _ = tg_host_unsupported("tg_gqa_attention: invalid input length")
+            return q
+        }
+        let width = if dk >= 64 && dk % 64 == 0 { 64 } else { dk }
+        let n_q_heads = dq / width
+        let group_size = dq / dk
+        let inv_scale = 1.0 / sqrt_nonnegative_float(width as Float)
+        var row = 0
+        while row < s invariant len(out) == count {
+            var head = 0
+            while head < n_q_heads invariant len(out) == count {
+                let qi = row * dq + head * width
+                let kv_head = head / group_size
+                let kv_off = kv_head * width
+                var scores List[Float] = list_filled(row + 1, 0.0)
+                var max_sc = -1000000000.0
+                var t = 0
+                while t <= row invariant len(scores) == row + 1 {
+                    let ki = t * dk + kv_off
+                    var dot = 0.0
+                    var j = 0
+                    while j < width {
+                        dot = dot + (q.data[qi + j] as Float) * (k.data[ki + j] as Float)
+                        j += 1
+                    }
+                    let sc = dot * inv_scale
+                    scores[t] = sc
+                    if sc > max_sc { max_sc = sc }
+                    t += 1
+                }
+                var weights List[Float] = list_filled(row + 1, 0.0)
+                var wsum = 0.0
+                var t2 = 0
+                while t2 <= row invariant len(weights) == row + 1 && len(scores) == row + 1 {
+                    let w = _tg_exp_f64(scores[t2] - max_sc)
+                    weights[t2] = w
+                    wsum = wsum + w
+                    t2 += 1
+                }
+                var j2 = 0
+                while j2 < width invariant len(out) == count && len(weights) == row + 1 {
+                    var acc = 0.0
+                    var t3 = 0
+                    while t3 <= row invariant len(weights) == row + 1 {
+                        let vi = t3 * dk + kv_off + j2
+                        acc = acc + weights[t3] * (v.data[vi] as Float)
+                        t3 += 1
+                    }
+                    out[qi + j2] = (acc / wsum) as DType
+                    j2 += 1
+                }
+                head += 1
+            }
+            row += 1
+        }
+    } else { let _ = tg_host_unsupported("tg_gqa_attention") }
+    Tensor2D { rows = s, cols = dq, data = out }
+}
+
 /// Row-wise weighted RMS normalization with epsilon 1e-5. Accumulate narrow
 /// floating-point inputs in Float32 and Float64 inputs in Float64.
 pub pure fn tg_rmsnorm[DType](x Tensor2D[DType], nw Tensor2D[DType]) Tensor2D[DType]
@@ -490,40 +587,91 @@ pub pure fn tg_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[DTyp
     Tensor2D { rows = m, cols = n, data = out }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Mixed-precision quantized matrix multiply (`Act[M, K, Float16/BFloat16] @ Weight[K, N, Int4/Q4_0/Q8_0/FP8] -> Act[M, N]`).
-/// Z3 statically proves inner contraction dimension equality (`a.cols == b.rows`); the `@gpu_graph` compiler
-/// automatically selects hardware-optimal packed superblocks (`SB8 uint4`), native TPU `i4`/`W4A8`, or FP8 TC!
+/// Mixed-precision quantized matrix multiply (`Act[M, K] @ Weight[K, N] -> Act[M, N]`).
+/// Dense floating-point / integer weights execute via exact CPU host reference; packed GPU-only
+/// superblocks (`Q4_0`, `Int4`) fail explicitly via `tg_host_unsupported("tg_qmatmul")` on CPU.
 pub pure fn tg_qmatmul[ActDType, WeightDType](a Tensor2D[ActDType], b Tensor2D[WeightDType]) Tensor2D[ActDType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
-    let _ = tg_host_unsupported("tg_qmatmul")
-    let out List[ActDType] = list_filled(a.rows * b.cols, a.data[0])
-    Tensor2D { rows = a.rows, cols = b.cols, data = out }
+    let m = a.rows
+    let k = a.cols
+    let n = b.cols
+    let total = m * n
+    var out List[ActDType] = list_filled(total, a.data[0])
+    comptime if (
+        (type_name[ActDType]() == "Float32" || type_name[ActDType]() == "Float" || type_name[ActDType]() == "Float64" || type_name[ActDType]() == "Float16" || type_name[ActDType]() == "BFloat16") &&
+        (type_name[WeightDType]() == "Float32" || type_name[WeightDType]() == "Float" || type_name[WeightDType]() == "Float64" || type_name[WeightDType]() == "Float16" || type_name[WeightDType]() == "BFloat16" || type_name[WeightDType]() == "Int8" || type_name[WeightDType]() == "Int")
+    ) {
+        var i = 0
+        while i < m invariant len(out) == total {
+            var j = 0
+            while j < n invariant len(out) == total {
+                var acc = 0.0
+                var p = 0
+                while p < k {
+                    acc = acc + (a.data[i * k + p] as Float) * (b.data[p * n + j] as Float)
+                    p += 1
+                }
+                out[i * n + j] = acc as ActDType
+                j += 1
+            }
+            i += 1
+        }
+    } else {
+        let _ = tg_host_unsupported("tg_qmatmul")
+    }
+    Tensor2D { rows = m, cols = n, data = out }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Declarative Rotary Position Embedding (RoPE) shape-preserving transform inside `@gpu_graph`.
+/// Declarative Rotary Position Embedding (RoPE) with exact CPU reference matching Metal/IREE shaders.
 pub pure fn tg_rope[DType](x Tensor2D[DType]) Tensor2D[DType]
     requires len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == x.cols && len(result.data) == x.rows * x.cols
 {
-    let _ = tg_host_unsupported("tg_rope")
-    Tensor2D { rows = x.rows, cols = x.cols, data = x.data }
+    let rows = x.rows
+    let cols = x.cols
+    let count = rows * cols
+    var out List[DType] = list_filled(count, x.data[0])
+    comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        let width = if cols >= 64 && cols % 64 == 0 { 64 } else { cols }
+        let ln_10000 = 9.210340371976184
+        var row = 0
+        while row < rows invariant len(out) == count {
+            var head = 0
+            while head < cols invariant len(out) == count {
+                var j = 0
+                while j + 1 < width invariant len(out) == count {
+                    let i = row * cols + head + j
+                    let inv_freq = _tg_exp_f64(-ln_10000 * (j as Float) / (width as Float))
+                    let theta = (row as Float) * inv_freq
+                    let c = _tg_cos_f64(theta)
+                    let s = _tg_sin_f64(theta)
+                    let a = x.data[i] as Float
+                    let b = x.data[i + 1] as Float
+                    out[i] = (a * c - b * s) as DType
+                    out[i + 1] = (a * s + b * c) as DType
+                    j += 2
+                }
+                if j < width {
+                    let idx = row * cols + head + j
+                    out[idx] = x.data[idx]
+                }
+                head += width
+            }
+            row += 1
+        }
+    } else { let _ = tg_host_unsupported("tg_rope") }
+    Tensor2D { rows = rows, cols = cols, data = out }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Declarative Grouped-Query Attention (GQA) inside `@gpu_graph`:
-/// Z3 statically proves `q.rows == k.rows == v.rows`, `k.cols == v.cols`, and exact GQA head divisibility `q.cols % k.cols == 0`!
-/// Lowered automatically to Register FlashDecoding (CUDA), 4-SG Split-K FlashDecoding (Metal), or VMEM GQA (TPU StableHLO)!
+/// Declarative Grouped-Query Attention (GQA) with exact causal CPU reference matching GPU shaders.
 pub pure fn tg_gqa_attention[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
     requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
     requires len(q.data) == q.rows * q.cols
     ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
-    let _ = tg_host_unsupported("tg_gqa_attention")
-    Tensor2D { rows = q.rows, cols = q.cols, data = q.data }
+    _tg_gqa_attention_impl(q, k, v)
 }
 
 /// Dense floating-point CPU reference for SwiGLU (`SiLU(gate) * up`).
@@ -795,50 +943,40 @@ pub pure fn tg_transpose[DType](x Tensor2D[DType]) Tensor2D[DType]
     Tensor2D { rows = x.cols, cols = x.rows, data = out }
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
+/// Dense floating-point CPU reference for 1x1 / im2col Conv2d (`x @ w`).
 pub pure fn tg_conv2d[DType](x Tensor2D[DType], w Tensor2D[DType]) Tensor2D[DType]
     requires x.cols == w.rows && len(x.data) == x.rows * x.cols && len(w.data) == w.rows * w.cols
     ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
-    let _ = tg_host_unsupported("tg_conv2d")
-    let out List[DType] = list_filled(x.rows * w.cols, x.data[0])
-    Tensor2D { rows = x.rows, cols = w.cols, data = out }
+    tg_matmul(x, w)
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Stage 3 First-Class Ragged-Batch MatMul (`valid_pct` real tokens packed without zero-padding).
+/// Dense floating-point CPU reference for Ragged-Batch MatMul (`valid_pct` packed tokens).
 pub pure fn tg_ragged_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], valid_pct Int) Tensor2D[DType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let _ = valid_pct
-    let _ = tg_host_unsupported("tg_ragged_matmul")
-    let out List[DType] = list_filled(a.rows * b.cols, a.data[0])
-    Tensor2D { rows = a.rows, cols = b.cols, data = out }
+    tg_matmul(a, b)
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Stage 3 First-Class Structured Block-Sparse MatMul (`density_pct` non-zero `block_size x block_size` tiles).
+/// Dense floating-point CPU reference for Structured Block-Sparse MatMul.
 pub pure fn tg_block_sparse_matmul[DType](a Tensor2D[DType], b Tensor2D[DType], density_pct Int, block_size Int) Tensor2D[DType]
     requires a.cols == b.rows && len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
 {
     let _ = density_pct
     let _ = block_size
-    let _ = tg_host_unsupported("tg_block_sparse_matmul")
-    let out List[DType] = list_filled(a.rows * b.cols, a.data[0])
-    Tensor2D { rows = a.rows, cols = b.cols, data = out }
+    tg_matmul(a, b)
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Stage 3 First-Class Paged KV-Cache Attention inside `@gpu_graph`.
+/// Dense floating-point CPU reference for Paged KV-Cache Attention (exact equivalence to GQA).
 pub pure fn tg_paged_attention[DType](q Tensor2D[DType], k Tensor2D[DType], v Tensor2D[DType]) Tensor2D[DType]
     requires q.rows == k.rows && k.rows == v.rows && k.cols == v.cols && q.cols % k.cols == 0
     requires len(q.data) == q.rows * q.cols
     ensures result.rows == q.rows && result.cols == q.cols && len(result.data) == q.rows * q.cols
 {
-    let _ = tg_host_unsupported("tg_paged_attention")
-    Tensor2D { rows = q.rows, cols = q.cols, data = q.data }
+    _tg_gqa_attention_impl(q, k, v)
 }
 
 /// Dense floating-point CPU reference for horizontal 3-way QKV projection (`X @ [Wq || Wk || Wv]`).
@@ -979,8 +1117,8 @@ pub pure fn tg_dyn_matmul[DType](a Tensor2D[DType], b Tensor2D[DType]) Tensor2D[
     tg_matmul(a, b)
 }
 
-/// [Host CPU: Unsupported — fails explicitly at runtime; GPU `@gpu_graph` only]
-/// Zero-`im2col` Implicit GEMM 3x3 Conv2d (`x: [H*W, C_in]`, `w: [9*C_in, C_out]` -> `[H*W, C_out]`).
+/// Dense floating-point CPU reference for Zero-`im2col` Implicit GEMM 3x3 Same-Padded Conv2d
+/// (`x: [H*W, C_in]`, `w: [9*C_in, C_out]` -> `[H*W, C_out]`).
 pub pure fn tg_conv2d_3x3[DType](
     x Tensor2D[DType],
     w Tensor2D[DType],
@@ -990,11 +1128,54 @@ pub pure fn tg_conv2d_3x3[DType](
     requires x.rows == in_h * in_w && w.rows == x.cols * 9 && len(x.data) == x.rows * x.cols
     ensures result.rows == x.rows && result.cols == w.cols && len(result.data) == x.rows * w.cols
 {
-    let _ = in_h
-    let _ = in_w
-    let _ = tg_host_unsupported("tg_conv2d_3x3")
-    let out List[DType] = list_filled(x.rows * w.cols, x.data[0])
-    Tensor2D { rows = x.rows, cols = w.cols, data = out }
+    let cin = x.cols
+    let cout = w.cols
+    let total = x.rows * cout
+    var out List[DType] = list_filled(total, x.data[0])
+    comptime if (type_name[DType]() == "Float32" || type_name[DType]() == "Float" || type_name[DType]() == "Float64" || type_name[DType]() == "Float16" || type_name[DType]() == "BFloat16") {
+        if len(w.data) != w.rows * cout || in_h <= 0 || in_w <= 0 {
+            let _ = tg_host_unsupported("tg_conv2d_3x3: invalid dimensions")
+            return Tensor2D { rows = x.rows, cols = cout, data = out }
+        }
+        var oh = 0
+        while oh < in_h invariant len(out) == total {
+            var ow = 0
+            while ow < in_w invariant len(out) == total {
+                let pix = oh * in_w + ow
+                var oc = 0
+                while oc < cout invariant len(out) == total {
+                    var acc = 0.0
+                    var kh = 0
+                    while kh < 3 {
+                        let ih = oh + kh - 1
+                        if ih >= 0 && ih < in_h {
+                            var kw = 0
+                            while kw < 3 {
+                                let iw = ow + kw - 1
+                                if iw >= 0 && iw < in_w {
+                                    let kslot = kh * 3 + kw
+                                    let x_base = (ih * in_w + iw) * cin
+                                    let w_base = kslot * cin
+                                    var ic = 0
+                                    while ic < cin {
+                                        acc = acc + (x.data[x_base + ic] as Float) * (w.data[(w_base + ic) * cout + oc] as Float)
+                                        ic += 1
+                                    }
+                                }
+                                kw += 1
+                            }
+                        }
+                        kh += 1
+                    }
+                    out[pix * cout + oc] = acc as DType
+                    oc += 1
+                }
+                ow += 1
+            }
+            oh += 1
+        }
+    } else { let _ = tg_host_unsupported("tg_conv2d_3x3") }
+    Tensor2D { rows = x.rows, cols = cout, data = out }
 }
 
 /// Dense floating-point CPU reference for Associative Scan (`h_t = a_t * h_{t-1} + b_t` along columns per row).

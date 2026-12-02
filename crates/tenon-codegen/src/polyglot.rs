@@ -1500,6 +1500,7 @@ pub fn emit_napi_c_addon(program: &Program, mod_name: &str) -> String {
          extern napi_status napi_is_typedarray(napi_env, napi_value, bool*);\n\
          extern napi_status napi_get_typedarray_info(napi_env, napi_value, int*, size_t*, void**, napi_value*, size_t*);\n\
          extern napi_status napi_create_arraybuffer(napi_env, size_t, void**, napi_value*);\n\
+         extern napi_status napi_create_external_arraybuffer(napi_env, void*, size_t, napi_finalize, void*, napi_value*);\n\
          extern napi_status napi_create_typedarray(napi_env, int, size_t, napi_value, size_t, napi_value*);\n\
          extern napi_status napi_get_array_length(napi_env, napi_value, uint32_t*);\n\
          extern napi_status napi_get_element(napi_env, napi_value, uint32_t, napi_value*);\n\
@@ -1561,9 +1562,18 @@ pub fn emit_napi_c_addon(program: &Program, mod_name: &str) -> String {
              }}\n\
              return h;\n\
          }}\n\
+         static void tn_napi_finalize_tensor_hint(napi_env env, void* data, void* hint) {{\n\
+             (void)env; (void)data;\n\
+             if (hint) tenon_rc_dec((int64_t)(uintptr_t)hint);\n\
+         }}\n\
          static napi_value tn_napi_from_list_f64(napi_env env, int64_t h) {{\n\
              size_t len = (size_t)tenon_rc_get_len(h);\n\
-             void* ab_data = NULL; napi_value ab = NULL; napi_value ta = NULL;\n\
+             napi_value ab = NULL; napi_value ta = NULL;\n\
+             if (len > 0 && napi_create_external_arraybuffer(env, tenon_obj_fields_ptr(h), len * sizeof(double), tn_napi_finalize_tensor_hint, (void*)(uintptr_t)h, &ab) == 0) {{\n\
+                 napi_create_typedarray(env, 8, len, ab, 0, &ta);\n\
+                 return ta;\n\
+             }}\n\
+             void* ab_data = NULL;\n\
              napi_create_arraybuffer(env, len * sizeof(double), &ab_data, &ab);\n\
              if (len > 0) memcpy(ab_data, tenon_obj_fields_ptr(h), len * sizeof(double));\n\
              tenon_rc_dec(h);\n\
@@ -1880,12 +1890,13 @@ pub fn emit_napi_dts(program: &Program, mod_name: &str) -> String {
     let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
     let fns = collect_export_fns(program);
     let mut out = format!("// Auto-generated TypeScript declarations for Node-API addon `{}.node`\n\n", mod_name);
-    let map_ts = |bt: &BridgeTy| -> String {
+    let map_ts = |bt: &BridgeTy, is_param: bool| -> String {
         match bt {
             BridgeTy::Int | BridgeTy::Float | BridgeTy::Float32 => "number".into(),
             BridgeTy::Bool => "boolean".into(),
             BridgeTy::Text => "string".into(),
-            BridgeTy::ListInt | BridgeTy::ListFloat => "number[]".into(),
+            BridgeTy::ListFloat => if is_param { "Float64Array | number[]".into() } else { "Float64Array".into() },
+            BridgeTy::ListInt => "number[]".into(),
             BridgeTy::Record(r) | BridgeTy::CStruct(r) => r.clone(),
             BridgeTy::Void => "void".into(),
         }
@@ -1893,20 +1904,20 @@ pub fn emit_napi_dts(program: &Program, mod_name: &str) -> String {
     for r in &records {
         out.push_str(&format!("export declare class {} {{\n", r.name));
         for f in &r.fields {
-            out.push_str(&format!("  readonly {}: {};\n", f.name, map_ts(&resolve_bridge_ty(&f.ty, &aliases, &rec_names))));
+            out.push_str(&format!("  readonly {}: {};\n", f.name, map_ts(&resolve_bridge_ty(&f.ty, &aliases, &rec_names), false)));
         }
-        let cargs: Vec<String> = r.fields.iter().map(|f| format!("{}: {}", f.name, map_ts(&resolve_bridge_ty(&f.ty, &aliases, &rec_names)))).collect();
+        let cargs: Vec<String> = r.fields.iter().map(|f| format!("{}: {}", f.name, map_ts(&resolve_bridge_ty(&f.ty, &aliases, &rec_names), true))).collect();
         out.push_str(&format!("  constructor({});\n", cargs.join(", ")));
         for m in collect_record_methods(program, &r.name) {
-            let ps: Vec<String> = m.params[1..].iter().map(|p| format!("{}: {}", p.name, map_ts(&resolve_bridge_ty(&p.ty, &aliases, &rec_names)))).collect();
-            let rt = m.ret_ty.as_ref().map(|t| map_ts(&resolve_bridge_ty(t, &aliases, &rec_names))).unwrap_or_else(|| "void".into());
+            let ps: Vec<String> = m.params[1..].iter().map(|p| format!("{}: {}", p.name, map_ts(&resolve_bridge_ty(&p.ty, &aliases, &rec_names), true))).collect();
+            let rt = m.ret_ty.as_ref().map(|t| map_ts(&resolve_bridge_ty(t, &aliases, &rec_names), false)).unwrap_or_else(|| "void".into());
             out.push_str(&format!("  {}({}): {};\n", m.name, ps.join(", "), rt));
         }
         out.push_str("}\n\n");
     }
     for (f, _) in &fns {
-        let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, map_ts(&resolve_bridge_ty(&p.ty, &aliases, &rec_names)))).collect();
-        let rt = f.ret_ty.as_ref().map(|t| map_ts(&resolve_bridge_ty(t, &aliases, &rec_names))).unwrap_or_else(|| "void".into());
+        let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, map_ts(&resolve_bridge_ty(&p.ty, &aliases, &rec_names), true))).collect();
+        let rt = f.ret_ty.as_ref().map(|t| map_ts(&resolve_bridge_ty(t, &aliases, &rec_names), false)).unwrap_or_else(|| "void".into());
         out.push_str(&format!("export declare function {}({}): {};\n", f.name, ps.join(", "), rt));
     }
     out.push_str("export declare function liveObjects(): number;\n");
@@ -2066,35 +2077,63 @@ pub fn emit_java_bindings(program: &Program, java_pkg: &str, class_name: &str, l
 pub fn emit_cpp_header(program: &Program, ns: &str) -> String {
     let aliases = collect_aliases(program);
     let records = collect_export_records(program);
+    let c_structs = collect_c_structs(program);
     let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
+    let c_struct_names: BTreeSet<String> = c_structs.iter().map(|r| r.name.clone()).collect();
     let fns = collect_export_fns(program);
 
     let mut out = String::from(
-        "// Auto-generated C++17 RAII Bridge by Tenon (`--export cpp`)\n\
+        "// Auto-generated C++17 RAII + Zero-Copy Tensor Bridge by Tenon (`--export cpp`)\n\
          #pragma once\n\
          #include <cstdint>\n\
          #include <cstring>\n\
          #include <string>\n\
-         #include <string_view>\n\n\
+         #include <string_view>\n\
+         #include <vector>\n\n\
          extern \"C\" {\n\
          int64_t tenon_rc_alloc(int64_t tag, int64_t len);\n\
          void tenon_rc_set_rc_mask(int64_t ptr, int64_t mask);\n\
          void tenon_rc_dec(int64_t ptr);\n\
          int64_t tenon_rc_get_field(int64_t ptr, int64_t idx);\n\
          void tenon_rc_set_field(int64_t ptr, int64_t idx, int64_t val);\n\
+         int64_t tenon_rc_get_len(int64_t ptr);\n\
+         int64_t tenon_list_filled(int64_t len, int64_t init_val, int64_t elem_is_rc);\n\
+         void* tenon_obj_fields_ptr(int64_t ptr);\n\
          int64_t tenon_text_new(int64_t data_ptr, int64_t byte_len);\n\
          const char* tenon_text_data_ptr(int64_t ptr);\n\
          int64_t tenon_text_byte_len(int64_t ptr);\n\
          int64_t tenon_rt_live_objects(void);\n",
     );
+    for cs in &c_structs {
+        out.push_str(&format!("typedef struct TnC_{} {{\n", cs.name));
+        for f in &cs.fields {
+            let fty = resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names);
+            out.push_str(&format!("    {} {};\n", c_abi_ty(&fty), f.name));
+        }
+        out.push_str(&format!("}} TnC_{};\n", cs.name));
+    }
     for (f, csym) in &fns {
-        let rt = f.ret_ty.as_ref().map(|t| resolve_bridge_ty(t, &aliases, &rec_names)).unwrap_or(BridgeTy::Void);
-        let ps: Vec<String> = f.params.iter().map(|p| c_abi_ty(&resolve_bridge_ty(&p.ty, &aliases, &rec_names)).to_string()).collect();
+        let rt = f
+            .ret_ty
+            .as_ref()
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+            .unwrap_or(BridgeTy::Void);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| c_abi_ty(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names)))
+            .collect();
         out.push_str(&format!("{} {}({});\n", c_abi_ty(&rt), csym, ps.join(", ")));
     }
     out.push_str("}\n\n");
 
     out.push_str(&format!("namespace {} {{\n\n", sanitize_ident(ns)));
+    for cs in &c_structs {
+        out.push_str(&format!("using {} = ::TnC_{};\n", cs.name, cs.name));
+    }
+    if !c_structs.is_empty() {
+        out.push('\n');
+    }
     out.push_str(
         "class ScopedText {\n\
              int64_t h_;\n\
@@ -2104,6 +2143,26 @@ pub fn emit_cpp_header(program: &Program, ns: &str) -> String {
              ScopedText(const ScopedText&) = delete;\n\
              int64_t raw() const noexcept { return h_; }\n\
          };\n\n\
+         template <typename T>\n\
+         class ScopedTensor {\n\
+             int64_t h_;\n\
+         public:\n\
+             explicit ScopedTensor(int64_t owned_handle) noexcept : h_(owned_handle) {}\n\
+             static ScopedTensor from_buffer(const T* ptr, size_t n) {\n\
+                 int64_t h = tenon_list_filled(static_cast<int64_t>(n), 0, 0);\n\
+                 if (n > 0 && ptr) std::memcpy(tenon_obj_fields_ptr(h), ptr, n * sizeof(T));\n\
+                 return ScopedTensor(h);\n\
+             }\n\
+             ~ScopedTensor() { if (h_) tenon_rc_dec(h_); }\n\
+             ScopedTensor(const ScopedTensor&) = delete;\n\
+             ScopedTensor(ScopedTensor&& o) noexcept : h_(o.h_) { o.h_ = 0; }\n\
+             const T* data() const noexcept { return h_ ? static_cast<const T*>(tenon_obj_fields_ptr(h_)) : nullptr; }\n\
+             size_t size() const noexcept { return h_ ? static_cast<size_t>(tenon_rc_get_len(h_)) : 0; }\n\
+             T operator[](size_t i) const noexcept { return data()[i]; }\n\
+             int64_t raw() const noexcept { return h_; }\n\
+         };\n\
+         using ScopedTensorF64 = ScopedTensor<double>;\n\
+         using ScopedTensorI64 = ScopedTensor<int64_t>;\n\n\
          inline std::string take_text(int64_t h) {\n\
              std::string s(tenon_text_data_ptr(h), static_cast<size_t>(tenon_text_byte_len(h)));\n\
              tenon_rc_dec(h);\n\
@@ -2112,32 +2171,60 @@ pub fn emit_cpp_header(program: &Program, ns: &str) -> String {
          inline int64_t live_objects() noexcept { return tenon_rt_live_objects(); }\n\n",
     );
 
-    let cpp_ty = |bt: &BridgeTy, is_param: bool| -> &'static str {
+    let cpp_ty = |bt: &BridgeTy, is_param: bool| -> String {
         match bt {
-            BridgeTy::Float => "double",
-            BridgeTy::Float32 => "float",
-            BridgeTy::Bool => "bool",
-            BridgeTy::Text => if is_param { "std::string_view" } else { "std::string" },
-            BridgeTy::Void => "void",
-            _ => "int64_t",
+            BridgeTy::Float => "double".into(),
+            BridgeTy::Float32 => "float".into(),
+            BridgeTy::Bool => "bool".into(),
+            BridgeTy::Text => if is_param { "std::string_view".into() } else { "std::string".into() },
+            BridgeTy::ListFloat => if is_param { "const std::vector<double>&".into() } else { "ScopedTensorF64".into() },
+            BridgeTy::ListInt => if is_param { "const std::vector<int64_t>&".into() } else { "ScopedTensorI64".into() },
+            BridgeTy::CStruct(name) => name.clone(),
+            BridgeTy::Void => "void".into(),
+            _ => "int64_t".into(),
         }
     };
     for (f, csym) in &fns {
-        let rt = f.ret_ty.as_ref().map(|t| resolve_bridge_ty(t, &aliases, &rec_names)).unwrap_or(BridgeTy::Void);
-        let ps: Vec<String> = f.params.iter().map(|p| format!("{} {}", cpp_ty(&resolve_bridge_ty(&p.ty, &aliases, &rec_names), true), p.name)).collect();
+        let rt = f
+            .ret_ty
+            .as_ref()
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+            .unwrap_or(BridgeTy::Void);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {}",
+                    cpp_ty(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names), true),
+                    p.name
+                )
+            })
+            .collect();
         out.push_str(&format!("inline {} {}({}) {{\n", cpp_ty(&rt, false), f.name, ps.join(", ")));
         let mut cargs = Vec::new();
         for p in &f.params {
-            if matches!(resolve_bridge_ty(&p.ty, &aliases, &rec_names), BridgeTy::Text) {
-                out.push_str(&format!("    ScopedText __t_{}({});\n", p.name, p.name));
-                cargs.push(format!("__t_{}.raw()", p.name));
-            } else {
-                cargs.push(p.name.clone());
+            match resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names) {
+                BridgeTy::Text => {
+                    out.push_str(&format!("    ScopedText __t_{}({});\n", p.name, p.name));
+                    cargs.push(format!("__t_{}.raw()", p.name));
+                }
+                BridgeTy::ListFloat => {
+                    out.push_str(&format!("    ScopedTensorF64 __t_{} = ScopedTensorF64::from_buffer({}.data(), {}.size());\n", p.name, p.name, p.name));
+                    cargs.push(format!("__t_{}.raw()", p.name));
+                }
+                BridgeTy::ListInt => {
+                    out.push_str(&format!("    ScopedTensorI64 __t_{} = ScopedTensorI64::from_buffer({}.data(), {}.size());\n", p.name, p.name, p.name));
+                    cargs.push(format!("__t_{}.raw()", p.name));
+                }
+                _ => cargs.push(p.name.clone()),
             }
         }
         match &rt {
             BridgeTy::Void => out.push_str(&format!("    ::{}({});\n", csym, cargs.join(", "))),
             BridgeTy::Text => out.push_str(&format!("    return take_text(::{}({}));\n", csym, cargs.join(", "))),
+            BridgeTy::ListFloat => out.push_str(&format!("    return ScopedTensorF64(::{}({}));\n", csym, cargs.join(", "))),
+            BridgeTy::ListInt => out.push_str(&format!("    return ScopedTensorI64(::{}({}));\n", csym, cargs.join(", "))),
             _ => out.push_str(&format!("    return ::{}({});\n", csym, cargs.join(", "))),
         }
         out.push_str("}\n\n");
@@ -2240,45 +2327,89 @@ pub fn emit_swift_modulemap(mod_name: &str, header_name: &str) -> String {
 pub fn emit_rust_bindings(program: &Program, lib_name: &str) -> String {
     let aliases = collect_aliases(program);
     let records = collect_export_records(program);
+    let c_structs = collect_c_structs(program);
     let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
+    let c_struct_names: BTreeSet<String> = c_structs.iter().map(|r| r.name.clone()).collect();
     let fns = collect_export_fns(program);
 
-    let mut out = format!(
-        "// Auto-generated Safe Rust FFI Bindings by Tenon (`--export rust`)\n\
-         #![allow(dead_code, non_snake_case)]\n\
-         mod sys {{\n\
-             use std::ffi::c_char;\n\n\
+    let rs_abi = |bt: &BridgeTy| -> String {
+        match bt {
+            BridgeTy::Float => "f64".into(),
+            BridgeTy::Float32 => "f32".into(),
+            BridgeTy::Bool => "bool".into(),
+            BridgeTy::CStruct(name) => format!("super::{}", name),
+            BridgeTy::Void => "()".into(),
+            _ => "i64".into(),
+        }
+    };
+    let rs_field_ty = |bt: &BridgeTy| -> &'static str {
+        match bt {
+            BridgeTy::Float => "f64",
+            BridgeTy::Float32 => "f32",
+            BridgeTy::Bool => "bool",
+            _ => "i64",
+        }
+    };
+    let rs_hi = |bt: &BridgeTy, is_param: bool| -> String {
+        match bt {
+            BridgeTy::Float => "f64".into(),
+            BridgeTy::Float32 => "f32".into(),
+            BridgeTy::Bool => "bool".into(),
+            BridgeTy::Text => if is_param { "&str".into() } else { "String".into() },
+            BridgeTy::ListFloat => if is_param { "&[f64]".into() } else { "TenonTensorF64".into() },
+            BridgeTy::ListInt => if is_param { "&[i64]".into() } else { "TenonTensorI64".into() },
+            BridgeTy::CStruct(name) => name.clone(),
+            BridgeTy::Void => "()".into(),
+            _ => "i64".into(),
+        }
+    };
+
+    let mut out = String::from(
+        "// Auto-generated Safe Rust Zero-Copy FFI Bindings by Tenon (`--export rust`)\n\
+         #![allow(dead_code, non_snake_case)]\n\n",
+    );
+    for cs in &c_structs {
+        out.push_str("#[repr(C)]\n#[derive(Debug, Clone, Copy, PartialEq)]\n");
+        out.push_str(&format!("pub struct {} {{\n", cs.name));
+        for f in &cs.fields {
+            let fty = resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names);
+            out.push_str(&format!("    pub {}: {},\n", f.name, rs_field_ty(&fty)));
+        }
+        out.push_str("}\n\n");
+    }
+
+    out.push_str(&format!(
+        "mod sys {{\n\
+             use std::ffi::{{c_char, c_void}};\n\n\
              #[link(name = \"{}\")]\n\
-             extern \"C\" {{\n\
+             unsafe extern \"C\" {{\n\
                  pub fn tenon_rc_dec(p: i64);\n\
+                 pub fn tenon_rc_get_len(p: i64) -> i64;\n\
+                 pub fn tenon_list_filled(len: i64, init_val: i64, elem_is_rc: i64) -> i64;\n\
+                 pub fn tenon_obj_fields_ptr(p: i64) -> *mut c_void;\n\
                  pub fn tenon_text_new(data_ptr: i64, byte_len: i64) -> i64;\n\
                  pub fn tenon_text_data_ptr(p: i64) -> *const c_char;\n\
                  pub fn tenon_text_byte_len(p: i64) -> i64;\n\
                  pub fn tenon_rt_live_objects() -> i64;\n",
         lib_name
-    );
-    let rs_abi = |bt: &BridgeTy| -> &'static str {
-        match bt {
-            BridgeTy::Float => "f64",
-            BridgeTy::Float32 => "f32",
-            BridgeTy::Bool => "bool",
-            BridgeTy::Void => "()",
-            _ => "i64",
-        }
-    };
-    let rs_hi = |bt: &BridgeTy, is_param: bool| -> &'static str {
-        match bt {
-            BridgeTy::Float => "f64",
-            BridgeTy::Float32 => "f32",
-            BridgeTy::Bool => "bool",
-            BridgeTy::Text => if is_param { "&str" } else { "String" },
-            BridgeTy::Void => "()",
-            _ => "i64",
-        }
-    };
+    ));
     for (f, csym) in &fns {
-        let rt = f.ret_ty.as_ref().map(|t| resolve_bridge_ty(t, &aliases, &rec_names)).unwrap_or(BridgeTy::Void);
-        let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, rs_abi(&resolve_bridge_ty(&p.ty, &aliases, &rec_names)))).collect();
+        let rt = f
+            .ret_ty
+            .as_ref()
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+            .unwrap_or(BridgeTy::Void);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    p.name,
+                    rs_abi(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names))
+                )
+            })
+            .collect();
         out.push_str(&format!("        pub fn {}({}) -> {};\n", csym, ps.join(", "), rs_abi(&rt)));
     }
     out.push_str(
@@ -2289,6 +2420,46 @@ pub fn emit_rust_bindings(program: &Program, lib_name: &str) -> String {
              fn new(s: &str) -> Self { Self(unsafe { sys::tenon_text_new(s.as_ptr() as i64, s.len() as i64) }) }\n\
          }\n\
          impl Drop for ScopedTenonText { fn drop(&mut self) { unsafe { sys::tenon_rc_dec(self.0); } } }\n\n\
+         pub struct TenonTensorF64(i64);\n\
+         impl TenonTensorF64 {\n\
+             pub fn from_slice(xs: &[f64]) -> Self {\n\
+                 unsafe {\n\
+                     let h = sys::tenon_list_filled(xs.len() as i64, 0, 0);\n\
+                     if !xs.is_empty() {\n\
+                         std::ptr::copy_nonoverlapping(xs.as_ptr(), sys::tenon_obj_fields_ptr(h) as *mut f64, xs.len());\n\
+                     }\n\
+                     Self(h)\n\
+                 }\n\
+             }\n\
+             pub fn as_slice(&self) -> &[f64] {\n\
+                 unsafe {\n\
+                     let len = sys::tenon_rc_get_len(self.0).max(0) as usize;\n\
+                     if len == 0 { &[] } else { std::slice::from_raw_parts(sys::tenon_obj_fields_ptr(self.0) as *const f64, len) }\n\
+                 }\n\
+             }\n\
+         }\n\
+         impl std::ops::Deref for TenonTensorF64 { type Target = [f64]; fn deref(&self) -> &[f64] { self.as_slice() } }\n\
+         impl Drop for TenonTensorF64 { fn drop(&mut self) { unsafe { sys::tenon_rc_dec(self.0); } } }\n\n\
+         pub struct TenonTensorI64(i64);\n\
+         impl TenonTensorI64 {\n\
+             pub fn from_slice(xs: &[i64]) -> Self {\n\
+                 unsafe {\n\
+                     let h = sys::tenon_list_filled(xs.len() as i64, 0, 0);\n\
+                     if !xs.is_empty() {\n\
+                         std::ptr::copy_nonoverlapping(xs.as_ptr(), sys::tenon_obj_fields_ptr(h) as *mut i64, xs.len());\n\
+                     }\n\
+                     Self(h)\n\
+                 }\n\
+             }\n\
+             pub fn as_slice(&self) -> &[i64] {\n\
+                 unsafe {\n\
+                     let len = sys::tenon_rc_get_len(self.0).max(0) as usize;\n\
+                     if len == 0 { &[] } else { std::slice::from_raw_parts(sys::tenon_obj_fields_ptr(self.0) as *const i64, len) }\n\
+                 }\n\
+             }\n\
+         }\n\
+         impl std::ops::Deref for TenonTensorI64 { type Target = [i64]; fn deref(&self) -> &[i64] { self.as_slice() } }\n\
+         impl Drop for TenonTensorI64 { fn drop(&mut self) { unsafe { sys::tenon_rc_dec(self.0); } } }\n\n\
          fn take_tenon_text(h: i64) -> String {\n\
              unsafe {\n\
                  let ptr = sys::tenon_text_data_ptr(h) as *const u8;\n\
@@ -2301,21 +2472,46 @@ pub fn emit_rust_bindings(program: &Program, lib_name: &str) -> String {
          pub fn live_objects() -> i64 { unsafe { sys::tenon_rt_live_objects() } }\n\n",
     );
     for (f, csym) in &fns {
-        let rt = f.ret_ty.as_ref().map(|t| resolve_bridge_ty(t, &aliases, &rec_names)).unwrap_or(BridgeTy::Void);
-        let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, rs_hi(&resolve_bridge_ty(&p.ty, &aliases, &rec_names), true))).collect();
+        let rt = f
+            .ret_ty
+            .as_ref()
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+            .unwrap_or(BridgeTy::Void);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    p.name,
+                    rs_hi(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names), true)
+                )
+            })
+            .collect();
         out.push_str(&format!("pub fn {}({}) -> {} {{\n", f.name, ps.join(", "), rs_hi(&rt, false)));
         let mut cargs = Vec::new();
         for p in &f.params {
-            if matches!(resolve_bridge_ty(&p.ty, &aliases, &rec_names), BridgeTy::Text) {
-                out.push_str(&format!("    let __t_{} = ScopedTenonText::new({});\n", p.name, p.name));
-                cargs.push(format!("__t_{}.0", p.name));
-            } else {
-                cargs.push(p.name.clone());
+            match resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names) {
+                BridgeTy::Text => {
+                    out.push_str(&format!("    let __t_{} = ScopedTenonText::new({});\n", p.name, p.name));
+                    cargs.push(format!("__t_{}.0", p.name));
+                }
+                BridgeTy::ListFloat => {
+                    out.push_str(&format!("    let __t_{} = TenonTensorF64::from_slice({});\n", p.name, p.name));
+                    cargs.push(format!("__t_{}.0", p.name));
+                }
+                BridgeTy::ListInt => {
+                    out.push_str(&format!("    let __t_{} = TenonTensorI64::from_slice({});\n", p.name, p.name));
+                    cargs.push(format!("__t_{}.0", p.name));
+                }
+                _ => cargs.push(p.name.clone()),
             }
         }
         match &rt {
             BridgeTy::Void => out.push_str(&format!("    unsafe {{ sys::{}({}); }}\n", csym, cargs.join(", "))),
             BridgeTy::Text => out.push_str(&format!("    take_tenon_text(unsafe {{ sys::{}({}) }})\n", csym, cargs.join(", "))),
+            BridgeTy::ListFloat => out.push_str(&format!("    TenonTensorF64(unsafe {{ sys::{}({}) }})\n", csym, cargs.join(", "))),
+            BridgeTy::ListInt => out.push_str(&format!("    TenonTensorI64(unsafe {{ sys::{}({}) }})\n", csym, cargs.join(", "))),
             _ => out.push_str(&format!("    unsafe {{ sys::{}({}) }}\n", csym, cargs.join(", "))),
         }
         out.push_str("}\n\n");
@@ -2326,77 +2522,174 @@ pub fn emit_rust_bindings(program: &Program, lib_name: &str) -> String {
 pub fn emit_zig_bindings(program: &Program) -> String {
     let aliases = collect_aliases(program);
     let records = collect_export_records(program);
+    let c_structs = collect_c_structs(program);
     let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
+    let c_struct_names: BTreeSet<String> = c_structs.iter().map(|r| r.name.clone()).collect();
     let fns = collect_export_fns(program);
 
-    let zig_abi = |bt: &BridgeTy| -> &'static str {
+    let zig_abi = |bt: &BridgeTy| -> String {
         match bt {
-            BridgeTy::Float => "f64",
-            BridgeTy::Float32 => "f32",
-            BridgeTy::Bool => "bool",
-            BridgeTy::Void => "void",
-            _ => "i64",
+            BridgeTy::Float => "f64".into(),
+            BridgeTy::Float32 => "f32".into(),
+            BridgeTy::Bool => "bool".into(),
+            BridgeTy::CStruct(name) => name.clone(),
+            BridgeTy::Void => "void".into(),
+            _ => "i64".into(),
         }
     };
     let mut out = String::from(
-        "// Auto-generated Zig Native FFI Bindings by Tenon (`--export zig`)\n\
-         const std = @import(\"std\");\n\n\
-         const sys = struct {\n\
+        "// Auto-generated Zig Native Zero-Copy FFI Bindings by Tenon (`--export zig`)\n\
+         const std = @import(\"std\");\n\n",
+    );
+    for cs in &c_structs {
+        out.push_str(&format!("pub const {} = extern struct {{\n", cs.name));
+        for f in &cs.fields {
+            let fty = resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names);
+            out.push_str(&format!("    {}: {},\n", f.name, zig_abi(&fty)));
+        }
+        out.push_str("};\n\n");
+    }
+    out.push_str(
+        "const sys = struct {\n\
              pub extern \"c\" fn tenon_rc_dec(p: i64) void;\n\
+             pub extern \"c\" fn tenon_rc_get_len(p: i64) i64;\n\
+             pub extern \"c\" fn tenon_list_filled(len: i64, init_val: i64, elem_is_rc: i64) i64;\n\
+             pub extern \"c\" fn tenon_obj_fields_ptr(p: i64) *anyopaque;\n\
              pub extern \"c\" fn tenon_text_new(data_ptr: i64, byte_len: i64) i64;\n\
              pub extern \"c\" fn tenon_text_data_ptr(p: i64) [*]const u8;\n\
              pub extern \"c\" fn tenon_text_byte_len(p: i64) i64;\n\
              pub extern \"c\" fn tenon_rt_live_objects() i64;\n",
     );
     for (f, csym) in &fns {
-        let rt = f.ret_ty.as_ref().map(|t| resolve_bridge_ty(t, &aliases, &rec_names)).unwrap_or(BridgeTy::Void);
-        let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, zig_abi(&resolve_bridge_ty(&p.ty, &aliases, &rec_names)))).collect();
+        let rt = f
+            .ret_ty
+            .as_ref()
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+            .unwrap_or(BridgeTy::Void);
+        let ps: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}: {}",
+                    p.name,
+                    zig_abi(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names))
+                )
+            })
+            .collect();
         out.push_str(&format!("    pub extern \"c\" fn {}({}) {};\n", csym, ps.join(", "), zig_abi(&rt)));
     }
-    out.push_str("};\n\npub fn liveObjects() i64 { return sys.tenon_rt_live_objects(); }\n\n");
+    out.push_str(
+        "};\n\n\
+         pub const TenonTensorF64 = struct {\n\
+             handle: i64,\n\
+             pub fn fromSlice(xs: []const f64) TenonTensorF64 {\n\
+                 const h = sys.tenon_list_filled(@intCast(xs.len), 0, 0);\n\
+                 if (xs.len > 0) {\n\
+                     const dst: [*]f64 = @ptrCast(@alignCast(sys.tenon_obj_fields_ptr(h)));\n\
+                     @memcpy(dst[0..xs.len], xs);\n\
+                 }\n\
+                 return .{ .handle = h };\n\
+             }\n\
+             pub fn slice(self: TenonTensorF64) []const f64 {\n\
+                 const n: usize = @intCast(sys.tenon_rc_get_len(self.handle));\n\
+                 if (n == 0) return &.{};\n\
+                 const ptr: [*]const f64 = @ptrCast(@alignCast(sys.tenon_obj_fields_ptr(self.handle)));\n\
+                 return ptr[0..n];\n\
+             }\n\
+             pub fn deinit(self: TenonTensorF64) void { sys.tenon_rc_dec(self.handle); }\n\
+         };\n\n\
+         pub const TenonTensorI64 = struct {\n\
+             handle: i64,\n\
+             pub fn fromSlice(xs: []const i64) TenonTensorI64 {\n\
+                 const h = sys.tenon_list_filled(@intCast(xs.len), 0, 0);\n\
+                 if (xs.len > 0) {\n\
+                     const dst: [*]i64 = @ptrCast(@alignCast(sys.tenon_obj_fields_ptr(h)));\n\
+                     @memcpy(dst[0..xs.len], xs);\n\
+                 }\n\
+                 return .{ .handle = h };\n\
+             }\n\
+             pub fn slice(self: TenonTensorI64) []const i64 {\n\
+                 const n: usize = @intCast(sys.tenon_rc_get_len(self.handle));\n\
+                 if (n == 0) return &.{};\n\
+                 const ptr: [*]const i64 = @ptrCast(@alignCast(sys.tenon_obj_fields_ptr(self.handle)));\n\
+                 return ptr[0..n];\n\
+             }\n\
+             pub fn deinit(self: TenonTensorI64) void { sys.tenon_rc_dec(self.handle); }\n\
+         };\n\n\
+         pub fn liveObjects() i64 { return sys.tenon_rt_live_objects(); }\n\n",
+    );
     for (f, csym) in &fns {
-        let rt = f.ret_ty.as_ref().map(|t| resolve_bridge_ty(t, &aliases, &rec_names)).unwrap_or(BridgeTy::Void);
+        let rt = f
+            .ret_ty
+            .as_ref()
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+            .unwrap_or(BridgeTy::Void);
         let has_text_ret = matches!(rt, BridgeTy::Text);
         let mut ps: Vec<String> = Vec::new();
         if has_text_ret {
             ps.push("allocator: std.mem.Allocator".into());
         }
         for p in &f.params {
-            let pt = resolve_bridge_ty(&p.ty, &aliases, &rec_names);
+            let pt = resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names);
             let zt = match pt {
-                BridgeTy::Text => "[]const u8",
+                BridgeTy::Text => "[]const u8".into(),
+                BridgeTy::ListFloat => "[]const f64".into(),
+                BridgeTy::ListInt => "[]const i64".into(),
                 _ => zig_abi(&pt),
             };
             ps.push(format!("{}: {}", p.name, zt));
         }
-        let zret = if has_text_ret { "![]u8" } else { zig_abi(&rt) };
+        let zret = match &rt {
+            BridgeTy::Text => "![]u8".into(),
+            BridgeTy::ListFloat => "TenonTensorF64".into(),
+            BridgeTy::ListInt => "TenonTensorI64".into(),
+            _ => zig_abi(&rt),
+        };
         out.push_str(&format!("pub fn {}({}) {} {{\n", f.name, ps.join(", "), zret));
         let mut cargs = Vec::new();
         for p in &f.params {
-            if matches!(resolve_bridge_ty(&p.ty, &aliases, &rec_names), BridgeTy::Text) {
-                out.push_str(&format!(
-                    "    const __h_{} = sys.tenon_text_new(@intCast(@intFromPtr({}.ptr)), @intCast({}.len));\n\
-                         defer sys.tenon_rc_dec(__h_{});\n",
-                    p.name, p.name, p.name, p.name
-                ));
-                cargs.push(format!("__h_{}", p.name));
-            } else {
-                cargs.push(p.name.clone());
+            match resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names) {
+                BridgeTy::Text => {
+                    out.push_str(&format!(
+                        "    const __h_{} = sys.tenon_text_new(@intCast(@intFromPtr({}.ptr)), @intCast({}.len));\n\
+                             defer sys.tenon_rc_dec(__h_{});\n",
+                        p.name, p.name, p.name, p.name
+                    ));
+                    cargs.push(format!("__h_{}", p.name));
+                }
+                BridgeTy::ListFloat => {
+                    out.push_str(&format!(
+                        "    const __h_{} = TenonTensorF64.fromSlice({});\n\
+                             defer __h_{}.deinit();\n",
+                        p.name, p.name, p.name
+                    ));
+                    cargs.push(format!("__h_{}.handle", p.name));
+                }
+                BridgeTy::ListInt => {
+                    out.push_str(&format!(
+                        "    const __h_{} = TenonTensorI64.fromSlice({});\n\
+                             defer __h_{}.deinit();\n",
+                        p.name, p.name, p.name
+                    ));
+                    cargs.push(format!("__h_{}.handle", p.name));
+                }
+                _ => cargs.push(p.name.clone()),
             }
         }
-        if has_text_ret {
-            out.push_str(&format!(
+        match &rt {
+            BridgeTy::Text => out.push_str(&format!(
                 "    const __r = sys.{}({});\n\
                      defer sys.tenon_rc_dec(__r);\n\
                      const __len: usize = @intCast(sys.tenon_text_byte_len(__r));\n\
                      return try allocator.dupe(u8, sys.tenon_text_data_ptr(__r)[0..__len]);\n",
                 csym,
                 cargs.join(", ")
-            ));
-        } else if matches!(rt, BridgeTy::Void) {
-            out.push_str(&format!("    sys.{}({});\n", csym, cargs.join(", ")));
-        } else {
-            out.push_str(&format!("    return sys.{}({});\n", csym, cargs.join(", ")));
+            )),
+            BridgeTy::ListFloat => out.push_str(&format!("    return .{{ .handle = sys.{}({}) }};\n", csym, cargs.join(", "))),
+            BridgeTy::ListInt => out.push_str(&format!("    return .{{ .handle = sys.{}({}) }};\n", csym, cargs.join(", "))),
+            BridgeTy::Void => out.push_str(&format!("    sys.{}({});\n", csym, cargs.join(", "))),
+            _ => out.push_str(&format!("    return sys.{}({});\n", csym, cargs.join(", "))),
         }
         out.push_str("}\n\n");
     }
