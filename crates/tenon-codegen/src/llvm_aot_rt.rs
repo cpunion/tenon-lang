@@ -4,7 +4,7 @@ pub(crate) const TENON_AOT_RUNTIME_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if (defined(__APPLE__) || defined(__linux__)) && !defined(TENON_LLI_MODE)
+#if (defined(__APPLE__) || defined(__linux__)) && !defined(TENON_LLI_MODE) && !defined(TENON_RT_MINIMAL_SIZE)
 #  include <execinfo.h>
 #  define TENON_HAVE_EXECINFO 1
 #endif
@@ -134,6 +134,13 @@ typedef struct {
 #  define TENON_TLS _Thread_local
 #endif
 
+#ifdef TENON_RT_MINIMAL_SIZE
+void tenon_trace_push(int64_t fn_name_ptr, int64_t file_ptr, int64_t line) {
+    (void)fn_name_ptr; (void)file_ptr; (void)line;
+}
+void tenon_trace_pop(void) {}
+static void tenon_print_backtrace(void) {}
+#else
 static TENON_TLS TenonTraceFrame g_tn_trace_stack[256];
 static TENON_TLS int g_tn_trace_depth = 0;
 
@@ -176,6 +183,7 @@ static void tenon_print_backtrace(void) {
     }
 #endif
 }
+#endif
 
 int64_t tenon_rt_panic(int64_t msg_obj, int64_t file_ptr, int64_t line) {
     const char* file = file_ptr ? (const char*)(uintptr_t)file_ptr : "<unknown>";
@@ -192,9 +200,13 @@ int64_t tenon_rt_panic(int64_t msg_obj, int64_t file_ptr, int64_t line) {
 }
 
 void tenon_rt_assert_fail(int64_t line) {
+#ifdef TENON_RT_MINIMAL_SIZE
+    const char* file = "<unknown>";
+#else
     const char* file = (g_tn_trace_depth > 0 && g_tn_trace_depth <= 256 && g_tn_trace_stack[g_tn_trace_depth - 1].file)
         ? g_tn_trace_stack[g_tn_trace_depth - 1].file
         : "<unknown>";
+#endif
     fprintf(stderr, "TENON ASSERTION FAILED at %s:%lld\n", file, (long long)line);
     tenon_print_backtrace();
     fflush(stderr);
@@ -202,9 +214,13 @@ void tenon_rt_assert_fail(int64_t line) {
 }
 
 void tenon_rt_overflow_trap(int64_t line) {
+#ifdef TENON_RT_MINIMAL_SIZE
+    const char* file = "<unknown>";
+#else
     const char* file = (g_tn_trace_depth > 0 && g_tn_trace_depth <= 256 && g_tn_trace_stack[g_tn_trace_depth - 1].file)
         ? g_tn_trace_stack[g_tn_trace_depth - 1].file
         : "<unknown>";
+#endif
     fprintf(stderr, "TENON INTEGER OVERFLOW TRAP at %s:%lld\n", file, (long long)line);
     tenon_print_backtrace();
     fflush(stderr);

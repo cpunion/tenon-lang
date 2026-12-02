@@ -14,14 +14,15 @@ pub use derive::expand_derives;
 pub use layout::*;
 pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{
-    DepSpec, LoadMode, LockedPackage, RegistryConfig, TenonManifest, build_git_auth_args,
-    compare_semver, credentials_file_path, discover_test_packages, find_enclosing_manifest,
-    find_enclosing_workspace, format_dep_tree, generate_lockfile, hash_package_dir, http_request,
-    http_request_with_auth, is_test_source_file, load_credentials, load_package,
-    load_package_with_config, load_package_with_overlays, pack_package_json, remove_credential,
-    resolve_auth_token, resolve_dep_dir, resolve_workspace_member_dirs, save_credential,
-    semver_matches, sync_all_dependencies, sync_dependencies_with_options, sync_git_dependencies,
-    tenon_cache_root, unpack_package_json, vendor_dependencies, verify_lockfile,
+    DepSpec, LoadMode, LockedPackage, PackageAuditReport, RegistryConfig, TenonManifest,
+    audit_package, build_git_auth_args, compare_semver, credentials_file_path,
+    discover_test_packages, find_enclosing_manifest, find_enclosing_workspace, format_dep_tree,
+    generate_lockfile, hash_package_dir, http_request, http_request_with_auth, is_test_source_file,
+    load_credentials, load_package, load_package_with_config, load_package_with_overlays,
+    pack_package_json, remove_credential, resolve_auth_token, resolve_dep_dir,
+    resolve_workspace_member_dirs, save_credential, semver_matches, sync_all_dependencies,
+    sync_dependencies_with_options, sync_git_dependencies, tenon_cache_root, unpack_package_json,
+    vendor_dependencies, verify_lockfile,
 };
 pub use span::{ParseError, Span};
 
@@ -747,6 +748,58 @@ pub record Config {{
         assert!(has_impl("Config", "ToJson"));
         assert!(has_impl("Config", "FromJson"));
         assert!(has_impl("Config", "JsonSchema"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn package_audit_passes_workspace_and_rejects_leaked_git_secret_or_missing_asset() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let members = resolve_workspace_member_dirs(repo_root).expect("workspace members");
+        assert!(members.len() >= 4, "expected all 4 ecosystem packages");
+        for m in &members {
+            let report = audit_package(m).expect("workspace package audit");
+            assert!(
+                report.ok && report.errors.is_empty(),
+                "workspace package `{}` failed audit: {:?}",
+                report.package,
+                report.errors
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tenon_audit_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("tenon.toml"),
+            r#"[package]
+name = "leaky_pkg"
+version = "0.1.0"
+include = ["missing_native.c"]
+
+[registries.corp]
+url = "https://bot:ghp_supersecret123@registry.example.com"
+
+[dependencies.priv_dep]
+git = "https://oauth2:glpat-secret999@gitlab.example.com/team/priv.git"
+"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("lib.tn"), "pub fn ok() Int { 1 }\n").unwrap();
+        std::fs::write(tmp.join("tenon.lock"), "version = 1\n# tampered\n").unwrap();
+
+        let bad = audit_package(&tmp).expect("audit report");
+        assert!(!bad.ok, "expected audit failure on secret/asset/lockfile violations");
+        assert!(bad.errors.iter().any(|e| e.contains("missing_native.c")));
+        assert!(bad.errors.iter().any(|e| e.contains("[registries.corp].url")));
+        assert!(bad.errors.iter().any(|e| e.contains("priv_dep")));
+        assert!(bad.errors.iter().any(|e| e.contains("tenon.lock")));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -2910,7 +2910,7 @@ fn cmd_cache(args: &[String]) -> ExitCode {
 
 fn cmd_pkg(args: &[String]) -> ExitCode {
     if args.is_empty() {
-        eprintln!("usage: tenon pkg <init|lock|verify|tree|add|sync|publish|search|serve|check> [dir]");
+        eprintln!("usage: tenon pkg <init|lock|verify|tree|update|audit|add|sync|vendor|publish|search|login|logout|serve|check> [dir] [--workspace]");
         return ExitCode::from(2);
     }
     match args[0].as_str() {
@@ -3245,16 +3245,178 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
         }
         "tree" => {
-            let dir = PathBuf::from(args.get(1).map(|s| s.as_str()).unwrap_or("."));
-            match tenon_syntax::format_dep_tree(&dir) {
-                Ok(tree) => {
-                    print!("{}", tree);
-                    ExitCode::SUCCESS
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match tenon_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
                 }
-                Err(e) => {
-                    eprintln!("error: {}", e);
-                    ExitCode::from(1)
+            } else {
+                vec![dir]
+            };
+            for tdir in targets {
+                match tenon_syntax::format_dep_tree(&tdir) {
+                    Ok(tree) => print!("{}", tree),
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
                 }
+            }
+            ExitCode::SUCCESS
+        }
+        "update" => {
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let reg = args
+                .windows(2)
+                .find(|w| w[0] == "--registry")
+                .map(|w| w[1].clone());
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match tenon_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                vec![dir]
+            };
+            for tdir in targets {
+                let synced = match tenon_syntax::sync_dependencies_with_options(
+                    &tdir,
+                    reg.as_deref(),
+                    false,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
+                };
+                match tenon_syntax::generate_lockfile(&tdir) {
+                    Ok((content, count)) => {
+                        let lock_path = tdir.join("tenon.lock");
+                        if let Err(e) = fs::write(&lock_path, content) {
+                            eprintln!("failed to write `{}`: {}", lock_path.display(), e);
+                            return ExitCode::from(1);
+                        }
+                        println!(
+                            "Updated {} dependency(ies) and locked {} package(s) -> `{}`",
+                            synced.len(),
+                            count,
+                            lock_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        "audit" => {
+            let workspace_mode = args.iter().any(|a| a == "--workspace");
+            let json_mode = args.iter().any(|a| a == "--json");
+            let dir = PathBuf::from(
+                args.get(1)
+                    .filter(|a| !a.starts_with('-'))
+                    .map(|s| s.as_str())
+                    .unwrap_or("."),
+            );
+            let targets: Vec<PathBuf> = if workspace_mode {
+                match tenon_syntax::resolve_workspace_member_dirs(&dir) {
+                    Ok(ms) => ms,
+                    Err(e) => {
+                        eprintln!("error: {}", e);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                vec![dir]
+            };
+            let mut all_ok = true;
+            let mut json_reports = Vec::new();
+            for tdir in targets {
+                match tenon_syntax::audit_package(&tdir) {
+                    Ok(rep) => {
+                        if !rep.ok {
+                            all_ok = false;
+                        }
+                        if json_mode {
+                            json_reports.push(serde_json::json!({
+                                "package": rep.package,
+                                "version": rep.version,
+                                "ok": rep.ok,
+                                "dep_count": rep.dep_count,
+                                "locked_count": rep.locked_count,
+                                "warnings": rep.warnings,
+                                "errors": rep.errors,
+                            }));
+                        } else {
+                            let status = if rep.ok { "PASS" } else { "FAIL" };
+                            println!(
+                                "{}: {} v{} (deps={}, locked={}, warnings={}, errors={})",
+                                status,
+                                rep.package,
+                                rep.version,
+                                rep.dep_count,
+                                rep.locked_count,
+                                rep.warnings.len(),
+                                rep.errors.len()
+                            );
+                            for w in &rep.warnings {
+                                println!("  warn: {}", w);
+                            }
+                            for e in &rep.errors {
+                                eprintln!("  error: {}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        all_ok = false;
+                        if json_mode {
+                            json_reports.push(serde_json::json!({
+                                "package": tdir.display().to_string(),
+                                "ok": false,
+                                "errors": [e],
+                            }));
+                        } else {
+                            eprintln!("FAIL: `{}`: {}", tdir.display(), e);
+                        }
+                    }
+                }
+            }
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": all_ok,
+                        "packages": json_reports,
+                    }))
+                    .unwrap_or_default()
+                );
+            }
+            if all_ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         "add" => {
@@ -3428,7 +3590,7 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
         }
         other => {
-            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|add|sync|vendor|publish|search|login|logout|serve|check|info)", other);
+            eprintln!("unknown `tenon pkg` command `{}` (expected init|lock|verify|tree|update|audit|add|sync|vendor|publish|search|login|logout|serve|check|info)", other);
             ExitCode::from(2)
         }
     }

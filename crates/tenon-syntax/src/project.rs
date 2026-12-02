@@ -2047,6 +2047,163 @@ pub fn format_dep_tree(pkg_dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
+/// Result of `tenon pkg audit` — validates manifest hygiene, split-repo assets,
+/// secret-leak prevention, and fail-closed `tenon.lock` SHA-256 integrity.
+#[derive(Debug, Clone)]
+pub struct PackageAuditReport {
+    pub package: String,
+    pub version: String,
+    pub ok: bool,
+    pub dep_count: usize,
+    pub locked_count: usize,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn url_leaks_secret(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("ghp_")
+        || lower.contains("github_pat_")
+        || lower.contains("glpat-")
+        || lower.contains("x-access-token:")
+        || lower.contains("token=")
+        || lower.contains("password=")
+        || lower.contains("apikey=")
+        || lower.contains("secret=")
+    {
+        return true;
+    }
+    if let Some((_, rest)) = raw.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if let Some((userinfo, _host)) = authority.split_once('@') {
+            if userinfo.contains(':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Audits a Tenon package directory for manifest validity, split-repo `include` asset presence,
+/// accidental embedded credentials in Git/registry URLs, and `tenon.lock` SHA-256 integrity.
+pub fn audit_package(pkg_dir: &Path) -> Result<PackageAuditReport, String> {
+    let canon = fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
+    let manifest = TenonManifest::load_from_dir(&canon)?
+        .ok_or_else(|| format!("no `tenon.toml` found in `{}`", canon.display()))?;
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    if manifest.name.trim().is_empty() {
+        errors.push("`tenon.toml` missing non-empty `[package].name`".into());
+    }
+    if manifest.version.trim().is_empty() {
+        errors.push("`tenon.toml` missing `[package].version`".into());
+    } else if parse_semver_triple(&manifest.version).is_none() {
+        errors.push(format!(
+            "`tenon.toml` has non-SemVer version `{}` (expected e.g. `0.1.0`)",
+            manifest.version
+        ));
+    }
+
+    for rel in &manifest.include {
+        let p = Path::new(rel);
+        if p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            errors.push(format!(
+                "`include` path `{}` escapes package directory (must be package-relative)",
+                rel
+            ));
+            continue;
+        }
+        let full = canon.join(p);
+        if !full.exists() {
+            errors.push(format!(
+                "`include` asset `{}` does not exist in `{}`",
+                rel,
+                canon.display()
+            ));
+        }
+    }
+
+    for (rname, rcfg) in &manifest.registries {
+        if url_leaks_secret(&rcfg.url) {
+            errors.push(format!(
+                "secret/token embedded in `[registries.{}].url` (use `auth_env` or `tenon pkg login` instead)",
+                rname
+            ));
+        }
+    }
+    for (dname, dspec) in manifest.dependencies.iter().chain(manifest.patches.iter()) {
+        if let Some(git_url) = &dspec.git {
+            if url_leaks_secret(git_url) {
+                errors.push(format!(
+                    "secret/token embedded in dependency `{}` git URL (use `auth_env` or SSH/credential store instead)",
+                    dname
+                ));
+            }
+        }
+        if let Some(reg) = &dspec.registry {
+            if url_leaks_secret(reg) {
+                errors.push(format!(
+                    "secret/token embedded in dependency `{}` registry URL (use `auth_env` or `tenon pkg login` instead)",
+                    dname
+                ));
+            }
+        }
+    }
+
+    let mut graph = BTreeMap::new();
+    let mut dep_count = 0usize;
+    match resolve_locked_graph(&canon, &mut graph) {
+        Ok(()) => {
+            dep_count = graph.len().saturating_sub(1);
+            for pkg in graph.values() {
+                if pkg.sha256 == "unsynced" {
+                    errors.push(format!(
+                        "dependency `{}` (`{}`) is unsynced; run `tenon pkg sync` or `tenon pkg update`",
+                        pkg.name, pkg.source
+                    ));
+                }
+            }
+        }
+        Err(e) => errors.push(format!("dependency graph resolution failed: {}", e)),
+    }
+
+    let mut locked_count = 0usize;
+    if canon.join("tenon.lock").exists() {
+        match verify_lockfile(&canon) {
+            Ok(n) => locked_count = n,
+            Err(e) => errors.push(e),
+        }
+    } else if !manifest.dependencies.is_empty() {
+        warnings.push(format!(
+            "`{}` declares {} dependency(ies) without `tenon.lock` (run `tenon pkg lock`)",
+            manifest.name,
+            manifest.dependencies.len()
+        ));
+    }
+
+    Ok(PackageAuditReport {
+        package: if manifest.name.is_empty() {
+            canon
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("root")
+                .to_string()
+        } else {
+            manifest.name
+        },
+        version: manifest.version,
+        ok: errors.is_empty(),
+        dep_count,
+        locked_count,
+        warnings,
+        errors,
+    })
+}
+
 fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
     let clean = v.trim().trim_start_matches('v');
     let mut parts = clean.split('.');

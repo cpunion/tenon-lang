@@ -497,6 +497,9 @@ pub fn compile_with_options(
     if is_freestanding {
         rt_c.push_str(TENON_AOT_FREESTANDING_RT_C);
     } else {
+        if opts.optimize_size && !opts.debug_info {
+            rt_c.push_str("#define TENON_RT_MINIMAL_SIZE 1\n");
+        }
         if uses_sync {
             rt_c.push_str("#define TENON_THREAD_SAFE 1\n#define TENON_USE_SYNC 1\n");
         }
@@ -617,7 +620,7 @@ pub fn compile_with_options(
             .output()
             .is_ok_and(|o| o.status.success());
     let use_thin_lto = opts.output_kind == OutputKind::Executable
-        && opt_flag == "-O3"
+        && (opt_flag == "-O3" || opts.optimize_size)
         && !opts.debug_info
         && opts.target_triple.is_none()
         && !has_objc_sources
@@ -1165,7 +1168,7 @@ pub fn compile_with_options(
                 }
                 if do_strip {
                     if apple_target {
-                        cmd.arg("-Wl,-x");
+                        cmd.args(["-Wl,-x", "-Wl,-S"]);
                     } else {
                         cmd.arg("-Wl,-s");
                     }
