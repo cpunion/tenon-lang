@@ -1,0 +1,4 @@
+[package]
+name = "prism_tempo"
+version = "0.1.0"
+include = ["metal_3d_engine.m", "build_web.sh", "dist/index.html"]

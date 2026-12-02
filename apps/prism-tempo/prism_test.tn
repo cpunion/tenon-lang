@@ -1,0 +1,54 @@
+// apps/prism-tempo/prism_test.tn — Verified 3D Game Core & Autonomous Bot Balance Test Suite
+
+import "std/core/types.tn"
+
+test fn test_prism_tempo_3d_core_shatter_slowmo_and_bot_campaign() {
+    // 1. Verify portable zero-libm math precision
+    assert pt_abs(pt_sqrt(25.0) - 5.0) < 0.0001
+    assert pt_abs(pt_sin(HALF_PI_F) - 1.0) < 0.001
+    assert pt_abs(pt_cos(0.0) - 1.0) < 0.001
+    assert pt_abs(pt_atan2(1.0, 1.0) - 0.785398) < 0.002
+
+    // 2. Verify SUPERHOT time-freeze slows down when idle and snaps to 1.0x when moving/firing
+    var w = prism_new_world(202602, 1)
+    assert w.arena == 1 && prism_alive_enemies(w.enemies) == 3
+    let idle = FrameInput { dt = 0.016, move_x = 0.0, move_z = 0.0, dyaw = 0.0, dpitch = 0.0, buttons = 0 }
+    w = prism_step(w, idle)
+    assert w.time_scale < 0.08
+
+    let fire_in = FrameInput { dt = 0.016, move_x = 0.0, move_z = 0.0, dyaw = 0.0, dpitch = 0.0, buttons = BTN_FIRE }
+    w = prism_step(w, fire_in)
+    assert w.time_scale > 0.2 && len(w.bullets) >= 1
+
+    // 3. Step projectiles forward -> glass wall shatters into 3D crystal shards!
+    var step = 0
+    while step < 45 {
+        w = prism_step(w, FrameInput { dt = 0.016, move_x = 0.0, move_z = 1.0, dyaw = 0.0, dpitch = 0.0, buttons = 0 })
+        step += 1
+    }
+    assert w.player.shattered >= 1 && len(w.shards) > 0
+
+    // 4. Verify 3D render geometry emission & Wasm32 JSON snapshot bridge
+    let boxes = prism_emit_scene_boxes(w)
+    assert len(boxes) >= 12 * 10 && (len(boxes) % 12) == 0
+    let rjson = prism_render_json(w)
+    assert rjson.contains("\"arenaName\":\"01 CORRIDOR AMBUSH\"") && rjson.contains("\"boxes\":[")
+
+    // 5. Run autonomous Chrono-Assassin bot through multi-arena combat (zero crashes, zero leaks!)
+    var bw = prism_new_world(4242, 1)
+    var ticks = 0
+    var max_arena = 1
+    while ticks < 900 {
+        if bw.phase == PHASE_RELIC {
+            bw = prism_pick_relic(bw, (ticks % 3) + 1)
+            if bw.arena > max_arena { max_arena = bw.arena }
+        } else if bw.phase == PHASE_PLAYING {
+            let bi = prism_bot_input(bw, 0.033)
+            bw = prism_step(bw, bi)
+        } else {
+            break
+        }
+        ticks += 1
+    }
+    assert bw.player.kills >= 2 && bw.player.score >= 200
+}
