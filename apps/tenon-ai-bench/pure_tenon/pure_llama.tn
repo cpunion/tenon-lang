@@ -387,12 +387,12 @@ pub fn pure_llama_generate(
     (tb.finish(), n_prompt, gen, ttft_ms, dec_tps)
 }
 
-pure fn fmt1(v Float) Text {
+pure fn llama_fmt1(v Float) Text {
     let s = float_to_int(v * 10.0 + 0.5)
     int_to_text(s / 10) ++ "." ++ int_to_text(s % 10)
 }
 
-pub fn main() Int {
+pub fn run_pure_llama_bench() Int {
     let model_env = sys_env("PURE_LLAMA_MODEL")
     let model_path = if len(model_env) > 0 { model_env } else { "/tmp/models/v14/Llama-3.2-1B-Instruct-Q8_0.gguf" }
     let prompt_env = sys_env("PURE_LLAMA_PROMPT")
@@ -421,14 +421,14 @@ pub fn main() Int {
     println("=== 100% PURE-TENON LLAMA-3.2-1B-INSTRUCT (Q8_0 GGUF + TENON @kernel MSL) ===")
     println("GPU: " ++ gpu_device_name() ++ " | Layers: " ++ int_to_text(m.meta.n_layers) ++
         " | Dim: " ++ int_to_text(m.meta.d_model) ++ " | Vocab: " ++ int_to_text(m.meta.vocab_size))
-    println("Load (mmap + GGUF parse + MSL compile): " ++ fmt1(load_ms) ++ " ms | RSS: " ++ int_to_text(rss) ++ " MiB")
+    println("Load (mmap + GGUF parse + MSL compile): " ++ llama_fmt1(load_ms) ++ " ms | RSS: " ++ int_to_text(rss) ++ " MiB")
     println("Run 1 (cold): prompt=" ++ int_to_text(np1) ++ " tok, gen=" ++ int_to_text(ng1) ++
-        " tok, TTFT=" ++ fmt1(ttft1) ++ " ms, Decode=" ++ fmt1(tps1) ++ " tok/s")
+        " tok, TTFT=" ++ llama_fmt1(ttft1) ++ " ms, Decode=" ++ llama_fmt1(tps1) ++ " tok/s")
     println("Run 2 (warm): prompt=" ++ int_to_text(np2) ++ " tok, gen=" ++ int_to_text(ng2) ++
-        " tok, TTFT=" ++ fmt1(ttft2) ++ " ms, Decode=" ++ fmt1(tps2) ++ " tok/s")
+        " tok, TTFT=" ++ llama_fmt1(ttft2) ++ " ms, Decode=" ++ llama_fmt1(tps2) ++ " tok/s")
     println("OUTPUT:\n" ++ reply2)
-    println("JSON_METRIC={\"engine\":\"pure-tenon\",\"model\":\"Llama-3.2-1B-Q8_0\",\"load_ms\":" ++ fmt1(load_ms) ++
-        ",\"ttft_ms\":" ++ fmt1(ttft2) ++ ",\"decode_tps\":" ++ fmt1(tps2) ++
+    println("JSON_METRIC={\"engine\":\"pure-tenon\",\"model\":\"Llama-3.2-1B-Q8_0\",\"load_ms\":" ++ llama_fmt1(load_ms) ++
+        ",\"ttft_ms\":" ++ llama_fmt1(ttft2) ++ ",\"decode_tps\":" ++ llama_fmt1(tps2) ++
         ",\"prompt_toks\":" ++ int_to_text(np2) ++ ",\"gen_toks\":" ++ int_to_text(ng2) ++
         ",\"rss_mb\":" ++ int_to_text(rss) ++ "}")
     pure_llama_free(m)

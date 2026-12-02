@@ -229,6 +229,10 @@ int64_t tn_gpu_dispatch(
     int64_t os[6] = { o0, o1, o2, o3, o4, o5 };
     for (int i = 0; i < n_bufs && i < 6; i++) {
         int64_t bh = bs[i];
+        if (os[i] < 0) {
+            fprintf(stderr, "[metal_compute] ERROR: negative offset %lld on pipe %lld slot %d\n", (long long)os[i], (long long)pipe_h, i);
+            return 0;
+        }
         if (bh > 0 && bh < MAX_BUFS && g_bufs[bh].used) {
             [g_enc setBuffer:g_bufs[bh].buf offset:(NSUInteger)os[i] atIndex:(NSUInteger)i];
         }

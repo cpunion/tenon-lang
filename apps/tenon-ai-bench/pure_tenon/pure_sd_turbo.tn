@@ -1,0 +1,1178 @@
+// apps/tenon-ai-bench/pure_tenon/pure_sd_turbo.tn
+// 100% Pure-Tenon `stabilityai/sd-turbo` Image Generation Engine (512x512 Photorealistic PNG)!
+//
+// ZERO Python, ZERO PyTorch, ZERO diffusers, ZERO external math/image libraries:
+//   - Zero-copy page-aligned mmap of real FP16 `.safetensors` weights (CLIP + UNet + VAE)
+//   - Pure-Tenon OpenCLIP ViT-H/14 BPE Tokenizer + 23-Layer GPU Text Encoder (`pure_clip.tn`)
+//   - Pure-Tenon SD-2.1 UNet (TimeEmb + 4 Down + Mid + 4 Up ResNets + SpatialTransformers + GEGLU)
+//   - Pure-Tenon Euler Discrete Scheduler (1-step & 4-step, deterministic Box-Muller Gaussian latents)
+//   - Pure-Tenon AutoencoderKL VAE Decoder (strip-tiled im2col + 32x32 FP16 GEMM + 512x512 RGB)
+//   - Pure-Tenon RFC 2083 PNG Encoder (256-entry CRC-32 + Adler-32 + Zlib Stored Blocks)
+//   - ALL GPU kernels compiled directly from pure-Tenon `@kernel` via `gpu_embedded_msl()`!
+//
+// Build & Run:
+//   ./target/release/tenon build --opt O3 -o /tmp/pure_tenon_sd_turbo apps/tenon-ai-bench/pure_tenon/pure_sd_turbo.tn
+//   /tmp/pure_tenon_sd_turbo
+
+import "std/core/types.tn"
+import "std/os/io.tn"
+import "std/text/text.tn"
+import "std/math/fft.tn"
+import "std/math/math.tn"
+import "gpu_rt.tn"
+import "pure_safetensors.tn"
+import "pure_clip.tn"
+
+// =========================================================================
+// 1. Pure-Tenon Portable Math (exp/ln for TimeEmb & Box-Muller Noise) + Fast PNG
+// =========================================================================
+
+pure fn sd_exp(x Float) Float {
+    // Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2
+    let ln2 = 0.6931471805599453
+    let inv_ln2 = 1.4426950408889634
+    let kf = if x >= 0.0 { float_to_int(x * inv_ln2 + 0.5) } else { float_to_int(x * inv_ln2 - 0.5) }
+    let r = x - int_to_float(kf) * ln2
+    // Degree-9 Taylor polynomial for exp(r)
+    var term = 1.0
+    var sum = 1.0
+    var n = 1
+    while n <= 12 {
+        term = term * r / int_to_float(n)
+        sum += term
+        n += 1
+    }
+    var scale = 1.0
+    var k = kf
+    while k > 0 { scale *= 2.0; k -= 1 }
+    while k < 0 { scale *= 0.5; k += 1 }
+    sum * scale
+}
+
+pure fn sd_ln(x Float) Float {
+    if x <= 0.0 { return -50.0 }
+    var v = x
+    var k = 0
+    while v >= 2.0 { v *= 0.5; k += 1 }
+    while v < 1.0 { v *= 2.0; k -= 1 }
+    // atanh series: ln(v) = 2 * (y + y^3/3 + y^5/5 + ...), y = (v - 1)/(v + 1)
+    let y = (v - 1.0) / (v + 1.0)
+    let y2 = y * y
+    var yp = y
+    var sum = 0.0
+    var i = 0
+    while i < 12 {
+        sum += yp / int_to_float(2 * i + 1)
+        yp *= y2
+        i += 1
+    }
+    2.0 * sum + int_to_float(k) * 0.6931471805599453
+}
+
+/// Deterministic Box-Muller standard normal `[count]` tensor using splitmix64 PRNG.
+pure fn generate_gaussian_latents(count Int, seed Int, sigma Float) List[Float32] {
+    var out List[Float32] = list_filled(count, 0.0 as Float32)
+    var st = (seed * 6364136223846793005 + 1442695040888963407) & 2147483647
+    if st == 0 { st = 123456789 }
+    let two_pi = 6.283185307179586
+    var i = 0
+    while i < count {
+        st = (st * 1103515245 + 12345) & 2147483647
+        let u1_raw = int_to_float(st) / 2147483648.0
+        let u1 = if u1_raw < 0.0000001 { 0.0000001 } else { u1_raw }
+        st = (st * 1103515245 + 12345) & 2147483647
+        let u2 = int_to_float(st) / 2147483648.0
+        let mag = sqrt_float(-2.0 * sd_ln(u1)) * sigma
+        let z0 = mag * cos_f64(two_pi * u2)
+        let z1 = mag * sin_f64(two_pi * u2)
+        out[i] = z0 as Float32
+        if i + 1 < count {
+            out[i + 1] = z1 as Float32
+        }
+        i += 2
+    }
+    out
+}
+
+/// Fast Pure-Tenon RFC 2083 PNG Encoder (256-entry CRC-32 table + Adler-32 + Zlib Stored Blocks).
+pure fn build_crc32_table() List[Int] {
+    var tbl List[Int] = list_filled(256, 0)
+    var n = 0
+    while n < 256 {
+        var c = n
+        var k = 0
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = ((c >> 1) ^ 3988292384) & 4294967295
+            } else {
+                c = (c >> 1) & 4294967295
+            }
+            k += 1
+        }
+        tbl[n] = c
+        n += 1
+    }
+    tbl
+}
+
+pure fn crc32_fast(tbl List[Int], data Bytes, start Int, length Int) Int {
+    var c = 4294967295
+    var i = 0
+    while i < length {
+        let b = bytes_get(data, start + i) as Int
+        c = tbl[(c ^ b) & 255] ^ ((c >> 8) & 16777215)
+        i += 1
+    }
+    (c ^ 4294967295) & 4294967295
+}
+
+pure fn push_u32_be(inout out Bytes, v Int) {
+    out = bytes_push(out, (v >> 24) & 255)
+    out = bytes_push(out, (v >> 16) & 255)
+    out = bytes_push(out, (v >> 8) & 255)
+    out = bytes_push(out, v & 255)
+}
+
+pure fn push_chunk(inout out Bytes, tbl List[Int], ctype Text, payload Bytes) {
+    let plen = bytes_len(payload)
+    push_u32_be(out, plen)
+    let start = bytes_len(out)
+    out = bytes_push(out, byte_at(ctype, 0))
+    out = bytes_push(out, byte_at(ctype, 1))
+    out = bytes_push(out, byte_at(ctype, 2))
+    out = bytes_push(out, byte_at(ctype, 3))
+    var i = 0
+    while i < plen {
+        out = bytes_push(out, bytes_get(payload, i) as Int)
+        i += 1
+    }
+    let crc = crc32_fast(tbl, out, start, plen + 4)
+    push_u32_be(out, crc)
+}
+
+pub pure fn encode_rgb24_png(w Int, h Int, rgb Bytes) Bytes {
+    let tbl = build_crc32_table()
+    var out = bytes_new(0)
+    // PNG signature
+    out = bytes_push(out, 137); out = bytes_push(out, 80)
+    out = bytes_push(out, 78);  out = bytes_push(out, 71)
+    out = bytes_push(out, 13);  out = bytes_push(out, 10)
+    out = bytes_push(out, 26);  out = bytes_push(out, 10)
+
+    // IHDR
+    var ihdr = bytes_new(0)
+    push_u32_be(ihdr, w)
+    push_u32_be(ihdr, h)
+    ihdr = bytes_push(ihdr, 8) // 8-bit
+    ihdr = bytes_push(ihdr, 2) // RGB
+    ihdr = bytes_push(ihdr, 0)
+    ihdr = bytes_push(ihdr, 0)
+    ihdr = bytes_push(ihdr, 0)
+    push_chunk(out, tbl, "IHDR", ihdr)
+
+    // Raw filtered scanlines (filter=0 per row) + Adler-32
+    let row_bytes = w * 3
+    let raw_len = h * (row_bytes + 1)
+    var raw = bytes_new(0)
+    var s1 = 1
+    var s2 = 0
+    var y = 0
+    while y < h {
+        raw = bytes_push(raw, 0)
+        s2 = (s2 + s1) % 65521
+        let base = y * row_bytes
+        var x = 0
+        while x < row_bytes {
+            let b = bytes_get(rgb, base + x) as Int
+            raw = bytes_push(raw, b)
+            s1 += b
+            if s1 >= 65521 { s1 -= 65521 }
+            s2 += s1
+            if s2 >= 65521 { s2 -= 65521 }
+            x += 1
+        }
+        y += 1
+    }
+
+    // Zlib stored blocks (max 65535 bytes per block)
+    var idat = bytes_new(0)
+    idat = bytes_push(idat, 120) // CMF
+    idat = bytes_push(idat, 1)   // FLG
+    var pos = 0
+    while pos < raw_len {
+        let rem = raw_len - pos
+        let blk = if rem > 65535 { 65535 } else { rem }
+        let is_last = if pos + blk >= raw_len { 1 } else { 0 }
+        idat = bytes_push(idat, is_last)
+        idat = bytes_push(idat, blk & 255)
+        idat = bytes_push(idat, (blk >> 8) & 255)
+        let nblk = blk ^ 65535
+        idat = bytes_push(idat, nblk & 255)
+        idat = bytes_push(idat, (nblk >> 8) & 255)
+        var j = 0
+        while j < blk {
+            idat = bytes_push(idat, bytes_get(raw, pos + j) as Int)
+            j += 1
+        }
+        pos += blk
+    }
+    let adler = ((s2 & 65535) << 16) | (s1 & 65535)
+    push_u32_be(idat, adler)
+    push_chunk(out, tbl, "IDAT", idat)
+
+    // IEND
+    let empty = bytes_new(0)
+    push_chunk(out, tbl, "IEND", empty)
+    out
+}
+
+// =========================================================================
+// 2. Pure-Tenon SD-Turbo Model State & GPU Primitives
+// =========================================================================
+
+pub record PureSdTurbo {
+    pipes      AiPipelines
+    clip       PureClipModel
+    unet_mmap  Int
+    unet_st    SafetensorsIndex
+    vae_mmap   Int
+    vae_st     SafetensorsIndex
+    // Shared reusable GPU buffers (peak ~890 MiB for full 512x512 CLIP + UNet + VAE!)
+    b_latents  Int // [4, 64, 64]
+    b_model_in Int // [4, 64, 64]
+    b_eps      Int // [4, 64, 64]
+    b_tsin     Int // [320]
+    b_th       Int // [1280]
+    b_temb     Int // [1280]
+    b_tproj    Int // [1280]
+    b_va       Int // 256 MiB main activation A
+    b_vb       Int // 256 MiB main activation B
+    b_vc       Int // 128 MiB main activation C
+    b_col      Int // 96 MiB strip im2col buffer (25,000,000 floats)
+    b_t0       Int // 8 MiB Transformer cur/in
+    b_t1       Int // 8 MiB Transformer norm/out
+    b_q        Int // 8 MiB Attention Q
+    b_k        Int // 8 MiB Attention K
+    b_v        Int // 8 MiB Attention V
+    b_attn     Int // 8 MiB Attention out
+    b_ff       Int // 40 MiB GEGLU input
+    b_geglu    Int // 20 MiB GEGLU output
+    skips      List[Int] // 12 UNet skip connection buffers
+    b_rgb      Int // 512 * 512 * 3 RGB24 output bytes
+}
+
+fn load_st_index(mmap_buf Int) Result[SafetensorsIndex, Text] {
+    let pfx = gpu_mmap_read_bytes(mmap_buf, 0, 8)
+    let hlen = bytes_read_u64_le(pfx, 0) as Int
+    let hdr = gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
+    parse_safetensors_header(hdr)
+}
+
+pub fn pure_sd_load(model_dir Text) Result[PureSdTurbo, Text] {
+    let pipes = match ai_compile_pipelines() {
+        Ok(p) => p
+        Err(e) => { return Err(e) }
+    }
+    let clip = match pure_clip_load(model_dir) {
+        Ok(c) => c
+        Err(e) => { return Err(e) }
+    }
+    let unet_path = model_dir ++ "/unet/diffusion_pytorch_model.fp16.safetensors"
+    let unet_mmap = gpu_mmap_file(unet_path)
+    if unet_mmap == 0 {
+        pure_clip_free(clip)
+        return Err("Failed to mmap UNet: " ++ unet_path)
+    }
+    let unet_st = match load_st_index(unet_mmap) {
+        Ok(s) => s
+        Err(e) => { gpu_buf_free(unet_mmap); pure_clip_free(clip); return Err(e) }
+    }
+
+    let vae_path = model_dir ++ "/vae/diffusion_pytorch_model.fp16.safetensors"
+    let vae_mmap = gpu_mmap_file(vae_path)
+    if vae_mmap == 0 {
+        gpu_buf_free(unet_mmap); pure_clip_free(clip)
+        return Err("Failed to mmap VAE: " ++ vae_path)
+    }
+    let vae_st = match load_st_index(vae_mmap) {
+        Ok(s) => s
+        Err(e) => { gpu_buf_free(vae_mmap); gpu_buf_free(unet_mmap); pure_clip_free(clip); return Err(e) }
+    }
+
+    // Allocate 12 exact-sized UNet skip connection buffers (26.5 MB total)
+    var skips List[Int] = []
+    skips = push(skips, gpu_buf_alloc(320 * 64 * 64 * 4))  // s0
+    skips = push(skips, gpu_buf_alloc(320 * 64 * 64 * 4))  // s1
+    skips = push(skips, gpu_buf_alloc(320 * 64 * 64 * 4))  // s2
+    skips = push(skips, gpu_buf_alloc(320 * 32 * 32 * 4))  // s3
+    skips = push(skips, gpu_buf_alloc(640 * 32 * 32 * 4))  // s4
+    skips = push(skips, gpu_buf_alloc(640 * 32 * 32 * 4))  // s5
+    skips = push(skips, gpu_buf_alloc(640 * 16 * 16 * 4))  // s6
+    skips = push(skips, gpu_buf_alloc(1280 * 16 * 16 * 4)) // s7
+    skips = push(skips, gpu_buf_alloc(1280 * 16 * 16 * 4)) // s8
+    skips = push(skips, gpu_buf_alloc(1280 * 8 * 8 * 4))   // s9
+    skips = push(skips, gpu_buf_alloc(1280 * 8 * 8 * 4))   // s10
+    skips = push(skips, gpu_buf_alloc(1280 * 8 * 8 * 4))   // s11
+
+    Ok(PureSdTurbo {
+        pipes = pipes,
+        clip = clip,
+        unet_mmap = unet_mmap,
+        unet_st = unet_st,
+        vae_mmap = vae_mmap,
+        vae_st = vae_st,
+        b_latents  = gpu_buf_alloc(4 * 64 * 64 * 4),
+        b_model_in = gpu_buf_alloc(4 * 64 * 64 * 4),
+        b_eps      = gpu_buf_alloc(4 * 64 * 64 * 4),
+        b_tsin     = gpu_buf_alloc(320 * 4),
+        b_th       = gpu_buf_alloc(1280 * 4),
+        b_temb     = gpu_buf_alloc(1280 * 4),
+        b_tproj    = gpu_buf_alloc(1280 * 4),
+        b_va       = gpu_buf_alloc(256 * 512 * 512 * 4),
+        b_vb       = gpu_buf_alloc(256 * 512 * 512 * 4),
+        b_vc       = gpu_buf_alloc(128 * 512 * 512 * 4),
+        b_col      = gpu_buf_alloc(25000000 * 4),
+        b_t0       = gpu_buf_alloc(4096 * 512 * 4),
+        b_t1       = gpu_buf_alloc(4096 * 512 * 4),
+        b_q        = gpu_buf_alloc(4096 * 512 * 4),
+        b_k        = gpu_buf_alloc(4096 * 512 * 4),
+        b_v        = gpu_buf_alloc(4096 * 512 * 4),
+        b_attn     = gpu_buf_alloc(4096 * 512 * 4),
+        b_ff       = gpu_buf_alloc(4096 * 2560 * 4),
+        b_geglu    = gpu_buf_alloc(4096 * 1280 * 4),
+        skips      = skips,
+        b_rgb      = gpu_buf_alloc(512 * 512 * 3),
+    })
+}
+
+pub fn pure_sd_free(m PureSdTurbo) {
+    pure_clip_free(m.clip)
+    gpu_buf_free(m.unet_mmap)
+    gpu_buf_free(m.vae_mmap)
+    gpu_buf_free(m.b_latents)
+    gpu_buf_free(m.b_model_in)
+    gpu_buf_free(m.b_eps)
+    gpu_buf_free(m.b_tsin)
+    gpu_buf_free(m.b_th)
+    gpu_buf_free(m.b_temb)
+    gpu_buf_free(m.b_tproj)
+    gpu_buf_free(m.b_va)
+    gpu_buf_free(m.b_vb)
+    gpu_buf_free(m.b_vc)
+    gpu_buf_free(m.b_col)
+    gpu_buf_free(m.b_t0)
+    gpu_buf_free(m.b_t1)
+    gpu_buf_free(m.b_q)
+    gpu_buf_free(m.b_k)
+    gpu_buf_free(m.b_v)
+    gpu_buf_free(m.b_attn)
+    gpu_buf_free(m.b_ff)
+    gpu_buf_free(m.b_geglu)
+    var i = 0
+    while i < len(m.skips) {
+        gpu_buf_free(m.skips[i])
+        i += 1
+    }
+    gpu_buf_free(m.b_rgb)
+}
+
+// =========================================================================
+// 3. GPU Building Blocks (Strip-Aware Conv2D, ResNet, SpatialTransformer)
+// =========================================================================
+
+fn gpu_conv2d(
+    p AiPipelines,
+    wbuf Int,
+    w_off Int,
+    b_off Int,
+    x_buf Int,
+    out_buf Int,
+    b_col Int,
+    c_in Int,
+    c_out Int,
+    h_in Int,
+    w_in Int,
+    k Int,
+    stride Int,
+    pad Int,
+    add_out Int,
+) {
+    if k <= 0 || stride <= 0 { return }
+    let h_out = (h_in + 2 * pad - k) / stride + 1
+    let w_out = (w_in + 2 * pad - k) / stride + 1
+    let hw_out = h_out * w_out
+    let k_dim = c_in * k * k
+    if k_dim <= 0 || w_out <= 0 || h_out <= 0 { return }
+    let max_rows = 24000000 / k_dim
+    let raw_sh = max_rows / w_out
+    let strip_h = if raw_sh < 1 { 1 } else if raw_sh > h_out { h_out } else { raw_sh }
+
+    var oy = 0
+    while oy < h_out {
+        let rem = h_out - oy
+        let sh = if rem < strip_h { rem } else { strip_h }
+        let m_strip = sh * w_out
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.im2col_f32,
+                x_buf, 0, b_col, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                c_in, h_in, w_in, k, stride, pad, oy, sh, 0.0, 0.0, 0.0, 0.0,
+                (k_dim + 15) / 16, (m_strip + 15) / 16, 1, 16, 16, 1,
+            )
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                b_col, 0, wbuf, w_off, wbuf, b_off, out_buf, 0, 0, 0, 0, 0, 4,
+                m_strip, c_out, k_dim, 1, add_out, 1, hw_out, oy * w_out, 0.0, 0.0, 0.0, 0.0,
+                (c_out + 31) / 32, (m_strip + 31) / 32, 1, 16, 16, 1,
+            )
+        }
+        oy += sh
+    }
+}
+
+fn gpu_groupnorm(
+    p AiPipelines,
+    wbuf Int,
+    w_off Int,
+    b_off Int,
+    x_buf Int,
+    out_buf Int,
+    c_dim Int,
+    hw Int,
+    apply_silu Int,
+    eps Float,
+) {
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.groupnorm_f16,
+            x_buf, 0, wbuf, w_off, wbuf, b_off, out_buf, 0, 0, 0, 0, 0, 4,
+            c_dim, hw, 32, apply_silu, 0, 0, 0, 0, eps, 0.0, 0.0, 0.0,
+            32, 1, 1, 256, 1, 1,
+        )
+    }
+}
+
+fn gpu_copy_f32(p AiPipelines, src Int, dst Int, n Int) {
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.axpby_f32,
+            src, 0, src, 0, dst, 0, 0, 0, 0, 0, 0, 0, 3,
+            n, 0, 0, 0, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0,
+            (n + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+}
+
+fn gpu_add_f32(p AiPipelines, a Int, b Int, out Int, n Int) {
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.add_vec,
+            a, 0, b, 0, out, 0, 0, 0, 0, 0, 0, 0, 3,
+            n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (n + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+}
+
+/// UNet ResNet Block: `in_buf [c_in, H, W]` -> `out_buf [c_out, H, W]` (uses `tmp_buf` scratch).
+/// `in_buf` and `out_buf` MUST be distinct buffers!
+fn unet_resnet(
+    m PureSdTurbo,
+    pfx Text,
+    in_buf Int,
+    out_buf Int,
+    tmp_buf Int,
+    c_in Int,
+    c_out Int,
+    h Int,
+) {
+    let p = m.pipes
+    let mb = m.unet_mmap
+    let st = m.unet_st
+    let hw = h * h
+
+    // norm1 + SiLU -> tmp_buf
+    gpu_groupnorm(p, mb, st_find_off(st, pfx ++ "norm1.weight"), st_find_off(st, pfx ++ "norm1.bias"), in_buf, tmp_buf, c_in, hw, 1, 0.00001)
+    // conv1 (3x3, pad=1) -> out_buf
+    gpu_conv2d(p, mb, st_find_off(st, pfx ++ "conv1.weight"), st_find_off(st, pfx ++ "conv1.bias"), tmp_buf, out_buf, m.b_col, c_in, c_out, h, h, 3, 1, 1, 0)
+    // time_emb_proj(b_temb [1, 1280]) -> b_tproj [1, c_out]
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_temb, 0, mb, st_find_off(st, pfx ++ "time_emb_proj.weight"), mb, st_find_off(st, pfx ++ "time_emb_proj.bias"), m.b_tproj, 0, 0, 0, 0, 0, 4,
+            1, c_out, 1280, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (c_out + 31) / 32, 1, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.add_temb_chw,
+            out_buf, 0, m.b_tproj, 0, out_buf, 0, 0, 0, 0, 0, 0, 0, 3,
+            c_out, hw, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (c_out * hw + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+    // norm2 + SiLU -> tmp_buf
+    gpu_groupnorm(p, mb, st_find_off(st, pfx ++ "norm2.weight"), st_find_off(st, pfx ++ "norm2.bias"), out_buf, tmp_buf, c_out, hw, 1, 0.00001)
+    // conv2 (3x3, pad=1) -> out_buf
+    gpu_conv2d(p, mb, st_find_off(st, pfx ++ "conv2.weight"), st_find_off(st, pfx ++ "conv2.bias"), tmp_buf, out_buf, m.b_col, c_out, c_out, h, h, 3, 1, 1, 0)
+    // Residual skip (1x1 conv_shortcut if c_in != c_out, else direct add!)
+    if c_in != c_out {
+        gpu_conv2d(p, mb, st_find_off(st, pfx ++ "conv_shortcut.weight"), st_find_off(st, pfx ++ "conv_shortcut.bias"), in_buf, out_buf, m.b_col, c_in, c_out, h, h, 1, 1, 0, 1)
+    } else {
+        gpu_add_f32(p, out_buf, in_buf, out_buf, c_out * hw)
+    }
+}
+
+/// UNet SpatialTransformer2D (`use_linear_projection = true`): in-place residual update on `x_buf [C, H, H]`!
+fn unet_spatial_transformer(
+    m PureSdTurbo,
+    pfx Text,
+    x_buf Int,
+    tmp_buf Int,
+    c_dim Int,
+    h Int,
+    n_heads Int,
+) {
+    let p = m.pipes
+    let mb = m.unet_mmap
+    let st = m.unet_st
+    let hw = h * h
+    let n_elem = c_dim * hw
+    let gm_hw = (hw + 31) / 32
+    let gn_c = (c_dim + 31) / 32
+
+    // 1. GroupNorm(32, eps=1e-6) -> tmp_buf, then CHW->HWC -> b_t1
+    gpu_groupnorm(p, mb, st_find_off(st, pfx ++ "norm.weight"), st_find_off(st, pfx ++ "norm.bias"), x_buf, tmp_buf, c_dim, hw, 0, 0.000001)
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.transpose_chw,
+            tmp_buf, 0, m.b_t1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            c_dim, hw, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (n_elem + 255) / 256, 1, 1, 256, 1, 1,
+        )
+        // 2. proj_in: [hw, C] -> b_t0 [hw, C]
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t1, 0, mb, st_find_off(st, pfx ++ "proj_in.weight"), mb, st_find_off(st, pfx ++ "proj_in.bias"), m.b_t0, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+    }
+
+    let tb = pfx ++ "transformer_blocks.0."
+    // 3. Self-Attention (`norm1` -> `attn1` -> residual add into `b_t0`)
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.layernorm_f16,
+            m.b_t0, 0, mb, st_find_off(st, tb ++ "norm1.weight"), mb, st_find_off(st, tb ++ "norm1.bias"), m.b_t1, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
+            hw, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t1, 0, mb, st_find_off(st, tb ++ "attn1.to_q.weight"), mb, 0, m.b_q, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t1, 0, mb, st_find_off(st, tb ++ "attn1.to_k.weight"), mb, 0, m.b_k, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t1, 0, mb, st_find_off(st, tb ++ "attn1.to_v.weight"), mb, 0, m.b_v, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.mha_d64,
+            m.b_q, 0, m.b_k, 0, m.b_v, 0, m.b_attn, 0, 0, 0, 0, 0, 4,
+            hw, hw, n_heads, 0, 0, 0, 0, 0, 0.125, 0.0, 0.0, 0.0,
+            hw, n_heads, 1, 64, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_attn, 0, mb, st_find_off(st, tb ++ "attn1.to_out.0.weight"), mb, st_find_off(st, tb ++ "attn1.to_out.0.bias"), m.b_t0, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+    }
+
+    // 4. Cross-Attention (`norm2` -> `attn2` against CLIP `[77, 1024]` -> residual add into `b_t0`)
+    let gm_77 = (77 + 31) / 32
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.layernorm_f16,
+            m.b_t0, 0, mb, st_find_off(st, tb ++ "norm2.weight"), mb, st_find_off(st, tb ++ "norm2.bias"), m.b_t1, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
+            hw, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t1, 0, mb, st_find_off(st, tb ++ "attn2.to_q.weight"), mb, 0, m.b_q, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.clip.b_out, 0, mb, st_find_off(st, tb ++ "attn2.to_k.weight"), mb, 0, m.b_k, 0, 0, 0, 0, 0, 4,
+            77, c_dim, 1024, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_77, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.clip.b_out, 0, mb, st_find_off(st, tb ++ "attn2.to_v.weight"), mb, 0, m.b_v, 0, 0, 0, 0, 0, 4,
+            77, c_dim, 1024, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_77, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.mha_d64,
+            m.b_q, 0, m.b_k, 0, m.b_v, 0, m.b_attn, 0, 0, 0, 0, 0, 4,
+            hw, 77, n_heads, 0, 0, 0, 0, 0, 0.125, 0.0, 0.0, 0.0,
+            hw, n_heads, 1, 64, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_attn, 0, mb, st_find_off(st, tb ++ "attn2.to_out.0.weight"), mb, st_find_off(st, tb ++ "attn2.to_out.0.bias"), m.b_t0, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+    }
+
+    // 5. FeedForward GEGLU (`norm3` -> `ff.net.0.proj` [8*C] -> `k_geglu_f32` [4*C] -> `ff.net.2` + add `b_t0`)
+    let ff_d = c_dim * 4
+    let ff_2d = c_dim * 8
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.layernorm_f16,
+            m.b_t0, 0, mb, st_find_off(st, tb ++ "norm3.weight"), mb, st_find_off(st, tb ++ "norm3.bias"), m.b_t1, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
+            hw, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t1, 0, mb, st_find_off(st, tb ++ "ff.net.0.proj.weight"), mb, st_find_off(st, tb ++ "ff.net.0.proj.bias"), m.b_ff, 0, 0, 0, 0, 0, 4,
+            hw, ff_2d, c_dim, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (ff_2d + 31) / 32, gm_hw, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.geglu_f32,
+            m.b_ff, 0, m.b_geglu, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            hw, ff_d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (hw * ff_d + 255) / 256, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_geglu, 0, mb, st_find_off(st, tb ++ "ff.net.2.weight"), mb, st_find_off(st, tb ++ "ff.net.2.bias"), m.b_t0, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, ff_d, 1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+        // 6. proj_out -> b_t1, then HWC->CHW + residual add into x_buf!
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t0, 0, mb, st_find_off(st, pfx ++ "proj_out.weight"), mb, st_find_off(st, pfx ++ "proj_out.bias"), m.b_t1, 0, 0, 0, 0, 0, 4,
+            hw, c_dim, c_dim, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            gn_c, gm_hw, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.transpose_chw,
+            m.b_t1, 0, x_buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            c_dim, hw, 1, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (n_elem + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+}
+
+/// Concatenates `cur [c1, h*h]` + `skip [c2, h*h]` -> `dst [c1+c2, h*h]`.
+fn gpu_concat_skip(p AiPipelines, cur Int, skip Int, dst Int, c1 Int, c2 Int, h Int) {
+    let hw = h * h
+    let tot = (c1 + c2) * hw
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.concat_ch,
+            cur, 0, skip, 0, dst, 0, 0, 0, 0, 0, 0, 0, 3,
+            c1, c2, hw, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (tot + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+}
+
+/// 2x Nearest Upsample + 3x3 Conv2D (`in_buf [C, h, h]` -> `out_buf [C, 2h, 2h]`).
+fn gpu_upsample_conv(
+    p AiPipelines,
+    wbuf Int,
+    w_off Int,
+    b_off Int,
+    in_buf Int,
+    out_buf Int,
+    tmp_buf Int,
+    b_col Int,
+    c_dim Int,
+    h Int,
+) {
+    let h2 = h * 2
+    let tot = c_dim * h2 * h2
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.upsample2x,
+            in_buf, 0, tmp_buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            c_dim, h, h, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (tot + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+    gpu_conv2d(p, wbuf, w_off, b_off, tmp_buf, out_buf, b_col, c_dim, c_dim, h2, h2, 3, 1, 1, 0)
+}
+
+// =========================================================================
+// 4. Full SD-2.1 UNet Forward Pass (Single Metal CommandBuffer per Step!)
+// =========================================================================
+
+fn pure_unet_step(m PureSdTurbo, timestep Float, sigma Float, sigma_next Float) {
+    let p = m.pipes
+    let mb = m.unet_mmap
+    let st = m.unet_st
+
+    // Compute exact sinusoidal timestep embedding on CPU (320 floats, flip_sin_to_cos=true, freq_shift=0)
+    var tsin List[Float32] = list_filled(320, 0.0 as Float32)
+    let log_max = sd_ln(10000.0)
+    var ti = 0
+    while ti < 160 {
+        let freq = sd_exp(-log_max * int_to_float(ti) / 160.0) * timestep
+        tsin[ti] = cos_f64(freq) as Float32
+        tsin[160 + ti] = sin_f64(freq) as Float32
+        ti += 1
+    }
+    gpu_buf_write_f32(m.b_tsin, 0, tsin)
+
+    let _ = gpu_cmd_begin()
+
+    // Scale latent input: `model_in = latents / sqrt(sigma^2 + 1)`
+    let inv_scale = 1.0 / sqrt_float(sigma * sigma + 1.0)
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.axpby_f32,
+            m.b_latents, 0, m.b_latents, 0, m.b_model_in, 0, 0, 0, 0, 0, 0, 0, 3,
+            4 * 64 * 64, 0, 0, 0, 0, 0, 0, 0, inv_scale, 0.0, 0.0, 0.0,
+            (4 * 64 * 64 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+        // Time Embedding MLP: linear_1 -> SiLU -> linear_2 -> SiLU (ready for all ResNets!)
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_tsin, 0, mb, st_find_off(st, "time_embedding.linear_1.weight"), mb, st_find_off(st, "time_embedding.linear_1.bias"), m.b_th, 0, 0, 0, 0, 0, 4,
+            1, 1280, 320, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            1280 / 32, 1, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.silu_f32,
+            m.b_th, 0, m.b_th, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            1280, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            5, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_th, 0, mb, st_find_off(st, "time_embedding.linear_2.weight"), mb, st_find_off(st, "time_embedding.linear_2.bias"), m.b_temb, 0, 0, 0, 0, 0, 4,
+            1, 1280, 1280, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            1280 / 32, 1, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.silu_f32,
+            m.b_temb, 0, m.b_temb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            1280, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            5, 1, 1, 256, 1, 1,
+        )
+    }
+
+    // conv_in: [4,64,64] -> b_va [320,64,64], save skip s0
+    gpu_conv2d(p, mb, st_find_off(st, "conv_in.weight"), st_find_off(st, "conv_in.bias"), m.b_model_in, m.b_va, m.b_col, 4, 320, 64, 64, 3, 1, 1, 0)
+    gpu_copy_f32(p, m.b_va, m.skips[0], 320 * 64 * 64)
+
+    // --- down_blocks.0 (320, H=64, heads=5) ---
+    unet_resnet(m, "down_blocks.0.resnets.0.", m.b_va, m.b_vb, m.b_vc, 320, 320, 64)
+    unet_spatial_transformer(m, "down_blocks.0.attentions.0.", m.b_vb, m.b_vc, 320, 64, 5)
+    gpu_copy_f32(p, m.b_vb, m.skips[1], 320 * 64 * 64)
+
+    unet_resnet(m, "down_blocks.0.resnets.1.", m.b_vb, m.b_va, m.b_vc, 320, 320, 64)
+    unet_spatial_transformer(m, "down_blocks.0.attentions.1.", m.b_va, m.b_vc, 320, 64, 5)
+    gpu_copy_f32(p, m.b_va, m.skips[2], 320 * 64 * 64)
+
+    gpu_conv2d(p, mb, st_find_off(st, "down_blocks.0.downsamplers.0.conv.weight"), st_find_off(st, "down_blocks.0.downsamplers.0.conv.bias"), m.b_va, m.b_vb, m.b_col, 320, 320, 64, 64, 3, 2, 1, 0)
+    gpu_copy_f32(p, m.b_vb, m.skips[3], 320 * 32 * 32)
+
+    // --- down_blocks.1 (320->640, H=32, heads=10) ---
+    unet_resnet(m, "down_blocks.1.resnets.0.", m.b_vb, m.b_va, m.b_vc, 320, 640, 32)
+    unet_spatial_transformer(m, "down_blocks.1.attentions.0.", m.b_va, m.b_vc, 640, 32, 10)
+    gpu_copy_f32(p, m.b_va, m.skips[4], 640 * 32 * 32)
+
+    unet_resnet(m, "down_blocks.1.resnets.1.", m.b_va, m.b_vb, m.b_vc, 640, 640, 32)
+    unet_spatial_transformer(m, "down_blocks.1.attentions.1.", m.b_vb, m.b_vc, 640, 32, 10)
+    gpu_copy_f32(p, m.b_vb, m.skips[5], 640 * 32 * 32)
+
+    gpu_conv2d(p, mb, st_find_off(st, "down_blocks.1.downsamplers.0.conv.weight"), st_find_off(st, "down_blocks.1.downsamplers.0.conv.bias"), m.b_vb, m.b_va, m.b_col, 640, 640, 32, 32, 3, 2, 1, 0)
+    gpu_copy_f32(p, m.b_va, m.skips[6], 640 * 16 * 16)
+
+    // --- down_blocks.2 (640->1280, H=16, heads=20) ---
+    unet_resnet(m, "down_blocks.2.resnets.0.", m.b_va, m.b_vb, m.b_vc, 640, 1280, 16)
+    unet_spatial_transformer(m, "down_blocks.2.attentions.0.", m.b_vb, m.b_vc, 1280, 16, 20)
+    gpu_copy_f32(p, m.b_vb, m.skips[7], 1280 * 16 * 16)
+
+    unet_resnet(m, "down_blocks.2.resnets.1.", m.b_vb, m.b_va, m.b_vc, 1280, 1280, 16)
+    unet_spatial_transformer(m, "down_blocks.2.attentions.1.", m.b_va, m.b_vc, 1280, 16, 20)
+    gpu_copy_f32(p, m.b_va, m.skips[8], 1280 * 16 * 16)
+
+    gpu_conv2d(p, mb, st_find_off(st, "down_blocks.2.downsamplers.0.conv.weight"), st_find_off(st, "down_blocks.2.downsamplers.0.conv.bias"), m.b_va, m.b_vb, m.b_col, 1280, 1280, 16, 16, 3, 2, 1, 0)
+    gpu_copy_f32(p, m.b_vb, m.skips[9], 1280 * 8 * 8)
+
+    // --- down_blocks.3 (1280, H=8, no attn) ---
+    unet_resnet(m, "down_blocks.3.resnets.0.", m.b_vb, m.b_va, m.b_vc, 1280, 1280, 8)
+    gpu_copy_f32(p, m.b_va, m.skips[10], 1280 * 8 * 8)
+
+    unet_resnet(m, "down_blocks.3.resnets.1.", m.b_va, m.b_vb, m.b_vc, 1280, 1280, 8)
+    gpu_copy_f32(p, m.b_vb, m.skips[11], 1280 * 8 * 8)
+
+    // --- mid_block (1280, H=8, heads=20) ---
+    unet_resnet(m, "mid_block.resnets.0.", m.b_vb, m.b_va, m.b_vc, 1280, 1280, 8)
+    unet_spatial_transformer(m, "mid_block.attentions.0.", m.b_va, m.b_vc, 1280, 8, 20)
+    unet_resnet(m, "mid_block.resnets.1.", m.b_va, m.b_vb, m.b_vc, 1280, 1280, 8)
+
+    // --- up_blocks.0 (1280, H=8, no attn) --- (cur in b_vb)
+    gpu_concat_skip(p, m.b_vb, m.skips[11], m.b_va, 1280, 1280, 8)
+    unet_resnet(m, "up_blocks.0.resnets.0.", m.b_va, m.b_vb, m.b_vc, 2560, 1280, 8)
+    gpu_concat_skip(p, m.b_vb, m.skips[10], m.b_va, 1280, 1280, 8)
+    unet_resnet(m, "up_blocks.0.resnets.1.", m.b_va, m.b_vb, m.b_vc, 2560, 1280, 8)
+    gpu_concat_skip(p, m.b_vb, m.skips[9], m.b_va, 1280, 1280, 8)
+    unet_resnet(m, "up_blocks.0.resnets.2.", m.b_va, m.b_vb, m.b_vc, 2560, 1280, 8)
+    gpu_upsample_conv(p, mb, st_find_off(st, "up_blocks.0.upsamplers.0.conv.weight"), st_find_off(st, "up_blocks.0.upsamplers.0.conv.bias"), m.b_vb, m.b_va, m.b_vc, m.b_col, 1280, 8)
+
+    // --- up_blocks.1 (1280, H=16, heads=20) --- (cur in b_va)
+    gpu_concat_skip(p, m.b_va, m.skips[8], m.b_vb, 1280, 1280, 16)
+    unet_resnet(m, "up_blocks.1.resnets.0.", m.b_vb, m.b_va, m.b_vc, 2560, 1280, 16)
+    unet_spatial_transformer(m, "up_blocks.1.attentions.0.", m.b_va, m.b_vc, 1280, 16, 20)
+
+    gpu_concat_skip(p, m.b_va, m.skips[7], m.b_vb, 1280, 1280, 16)
+    unet_resnet(m, "up_blocks.1.resnets.1.", m.b_vb, m.b_va, m.b_vc, 2560, 1280, 16)
+    unet_spatial_transformer(m, "up_blocks.1.attentions.1.", m.b_va, m.b_vc, 1280, 16, 20)
+
+    gpu_concat_skip(p, m.b_va, m.skips[6], m.b_vb, 1280, 640, 16)
+    unet_resnet(m, "up_blocks.1.resnets.2.", m.b_vb, m.b_va, m.b_vc, 1920, 1280, 16)
+    unet_spatial_transformer(m, "up_blocks.1.attentions.2.", m.b_va, m.b_vc, 1280, 16, 20)
+    gpu_upsample_conv(p, mb, st_find_off(st, "up_blocks.1.upsamplers.0.conv.weight"), st_find_off(st, "up_blocks.1.upsamplers.0.conv.bias"), m.b_va, m.b_vb, m.b_vc, m.b_col, 1280, 16)
+
+    // --- up_blocks.2 (640, H=32, heads=10) --- (cur in b_vb)
+    gpu_concat_skip(p, m.b_vb, m.skips[5], m.b_va, 1280, 640, 32)
+    unet_resnet(m, "up_blocks.2.resnets.0.", m.b_va, m.b_vb, m.b_vc, 1920, 640, 32)
+    unet_spatial_transformer(m, "up_blocks.2.attentions.0.", m.b_vb, m.b_vc, 640, 32, 10)
+
+    gpu_concat_skip(p, m.b_vb, m.skips[4], m.b_va, 640, 640, 32)
+    unet_resnet(m, "up_blocks.2.resnets.1.", m.b_va, m.b_vb, m.b_vc, 1280, 640, 32)
+    unet_spatial_transformer(m, "up_blocks.2.attentions.1.", m.b_vb, m.b_vc, 640, 32, 10)
+
+    gpu_concat_skip(p, m.b_vb, m.skips[3], m.b_va, 640, 320, 32)
+    unet_resnet(m, "up_blocks.2.resnets.2.", m.b_va, m.b_vb, m.b_vc, 960, 640, 32)
+    unet_spatial_transformer(m, "up_blocks.2.attentions.2.", m.b_vb, m.b_vc, 640, 32, 10)
+    gpu_upsample_conv(p, mb, st_find_off(st, "up_blocks.2.upsamplers.0.conv.weight"), st_find_off(st, "up_blocks.2.upsamplers.0.conv.bias"), m.b_vb, m.b_va, m.b_vc, m.b_col, 640, 32)
+
+    // --- up_blocks.3 (320, H=64, heads=5) --- (cur in b_va)
+    gpu_concat_skip(p, m.b_va, m.skips[2], m.b_vb, 640, 320, 64)
+    unet_resnet(m, "up_blocks.3.resnets.0.", m.b_vb, m.b_va, m.b_vc, 960, 320, 64)
+    unet_spatial_transformer(m, "up_blocks.3.attentions.0.", m.b_va, m.b_vc, 320, 64, 5)
+
+    gpu_concat_skip(p, m.b_va, m.skips[1], m.b_vb, 320, 320, 64)
+    unet_resnet(m, "up_blocks.3.resnets.1.", m.b_vb, m.b_va, m.b_vc, 640, 320, 64)
+    unet_spatial_transformer(m, "up_blocks.3.attentions.1.", m.b_va, m.b_vc, 320, 64, 5)
+
+    gpu_concat_skip(p, m.b_va, m.skips[0], m.b_vb, 320, 320, 64)
+    unet_resnet(m, "up_blocks.3.resnets.2.", m.b_vb, m.b_va, m.b_vc, 640, 320, 64)
+    unet_spatial_transformer(m, "up_blocks.3.attentions.2.", m.b_va, m.b_vc, 320, 64, 5)
+
+    // conv_norm_out (GroupNorm32 + SiLU) -> conv_out (320->4, 3x3) -> b_eps
+    gpu_groupnorm(p, mb, st_find_off(st, "conv_norm_out.weight"), st_find_off(st, "conv_norm_out.bias"), m.b_va, m.b_vb, 320, 64 * 64, 1, 0.00001)
+    gpu_conv2d(p, mb, st_find_off(st, "conv_out.weight"), st_find_off(st, "conv_out.bias"), m.b_vb, m.b_eps, m.b_col, 320, 4, 64, 64, 3, 1, 1, 0)
+
+    // Euler Discrete Scheduler update: `latents = latents + (sigma_next - sigma) * eps`!
+    let dt = sigma_next - sigma
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.axpby_f32,
+            m.b_latents, 0, m.b_eps, 0, m.b_latents, 0, 0, 0, 0, 0, 0, 0, 3,
+            4 * 64 * 64, 0, 0, 0, 0, 0, 0, 0, 1.0, dt, 0.0, 0.0,
+            (4 * 64 * 64 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+
+    let _ = gpu_cmd_commit_wait()
+}
+
+// =========================================================================
+// 5. Full AutoencoderKL VAE Decoder (`[4, 64, 64]` -> `[512, 512, 3]` RGB24!)
+// =========================================================================
+
+fn vae_resnet(
+    m PureSdTurbo,
+    pfx Text,
+    in_buf Int,
+    out_buf Int,
+    tmp_buf Int,
+    c_in Int,
+    c_out Int,
+    h Int,
+) {
+    let p = m.pipes
+    let vb = m.vae_mmap
+    let st = m.vae_st
+    let hw = h * h
+
+    gpu_groupnorm(p, vb, st_find_off(st, pfx ++ "norm1.weight"), st_find_off(st, pfx ++ "norm1.bias"), in_buf, tmp_buf, c_in, hw, 1, 0.000001)
+    gpu_conv2d(p, vb, st_find_off(st, pfx ++ "conv1.weight"), st_find_off(st, pfx ++ "conv1.bias"), tmp_buf, out_buf, m.b_col, c_in, c_out, h, h, 3, 1, 1, 0)
+    gpu_groupnorm(p, vb, st_find_off(st, pfx ++ "norm2.weight"), st_find_off(st, pfx ++ "norm2.bias"), out_buf, tmp_buf, c_out, hw, 1, 0.000001)
+    gpu_conv2d(p, vb, st_find_off(st, pfx ++ "conv2.weight"), st_find_off(st, pfx ++ "conv2.bias"), tmp_buf, out_buf, m.b_col, c_out, c_out, h, h, 3, 1, 1, 0)
+    if c_in != c_out {
+        gpu_conv2d(p, vb, st_find_off(st, pfx ++ "conv_shortcut.weight"), st_find_off(st, pfx ++ "conv_shortcut.bias"), in_buf, out_buf, m.b_col, c_in, c_out, h, h, 1, 1, 0, 1)
+    } else {
+        gpu_add_f32(p, out_buf, in_buf, out_buf, c_out * hw)
+    }
+}
+
+fn pure_vae_decode(m PureSdTurbo) Bytes {
+    let p = m.pipes
+    let vb = m.vae_mmap
+    let st = m.vae_st
+
+    // Stage 1: Latent scale + post_quant_conv + conv_in + mid_block + up_blocks.0 + up_blocks.1 (64 -> 256)
+    let _ = gpu_cmd_begin()
+
+    // Scale latent by 1 / 0.18215
+    let inv_sf = 1.0 / 0.18215
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.axpby_f32,
+            m.b_latents, 0, m.b_latents, 0, m.b_model_in, 0, 0, 0, 0, 0, 0, 0, 3,
+            4 * 64 * 64, 0, 0, 0, 0, 0, 0, 0, inv_sf, 0.0, 0.0, 0.0,
+            (4 * 64 * 64 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+    // post_quant_conv (4->4, 1x1) -> b_eps, decoder.conv_in (4->512, 3x3) -> b_va
+    gpu_conv2d(p, vb, st_find_off(st, "post_quant_conv.weight"), st_find_off(st, "post_quant_conv.bias"), m.b_model_in, m.b_eps, m.b_col, 4, 4, 64, 64, 1, 1, 0, 0)
+    gpu_conv2d(p, vb, st_find_off(st, "decoder.conv_in.weight"), st_find_off(st, "decoder.conv_in.bias"), m.b_eps, m.b_va, m.b_col, 4, 512, 64, 64, 3, 1, 1, 0)
+
+    // decoder.mid_block (512, 64x64)
+    vae_resnet(m, "decoder.mid_block.resnets.0.", m.b_va, m.b_vb, m.b_vc, 512, 512, 64)
+
+    // mid_block.attentions.0 (1-head D=512 self-attention over 4096 tokens!)
+    let ap = "decoder.mid_block.attentions.0."
+    gpu_groupnorm(p, vb, st_find_off(st, ap ++ "group_norm.weight"), st_find_off(st, ap ++ "group_norm.bias"), m.b_vb, m.b_vc, 512, 4096, 0, 0.000001)
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.transpose_chw,
+            m.b_vc, 0, m.b_t0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            512, 4096, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (512 * 4096 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t0, 0, vb, st_find_off(st, ap ++ "to_q.weight"), vb, st_find_off(st, ap ++ "to_q.bias"), m.b_q, 0, 0, 0, 0, 0, 4,
+            4096, 512, 512, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            512 / 32, 4096 / 32, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t0, 0, vb, st_find_off(st, ap ++ "to_k.weight"), vb, st_find_off(st, ap ++ "to_k.bias"), m.b_k, 0, 0, 0, 0, 0, 4,
+            4096, 512, 512, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            512 / 32, 4096 / 32, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_t0, 0, vb, st_find_off(st, ap ++ "to_v.weight"), vb, st_find_off(st, ap ++ "to_v.bias"), m.b_v, 0, 0, 0, 0, 0, 4,
+            4096, 512, 512, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            512 / 32, 4096 / 32, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.mha_d512,
+            m.b_q, 0, m.b_k, 0, m.b_v, 0, m.b_attn, 0, 0, 0, 0, 0, 4,
+            4096, 0, 0, 0, 0, 0, 0, 0, 0.0441941738, 0.0, 0.0, 0.0,
+            4096, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            p.gemm_f16,
+            m.b_attn, 0, vb, st_find_off(st, ap ++ "to_out.0.weight"), vb, st_find_off(st, ap ++ "to_out.0.bias"), m.b_t1, 0, 0, 0, 0, 0, 4,
+            4096, 512, 512, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            512 / 32, 4096 / 32, 1, 16, 16, 1,
+        )
+        tn_gpu_dispatch(
+            p.transpose_chw,
+            m.b_t1, 0, m.b_vb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            512, 4096, 1, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (512 * 4096 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+
+    vae_resnet(m, "decoder.mid_block.resnets.1.", m.b_vb, m.b_va, m.b_vc, 512, 512, 64)
+
+    // decoder.up_blocks.0 (512, 64x64 -> upsample 128x128)
+    vae_resnet(m, "decoder.up_blocks.0.resnets.0.", m.b_va, m.b_vb, m.b_vc, 512, 512, 64)
+    vae_resnet(m, "decoder.up_blocks.0.resnets.1.", m.b_vb, m.b_va, m.b_vc, 512, 512, 64)
+    vae_resnet(m, "decoder.up_blocks.0.resnets.2.", m.b_va, m.b_vb, m.b_vc, 512, 512, 64)
+    gpu_upsample_conv(p, vb, st_find_off(st, "decoder.up_blocks.0.upsamplers.0.conv.weight"), st_find_off(st, "decoder.up_blocks.0.upsamplers.0.conv.bias"), m.b_vb, m.b_va, m.b_vc, m.b_col, 512, 64)
+
+    // decoder.up_blocks.1 (512, 128x128 -> upsample 256x256)
+    vae_resnet(m, "decoder.up_blocks.1.resnets.0.", m.b_va, m.b_vb, m.b_vc, 512, 512, 128)
+    vae_resnet(m, "decoder.up_blocks.1.resnets.1.", m.b_vb, m.b_va, m.b_vc, 512, 512, 128)
+    vae_resnet(m, "decoder.up_blocks.1.resnets.2.", m.b_va, m.b_vb, m.b_vc, 512, 512, 128)
+    gpu_upsample_conv(p, vb, st_find_off(st, "decoder.up_blocks.1.upsamplers.0.conv.weight"), st_find_off(st, "decoder.up_blocks.1.upsamplers.0.conv.bias"), m.b_vb, m.b_va, m.b_vc, m.b_col, 512, 128)
+
+    // Commit Stage 1 before heavy 256x256 & 512x512 convolutions (avoids macOS GPU watchdog!)
+    let _ = gpu_cmd_commit_wait()
+
+    // Stage 2: decoder.up_blocks.2 (512->256, 256x256 -> upsample 512x512!)
+    let _ = gpu_cmd_begin()
+    // Note: in_buf = b_va (512x256x256 = 128 MiB), tmp_buf = b_vb (256 MiB), out_buf = b_vc (256x256x256 = 64 MiB)!
+    vae_resnet(m, "decoder.up_blocks.2.resnets.0.", m.b_va, m.b_vc, m.b_vb, 512, 256, 256)
+    vae_resnet(m, "decoder.up_blocks.2.resnets.1.", m.b_vc, m.b_va, m.b_vb, 256, 256, 256)
+    vae_resnet(m, "decoder.up_blocks.2.resnets.2.", m.b_va, m.b_vc, m.b_vb, 256, 256, 256)
+    // Upsample 256x256 -> 512x512 (256 ch = 256 MiB!): tmp = b_vb (256 MiB), out = b_va (256 MiB)!
+    gpu_upsample_conv(p, vb, st_find_off(st, "decoder.up_blocks.2.upsamplers.0.conv.weight"), st_find_off(st, "decoder.up_blocks.2.upsamplers.0.conv.bias"), m.b_vc, m.b_va, m.b_vb, m.b_col, 256, 256)
+    let _ = gpu_cmd_commit_wait()
+
+    // Stage 3: decoder.up_blocks.3 (256->128, 512x512!) + conv_norm_out + conv_out -> RGB24!
+    let _ = gpu_cmd_begin()
+    // resnets.0: in = b_va (256x512x512 = 256 MiB), tmp = b_vb (256 MiB!), out = b_vc (128x512x512 = 128 MiB!)
+    vae_resnet(m, "decoder.up_blocks.3.resnets.0.", m.b_va, m.b_vc, m.b_vb, 256, 128, 512)
+    vae_resnet(m, "decoder.up_blocks.3.resnets.1.", m.b_vc, m.b_va, m.b_vb, 128, 128, 512)
+    vae_resnet(m, "decoder.up_blocks.3.resnets.2.", m.b_va, m.b_vc, m.b_vb, 128, 128, 512)
+
+    gpu_groupnorm(p, vb, st_find_off(st, "decoder.conv_norm_out.weight"), st_find_off(st, "decoder.conv_norm_out.bias"), m.b_vc, m.b_va, 128, 512 * 512, 1, 0.000001)
+    gpu_conv2d(p, vb, st_find_off(st, "decoder.conv_out.weight"), st_find_off(st, "decoder.conv_out.bias"), m.b_va, m.b_vb, m.b_col, 128, 3, 512, 512, 3, 1, 1, 0)
+
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.chw_to_rgb24,
+            m.b_vb, 0, m.b_rgb, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            512 * 512, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (512 * 512 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+    let _ = gpu_cmd_commit_wait()
+
+    gpu_buf_read_bytes(m.b_rgb, 0, 512 * 512 * 3)
+}
+
+// =========================================================================
+// 6. End-to-End Pure-Tenon SD-Turbo Pipeline (`steps = 1` or `4`) + CLI Bench
+// =========================================================================
+
+pub fn pure_sd_generate(
+    m PureSdTurbo,
+    prompt Text,
+    steps Int,
+    seed Int,
+    out_png_path Text,
+) (Float, Float, Float, Float, Int) {
+    let dbg = len(sys_env("PURE_SD_DEBUG")) > 0
+    let t0 = gpu_now_ms()
+    let cids = pure_clip_encode(m.clip, m.pipes, prompt)
+    let t_clip = gpu_now_ms() - t0
+    if dbg {
+        let ce = gpu_buf_read_f32(m.clip.b_out, 0, 1029)
+        println("[DBG] CLIP ids[0..5]=" ++ int_to_text(cids[0] as Int) ++ "," ++ int_to_text(cids[1] as Int) ++ "," ++ int_to_text(cids[2] as Int) ++ "," ++ int_to_text(cids[3] as Int) ++ "," ++ int_to_text(cids[4] as Int))
+        println("[DBG] CLIP out[0,0..3]=" ++ float_to_text(ce[0] as Float) ++ "," ++ float_to_text(ce[1] as Float) ++ "," ++ float_to_text(ce[2] as Float))
+        println("[DBG] CLIP out[1,0..3]=" ++ float_to_text(ce[1024] as Float) ++ "," ++ float_to_text(ce[1025] as Float) ++ "," ++ float_to_text(ce[1026] as Float))
+    }
+
+    let init_sigma = 14.614647
+    let latents = generate_gaussian_latents(4 * 64 * 64, seed, init_sigma)
+    gpu_buf_write_f32(m.b_latents, 0, latents)
+    if dbg {
+        println("[DBG] latents[0..3]=" ++ float_to_text(latents[0] as Float) ++ "," ++ float_to_text(latents[1] as Float) ++ "," ++ float_to_text(latents[2] as Float))
+    }
+
+    let t1 = gpu_now_ms()
+    if steps <= 1 {
+        pure_unet_step(m, 999.0, 14.614647, 0.0)
+    } else {
+        // Exact diffusers `EulerDiscreteScheduler` trailing schedule for `steps = 4`:
+        pure_unet_step(m, 999.0, 14.614647, 4.081731)
+        pure_unet_step(m, 749.0, 4.081731, 1.612887)
+        pure_unet_step(m, 499.0, 1.612887, 0.693205)
+        pure_unet_step(m, 249.0, 0.693205, 0.0)
+    }
+    let t_unet = gpu_now_ms() - t1
+    if dbg {
+        let ep = gpu_buf_read_f32(m.b_eps, 0, 5)
+        let la = gpu_buf_read_f32(m.b_latents, 0, 5)
+        println("[DBG] eps[0..3]=" ++ float_to_text(ep[0] as Float) ++ "," ++ float_to_text(ep[1] as Float) ++ "," ++ float_to_text(ep[2] as Float))
+        println("[DBG] latents_after[0..3]=" ++ float_to_text(la[0] as Float) ++ "," ++ float_to_text(la[1] as Float) ++ "," ++ float_to_text(la[2] as Float))
+    }
+
+    let t2 = gpu_now_ms()
+    let rgb = pure_vae_decode(m)
+    let t_vae = gpu_now_ms() - t2
+    if dbg {
+        let vf = gpu_buf_read_f32(m.b_vb, 0, 5)
+        println("[DBG] vae_f32[0..3]=" ++ float_to_text(vf[0] as Float) ++ "," ++ float_to_text(vf[1] as Float) ++ "," ++ float_to_text(vf[2] as Float))
+        println("[DBG] rgb[0..6]=" ++ int_to_text(bytes_get(rgb, 0) as Int) ++ "," ++ int_to_text(bytes_get(rgb, 1) as Int) ++ "," ++ int_to_text(bytes_get(rgb, 2) as Int))
+    }
+
+    let t3 = gpu_now_ms()
+    let png = encode_rgb24_png(512, 512, rgb)
+    let _ = gpu_write_file_bytes(out_png_path, png)
+    let t_png = gpu_now_ms() - t3
+
+    (t_clip, t_unet, t_vae, t_png, bytes_len(png))
+}
+
+pure fn sd_fmt1(v Float) Text {
+    let s = float_to_int(v * 10.0 + 0.5)
+    int_to_text(s / 10) ++ "." ++ int_to_text(s % 10)
+}
+
+pub fn run_pure_sd_bench() Int {
+    let dir_env = sys_env("PURE_SD_MODEL_DIR")
+    let model_dir = if len(dir_env) > 0 {
+        dir_env
+    } else {
+        "/Users/lijie/.cache/huggingface/hub/models--stabilityai--sd-turbo/snapshots/b261bac6fd2cf515557d5d0707481eafa0485ec2"
+    }
+    let prompt_env = sys_env("PURE_SD_PROMPT")
+    let prompt = if len(prompt_env) > 0 {
+        prompt_env
+    } else {
+        "A cinematic sunset over a glowing neon cyberpunk city, ultra detailed, 8k"
+    }
+    let out1_env = sys_env("PURE_SD_OUT1")
+    let out1 = if len(out1_env) > 0 { out1_env } else { "/tmp/pure_tenon_sd_1step.png" }
+    let out4_env = sys_env("PURE_SD_OUT4")
+    let out4 = if len(out4_env) > 0 { out4_env } else { "/tmp/pure_tenon_sd_4step.png" }
+
+    let t_load0 = gpu_now_ms()
+    let m = match pure_sd_load(model_dir) {
+        Ok(x) => x
+        Err(e) => {
+            println("SD LOAD ERROR: " ++ e)
+            return 1
+        }
+    }
+    let load_ms = gpu_now_ms() - t_load0
+
+    // Run 1-step (cold warmup + real image) and warm 1-step + 4-step!
+    let (c0, u0, v0, p0, _) = pure_sd_generate(m, prompt, 1, 42, out1)
+    let cold1_ms = c0 + u0 + v0 + p0
+    let (c1, u1, v1, p1, sz1) = pure_sd_generate(m, prompt, 1, 42, out1)
+    let warm1_ms = c1 + u1 + v1 + p1
+    let (c4, u4, v4, p4, sz4) = pure_sd_generate(m, prompt, 4, 42, out4)
+    let warm4_ms = c4 + u4 + v4 + p4
+    let rss = gpu_rss_mb()
+
+    println("=== 100% PURE-TENON STABILITYAI/SD-TURBO (512x512 FP16 SAFETENSORS + TENON @kernel MSL) ===")
+    println("GPU: " ++ gpu_device_name() ++ " | CLIP: 23L | UNet: SD-2.1 | VAE: AutoencoderKL")
+    println("Load (mmap + safetensors + BPE + 25 MSL pipelines): " ++ sd_fmt1(load_ms) ++ " ms | RSS: " ++ int_to_text(rss) ++ " MiB")
+    println("1-step (cold): total=" ++ sd_fmt1(cold1_ms) ++ " ms (clip=" ++ sd_fmt1(c0) ++ ", unet=" ++ sd_fmt1(u0) ++ ", vae=" ++ sd_fmt1(v0) ++ ", png=" ++ sd_fmt1(p0) ++ ")")
+    println("1-step (warm): total=" ++ sd_fmt1(warm1_ms) ++ " ms (clip=" ++ sd_fmt1(c1) ++ ", unet=" ++ sd_fmt1(u1) ++ ", vae=" ++ sd_fmt1(v1) ++ ", png=" ++ sd_fmt1(p1) ++ ") -> " ++ out1 ++ " (" ++ int_to_text(sz1) ++ " B)")
+    println("4-step (warm): total=" ++ sd_fmt1(warm4_ms) ++ " ms (clip=" ++ sd_fmt1(c4) ++ ", unet=" ++ sd_fmt1(u4) ++ ", vae=" ++ sd_fmt1(v4) ++ ", png=" ++ sd_fmt1(p4) ++ ") -> " ++ out4 ++ " (" ++ int_to_text(sz4) ++ " B)")
+    println("JSON_METRIC={\"engine\":\"pure-tenon\",\"model\":\"stabilityai/sd-turbo\",\"load_ms\":" ++ sd_fmt1(load_ms) ++
+        ",\"step1_cold_ms\":" ++ sd_fmt1(cold1_ms) ++ ",\"step1_ms\":" ++ sd_fmt1(warm1_ms) ++
+        ",\"step4_ms\":" ++ sd_fmt1(warm4_ms) ++ ",\"clip_ms\":" ++ sd_fmt1(c4) ++
+        ",\"unet4_ms\":" ++ sd_fmt1(u4) ++ ",\"vae_ms\":" ++ sd_fmt1(v4) ++
+        ",\"png_ms\":" ++ sd_fmt1(p4) ++ ",\"rss_mb\":" ++ int_to_text(rss) ++ "}")
+    pure_sd_free(m)
+    0
+}

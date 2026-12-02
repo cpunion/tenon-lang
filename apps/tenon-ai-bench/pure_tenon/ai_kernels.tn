@@ -642,7 +642,8 @@ pub fn k_groupnorm_f16(
                 let norm = (x[g_base + k] - mean) * inv
                 var val = gpu_fma(norm, w[c_idx] as Float32, b[c_idx] as Float32)
                 if do_silu {
-                    val = val / ((1.0 as Float32) + gpu_exp(-val))
+                    let neg = if -val > (40.0 as Float32) { 40.0 as Float32 } else if -val < (-40.0 as Float32) { -40.0 as Float32 } else { -val }
+                    val = val / ((1.0 as Float32) + gpu_exp(neg))
                 }
                 out[g_base + k] = val
                 step += 1
@@ -766,7 +767,8 @@ pub fn k_gelu_f32(x List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
         let v = x[i]
-        let inner = (0.79788456 as Float32) * (v + (0.044715 as Float32) * v * v * v)
+        let raw_in = (0.79788456 as Float32) * (v + (0.044715 as Float32) * v * v * v)
+        let inner = if raw_in > (12.0 as Float32) { 12.0 as Float32 } else if raw_in < (-12.0 as Float32) { -12.0 as Float32 } else { raw_in }
         out[i] = (0.5 as Float32) * v * ((1.0 as Float32) + gpu_tanh(inner))
     }
 }
@@ -782,7 +784,8 @@ pub fn k_geglu_f32(x List[Float32], inout out List[Float32], p GpuParams) {
         let c = idx - r * d
         let v = x[r * (2 * d) + c]
         let g = x[r * (2 * d) + d + c]
-        let inner = (0.79788456 as Float32) * (g + (0.044715 as Float32) * g * g * g)
+        let raw_in = (0.79788456 as Float32) * (g + (0.044715 as Float32) * g * g * g)
+        let inner = if raw_in > (12.0 as Float32) { 12.0 as Float32 } else if raw_in < (-12.0 as Float32) { -12.0 as Float32 } else { raw_in }
         let gelu_g = (0.5 as Float32) * g * ((1.0 as Float32) + gpu_tanh(inner))
         out[idx] = v * gelu_g
     }
@@ -793,7 +796,8 @@ pub fn k_silu_f32(x List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
         let v = x[i]
-        out[i] = v / ((1.0 as Float32) + gpu_exp(-v))
+        let neg = if -v > (40.0 as Float32) { 40.0 as Float32 } else if -v < (-40.0 as Float32) { -40.0 as Float32 } else { -v }
+        out[i] = v / ((1.0 as Float32) + gpu_exp(neg))
     }
 }
 
