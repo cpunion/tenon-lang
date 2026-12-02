@@ -327,6 +327,8 @@ fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
     })
 }
 
+static VC_CACHE_DIRTY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
     let Some(path) = disk_cache_path() else {
         return;
@@ -343,6 +345,34 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
+}
+
+/// Inserts a newly solved VC into the in-memory cache and marks the disk cache dirty,
+/// batching disk persistence every 64 misses instead of O(N^2) per-query rewrites.
+fn insert_vc_cache(hash: String, outcome: SmtOutcome) {
+    let snapshot = {
+        let mut guard = cache().lock().unwrap();
+        guard.insert(hash, outcome);
+        let dirty = VC_CACHE_DIRTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if dirty >= 64 {
+            VC_CACHE_DIRTY.store(0, std::sync::atomic::Ordering::Relaxed);
+            Some(guard.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(map) = snapshot {
+        persist_disk_cache(&map);
+    }
+}
+
+/// Flushes any buffered VC cache entries to `.tenon-cache/vc_cache_v7.json` atomically.
+pub fn flush_vc_disk_cache() {
+    if VC_CACHE_DIRTY.swap(0, std::sync::atomic::Ordering::AcqRel) == 0 {
+        return;
+    }
+    let snapshot = cache().lock().unwrap().clone();
+    persist_disk_cache(&snapshot);
 }
 
 pub fn vc_cache_len() -> usize {
@@ -1091,9 +1121,7 @@ impl SmtQuery {
         }
         // Only cache definite answers (Proved / Counterexample); never cache transient errors!
         if matches!(outcome, SmtOutcome::Proved | SmtOutcome::Counterexample(_)) {
-            let mut guard = cache().lock().unwrap();
-            guard.insert(hash, outcome.clone());
-            persist_disk_cache(&guard);
+            insert_vc_cache(hash, outcome.clone());
         }
         outcome
     }
@@ -4056,9 +4084,7 @@ pub fn solve_raw_smtlib(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOu
         maybe_record_proved_cert(&hash, script);
     }
     if matches!(outcome, SmtOutcome::Proved | SmtOutcome::Counterexample(_)) {
-        let mut guard = cache().lock().unwrap();
-        guard.insert(hash, outcome.clone());
-        persist_disk_cache(&guard);
+        insert_vc_cache(hash, outcome.clone());
     }
     outcome
 }

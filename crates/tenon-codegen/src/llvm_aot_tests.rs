@@ -8495,3 +8495,91 @@ pub fn main() Int {{
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn step5_parallel_build_size_optimization_and_cache_gc() {
+    let ws = std::env::temp_dir().join(format!(
+        "tenon_step5_size_gc_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    let pa = ws.join("pkg_a");
+    let pb = ws.join("pkg_b");
+    let app = ws.join("pkg_app");
+    let cache_dir = ws.join("obj_cache");
+    for d in [&pa, &pb, &app] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(pa.join("tenon.toml"), "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(pa.join("a.tn"), "pub pure fn f_a(x Int) Int { x * 3 + 1 }\npub pure fn dead_a(x Int) Int { x * 999 }\n").unwrap();
+    fs::write(pb.join("tenon.toml"), "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(pb.join("b.tn"), "pub pure fn f_b(x Int) Int { x + 20 }\npub pure fn dead_b(x Int) Int { x * 888 }\n").unwrap();
+    fs::write(
+        app.join("tenon.toml"),
+        "[package]\nname = \"pkg_app\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_a]\npath = \"../pkg_a\"\n\n[dependencies.pkg_b]\npath = \"../pkg_b\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("main.tn"),
+        "import pkg_a\nimport pkg_b\n\npub fn main() Int { pkg_a.f_a(pkg_b.f_b(5)) }\n",
+    )
+    .unwrap();
+
+    let prog = tenon_syntax::load_package(&app.join("main.tn"), tenon_syntax::LoadMode::Production).unwrap();
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+    // 1. Build with `-O0 -g` (debug)
+    let bin_dbg = ws.join("bin_dbg");
+    let mut opts_dbg = BuildOptions {
+        opt_level: "O0".into(),
+        debug_info: true,
+        build_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    opts_dbg.apply_verified_mir(&rep.mir);
+    let art_dbg = compile_with_options(&prog, &bin_dbg, &opts_dbg).expect("debug build");
+
+    // 2. Build with `--size` (`-Oz` + section GC + dead_strip + strip)
+    let bin_sz = ws.join("bin_size");
+    let mut opts_sz = BuildOptions {
+        optimize_size: true,
+        strip_symbols: true,
+        build_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    opts_sz.apply_verified_mir(&rep.mir);
+    let art_sz = compile_with_options(&prog, &bin_sz, &opts_sz).expect("size build");
+    assert_eq!(art_sz.opt_level, "-Oz");
+    assert!(
+        art_sz.binary_bytes <= art_dbg.binary_bytes,
+        "expected --size binary ({} B) <= debug binary ({} B)",
+        art_sz.binary_bytes,
+        art_dbg.binary_bytes
+    );
+
+    let run = Command::new(&bin_sz).output().expect("run size binary");
+    let out = String::from_utf8_lossy(&run.stdout);
+    // f_a(f_b(5)) = f_a(25) = 76
+    assert!(
+        run.status.success() && out.contains("main() => 76"),
+        "size binary output mismatch: status={:?} stdout={}",
+        run.status,
+        out
+    );
+
+    // 3. Cache GC removes orphan tmp/ll files and enforces byte budget via LRU eviction!
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(cache_dir.join("unit_tmp_999.ll"), "orphan ll").unwrap();
+    fs::write(cache_dir.join("stale_a.o"), vec![0u8; 4096]).unwrap();
+    fs::write(cache_dir.join("stale_b.o"), vec![0u8; 4096]).unwrap();
+    let (before_files, before_bytes) = cache_dir_stats(&cache_dir);
+    assert!(before_files >= 3 && before_bytes >= 8192);
+    let (removed, freed) = prune_build_cache(&cache_dir, 4096).expect("prune cache");
+    assert!(removed >= 2 && freed > 0, "expected >=2 files pruned: removed={} freed={}", removed, freed);
+    let (_, after_bytes) = cache_dir_stats(&cache_dir);
+    assert!(after_bytes <= 4096, "expected cache <= 4096 bytes after GC, got {}", after_bytes);
+    assert!(!cache_dir.join("unit_tmp_999.ll").exists(), "orphan .ll must be removed");
+
+    let _ = fs::remove_dir_all(&ws);
+}

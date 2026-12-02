@@ -149,6 +149,9 @@ pub fn check_program(program: &Program) -> CheckReport {
         fn_summaries: ctx.fn_summaries,
     };
 
+    // Flush batched SMT VC disk cache once at the end of module verification (eliminates O(N^2) writes).
+    crate::smt::flush_vc_disk_cache();
+
     CheckReport {
         ok: ctx.diagnostics.is_empty(),
         proofs: ctx.proofs,

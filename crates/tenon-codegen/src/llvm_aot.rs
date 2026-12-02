@@ -72,6 +72,10 @@ pub struct BuildOptions {
     pub pgo_use: Option<PathBuf>,
     /// Optional persistent directory for content-addressed incremental `.o` build cache.
     pub build_cache_dir: Option<PathBuf>,
+    /// Optimize aggressively for minimal output binary size (`-Oz`, section GC, dead-strip, symbol strip).
+    pub optimize_size: bool,
+    /// Strip local/debug symbols from the linked binary (`--strip`).
+    pub strip_symbols: bool,
 }
 
 impl Default for BuildOptions {
@@ -98,6 +102,8 @@ impl Default for BuildOptions {
             pgo_gen: None,
             pgo_use: None,
             build_cache_dir: None,
+            optimize_size: false,
+            strip_symbols: false,
         }
     }
 }
@@ -192,6 +198,85 @@ fn sha256_hex_parts(parts: &[&[u8]]) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// Returns the default persistent `.o` incremental build cache directory.
+pub fn default_build_cache_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("TENON_BUILD_CACHE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    std::env::temp_dir().join("tenon_build_cache")
+}
+
+/// Computes `(file_count, total_bytes)` for an intermediate/cache directory.
+pub fn cache_dir_stats(dir: &Path) -> (usize, u64) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_file() {
+            files += 1;
+            bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    (files, bytes)
+}
+
+/// Prunes orphan `*_tmp_*` intermediate files and LRU-evicts oldest cache entries until total
+/// directory size is `<= max_bytes`. Returns `(removed_files, freed_bytes)`.
+pub fn prune_build_cache(dir: &Path, max_bytes: u64) -> Result<(usize, u64), String> {
+    if !dir.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut total_bytes = 0u64;
+
+    let rd = fs::read_dir(dir).map_err(|e| format!("failed to read `{}`: {}", dir.display(), e))?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_file() {
+            continue;
+        }
+        let meta = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let sz = meta.len();
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.contains("_tmp_") || fname.ends_with(".tmp") || fname.ends_with(".ll") {
+            if fs::remove_file(&p).is_ok() {
+                removed_files += 1;
+                freed_bytes += sz;
+            }
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        total_bytes += sz;
+        entries.push((p, sz, mtime));
+    }
+
+    if total_bytes > max_bytes {
+        // Evict oldest modified entries first (LRU)
+        entries.sort_by_key(|(_, _, mtime)| *mtime);
+        for (p, sz, _) in entries {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if fs::remove_file(&p).is_ok() {
+                removed_files += 1;
+                freed_bytes += sz;
+                total_bytes = total_bytes.saturating_sub(sz);
+            }
+        }
+    }
+    Ok((removed_files, freed_bytes))
+}
+
 fn resolve_build_cache_dir(opts: &BuildOptions) -> Option<PathBuf> {
     if std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
         || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1")
@@ -201,12 +286,7 @@ fn resolve_build_cache_dir(opts: &BuildOptions) -> Option<PathBuf> {
     if let Some(d) = &opts.build_cache_dir {
         return Some(d.clone());
     }
-    if let Ok(d) = std::env::var("TENON_BUILD_CACHE_DIR") {
-        if !d.trim().is_empty() {
-            return Some(PathBuf::from(d));
-        }
-    }
-    Some(std::env::temp_dir().join("tenon_build_cache"))
+    Some(default_build_cache_dir())
 }
 
 fn strip_llvm_param_names(params: &str) -> String {
@@ -456,12 +536,21 @@ pub fn compile_with_options(
         let _ = fs::create_dir_all(parent);
     }
 
-    let opt_flag = match opts.opt_level.as_str() {
-        "O0" | "-O0" => "-O0",
-        "O1" | "-O1" => "-O1",
-        "O2" | "-O2" => "-O2",
-        _ => "-O3",
+    let opt_flag = if opts.optimize_size {
+        "-Oz"
+    } else {
+        match opts.opt_level.as_str() {
+            "O0" | "-O0" => "-O0",
+            "O1" | "-O1" => "-O1",
+            "O2" | "-O2" => "-O2",
+            "Os" | "-Os" => "-Os",
+            "Oz" | "-Oz" => "-Oz",
+            _ => "-O3",
+        }
     };
+    let use_gc_sections = !is_freestanding
+        && (opts.optimize_size || (!opts.debug_info && opt_flag != "-O0"));
+    let do_strip = opts.strip_symbols || (opts.optimize_size && !opts.debug_info);
 
     // Collect `@link("lib")`, `@link(framework = "Metal")`, and `@c_src("companion.m")` attributes
     let mut all_link_libs: Vec<String> = Vec::new();
@@ -540,10 +629,11 @@ pub fn compile_with_options(
         let _ = fs::create_dir_all(cd);
     }
     let flags_sig = format!(
-        "opt={}|dbg={}|lto={}|triple={}|args={}|sysroot={}",
+        "opt={}|dbg={}|lto={}|gc={}|triple={}|args={}|sysroot={}",
         opt_flag,
         opts.debug_info,
         use_thin_lto,
+        use_gc_sections,
         opts.target_triple.as_deref().unwrap_or("host"),
         target_clang_args.join(" "),
         opts.sysroot
@@ -567,6 +657,9 @@ pub fn compile_with_options(
                 let rt_tmp_obj = cd.join(format!("rt_tmp_{}_{}.o", pid, seq));
                 let mut crt = Command::new("clang");
                 crt.arg(opt_flag).arg("-c");
+                if use_gc_sections {
+                    crt.args(["-ffunction-sections", "-fdata-sections"]);
+                }
                 if use_thin_lto {
                     crt.arg("-flto=thin");
                 }
@@ -851,129 +944,176 @@ pub fn compile_with_options(
                 && (cache_dir.is_some() || ir_units.len() > 1);
 
             if use_obj_cache {
-                for (u_idx, (pkg_id, unit_ir)) in ir_units.iter().enumerate() {
-                    let ukey = sha256_hex_parts(&[b"ir-v1", unit_ir.as_bytes(), flags_sig.as_bytes()]);
-                    if let Some(cd) = &cache_dir {
-                        let cached_o = cd.join(format!("unit_{}_{}.o", pkg_id, &ukey[..24]));
-                        if cached_o.is_file() {
-                            cached_objects += 1;
-                            compiled_ir_inputs.push(cached_o);
-                            continue;
-                        }
-                        let tmp_u_ll = cd.join(format!("unit_tmp_{}_{}_{}.ll", pid, seq, u_idx));
-                        let tmp_u_o = cd.join(format!("unit_tmp_{}_{}_{}.o", pid, seq, u_idx));
-                        fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
-                        let mut cu = Command::new("clang");
-                        cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
-                        if use_thin_lto {
-                            cu.arg("-flto=thin");
-                        }
-                        for ta in &target_clang_args {
-                            cu.arg(ta);
-                        }
-                        if let Some(sr) = &opts.sysroot {
-                            cu.arg("--sysroot").arg(sr);
-                        }
-                        if opts.debug_info {
-                            cu.arg("-g");
-                        }
-                        cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
-                        let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
-                        let _ = fs::remove_file(&tmp_u_ll);
-                        if !ou.status.success() {
-                            let _ = fs::remove_file(&tmp_u_o);
-                            return Err(format!(
-                                "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
-                                pkg_id,
-                                String::from_utf8_lossy(&ou.stdout),
-                                String::from_utf8_lossy(&ou.stderr)
-                            ));
-                        }
-                        compiled_objects += 1;
-                        let _ = fs::rename(&tmp_u_o, &cached_o);
-                        compiled_ir_inputs.push(cached_o);
-                    } else {
-                        let tmp_u_ll = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.ll", pid, seq, u_idx));
-                        let tmp_u_o = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.o", pid, seq, u_idx));
-                        fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
-                        let mut cu = Command::new("clang");
-                        cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
-                        if use_thin_lto {
-                            cu.arg("-flto=thin");
-                        }
-                        for ta in &target_clang_args {
-                            cu.arg(ta);
-                        }
-                        if let Some(sr) = &opts.sysroot {
-                            cu.arg("--sysroot").arg(sr);
-                        }
-                        if opts.debug_info {
-                            cu.arg("-g");
-                        }
-                        cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
-                        let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
-                        let _ = fs::remove_file(&tmp_u_ll);
-                        if !ou.status.success() {
-                            let _ = fs::remove_file(&tmp_u_o);
-                            return Err(format!(
-                                "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
-                                pkg_id,
-                                String::from_utf8_lossy(&ou.stdout),
-                                String::from_utf8_lossy(&ou.stderr)
-                            ));
-                        }
-                        compiled_objects += 1;
-                        temp_objs_to_clean.push(tmp_u_o.clone());
-                        compiled_ir_inputs.push(tmp_u_o);
+                // Parallel compilation of uncached IR package units & companion C/ObjC sources!
+                let ir_results: Vec<Result<(PathBuf, bool, bool), String>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(ir_units.len());
+                    for (u_idx, (pkg_id, unit_ir)) in ir_units.iter().enumerate() {
+                        let pkg_id = *pkg_id;
+                        let unit_ir = unit_ir.as_str();
+                        let flags_sig_ref = flags_sig.as_str();
+                        let cache_dir_ref = cache_dir.as_ref();
+                        let target_args_ref = &target_clang_args;
+                        let sysroot_ref = opts.sysroot.as_ref();
+                        let debug_info = opts.debug_info;
+                        handles.push(s.spawn(move || -> Result<(PathBuf, bool, bool), String> {
+                            let ukey = sha256_hex_parts(&[b"ir-v1", unit_ir.as_bytes(), flags_sig_ref.as_bytes()]);
+                            if let Some(cd) = cache_dir_ref {
+                                let cached_o = cd.join(format!("unit_{}_{}.o", pkg_id, &ukey[..24]));
+                                if cached_o.is_file() {
+                                    return Ok((cached_o, true, false));
+                                }
+                                let tmp_u_ll = cd.join(format!("unit_tmp_{}_{}_{}.ll", pid, seq, u_idx));
+                                let tmp_u_o = cd.join(format!("unit_tmp_{}_{}_{}.o", pid, seq, u_idx));
+                                fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
+                                let mut cu = Command::new("clang");
+                                cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+                                if use_gc_sections {
+                                    cu.args(["-ffunction-sections", "-fdata-sections"]);
+                                }
+                                if use_thin_lto {
+                                    cu.arg("-flto=thin");
+                                }
+                                for ta in target_args_ref {
+                                    cu.arg(ta);
+                                }
+                                if let Some(sr) = sysroot_ref {
+                                    cu.arg("--sysroot").arg(sr);
+                                }
+                                if debug_info {
+                                    cu.arg("-g");
+                                }
+                                cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
+                                let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
+                                let _ = fs::remove_file(&tmp_u_ll);
+                                if !ou.status.success() {
+                                    let _ = fs::remove_file(&tmp_u_o);
+                                    return Err(format!(
+                                        "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
+                                        pkg_id,
+                                        String::from_utf8_lossy(&ou.stdout),
+                                        String::from_utf8_lossy(&ou.stderr)
+                                    ));
+                                }
+                                let _ = fs::rename(&tmp_u_o, &cached_o);
+                                Ok((cached_o, false, false))
+                            } else {
+                                let tmp_u_ll = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.ll", pid, seq, u_idx));
+                                let tmp_u_o = std::env::temp_dir().join(format!("tenon_u_{}_{}_{}.o", pid, seq, u_idx));
+                                fs::write(&tmp_u_ll, unit_ir).map_err(|e| e.to_string())?;
+                                let mut cu = Command::new("clang");
+                                cu.arg(opt_flag).arg("-c").arg("-Wno-override-module");
+                                if use_gc_sections {
+                                    cu.args(["-ffunction-sections", "-fdata-sections"]);
+                                }
+                                if use_thin_lto {
+                                    cu.arg("-flto=thin");
+                                }
+                                for ta in target_args_ref {
+                                    cu.arg(ta);
+                                }
+                                if let Some(sr) = sysroot_ref {
+                                    cu.arg("--sysroot").arg(sr);
+                                }
+                                if debug_info {
+                                    cu.arg("-g");
+                                }
+                                cu.args([tmp_u_ll.to_str().unwrap(), "-o", tmp_u_o.to_str().unwrap()]);
+                                let ou = cu.output().map_err(|e| format!("failed to invoke LLVM clang -c: {}", e))?;
+                                let _ = fs::remove_file(&tmp_u_ll);
+                                if !ou.status.success() {
+                                    let _ = fs::remove_file(&tmp_u_o);
+                                    return Err(format!(
+                                        "LLVM clang -c (unit pkg={}) failed:\nstdout: {}\nstderr: {}",
+                                        pkg_id,
+                                        String::from_utf8_lossy(&ou.stdout),
+                                        String::from_utf8_lossy(&ou.stderr)
+                                    ));
+                                }
+                                Ok((tmp_u_o, false, true))
+                            }
+                        }));
                     }
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("unit compile thread panicked".into()))).collect()
+                });
+                for item in ir_results {
+                    let (obj_p, was_cached, is_tmp) = item?;
+                    if was_cached {
+                        cached_objects += 1;
+                    } else {
+                        compiled_objects += 1;
+                    }
+                    if is_tmp {
+                        temp_objs_to_clean.push(obj_p.clone());
+                    }
+                    compiled_ir_inputs.push(obj_p);
                 }
-                for (c_idx, csrc) in all_c_sources.iter().enumerate() {
-                    if let Some(cd) = &cache_dir {
-                        let mut h = Sha256::new();
-                        h.update(b"csrc-v1\x00");
-                        h.update(flags_sig.as_bytes());
-                        h.update(b"\x00");
-                        let mut visited = BTreeSet::new();
-                        hash_c_source_tree(csrc, &mut visited, &mut h);
-                        let ckey = format!("{:x}", h.finalize());
-                        let cached_co = cd.join(format!("csrc_{}.o", &ckey[..24]));
-                        if cached_co.is_file() {
-                            cached_objects += 1;
-                            compiled_c_inputs.push(cached_co);
-                            continue;
-                        }
-                        let tmp_co = cd.join(format!("csrc_tmp_{}_{}_{}.o", pid, seq, c_idx));
-                        let mut cc = Command::new("clang");
-                        cc.arg(opt_flag).arg("-c");
-                        for ta in &target_clang_args {
-                            cc.arg(ta);
-                        }
-                        if let Some(sr) = &opts.sysroot {
-                            cc.arg("--sysroot").arg(sr);
-                        }
-                        if apple_target && csrc.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "m" || e == "mm") {
-                            cc.arg("-fobjc-arc");
-                        }
-                        if opts.debug_info {
-                            cc.arg("-g");
-                        }
-                        cc.args([csrc.to_str().unwrap(), "-o", tmp_co.to_str().unwrap()]);
-                        let oc = cc.output().map_err(|e| format!("clang -c ({}) failed: {}", csrc.display(), e))?;
-                        if !oc.status.success() {
-                            let _ = fs::remove_file(&tmp_co);
-                            return Err(format!(
-                                "LLVM clang -c ({}) failed:\n{}",
-                                csrc.display(),
-                                String::from_utf8_lossy(&oc.stderr)
-                            ));
-                        }
-                        compiled_objects += 1;
-                        let _ = fs::rename(&tmp_co, &cached_co);
-                        compiled_c_inputs.push(cached_co);
+
+                let c_results: Vec<Result<(PathBuf, bool), String>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(all_c_sources.len());
+                    for (c_idx, csrc) in all_c_sources.iter().enumerate() {
+                        let flags_sig_ref = flags_sig.as_str();
+                        let cache_dir_ref = cache_dir.as_ref();
+                        let target_args_ref = &target_clang_args;
+                        let sysroot_ref = opts.sysroot.as_ref();
+                        let debug_info = opts.debug_info;
+                        handles.push(s.spawn(move || -> Result<(PathBuf, bool), String> {
+                            if let Some(cd) = cache_dir_ref {
+                                let mut h = Sha256::new();
+                                h.update(b"csrc-v1\x00");
+                                h.update(flags_sig_ref.as_bytes());
+                                h.update(b"\x00");
+                                let mut visited = BTreeSet::new();
+                                hash_c_source_tree(csrc, &mut visited, &mut h);
+                                let ckey = format!("{:x}", h.finalize());
+                                let cached_co = cd.join(format!("csrc_{}.o", &ckey[..24]));
+                                if cached_co.is_file() {
+                                    return Ok((cached_co, true));
+                                }
+                                let tmp_co = cd.join(format!("csrc_tmp_{}_{}_{}.o", pid, seq, c_idx));
+                                let mut cc = Command::new("clang");
+                                cc.arg(opt_flag).arg("-c");
+                                if use_gc_sections {
+                                    cc.args(["-ffunction-sections", "-fdata-sections"]);
+                                }
+                                for ta in target_args_ref {
+                                    cc.arg(ta);
+                                }
+                                if let Some(sr) = sysroot_ref {
+                                    cc.arg("--sysroot").arg(sr);
+                                }
+                                if apple_target && csrc.extension().and_then(|e| e.to_str()).is_some_and(|e| e == "m" || e == "mm") {
+                                    cc.arg("-fobjc-arc");
+                                }
+                                if debug_info {
+                                    cc.arg("-g");
+                                }
+                                cc.args([csrc.to_str().unwrap(), "-o", tmp_co.to_str().unwrap()]);
+                                let oc = cc.output().map_err(|e| format!("clang -c ({}) failed: {}", csrc.display(), e))?;
+                                if !oc.status.success() {
+                                    let _ = fs::remove_file(&tmp_co);
+                                    return Err(format!(
+                                        "LLVM clang -c ({}) failed:\n{}",
+                                        csrc.display(),
+                                        String::from_utf8_lossy(&oc.stderr)
+                                    ));
+                                }
+                                let _ = fs::rename(&tmp_co, &cached_co);
+                                Ok((cached_co, false))
+                            } else {
+                                Ok((csrc.clone(), false))
+                            }
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("csrc compile thread panicked".into()))).collect()
+                });
+                for item in c_results {
+                    let (obj_p, was_cached) = item?;
+                    if was_cached {
+                        cached_objects += 1;
                     } else {
                         compiled_objects += 1;
-                        compiled_c_inputs.push(csrc.clone());
                     }
+                    compiled_c_inputs.push(obj_p);
                 }
             } else {
                 compiled_objects += 1 + all_c_sources.len();
@@ -1015,6 +1155,20 @@ pub fn compile_with_options(
                 }
                 if is_target_gpu_bundle && !is_target_win_bundle && opts.output_kind == OutputKind::Executable && !opts.debug_info {
                     cmd.arg("-s");
+                }
+                if use_gc_sections {
+                    if apple_target {
+                        cmd.arg("-Wl,-dead_strip");
+                    } else {
+                        cmd.arg("-Wl,--gc-sections");
+                    }
+                }
+                if do_strip {
+                    if apple_target {
+                        cmd.arg("-Wl,-x");
+                    } else {
+                        cmd.arg("-Wl,-s");
+                    }
                 }
                 cmd.arg("-Wno-override-module");
                 if use_obj_cache {
@@ -2301,7 +2455,10 @@ pub fn emit_llvm_ir_units_with_build_options(
         .resolved_target
         .as_ref()
         .is_some_and(|t| t.freestanding || t.is_wasm());
-    let enable_trace_flag = !is_bare_target && (opts.opt_level != "O3" || debug_info);
+    let enable_trace_flag = !is_bare_target
+        && !opts.optimize_size
+        && !matches!(opts.opt_level.as_str(), "O3" | "-O3" | "Os" | "-Os" | "Oz" | "-Oz")
+        || (!is_bare_target && debug_info);
 
     for f in &sync_fns {
         let uid = if multi_unit { pkg_of_fn(f) } else { 0 };

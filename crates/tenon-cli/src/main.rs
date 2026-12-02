@@ -48,6 +48,7 @@ async fn main() -> ExitCode {
         "build-wasm" => cmd_build_wasm(&args[2..]),
         "verify-proofs" => cmd_verify_proofs(&args[2..]),
         "pkg" => cmd_pkg(&args[2..]),
+        "cache" => cmd_cache(&args[2..]),
         "new" => cmd_new(&args[2..]),
         "doc" => cmd_doc(&args[2..]),
         "bench" => cmd_bench(&args[2..]),
@@ -2057,6 +2058,7 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
     let mut emit_modulemap: Option<PathBuf> = None;
     let mut export_langs: Option<String> = None;
     let mut export_dir: Option<PathBuf> = None;
+    let mut report_size = false;
     let mut target_spec: Option<String> = None;
 
     let mut i = 0usize;
@@ -2185,6 +2187,19 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
             }
             "-g" | "--debug" => {
                 opts.debug_info = true;
+                i += 1;
+            }
+            "--size" => {
+                opts.optimize_size = true;
+                opts.opt_level = "Oz".into();
+                i += 1;
+            }
+            "--strip" => {
+                opts.strip_symbols = true;
+                i += 1;
+            }
+            "--report-size" => {
+                report_size = true;
                 i += 1;
             }
             "--checked-overflow" => {
@@ -2573,6 +2588,30 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
                 report.mir.proved_safe_indices.len(),
                 report.mir.proved_no_overflow.len()
             );
+            if report_size {
+                let bdir = opts
+                    .build_cache_dir
+                    .clone()
+                    .unwrap_or_else(tenon_codegen::llvm_aot::default_build_cache_dir);
+                let (c_files, c_bytes) = tenon_codegen::llvm_aot::cache_dir_stats(&bdir);
+                let (v_files, v_bytes) = tenon_codegen::llvm_aot::cache_dir_stats(Path::new(".tenon-cache"));
+                println!(
+                    "Artifact Size Report:\n  output binary : {:>10} bytes ({:.1} KiB)  [opt={}, strip={}]\n  LLVM IR total : {:>10} bytes ({:.1} KiB)\n  obj cache     : {:>10} bytes ({:.1} KiB, {} files) in `{}`\n  verify cache  : {:>10} bytes ({:.1} KiB, {} files) in `.tenon-cache`",
+                    art.binary_bytes,
+                    art.binary_bytes as f64 / 1024.0,
+                    art.opt_level,
+                    opts.strip_symbols || (opts.optimize_size && !opts.debug_info),
+                    art.llvm_ir_bytes,
+                    art.llvm_ir_bytes as f64 / 1024.0,
+                    c_bytes,
+                    c_bytes as f64 / 1024.0,
+                    c_files,
+                    bdir.display(),
+                    v_bytes,
+                    v_bytes as f64 / 1024.0,
+                    v_files
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -3245,6 +3284,82 @@ fn copy_pkg_tree(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn cmd_cache(args: &[String]) -> ExitCode {
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let custom_dir = args
+        .windows(2)
+        .find(|w| w[0] == "--dir")
+        .map(|w| PathBuf::from(&w[1]));
+    let build_dirs: Vec<PathBuf> = if let Some(d) = custom_dir {
+        vec![d]
+    } else {
+        vec![
+            PathBuf::from(".tenon-cache").join("build"),
+            PathBuf::from(".tenon-cache"),
+            tenon_codegen::llvm_aot::default_build_cache_dir(),
+        ]
+    };
+    match sub {
+        "status" | "info" => {
+            let mut total_files = 0usize;
+            let mut total_bytes = 0u64;
+            for d in &build_dirs {
+                let (f, b) = tenon_codegen::llvm_aot::cache_dir_stats(d);
+                total_files += f;
+                total_bytes += b;
+                println!(
+                    "  {:<48} {:>6} files  {:>10.1} KiB",
+                    d.display(),
+                    f,
+                    b as f64 / 1024.0
+                );
+            }
+            println!(
+                "Total intermediate cache: {} files, {:.2} MiB",
+                total_files,
+                total_bytes as f64 / (1024.0 * 1024.0)
+            );
+            ExitCode::SUCCESS
+        }
+        "gc" | "clean" => {
+            let clean_all = args.iter().any(|a| a == "--all") || sub == "clean";
+            let max_mb: u64 = if clean_all {
+                0
+            } else {
+                args.windows(2)
+                    .find(|w| w[0] == "--max-mb")
+                    .and_then(|w| w[1].parse().ok())
+                    .unwrap_or(256)
+            };
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
+            let mut total_removed = 0usize;
+            let mut total_freed = 0u64;
+            for d in &build_dirs {
+                match tenon_codegen::llvm_aot::prune_build_cache(d, max_bytes) {
+                    Ok((rem, freed)) => {
+                        total_removed += rem;
+                        total_freed += freed;
+                    }
+                    Err(e) => {
+                        eprintln!("warning: failed to prune `{}`: {}", d.display(), e);
+                    }
+                }
+            }
+            println!(
+                "Cache GC complete (budget={} MiB): removed {} file(s), freed {:.1} KiB",
+                max_mb,
+                total_removed,
+                total_freed as f64 / 1024.0
+            );
+            ExitCode::SUCCESS
+        }
+        other => {
+            eprintln!("unknown `tenon cache` subcommand `{}` (expected status|gc|clean)", other);
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn cmd_pkg(args: &[String]) -> ExitCode {
