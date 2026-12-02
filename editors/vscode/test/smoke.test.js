@@ -99,6 +99,7 @@ test('manifest, language configuration, and TextMate grammar are valid JSON', ()
     assert.ok(tyRaw.includes(ty), `expected type ${ty} in TextMate grammar`);
   }
   assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'lldb_tenon.py')), 'expected editors/lldb_tenon.py');
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'gdb_tenon.py')), 'expected editors/gdb_tenon.py');
 });
 
 test('real `tenon lsp` process handles initialize, diagnostics, hover, definition, completion, symbols, formatting', async () => {

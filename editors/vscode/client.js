@@ -112,16 +112,20 @@ async function activate(context) {
       outputChannel.appendLine(stdout);
       const debugType = vscode.extensions.getExtension('vadimcn.vscode-lldb') ? 'lldb' : 'cppdbg';
       const lldbScript = path.resolve(__dirname, '..', 'lldb_tenon.py');
+      const gdbScript = path.resolve(__dirname, '..', 'gdb_tenon.py');
+      const useGdb = process.platform === 'linux' && debugType !== 'lldb';
       const launchCfg = {
         name: `Tenon Debug (${path.basename(filePath)})`,
         type: debugType,
         request: 'launch',
         program: outBin,
         cwd: path.dirname(filePath),
-        MIMode: 'lldb',
+        MIMode: useGdb ? 'gdb' : 'lldb',
       };
       if (debugType === 'lldb' && fs.existsSync(lldbScript)) {
         launchCfg.initCommands = [`command script import "${lldbScript}"`];
+      } else if (useGdb && fs.existsSync(gdbScript)) {
+        launchCfg.setupCommands = [{ text: `source ${gdbScript}`, ignoreFailures: true }];
       }
       await vscode.debug.startDebugging(vscode.workspace.workspaceFolders?.[0], launchCfg);
     });
@@ -141,6 +145,28 @@ async function activate(context) {
     term.sendText(`${cmd} test "${filePath}"`);
   });
   context.subscriptions.push(runTestCmd);
+
+  const expandMacroCmd = vscode.commands.registerCommand('tenon.expandMacro', async (uriArg, lineArg, colArg) => {
+    if (!client) {
+      vscode.window.showWarningMessage('Tenon Language Server is not running.');
+      return;
+    }
+    const editor = vscode.window.activeTextEditor;
+    const uri = uriArg || (editor && editor.document.uri.toString());
+    const line = typeof lineArg === 'number' ? lineArg : (editor ? editor.selection.active.line : 0);
+    const character = typeof colArg === 'number' ? colArg : (editor ? editor.selection.active.character : 0);
+    if (!uri) {
+      return;
+    }
+    const resp = await client.sendRequest('tenon/expandMacro', {
+      textDocument: { uri },
+      position: { line, character },
+    });
+    const content = (resp && resp.expanded) ? resp.expanded : '// No macro expansion available.';
+    const doc = await vscode.workspace.openTextDocument({ content, language: 'tenon' });
+    await vscode.window.showTextDocument(doc, { preview: true, viewColumn: vscode.ViewColumn.Beside });
+  });
+  context.subscriptions.push(expandMacroCmd);
 }
 
 async function deactivate() {

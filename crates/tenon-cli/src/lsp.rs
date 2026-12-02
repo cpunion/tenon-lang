@@ -52,12 +52,14 @@ struct AnalyzedDoc {
     full_program: Option<Program>,
     active_file_id: u32,
     report: Option<CheckReport>,
+    verify_ms: u64,
     parse_error: Option<(usize, usize, String)>,
 }
 
 struct LspServer {
     docs: BTreeMap<String, OpenDoc>,
     analysis: BTreeMap<String, AnalyzedDoc>,
+    workspace_roots: Vec<PathBuf>,
     db: IncrementalDb,
     shutdown_requested: bool,
 }
@@ -67,6 +69,7 @@ impl LspServer {
         Self {
             docs: BTreeMap::new(),
             analysis: BTreeMap::new(),
+            workspace_roots: Vec::new(),
             db: IncrementalDb::new(),
             shutdown_requested: false,
         }
@@ -86,6 +89,30 @@ impl LspServer {
 
             match method {
                 "initialize" => {
+                    self.workspace_roots.clear();
+                    if let Some(folders) = params.get("workspaceFolders").and_then(|f| f.as_array()) {
+                        for f in folders {
+                            if let Some(u) = f.get("uri").and_then(|u| u.as_str()) {
+                                if let Some(p) = uri_to_path(u) {
+                                    if !self.workspace_roots.contains(&p) {
+                                        self.workspace_roots.push(p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(u) = params.get("rootUri").and_then(|u| u.as_str()) {
+                        if let Some(p) = uri_to_path(u) {
+                            if !self.workspace_roots.contains(&p) {
+                                self.workspace_roots.push(p);
+                            }
+                        }
+                    } else if let Some(rp) = params.get("rootPath").and_then(|u| u.as_str()) {
+                        let p = PathBuf::from(rp);
+                        if !self.workspace_roots.contains(&p) {
+                            self.workspace_roots.push(p);
+                        }
+                    }
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
@@ -361,6 +388,17 @@ impl LspServer {
                         return false;
                     }
                 }
+                "tenon/expandMacro" => {
+                    let result = self.handle_expand_macro(&params);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    });
+                    if write_lsp_message(writer, &resp).is_err() {
+                        return false;
+                    }
+                }
                 _ => {
                     // Respond with null/method-not-found for unknown requests that expect a response
                     if let Some(req_id) = id {
@@ -398,6 +436,7 @@ impl LspServer {
             full_program: None,
             active_file_id: 0,
             report: None,
+            verify_ms: 0,
             parse_error: None,
         };
 
@@ -443,7 +482,9 @@ impl LspServer {
                                 .map(|idx| idx as u32)
                         })
                         .unwrap_or(0);
+                    let t0 = std::time::Instant::now();
                     let rep = self.db.check_program_incremental(uri, &full);
+                    analyzed.verify_ms = t0.elapsed().as_millis() as u64;
                     analyzed.active_file_id = active_fid;
                     analyzed.full_program = Some(full);
                     analyzed.report = Some(rep);
@@ -456,7 +497,9 @@ impl LspServer {
                             analyzed.parse_error = Some((1, 1, e));
                         } else {
                             tenon_syntax::expand_derives(&mut single);
+                            let t0 = std::time::Instant::now();
                             let rep = self.db.check_program_incremental(uri, &single);
+                            analyzed.verify_ms = t0.elapsed().as_millis() as u64;
                             analyzed.active_file_id = 0;
                             analyzed.full_program = Some(single);
                             analyzed.report = Some(rep);
@@ -1595,11 +1638,14 @@ impl LspServer {
             .unwrap_or("")
             .to_ascii_lowercase();
         let mut results = Vec::new();
-        for (uri, an) in &self.analysis {
-            let Some(prog) = an.raw_program.as_ref().or(an.full_program.as_ref()) else {
-                continue;
-            };
+        let mut seen_paths = BTreeSet::new();
+        const MAX_SYMBOLS: usize = 250;
+
+        let collect_from_program = |uri: &str, prog: &Program, results: &mut Vec<Value>| {
             for item in &prog.items {
+                if results.len() >= MAX_SYMBOLS {
+                    break;
+                }
                 let (name, kind, span) = match item {
                     Item::Fn(f) => (f.name.as_str(), 12u32, f.span),
                     Item::Record(r) => (r.name.as_str(), 23u32, r.span),
@@ -1607,6 +1653,7 @@ impl LspServer {
                     Item::Interface(i) => (i.name.as_str(), 11u32, i.span),
                     Item::TypeAlias(t) => (t.name.as_str(), 5u32, t.span),
                     Item::Const(c) => (c.name.as_str(), 14u32, c.span),
+                    Item::Macro(m) => (m.name.as_str(), 12u32, m.span),
                     _ => continue,
                 };
                 if query.is_empty() || name.to_ascii_lowercase().contains(&query) {
@@ -1625,8 +1672,184 @@ impl LspServer {
                     }));
                 }
             }
+        };
+
+        for (uri, an) in &self.analysis {
+            if let Some(doc) = self.docs.get(uri) {
+                if let Some(p) = &doc.path {
+                    seen_paths.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()));
+                }
+            }
+            let Some(prog) = an.raw_program.as_ref().or(an.full_program.as_ref()) else {
+                continue;
+            };
+            collect_from_program(uri, prog, &mut results);
+        }
+
+        // Also scan unopened `.tn` files across workspace roots (bounded for fast Cmd+T lookup).
+        if results.len() < MAX_SYMBOLS && !self.workspace_roots.is_empty() {
+            let mut files = Vec::new();
+            for root in &self.workspace_roots {
+                collect_workspace_tn_files(root, &mut files, 256);
+            }
+            for fpath in files {
+                if results.len() >= MAX_SYMBOLS {
+                    break;
+                }
+                let canon = std::fs::canonicalize(&fpath).unwrap_or_else(|_| fpath.clone());
+                if !seen_paths.insert(canon) {
+                    continue;
+                }
+                let Ok(src) = std::fs::read_to_string(&fpath) else {
+                    continue;
+                };
+                if let Ok(prog) = parse_with_file_id(&src, 0) {
+                    let uri = path_to_uri(&fpath);
+                    collect_from_program(&uri, &prog, &mut results);
+                }
+            }
         }
         Value::Array(results)
+    }
+
+    fn handle_expand_macro(&self, params: &Value) -> Value {
+        let uri_opt = params
+            .get("textDocument")
+            .and_then(|t| t.get("uri"))
+            .and_then(|u| u.as_str())
+            .or_else(|| params.get("uri").and_then(|u| u.as_str()));
+        let Some(uri) = uri_opt else {
+            return Value::Null;
+        };
+        let line0 = params
+            .get("position")
+            .and_then(|p| p.get("line"))
+            .and_then(|l| l.as_u64())
+            .or_else(|| params.get("line").and_then(|l| l.as_u64()))
+            .unwrap_or(0) as usize;
+        let target_line = line0 + 1;
+        let Some(an) = self.analysis.get(uri) else {
+            return Value::Null;
+        };
+        let (Some(raw), Some(full)) = (&an.raw_program, &an.full_program) else {
+            return Value::Null;
+        };
+
+        let raw_impl_keys: BTreeSet<(String, Option<String>)> = raw
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Impl(im) => Some((
+                    im.target_ty.display_name(),
+                    im.interface.as_ref().map(|i| i.display_name()),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        // Find Record / Enum with `@derive(...)` or `MacroCall` closest to `target_line`.
+        let mut target_type_name: Option<String> = None;
+        let mut target_kind = "macro";
+        let mut best_dist = usize::MAX;
+        for item in &raw.items {
+            match item {
+                Item::Record(r) if r.attrs.iter().any(|a| a.name == "derive") => {
+                    let dist = r.span.line.abs_diff(target_line);
+                    if dist <= best_dist {
+                        best_dist = dist;
+                        target_type_name = Some(r.name.clone());
+                        target_kind = "derive";
+                    }
+                }
+                Item::Enum(e) if e.attrs.iter().any(|a| a.name == "derive") => {
+                    let dist = e.span.line.abs_diff(target_line);
+                    if dist <= best_dist {
+                        best_dist = dist;
+                        target_type_name = Some(e.name.clone());
+                        target_kind = "derive";
+                    }
+                }
+                Item::MacroCall { name, span, .. } => {
+                    let dist = span.line.abs_diff(target_line);
+                    if dist <= best_dist {
+                        best_dist = dist;
+                        target_type_name = Some(format!("{}!", name));
+                        target_kind = "macro";
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut expanded_blocks = Vec::new();
+        let mut impl_count = 0usize;
+        if target_kind == "derive" {
+            if let Some(ref ty_name) = target_type_name {
+                for item in &full.items {
+                    if let Item::Impl(im) = item {
+                        let tdisp = im.target_ty.display_name();
+                        let base = tdisp.split('[').next().unwrap_or(&tdisp);
+                        let key = (
+                            tdisp.clone(),
+                            im.interface.as_ref().map(|i| i.display_name()),
+                        );
+                        if base == ty_name && !raw_impl_keys.contains(&key) {
+                            impl_count += 1;
+                            expanded_blocks.push(format_expanded_impl(im));
+                        }
+                    }
+                }
+            }
+        } else {
+            let raw_fn_names: BTreeSet<String> = raw
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Fn(f) => Some(f.name.clone()),
+                    _ => None,
+                })
+                .collect();
+            for item in &full.items {
+                match item {
+                    Item::Impl(im) => {
+                        let key = (
+                            im.target_ty.display_name(),
+                            im.interface.as_ref().map(|i| i.display_name()),
+                        );
+                        if !raw_impl_keys.contains(&key) {
+                            impl_count += 1;
+                            expanded_blocks.push(format_expanded_impl(im));
+                        }
+                    }
+                    Item::Fn(f)
+                        if (f.span.file_id == 0 || f.span.file_id == an.active_file_id)
+                            && !raw_fn_names.contains(&f.name) =>
+                    {
+                        impl_count += 1;
+                        expanded_blocks.push(format!("{} {{ ... }}", format_fn_sig(f)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let label = target_type_name.unwrap_or_else(|| "expansion".into());
+        let body = if expanded_blocks.is_empty() {
+            format!("// No generated items found for `{}`\n", label)
+        } else {
+            format!(
+                "// Expanded {} generated item(s) for `{}`\n\n{}\n",
+                impl_count,
+                label,
+                expanded_blocks.join("\n\n")
+            )
+        };
+        json!({
+            "name": label,
+            "kind": target_kind,
+            "implCount": impl_count,
+            "expanded": body
+        })
     }
 
     fn handle_code_lens(&self, params: &Value) -> Value {
@@ -1765,6 +1988,7 @@ impl LspServer {
                         badges.push("⛁ @arena".into());
                     }
                     if !badges.is_empty() {
+                        badges.push(format!("⏱ {}ms", an.verify_ms));
                         lenses.push(json!({
                             "range": range,
                             "command": {
@@ -1774,6 +1998,100 @@ impl LspServer {
                         }));
                     }
                 }
+            } else if let Item::Record(r) = item {
+                if let Some(dattr) = r.attrs.iter().find(|a| a.name == "derive") {
+                    let ln = r.span.line.saturating_sub(1);
+                    let col = r.span.col.saturating_sub(1);
+                    let traits: Vec<String> = dattr
+                        .args
+                        .iter()
+                        .filter_map(|a| match &a.value.kind {
+                            ExprKind::Ident(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let impl_cnt = an
+                        .full_program
+                        .as_ref()
+                        .map(|fp| {
+                            fp.items
+                                .iter()
+                                .filter(|it| match it {
+                                    Item::Impl(im) => {
+                                        let td = im.target_ty.display_name();
+                                        td.split('[').next().unwrap_or(&td) == r.name
+                                    }
+                                    _ => false,
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    lenses.push(json!({
+                        "range": {
+                            "start": { "line": ln, "character": 0 },
+                            "end": { "line": ln, "character": 0 }
+                        },
+                        "command": {
+                            "title": format!("⚙ Expand @derive({}) ({} impl{})", traits.join(", "), impl_cnt, if impl_cnt == 1 { "" } else { "s" }),
+                            "command": "tenon.expandMacro",
+                            "arguments": [uri, ln, col]
+                        }
+                    }));
+                }
+            } else if let Item::Enum(e) = item {
+                if let Some(dattr) = e.attrs.iter().find(|a| a.name == "derive") {
+                    let ln = e.span.line.saturating_sub(1);
+                    let col = e.span.col.saturating_sub(1);
+                    let traits: Vec<String> = dattr
+                        .args
+                        .iter()
+                        .filter_map(|a| match &a.value.kind {
+                            ExprKind::Ident(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    let impl_cnt = an
+                        .full_program
+                        .as_ref()
+                        .map(|fp| {
+                            fp.items
+                                .iter()
+                                .filter(|it| match it {
+                                    Item::Impl(im) => {
+                                        let td = im.target_ty.display_name();
+                                        td.split('[').next().unwrap_or(&td) == e.name
+                                    }
+                                    _ => false,
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    lenses.push(json!({
+                        "range": {
+                            "start": { "line": ln, "character": 0 },
+                            "end": { "line": ln, "character": 0 }
+                        },
+                        "command": {
+                            "title": format!("⚙ Expand @derive({}) ({} impl{})", traits.join(", "), impl_cnt, if impl_cnt == 1 { "" } else { "s" }),
+                            "command": "tenon.expandMacro",
+                            "arguments": [uri, ln, col]
+                        }
+                    }));
+                }
+            } else if let Item::MacroCall { name, span, .. } = item {
+                let ln = span.line.saturating_sub(1);
+                let col = span.col.saturating_sub(1);
+                lenses.push(json!({
+                    "range": {
+                        "start": { "line": ln, "character": 0 },
+                        "end": { "line": ln, "character": 0 }
+                    },
+                    "command": {
+                        "title": format!("⚙ Expand {}!()", name),
+                        "command": "tenon.expandMacro",
+                        "arguments": [uri, ln, col]
+                    }
+                }));
             }
         }
         Value::Array(lenses)
@@ -1978,6 +2296,57 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
     }
     let s = String::from_utf8(bytes).ok()?;
     Some(PathBuf::from(s))
+}
+
+fn collect_workspace_tn_files(dir: &Path, out: &mut Vec<PathBuf>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for path in entries {
+        if out.len() >= limit {
+            break;
+        }
+        if path.is_dir() {
+            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(
+                name,
+                ".git" | "target" | "node_modules" | ".tenon-cache" | ".tenon" | "dist" | "build"
+            ) {
+                continue;
+            }
+            collect_workspace_tn_files(&path, out, limit);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("tn") {
+            out.push(path);
+        }
+    }
+}
+
+fn format_expanded_impl(im: &tenon_syntax::ImplDecl) -> String {
+    let mut out = String::new();
+    out.push_str("impl ");
+    if !im.type_params.is_empty() {
+        out.push('[');
+        out.push_str(&im.type_params.join(", "));
+        out.push_str("] ");
+    }
+    out.push_str(&im.target_ty.display_name());
+    if let Some(iface) = &im.interface {
+        out.push_str(" : ");
+        out.push_str(&iface.display_name());
+    }
+    out.push_str(" {\n");
+    for m in &im.methods {
+        out.push_str("    ");
+        out.push_str(&format_fn_sig(m));
+        out.push_str(" { ... }\n");
+    }
+    out.push('}');
+    out
 }
 
 fn path_to_uri(path: &Path) -> String {
@@ -3618,5 +3987,104 @@ pub fn check_undet(x Int) Int
         assert!(sn.ends_with("...") && sn.chars().count() == 140);
         let cjk_lsp = run_lsp_diags("file:///tmp/cjk_cond.tn", cjk_src);
         assert!(!cjk_lsp.is_empty());
+    }
+
+    #[test]
+    fn lsp_workspace_symbol_disk_scan_expand_macro_and_verify_timing_codelens() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tenon_lsp_ws_expand_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let disk_file = tmp.join("unopened_module.tn");
+        std::fs::write(
+            &disk_file,
+            "pub record UnopenedDiskMetric {\n    value Int\n}\npub pure fn disk_metric_score(v Int) Int { v + 1 }\n",
+        )
+        .unwrap();
+        let open_file = tmp.join("open_main.tn");
+        let open_src = r#"@derive(Eq, Hash)
+pub record SamplePoint {
+    x Int
+    y Int
+}
+
+pub pure fn safe_double(x Int where 0 <= self && self <= 100) Int
+    ensures result == x * 2
+{
+    x + x
+}
+"#;
+        std::fs::write(&open_file, open_src).unwrap();
+
+        let root_uri = path_to_uri(&tmp);
+        let open_uri = path_to_uri(&open_file);
+
+        let mut input = Vec::new();
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": { "rootUri": root_uri }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": open_uri, "languageId": "tenon", "version": 1, "text": open_src } }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "workspace/symbol",
+            "params": { "query": "UnopenedDiskMetric" }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/codeLens",
+            "params": { "textDocument": { "uri": open_uri } }
+        })));
+        input.extend(frame(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tenon/expandMacro",
+            "params": { "textDocument": { "uri": open_uri }, "position": { "line": 1, "character": 0 } }
+        })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null })));
+        input.extend(frame(&json!({ "jsonrpc": "2.0", "method": "exit", "params": null })));
+
+        let mut out = Vec::new();
+        let mut server = LspServer::new();
+        assert!(server.run_loop(&mut &input[..], &mut out));
+        let msgs = read_all_messages(&out);
+
+        let ws_syms = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            ws_syms.iter().any(|s| s["name"] == "UnopenedDiskMetric"),
+            "workspace/symbol should discover unopened .tn files on disk, got: {:?}",
+            ws_syms
+        );
+
+        let lenses = msgs.iter().find(|m| m.get("id") == Some(&json!(3))).unwrap()["result"]
+            .as_array()
+            .unwrap();
+        assert!(
+            lenses.iter().any(|l| {
+                l["command"]["title"].as_str().unwrap_or("").contains("Expand @derive(Eq, Hash)")
+            }),
+            "expected @derive Expand CodeLens, got: {:?}",
+            lenses
+        );
+        assert!(
+            lenses.iter().any(|l| {
+                let t = l["command"]["title"].as_str().unwrap_or("");
+                t.contains("proof") && t.contains("ms")
+            }),
+            "expected verification proof + timing CodeLens, got: {:?}",
+            lenses
+        );
+
+        let expanded = &msgs.iter().find(|m| m.get("id") == Some(&json!(4))).unwrap()["result"];
+        assert_eq!(expanded["name"], "SamplePoint");
+        assert!(expanded["implCount"].as_u64().unwrap_or(0) >= 2);
+        let text = expanded["expanded"].as_str().unwrap_or("");
+        assert!(text.contains("impl SamplePoint : Eq"), "got: {}", text);
+        assert!(text.contains("impl SamplePoint : Hash"), "got: {}", text);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
