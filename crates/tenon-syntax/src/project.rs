@@ -2204,6 +2204,44 @@ pub fn audit_package(pkg_dir: &Path) -> Result<PackageAuditReport, String> {
     })
 }
 
+/// Exports a workspace package into a self-contained standalone repository directory (`out_dir`)
+/// with verified SHA-256 bundle unpack, `include` native shims, generated `tenon.lock`, and audit pass.
+pub fn export_standalone_package_repo(
+    pkg_dir: &Path,
+    out_dir: &Path,
+) -> Result<(String, usize, String), String> {
+    let audit = audit_package(pkg_dir)?;
+    if !audit.ok {
+        return Err(format!(
+            "cannot export `{}`: audit failed: {}",
+            audit.package,
+            audit.errors.join("; ")
+        ));
+    }
+    let (digest, bundle_json) = pack_package_json(pkg_dir, &audit.package, &audit.version)?;
+    if out_dir.exists() {
+        fs::remove_dir_all(out_dir)
+            .map_err(|e| format!("failed to clear `{}`: {}", out_dir.display(), e))?;
+    }
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create `{}`: {}", out_dir.display(), e))?;
+    unpack_package_json(bundle_json.as_bytes(), out_dir, Some(&digest))?;
+    let (lock_content, locked_cnt) = generate_lockfile(out_dir)?;
+    fs::write(out_dir.join("tenon.lock"), lock_content)
+        .map_err(|e| format!("failed to write exported `tenon.lock`: {}", e))?;
+    fs::write(out_dir.join(".gitignore"), ".tenon-cache/\n.tenon/\n")
+        .map_err(|e| format!("failed to write `.gitignore`: {}", e))?;
+    let post_audit = audit_package(out_dir)?;
+    if !post_audit.ok {
+        return Err(format!(
+            "exported repo `{}` failed post-export audit: {}",
+            audit.package,
+            post_audit.errors.join("; ")
+        ));
+    }
+    Ok((audit.package, locked_cnt, digest))
+}
+
 fn parse_semver_triple(v: &str) -> Option<(u64, u64, u64)> {
     let clean = v.trim().trim_start_matches('v');
     let mut parts = clean.split('.');

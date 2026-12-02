@@ -16,13 +16,13 @@ pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{
     DepSpec, LoadMode, LockedPackage, PackageAuditReport, RegistryConfig, TenonManifest,
     audit_package, build_git_auth_args, compare_semver, credentials_file_path,
-    discover_test_packages, find_enclosing_manifest, find_enclosing_workspace, format_dep_tree,
-    generate_lockfile, hash_package_dir, http_request, http_request_with_auth, is_test_source_file,
-    load_credentials, load_package, load_package_with_config, load_package_with_overlays,
-    pack_package_json, remove_credential, resolve_auth_token, resolve_dep_dir,
-    resolve_workspace_member_dirs, save_credential, semver_matches, sync_all_dependencies,
-    sync_dependencies_with_options, sync_git_dependencies, tenon_cache_root, unpack_package_json,
-    vendor_dependencies, verify_lockfile,
+    discover_test_packages, export_standalone_package_repo, find_enclosing_manifest,
+    find_enclosing_workspace, format_dep_tree, generate_lockfile, hash_package_dir, http_request,
+    http_request_with_auth, is_test_source_file, load_credentials, load_package,
+    load_package_with_config, load_package_with_overlays, pack_package_json, remove_credential,
+    resolve_auth_token, resolve_dep_dir, resolve_workspace_member_dirs, save_credential,
+    semver_matches, sync_all_dependencies, sync_dependencies_with_options, sync_git_dependencies,
+    tenon_cache_root, unpack_package_json, vendor_dependencies, verify_lockfile,
 };
 pub use span::{ParseError, Span};
 
@@ -800,6 +800,39 @@ git = "https://oauth2:glpat-secret999@gitlab.example.com/team/priv.git"
         assert!(bad.errors.iter().any(|e| e.contains("[registries.corp].url")));
         assert!(bad.errors.iter().any(|e| e.contains("priv_dep")));
         assert!(bad.errors.iter().any(|e| e.contains("tenon.lock")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn split_repo_export_bundles_all_workspace_packages_with_native_shims_and_lockfiles() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let members = resolve_workspace_member_dirs(repo_root).expect("workspace members");
+        let tmp = std::env::temp_dir().join(format!(
+            "tenon_split_export_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for m in &members {
+            let folder = m.file_name().unwrap();
+            let dst = tmp.join(folder);
+            let (pkg_name, locked, digest) =
+                export_standalone_package_repo(m, &dst).expect("standalone export must succeed");
+            assert!(!pkg_name.is_empty() && locked >= 1 && digest.len() == 64);
+            assert!(dst.join("tenon.toml").is_file());
+            assert!(dst.join("tenon.lock").is_file());
+            if pkg_name == "tenon_desktop" {
+                assert!(dst.join("webview_linux.c").is_file());
+                assert!(dst.join("webview_windows.c").is_file());
+                assert!(dst.join("webview_macos.m").is_file());
+            }
+            if pkg_name == "tenon_ai" {
+                assert!(dst.join("nccl_shim.c").is_file());
+            }
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
