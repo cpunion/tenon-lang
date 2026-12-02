@@ -7,6 +7,7 @@ pub mod gpu_writes;
 pub mod l0;
 pub mod mir;
 pub mod mir_verify;
+pub(crate) mod mir_verify_ext;
 pub mod modelcheck;
 pub mod smt;
 pub mod sync_solver;
