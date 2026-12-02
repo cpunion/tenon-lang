@@ -414,6 +414,11 @@ int64_t tenon_gpu_lane_id(void) { return 0; }
 int64_t tenon_gpu_sg_id(void) { return 0; }
 int64_t tenon_gpu_simd_sum(int64_t x) { return x; }
 int64_t tenon_gpu_simd_max(int64_t x) { return x; }
+int64_t tenon_gpu_mma_zero(int64_t s) { (void)s; return 0; }
+int64_t tenon_gpu_mma_load_a(int64_t r, int64_t b, int64_t o, int64_t st, int64_t tr) { (void)r; (void)b; (void)o; (void)st; (void)tr; return 0; }
+int64_t tenon_gpu_mma_load_b(int64_t r, int64_t b, int64_t o, int64_t st, int64_t tr) { (void)r; (void)b; (void)o; (void)st; (void)tr; return 0; }
+int64_t tenon_gpu_mma_mad(int64_t c, int64_t a, int64_t b) { (void)c; (void)a; (void)b; return 0; }
+int64_t tenon_gpu_mma_store_sh(int64_t c, int64_t b, int64_t o, int64_t st) { (void)c; (void)b; (void)o; (void)st; return 0; }
 int64_t tenon_gpu_u16_bits_to_f32(int64_t u) {
     uint16_t h = (uint16_t)(u & 0xFFFF);
     uint32_t s = ((uint32_t)(h >> 15)) << 31;
