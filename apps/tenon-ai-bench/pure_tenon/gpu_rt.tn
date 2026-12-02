@@ -85,35 +85,60 @@ pub fn gpu_write_file_bytes(path Text, data Bytes) Bool {
 }
 
 pub record AiPipelines {
-    lib           Int
-    embed_q8_0    Int
-    rmsnorm       Int
-    q8_0_gemv     Int
-    rope_kv       Int
-    gqa_attn      Int
-    swiglu_mul    Int
-    add_vec       Int
-    argmax_s1     Int
-    argmax_s2     Int
-    gemm_f16      Int
-    im2col_f32    Int
-    clip_embed    Int
-    layernorm_f16 Int
-    groupnorm_f16 Int
-    mha_d64       Int
-    mha_d512      Int
-    gelu_f32      Int
-    geglu_f32     Int
-    silu_f32      Int
-    add_temb_chw  Int
-    transpose_chw Int
-    upsample2x    Int
-    concat_ch     Int
-    axpby_f32     Int
-    chw_to_rgb24  Int
+    lib                Int
+    // Part A: Llama-3.2-1B-Instruct Q8_0
+    embed_q8_0         Int
+    embed_q8_0_batch   Int
+    rmsnorm            Int
+    rmsnorm_f16        Int
+    q8_0_gemv          Int
+    q8_0_gemm_mma      Int
+    splitk_reduce      Int
+    rope_kv            Int
+    rope_kv_batch      Int
+    gqa_attn           Int
+    gqa_prefill_attn   Int
+    swiglu_mul         Int
+    swiglu_mul_f16     Int
+    add_vec            Int
+    argmax_s1          Int
+    argmax_s2          Int
+    // Part B: SD-Turbo FP16 NHWC + Hardware MMA + Winograd F(2x2, 3x3)
+    gemm_f16           Int
+    gemm_f16_small     Int
+    wino_w_trans       Int
+    wino_in_trans      Int
+    wino_out_trans     Int
+    transpose_conv_w   Int
+    pad_nhwc_f16       Int
+    conv2d_nhwc_direct Int
+    conv2d_h8_splittap Int
+    conv2d_h8_reduce9  Int
+    conv2d_nhwc_small  Int
+    clip_embed         Int
+    layernorm_f16      Int
+    gn_nhwc_stats      Int
+    gn_nhwc_norm       Int
+    flash_attn_d64     Int
+    mha_d64            Int
+    softmax_rows_f16   Int
+    transpose_2d_f16   Int
+    gelu_f16           Int
+    geglu_f16          Int
+    silu_f16           Int
+    add_temb_nhwc      Int
+    upsample2x_nhwc    Int
+    concat_nhwc        Int
+    add_vec_f16        Int
+    copy_f16           Int
+    chw_to_nhwc_f16    Int
+    nhwc_to_chw_f32    Int
+    f32_to_f16         Int
+    axpby_f32          Int
+    nhwc_to_rgb24      Int
 }
 
-/// Compiles ALL 25 pure-Tenon `@kernel` compute shaders emitted by Tenon's own `gpu_embedded_msl()`!
+/// Compiles ALL pure-Tenon `@kernel` compute shaders emitted by Tenon's own `gpu_embedded_msl()`!
 pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
     if !gpu_init() {
         return Err("Metal GPU init failed")
@@ -125,33 +150,56 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
     }
     let p = AiPipelines {
         lib = lib,
-        embed_q8_0    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0")) },
-        rmsnorm       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm")) },
-        q8_0_gemv     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
-        rope_kv       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_write")) },
-        gqa_attn      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_attn")) },
-        swiglu_mul    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul")) },
-        add_vec       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_vec")) },
-        argmax_s1     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage1")) },
-        argmax_s2     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage2")) },
-        gemm_f16      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemm_f16_tiled")) },
-        im2col_f32    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_im2col_f32")) },
-        clip_embed    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_clip_embed")) },
-        layernorm_f16 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_layernorm_f16")) },
-        groupnorm_f16 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_groupnorm_f16")) },
-        mha_d64       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_mha_d64")) },
-        mha_d512      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_mha_d512")) },
-        gelu_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gelu_f32")) },
-        geglu_f32     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_geglu_f32")) },
-        silu_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_silu_f32")) },
-        add_temb_chw  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_temb_chw")) },
-        transpose_chw = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_chw_hwc")) },
-        upsample2x    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_upsample2x_chw")) },
-        concat_ch     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_concat_ch")) },
-        axpby_f32     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_axpby_f32")) },
-        chw_to_rgb24  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_chw_to_rgb24")) },
+        embed_q8_0         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0")) },
+        embed_q8_0_batch   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0_batch")) },
+        rmsnorm            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm")) },
+        rmsnorm_f16        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm_f16")) },
+        q8_0_gemv          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
+        q8_0_gemm_mma      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemm_mma")) },
+        splitk_reduce      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_splitk_reduce")) },
+        rope_kv            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_write")) },
+        rope_kv_batch      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_batch")) },
+        gqa_attn           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_attn")) },
+        gqa_prefill_attn   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_prefill_attn")) },
+        swiglu_mul         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul")) },
+        swiglu_mul_f16     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul_f16")) },
+        add_vec            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_vec")) },
+        argmax_s1          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage1")) },
+        argmax_s2          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage2")) },
+        gemm_f16           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemm_f16_tiled")) },
+        gemm_f16_small     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemm_f16_small")) },
+        wino_w_trans       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_wino_w_trans")) },
+        wino_in_trans      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_wino_in_trans")) },
+        wino_out_trans     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_wino_out_trans")) },
+        transpose_conv_w   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_conv_w")) },
+        pad_nhwc_f16       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_pad_nhwc_f16")) },
+        conv2d_nhwc_direct = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv2d_nhwc_direct")) },
+        conv2d_h8_splittap = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv2d_h8_splittap")) },
+        conv2d_h8_reduce9  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv2d_h8_reduce9")) },
+        conv2d_nhwc_small  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv2d_nhwc_small_f16")) },
+        clip_embed         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_clip_embed")) },
+        layernorm_f16      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_layernorm_f16")) },
+        gn_nhwc_stats      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gn_nhwc_stats_f16")) },
+        gn_nhwc_norm       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gn_nhwc_norm_f16")) },
+        flash_attn_d64     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_flash_attn_d64_mma")) },
+        mha_d64            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_mha_d64")) },
+        softmax_rows_f16   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_softmax_rows_f16")) },
+        transpose_2d_f16   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_2d_f16")) },
+        gelu_f16           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gelu_f16")) },
+        geglu_f16          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_geglu_f16")) },
+        silu_f16           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_silu_f16")) },
+        add_temb_nhwc      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_temb_nhwc_f16")) },
+        upsample2x_nhwc    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_upsample2x_nhwc_f16")) },
+        concat_nhwc        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_concat_nhwc_f16")) },
+        add_vec_f16        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_vec_f16")) },
+        copy_f16           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_copy_f16")) },
+        chw_to_nhwc_f16    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_chw_f32_to_nhwc_f16")) },
+        nhwc_to_chw_f32    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_nhwc_f16_to_chw_f32")) },
+        f32_to_f16         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_f32_to_f16")) },
+        axpby_f32          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_axpby_f32")) },
+        nhwc_to_rgb24      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_nhwc_f16_to_rgb24")) },
     }
-    if p.q8_0_gemv == 0 || p.gemm_f16 == 0 || p.mha_d64 == 0 || p.groupnorm_f16 == 0 {
+    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 {
         return Err("One or more Tenon @kernel Metal pipelines failed to build")
     }
     Ok(p)
