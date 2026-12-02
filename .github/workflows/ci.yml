@@ -228,7 +228,7 @@ jobs:
           ./target/release/tenon check examples/showcase/language_tour.tn
           ./target/release/tenon run examples/showcase/language_tour.tn | grep -q "live_objects=0"
 
-      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Tenon Forge, Tenon AI Studio)
+      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Tenon Forge, Tenon AI Studio & AI Bench)
         shell: bash
         run: |
           set -euo pipefail
@@ -241,6 +241,10 @@ jobs:
           ./target/release/tenon check --mir-verify apps/tenon-ai-studio
           ./target/release/tenon test apps/tenon-ai-studio
           python3 -m py_compile apps/tenon-ai-studio/diffusion_worker.py
+          ./target/release/tenon check --mir-verify apps/tenon-ai-bench/kernels/ai_kernels.tn
+          ./target/release/tenon test apps/tenon-ai-bench/formats
+          ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/tenon_py_client" apps/tenon-ai-bench/python_interop/tenon_py_client.tn
+          python3 -m py_compile apps/tenon-ai-bench/python_interop/py_llm_worker.py apps/tenon-ai-bench/python_interop/py_sd_worker.py
           if [ "${RUNNER_OS:-}" = "Linux" ] || command -v wasm-ld >/dev/null 2>&1; then
             bash apps/prism-tempo/build_web.sh
           fi
@@ -248,6 +252,8 @@ jobs:
             clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/prism-tempo/desktop/metal_3d_engine.m -o "$RUNNER_TEMP/metal_3d_engine.o"
             ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/prism_tempo_desktop" apps/prism-tempo/desktop/desktop_main.tn
             ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/tenon_ai_studio" apps/tenon-ai-studio/metal_server/main.tn
+            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/tenon-ai-bench/pure_tenon/metal_compute.m -o "$RUNNER_TEMP/metal_compute.o"
+            ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/pure_tenon_ai" apps/tenon-ai-bench/pure_tenon/main.tn
           fi
 
       - name: Verify binary size report (--size --report-size) and LLDB/GDB pretty-printer self-tests

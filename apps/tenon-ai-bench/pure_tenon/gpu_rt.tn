@@ -2,7 +2,7 @@
 // Clean Tenon Bindings for the Generic Metal Compute Driver (`metal_compute.m`) + Tenon `@kernel` MSL Pipelines
 
 import "std/core/types.tn"
-import "ai_kernels.tn"
+import "../kernels/ai_kernels.tn"
 
 @c_src("metal_compute.m")
 @link(framework = "Metal")

@@ -17,7 +17,7 @@ import "std/os/io.tn"
 import "std/text/text.tn"
 import "std/text/builder.tn"
 import "gpu_rt.tn"
-import "pure_gguf.tn"
+import "../formats/pure_gguf.tn"
 
 pub record LlamaLayerOffs {
     attn_norm Int

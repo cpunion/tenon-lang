@@ -9,7 +9,7 @@ import "std/core/types.tn"
 import "std/text/text.tn"
 import "std/text/builder.tn"
 import "gpu_rt.tn"
-import "pure_safetensors.tn"
+import "../formats/pure_safetensors.tn"
 
 const CLIP_HASH_SIZE Int = 131072
 const CLIP_HASH_MASK Int = 131071

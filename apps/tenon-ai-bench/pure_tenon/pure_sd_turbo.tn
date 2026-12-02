@@ -20,7 +20,7 @@ import "std/text/text.tn"
 import "std/math/fft.tn"
 import "std/math/math.tn"
 import "gpu_rt.tn"
-import "pure_safetensors.tn"
+import "../formats/pure_safetensors.tn"
 import "pure_clip.tn"
 
 // =========================================================================
