@@ -263,3 +263,60 @@ pub pure fn verified_adamw_step(
     }
     AdamWState { param = np, m = nm, v = nv, step = st.step + 1 }
 }
+
+/// Verified symmetric INT8 quantized dot product (`sum(a[i] * b[i]) * scale_a * scale_b`).
+/// Enforces equal vector lengths and positive scale factors statically at compile time.
+@export
+pub pure fn ai_q8_dot(a List[Int], b List[Int], scale_a Float, scale_b Float) Float
+    requires len(a) == len(b) && scale_a > 0.0 && scale_b > 0.0
+{
+    var acc = 0
+    var i = 0
+    let n = len(a)
+    while i < n {
+        acc = acc + a[i] * b[i]
+        i += 1
+    }
+    int_to_float(acc) * scale_a * scale_b
+}
+
+/// Verified symmetric INT8 quantized matrix multiplication (`[m x k] * [k x n] -> [m x n]`).
+pub pure fn ai_q8_matmul(
+    a List[Int],
+    b List[Int],
+    m Positive,
+    k Positive,
+    n Positive,
+    scale_a Float,
+    scale_b Float
+) List[Float]
+    requires len(a) == m * k && len(b) == k * n && scale_a > 0.0 && scale_b > 0.0
+    ensures len(result) == m * n
+{
+    let total = m * n
+    let scale = scale_a * scale_b
+    var out = list_filled(total, 0.0)
+    var r = 0
+    while r < m {
+        var c = 0
+        while c < n {
+            var acc = 0
+            var t = 0
+            while t < k {
+                let a_idx = r * k + t
+                let b_idx = t * n + c
+                if a_idx >= 0 && a_idx < len(a) && b_idx >= 0 && b_idx < len(b) {
+                    acc = acc + a[a_idx] * b[b_idx]
+                }
+                t += 1
+            }
+            let o_idx = r * n + c
+            if o_idx >= 0 && o_idx < len(out) {
+                out[o_idx] = int_to_float(acc) * scale
+            }
+            c += 1
+        }
+        r += 1
+    }
+    out
+}

@@ -147,3 +147,32 @@ pub record RenderPassSpec {
     clear_g  Float
     clear_b  Float
 }
+
+pub attr ecs_system(stage Text)
+
+@ecs_system("fixed_update")
+pub fn sys_integrate_physics(inout w GameWorld, dt Float) NonNegative
+    requires dt >= 0.0
+{
+    w.step_physics(dt)
+}
+
+@ecs_system("collision")
+pub pure fn sys_broadphase_aabb(w GameWorld) NonNegative {
+    w.count_aabb_collisions()
+}
+
+/// Pure-Tenon compile-time ECS system schedule reflection built via generic `fns_with_attr("ecs_system")`.
+pub comptime fn build_ecs_schedule_manifest() Text {
+    let syss = fns_with_attr("ecs_system")
+    var names = ""
+    var i = 0
+    while i < len(syss) {
+        if i > 0 { names = names ++ ", " }
+        names = names ++ "\"" ++ syss[i].arg ++ ":" ++ syss[i].name ++ "\""
+        i += 1
+    }
+    "pub pure fn registered_ecs_systems() List[Text] { [" ++ names ++ "] }\n"
+}
+
+build_ecs_schedule_manifest!()

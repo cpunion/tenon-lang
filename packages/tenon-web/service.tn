@@ -5,6 +5,52 @@ import "std/core/types.tn"
 import "std/core/ops.tn"
 import "std/encoding/json.tn"
 import "std/text/builder.tn"
+import "std/db/ddl.tn"
+
+pub attr api_endpoint(spec Text)
+
+/// Verified database entity demonstrating pure-Tenon `@derive(SqlDdl, Eq, Display)`!
+/// Generates BOTH SQLite and PostgreSQL `CREATE TABLE ... CHECK (...)` DDL at compile time
+/// directly from refinement types (`where`) with ZERO compiler SQL hardcoding!
+@sql_table("service_accounts")
+@derive(SqlDdl, Eq, Display)
+pub record AccountEntity {
+    @primary_key
+    id          Positive
+    @unique
+    @sql_col("account_email")
+    email       Text
+    credit_cents Int where self >= 0 && self <= 100000000
+}
+
+@api_endpoint("GET /health")
+pub pure fn endpoint_health() ApiEnvelope {
+    ApiEnvelope { status = 200, code = "OK", message = "healthy" }
+}
+
+@api_endpoint("POST /v1/orders")
+pub pure fn endpoint_create_order() ApiEnvelope {
+    ApiEnvelope { status = 201, code = "CREATED", message = "order accepted" }
+}
+
+/// Pure-Tenon compile-time OpenAPI 3.1 catalog built from generic `fns_with_attr("api_endpoint")`!
+pub comptime fn build_openapi_31_catalog() Text {
+    let eps = fns_with_attr("api_endpoint")
+    var paths = ""
+    var i = 0
+    while i < len(eps) {
+        let ep = eps[i]
+        if i > 0 {
+            paths = paths ++ ","
+        }
+        paths = paths ++ "\\\"" ++ ep.arg ++ "\\\":{\\\"operationId\\\":\\\"" ++ ep.name ++ "\\\",\\\"response\\\":\\\"" ++ ep.ret_ty ++ "\\\"}"
+        i += 1
+    }
+    let spec = "{\\\"openapi\\\":\\\"3.1.0\\\",\\\"info\\\":{\\\"title\\\":\\\"tenon-web\\\",\\\"version\\\":\\\"0.1.0\\\"},\\\"paths\\\":{" ++ paths ++ "}}"
+    "pub pure fn service_openapi_31_json() Text {\n    \"" ++ spec ++ "\"\n}\n"
+}
+
+build_openapi_31_catalog!()
 
 /// Verified API response envelope with compile-time derived JSON codec & JSON Schema!
 @derive(ToJson, FromJson, JsonSchema)

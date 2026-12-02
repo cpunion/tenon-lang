@@ -1,3 +1,4 @@
 [package]
 name = "tenon_desktop"
 version = "0.1.0"
+include = ["webview_shim.h", "webview_macos.m"]

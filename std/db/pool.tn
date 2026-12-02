@@ -1,11 +1,21 @@
-// std/db/pool.tn — Thread-Safe Generic Connection Pool over MPMC Channels + Atomics
+// std/db/pool.tn — Thread-Safe Generic Connection Pool with RAII `PooledConn[T]` (`Drop`)
+// Guarantees every checked-out connection returns automatically on scope exit or `?` early error.
 
+import "std/core/ops.tn"
 import "std/sync/sync.tn"
 
 pub record ConnPool[T] {
     idle     Channel[T]
     in_use   AtomicInt
     max_size Int
+}
+
+/// RAII connection lease guard: automatically returns `conn` to `pool` on scope exit via `Drop`
+/// (guarded by `returned` `AtomicInt` so manual `.release()` + `Drop` is 100% double-release-safe).
+pub record PooledConn[T] {
+    conn     T
+    pool     ConnPool[T]
+    returned AtomicInt
 }
 
 pub fn conn_pool_new[T](initial List[T]) ConnPool[T] {
@@ -22,6 +32,30 @@ pub fn conn_pool_new[T](initial List[T]) ConnPool[T] {
     }
 }
 
+impl[T] PooledConn[T] {
+    pub pure fn get(self) T {
+        self.conn
+    }
+
+    pub fn is_checked_out(self) Bool {
+        atomic_load(self.returned, 2) == 0
+    }
+
+    pub fn release(self) {
+        if atomic_swap(self.returned, 1, 3) == 0 {
+            self.pool.release(self.conn)
+        }
+    }
+}
+
+impl[T] Drop for PooledConn[T] {
+    fn drop(inout self) {
+        if atomic_swap(self.returned, 1, 3) == 0 {
+            self.pool.release(self.conn)
+        }
+    }
+}
+
 impl[T] ConnPool[T] {
     pub fn acquire(self) Option[T] {
         match self.idle.recv() {
@@ -31,6 +65,43 @@ impl[T] ConnPool[T] {
             }
             None => None
         }
+    }
+
+    /// Acquires a RAII `PooledConn[T]` guard that automatically returns the connection on drop.
+    pub fn acquire_guard(self) Option[PooledConn[T]] {
+        match self.acquire() {
+            Some(conn) => Some(PooledConn {
+                conn = conn
+                pool = self
+                returned = atomic_new(0)
+            })
+            None => None
+        }
+    }
+
+    /// Acquires a healthy RAII connection, discarding stale connections failing `is_healthy(conn)`.
+    pub fn acquire_healthy(self, is_healthy fn(T) Bool) Option[PooledConn[T]] {
+        var attempts = 0
+        while attempts < self.max_size {
+            match self.acquire() {
+                Some(conn) => {
+                    if is_healthy(conn) {
+                        return Some(PooledConn {
+                            conn = conn
+                            pool = self
+                            returned = atomic_new(0)
+                        })
+                    }
+                    // Stale connection discarded: decrement active counter without re-enqueuing.
+                    let _ = self.in_use.fetch_sub(1, ORDER_SEQ_CST)
+                }
+                None => {
+                    return None
+                }
+            }
+            attempts += 1
+        }
+        None
     }
 
     pub fn release(self, conn T) {

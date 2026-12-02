@@ -2,6 +2,19 @@
 
 import "std/core/ops.tn"
 import "std/encoding/json.tn"
+import "std/db/pool.tn"
+import "std/db/postgres.tn"
+
+fn borrow_and_auto_return(pool ConnPool[Int]) Int {
+    match pool.acquire_guard() {
+        Some(guard) => {
+            let v = guard.get()
+            assert pool.active_count() == 1
+            v
+        }
+        None => -1
+    }
+}
 
 test fn test_rate_limiter_sql_safety_json_and_workflow() {
     // 1. Formally verified RateLimiter invariants
@@ -42,4 +55,36 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
         Ok(_) => { assert false }
         Err(_) => {}
     }
+
+    // 5. Pure-Tenon `@derive(SqlDdl, Eq, Display)` (SQLite + PostgreSQL DDL & CHECK clauses)
+    let sqlite_ddl = AccountEntity.sql_create_table("sqlite")
+    let pg_ddl = AccountEntity.sql_create_table("postgres")
+    assert sqlite_ddl.contains("service_accounts") && sqlite_ddl.contains("account_email")
+    assert sqlite_ddl.contains("PRIMARY KEY") && sqlite_ddl.contains("CHECK ((")
+    assert pg_ddl.contains("BIGINT") && pg_ddl.contains("CHECK (") && !pg_ddl.contains("IS 1")
+    let a1 = AccountEntity { id = 7, email = "ops@tenon.dev", credit_cents = 500 }
+    let a2 = AccountEntity { id = 7, email = "ops@tenon.dev", credit_cents = 500 }
+    assert a1.eq(a2) && a1.display().contains("ops@tenon.dev")
+
+    // 6. Pure-Tenon comptime OpenAPI 3.1 spec built via generic `fns_with_attr`
+    let spec = service_openapi_31_json()
+    assert spec.contains("3.1.0") && spec.contains("GET /health") && spec.contains("POST /v1/orders")
+
+    // 7. RAII `PooledConn[T]` automatically returns connection on scope exit + health check
+    let pool = conn_pool_new([10, 20])
+    assert borrow_and_auto_return(pool) == 10
+    assert pool.active_count() == 0
+    match pool.acquire_healthy(|c| c >= 20) {
+        Some(g) => {
+            assert g.get() == 20
+            g.release()
+        }
+        None => { assert false }
+    }
+    assert pool.active_count() == 0
+    pool.close()
+
+    // 8. PostgreSQL v3.0 `SSLRequest` wire packet encoding (8 bytes: len=8, magic=80877103)
+    let ssl_pkt = pg_encode_ssl_request()
+    assert bytes_len(ssl_pkt) == 8 && (bytes_get(ssl_pkt, 3) as Int) == 8 && (bytes_get(ssl_pkt, 4) as Int) == 4
 }

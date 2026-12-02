@@ -1076,8 +1076,12 @@ impl SmtQuery {
             all_vars.entry(sv.clone()).or_insert(SmtSort::IntSet);
         }
 
+        let mut emitted_consts: BTreeSet<String> = BTreeSet::new();
         for (name, sort) in &all_vars {
-            out.push_str(&format!("(declare-const {} {})\n", smt_ident(name), sort.as_str()));
+            let sym = smt_ident(name);
+            if emitted_consts.insert(sym.clone()) {
+                out.push_str(&format!("(declare-const {} {})\n", sym, sort.as_str()));
+            }
         }
         for lv in &auto_len_vars {
             out.push_str(&format!("(assert (>= {} 0))\n", smt_ident(lv)));

@@ -12063,8 +12063,16 @@ impl CheckerCtx {
         let val_sym = self.alloc_val_symbol();
         let mut check_env = env.clone();
         check_env.remove_var_and_fields(&val_sym);
-        let abs = env.eval_abs_int(expr, None);
-        check_env.set_int(val_sym.clone(), abs);
+        let call_ret_opt = self
+            .cur_call_ret_syms
+            .get(&(expr.span.start, expr.span.end))
+            .cloned();
+        if let Some(crs) = &call_ret_opt {
+            check_env.rename_symbol(crs, &val_sym);
+        } else {
+            let abs = env.eval_abs_int(expr, None);
+            check_env.set_int(val_sym.clone(), abs);
+        }
         if let ExprKind::Ident(vname) = &expr.kind {
             let extra: Vec<String> = env
                 .proved_calls
@@ -12107,7 +12115,10 @@ impl CheckerCtx {
                 for (p, s) in smt_premises {
                     let _ = q.add_premise_expr(p, s);
                 }
-                if q.add_binding_eq(&val_sym, expr, &BTreeMap::new()).is_err() {
+                if let Some(crs) = &call_ret_opt {
+                    q.declare_int(crs.clone());
+                    q.premises.push(format!("(= {} {})", val_sym, crs));
+                } else if q.add_binding_eq(&val_sym, expr, &BTreeMap::new()).is_err() {
                     self.diagnostics.push(Diagnostic {
                         code: "E0411".into(),
                         message: format!("unproved refinement `{}` for {} (Fail-Closed)", name, context),
@@ -12405,6 +12416,27 @@ impl CheckerCtx {
                                 &BTreeMap::new(),
                             ) {
                                 q.premises.push(format!("(= {} {})", ret_sym, crs));
+                            }
+                            // Also propagate Record field values & field lengths when tail-calling a Record-returning fn!
+                            if let Some(rt) = &f.ret_ty {
+                                if let TypeExpr::Named { name: rname, .. } = self.resolve_base_type(rt) {
+                                    if let Some(rec) = self.records.get(&rname).cloned() {
+                                        for fld in &rec.fields {
+                                            let r_fld = format!("{}__{}", ret_sym, fld.name);
+                                            let c_fld = format!("{}__{}", crs, fld.name);
+                                            if self.is_int_ty(&fld.ty) {
+                                                q.declare_int(r_fld.clone());
+                                                q.declare_int(c_fld.clone());
+                                                q.premises.push(format!("(= {} {})", r_fld, c_fld));
+                                            }
+                                            let r_flk = format!("__len__{}__{}", ret_sym, fld.name);
+                                            let c_flk = format!("__len__{}__{}", crs, fld.name);
+                                            q.declare_int(r_flk.clone());
+                                            q.declare_int(c_flk.clone());
+                                            q.premises.push(format!("(= {} {})", r_flk, c_flk));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -13220,7 +13252,10 @@ impl CheckerCtx {
         // - Binds `"result"` LAST so a callee parameter named `result` can NEVER overwrite it
         // - Rewrites `old(...)` to this call's pre-call SSA snapshots and drops any unresolved `old(...)`
         //   (so caller entry `old__x` is NEVER conflated with callee `old(x)`)!
-        if arity_ok && !fdecl.ensures.is_empty() {
+        let ret_has_refinement = ret_ty.is_some_and(|rt| {
+            matches!(rt, TypeExpr::Named { name, .. } if self.type_aliases.get(name).is_some_and(|a| a.predicate.is_some()))
+        });
+        if arity_ok && (!fdecl.ensures.is_empty() || ret_has_refinement) {
             let call_ret = self.fresh_internal_name("__call_ret");
             if let Some(rt) = ret_ty {
                 self.assume_type_facts(&call_ret, rt, env, smt_int_vars, smt_premises);

@@ -55,4 +55,26 @@ test fn test_game_math_no_heap_alloc_ecs_and_collisions() {
         clear_b = 0.08,
     }
     assert pass.samples == 4 && pass.width == 1920
+
+    // 4. 3D Mat4f / Quatf / Ray3-AABB3 math + compile-time GPU ABI layout proofs (checked at parse time!)
+    let tmat = mat4_translate(10.0, 20.0, 30.0)
+    let smat = mat4_scale(2.0, 2.0, 2.0)
+    let trs = mat4_mul(tmat, smat)
+    let pt = mat4_transform_vec4(trs, Vec4f { x = 1.0 as Float32, y = 2.0 as Float32, z = 3.0 as Float32, w = 1.0 as Float32 })
+    assert abs_float((pt.x as Float) - 12.0) < 0.001 && abs_float((pt.y as Float) - 24.0) < 0.001 && abs_float((pt.z as Float) - 36.0) < 0.001
+
+    let proj = mat4_perspective_focal(1.732, 16.0 / 9.0, 0.1, 1000.0)
+    assert (proj.m23 as Float) < -0.99
+
+    let q1 = quat_normalize(Quatf { x = 0.0 as Float32, y = 1.0 as Float32, z = 0.0 as Float32, w = 1.0 as Float32 })
+    let q2 = quat_mul(q1, q1)
+    assert abs_float((q2.y as Float) - 1.0) < 0.001 && abs_float(q2.w as Float) < 0.001
+
+    // Ray from (0,0,-5) along +Z hits unit box [-1..1]^3; ray along -Z misses!
+    assert ray_aabb3_intersect(0.0, 0.0, -5.0, 1000000.0, 1000000.0, 1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert !ray_aabb3_intersect(0.0, 0.0, -5.0, 1000000.0, 1000000.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+
+    // 5. Compile-time registered `@ecs_system` schedule (zero runtime reflection!)
+    let syss = registered_ecs_systems()
+    assert len(syss) == 2 && syss[0] == "fixed_update:sys_integrate_physics" && syss[1] == "collision:sys_broadphase_aabb"
 }

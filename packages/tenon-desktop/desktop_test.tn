@@ -55,4 +55,15 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
         Ok(r3) => { assert !r3.ok && len(r3.error) > 0 }
         Err(_) => { assert false }
     }
+
+    // 3. Compile-time registered `@ipc_cmd` command inventory (zero runtime reflection!)
+    let cmds = registered_ipc_commands()
+    assert len(cmds) == 4 && cmds[0] == "increment" && cmds[3] == "reset"
+    let req4 = IpcRequest { id = 4, cmd = "reset", payload = "" }
+    let (s4, resp4_json) = dispatch_webview_ipc(s3, json_encode(req4))
+    assert s4.counter == 0 && s4.active_view == "home"
+    match json_decode[IpcResponse](resp4_json) {
+        Ok(r4) => { assert r4.ok && r4.result == "reset" }
+        Err(_) => { assert false }
+    }
 }
