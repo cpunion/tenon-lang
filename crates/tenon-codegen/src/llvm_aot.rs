@@ -7920,6 +7920,102 @@ impl<'a> LlvmFnGen<'a> {
                                     ));
                                 }
                             }
+                        } else {
+                            // Arbitrary-depth nested field assignment (`a.b.c = val`, `a.b.c += val`)
+                            // with full Perceus COW uniqueness cascade down the ownership chain!
+                            let mut rev_steps: Vec<(&Expr, &str)> = vec![(obj, field.as_str())];
+                            let mut cur_e: &Expr = obj;
+                            let root_var: Option<String> = loop {
+                                match &cur_e.kind {
+                                    ExprKind::Ident(vn) => break Some(vn.clone()),
+                                    ExprKind::Field { target: parent, field: pf } => {
+                                        rev_steps.push((parent, pf.as_str()));
+                                        cur_e = parent;
+                                    }
+                                    _ => break None,
+                                }
+                            };
+                            let Some(vname) = root_var else {
+                                return Err("unsupported nested field assignment target in LLVM codegen".into());
+                            };
+                            rev_steps.reverse();
+                            let mut resolved = Vec::with_capacity(rev_steps.len());
+                            for (step_obj, step_field) in rev_steps {
+                                resolved.push(self.resolve_field_layout(step_obj, step_field)?);
+                            }
+                            let (leaf_fidx, leaf_fl) = resolved.pop().unwrap();
+                            let leaf_is_rc = leaf_fl.as_ref().is_some_and(|f| f.is_rc);
+                            let leaf_ty = leaf_fl.as_ref().map(|f| f.ty.clone());
+                            let rhs = if leaf_is_rc && *op == AssignOp::Set {
+                                self.lower_expr_owned(value, leaf_ty.as_ref())?
+                            } else {
+                                let mut temps = Vec::new();
+                                let v = self.lower_expr_borrowed(value, &mut temps)?;
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
+                                v
+                            };
+                            if self.terminated {
+                                break;
+                            }
+                            // Ensure unique root owner and update root slot
+                            let cur_root = self.load_ident_val(&vname)?;
+                            let mut cur_h = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n",
+                                cur_h, cur_root
+                            ));
+                            let rslot = self.var_ptrs[&vname].clone();
+                            if self.inout_vars.contains(&vname) {
+                                let ai = self.fresh_tmp();
+                                let ap = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = load i64, ptr {}\n  {} = inttoptr i64 {} to ptr\n  store i64 {}, ptr {}\n",
+                                    ai, rslot, ap, ai, cur_h, ap
+                                ));
+                            } else {
+                                self.code
+                                    .push_str(&format!("  store i64 {}, ptr {}\n", cur_h, rslot));
+                            }
+                            // Cascade COW uniqueness through each intermediate record field
+                            for (mid_fidx, _) in resolved {
+                                let child = self.fresh_tmp();
+                                let uniq_child = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n  {} = call i64 @__tn_rc_ensure_unique(i64 {})\n  call void @__tn_slot_set_prim(i64 {}, i64 {}, i64 {})\n",
+                                    child, cur_h, mid_fidx,
+                                    uniq_child, child,
+                                    cur_h, mid_fidx, uniq_child
+                                ));
+                                cur_h = uniq_child;
+                            }
+                            let sk = leaf_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                            let is_flt = leaf_ty
+                                .as_ref()
+                                .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
+                                || self.is_float_expr(value);
+                            let new_fv = if *op == AssignOp::Set {
+                                rhs
+                            } else {
+                                let cf = self.fresh_tmp();
+                                self.code.push_str(&format!(
+                                    "  {} = call i64 @__tn_slot_get(i64 {}, i64 {})\n",
+                                    cf, cur_h, leaf_fidx
+                                ));
+                                self.emit_compound_op(&cf, &rhs, *op, is_flt, sk)
+                            };
+                            let setter = if *op != AssignOp::Set {
+                                "@__tn_slot_set_prim"
+                            } else if leaf_is_rc {
+                                "@__tn_slot_set_rc"
+                            } else {
+                                "@__tn_slot_set_prim"
+                            };
+                            self.code.push_str(&format!(
+                                "  call void {}(i64 {}, i64 {}, i64 {})\n",
+                                setter, cur_h, leaf_fidx, new_fv
+                            ));
                         }
                     }
                     ExprKind::Index {

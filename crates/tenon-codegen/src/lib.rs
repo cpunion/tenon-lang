@@ -4473,6 +4473,93 @@ impl<'a, 'b> FnLower<'a, 'b> {
                                     );
                                 }
                             }
+                        } else {
+                            // Arbitrary-depth nested field assignment (`a.b.c = val`, `a.b.c += val`)
+                            let mut rev_steps: Vec<(&Expr, &str)> = vec![(obj, field.as_str())];
+                            let mut cur_e: &Expr = obj;
+                            let root_var: Option<String> = loop {
+                                match &cur_e.kind {
+                                    ExprKind::Ident(vn) => break Some(vn.clone()),
+                                    ExprKind::Field { target: parent, field: pf } => {
+                                        rev_steps.push((parent, pf.as_str()));
+                                        cur_e = parent;
+                                    }
+                                    _ => break None,
+                                }
+                            };
+                            let Some(vname) = root_var else {
+                                return Err("unsupported nested field assignment target in codegen".into());
+                            };
+                            rev_steps.reverse();
+                            let mut resolved: Vec<(usize, Option<FieldLayout>)> =
+                                Vec::with_capacity(rev_steps.len());
+                            for (step_obj, step_field) in rev_steps {
+                                resolved.push(self.resolve_field_layout(step_obj, step_field)?);
+                            }
+                            let (leaf_fidx, leaf_fl) = resolved.pop().unwrap();
+                            let leaf_is_rc = leaf_fl.as_ref().is_some_and(|f| f.is_rc);
+                            let leaf_ty = leaf_fl.as_ref().map(|f| f.ty.clone());
+                            let rhs = if leaf_is_rc && *op == AssignOp::Set {
+                                self.lower_expr_owned(value, leaf_ty.as_ref())?
+                            } else {
+                                let mut temps = Vec::new();
+                                let v = self.lower_expr_borrowed(value, &mut temps)?;
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
+                                v
+                            };
+                            if self.terminated {
+                                break;
+                            }
+                            let cur_root = self.load_ident_val(&vname)?;
+                            let mut cur_h = self.call_rt_1(self.rt.rc_ensure_unique, cur_root);
+                            let rvar = self.vars[&vname];
+                            if self.inout_vars.contains(&vname) {
+                                let slot_ptr = self.builder.use_var(rvar);
+                                self.builder.ins().store(MemFlags::new(), cur_h, slot_ptr, 0);
+                            } else {
+                                self.builder.def_var(rvar, cur_h);
+                            }
+                            for (mid_fidx, _) in resolved {
+                                let idx_v = self.builder.ins().iconst(types::I64, mid_fidx as i64);
+                                let child = self.call_rt_2_vals(self.rt.rc_get_field, cur_h, idx_v);
+                                let uniq_child = self.call_rt_1(self.rt.rc_ensure_unique, child);
+                                self.call_rt_3_void(
+                                    self.rt.rc_set_field_raw,
+                                    cur_h,
+                                    mid_fidx as i64,
+                                    uniq_child,
+                                );
+                                cur_h = uniq_child;
+                            }
+                            let sk = leaf_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                            let is_flt = leaf_ty
+                                .as_ref()
+                                .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
+                                || self.is_float_expr(value);
+                            let new_fv = if *op == AssignOp::Set {
+                                rhs
+                            } else {
+                                let idx_v = self.builder.ins().iconst(types::I64, leaf_fidx as i64);
+                                let cur_f = self.call_rt_2_vals(self.rt.rc_get_field, cur_h, idx_v);
+                                self.emit_compound_op(cur_f, rhs, *op, is_flt, sk)
+                            };
+                            if *op != AssignOp::Set || !leaf_is_rc {
+                                self.call_rt_3_void(
+                                    self.rt.rc_set_field_raw,
+                                    cur_h,
+                                    leaf_fidx as i64,
+                                    new_fv,
+                                );
+                            } else {
+                                self.call_rt_3_void(
+                                    self.rt.rc_set_field,
+                                    cur_h,
+                                    leaf_fidx as i64,
+                                    new_fv,
+                                );
+                            }
                         }
                     }
                     ExprKind::Index {
@@ -7745,6 +7832,66 @@ pub fn main() Int {
         assert!(
             output.status.success(),
             "LLVM AOT dyn interface inout executable failed: {:?}",
+            output
+        );
+    }
+
+    #[test]
+    fn nested_field_assign_cow_cascade_zero_leaks() {
+        let src = r#"
+pub record Leaf {
+    mode Int
+    tag  Text
+}
+pub record Mid {
+    leaf Leaf
+}
+pub record Top {
+    mid Mid
+}
+
+pub fn set_through_inout(inout t Top, m Int, s Text) {
+    t.mid.leaf.mode = m
+    t.mid.leaf.tag = s
+}
+
+pub fn main() Int {
+    var a = Top { mid = Mid { leaf = Leaf { mode = 0, tag = "init" } } }
+    let snap = a
+    a.mid.leaf.mode = 2
+    a.mid.leaf.mode += 5
+    a.mid.leaf.tag = "updated"
+    assert snap.mid.leaf.mode == 0
+    assert snap.mid.leaf.tag == "init"
+    assert a.mid.leaf.mode == 7
+    assert a.mid.leaf.tag == "updated"
+
+    set_through_inout(a, 42, "inout_ok")
+    assert a.mid.leaf.mode == 42
+    assert a.mid.leaf.tag == "inout_ok"
+    assert snap.mid.leaf.mode == 0
+    0
+}
+"#;
+        let _perceus_guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        perceus::reset_stats();
+        let prog = parse(src).unwrap();
+        let jit = JitProgram::compile(&prog).unwrap();
+        assert_eq!(jit.call_0("main").unwrap(), 0);
+        let st = perceus::snapshot_stats();
+        assert_eq!(
+            st.live_objects, 0,
+            "nested field assignment + COW cascade must leave 0 leaks, got {:?}",
+            st
+        );
+
+        let tmp = std::env::temp_dir().join("tenon_nested_field_assign_aot");
+        let opts = crate::llvm_aot::BuildOptions::default();
+        let (_, output) = crate::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "LLVM AOT nested field assign failed: {:?}",
             output
         );
     }
