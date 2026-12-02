@@ -171,4 +171,46 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     // Byte tokenizer
     let toks = byte_tokenize("Hi", true, true)
     assert len(toks) == 4 && toks[0] == TOK_BOS && toks[1] == 72 && toks[2] == 105 && toks[3] == TOK_EOS
+
+    // 12. Seamless DeviceTensor <-> tg_matmul dispatch
+    let dta = device_tensor_from(2, 3, Metal, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let dtb = device_tensor_from(3, 2, Metal, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
+    let dtc = device_tensor_matmul(dta, dtb)
+    assert dtc.rows == 2 && dtc.cols == 2 && backend_name(dtc.backend) == "metal"
+    assert abs_float(dtc.data[0] - 58.0) < 0.001 && abs_float(dtc.data[3] - 154.0) < 0.001
+
+    // 13. Hardware-budget verified Kernel Auto-Tuner (CUDA/Metal/WebGPU)
+    let cuda_tile = autotune_gemm_tile(512, 512, 512, Cuda)
+    let webgpu_tile = autotune_gemm_tile(512, 512, 512, WebGpu)
+    let tiny_tile = autotune_gemm_tile(8, 8, 8, Metal)
+    assert cuda_tile.shared_bytes <= SMEM_BUDGET_CUDA
+    assert webgpu_tile.shared_bytes <= 16384
+    assert cuda_tile.tile_m >= webgpu_tile.tile_m
+    assert tiny_tile.tile_m == 8 && tile_arith_intensity(cuda_tile) > 10.0
+
+    // 14. Distributed Ring-AllReduce (Sum/Mean), Broadcast, AllGather & 2-Rank Data-Parallel Training!
+    let rank_grads = [1.0, 2.0, 3.0, 5.0, 6.0, 7.0]
+    let sum_g = ring_allreduce_sum_flat(rank_grads, 2, 3)
+    assert abs_float(sum_g[0] - 6.0) < 0.0001 && abs_float(sum_g[3] - 6.0) < 0.0001
+    let mean_g = ring_allreduce_mean_flat(rank_grads, 2, 3)
+    assert abs_float(mean_g[0] - 3.0) < 0.0001 && abs_float(mean_g[5] - 5.0) < 0.0001
+    let bcast = ring_broadcast_flat([9.0, 8.0, 0.0, 0.0], 2, 2, 0)
+    assert abs_float(bcast[2] - 9.0) < 0.0001 && abs_float(bcast[3] - 8.0) < 0.0001
+    let gathered = ring_allgather_slice([1.0, 2.0, 3.0, 4.0], 2, 2)
+    assert len(gathered) == 4 && abs_float(gathered[3] - 4.0) < 0.0001
+
+    let dp_w0 = AdamWState { param = [0.1, -0.1, 0.2, -0.2], m = [0.0, 0.0, 0.0, 0.0], v = [0.0, 0.0, 0.0, 0.0], step = 1 }
+    let dp_b0 = AdamWState { param = [0.0, 0.0], m = [0.0, 0.0], v = [0.0, 0.0], step = 1 }
+    let dp_xs = [1.0, -1.0, 0.8, -1.2]
+    let dp_ts List[NonNegative] = [1, 1]
+    let dp0 = dp_allreduce_train_step(dp_w0, dp_b0, 2, 2, dp_xs, dp_ts, 2, 0.2)
+    assert dp0.max_skew < 0.000001
+    let dpw1 = dp0.w_state
+    let dpb1 = dp0.b_state
+    if len(dpw1.param) == 4 && len(dpw1.m) == 4 && len(dpw1.v) == 4 && len(dpb1.param) == 2 && len(dpb1.m) == 2 && len(dpb1.v) == 2 {
+        let dp1 = dp_allreduce_train_step(dpw1, dpb1, 2, 2, dp_xs, dp_ts, 2, 0.2)
+        assert dp1.max_skew < 0.000001 && dp1.mean_loss < dp0.mean_loss
+    } else {
+        assert false
+    }
 }

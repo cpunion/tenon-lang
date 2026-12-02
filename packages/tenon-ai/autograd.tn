@@ -5,6 +5,7 @@
 
 import "std/core/types.tn"
 import "std/math/math.tn"
+import "std/gpu/tensor.tn"
 
 pub enum DeviceBackend {
     Cpu
@@ -59,6 +60,49 @@ pub pure fn device_tensor_to_backend(t DeviceTensor, dst DeviceBackend) DeviceTe
     ensures result.rows == t.rows && result.cols == t.cols && len(result.data) == t.rows * t.cols
 {
     DeviceTensor { rows = t.rows, cols = t.cols, backend = dst, data = t.data }
+}
+
+/// Live `DeviceTensor` matrix multiplication bridged seamlessly to `std/gpu/tensor.tn` `tg_matmul`
+/// (executes via Metal/CUDA/Vulkan/ROCm shader graph when dispatched on GPU or exact Float32 host ref on CPU).
+pub pure fn device_tensor_matmul(a DeviceTensor, b DeviceTensor) DeviceTensor
+    requires a.cols == b.rows &&
+        a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096 &&
+        len(a.data) == a.rows * a.cols &&
+        len(b.data) == b.rows * b.cols
+    ensures result.rows == a.rows && result.cols == b.cols && len(result.data) == a.rows * b.cols
+{
+    let a_len = a.rows * a.cols
+    var af = list_filled(a_len, 0.0 as Float32)
+    var i = 0
+    while i < a_len invariant len(af) == a_len {
+        af[i] = a.data[i] as Float32
+        i += 1
+    }
+    let b_len = b.rows * b.cols
+    var bf = list_filled(b_len, 0.0 as Float32)
+    var j = 0
+    while j < b_len invariant len(bf) == b_len {
+        bf[j] = b.data[j] as Float32
+        j += 1
+    }
+    let ta = tensor2d_from_data(a.rows, a.cols, af)
+    let tb = tensor2d_from_data(b.rows, b.cols, bf)
+    let tc = tg_matmul(ta, tb)
+    let out_len = a.rows * b.cols
+    var out = list_filled(out_len, 0.0)
+    var k = 0
+    while k < out_len invariant len(out) == out_len {
+        if k < len(tc.data) {
+            out[k] = tc.data[k] as Float
+        }
+        k += 1
+    }
+    DeviceTensor {
+        rows = a.rows,
+        cols = b.cols,
+        backend = a.backend,
+        data = out,
+    }
 }
 
 /// Verified Linear forward: `Y = X @ W + b` (`X: [M, K]`, `W: [K, N]`, `b: [N]` -> `[M, N]`).
