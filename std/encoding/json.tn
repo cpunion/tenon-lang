@@ -807,3 +807,423 @@ pub pure fn json_parse(src Text) Result[JsonValue, JsonError] {
     }
     Ok(val)
 }
+
+// =========================================================================
+// 7. Pure-Tenon Compile-Time `@derive_impl(ToJson, FromJson, JsonSchema)`
+// Replaces 1,600+ lines of compiler-hardcoded JSON AST builders (`derive.rs`)
+// using generic `TypeInfo` / `type_alias_info` / `type_generic_parts` reflection.
+// =========================================================================
+
+comptime fn _json_is_int_ty(name Text) Bool {
+    name == "Int" || name == "Int8" || name == "Int16" || name == "Int32" || name == "Int64" ||
+        name == "UInt8" || name == "UInt16" || name == "UInt32" || name == "UInt64" ||
+        name == "ISize" || name == "USize" || name == "Byte"
+}
+
+comptime fn _json_is_float_ty(name Text) Bool {
+    name == "Float" || name == "Float32" || name == "Float64"
+}
+
+comptime fn _json_quote_str(s Text) Text {
+    let e1 = replace(s, "\\", "\\\\")
+    let e2 = replace(e1, "\"", "\\\"")
+    "\"" ++ e2 ++ "\""
+}
+
+comptime fn _json_err_expr(msg Text) Text {
+    "Err(JsonError { pos = 0, message = " ++ _json_quote_str(msg) ++ " })"
+}
+
+comptime fn _json_resolve_base(ty Text) Text {
+    let al = type_alias_info(ty)
+    if al.exists { al.base_ty } else { ty }
+}
+
+comptime fn _json_encode_expr(val_src Text, ty Text, depth Int) Text {
+    let base = _json_resolve_base(ty)
+    let parts = type_generic_parts(base)
+    let head = parts.head
+    if _json_is_int_ty(head) {
+        return "JInt(" ++ val_src ++ ")"
+    }
+    if _json_is_float_ty(head) {
+        return "JFloat(" ++ val_src ++ ")"
+    }
+    if head == "Bool" {
+        return "JBool(" ++ val_src ++ ")"
+    }
+    if head == "Text" {
+        return "JStr(" ++ val_src ++ ")"
+    }
+    if head == "JsonValue" {
+        return val_src
+    }
+    if head == "Option" && len(parts.args) == 1 {
+        let bind = "__opt_" ++ int_to_text(depth)
+        let inner = _json_encode_expr(bind, parts.args[0], depth + 1)
+        return "match " ++ val_src ++ " { Some(" ++ bind ++ ") => " ++ inner ++ " None => JNull }"
+    }
+    if head == "List" && len(parts.args) == 1 {
+        let arr_v = "__arr_" ++ int_to_text(depth)
+        let src_v = "__src_" ++ int_to_text(depth)
+        let idx_v = "__i_" ++ int_to_text(depth)
+        let enc_elem = _json_encode_expr(src_v ++ "[" ++ idx_v ++ "]", parts.args[0], depth + 1)
+        return "{\n" ++
+            "    let " ++ src_v ++ " " ++ ty ++ " = " ++ val_src ++ "\n" ++
+            "    var " ++ arr_v ++ " = json_arr_new()\n" ++
+            "    var " ++ idx_v ++ " = 0\n" ++
+            "    while " ++ idx_v ++ " < len(" ++ src_v ++ ") {\n" ++
+            "        " ++ arr_v ++ " = json_arr_push(" ++ arr_v ++ ", " ++ enc_elem ++ ")\n" ++
+            "        " ++ idx_v ++ " += 1\n" ++
+            "    }\n" ++
+            "    " ++ arr_v ++ "\n" ++
+            "}"
+    }
+    val_src ++ ".to_json()"
+}
+
+comptime fn _json_decode_expr(jval_src Text, ty Text, label Text, depth Int) Text {
+    let base = _json_resolve_base(ty)
+    let parts = type_generic_parts(base)
+    let head = parts.head
+    let ds = int_to_text(depth)
+    if _json_is_int_ty(head) {
+        return "match json_as_int(" ++ jval_src ++ ") { Some(__n_" ++ ds ++ ") => __n_" ++ ds ++
+            " None => { return " ++ _json_err_expr("expected integer for `" ++ label ++ "`") ++ " } }"
+    }
+    if _json_is_float_ty(head) {
+        return "match json_as_float(" ++ jval_src ++ ") { Some(__f_" ++ ds ++ ") => __f_" ++ ds ++
+            " None => { return " ++ _json_err_expr("expected number for `" ++ label ++ "`") ++ " } }"
+    }
+    if head == "Bool" {
+        return "match json_as_bool(" ++ jval_src ++ ") { Some(__b_" ++ ds ++ ") => __b_" ++ ds ++
+            " None => { return " ++ _json_err_expr("expected boolean for `" ++ label ++ "`") ++ " } }"
+    }
+    if head == "Text" {
+        return "match json_as_str(" ++ jval_src ++ ") { Some(__s_" ++ ds ++ ") => __s_" ++ ds ++
+            " None => { return " ++ _json_err_expr("expected string for `" ++ label ++ "`") ++ " } }"
+    }
+    if head == "JsonValue" {
+        return jval_src
+    }
+    if head == "List" && len(parts.args) == 1 {
+        let items_v = "__jitems_" ++ ds
+        let out_v = "__lout_" ++ ds
+        let idx_v = "__li_" ++ ds
+        let dec_elem = _json_decode_expr(items_v ++ "[" ++ idx_v ++ "]", parts.args[0], label, depth + 1)
+        return "match " ++ jval_src ++ " {\n" ++
+            "    JArr(" ++ items_v ++ ") => {\n" ++
+            "        var " ++ out_v ++ " " ++ ty ++ " = []\n" ++
+            "        var " ++ idx_v ++ " = 0\n" ++
+            "        while " ++ idx_v ++ " < len(" ++ items_v ++ ") {\n" ++
+            "            " ++ out_v ++ " = push(" ++ out_v ++ ", " ++ dec_elem ++ ")\n" ++
+            "            " ++ idx_v ++ " += 1\n" ++
+            "        }\n" ++
+            "        " ++ out_v ++ "\n" ++
+            "    }\n" ++
+            "    _ => { return " ++ _json_err_expr("expected array for `" ++ label ++ "`") ++ " }\n" ++
+            "}"
+    }
+    "match " ++ head ++ ".from_json(" ++ jval_src ++ ") { Ok(__sub_" ++ ds ++ ") => __sub_" ++ ds ++
+        " Err(__sub_e_" ++ ds ++ ") => { return Err(__sub_e_" ++ ds ++ ") } }"
+}
+
+comptime fn _json_schema_expr(ty Text, doc Text, field_pred Text, depth Int) Text {
+    let base = _json_resolve_base(ty)
+    let parts = type_generic_parts(base)
+    let head = parts.head
+    if head == "Option" && len(parts.args) == 1 {
+        return _json_schema_expr(parts.args[0], doc, field_pred, depth)
+    }
+    let v = "__sch_" ++ int_to_text(depth)
+    var body = ""
+    if _json_is_int_ty(head) {
+        body = "var " ++ v ++ " = json_obj_new()\n" ++
+            v ++ " = json_obj_set(" ++ v ++ ", \"type\", JStr(\"integer\"))\n"
+        let al = type_alias_info(ty)
+        var has_min = al.has_min
+        var min_val = al.min_val
+        var has_max = al.has_max
+        var max_val = al.max_val
+        if len(field_pred) > 0 {
+            let fb = extract_const_bounds(field_pred)
+            if fb.has_min {
+                has_min = true
+                min_val = fb.min_val
+            }
+            if fb.has_max {
+                has_max = true
+                max_val = fb.max_val
+            }
+        }
+        if has_min {
+            body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"minimum\", JInt(" ++ int_to_text(min_val) ++ "))\n"
+        }
+        if has_max {
+            body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"maximum\", JInt(" ++ int_to_text(max_val) ++ "))\n"
+        }
+    } else if _json_is_float_ty(head) {
+        body = "var " ++ v ++ " = json_obj_new()\n" ++
+            v ++ " = json_obj_set(" ++ v ++ ", \"type\", JStr(\"number\"))\n"
+    } else if head == "Bool" {
+        body = "var " ++ v ++ " = json_obj_new()\n" ++
+            v ++ " = json_obj_set(" ++ v ++ ", \"type\", JStr(\"boolean\"))\n"
+    } else if head == "Text" {
+        body = "var " ++ v ++ " = json_obj_new()\n" ++
+            v ++ " = json_obj_set(" ++ v ++ ", \"type\", JStr(\"string\"))\n"
+    } else if head == "List" && len(parts.args) == 1 {
+        let item_sch = _json_schema_expr(parts.args[0], "", "", depth + 1)
+        body = "var " ++ v ++ " = json_obj_new()\n" ++
+            v ++ " = json_obj_set(" ++ v ++ ", \"type\", JStr(\"array\"))\n" ++
+            v ++ " = json_obj_set(" ++ v ++ ", \"items\", " ++ item_sch ++ ")\n"
+    } else if head == "JsonValue" {
+        body = "var " ++ v ++ " = json_obj_new()\n"
+    } else {
+        body = "var " ++ v ++ " = " ++ head ++ ".json_schema()\n"
+    }
+    if len(doc) > 0 {
+        body = body ++ v ++ " = json_obj_set(" ++ v ++ ", \"description\", JStr(" ++ _json_quote_str(doc) ++ "))\n"
+    }
+    "{\n" ++ body ++ v ++ "\n}"
+}
+
+@derive_impl(ToJson, Serialize)
+pub comptime fn derive_to_json_impl(info TypeInfo) Text {
+    if len(info.type_params) > 0 {
+        return ""
+    }
+    if info.kind == "Record" {
+        var stmts = "        var __obj = json_obj_new()\n"
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            if !has_attr(f, "skip") {
+                let ren = attr_arg(f, "rename")
+                let key = if len(ren) > 0 { ren } else { f.name }
+                let parts = type_generic_parts(_json_resolve_base(f.ty))
+                if has_attr(f, "skip_if_none") && parts.head == "Option" && len(parts.args) == 1 {
+                    let bind = "__v_" ++ int_to_text(i)
+                    let enc = _json_encode_expr(bind, parts.args[0], i + 1)
+                    stmts = stmts ++ "        match self." ++ f.name ++ " {\n" ++
+                        "            Some(" ++ bind ++ ") => { __obj = json_obj_set(__obj, " ++
+                        _json_quote_str(key) ++ ", " ++ enc ++ ") }\n" ++
+                        "            None => {}\n" ++
+                        "        }\n"
+                } else {
+                    let enc = _json_encode_expr("self." ++ f.name, f.ty, i + 1)
+                    stmts = stmts ++ "        __obj = json_obj_set(__obj, " ++
+                        _json_quote_str(key) ++ ", " ++ enc ++ ")\n"
+                }
+            }
+            i += 1
+        }
+        return "impl ToJson for " ++ info.name ++ " {\n" ++
+            "    pub pure fn to_json(self) JsonValue {\n" ++
+            stmts ++
+            "        __obj\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    if info.kind == "Enum" {
+        let tag_arg = attr_arg(info, "tag")
+        let tag_key = if len(tag_arg) > 0 { tag_arg } else { "type" }
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => {\n" ++
+                    "                var __o = json_obj_new()\n" ++
+                    "                __o = json_obj_set(__o, " ++ _json_quote_str(tag_key) ++
+                    ", JStr(" ++ _json_quote_str(v.name) ++ "))\n" ++
+                    "                __o\n" ++
+                    "            }\n"
+            } else {
+                let bind = "__p_" ++ int_to_text(vi)
+                let enc = _json_encode_expr(bind, v.payload_types[0], vi + 1)
+                arms = arms ++ "            " ++ v.name ++ "(" ++ bind ++ ") => {\n" ++
+                    "                var __o = json_obj_new()\n" ++
+                    "                __o = json_obj_set(__o, " ++ _json_quote_str(tag_key) ++
+                    ", JStr(" ++ _json_quote_str(v.name) ++ "))\n" ++
+                    "                __o = json_obj_set(__o, \"value\", " ++ enc ++ ")\n" ++
+                    "                __o\n" ++
+                    "            }\n"
+            }
+            vi += 1
+        }
+        return "impl ToJson for " ++ info.name ++ " {\n" ++
+            "    pub pure fn to_json(self) JsonValue {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
+}
+
+@derive_impl(FromJson, Deserialize)
+pub comptime fn derive_from_json_impl(info TypeInfo) Text {
+    if len(info.type_params) > 0 {
+        return ""
+    }
+    if info.kind == "Record" {
+        var stmts = "        match v {\n" ++
+            "            JObj(_) => {}\n" ++
+            "            _ => { return " ++ _json_err_expr("expected JSON object for `" ++ info.name ++ "`") ++ " }\n" ++
+            "        }\n"
+        var froms List[Text] = []
+        var tos List[Text] = []
+        var k = 0
+        while k < len(info.fields) {
+            let fk = info.fields[k]
+            froms = push(froms, fk.name)
+            tos = push(tos, "__f_" ++ fk.name)
+            k += 1
+        }
+        var lit_fields = ""
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            let local_name = "__f_" ++ f.name
+            let ren = attr_arg(f, "rename")
+            let key = if len(ren) > 0 { ren } else { f.name }
+            let label = info.name ++ "." ++ key
+            let base = _json_resolve_base(f.ty)
+            let parts = type_generic_parts(base)
+            let jv_bind = "__jf_" ++ int_to_text(i)
+            let lookup = "json_get(v, " ++ _json_quote_str(key) ++ ")"
+            if parts.head == "Option" && len(parts.args) == 1 {
+                let inner_dec = _json_decode_expr(jv_bind, parts.args[0], label, i * 10 + 1)
+                stmts = stmts ++ "        let " ++ local_name ++ " = match " ++ lookup ++ " {\n" ++
+                    "            None => None\n" ++
+                    "            Some(" ++ jv_bind ++ ") => match " ++ jv_bind ++ " {\n" ++
+                    "                JNull => None\n" ++
+                    "                _ => Some(" ++ inner_dec ++ ")\n" ++
+                    "            }\n" ++
+                    "        }\n"
+            } else {
+                let inner_dec = _json_decode_expr(jv_bind, f.ty, label, i * 10 + 1)
+                let none_arm = if f.has_default {
+                    f.default_src
+                } else {
+                    "{ return " ++ _json_err_expr("missing required field `" ++ key ++ "` in `" ++ info.name ++ "`") ++ " }"
+                }
+                stmts = stmts ++ "        let " ++ local_name ++ " = match " ++ lookup ++ " {\n" ++
+                    "            Some(" ++ jv_bind ++ ") => " ++ inner_dec ++ "\n" ++
+                    "            None => " ++ none_arm ++ "\n" ++
+                    "        }\n"
+            }
+            if len(f.alias_refinement) > 0 {
+                let pred = subst_ident_src(f.alias_refinement, "self", local_name)
+                stmts = stmts ++ "        if !(" ++ pred ++ ") {\n" ++
+                    "            return " ++ _json_err_expr("field `" ++ key ++ "` violates refinement `" ++ f.ty ++ "`") ++ "\n" ++
+                    "        }\n"
+            }
+            if len(f.field_refinement) > 0 {
+                let f1 = push(froms, "self")
+                let t1 = push(tos, local_name)
+                let pred = subst_ident_map_src(f.field_refinement, f1, t1)
+                stmts = stmts ++ "        if !(" ++ pred ++ ") {\n" ++
+                    "            return " ++ _json_err_expr("field `" ++ key ++ "` violates invariant on `" ++ info.name ++ "`") ++ "\n" ++
+                    "        }\n"
+            }
+            if i > 0 {
+                lit_fields = lit_fields ++ ", "
+            }
+            lit_fields = lit_fields ++ f.name ++ " = " ++ local_name
+            i += 1
+        }
+        var wi = 0
+        while wi < len(info.where_clauses) {
+            let wc = info.where_clauses[wi]
+            let f2 = push(froms, "self")
+            let t2 = push(tos, "__self")
+            let pred = subst_ident_map_src(wc, f2, t2)
+            stmts = stmts ++ "        if !(" ++ pred ++ ") {\n" ++
+                "            return " ++ _json_err_expr("record invariant violated for `" ++ info.name ++ "`") ++ "\n" ++
+                "        }\n"
+            wi += 1
+        }
+        return "impl FromJson for " ++ info.name ++ " {\n" ++
+            "    pub pure fn from_json(v JsonValue) Result[" ++ info.name ++ ", JsonError] {\n" ++
+            stmts ++
+            "        Ok(" ++ info.name ++ " { " ++ lit_fields ++ " })\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    if info.kind == "Enum" {
+        let tag_arg = attr_arg(info, "tag")
+        let tag_key = if len(tag_arg) > 0 { tag_arg } else { "type" }
+        var stmts = "        let __tag = match json_get_str(v, " ++ _json_quote_str(tag_key) ++ ") {\n" ++
+            "            Some(__t) => __t\n" ++
+            "            None => { return " ++ _json_err_expr("missing tag field `" ++ tag_key ++ "` for enum `" ++ info.name ++ "`") ++ " }\n" ++
+            "        }\n"
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                stmts = stmts ++ "        if __tag == " ++ _json_quote_str(v.name) ++ " {\n" ++
+                    "            return Ok(" ++ v.name ++ ")\n" ++
+                    "        }\n"
+            } else {
+                let jv = "__ev_" ++ int_to_text(vi)
+                let pv = "__pv_" ++ int_to_text(vi)
+                let dec = _json_decode_expr(jv, v.payload_types[0], info.name ++ "." ++ v.name, vi + 1)
+                stmts = stmts ++ "        if __tag == " ++ _json_quote_str(v.name) ++ " {\n" ++
+                    "            let " ++ pv ++ " = match json_get(v, \"value\") {\n" ++
+                    "                Some(" ++ jv ++ ") => " ++ dec ++ "\n" ++
+                    "                None => { return " ++ _json_err_expr("missing `value` for variant `" ++ info.name ++ "." ++ v.name ++ "`") ++ " }\n" ++
+                    "            }\n" ++
+                    "            return Ok(" ++ v.name ++ "(" ++ pv ++ "))\n" ++
+                    "        }\n"
+            }
+            vi += 1
+        }
+        return "impl FromJson for " ++ info.name ++ " {\n" ++
+            "    pub pure fn from_json(v JsonValue) Result[" ++ info.name ++ ", JsonError] {\n" ++
+            stmts ++
+            "        " ++ _json_err_expr("unknown enum tag for `" ++ info.name ++ "`") ++ "\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
+}
+
+@derive_impl(JsonSchema)
+pub comptime fn derive_json_schema_impl(info TypeInfo) Text {
+    if info.kind != "Record" || len(info.type_params) > 0 {
+        return ""
+    }
+    var stmts = "        var __props = json_obj_new()\n" ++
+        "        var __req = json_arr_new()\n"
+    var i = 0
+    while i < len(info.fields) {
+        let f = info.fields[i]
+        if !has_attr(f, "skip") {
+            let ren = attr_arg(f, "rename")
+            let key = if len(ren) > 0 { ren } else { f.name }
+            let doc = attr_arg(f, "doc")
+            let fsch = _json_schema_expr(f.ty, doc, f.field_refinement, i + 1)
+            stmts = stmts ++ "        __props = json_obj_set(__props, " ++
+                _json_quote_str(key) ++ ", " ++ fsch ++ ")\n"
+            let parts = type_generic_parts(_json_resolve_base(f.ty))
+            let is_opt = parts.head == "Option" && len(parts.args) == 1
+            if !is_opt && !f.has_default {
+                stmts = stmts ++ "        __req = json_arr_push(__req, JStr(" ++
+                    _json_quote_str(key) ++ "))\n"
+            }
+        }
+        i += 1
+    }
+    "impl JsonSchema for " ++ info.name ++ " {\n" ++
+        "    pub pure fn json_schema() JsonValue {\n" ++
+        stmts ++
+        "        var __out = json_obj_new()\n" ++
+        "        __out = json_obj_set(__out, \"type\", JStr(\"object\"))\n" ++
+        "        __out = json_obj_set(__out, \"properties\", __props)\n" ++
+        "        __out = json_obj_set(__out, \"required\", __req)\n" ++
+        "        __out\n" ++
+        "    }\n" ++
+        "}\n"
+}

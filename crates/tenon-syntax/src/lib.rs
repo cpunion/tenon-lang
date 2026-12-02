@@ -635,4 +635,118 @@ comptime {
         assert!(unpack_package_json(bundle_json.as_bytes(), &dst_dir, Some("0000000000000000")).is_err());
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn structured_quote_splicing_and_pure_tenon_generic_enum_and_json_derives() {
+        // 1. Structured `quote expr` & `quote items` with `unquote`, `unquote_ident`,
+        //    `unquote_field`, `type_of`, `comptime for`, and `++` item concatenation!
+        let quote_src = r#"
+pub record Point {
+    x Int
+    y Int
+}
+
+comptime fn gen_accessor(info TypeInfo) QuoteItems {
+    let T = type_of(info.name)
+    let f0 = info.fields[0].name
+    let f1 = info.fields[1].name
+    let sum_e = quote expr { unquote_field(p, f0) + unquote_field(p, f1) }
+    let items_a = quote items {
+        pub pure fn point_sum(p T) Int {
+            unquote(sum_e)
+        }
+    }
+    let items_b = quote items {
+        pub pure fn point_field_count() Int {
+            var n = 0
+            comptime for f in info.fields {
+                n = n + 1
+            }
+            n
+        }
+    }
+    items_a ++ items_b
+}
+
+comptime {
+    gen_accessor(type_info[Point]())
+}
+"#;
+        let qprog = parse(quote_src).expect("structured quote splicing must parse & expand");
+        let fn_names: Vec<_> = qprog
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Fn(f) => Some(f.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(fn_names.contains(&"point_sum"), "expected point_sum in {:?}", fn_names);
+        assert!(fn_names.contains(&"point_field_count"), "expected point_field_count in {:?}", fn_names);
+
+        // 2. Pure-Tenon `@derive(Eq, Hash, Display)` on generic Record + Enum via std/core/ops.tn
+        //    AND `@derive(ToJson, FromJson, JsonSchema)` on Record + Enum via std/encoding/json.tn!
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = std::env::temp_dir().join(format!("tenon_pure_derive_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let entry = tmp.join("main.tn");
+        let ops_path = repo_root.join("std/core/ops.tn").canonicalize().unwrap();
+        let json_path = repo_root.join("std/encoding/json.tn").canonicalize().unwrap();
+        std::fs::write(
+            &entry,
+            format!(
+                r#"import "{}"
+import "{}"
+
+@derive(Eq, Hash, Display)
+pub record Pair[A, B] {{
+    first A
+    second B
+}}
+
+@derive(Eq, Hash, Display, ToJson, FromJson)
+@tag("kind")
+pub enum Shape {{
+    Empty
+    Circle(Int)
+}}
+
+@derive(ToJson, FromJson, JsonSchema)
+pub record Config {{
+    @rename("max_retries")
+    @doc("Retry cap")
+    retries Positive
+    @skip_if_none
+    label Option[Text]
+}}
+"#,
+                ops_path.display(),
+                json_path.display()
+            ),
+        )
+        .unwrap();
+        let loaded = load_package(&entry, LoadMode::Production).expect("pure-Tenon derives must load cleanly");
+        let has_impl = |target_prefix: &str, iface: &str| {
+            loaded.items.iter().any(|it| match it {
+                Item::Impl(imp) => {
+                    imp.target_ty.display_name().starts_with(target_prefix)
+                        && imp.interface.as_ref().is_some_and(|i| i.display_name() == iface)
+                }
+                _ => false,
+            })
+        };
+        assert!(has_impl("Pair[A, B]", "Eq"));
+        assert!(has_impl("Pair[A, B]", "Hash"));
+        assert!(has_impl("Pair[A, B]", "Display"));
+        assert!(has_impl("Shape", "Eq"));
+        assert!(has_impl("Shape", "Hash"));
+        assert!(has_impl("Shape", "Display"));
+        assert!(has_impl("Shape", "ToJson"));
+        assert!(has_impl("Shape", "FromJson"));
+        assert!(has_impl("Config", "ToJson"));
+        assert!(has_impl("Config", "FromJson"));
+        assert!(has_impl("Config", "JsonSchema"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

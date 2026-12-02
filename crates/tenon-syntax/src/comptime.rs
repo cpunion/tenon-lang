@@ -1,12 +1,12 @@
 use crate::ast::*;
-use crate::parser::{parse_expr_str, parse_with_file_id};
+use crate::parser::{parse_expr_str, parse_type_str, parse_with_file_id};
 use crate::span::Span;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static HYGIENE_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
-const MAX_STEPS: usize = 250_000;
+const MAX_STEPS: usize = 1_000_000;
 const MAX_CALL_DEPTH: usize = 128;
 const MAX_MACRO_DEPTH: usize = 32;
 
@@ -29,6 +29,8 @@ pub enum CtVal {
         payload: Vec<CtVal>,
     },
     Type(TypeExpr),
+    QuoteExpr(Block),
+    QuoteItems(Vec<Item>),
 }
 
 enum Flow {
@@ -281,6 +283,40 @@ impl ComptimeContext {
         CtVal::List(entries)
     }
 
+    fn type_alias_info_val(&self, tname: &str) -> CtVal {
+        let mut m = BTreeMap::new();
+        if let Some(ta) = self.aliases.get(tname) {
+            let base_ty = self.resolve_base_ty_name(&ta.base);
+            let ref_src = ta.predicate.as_ref().map(format_expr_src).unwrap_or_default();
+            let (mn, mx) = ta
+                .predicate
+                .as_ref()
+                .map(extract_const_int_bounds)
+                .unwrap_or((None, None));
+            m.insert("exists".into(), CtVal::Bool(true));
+            m.insert("name".into(), CtVal::Text(tname.to_string()));
+            m.insert("base_ty".into(), CtVal::Text(base_ty));
+            m.insert("refinement".into(), CtVal::Text(ref_src));
+            m.insert("has_min".into(), CtVal::Bool(mn.is_some()));
+            m.insert("min_val".into(), CtVal::Int(mn.unwrap_or(0)));
+            m.insert("has_max".into(), CtVal::Bool(mx.is_some()));
+            m.insert("max_val".into(), CtVal::Int(mx.unwrap_or(0)));
+        } else {
+            m.insert("exists".into(), CtVal::Bool(false));
+            m.insert("name".into(), CtVal::Text(tname.to_string()));
+            m.insert("base_ty".into(), CtVal::Text(tname.to_string()));
+            m.insert("refinement".into(), CtVal::Text(String::new()));
+            m.insert("has_min".into(), CtVal::Bool(false));
+            m.insert("min_val".into(), CtVal::Int(0));
+            m.insert("has_max".into(), CtVal::Bool(false));
+            m.insert("max_val".into(), CtVal::Int(0));
+        }
+        CtVal::Record {
+            name: "AliasInfo".into(),
+            fields: m,
+        }
+    }
+
     fn fields_of_type(&self, ty: &TypeExpr) -> Vec<CtVal> {
         let TypeExpr::Named { name, .. } = ty else {
             return Vec::new();
@@ -304,6 +340,8 @@ impl ComptimeContext {
                         .aliases
                         .get(&ty_name)
                         .and_then(|a| a.predicate.as_ref());
+                    let alias_ref_str = alias_pred.map(format_expr_src).unwrap_or_default();
+                    let field_ref_str = f.predicate.as_ref().map(format_expr_src).unwrap_or_default();
                     let ref_str = match (&f.predicate, alias_pred) {
                         (Some(fp), Some(ap)) => {
                             format!("({}) && ({})", format_expr_src(ap), format_expr_src(fp))
@@ -336,6 +374,8 @@ impl ComptimeContext {
                         CtVal::Bool(!ref_str.is_empty()),
                     );
                     m.insert("refinement".into(), CtVal::Text(ref_str));
+                    m.insert("alias_refinement".into(), CtVal::Text(alias_ref_str));
+                    m.insert("field_refinement".into(), CtVal::Text(field_ref_str));
                     m.insert("byte_offset".into(), CtVal::Int(byte_offset));
                     m.insert("byte_size".into(), CtVal::Int(byte_size));
                     m.insert("align".into(), CtVal::Int(align));
@@ -723,8 +763,12 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
             for item in &program.items {
                 if let Item::Impl(imp) = item {
                     if let Some(iface) = &imp.interface {
+                        let iname = iface.display_name();
                         existing_explicit_impls
-                            .insert((imp.target_ty.display_name(), iface.display_name()));
+                            .insert((imp.target_ty.display_name(), iname.clone()));
+                        if let TypeExpr::Named { name, .. } = &imp.target_ty {
+                            existing_explicit_impls.insert((name.clone(), iname));
+                        }
                     }
                 }
             }
@@ -743,10 +787,17 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
                         let ExprKind::Ident(dname) = &arg.value.kind else {
                             continue;
                         };
-                        if existing_explicit_impls.contains(&(tname.clone(), dname.clone())) {
+                        let canonical = match dname.as_str() {
+                            "Serialize" => "ToJson",
+                            "Deserialize" => "FromJson",
+                            other => other,
+                        };
+                        if existing_explicit_impls.contains(&(tname.clone(), dname.clone()))
+                            || existing_explicit_impls.contains(&(tname.clone(), canonical.to_string()))
+                        {
                             continue;
                         }
-                        if let Some(gen_fn) = ctx.derive_impls.get(dname) {
+                        if let Some(gen_fn) = ctx.derive_impls.get(dname).or_else(|| ctx.derive_impls.get(canonical)) {
                             let info = ctx.type_info_val(&TypeExpr::Named {
                                 name: tname.clone(),
                                 version: None,
@@ -763,6 +814,14 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
                             let items = splice_items_from_ctval(&val, span.file_id)?;
                             if !items.is_empty() {
                                 existing_explicit_impls.insert((tname.clone(), dname.clone()));
+                                existing_explicit_impls.insert((tname.clone(), canonical.to_string()));
+                                for it in &items {
+                                    if let Item::Impl(imp) = it {
+                                        if let Some(iface) = &imp.interface {
+                                            existing_explicit_impls.insert((tname.clone(), iface.display_name()));
+                                        }
+                                    }
+                                }
                                 derived_items.extend(items);
                             }
                         }
@@ -816,6 +875,7 @@ pub fn eval_comptime_in_fn(ctx: &ComptimeContext, f: &mut FnDecl) -> Result<(), 
 
 fn splice_items_from_ctval(val: &CtVal, file_id: u32) -> Result<Vec<Item>, String> {
     match val {
+        CtVal::QuoteItems(items) => Ok(items.clone()),
         CtVal::Text(src) => {
             if src.trim().is_empty() {
                 return Ok(Vec::new());
@@ -833,7 +893,7 @@ fn splice_items_from_ctval(val: &CtVal, file_id: u32) -> Result<Vec<Item>, Strin
         }
         CtVal::Unit => Ok(Vec::new()),
         other => Err(format!(
-            "top-level `comptime` block must return `Text` or `List[Text]` of generated code, got {:?}",
+            "top-level `comptime` block must return `QuoteItems`, `Text`, or `List[...]` of generated code, got {:?}",
             other
         )),
     }
@@ -1833,10 +1893,487 @@ impl<'a> Evaluator<'a> {
                 Err(Flow::Err("non-exhaustive match in comptime".into()))
             }
             ExprKind::Call { callee, args } => self.eval_call(callee, args, env),
+            ExprKind::QuoteExpr(blk) => {
+                let spliced = self.splice_quoted_block(blk, env)?;
+                Ok(CtVal::QuoteExpr(spliced))
+            }
+            ExprKind::QuoteItems(items) => {
+                let spliced = self.splice_quoted_items(items, env)?;
+                Ok(CtVal::QuoteItems(spliced))
+            }
             other => Err(Flow::Err(format!(
                 "unsupported expression in comptime at {}: {:?}",
                 expr.span, other
             ))),
+        }
+    }
+
+    fn splice_quoted_items(
+        &mut self,
+        items: &[Item],
+        env: &mut BTreeMap<String, CtVal>,
+    ) -> Result<Vec<Item>, Flow> {
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            match it {
+                Item::ComptimeBlock(blk) => {
+                    let val = self.eval_block_env(blk, env)?;
+                    let spliced = splice_items_from_ctval(&val, blk.span.file_id).map_err(Flow::Err)?;
+                    out.extend(spliced);
+                }
+                _ => {
+                    let mut cloned = it.clone();
+                    self.splice_quoted_item(&mut cloned, env)?;
+                    out.push(cloned);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn splice_quoted_item(
+        &mut self,
+        item: &mut Item,
+        env: &mut BTreeMap<String, CtVal>,
+    ) -> Result<(), Flow> {
+        match item {
+            Item::Fn(f) => self.splice_quoted_fn(f, env),
+            Item::Impl(imp) => {
+                self.splice_quoted_type(&mut imp.target_ty, env)?;
+                if let Some(iface) = &mut imp.interface {
+                    self.splice_quoted_type(iface, env)?;
+                }
+                for m in &mut imp.methods {
+                    self.splice_quoted_fn(m, env)?;
+                }
+                Ok(())
+            }
+            Item::Record(r) => {
+                for f in &mut r.fields {
+                    self.splice_quoted_type(&mut f.ty, env)?;
+                    if let Some(p) = &mut f.predicate {
+                        self.splice_quoted_expr(p, env)?;
+                    }
+                    if let Some(d) = &mut f.default {
+                        self.splice_quoted_expr(d, env)?;
+                    }
+                }
+                for w in &mut r.where_clauses {
+                    self.splice_quoted_expr(w, env)?;
+                }
+                Ok(())
+            }
+            Item::Const(c) => {
+                self.splice_quoted_type(&mut c.ty, env)?;
+                self.splice_quoted_expr(&mut c.value, env)
+            }
+            Item::TypeAlias(ta) => {
+                self.splice_quoted_type(&mut ta.base, env)?;
+                if let Some(p) = &mut ta.predicate {
+                    self.splice_quoted_expr(p, env)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn splice_quoted_fn(
+        &mut self,
+        f: &mut FnDecl,
+        env: &mut BTreeMap<String, CtVal>,
+    ) -> Result<(), Flow> {
+        if let Some(CtVal::Text(n)) = env.get(&f.name) {
+            if f.name.starts_with("__unquote_") {
+                f.name = n.clone();
+            }
+        }
+        for p in &mut f.params {
+            self.splice_quoted_type(&mut p.ty, env)?;
+            if let Some(pred) = &mut p.predicate {
+                self.splice_quoted_expr(pred, env)?;
+            }
+        }
+        if let Some(ret) = &mut f.ret_ty {
+            self.splice_quoted_type(ret, env)?;
+        }
+        for req in &mut f.requires {
+            self.splice_quoted_expr(req, env)?;
+        }
+        for ens in &mut f.ensures {
+            self.splice_quoted_expr(ens, env)?;
+        }
+        f.body = self.splice_quoted_block(&f.body, env)?;
+        Ok(())
+    }
+
+    fn splice_quoted_type(
+        &mut self,
+        ty: &mut TypeExpr,
+        env: &BTreeMap<String, CtVal>,
+    ) -> Result<(), Flow> {
+        match ty {
+            TypeExpr::Named { name, args, .. } => {
+                if args.is_empty() {
+                    if let Some(CtVal::Type(rep)) = env.get(name) {
+                        *ty = rep.clone();
+                        return Ok(());
+                    }
+                }
+                for a in args {
+                    self.splice_quoted_type(a, env)?;
+                }
+                Ok(())
+            }
+            TypeExpr::Dyn { args, .. } => {
+                for a in args {
+                    self.splice_quoted_type(a, env)?;
+                }
+                Ok(())
+            }
+            TypeExpr::Tuple(es, _) => {
+                for e in es {
+                    self.splice_quoted_type(e, env)?;
+                }
+                Ok(())
+            }
+            TypeExpr::Fn { params, ret, .. } => {
+                for p in params {
+                    self.splice_quoted_type(p, env)?;
+                }
+                if let Some(r) = ret {
+                    self.splice_quoted_type(r, env)?;
+                }
+                Ok(())
+            }
+            TypeExpr::Array { elem, .. } => self.splice_quoted_type(elem, env),
+        }
+    }
+
+    fn splice_quoted_block(
+        &mut self,
+        blk: &Block,
+        env: &mut BTreeMap<String, CtVal>,
+    ) -> Result<Block, Flow> {
+        let mut stmts = Vec::with_capacity(blk.stmts.len());
+        for s in &blk.stmts {
+            match s {
+                Stmt::Expr {
+                    expr:
+                        Expr {
+                            kind:
+                                ExprKind::ComptimeFor {
+                                    binding,
+                                    iter,
+                                    body,
+                                },
+                            ..
+                        },
+                    ..
+                } => {
+                    let iv = self.eval_expr_env(iter, env)?;
+                    let CtVal::List(xs) = iv else {
+                        return Err(Flow::Err(
+                            "comptime for inside quote expects List".into(),
+                        ));
+                    };
+                    let prev = env.get(binding).cloned();
+                    for x in xs {
+                        env.insert(binding.clone(), x);
+                        let sub = self.splice_quoted_block(body, env)?;
+                        stmts.extend(sub.stmts);
+                        if let Some(t) = sub.tail {
+                            let sp = t.span;
+                            stmts.push(Stmt::Expr { expr: *t, span: sp });
+                        }
+                    }
+                    if let Some(p) = prev {
+                        env.insert(binding.clone(), p);
+                    } else {
+                        env.remove(binding);
+                    }
+                }
+                Stmt::Expr {
+                    expr:
+                        Expr {
+                            kind:
+                                ExprKind::ComptimeIf {
+                                    cond,
+                                    then_block,
+                                    else_branch,
+                                },
+                            ..
+                        },
+                    ..
+                } => {
+                    let cv = self.eval_expr_env(cond, env)?;
+                    if matches!(cv, CtVal::Bool(true)) {
+                        let sub = self.splice_quoted_block(then_block, env)?;
+                        stmts.extend(sub.stmts);
+                        if let Some(t) = sub.tail {
+                            let sp = t.span;
+                            stmts.push(Stmt::Expr { expr: *t, span: sp });
+                        }
+                    } else if let Some(eb) = else_branch {
+                        let mut eb_cloned = (**eb).clone();
+                        self.splice_quoted_expr(&mut eb_cloned, env)?;
+                        if let ExprKind::Block(b) = eb_cloned.kind {
+                            stmts.extend(b.stmts);
+                            if let Some(t) = b.tail {
+                                let sp = t.span;
+                                stmts.push(Stmt::Expr { expr: *t, span: sp });
+                            }
+                        } else {
+                            let sp = eb_cloned.span;
+                            stmts.push(Stmt::Expr {
+                                expr: eb_cloned,
+                                span: sp,
+                            });
+                        }
+                    }
+                }
+                other => {
+                    let mut sc = other.clone();
+                    self.splice_quoted_stmt(&mut sc, env)?;
+                    stmts.push(sc);
+                }
+            }
+        }
+        let tail = match &blk.tail {
+            Some(t) => {
+                let mut tc = (**t).clone();
+                self.splice_quoted_expr(&mut tc, env)?;
+                Some(Box::new(tc))
+            }
+            None => None,
+        };
+        Ok(Block {
+            stmts,
+            tail,
+            span: blk.span,
+        })
+    }
+
+    fn splice_quoted_stmt(
+        &mut self,
+        stmt: &mut Stmt,
+        env: &mut BTreeMap<String, CtVal>,
+    ) -> Result<(), Flow> {
+        match stmt {
+            Stmt::Let {
+                ty,
+                value,
+                ..
+            } => {
+                if let Some(t) = ty {
+                    self.splice_quoted_type(t, env)?;
+                }
+                self.splice_quoted_expr(value, env)
+            }
+            Stmt::LetTuple { value, .. } => self.splice_quoted_expr(value, env),
+            Stmt::Assign { target, value, .. } => {
+                self.splice_quoted_expr(target, env)?;
+                self.splice_quoted_expr(value, env)
+            }
+            Stmt::Expr { expr, .. } => self.splice_quoted_expr(expr, env),
+            Stmt::Assert { cond, .. } => self.splice_quoted_expr(cond, env),
+            Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+                *body = self.splice_quoted_block(body, env)?;
+                Ok(())
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.splice_quoted_expr(v, env)?;
+                }
+                Ok(())
+            }
+            Stmt::While {
+                cond,
+                invariants,
+                decreases,
+                body,
+                ..
+            } => {
+                self.splice_quoted_expr(cond, env)?;
+                for inv in invariants {
+                    self.splice_quoted_expr(inv, env)?;
+                }
+                if let Some(d) = decreases {
+                    self.splice_quoted_expr(d, env)?;
+                }
+                *body = self.splice_quoted_block(body, env)?;
+                Ok(())
+            }
+            Stmt::For { iter, body, .. } => {
+                self.splice_quoted_expr(iter, env)?;
+                *body = self.splice_quoted_block(body, env)?;
+                Ok(())
+            }
+            Stmt::Mutate { body, .. } => {
+                *body = self.splice_quoted_block(body, env)?;
+                Ok(())
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => Ok(()),
+        }
+    }
+
+    fn splice_quoted_expr(
+        &mut self,
+        expr: &mut Expr,
+        env: &mut BTreeMap<String, CtVal>,
+    ) -> Result<(), Flow> {
+        let sp = expr.span;
+        if let ExprKind::Call { callee, args } = &expr.kind {
+            if let ExprKind::Ident(fname) = &callee.kind {
+                if fname == "unquote" && args.len() == 1 {
+                    let val = self.eval_expr_env(&args[0].value, env)?;
+                    *expr = ctval_to_ast_expr(&val, sp).map_err(Flow::Err)?;
+                    return Ok(());
+                }
+                if fname == "unquote_ident" && args.len() == 1 {
+                    let name = expect_text(&self.eval_expr_env(&args[0].value, env)?)?;
+                    *expr = Expr {
+                        kind: ExprKind::Ident(name),
+                        span: sp,
+                    };
+                    return Ok(());
+                }
+                if fname == "unquote_field" && args.len() == 2 {
+                    let mut tgt = args[0].value.clone();
+                    self.splice_quoted_expr(&mut tgt, env)?;
+                    let field = expect_text(&self.eval_expr_env(&args[1].value, env)?)?;
+                    *expr = Expr {
+                        kind: ExprKind::Field {
+                            target: Box::new(tgt),
+                            field,
+                        },
+                        span: sp,
+                    };
+                    return Ok(());
+                }
+            }
+        }
+        match &mut expr.kind {
+            ExprKind::ComptimeIf {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let cv = self.eval_expr_env(cond, env)?;
+                if matches!(cv, CtVal::Bool(true)) {
+                    let b = self.splice_quoted_block(then_block, env)?;
+                    *expr = block_to_clean_expr(b, sp);
+                } else if let Some(eb) = else_branch {
+                    let mut ebc = (**eb).clone();
+                    self.splice_quoted_expr(&mut ebc, env)?;
+                    *expr = ebc;
+                } else {
+                    *expr = Expr {
+                        kind: ExprKind::Int(0),
+                        span: sp,
+                    };
+                }
+                Ok(())
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.splice_quoted_expr(left, env)?;
+                self.splice_quoted_expr(right, env)
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Await(inner)
+            | ExprKind::Old(inner)
+            | ExprKind::Try(inner)
+            | ExprKind::ArrayRepeat { value: inner, .. }
+            | ExprKind::Field { target: inner, .. }
+            | ExprKind::TupleIndex { target: inner, .. } => self.splice_quoted_expr(inner, env),
+            ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
+                self.splice_quoted_expr(inner, env)?;
+                self.splice_quoted_type(ty, env)
+            }
+            ExprKind::GenericInst {
+                expr: inner,
+                type_args,
+            } => {
+                self.splice_quoted_expr(inner, env)?;
+                for t in type_args {
+                    self.splice_quoted_type(t, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::Call { callee, args } => {
+                self.splice_quoted_expr(callee, env)?;
+                for a in args {
+                    self.splice_quoted_expr(&mut a.value, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::MacroCall { args, .. } => {
+                for a in args {
+                    self.splice_quoted_expr(a, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::Range { start, end } => {
+                self.splice_quoted_expr(start, env)?;
+                self.splice_quoted_expr(end, env)
+            }
+            ExprKind::Index { target, index } => {
+                self.splice_quoted_expr(target, env)?;
+                self.splice_quoted_expr(index, env)
+            }
+            ExprKind::Tuple(es) | ExprKind::List(es) => {
+                for e in es {
+                    self.splice_quoted_expr(e, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::RecordLit { name, fields, .. } => {
+                if let Some(CtVal::Type(TypeExpr::Named { name: rn, .. })) = env.get(name) {
+                    *name = rn.clone();
+                }
+                for (_, v) in fields {
+                    self.splice_quoted_expr(v, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::Lambda { params, ret_ty, body } => {
+                for p in params {
+                    if let Some(t) = &mut p.ty {
+                        self.splice_quoted_type(t, env)?;
+                    }
+                }
+                if let Some(r) = ret_ty {
+                    self.splice_quoted_type(r, env)?;
+                }
+                self.splice_quoted_expr(body, env)
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.splice_quoted_expr(cond, env)?;
+                *then_block = self.splice_quoted_block(then_block, env)?;
+                if let Some(eb) = else_branch {
+                    self.splice_quoted_expr(eb, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.splice_quoted_expr(scrutinee, env)?;
+                for a in arms {
+                    if let Some(g) = &mut a.guard {
+                        self.splice_quoted_expr(g, env)?;
+                    }
+                    self.splice_quoted_expr(&mut a.body, env)?;
+                }
+                Ok(())
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                *b = self.splice_quoted_block(b, env)?;
+                Ok(())
+            }
+            _ => Ok(()),
         }
     }
 
@@ -2009,6 +2546,103 @@ impl<'a> Evaluator<'a> {
                     args: Vec::new(),
                     span: callee.span,
                 }));
+            }
+            "type_of" if vals.len() == 1 => {
+                let src = expect_text(&vals[0])?;
+                let ty = parse_type_str(&src, callee.span.file_id)
+                    .map_err(|e| Flow::Err(format!("type_of(`{}`) parse error: {}", src, e)))?;
+                return Ok(CtVal::Type(ty));
+            }
+            "parse_expr" if vals.len() == 1 => {
+                let src = expect_text(&vals[0])?;
+                let e = parse_expr_str(&src, callee.span.file_id)
+                    .map_err(|e| Flow::Err(format!("parse_expr(`{}`) parse error: {}", src, e)))?;
+                return Ok(CtVal::QuoteExpr(Block {
+                    stmts: Vec::new(),
+                    tail: Some(Box::new(e)),
+                    span: callee.span,
+                }));
+            }
+            "parse_items" if vals.len() == 1 => {
+                let src = expect_text(&vals[0])?;
+                if src.trim().is_empty() {
+                    return Ok(CtVal::QuoteItems(Vec::new()));
+                }
+                let p = parse_with_file_id(&src, callee.span.file_id)
+                    .map_err(|e| Flow::Err(format!("parse_items parse error: {}", e)))?;
+                return Ok(CtVal::QuoteItems(p.items));
+            }
+            "type_alias_info" if vals.len() == 1 => {
+                let tname = expect_text(&vals[0])?;
+                return Ok(self.ctx.type_alias_info_val(&tname));
+            }
+            "type_generic_parts" if vals.len() == 1 => {
+                let src = expect_text(&vals[0])?;
+                let (head, gargs) = match parse_type_str(&src, callee.span.file_id) {
+                    Ok(TypeExpr::Named { name, args, .. }) => (
+                        name,
+                        args.iter()
+                            .map(|a| CtVal::Text(a.display_name()))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => (src, Vec::new()),
+                };
+                let mut m = BTreeMap::new();
+                m.insert("head".into(), CtVal::Text(head));
+                m.insert("args".into(), CtVal::List(gargs));
+                return Ok(CtVal::Record {
+                    name: "TypeParts".into(),
+                    fields: m,
+                });
+            }
+            "extract_const_bounds" if vals.len() == 1 => {
+                let src = expect_text(&vals[0])?;
+                let (mn, mx) = if src.trim().is_empty() {
+                    (None, None)
+                } else {
+                    parse_expr_str(&src, callee.span.file_id)
+                        .map(|e| extract_const_int_bounds(&e))
+                        .unwrap_or((None, None))
+                };
+                let mut m = BTreeMap::new();
+                m.insert("has_min".into(), CtVal::Bool(mn.is_some()));
+                m.insert("min_val".into(), CtVal::Int(mn.unwrap_or(0)));
+                m.insert("has_max".into(), CtVal::Bool(mx.is_some()));
+                m.insert("max_val".into(), CtVal::Int(mx.unwrap_or(0)));
+                return Ok(CtVal::Record {
+                    name: "IntBounds".into(),
+                    fields: m,
+                });
+            }
+            "subst_ident_src" if vals.len() == 3 => {
+                let src = expect_text(&vals[0])?;
+                let from = expect_text(&vals[1])?;
+                let to = expect_text(&vals[2])?;
+                let mut repl = BTreeMap::new();
+                repl.insert(from, to);
+                let out = match parse_expr_str(&src, callee.span.file_id) {
+                    Ok(e) => format_expr_src(&subst_ident_in_expr(&e, &repl)),
+                    Err(_) => src,
+                };
+                return Ok(CtVal::Text(out));
+            }
+            "subst_ident_map_src" if vals.len() == 3 => {
+                let src = expect_text(&vals[0])?;
+                let CtVal::List(froms) = &vals[1] else {
+                    return Err(Flow::Err("subst_ident_map_src expects List[Text] as 2nd arg".into()));
+                };
+                let CtVal::List(tos) = &vals[2] else {
+                    return Err(Flow::Err("subst_ident_map_src expects List[Text] as 3rd arg".into()));
+                };
+                let mut repl = BTreeMap::new();
+                for (f, t) in froms.iter().zip(tos.iter()) {
+                    repl.insert(expect_text(f)?, expect_text(t)?);
+                }
+                let out = match parse_expr_str(&src, callee.span.file_id) {
+                    Ok(e) => format_expr_src(&subst_ident_in_expr(&e, &repl)),
+                    Err(_) => src,
+                };
+                return Ok(CtVal::Text(out));
             }
             "offset_of" | "offset_of_c" if vals.len() == 2 => {
                 let tname = match &vals[0] {
@@ -2293,6 +2927,14 @@ fn apply_assign_op(cur: CtVal, op: AssignOp, rhs: CtVal) -> Result<CtVal, Flow> 
 fn eval_binop(op: BinOp, l: CtVal, r: CtVal) -> Result<CtVal, Flow> {
     match (op, l, r) {
         (BinOp::Concat, CtVal::Text(a), CtVal::Text(b)) => Ok(CtVal::Text(format!("{}{}", a, b))),
+        (BinOp::Concat, CtVal::QuoteItems(mut a), CtVal::QuoteItems(b)) => {
+            a.extend(b);
+            Ok(CtVal::QuoteItems(a))
+        }
+        (BinOp::Concat, CtVal::List(mut a), CtVal::List(b)) => {
+            a.extend(b);
+            Ok(CtVal::List(a))
+        }
         (BinOp::Add, CtVal::Int(a), CtVal::Int(b)) => Ok(CtVal::Int(a.wrapping_add(b))),
         (BinOp::Sub, CtVal::Int(a), CtVal::Int(b)) => Ok(CtVal::Int(a.wrapping_sub(b))),
         (BinOp::Mul, CtVal::Int(a), CtVal::Int(b)) => Ok(CtVal::Int(a.wrapping_mul(b))),
@@ -2457,8 +3099,127 @@ fn ctval_to_ast_expr(val: &CtVal, span: Span) -> Result<Expr, String> {
             }
         }
         CtVal::Type(t) => ExprKind::Str(t.display_name()),
+        CtVal::QuoteExpr(blk) => {
+            return Ok(block_to_clean_expr(blk.clone(), span));
+        }
+        CtVal::QuoteItems(_) => {
+            return Err("cannot splice `quote items` directly into expression position".into());
+        }
     };
     Ok(Expr { kind, span })
+}
+
+fn block_to_clean_expr(blk: Block, span: Span) -> Expr {
+    if blk.stmts.is_empty() {
+        if let Some(t) = blk.tail {
+            return *t;
+        }
+    }
+    Expr {
+        kind: ExprKind::Block(blk),
+        span,
+    }
+}
+
+fn extract_const_int_bounds(pred: &Expr) -> (Option<i64>, Option<i64>) {
+    match &pred.kind {
+        ExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } => {
+            let (lmin, lmax) = extract_const_int_bounds(left);
+            let (rmin, rmax) = extract_const_int_bounds(right);
+            (
+                match (lmin, rmin) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                },
+                match (lmax, rmax) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                },
+            )
+        }
+        ExprKind::Binary { op, left, right } => {
+            if matches!(&left.kind, ExprKind::Ident(s) if s == "self") {
+                if let ExprKind::Int(n) = &right.kind {
+                    return match op {
+                        BinOp::Ge => (Some(*n), None),
+                        BinOp::Gt => (Some(*n + 1), None),
+                        BinOp::Le => (None, Some(*n)),
+                        BinOp::Lt => (None, Some(*n - 1)),
+                        _ => (None, None),
+                    };
+                }
+            }
+            if matches!(&right.kind, ExprKind::Ident(s) if s == "self") {
+                if let ExprKind::Int(n) = &left.kind {
+                    return match op {
+                        BinOp::Le => (Some(*n), None),
+                        BinOp::Lt => (Some(*n + 1), None),
+                        BinOp::Ge => (None, Some(*n)),
+                        BinOp::Gt => (None, Some(*n - 1)),
+                        _ => (None, None),
+                    };
+                }
+            }
+            (None, None)
+        }
+        _ => (None, None),
+    }
+}
+
+fn subst_ident_in_expr(expr: &Expr, repl: &BTreeMap<String, String>) -> Expr {
+    let kind = match &expr.kind {
+        ExprKind::Ident(s) => ExprKind::Ident(repl.get(s).cloned().unwrap_or_else(|| s.clone())),
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: Box::new(subst_ident_in_expr(left, repl)),
+            right: Box::new(subst_ident_in_expr(right, repl)),
+        },
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(subst_ident_in_expr(inner, repl)),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: Box::new(subst_ident_in_expr(callee, repl)),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    name: a.name.clone(),
+                    value: subst_ident_in_expr(&a.value, repl),
+                })
+                .collect(),
+        },
+        ExprKind::Field { target, field } => {
+            if matches!(&target.kind, ExprKind::Ident(s) if s == "self") {
+                if let Some(mapped) = repl.get(field) {
+                    return Expr {
+                        kind: ExprKind::Ident(mapped.clone()),
+                        span: expr.span,
+                    };
+                }
+            }
+            ExprKind::Field {
+                target: Box::new(subst_ident_in_expr(target, repl)),
+                field: field.clone(),
+            }
+        }
+        ExprKind::Index { target, index } => ExprKind::Index {
+            target: Box::new(subst_ident_in_expr(target, repl)),
+            index: Box::new(subst_ident_in_expr(index, repl)),
+        },
+        ExprKind::Cast { expr: inner, ty } => ExprKind::Cast {
+            expr: Box::new(subst_ident_in_expr(inner, repl)),
+            ty: ty.clone(),
+        },
+        other => other.clone(),
+    };
+    Expr {
+        kind,
+        span: expr.span,
+    }
 }
 
 // =========================================================================

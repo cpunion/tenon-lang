@@ -816,93 +816,248 @@ comptime fn _is_prim_eq_ty(bt Text) Bool {
         bt == "Bool" || bt == "Text"
 }
 
-@derive_impl(Eq)
-pub comptime fn derive_eq_impl(info TypeInfo) Text {
-    if info.kind != "Record" || len(info.type_params) > 0 {
-        return ""
+comptime fn _derive_impl_header(info TypeInfo, trait_name Text) Text {
+    if len(info.type_params) == 0 {
+        return "impl " ++ trait_name ++ " for " ++ info.name
     }
-    var expr = ""
+    var bounds = ""
+    var targs = ""
     var i = 0
-    while i < len(info.fields) {
-        let f = info.fields[i]
+    while i < len(info.type_params) {
+        let tp = info.type_params[i]
         if i > 0 {
-            expr = expr ++ " && "
+            bounds = bounds ++ ", "
+            targs = targs ++ ", "
         }
-        if _is_prim_eq_ty(f.base_ty) {
-            expr = expr ++ "self." ++ f.name ++ " == other." ++ f.name
-        } else {
-            expr = expr ++ "self." ++ f.name ++ ".eq(other." ++ f.name ++ ")"
-        }
+        bounds = bounds ++ tp ++ " " ++ trait_name
+        targs = targs ++ tp
         i += 1
     }
-    if len(expr) == 0 {
-        expr = "true"
+    "impl[" ++ bounds ++ "] " ++ trait_name ++ " for " ++ info.name ++ "[" ++ targs ++ "]"
+}
+
+comptime fn _derive_self_ty(info TypeInfo) Text {
+    if len(info.type_params) == 0 {
+        return info.name
     }
-    "impl Eq for " ++ info.name ++ " {\n" ++
-        "    pub pure fn eq(self, other " ++ info.name ++ ") Bool {\n" ++
-        "        " ++ expr ++ "\n" ++
-        "    }\n" ++
-        "}\n"
+    info.name ++ "[" ++ join(info.type_params, ", ") ++ "]"
+}
+
+comptime fn _eq_cmp_expr(lhs Text, rhs Text, ty Text) Text {
+    let al = type_alias_info(ty)
+    let bt = if al.exists { al.base_ty } else { ty }
+    if _is_prim_eq_ty(bt) {
+        lhs ++ " == " ++ rhs
+    } else {
+        lhs ++ ".eq(" ++ rhs ++ ")"
+    }
+}
+
+comptime fn _display_val_expr(val_expr Text, ty Text) Text {
+    let al = type_alias_info(ty)
+    let bt = if al.exists { al.base_ty } else { ty }
+    if bt == "Int" || bt == "Int64" || bt == "ISize" {
+        "int_to_text(" ++ val_expr ++ ")"
+    } else if bt == "Int8" || bt == "Int16" || bt == "Int32" ||
+        bt == "UInt8" || bt == "UInt16" || bt == "UInt32" ||
+        bt == "UInt64" || bt == "USize" || bt == "Byte" {
+        "int_to_text(" ++ val_expr ++ " as Int)"
+    } else if bt == "Float" || bt == "Float64" {
+        "float_to_text(" ++ val_expr ++ ")"
+    } else if bt == "Float32" {
+        "float_to_text(" ++ val_expr ++ " as Float)"
+    } else if bt == "Bool" {
+        "(if " ++ val_expr ++ " { \"true\" } else { \"false\" })"
+    } else if bt == "Text" {
+        val_expr
+    } else {
+        val_expr ++ ".display()"
+    }
+}
+
+@derive_impl(Eq)
+pub comptime fn derive_eq_impl(info TypeInfo) Text {
+    let hdr = _derive_impl_header(info, "Eq")
+    let sty = _derive_self_ty(info)
+    if info.kind == "Record" {
+        var expr = ""
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            if i > 0 {
+                expr = expr ++ " && "
+            }
+            if _is_prim_eq_ty(f.base_ty) {
+                expr = expr ++ "self." ++ f.name ++ " == other." ++ f.name
+            } else {
+                expr = expr ++ "self." ++ f.name ++ ".eq(other." ++ f.name ++ ")"
+            }
+            i += 1
+        }
+        if len(expr) == 0 {
+            expr = "true"
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
+            "        " ++ expr ++ "\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    if info.kind == "Enum" {
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => match other { " ++ v.name ++ " => true _ => false }\n"
+            } else {
+                var a_pats = ""
+                var b_pats = ""
+                var cmp = ""
+                var pi = 0
+                while pi < v.payload_count {
+                    let an = "__a" ++ int_to_text(pi)
+                    let bn = "__b" ++ int_to_text(pi)
+                    if pi > 0 {
+                        a_pats = a_pats ++ ", "
+                        b_pats = b_pats ++ ", "
+                        cmp = cmp ++ " && "
+                    }
+                    a_pats = a_pats ++ an
+                    b_pats = b_pats ++ bn
+                    cmp = cmp ++ _eq_cmp_expr(an, bn, v.payload_types[pi])
+                    pi += 1
+                }
+                arms = arms ++ "            " ++ v.name ++ "(" ++ a_pats ++ ") => match other { " ++
+                    v.name ++ "(" ++ b_pats ++ ") => " ++ cmp ++ " _ => false }\n"
+            }
+            vi += 1
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn eq(self, other " ++ sty ++ ") Bool {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
 }
 
 @derive_impl(Hash)
 pub comptime fn derive_hash_impl(info TypeInfo) Text {
-    if info.kind != "Record" || len(info.type_params) > 0 {
-        return ""
+    let hdr = _derive_impl_header(info, "Hash")
+    if info.kind == "Record" {
+        var body = "        var __h = 2166136261\n"
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            body = body ++ "        __h = (__h ^ self." ++ f.name ++ ".hash()) * 16777619\n"
+            i += 1
+        }
+        body = body ++ "        __h & 9223372036854775807\n"
+        return hdr ++ " {\n" ++
+            "    pub pure fn hash(self) NonNegative {\n" ++
+            body ++
+            "    }\n" ++
+            "}\n"
     }
-    var body = "        var __h = 2166136261\n"
-    var i = 0
-    while i < len(info.fields) {
-        let f = info.fields[i]
-        body = body ++ "        __h = (__h ^ self." ++ f.name ++ ".hash()) * 16777619\n"
-        i += 1
+    if info.kind == "Enum" {
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => { var __h = (2166136261 ^ " ++
+                    int_to_text(v.index) ++ ") * 16777619; __h & 9223372036854775807 }\n"
+            } else {
+                var pats = ""
+                var mix = "var __h = (2166136261 ^ " ++ int_to_text(v.index) ++ ") * 16777619; "
+                var pi = 0
+                while pi < v.payload_count {
+                    let pn = "__p" ++ int_to_text(pi)
+                    if pi > 0 {
+                        pats = pats ++ ", "
+                    }
+                    pats = pats ++ pn
+                    mix = mix ++ "__h = (__h ^ " ++ pn ++ ".hash()) * 16777619; "
+                    pi += 1
+                }
+                arms = arms ++ "            " ++ v.name ++ "(" ++ pats ++ ") => { " ++
+                    mix ++ "__h & 9223372036854775807 }\n"
+            }
+            vi += 1
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn hash(self) NonNegative {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
     }
-    body = body ++ "        __h & 9223372036854775807\n"
-    "impl Hash for " ++ info.name ++ " {\n" ++
-        "    pub pure fn hash(self) NonNegative {\n" ++
-        body ++
-        "    }\n" ++
-        "}\n"
+    ""
 }
 
 @derive_impl(Display)
 pub comptime fn derive_display_impl(info TypeInfo) Text {
-    if info.kind != "Record" || len(info.type_params) > 0 {
-        return ""
-    }
-    var expr = "\"" ++ info.name ++ "(\""
-    var i = 0
-    while i < len(info.fields) {
-        let f = info.fields[i]
-        if i > 0 {
-            expr = expr ++ " ++ \", \""
+    let hdr = _derive_impl_header(info, "Display")
+    if info.kind == "Record" {
+        var expr = "\"" ++ info.name ++ "(\""
+        var i = 0
+        while i < len(info.fields) {
+            let f = info.fields[i]
+            if i > 0 {
+                expr = expr ++ " ++ \", \""
+            }
+            expr = expr ++ " ++ \"" ++ f.name ++ "=\""
+            if has_attr(f, "redact") {
+                expr = expr ++ " ++ \"<redacted>\""
+            } else {
+                expr = expr ++ " ++ " ++ _display_val_expr("self." ++ f.name, f.base_ty)
+            }
+            i += 1
         }
-        expr = expr ++ " ++ \"" ++ f.name ++ "=\""
-        if has_attr(f, "redact") {
-            expr = expr ++ " ++ \"<redacted>\""
-        } else if f.base_ty == "Int" || f.base_ty == "Int64" || f.base_ty == "ISize" {
-            expr = expr ++ " ++ int_to_text(self." ++ f.name ++ ")"
-        } else if f.base_ty == "Int8" || f.base_ty == "Int16" || f.base_ty == "Int32" ||
-            f.base_ty == "UInt8" || f.base_ty == "UInt16" || f.base_ty == "UInt32" ||
-            f.base_ty == "UInt64" || f.base_ty == "USize" || f.base_ty == "Byte" {
-            expr = expr ++ " ++ int_to_text(self." ++ f.name ++ " as Int)"
-        } else if f.base_ty == "Float" || f.base_ty == "Float64" {
-            expr = expr ++ " ++ float_to_text(self." ++ f.name ++ ")"
-        } else if f.base_ty == "Float32" {
-            expr = expr ++ " ++ float_to_text(self." ++ f.name ++ " as Float)"
-        } else if f.base_ty == "Bool" {
-            expr = expr ++ " ++ (if self." ++ f.name ++ " { \"true\" } else { \"false\" })"
-        } else if f.base_ty == "Text" {
-            expr = expr ++ " ++ self." ++ f.name
-        } else {
-            expr = expr ++ " ++ self." ++ f.name ++ ".display()"
-        }
-        i += 1
+        expr = expr ++ " ++ \")\""
+        return hdr ++ " {\n" ++
+            "    pub pure fn display(self) Text {\n" ++
+            "        " ++ expr ++ "\n" ++
+            "    }\n" ++
+            "}\n"
     }
-    expr = expr ++ " ++ \")\""
-    "impl Display for " ++ info.name ++ " {\n" ++
-        "    pub pure fn display(self) Text {\n" ++
-        "        " ++ expr ++ "\n" ++
-        "    }\n" ++
-        "}\n"
+    if info.kind == "Enum" {
+        var arms = ""
+        var vi = 0
+        while vi < len(info.variant_infos) {
+            let v = info.variant_infos[vi]
+            if v.payload_count == 0 {
+                arms = arms ++ "            " ++ v.name ++ " => \"" ++ v.name ++ "\"\n"
+            } else {
+                var pats = ""
+                var out = "\"" ++ v.name ++ "(\""
+                var pi = 0
+                while pi < v.payload_count {
+                    let pn = "__p" ++ int_to_text(pi)
+                    if pi > 0 {
+                        pats = pats ++ ", "
+                        out = out ++ " ++ \", \""
+                    }
+                    pats = pats ++ pn
+                    out = out ++ " ++ " ++ _display_val_expr(pn, v.payload_types[pi])
+                    pi += 1
+                }
+                out = out ++ " ++ \")\""
+                arms = arms ++ "            " ++ v.name ++ "(" ++ pats ++ ") => " ++ out ++ "\n"
+            }
+            vi += 1
+        }
+        return hdr ++ " {\n" ++
+            "    pub pure fn display(self) Text {\n" ++
+            "        match self {\n" ++
+            arms ++
+            "        }\n" ++
+            "    }\n" ++
+            "}\n"
+    }
+    ""
 }
