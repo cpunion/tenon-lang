@@ -3421,6 +3421,8 @@ impl CheckerCtx {
                             generic_ty("Option", vec![named_ty("Any")])
                         } else if b.ret_type == "Result[Any, Any]" {
                             generic_ty("Result", vec![named_ty("Any"), named_ty("Any")])
+                        } else if b.ret_type == "Ptr[CVoid]" {
+                            generic_ty("Ptr", vec![named_ty("CVoid")])
                         } else if b.ret_type == "Ptr[UInt8]" {
                             generic_ty("Ptr", vec![named_ty("UInt8")])
                         } else if b.ret_type == "MutPtr[UInt8]" {
@@ -9595,6 +9597,49 @@ impl CheckerCtx {
                                     notes: vec!["wrap raw pointer/memory calls in `unsafe { ... }`".into()],
                                     counterexample: BTreeMap::new(),
                                 });
+                            }
+                            if fname == "c_fn_ptr" && args.len() == 1 {
+                                match &args[0].value.kind {
+                                    ExprKind::Ident(target_fn) => {
+                                        if let Some(fdecl) = self.all_fns.get(target_fn) {
+                                            if !fdecl.type_params.is_empty()
+                                                || fdecl.is_async
+                                                || fdecl.params.iter().any(|p| p.is_inout)
+                                            {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0801".into(),
+                                                    message: format!(
+                                                        "`c_fn_ptr({})` requires a concrete synchronous function without `inout` parameters",
+                                                        target_fn
+                                                    ),
+                                                    span: args[0].value.span,
+                                                    notes: vec![],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        } else {
+                                            self.diagnostics.push(Diagnostic {
+                                                code: "E0801".into(),
+                                                message: format!(
+                                                    "`c_fn_ptr` target `{}` is not a top-level function",
+                                                    target_fn
+                                                ),
+                                                span: args[0].value.span,
+                                                notes: vec!["pass the name of a top-level `fn` (capturing closures cannot be converted to C function pointers)".into()],
+                                                counterexample: BTreeMap::new(),
+                                            });
+                                        }
+                                    }
+                                    _ => {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0801".into(),
+                                            message: "`c_fn_ptr` expects a top-level function identifier".into(),
+                                            span: args[0].value.span,
+                                            notes: vec![],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                }
                             }
                             if fname == "offset_of" && args.len() == 2 {
                                 match (&args[0].value.kind, &args[1].value.kind) {

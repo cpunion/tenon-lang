@@ -47,6 +47,7 @@ pub struct PreparedProgram {
     pub vtables: Vec<VtableSpec>,
     pub dyn_interfaces: BTreeMap<String, DynInterfaceLayout>,
     pub drop_impls: Vec<DropSpec>,
+    pub c_callbacks: BTreeSet<String>,
 }
 
 fn named_ty(name: &str) -> TypeExpr {
@@ -499,6 +500,8 @@ struct LowerCtx {
     mono_queue: VecDeque<FnDecl>,
     /// Lifted top-level closure functions synthesized during lowering
     lifted_closures: Vec<FnDecl>,
+    /// Top-level function names converted to C ABI function pointers via `c_fn_ptr(f)`.
+    c_callbacks: BTreeSet<String>,
     /// Counter for unique synthetic temporary / closure names
     next_tmp_id: usize,
     /// Interface dynamic layouts
@@ -1008,6 +1011,9 @@ impl LowerCtx {
                     }
                     if fname == "weak_is_alive" && args.len() == 1 {
                         return named_ty("Bool");
+                    }
+                    if fname == "c_fn_ptr" && args.len() == 1 {
+                        return generic_ty("Ptr", vec![named_ty("CVoid")]);
                     }
                     if fname == "mutex_get" && args.len() == 1 {
                         if let TypeExpr::Named { name, args: ma, .. } =
@@ -4327,6 +4333,18 @@ impl LowerCtx {
                     }
                     // 2. Direct function call OR indirect closure variable call!
                     ExprKind::Ident(fname) => {
+                        if fname == "c_fn_ptr" && args.len() == 1 {
+                            if let ExprKind::Ident(target) = &args[0].value.kind {
+                                self.c_callbacks.insert(target.clone());
+                            }
+                            return Expr {
+                                kind: ExprKind::Call {
+                                    callee: callee.clone(),
+                                    args: args.clone(),
+                                },
+                                span: sp,
+                            };
+                        }
                         if fname == "offset_of" && args.len() == 2 {
                             let off = if let (ExprKind::Ident(tname), ExprKind::Str(field_name)) =
                                 (&args[0].value.kind, &args[1].value.kind)
@@ -6219,6 +6237,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         mono_emitted: BTreeSet::new(),
         mono_queue: VecDeque::new(),
         lifted_closures: Vec::new(),
+        c_callbacks: BTreeSet::new(),
         next_tmp_id: 0,
         dyn_interfaces: BTreeMap::new(),
         defer_stack: Vec::new(),
@@ -6649,5 +6668,6 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         vtables,
         dyn_interfaces: ctx.dyn_interfaces,
         drop_impls,
+        c_callbacks: ctx.c_callbacks,
     })
 }

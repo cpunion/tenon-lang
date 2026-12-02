@@ -7703,3 +7703,236 @@ pub fn main() Int {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn step6_c_abi_byval_structs_and_callbacks() {
+    // Part A: Real libc `qsort` with Tenon callback `c_fn_ptr(cmp_i32)` on BOTH Cranelift JIT AND LLVM AOT -O2!
+    let qsort_src = r#"
+extern "C" fn qsort(base MutPtr[CVoid], nmemb UInt64, size UInt64, compar Ptr[CVoid])
+
+fn cmp_i32(a Ptr[Int32], b Ptr[Int32]) Int32 {
+    let va = unsafe { ptr_read(a) }
+    let vb = unsafe { ptr_read(b) }
+    if va < vb { return -1 as Int32 }
+    if va > vb { return 1 as Int32 }
+    0 as Int32
+}
+
+pub fn main() Int {
+    var arr [Int32; 5] = [42 as Int32, -7 as Int32, 19 as Int32, 3 as Int32, 100 as Int32]
+    unsafe {
+        qsort(mut_ptr_of(arr), 5 as UInt64, 4 as UInt64, c_fn_ptr(cmp_i32))
+    }
+    if arr[0] == (-7 as Int32) && arr[1] == (3 as Int32) && arr[2] == (19 as Int32) && arr[3] == (42 as Int32) && arr[4] == (100 as Int32) {
+        777
+    } else {
+        -1
+    }
+}
+"#;
+    let qprog = tenon_syntax::parse(qsort_src).expect("parse step6 qsort");
+    let qrep = tenon_verify::check_program(&qprog);
+    assert!(qrep.ok, "step6 qsort verify failed: {:?}", qrep.diagnostics);
+
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&qprog).expect("JIT compile step6 qsort");
+        assert_eq!(jit.call_0("main").unwrap(), 777);
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "step6 JIT qsort leaked objects: {:?}", stats);
+    }
+
+    let pid = std::process::id();
+    let qbin = std::env::temp_dir().join(format!("tenon_step6_qsort_{}", pid));
+    let mut qopts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    qopts.apply_verified_mir(&qrep.mir);
+    let (_, qrun) = compile_and_run_for_test(&qprog, &qbin, &qopts).expect("AOT step6 qsort");
+    let _ = fs::remove_file(&qbin);
+    let qout = String::from_utf8_lossy(&qrun.stdout);
+    assert!(
+        qrun.status.success() && qout.contains("main() => 777") && qout.contains("live_objects=0"),
+        "AOT step6 qsort mismatch: status={:?} stdout={} stderr={}",
+        qrun.status,
+        qout,
+        String::from_utf8_lossy(&qrun.stderr)
+    );
+
+    // Part B: Full C ABI by-value @repr(C) structs (8B int, 16B HFA, 16B int, 16B mixed, 32B sret/byval),
+    // C->Tenon callbacks taking/returning by-value structs, and @export by-value structs!
+    let c_helper = r#"
+#include <stdint.h>
+
+typedef struct { int32_t x; int32_t y; } Vec2;
+typedef struct { double x; double y; } Point2D;
+typedef struct { int64_t a; int64_t b; } Pair64;
+typedef struct { int32_t tag; double val; } Mixed;
+typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; } Big4;
+
+extern Vec2 tenon_export_vec2(Vec2 v);
+extern Big4 tenon_export_big4(Big4 b);
+
+Vec2 c_add_vec2(Vec2 a, Vec2 b) {
+    Vec2 r = { a.x + b.x, a.y + b.y };
+    return r;
+}
+
+Point2D c_scale_point(Point2D p, double s) {
+    Point2D r = { p.x * s, p.y * s };
+    return r;
+}
+
+Pair64 c_swap_pair(Pair64 p) {
+    Pair64 r = { p.b, p.a };
+    return r;
+}
+
+Mixed c_bump_mixed(Mixed m, int32_t d) {
+    Mixed r = { m.tag + d, m.val + (double)d };
+    return r;
+}
+
+Big4 c_add_big4(Big4 a, Big4 b) {
+    Big4 r = { a.a + b.a, a.b + b.b, a.c + b.c, a.d + b.d };
+    return r;
+}
+
+int32_t c_apply_i32(int32_t x, int32_t (*cb)(int32_t)) {
+    return cb(x) + cb(x + 1);
+}
+
+Vec2 c_map_vec2(Vec2 v, Vec2 (*cb)(Vec2)) {
+    return cb(v);
+}
+
+Big4 c_map_big4(Big4 b, Big4 (*cb)(Big4)) {
+    return cb(b);
+}
+
+int64_t c_call_tenon_exports(void) {
+    Vec2 v = { 10, 20 };
+    Vec2 vr = tenon_export_vec2(v);
+    Big4 b = { 1, 2, 3, 4 };
+    Big4 br = tenon_export_big4(b);
+    return (int64_t)vr.x + (int64_t)vr.y + br.a + br.b + br.c + br.d;
+}
+"#;
+    let c_path = std::env::temp_dir().join(format!("tenon_step6_cabi_{}.c", pid));
+    fs::write(&c_path, c_helper).expect("write step6 C helper");
+
+    let abi_src = r#"
+@repr(C)
+record Vec2 { x Int32, y Int32 }
+
+@repr(C)
+record Point2D { x Float64, y Float64 }
+
+@repr(C)
+record Pair64 { a Int64, b Int64 }
+
+@repr(C)
+record Mixed { tag Int32, val Float64 }
+
+@repr(C)
+record Big4 { a Int64, b Int64, c Int64, d Int64 }
+
+extern "C" fn c_add_vec2(a Vec2, b Vec2) Vec2
+extern "C" fn c_scale_point(p Point2D, s Float64) Point2D
+extern "C" fn c_swap_pair(p Pair64) Pair64
+extern "C" fn c_bump_mixed(m Mixed, d Int32) Mixed
+extern "C" fn c_add_big4(a Big4, b Big4) Big4
+extern "C" fn c_apply_i32(x Int32, cb Ptr[CVoid]) Int32
+extern "C" fn c_map_vec2(v Vec2, cb Ptr[CVoid]) Vec2
+extern "C" fn c_map_big4(b Big4, cb Ptr[CVoid]) Big4
+extern "C" fn c_call_tenon_exports() Int64
+
+fn cb_triple(x Int32) Int32 {
+    x * (3 as Int32)
+}
+
+fn cb_flip_vec2(v Vec2) Vec2 {
+    Vec2 { x = v.y * (2 as Int32), y = v.x + (5 as Int32) }
+}
+
+fn cb_inc_big4(b Big4) Big4 {
+    Big4 { a = b.a + 10, b = b.b + 20, c = b.c + 30, d = b.d + 40 }
+}
+
+@export("tenon_export_vec2")
+pub fn exp_vec2(v Vec2) Vec2 {
+    Vec2 { x = v.x + (1 as Int32), y = v.y + (2 as Int32) }
+}
+
+@export("tenon_export_big4")
+pub fn exp_big4(b Big4) Big4 {
+    Big4 { a = b.a * 10, b = b.b * 10, c = b.c * 10, d = b.d * 10 }
+}
+
+pub fn main() Int {
+    let v = unsafe { c_add_vec2(Vec2 { x = 3 as Int32, y = 4 as Int32 }, Vec2 { x = 10 as Int32, y = 20 as Int32 }) }
+    if v.x != (13 as Int32) || v.y != (24 as Int32) { return -1 }
+
+    let pt = unsafe { c_scale_point(Point2D { x = 1.5, y = -2.25 }, 4.0) }
+    if pt.x != 6.0 || pt.y != -9.0 { return -2 }
+
+    let pr = unsafe { c_swap_pair(Pair64 { a = 111, b = 222 }) }
+    if pr.a != 222 || pr.b != 111 { return -3 }
+
+    let mx = unsafe { c_bump_mixed(Mixed { tag = 7 as Int32, val = 2.5 }, 3 as Int32) }
+    if mx.tag != (10 as Int32) || mx.val != 5.5 { return -4 }
+
+    let bg = unsafe {
+        c_add_big4(
+            Big4 { a = 1, b = 2, c = 3, d = 4 },
+            Big4 { a = 10, b = 20, c = 30, d = 40 },
+        )
+    }
+    if bg.a != 11 || bg.b != 22 || bg.c != 33 || bg.d != 44 { return -5 }
+
+    // Callbacks: scalar, 8B by-value struct, 32B sret/byval struct
+    let r_cb = unsafe { c_apply_i32(4 as Int32, c_fn_ptr(cb_triple)) }
+    // 4*3 + 5*3 = 27
+    if r_cb != (27 as Int32) { return -6 }
+
+    let v_cb = unsafe { c_map_vec2(Vec2 { x = 7 as Int32, y = 9 as Int32 }, c_fn_ptr(cb_flip_vec2)) }
+    if v_cb.x != (18 as Int32) || v_cb.y != (12 as Int32) { return -7 }
+
+    let b_cb = unsafe { c_map_big4(Big4 { a = 1, b = 2, c = 3, d = 4 }, c_fn_ptr(cb_inc_big4)) }
+    if b_cb.a != 11 || b_cb.b != 22 || b_cb.c != 33 || b_cb.d != 44 { return -8 }
+
+    // C calling @export Tenon functions with by-value Vec2 & Big4:
+    // (11 + 22) + (10 + 20 + 30 + 40) = 133
+    let exp_sum = unsafe { c_call_tenon_exports() }
+    if exp_sum != 133 { return -9 }
+
+    666
+}
+"#;
+    let aprog = tenon_syntax::parse(abi_src).expect("parse step6 c abi");
+    let arep = tenon_verify::check_program(&aprog);
+    assert!(arep.ok, "step6 c abi verify failed: {:?}", arep.diagnostics);
+
+    let abin = std::env::temp_dir().join(format!("tenon_step6_cabi_{}", pid));
+    let mut aopts = BuildOptions {
+        opt_level: "O2".into(),
+        extra_c_sources: vec![c_path.clone()],
+        ..Default::default()
+    };
+    aopts.apply_verified_mir(&arep.mir);
+    let (_, arun) = compile_and_run_for_test(&aprog, &abin, &aopts).expect("AOT step6 c abi");
+    let _ = fs::remove_file(&abin);
+    let _ = fs::remove_file(&c_path);
+    let aout = String::from_utf8_lossy(&arun.stdout);
+    assert!(
+        arun.status.success() && aout.contains("main() => 666") && aout.contains("live_objects=0"),
+        "AOT step6 c abi mismatch: status={:?} stdout={} stderr={}",
+        arun.status,
+        aout,
+        String::from_utf8_lossy(&arun.stderr)
+    );
+}

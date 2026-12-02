@@ -1060,6 +1060,228 @@ pub fn compile_and_run_for_test(
     Ok((art, out))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CAbiArch {
+    Aarch64,
+    X86_64SysV,
+    X86_64Win64,
+}
+
+impl CAbiArch {
+    fn from_triple(triple: Option<&str>) -> Self {
+        if let Some(t) = triple {
+            let tl = t.to_ascii_lowercase();
+            if tl.contains("aarch64") || tl.contains("arm64") {
+                return Self::Aarch64;
+            }
+            if tl.contains("windows") || tl.contains("msvc") || tl.contains("mingw") {
+                return Self::X86_64Win64;
+            }
+            if tl.contains("x86_64") || tl.contains("amd64") {
+                return Self::X86_64SysV;
+            }
+        }
+        if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else if cfg!(target_os = "windows") {
+            Self::X86_64Win64
+        } else {
+            Self::X86_64SysV
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CAbiStructMode {
+    /// Passed and returned directly as a single LLVM register value (e.g. `i64`, `[2 x i64]`, `[2 x double]`, `[4 x float]`).
+    Direct { llvm_ty: String, slot_bytes: usize },
+    /// SysV x86_64 two-eightbyte register pair: passed as 2 scalar params `(eb0, eb1)`, returned as `{ eb0, eb1 }`.
+    Pair { eb0: String, eb1: String },
+    /// Indirect memory pass: param via `ptr` (or `ptr byval([size x i8]) align <align>` on SysV x86_64);
+    /// return via hidden first `ptr sret([size x i8]) align <align>` parameter with `void` return.
+    Indirect { size: usize, align: usize, use_byval: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CAbiLeafKind {
+    F32,
+    F64,
+    Int,
+}
+
+fn collect_c_abi_leaves(
+    ty: &TypeExpr,
+    base_off: usize,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    out: &mut Vec<(usize, usize, CAbiLeafKind)>,
+) {
+    let resolved = resolve_alias_ty(ty, aliases);
+    match resolved {
+        TypeExpr::Named { name, args, .. } => {
+            if let Some(sk) = ScalarKind::from_name(&name) {
+                let kind = match sk {
+                    ScalarKind::F32 => CAbiLeafKind::F32,
+                    ScalarKind::F64 => CAbiLeafKind::F64,
+                    _ => CAbiLeafKind::Int,
+                };
+                out.push((base_off, sk.byte_size(), kind));
+            } else if name == "Bool" {
+                out.push((base_off, 1, CAbiLeafKind::Int));
+            } else if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr") {
+                out.push((base_off, 8, CAbiLeafKind::Int));
+            } else if args.is_empty() {
+                if let Some(cl) = records.get(&name).and_then(|r| r.c_layout.as_ref()) {
+                    for f in &cl.fields {
+                        collect_c_abi_leaves(&f.ty, base_off + f.byte_offset, aliases, records, out);
+                    }
+                } else {
+                    out.push((base_off, 8, CAbiLeafKind::Int));
+                }
+            } else {
+                out.push((base_off, 8, CAbiLeafKind::Int));
+            }
+        }
+        TypeExpr::Array { elem, len, .. } => {
+            let mut one = Vec::new();
+            collect_c_abi_leaves(&elem, 0, aliases, records, &mut one);
+            let elem_sz = one
+                .iter()
+                .map(|(o, s, _)| o + s)
+                .max()
+                .unwrap_or(8);
+            for i in 0..len {
+                for &(o, s, k) in &one {
+                    out.push((base_off + i * elem_sz + o, s, k));
+                }
+            }
+        }
+        _ => out.push((base_off, 8, CAbiLeafKind::Int)),
+    }
+}
+
+fn c_struct_layout_of_ty(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> Option<StructByteLayout> {
+    match resolve_alias_ty(ty, aliases) {
+        TypeExpr::Named { name, args, .. } if args.is_empty() => {
+            records.get(&name).and_then(|r| r.c_layout.clone())
+        }
+        _ => None,
+    }
+}
+
+fn classify_c_struct_abi(
+    arch: CAbiArch,
+    lay: &StructByteLayout,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> CAbiStructMode {
+    let sz = lay.size.max(1);
+    let align = lay.align.max(1);
+    let mut leaves = Vec::new();
+    for f in &lay.fields {
+        collect_c_abi_leaves(&f.ty, f.byte_offset, aliases, records, &mut leaves);
+    }
+    match arch {
+        CAbiArch::Aarch64 => {
+            if !lay.is_packed && !lay.is_union && !leaves.is_empty() && leaves.len() <= 4 {
+                if leaves.iter().all(|&(_, _, k)| k == CAbiLeafKind::F32) && sz == leaves.len() * 4 {
+                    let ty = if leaves.len() == 1 {
+                        "float".to_string()
+                    } else {
+                        format!("[{} x float]", leaves.len())
+                    };
+                    return CAbiStructMode::Direct { llvm_ty: ty, slot_bytes: sz };
+                }
+                if leaves.iter().all(|&(_, _, k)| k == CAbiLeafKind::F64) && sz == leaves.len() * 8 {
+                    let ty = if leaves.len() == 1 {
+                        "double".to_string()
+                    } else {
+                        format!("[{} x double]", leaves.len())
+                    };
+                    return CAbiStructMode::Direct { llvm_ty: ty, slot_bytes: sz };
+                }
+            }
+            if sz <= 1 {
+                CAbiStructMode::Direct { llvm_ty: "i8".into(), slot_bytes: 1 }
+            } else if sz <= 2 {
+                CAbiStructMode::Direct { llvm_ty: "i16".into(), slot_bytes: 2 }
+            } else if sz <= 4 {
+                CAbiStructMode::Direct { llvm_ty: "i32".into(), slot_bytes: 4 }
+            } else if sz <= 8 {
+                CAbiStructMode::Direct { llvm_ty: "i64".into(), slot_bytes: 8 }
+            } else if sz <= 16 {
+                CAbiStructMode::Direct { llvm_ty: "[2 x i64]".into(), slot_bytes: 16 }
+            } else {
+                CAbiStructMode::Indirect { size: sz, align, use_byval: false }
+            }
+        }
+        CAbiArch::X86_64SysV => {
+            if sz > 16 || lay.is_packed {
+                return CAbiStructMode::Indirect { size: sz, align, use_byval: true };
+            }
+            let classify_eb = |eb_idx: usize| -> String {
+                let start = eb_idx * 8;
+                let end = sz.min(start + 8);
+                let mut any_int = false;
+                let mut f32_cnt = 0usize;
+                let mut f64_cnt = 0usize;
+                let mut max_end = start;
+                for &(off, lsz, kind) in &leaves {
+                    let lend = off + lsz;
+                    if lend > start && off < end {
+                        if lend.min(end) > max_end {
+                            max_end = lend.min(end);
+                        }
+                        match kind {
+                            CAbiLeafKind::Int => any_int = true,
+                            CAbiLeafKind::F32 => f32_cnt += 1,
+                            CAbiLeafKind::F64 => f64_cnt += 1,
+                        }
+                    }
+                }
+                if !any_int && (f32_cnt > 0 || f64_cnt > 0) {
+                    if f64_cnt > 0 {
+                        "double".to_string()
+                    } else if f32_cnt >= 2 {
+                        "<2 x float>".to_string()
+                    } else {
+                        "float".to_string()
+                    }
+                } else {
+                    let span = (max_end.saturating_sub(start)).max(1);
+                    if span <= 1 {
+                        "i8".to_string()
+                    } else if span <= 2 {
+                        "i16".to_string()
+                    } else if span <= 4 {
+                        "i32".to_string()
+                    } else {
+                        "i64".to_string()
+                    }
+                }
+            };
+            let eb0 = classify_eb(0);
+            if sz <= 8 {
+                CAbiStructMode::Direct { llvm_ty: eb0, slot_bytes: 8 }
+            } else {
+                let eb1 = classify_eb(1);
+                CAbiStructMode::Pair { eb0, eb1 }
+            }
+        }
+        CAbiArch::X86_64Win64 => match sz {
+            1 => CAbiStructMode::Direct { llvm_ty: "i8".into(), slot_bytes: 1 },
+            2 => CAbiStructMode::Direct { llvm_ty: "i16".into(), slot_bytes: 2 },
+            4 => CAbiStructMode::Direct { llvm_ty: "i32".into(), slot_bytes: 4 },
+            8 => CAbiStructMode::Direct { llvm_ty: "i64".into(), slot_bytes: 8 },
+            _ => CAbiStructMode::Indirect { size: sz, align, use_byval: false },
+        },
+    }
+}
+
 fn llvm_c_abi_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> &'static str {
     match resolve_alias_ty(ty, aliases) {
         TypeExpr::Named { name, .. } => match ScalarKind::from_name(&name) {
@@ -1080,19 +1302,150 @@ fn llvm_c_abi_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> &'sta
     }
 }
 
-fn emit_export_wrapper(
+fn llvm_c_decl_sig(
+    params: &[ParamDecl],
+    ret_ty: Option<&TypeExpr>,
+    is_variadic: bool,
+    arch: CAbiArch,
+    aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+) -> (String, Vec<String>) {
+    let mut ptypes: Vec<String> = Vec::new();
+    let ret_llvm = if let Some(rt) = ret_ty {
+        if let Some(lay) = c_struct_layout_of_ty(rt, aliases, records) {
+            match classify_c_struct_abi(arch, &lay, aliases, records) {
+                CAbiStructMode::Direct { llvm_ty, .. } => llvm_ty,
+                CAbiStructMode::Pair { eb0, eb1 } => format!("{{ {}, {} }}", eb0, eb1),
+                CAbiStructMode::Indirect { size, align, .. } => {
+                    ptypes.push(format!("ptr sret([{} x i8]) align {}", size, align));
+                    "void".to_string()
+                }
+            }
+        } else {
+            llvm_c_abi_type(rt, aliases).to_string()
+        }
+    } else {
+        "void".to_string()
+    };
+    for p in params {
+        if let Some(lay) = c_struct_layout_of_ty(&p.ty, aliases, records) {
+            match classify_c_struct_abi(arch, &lay, aliases, records) {
+                CAbiStructMode::Direct { llvm_ty, .. } => ptypes.push(llvm_ty),
+                CAbiStructMode::Pair { eb0, eb1 } => {
+                    ptypes.push(eb0);
+                    ptypes.push(eb1);
+                }
+                CAbiStructMode::Indirect { size, align, use_byval } => {
+                    if use_byval {
+                        ptypes.push(format!("ptr byval([{} x i8]) align {}", size, align));
+                    } else {
+                        ptypes.push("ptr".to_string());
+                    }
+                }
+            }
+        } else {
+            ptypes.push(llvm_c_abi_type(&p.ty, aliases).to_string());
+        }
+    }
+    if is_variadic {
+        ptypes.push("...".to_string());
+    }
+    (ret_llvm, ptypes)
+}
+
+fn emit_c_abi_wrapper(
     f: &FnDecl,
     cname: &str,
+    internal: bool,
+    arch: CAbiArch,
     aliases: &BTreeMap<String, TypeExpr>,
+    records: &BTreeMap<String, LlvmRecordLayout>,
+    has_drops: bool,
 ) -> String {
-    let ret_llvm = match &f.ret_ty {
-        Some(rt) => llvm_c_abi_type(rt, aliases),
-        None => "void",
-    };
     let mut sig_params = Vec::new();
     let mut conv_lines = String::new();
     let mut call_args = Vec::new();
+    let mut temp_objs: Vec<String> = Vec::new();
+
+    if has_drops {
+        conv_lines.push_str("  call void @__tenon_init_drops()\n");
+    }
+
+    let ret_struct = f
+        .ret_ty
+        .as_ref()
+        .and_then(|rt| c_struct_layout_of_ty(rt, aliases, records))
+        .map(|lay| {
+            let mode = classify_c_struct_abi(arch, &lay, aliases, records);
+            (lay, mode)
+        });
+
+    let (ret_llvm, has_sret) = match &ret_struct {
+        Some((_, CAbiStructMode::Direct { llvm_ty, .. })) => (llvm_ty.clone(), false),
+        Some((_, CAbiStructMode::Pair { eb0, eb1 })) => (format!("{{ {}, {} }}", eb0, eb1), false),
+        Some((_, CAbiStructMode::Indirect { size, align, .. })) => {
+            sig_params.push(format!("ptr sret([{} x i8]) align {} %c_sret", size, align));
+            ("void".to_string(), true)
+        }
+        None => (
+            match &f.ret_ty {
+                Some(rt) => llvm_c_abi_type(rt, aliases).to_string(),
+                None => "void".to_string(),
+            },
+            false,
+        ),
+    };
+
     for (i, p) in f.params.iter().enumerate() {
+        if let Some(lay) = c_struct_layout_of_ty(&p.ty, aliases, records) {
+            let mode = classify_c_struct_abi(arch, &lay, aliases, records);
+            let obj = format!("%tn_obj_{}", i);
+            let dp_i = format!("%tn_dpi_{}", i);
+            let dp = format!("%tn_dp_{}", i);
+            conv_lines.push_str(&format!(
+                "  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n",
+                obj, lay.size, dp_i, obj, dp, dp_i
+            ));
+            match mode {
+                CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                    let arg = format!("%c_arg_{}", i);
+                    sig_params.push(format!("{} {}", llvm_ty, arg));
+                    let tmp = format!("%c_tmp_{}", i);
+                    let alloc_sz = slot_bytes.max(lay.size).max(8);
+                    conv_lines.push_str(&format!(
+                        "  {} = alloca [{} x i8], align {}\n  store {} {}, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        tmp, alloc_sz, lay.align.max(8), llvm_ty, arg, tmp, dp, tmp, lay.size
+                    ));
+                }
+                CAbiStructMode::Pair { eb0, eb1 } => {
+                    let a0 = format!("%c_arg_{}_0", i);
+                    let a1 = format!("%c_arg_{}_1", i);
+                    sig_params.push(format!("{} {}", eb0, a0));
+                    sig_params.push(format!("{} {}", eb1, a1));
+                    let tmp = format!("%c_tmp_{}", i);
+                    let p1 = format!("%c_tmp1_{}", i);
+                    conv_lines.push_str(&format!(
+                        "  {} = alloca [16 x i8], align 8\n  store {} {}, ptr {}\n  {} = getelementptr i8, ptr {}, i64 8\n  store {} {}, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        tmp, eb0, a0, tmp, p1, tmp, eb1, a1, p1, dp, tmp, lay.size
+                    ));
+                }
+                CAbiStructMode::Indirect { size, align, use_byval } => {
+                    let arg = format!("%c_arg_{}", i);
+                    if use_byval {
+                        sig_params.push(format!("ptr byval([{} x i8]) align {} {}", size, align, arg));
+                    } else {
+                        sig_params.push(format!("ptr {}", arg));
+                    }
+                    conv_lines.push_str(&format!(
+                        "  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        dp, arg, lay.size
+                    ));
+                }
+            }
+            call_args.push(format!("i64 {}", obj));
+            temp_objs.push(obj);
+            continue;
+        }
         let cty = llvm_c_abi_type(&p.ty, aliases);
         let arg = format!("%c_arg_{}", i);
         sig_params.push(format!("{} {}", cty, arg));
@@ -1126,40 +1479,75 @@ fn emit_export_wrapper(
         }
         call_args.push(format!("i64 {}", tn_val));
     }
+
     let mut body = conv_lines;
     body.push_str(&format!(
         "  %raw_ret = call i64 @tenon_fn_{}({})\n",
         sanitize(&f.name),
         call_args.join(", ")
     ));
-    match ret_llvm {
-        "void" => body.push_str("  ret void\n"),
-        "i8" | "i16" | "i32" => {
-            body.push_str(&format!(
-                "  %out = trunc i64 %raw_ret to {}\n  ret {} %out\n",
-                ret_llvm, ret_llvm
-            ));
+    for t in &temp_objs {
+        body.push_str(&format!("  call void @__tn_rc_dec(i64 {})\n", t));
+    }
+
+    if let Some((lay, mode)) = ret_struct {
+        body.push_str(
+            "  %ret_dpi = call i64 @tenon_cstruct_data_ptr(i64 %raw_ret)\n  %ret_dp = inttoptr i64 %ret_dpi to ptr\n",
+        );
+        match mode {
+            CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                let alloc_sz = slot_bytes.max(lay.size).max(8);
+                body.push_str(&format!(
+                    "  %ret_tmp = alloca [{} x i8], align {}\n  store [{} x i8] zeroinitializer, ptr %ret_tmp\n  call void @llvm.memcpy.p0.p0.i64(ptr %ret_tmp, ptr %ret_dp, i64 {}, i1 false)\n  %out = load {}, ptr %ret_tmp\n  call void @__tn_rc_dec(i64 %raw_ret)\n  ret {} %out\n",
+                    alloc_sz, lay.align.max(8), alloc_sz, lay.size, llvm_ty, llvm_ty
+                ));
+            }
+            CAbiStructMode::Pair { eb0, eb1 } => {
+                body.push_str(&format!(
+                    "  %ret_tmp = alloca [16 x i8], align 8\n  store [16 x i8] zeroinitializer, ptr %ret_tmp\n  call void @llvm.memcpy.p0.p0.i64(ptr %ret_tmp, ptr %ret_dp, i64 {}, i1 false)\n  %r0 = load {}, ptr %ret_tmp\n  %ret_p1 = getelementptr i8, ptr %ret_tmp, i64 8\n  %r1 = load {}, ptr %ret_p1\n  %agg0 = insertvalue {{ {}, {} }} undef, {} %r0, 0\n  %agg1 = insertvalue {{ {}, {} }} %agg0, {} %r1, 1\n  call void @__tn_rc_dec(i64 %raw_ret)\n  ret {{ {}, {} }} %agg1\n",
+                    lay.size, eb0, eb1, eb0, eb1, eb0, eb0, eb1, eb1, eb0, eb1
+                ));
+            }
+            CAbiStructMode::Indirect { .. } => {
+                let _ = has_sret;
+                body.push_str(&format!(
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr %c_sret, ptr %ret_dp, i64 {}, i1 false)\n  call void @__tn_rc_dec(i64 %raw_ret)\n  ret void\n",
+                    lay.size
+                ));
+            }
         }
-        "i1" => {
-            body.push_str("  %out = icmp ne i64 %raw_ret, 0\n  ret i1 %out\n");
-        }
-        "float" => {
-            body.push_str(
-                "  %r32 = trunc i64 %raw_ret to i32\n  %out = bitcast i32 %r32 to float\n  ret float %out\n",
-            );
-        }
-        "double" => {
-            body.push_str("  %out = bitcast i64 %raw_ret to double\n  ret double %out\n");
-        }
-        "ptr" => {
-            body.push_str("  %out = inttoptr i64 %raw_ret to ptr\n  ret ptr %out\n");
-        }
-        _ => {
-            body.push_str("  ret i64 %raw_ret\n");
+    } else {
+        match ret_llvm.as_str() {
+            "void" => body.push_str("  ret void\n"),
+            "i8" | "i16" | "i32" => {
+                body.push_str(&format!(
+                    "  %out = trunc i64 %raw_ret to {}\n  ret {} %out\n",
+                    ret_llvm, ret_llvm
+                ));
+            }
+            "i1" => {
+                body.push_str("  %out = icmp ne i64 %raw_ret, 0\n  ret i1 %out\n");
+            }
+            "float" => {
+                body.push_str(
+                    "  %r32 = trunc i64 %raw_ret to i32\n  %out = bitcast i32 %r32 to float\n  ret float %out\n",
+                );
+            }
+            "double" => {
+                body.push_str("  %out = bitcast i64 %raw_ret to double\n  ret double %out\n");
+            }
+            "ptr" => {
+                body.push_str("  %out = inttoptr i64 %raw_ret to ptr\n  ret ptr %out\n");
+            }
+            _ => {
+                body.push_str("  ret i64 %raw_ret\n");
+            }
         }
     }
+    let linkage = if internal { "internal " } else { "" };
     format!(
-        "define {} @{}({}) {{\nentry:\n{}}}\n",
+        "define {}{} @{}({}) {{\nentry:\n{}}}\n",
+        linkage,
         ret_llvm,
         cname,
         sig_params.join(", "),
@@ -1366,14 +1754,19 @@ pub fn emit_llvm_ir_with_build_options(
             },
         );
     }
+    let c_abi_arch = CAbiArch::from_triple(target_triple);
     for (ename, ef) in &extern_fns {
+        let ret_is_cstruct = ef
+            .ret_ty
+            .as_ref()
+            .is_some_and(|rt| c_struct_layout_of_ty(rt, &alias_bases, &records).is_some());
         fn_metas.insert(
             ename.clone(),
             LlvmFnMeta {
                 params_inout: vec![false; ef.params.len()],
                 param_tys: ef.params.iter().map(|p| p.ty.clone()).collect(),
                 ret_ty: ef.ret_ty.clone(),
-                returns_rc: false,
+                returns_rc: ret_is_cstruct,
             },
         );
     }
@@ -1565,6 +1958,7 @@ pub fn emit_llvm_ir_with_build_options(
         cg.source_files = &program.source_files;
         cg.drop_tags = &drop_tags;
         cg.has_drops = !drop_registrations.is_empty();
+        cg.c_abi_arch = c_abi_arch;
         let is_bare_target = opts
             .resolved_target
             .as_ref()
@@ -1651,7 +2045,28 @@ pub fn emit_llvm_ir_with_build_options(
             fn_defs.push('\n');
         }
         if let Some(cname) = extract_export_name(&f.attrs, &f.name) {
-            fn_defs.push_str(&emit_export_wrapper(f, &cname, &alias_bases));
+            fn_defs.push_str(&emit_c_abi_wrapper(
+                f,
+                &cname,
+                false,
+                c_abi_arch,
+                &alias_bases,
+                &records,
+                !drop_registrations.is_empty(),
+            ));
+            fn_defs.push('\n');
+        }
+        if prepared.c_callbacks.contains(&f.name) {
+            let ccb_sym = format!("__tenon_ccb_{}", sanitize(&f.name));
+            fn_defs.push_str(&emit_c_abi_wrapper(
+                f,
+                &ccb_sym,
+                true,
+                c_abi_arch,
+                &alias_bases,
+                &records,
+                false,
+            ));
             fn_defs.push('\n');
         }
     }
@@ -1729,6 +2144,7 @@ pub fn emit_llvm_ir_with_build_options(
         );
         cg.drop_tags = &drop_tags;
         cg.has_drops = !drop_registrations.is_empty();
+        cg.c_abi_arch = c_abi_arch;
         fn_defs.push_str(&cg.emit_async_fn(f)?);
         fn_defs.push('\n');
     }
@@ -1837,18 +2253,14 @@ pub fn emit_llvm_ir_with_build_options(
         ir.push_str(&format!("declare i64 @{}({})\n", spec.c_symbol, params));
     }
     for ef in extern_fns.values() {
-        let ret_llvm = match &ef.ret_ty {
-            Some(rt) => llvm_c_abi_type(rt, &alias_bases),
-            None => "void",
-        };
-        let mut ptypes: Vec<&str> = ef
-            .params
-            .iter()
-            .map(|p| llvm_c_abi_type(&p.ty, &alias_bases))
-            .collect();
-        if ef.is_variadic {
-            ptypes.push("...");
-        }
+        let (ret_llvm, ptypes) = llvm_c_decl_sig(
+            &ef.params,
+            ef.ret_ty.as_ref(),
+            ef.is_variadic,
+            c_abi_arch,
+            &alias_bases,
+            &records,
+        );
         ir.push_str(&format!(
             "declare {} @{}({})\n",
             ret_llvm,
@@ -2058,6 +2470,7 @@ struct LlvmFnGen<'a> {
     source_files: &'a [String],
     drop_tags: &'a BTreeSet<i64>,
     has_drops: bool,
+    c_abi_arch: CAbiArch,
     enable_trace: bool,
     trace_active: bool,
     terminated: bool,
@@ -2161,6 +2574,7 @@ impl<'a> LlvmFnGen<'a> {
             source_files: &[],
             drop_tags: &EMPTY_DROP_TAGS,
             has_drops: false,
+            c_abi_arch: CAbiArch::from_triple(None),
             enable_trace: false,
             trace_active: false,
             terminated: false,
@@ -2791,7 +3205,29 @@ impl<'a> LlvmFnGen<'a> {
     ) -> Result<String, String> {
         let tscope = self.temp_rc_scopes.len();
         self.temp_rc_scopes.push(Vec::new());
-        let mut c_args = Vec::with_capacity(args.len());
+        let mut c_args = Vec::with_capacity(args.len() + 2);
+
+        let ret_struct = ef
+            .ret_ty
+            .as_ref()
+            .and_then(|rt| c_struct_layout_of_ty(rt, self.alias_bases, self.records))
+            .map(|lay| {
+                let mode = classify_c_struct_abi(self.c_abi_arch, &lay, self.alias_bases, self.records);
+                (lay, mode)
+            });
+
+        let mut sret_slot: Option<(String, usize)> = None;
+        if let Some((lay, CAbiStructMode::Indirect { size, align, .. })) = &ret_struct {
+            self.slot_id += 1;
+            let sret_p = format!("%csret_{}", self.slot_id);
+            self.entry_allocas.push_str(&format!(
+                "  {} = alloca [{} x i8], align {}\n",
+                sret_p, size, align
+            ));
+            c_args.push(format!("ptr sret([{} x i8]) align {} {}", size, align, sret_p));
+            sret_slot = Some((sret_p, lay.size));
+        }
+
         for (i, a) in args.iter().enumerate() {
             let mut atemps = Vec::new();
             let raw = self.lower_expr_borrowed(&a.value, &mut atemps)?;
@@ -2800,6 +3236,71 @@ impl<'a> LlvmFnGen<'a> {
                 return Ok("0".into());
             }
             self.temp_rc_scopes[tscope].extend(atemps);
+            if let Some(p) = ef.params.get(i) {
+                if let Some(lay) = c_struct_layout_of_ty(&p.ty, self.alias_bases, self.records) {
+                    let mode = classify_c_struct_abi(self.c_abi_arch, &lay, self.alias_bases, self.records);
+                    let dpi = self.fresh_tmp();
+                    let dp = self.fresh_tmp();
+                    self.code.push_str(&format!(
+                        "  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n",
+                        dpi, raw, dp, dpi
+                    ));
+                    match mode {
+                        CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                            let alloc_sz = slot_bytes.max(lay.size).max(8);
+                            self.slot_id += 1;
+                            let tmp = format!("%carg_s_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [{} x i8], align {}\n",
+                                tmp,
+                                alloc_sz,
+                                lay.align.max(8)
+                            ));
+                            let val = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  store [{} x i8] zeroinitializer, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n  {} = load {}, ptr {}\n",
+                                alloc_sz, tmp, tmp, dp, lay.size, val, llvm_ty, tmp
+                            ));
+                            c_args.push(format!("{} {}", llvm_ty, val));
+                        }
+                        CAbiStructMode::Pair { eb0, eb1 } => {
+                            self.slot_id += 1;
+                            let tmp = format!("%carg_p_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [16 x i8], align 8\n",
+                                tmp
+                            ));
+                            let v0 = self.fresh_tmp();
+                            let p1 = self.fresh_tmp();
+                            let v1 = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  store [16 x i8] zeroinitializer, ptr {}\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n  {} = load {}, ptr {}\n  {} = getelementptr i8, ptr {}, i64 8\n  {} = load {}, ptr {}\n",
+                                tmp, tmp, dp, lay.size, v0, eb0, tmp, p1, tmp, v1, eb1, p1
+                            ));
+                            c_args.push(format!("{} {}", eb0, v0));
+                            c_args.push(format!("{} {}", eb1, v1));
+                        }
+                        CAbiStructMode::Indirect { size, align, use_byval } => {
+                            self.slot_id += 1;
+                            let tmp = format!("%carg_b_{}", self.slot_id);
+                            self.entry_allocas.push_str(&format!(
+                                "  {} = alloca [{} x i8], align {}\n",
+                                tmp, size, align
+                            ));
+                            self.code.push_str(&format!(
+                                "  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                                tmp, dp, lay.size
+                            ));
+                            if use_byval {
+                                c_args.push(format!("ptr byval([{} x i8]) align {} {}", size, align, tmp));
+                            } else {
+                                c_args.push(format!("ptr {}", tmp));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
             let cty = if let Some(p) = ef.params.get(i) {
                 llvm_c_abi_type(&p.ty, self.alias_bases)
             } else {
@@ -2846,22 +3347,87 @@ impl<'a> LlvmFnGen<'a> {
             c_args.push(format!("{} {}", cty, cv));
         }
         let temps = self.temp_rc_scopes.pop().unwrap();
-        let ret_llvm = match &ef.ret_ty {
-            Some(rt) => llvm_c_abi_type(rt, self.alias_bases),
-            None => "void",
-        };
+        let (ret_llvm, decl_ptypes) = llvm_c_decl_sig(
+            &ef.params,
+            ef.ret_ty.as_ref(),
+            ef.is_variadic,
+            self.c_abi_arch,
+            self.alias_bases,
+            self.records,
+        );
         let sig_str = if ef.is_variadic {
-            let mut ps: Vec<&str> = ef
-                .params
-                .iter()
-                .map(|p| llvm_c_abi_type(&p.ty, self.alias_bases))
-                .collect();
-            ps.push("...");
-            format!("{} ({})", ret_llvm, ps.join(", "))
+            format!("{} ({})", ret_llvm, decl_ptypes.join(", "))
         } else {
-            ret_llvm.to_string()
+            ret_llvm.clone()
         };
-        let out = if ret_llvm == "void" {
+
+        let out = if let Some((lay, mode)) = ret_struct {
+            let res_obj = self.fresh_tmp();
+            let dst_dpi = self.fresh_tmp();
+            let dst_dp = self.fresh_tmp();
+            match mode {
+                CAbiStructMode::Direct { llvm_ty, slot_bytes } => {
+                    let rv = self.fresh_tmp();
+                    self.slot_id += 1;
+                    let tmp = format!("%cret_s_{}", self.slot_id);
+                    let alloc_sz = slot_bytes.max(lay.size).max(8);
+                    self.entry_allocas.push_str(&format!(
+                        "  {} = alloca [{} x i8], align {}\n",
+                        tmp,
+                        alloc_sz,
+                        lay.align.max(8)
+                    ));
+                    self.code.push_str(&format!(
+                        "  {} = call {} @{}({})\n  store {} {}, ptr {}\n  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        rv, sig_str, ef.name, c_args.join(", "),
+                        llvm_ty, rv, tmp,
+                        res_obj, lay.size,
+                        dst_dpi, res_obj,
+                        dst_dp, dst_dpi,
+                        dst_dp, tmp, lay.size
+                    ));
+                    res_obj
+                }
+                CAbiStructMode::Pair { eb0, eb1 } => {
+                    let rv = self.fresh_tmp();
+                    let r0 = self.fresh_tmp();
+                    let r1 = self.fresh_tmp();
+                    let p1 = self.fresh_tmp();
+                    self.slot_id += 1;
+                    let tmp = format!("%cret_p_{}", self.slot_id);
+                    self.entry_allocas.push_str(&format!(
+                        "  {} = alloca [16 x i8], align 8\n",
+                        tmp
+                    ));
+                    self.code.push_str(&format!(
+                        "  {} = call {} @{}({})\n  {} = extractvalue {{ {}, {} }} {}, 0\n  {} = extractvalue {{ {}, {} }} {}, 1\n  store {} {}, ptr {}\n  {} = getelementptr i8, ptr {}, i64 8\n  store {} {}, ptr {}\n  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        rv, sig_str, ef.name, c_args.join(", "),
+                        r0, eb0, eb1, rv,
+                        r1, eb0, eb1, rv,
+                        eb0, r0, tmp,
+                        p1, tmp,
+                        eb1, r1, p1,
+                        res_obj, lay.size,
+                        dst_dpi, res_obj,
+                        dst_dp, dst_dpi,
+                        dst_dp, tmp, lay.size
+                    ));
+                    res_obj
+                }
+                CAbiStructMode::Indirect { .. } => {
+                    let (sret_p, copy_sz) = sret_slot.unwrap();
+                    self.code.push_str(&format!(
+                        "  call {} @{}({})\n  {} = call i64 @tenon_cstruct_alloc(i64 {})\n  {} = call i64 @tenon_cstruct_data_ptr(i64 {})\n  {} = inttoptr i64 {} to ptr\n  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false)\n",
+                        sig_str, ef.name, c_args.join(", "),
+                        res_obj, copy_sz,
+                        dst_dpi, res_obj,
+                        dst_dp, dst_dpi,
+                        dst_dp, sret_p, copy_sz
+                    ));
+                    res_obj
+                }
+            }
+        } else if ret_llvm == "void" {
             self.code.push_str(&format!(
                 "  call {} @{}({})\n",
                 sig_str,
@@ -2882,7 +3448,7 @@ impl<'a> LlvmFnGen<'a> {
                 .ret_ty
                 .as_ref()
                 .and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
-            match ret_llvm {
+            match ret_llvm.as_str() {
                 "i8" | "i16" | "i32" => {
                     let ext = if sk.is_some_and(|k| k.is_unsigned()) { "zext" } else { "sext" };
                     let o = self.fresh_tmp();
@@ -4758,6 +5324,9 @@ impl<'a> LlvmFnGen<'a> {
                     }
                     if f == "weak_is_alive" && args.len() == 1 {
                         return named_ty("Bool");
+                    }
+                    if f == "c_fn_ptr" && args.len() == 1 {
+                        return generic_ty("Ptr", vec![named_ty("CVoid")]);
                     }
                     if (f == "ptr_read" || f == "volatile_read") && args.len() == 1 {
                         let pty = self.infer_expr_type_with(&args[0].value, extra_vars);
@@ -10386,6 +10955,18 @@ impl<'a> LlvmFnGen<'a> {
                         self.flush_temps(&vtemps);
                         self.flush_temps(&ptemps);
                         return Ok("0".into());
+                    }
+                    if fname == "c_fn_ptr" && args.len() == 1 {
+                        if let ExprKind::Ident(target) = &args[0].value.kind {
+                            let res = self.fresh_tmp();
+                            self.code.push_str(&format!(
+                                "  {} = ptrtoint ptr @__tenon_ccb_{} to i64\n",
+                                res,
+                                sanitize(target)
+                            ));
+                            return Ok(res);
+                        }
+                        return Err("`c_fn_ptr` requires a top-level function identifier".into());
                     }
                     if let Some(ef) = self.extern_fns.get(fname).cloned() {
                         return self.emit_extern_c_call(&ef, args);

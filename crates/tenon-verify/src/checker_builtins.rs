@@ -161,6 +161,7 @@ pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
     BuiltinSig { name: "ptr_add", arity: 2, is_pure: false, allocates: false, param_types: &["Any", "AnyInt"], ret_type: "Any" },
     BuiltinSig { name: "ptr_read", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Any" },
     BuiltinSig { name: "ptr_write", arity: 2, is_pure: false, allocates: false, param_types: &["Any", "Any"], ret_type: "Int" },
+    BuiltinSig { name: "c_fn_ptr", arity: 1, is_pure: true, allocates: false, param_types: &["Any"], ret_type: "Ptr[CVoid]" },
     BuiltinSig { name: "volatile_read", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Any" },
     BuiltinSig { name: "volatile_write", arity: 2, is_pure: false, allocates: false, param_types: &["Any", "Any"], ret_type: "Int" },
     BuiltinSig { name: "raw_alloc", arity: 1, is_pure: false, allocates: true, param_types: &["AnyInt"], ret_type: "MutPtr[UInt8]" },

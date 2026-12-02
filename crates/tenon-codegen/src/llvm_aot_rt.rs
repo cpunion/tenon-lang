@@ -126,16 +126,16 @@ typedef struct {
     int64_t line;
 } TenonTraceFrame;
 
-#ifdef TENON_LLI_MODE
-static TenonTraceFrame g_tn_trace_stack[256];
-static int g_tn_trace_depth = 0;
+#if defined(TENON_LLI_MODE) || !defined(TENON_THREAD_SAFE)
+#  define TENON_TLS
 #elif defined(_MSC_VER)
-static __declspec(thread) TenonTraceFrame g_tn_trace_stack[256];
-static __declspec(thread) int g_tn_trace_depth = 0;
+#  define TENON_TLS __declspec(thread)
 #else
-static _Thread_local TenonTraceFrame g_tn_trace_stack[256];
-static _Thread_local int g_tn_trace_depth = 0;
+#  define TENON_TLS _Thread_local
 #endif
+
+static TENON_TLS TenonTraceFrame g_tn_trace_stack[256];
+static TENON_TLS int g_tn_trace_depth = 0;
 
 void tenon_trace_push(int64_t fn_name_ptr, int64_t file_ptr, int64_t line) {
     if (g_tn_trace_depth >= 0 && g_tn_trace_depth < 256) {
@@ -669,8 +669,8 @@ typedef struct {
 static TenonDropEntry* g_drops = NULL;
 static int g_drop_count = 0;
 static int g_drop_cap = 0;
-static _Thread_local int64_t g_dropping_stack[64];
-static _Thread_local int g_dropping_depth = 0;
+static TENON_TLS int64_t g_dropping_stack[64];
+static TENON_TLS int g_dropping_depth = 0;
 
 void tenon_rc_register_drop(int64_t tag, int64_t fn_ptr, int64_t is_inout) {
     if (fn_ptr == 0) return;
@@ -1255,7 +1255,7 @@ typedef struct {
 } TenonBuf;
 
 #if defined(TENON_THREAD_SAFE) && !defined(TENON_LLI_MODE)
-static _Thread_local TenonBuf* g_buf_cache = NULL;
+static TENON_TLS TenonBuf* g_buf_cache = NULL;
 #else
 static TenonBuf* g_buf_cache = NULL;
 #endif

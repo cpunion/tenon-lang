@@ -1487,6 +1487,114 @@ impl JitProgram {
         let mut fb_ctx = FunctionBuilderContext::new();
         let mut compiled_fns = Vec::new();
 
+        // Synthesize C-ABI callback trampolines (`__tenon_ccb_<fn>`) for every `c_fn_ptr(fn)` target!
+        let mut c_callback_ids: BTreeMap<String, FuncId> = BTreeMap::new();
+        for cb_name in &prepared.c_callbacks {
+            let Some(fdecl) = fns.iter().find(|f| &f.name == cb_name) else {
+                continue;
+            };
+            let Some(&target_fid) = func_ids.get(cb_name) else {
+                continue;
+            };
+            let mut csig = module.make_signature();
+            for p in &fdecl.params {
+                let pb = resolve_alias_ty(&p.ty, &alias_bases);
+                let cty = match scalar_kind_of_ty(&pb, &alias_bases) {
+                    Some(ScalarKind::I8 | ScalarKind::U8) => types::I8,
+                    Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => types::I16,
+                    Some(ScalarKind::I32 | ScalarKind::U32) => types::I32,
+                    Some(ScalarKind::F32) => types::F32,
+                    Some(ScalarKind::F64) => types::F64,
+                    _ if matches!(&pb, TypeExpr::Named { name, .. } if name == "Bool") => types::I8,
+                    _ => types::I64,
+                };
+                csig.params.push(AbiParam::new(cty));
+            }
+            if let Some(rt) = &fdecl.ret_ty {
+                let rb = resolve_alias_ty(rt, &alias_bases);
+                if !matches!(&rb, TypeExpr::Named { name, .. } if name == "CVoid") {
+                    let cty = match scalar_kind_of_ty(&rb, &alias_bases) {
+                        Some(ScalarKind::I8 | ScalarKind::U8) => types::I8,
+                        Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => types::I16,
+                        Some(ScalarKind::I32 | ScalarKind::U32) => types::I32,
+                        Some(ScalarKind::F32) => types::F32,
+                        Some(ScalarKind::F64) => types::F64,
+                        _ if matches!(&rb, TypeExpr::Named { name, .. } if name == "Bool") => types::I8,
+                        _ => types::I64,
+                    };
+                    csig.returns.push(AbiParam::new(cty));
+                }
+            }
+            let ccb_sym = format!("__tenon_ccb_{}", cb_name);
+            let ccb_fid = module
+                .declare_function(&ccb_sym, Linkage::Local, &csig)
+                .map_err(|e| e.to_string())?;
+            ctx.func.signature = csig;
+            {
+                let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+                let entry_block = builder.create_block();
+                builder.append_block_params_for_function_params(entry_block);
+                builder.switch_to_block(entry_block);
+                builder.seal_block(entry_block);
+                let raw_params: Vec<Value> = builder.block_params(entry_block).to_vec();
+                let mut tn_args = Vec::with_capacity(fdecl.params.len());
+                for (p, &pv) in fdecl.params.iter().zip(raw_params.iter()) {
+                    let pb = resolve_alias_ty(&p.ty, &alias_bases);
+                    let v64 = match scalar_kind_of_ty(&pb, &alias_bases) {
+                        Some(ScalarKind::I8 | ScalarKind::I16 | ScalarKind::I32) => {
+                            builder.ins().sextend(types::I64, pv)
+                        }
+                        Some(ScalarKind::U8 | ScalarKind::U16 | ScalarKind::U32 | ScalarKind::F16 | ScalarKind::BF16) => {
+                            builder.ins().uextend(types::I64, pv)
+                        }
+                        Some(ScalarKind::F32) => {
+                            let i32v = builder.ins().bitcast(types::I32, MemFlags::new(), pv);
+                            builder.ins().uextend(types::I64, i32v)
+                        }
+                        Some(ScalarKind::F64) => builder.ins().bitcast(types::I64, MemFlags::new(), pv),
+                        _ if matches!(&pb, TypeExpr::Named { name, .. } if name == "Bool") => {
+                            builder.ins().uextend(types::I64, pv)
+                        }
+                        _ => pv,
+                    };
+                    tn_args.push(v64);
+                }
+                let local_target = module.declare_func_in_func(target_fid, builder.func);
+                let call = builder.ins().call(local_target, &tn_args);
+                let raw_ret = builder.inst_results(call)[0];
+                if let Some(rt) = &fdecl.ret_ty {
+                    let rb = resolve_alias_ty(rt, &alias_bases);
+                    if matches!(&rb, TypeExpr::Named { name, .. } if name == "CVoid") {
+                        builder.ins().return_(&[]);
+                    } else {
+                        let cret = match scalar_kind_of_ty(&rb, &alias_bases) {
+                            Some(ScalarKind::I8 | ScalarKind::U8) => builder.ins().ireduce(types::I8, raw_ret),
+                            Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => builder.ins().ireduce(types::I16, raw_ret),
+                            Some(ScalarKind::I32 | ScalarKind::U32) => builder.ins().ireduce(types::I32, raw_ret),
+                            Some(ScalarKind::F32) => {
+                                let i32v = builder.ins().ireduce(types::I32, raw_ret);
+                                builder.ins().bitcast(types::F32, MemFlags::new(), i32v)
+                            }
+                            Some(ScalarKind::F64) => builder.ins().bitcast(types::F64, MemFlags::new(), raw_ret),
+                            _ if matches!(&rb, TypeExpr::Named { name, .. } if name == "Bool") => {
+                                builder.ins().ireduce(types::I8, raw_ret)
+                            }
+                            _ => raw_ret,
+                        };
+                        builder.ins().return_(&[cret]);
+                    }
+                } else {
+                    builder.ins().return_(&[]);
+                }
+                builder.finalize();
+            }
+            module
+                .define_function(ccb_fid, &mut ctx)
+                .map_err(|e| format!("Cranelift C callback trampoline failed for `{}`: {}", cb_name, e))?;
+            module.clear_context(&mut ctx);
+            c_callback_ids.insert(cb_name.clone(), ccb_fid);
+        }
+
         for f in &fns {
             let id = func_ids[&f.name];
             ctx.func.signature = module
@@ -1542,6 +1650,7 @@ impl JitProgram {
                     layout_engine: &layout_engine,
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
+                    c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
                     source_files: &program.source_files,
                     trace_active: !f.name.starts_with("__"),
@@ -1632,6 +1741,7 @@ impl JitProgram {
                     layout_engine: &layout_engine,
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
+                    c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
                     source_files: &program.source_files,
                     trace_active: false,
@@ -1820,6 +1930,7 @@ impl JitProgram {
                     layout_engine: &layout_engine,
                     extern_fns: &extern_fns,
                     extern_func_ids: &extern_func_ids,
+                    c_callback_ids: &c_callback_ids,
                     interned_strings: &mut interned_strings,
                     source_files: &program.source_files,
                     trace_active: false,
@@ -2254,6 +2365,7 @@ struct FnLower<'a, 'b> {
     layout_engine: &'a LayoutEngine,
     extern_fns: &'a BTreeMap<String, ExternFnDecl>,
     extern_func_ids: &'a BTreeMap<String, FuncId>,
+    c_callback_ids: &'a BTreeMap<String, FuncId>,
     interned_strings: &'a mut Vec<Box<[u8]>>,
     source_files: &'a [String],
     trace_active: bool,
@@ -3163,6 +3275,9 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     }
                     if f == "weak_is_alive" && args.len() == 1 {
                         return named_ty("Bool");
+                    }
+                    if f == "c_fn_ptr" && args.len() == 1 {
+                        return generic_ty("Ptr", vec![named_ty("CVoid")]);
                     }
                     if (f == "ptr_read" || f == "volatile_read") && args.len() == 1 {
                         let pty = self.infer_expr_type_with(&args[0].value, extra_vars);
@@ -6337,6 +6452,16 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         self.flush_temps(&vtemps);
                         self.flush_temps(&ptemps);
                         return Ok(self.builder.ins().iconst(types::I64, 0));
+                    }
+                    if fname == "c_fn_ptr" && args.len() == 1 {
+                        if let ExprKind::Ident(target) = &args[0].value.kind {
+                            let ccb_fid = *self.c_callback_ids.get(target).ok_or_else(|| {
+                                format!("`c_fn_ptr({})` target trampoline not generated", target)
+                            })?;
+                            let fref = self.module.declare_func_in_func(ccb_fid, self.builder.func);
+                            return Ok(self.builder.ins().func_addr(types::I64, fref));
+                        }
+                        return Err("`c_fn_ptr` requires a top-level function identifier".into());
                     }
                     if let Some(ef) = self.extern_fns.get(fname).cloned() {
                         let fid = *self.extern_func_ids.get(fname).ok_or_else(|| {
