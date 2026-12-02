@@ -305,22 +305,91 @@ fn maybe_record_proved_cert(hash: &str, script: &str) {
     });
 }
 
+const VC_CACHE_FILENAME: &str = "vc_cache_v8.tsv";
+const MAX_VC_DISK_ENTRIES: usize = 8192;
+
 fn disk_cache_path() -> Option<PathBuf> {
     if std::env::var_os("TENON_NO_DISK_CACHE").is_some() {
         return None;
     }
     let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join("vc_cache_v7.json"))
+    Some(cwd.join(".tenon-cache").join(VC_CACHE_FILENAME))
+}
+
+fn encode_vc_tsv(map: &BTreeMap<String, SmtOutcome>) -> String {
+    let mut out = String::with_capacity(map.len() * 72);
+    // Keep at most MAX_VC_DISK_ENTRIES deterministic entries to bound disk footprint.
+    let skip = map.len().saturating_sub(MAX_VC_DISK_ENTRIES);
+    for (k, v) in map.iter().skip(skip) {
+        match v {
+            SmtOutcome::Proved => {
+                out.push_str(k);
+                out.push_str("\tP\n");
+            }
+            SmtOutcome::Unknown(reason) => {
+                out.push_str(k);
+                out.push_str("\tK\t");
+                out.push_str(&reason.replace(['\t', '\n', '\r'], " "));
+                out.push('\n');
+            }
+            SmtOutcome::Counterexample(model) => {
+                out.push_str(k);
+                out.push_str("\tC\t");
+                if let Ok(js) = serde_json::to_string(model) {
+                    out.push_str(&js);
+                } else {
+                    out.push_str("{}");
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+fn decode_vc_tsv(text: &str) -> BTreeMap<String, SmtOutcome> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(hash) = parts.next() else { continue };
+        let Some(tag) = parts.next() else { continue };
+        if hash.is_empty() {
+            continue;
+        }
+        let outcome = match tag {
+            "P" => SmtOutcome::Proved,
+            "K" => SmtOutcome::Unknown(parts.next().unwrap_or_default().to_string()),
+            "C" => {
+                let model = parts
+                    .next()
+                    .and_then(|s| serde_json::from_str::<BTreeMap<String, String>>(s).ok())
+                    .unwrap_or_default();
+                SmtOutcome::Counterexample(model)
+            }
+            _ => continue,
+        };
+        map.insert(hash.to_string(), outcome);
+    }
+    map
+}
+
+fn prune_stale_vc_cache_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for ent in entries.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with("vc_cache_v") && s != VC_CACHE_FILENAME && !s.ends_with(".tmp") {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
 }
 
 fn cache() -> &'static Mutex<BTreeMap<String, SmtOutcome>> {
     VC_CACHE.get_or_init(|| {
         let mut map = BTreeMap::new();
         if let Some(p) = disk_cache_path() {
-            if let Ok(bytes) = std::fs::read(&p) {
-                if let Ok(loaded) = serde_json::from_slice::<BTreeMap<String, SmtOutcome>>(&bytes) {
-                    map = loaded;
-                }
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                map = decode_vc_tsv(&text);
             }
         }
         Mutex::new(map)
@@ -339,11 +408,11 @@ fn persist_disk_cache(map: &BTreeMap<String, SmtOutcome>) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    if let Ok(json) = serde_json::to_vec(map) {
-        let tmp = parent.join(format!("vc_cache_v7.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, &json).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let payload = encode_vc_tsv(map);
+    let tmp = parent.join(format!("vc_cache_v8.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, payload.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+        prune_stale_vc_cache_files(parent);
     }
 }
 

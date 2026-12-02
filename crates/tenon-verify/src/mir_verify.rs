@@ -1015,6 +1015,81 @@ pub fn verify_program_via_mir(program: &Program) -> MirVerifyReport {
     MirVerifyReport { results }
 }
 
+/// Summary produced by `verify_program_hybrid` combining the exact two's-complement
+/// MIR CFG verifier with the full AST verifier fallback.
+#[derive(Debug, Clone, Default)]
+pub struct HybridVerifySummary {
+    pub mir_proved: usize,
+    pub mir_refuted: usize,
+    pub mir_unknown: usize,
+    pub mir_unsupported_fallback: usize,
+    pub mir_proved_fns: Vec<String>,
+}
+
+/// Runs the exact MIR CFG verifier alongside the full AST verifier (`check_program`):
+/// - Eligible functions proved by MIR are recorded in `HybridVerifySummary`.
+/// - Any function refuted by MIR immediately fails closed with an `M0401` diagnostic
+///   carrying the concrete confirmed counterexample.
+/// - Unsupported functions cleanly fall back to the full AST verifier.
+pub fn verify_program_hybrid(program: &Program) -> (crate::checker::CheckReport, HybridVerifySummary) {
+    let mut report = crate::checker::check_program(program);
+    let mir_rep = verify_program_via_mir(program);
+    let mut summary = HybridVerifySummary::default();
+    let fn_spans: BTreeMap<String, Span> = program
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some((f.name.clone(), f.span)),
+            _ => None,
+        })
+        .collect();
+
+    for r in mir_rep.results {
+        match r.outcome {
+            MirVerifyOutcome::Proved => {
+                summary.mir_proved += 1;
+                summary.mir_proved_fns.push(r.fn_name);
+            }
+            MirVerifyOutcome::Refuted { clause, counterexample } => {
+                summary.mir_refuted += 1;
+                report.ok = false;
+                report.diagnostics.push(crate::checker::Diagnostic {
+                    code: "M0401".into(),
+                    message: format!(
+                        "MIR verifier refuted `{}`: {}",
+                        r.fn_name, clause
+                    ),
+                    span: fn_spans.get(&r.fn_name).copied().unwrap_or_default(),
+                    notes: vec![
+                        "exact two's-complement MIR CFG verifier confirmed a concrete counterexample".into(),
+                    ],
+                    counterexample,
+                });
+            }
+            MirVerifyOutcome::Unknown(_) => {
+                // Non-refuted abstraction/solver incompleteness falls back to the full AST verifier
+                // (while any concrete confirmed `Refuted` counterexample strictly fails closed with M0401).
+                summary.mir_unknown += 1;
+            }
+            MirVerifyOutcome::IrInvalid(errs) => {
+                summary.mir_unknown += 1;
+                report.ok = false;
+                report.diagnostics.push(crate::checker::Diagnostic {
+                    code: "M0403".into(),
+                    message: format!("MIR IR invalid for `{}`: {}", r.fn_name, errs.join("; ")),
+                    span: fn_spans.get(&r.fn_name).copied().unwrap_or_default(),
+                    notes: vec!["fail-closed on malformed MIR CFG".into()],
+                    counterexample: BTreeMap::new(),
+                });
+            }
+            MirVerifyOutcome::Unsupported(_) => {
+                summary.mir_unsupported_fallback += 1;
+            }
+        }
+    }
+    (report, summary)
+}
+
 fn mir_ty_to_scalar_spec(ty: MirType) -> Result<ScalarSpec, String> {
     match ty {
         MirType::Int => Ok(ScalarSpec::Int { bits: 64, signed: true }),
@@ -5492,3 +5567,42 @@ fn verify_single_fn_via_mir(
 
 #[allow(dead_code)]
 fn _keep_block_id(_: BlockId) {}
+
+#[cfg(test)]
+mod hybrid_tests {
+    use super::*;
+    use tenon_syntax::parse;
+
+    #[test]
+    fn hybrid_mir_verifier_proves_valid_and_refutes_buggy_contracts() {
+        let ok_prog = parse(
+            r#"
+pub pure fn clamp01(x Int) Int
+    ensures result >= 0 && result <= 1
+{
+    if x < 0 { 0 } else if x > 1 { 1 } else { x }
+}
+"#,
+        )
+        .unwrap();
+        let (rep, summary) = verify_program_hybrid(&ok_prog);
+        assert!(rep.ok, "expected valid program to pass hybrid verification: {:?}", rep.diagnostics);
+        assert_eq!(summary.mir_proved, 1);
+        assert_eq!(summary.mir_refuted, 0);
+
+        let bad_prog = parse(
+            r#"
+pub pure fn buggy_abs(x Int) Int
+    ensures result >= 0
+{
+    if x < 0 { -x } else { x }
+}
+"#,
+        )
+        .unwrap();
+        let (bad_rep, bad_sum) = verify_program_hybrid(&bad_prog);
+        assert!(!bad_rep.ok, "buggy_abs (INT64_MIN overflow) must be refuted fail-closed");
+        assert_eq!(bad_sum.mir_refuted, 1);
+        assert!(bad_rep.diagnostics.iter().any(|d| d.code == "M0401"));
+    }
+}

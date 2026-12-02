@@ -292,6 +292,8 @@ fn cmd_check(args: &[String]) -> ExitCode {
     let as_json = args.iter().any(|a| a == "--json");
     let profile_proofs = args.iter().any(|a| a == "--profile-proofs");
     let workspace_mode = args.iter().any(|a| a == "--workspace");
+    let mir_verify_mode = args.iter().any(|a| a == "--mir-verify")
+        || std::env::var("TENON_MIR_VERIFY").as_deref() == Ok("1");
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -307,7 +309,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 format = args[i + 1].clone();
                 i += 2;
             }
-            "--json" | "--profile-proofs" | "--workspace" => i += 1,
+            "--json" | "--profile-proofs" | "--workspace" | "--mir-verify" => i += 1,
             s if !s.starts_with('-') && file_opt.is_none() => {
                 file_opt = Some(s);
                 i += 1;
@@ -352,14 +354,20 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     };
 
-    let use_disk_cache = emit_proofs.is_none()
+    let use_disk_cache = !mir_verify_mode
+        && emit_proofs.is_none()
         && emit_repro_test.is_none()
         && std::env::var("TENON_NO_CACHE").as_deref() != Ok("1");
     if emit_proofs.is_some() {
         tenon_verify::begin_proof_recording();
     }
     let t_start = std::time::Instant::now();
-    let (report, disk_cache_hit) = if use_disk_cache {
+    let mut mir_summary: Option<tenon_verify::HybridVerifySummary> = None;
+    let (report, disk_cache_hit) = if mir_verify_mode {
+        let (rep, msum) = tenon_verify::verify_program_hybrid(&prog);
+        mir_summary = Some(msum);
+        (rep, false)
+    } else if use_disk_cache {
         tenon_verify::check_program_cached_on_disk(&prog, Path::new(".tenon-cache"))
     } else {
         (check_program(&prog), false)
@@ -413,13 +421,21 @@ fn cmd_check(args: &[String]) -> ExitCode {
         .count();
 
     if report.ok {
+        let mir_suffix = match &mir_summary {
+            Some(ms) => format!(
+                ", mir_cfg={} proved/{} ast_fallback",
+                ms.mir_proved, ms.mir_unsupported_fallback
+            ),
+            None => String::new(),
+        };
         println!(
-            "PASS  {}  (proofs: {} L0-fast, {} L1-Z3, {:.1}ms, cache={})",
+            "PASS  {}  (proofs: {} L0-fast, {} L1-Z3, {:.1}ms, cache={}{})",
             file,
             l0_count,
             l1_count,
             elapsed_ms,
-            if disk_cache_hit { "HIT" } else { "MISS" }
+            if disk_cache_hit { "HIT" } else { "MISS" },
+            mir_suffix
         );
         for item in &prog.items {
             if let Item::Fn(f) = item {

@@ -25,7 +25,10 @@ pub use evolve::{
 };
 pub use gpu_graph::{GpuFusionPlan, GpuGraphNode, GpuGraphPlan};
 pub use mir::{MirFnSummary, VerifiedMir};
-pub use mir_verify::{MirFnVerifyResult, MirVerifyOutcome, MirVerifyReport, verify_program_via_mir};
+pub use mir_verify::{
+    HybridVerifySummary, MirFnVerifyResult, MirVerifyOutcome, MirVerifyReport,
+    verify_program_hybrid, verify_program_via_mir,
+};
 pub use smt::{
     ExportedProofCert, ProofAuditReport, begin_proof_recording, end_proof_recording,
     export_proof_certificates, solve_batch_parallel, verify_proof_certificates_dir,
