@@ -1,0 +1,54 @@
+// packages/tenon-desktop/app_session.tn — Interactive Bidirectional Desktop WebView + Native UI Session
+// Combines `tenon://` virtual asset hosting, typed JSON-RPC IPC event loop, JS state push scripts,
+// and GPU glyph-atlas rendering into a verified desktop application shell.
+
+import "std/core/types.tn"
+import "std/encoding/json.tn"
+import "std/ui/font_raster.tn"
+
+pub record DesktopAppSession {
+    config       WebViewConfig
+    state        DesktopState
+    assets       List[VirtualAsset]
+    js_eval_log  List[Text]
+    ipc_handled  NonNegative
+}
+
+pub pure fn desktop_app_session_new(title Text) DesktopAppSession {
+    let html = "<!doctype html><html><body><div id=\"app\"></div><script src=\"tenon://app/bridge.js\"></script></body></html>"
+    let js = "window.__tenonInvoke = (id, cmd, payload) => window.webkit.messageHandlers.tenon.postMessage(JSON.stringify({id, cmd, payload}));"
+    DesktopAppSession {
+        config = WebViewConfig {
+            title = title,
+            width = 1280,
+            height = 800,
+            resizable = true,
+            devtools = false,
+        },
+        state = DesktopState.initial(),
+        assets = [
+            VirtualAsset { path = "/index.html", mime = "text/html", body = html },
+            VirtualAsset { path = "/bridge.js", mime = "application/javascript", body = js },
+        ],
+        js_eval_log = [],
+        ipc_handled = 0,
+    }
+}
+
+/// Processes one incoming WebView JSON-RPC IPC message, updates verified `DesktopState`,
+/// and appends a deterministic `window.__tenonOnReply(...)` JS push script for the frontend.
+pub pure fn desktop_session_handle_ipc(
+    sess DesktopAppSession,
+    raw_req_json Text,
+) (DesktopAppSession, Text) {
+    let (next_state, resp_json) = dispatch_webview_ipc(sess.state, raw_req_json)
+    let js_push = "window.__tenonOnReply(" ++ resp_json ++ ");"
+    let next_sess = DesktopAppSession {
+        config = sess.config,
+        state = next_state,
+        assets = sess.assets,
+        js_eval_log = push(sess.js_eval_log, js_push),
+        ipc_handled = sess.ipc_handled + 1,
+    }
+    (next_sess, resp_json)
+}
