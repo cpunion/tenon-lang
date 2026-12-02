@@ -42,6 +42,12 @@ extern "C" fn SSL_CTX_use_certificate_chain_file(ctx MutPtr[CVoid], file Ptr[UIn
 extern "C" fn SSL_CTX_use_PrivateKey_file(ctx MutPtr[CVoid], file Ptr[UInt8], typ CInt) CInt
 
 @link("ssl")
+extern "C" fn SSL_CTX_set_alpn_protos(ctx MutPtr[CVoid], protos Ptr[UInt8], protos_len CUInt) CInt
+
+@link("ssl")
+extern "C" fn SSL_get0_alpn_selected(ssl Ptr[CVoid], data MutPtr[Ptr[UInt8]], len_out MutPtr[CUInt])
+
+@link("ssl")
 extern "C" fn SSL_new(ctx MutPtr[CVoid]) MutPtr[CVoid]
 
 @link("ssl")
@@ -80,6 +86,28 @@ pub record TlsStream {
     raw        MutPtr[CVoid]
     fd         Int
     open_state AtomicInt
+}
+
+/// Encodes RFC 7301 ALPN wire format: length-prefixed protocol names (e.g. `["h2", "http/1.1"]` -> `\x02h2\x08http/1.1`).
+pub pure fn tls_encode_alpn_wire(protos List[Text]) Result[Bytes, Text] {
+    var out = bytes_new(32)
+    var i = 0
+    while i < len(protos) {
+        let p = protos[i]
+        let plen = len(p)
+        if plen <= 0 || plen > 255 {
+            return Err("tls: ALPN protocol name length must be in 1..=255")
+        }
+        out = bytes_push(out, plen)
+        let pb = text_to_bytes(p)
+        var j = 0
+        while j < bytes_len(pb) {
+            out = bytes_push(out, bytes_get(pb, j) as Int)
+            j += 1
+        }
+        i += 1
+    }
+    Ok(out)
 }
 
 pub fn tls_openssl_version() Int {
@@ -136,6 +164,38 @@ impl TlsContext {
                 return Err("SSL_CTX_use_PrivateKey_file failed for " ++ key_path)
             }
             Ok(true)
+        }
+    }
+
+    /// Configures client ALPN protocol list (RFC 7301, e.g. `["h2", "http/1.1"]`).
+    pub fn set_alpn_protos(self, protos List[Text]) Result[Bool, Text] {
+        match tls_encode_alpn_wire(protos) {
+            Err(e) => Err(e)
+            Ok(wire) => {
+                let wlen = bytes_len(wire)
+                if wlen == 0 {
+                    return Err("tls: empty ALPN protocol list")
+                }
+                unsafe {
+                    let buf MutPtr[UInt8] = raw_alloc(wlen)
+                    if ptr_is_null(buf) {
+                        return Err("tls: ALPN buffer allocation failed")
+                    }
+                    var i = 0
+                    while i < wlen {
+                        let p = ptr_add(buf, i)
+                        ptr_write(p, bytes_get(wire, i))
+                        i += 1
+                    }
+                    let rc = SSL_CTX_set_alpn_protos(self.raw, buf as Ptr[UInt8], wlen as CUInt)
+                    let _ = raw_free(buf, wlen)
+                    if rc != 0 {
+                        Err("SSL_CTX_set_alpn_protos failed")
+                    } else {
+                        Ok(true)
+                    }
+                }
+            }
         }
     }
 
@@ -207,6 +267,44 @@ impl Drop for TlsContext {
 }
 
 impl TlsStream {
+    /// Returns the negotiated ALPN protocol string (e.g. `"h2"` or `"http/1.1"`), or `""` if none.
+    pub fn selected_alpn(self) Text {
+        unsafe {
+            let data_slot MutPtr[Ptr[UInt8]] = raw_alloc(8) as MutPtr[Ptr[UInt8]]
+            let len_slot MutPtr[CUInt] = raw_alloc(4) as MutPtr[CUInt]
+            if ptr_is_null(data_slot) || ptr_is_null(len_slot) {
+                if !ptr_is_null(data_slot) { let _ = raw_free(data_slot as MutPtr[UInt8], 8) }
+                if !ptr_is_null(len_slot) { let _ = raw_free(len_slot as MutPtr[UInt8], 4) }
+                return ""
+            }
+            ptr_write(data_slot, 0 as Ptr[UInt8])
+            ptr_write(len_slot, 0 as CUInt)
+            SSL_get0_alpn_selected(self.raw as Ptr[CVoid], data_slot, len_slot)
+            let p = ptr_read(data_slot)
+            let n = ptr_read(len_slot) as Int
+            let _ = raw_free(data_slot as MutPtr[UInt8], 8)
+            let _ = raw_free(len_slot as MutPtr[UInt8], 4)
+            if ptr_is_null(p) || n <= 0 {
+                return ""
+            }
+            let tmp MutPtr[UInt8] = raw_alloc(n + 1)
+            if ptr_is_null(tmp) {
+                return ""
+            }
+            var i = 0
+            while i < n {
+                let src = ptr_add(p as MutPtr[UInt8], i)
+                let dst = ptr_add(tmp, i)
+                ptr_write(dst, ptr_read(src))
+                i += 1
+            }
+            ptr_write(ptr_add(tmp, n), 0 as UInt8)
+            let out = cstr_to_text(tmp as Ptr[UInt8])
+            let _ = raw_free(tmp, n + 1)
+            out
+        }
+    }
+
     pub fn write_text(self, data Text) Int {
         unsafe {
             let ptr = text_cstr_ptr(data)
