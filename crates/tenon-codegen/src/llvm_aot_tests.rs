@@ -8326,3 +8326,172 @@ pub fn main() Int {
         aot_err
     );
 }
+
+#[test]
+fn step4_jit_repr_c_byval_structs_and_debug_multi_unit_cache() {
+    // Part A: Real `clang -shared` C library with by-value HFA (`Vec2`), 16B (`Pair16`), and >16B (`Big32` sret/indirect)
+    // invoked directly from Cranelift JIT via `@link("<dylib>") extern "C"` (`live_objects == 0`)!
+    let ws = std::env::temp_dir().join(format!(
+        "tenon_step4_jit_ffi_dbg_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(&ws).unwrap();
+
+    let c_src = r#"
+#include <stdint.h>
+
+typedef struct { float x; float y; } Vec2;
+typedef struct { int64_t a; int32_t b; int32_t c; } Pair16;
+typedef struct { int64_t a; int64_t b; int64_t c; int64_t d; } Big32;
+
+Vec2 c_jit_add_vec2(Vec2 u, Vec2 v) {
+    Vec2 r = { u.x + v.x, u.y + v.y };
+    return r;
+}
+
+Pair16 c_jit_mix_pair16(Pair16 p, int32_t k) {
+    Pair16 r = { p.a + k, p.b * 2, p.c + p.b };
+    return r;
+}
+
+Big32 c_jit_shift_big32(Big32 x, int64_t delta) {
+    Big32 r = { x.a + delta, x.b + delta * 2, x.c + delta * 3, x.d + delta * 4 };
+    return r;
+}
+"#;
+    let c_file = ws.join("ffi_jit_test.c");
+    let dylib_ext = if cfg!(target_os = "macos") { "dylib" } else { "so" };
+    let dylib_path = ws.join(format!("libffi_jit_test.{}", dylib_ext));
+    fs::write(&c_file, c_src).unwrap();
+    let cc = Command::new("clang")
+        .args(["-shared", "-fPIC", "-O2", c_file.to_str().unwrap(), "-o", dylib_path.to_str().unwrap()])
+        .output()
+        .expect("clang -shared");
+    assert!(
+        cc.status.success(),
+        "clang -shared failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let tn_src = format!(
+        r#"@repr(C)
+pub record Vec2 {{
+    x Float32
+    y Float32
+}}
+
+@repr(C)
+pub record Pair16 {{
+    a Int64
+    b Int32
+    c Int32
+}}
+
+@repr(C)
+pub record Big32 {{
+    a Int64
+    b Int64
+    c Int64
+    d Int64
+}}
+
+@link("{dylib}")
+extern "C" {{
+    fn c_jit_add_vec2(u Vec2, v Vec2) Vec2
+    fn c_jit_mix_pair16(p Pair16, k Int32) Pair16
+    fn c_jit_shift_big32(x Big32, delta Int64) Big32
+}}
+
+pub fn main() Int {{
+    let v = unsafe {{
+        c_jit_add_vec2(Vec2 {{ x = 1.5 as Float32, y = 2.25 as Float32 }}, Vec2 {{ x = 2.5 as Float32, y = 3.75 as Float32 }})
+    }}
+    let vx = (v.x as Float64) as Int
+    let vy = (v.y as Float64) as Int
+    if vx != 4 || vy != 6 {{ return -1 }}
+
+    let p = unsafe {{
+        c_jit_mix_pair16(Pair16 {{ a = 100 as Int64, b = 7 as Int32, c = 3 as Int32 }}, 5 as Int32)
+    }}
+    if (p.a as Int) != 105 || (p.b as Int) != 14 || (p.c as Int) != 10 {{ return -2 }}
+
+    let b = unsafe {{
+        c_jit_shift_big32(Big32 {{ a = 1 as Int64, b = 2 as Int64, c = 3 as Int64, d = 4 as Int64 }}, 10 as Int64)
+    }}
+    let sum = (b.a as Int) + (b.b as Int) + (b.c as Int) + (b.d as Int)
+    if sum != 110 {{ return -3 }}
+    vx * 100 + vy * 10 + (p.b as Int) + sum
+}}
+"#,
+        dylib = dylib_path.to_string_lossy().replace('\\', "/")
+    );
+
+    let prog = tenon_syntax::parse(&tn_src).expect("parse JIT repr(C) test");
+    let rep = tenon_verify::check_program(&prog);
+    assert!(rep.ok, "JIT repr(C) verify failed: {:?}", rep.diagnostics);
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tenon_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile repr(C) FFI");
+        let r = jit.call_0("main").expect("JIT call main repr(C) FFI");
+        // 4*100 + 6*10 + 14 + 110 = 584
+        assert_eq!(r, 584, "JIT by-value @repr(C) struct FFI mismatch");
+        let stats = tenon_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT repr(C) FFI leaked objects: {:?}", stats);
+    }
+
+    // Part B: `-g` debug info builds MUST split by package & hit incremental `.o` cache on unchanged packages!
+    let cache_disabled = std::env::var("TENON_NO_CACHE").is_ok_and(|v| v == "1")
+        || std::env::var("TENON_NO_DISK_CACHE").is_ok_and(|v| v == "1");
+    let dbg_ws = ws.join("dbg_multi");
+    let lib_dir = dbg_ws.join("pkg_lib");
+    let app_dir = dbg_ws.join("pkg_app");
+    let cache_dir = dbg_ws.join("obj_cache");
+    fs::create_dir_all(&lib_dir).unwrap();
+    fs::create_dir_all(&app_dir).unwrap();
+    fs::write(lib_dir.join("tenon.toml"), "[package]\nname = \"pkg_lib\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(lib_dir.join("lib.tn"), "pub pure fn sq(x Int) Int { x * x }\n").unwrap();
+    fs::write(app_dir.join("tenon.toml"), "[package]\nname = \"pkg_app\"\nversion = \"0.1.0\"\n\n[dependencies.pkg_lib]\npath = \"../pkg_lib\"\n").unwrap();
+    fs::write(app_dir.join("main.tn"), "import pkg_lib\n\npub fn main() Int { pkg_lib.sq(7) }\n").unwrap();
+
+    let bin = dbg_ws.join("dbg_app");
+    let run_dbg = |expected: i64| -> BuildArtifact {
+        let p = tenon_syntax::load_package(&app_dir.join("main.tn"), tenon_syntax::LoadMode::Production).unwrap();
+        let r = tenon_verify::check_program(&p);
+        assert!(r.ok, "dbg verify failed: {:?}", r.diagnostics);
+        let mut opts = BuildOptions {
+            opt_level: "O0".into(),
+            debug_info: true,
+            build_cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        opts.apply_verified_mir(&r.mir);
+        let art = compile_with_options(&p, &bin, &opts).expect("AOT -g multi-unit compile");
+        let run = Command::new(&bin).output().expect("run -g binary");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && out.contains(&format!("main() => {}", expected)),
+            "-g binary output mismatch: status={:?} stdout={} stderr={}",
+            run.status,
+            out,
+            String::from_utf8_lossy(&run.stderr)
+        );
+        art
+    };
+
+    let d1 = run_dbg(49);
+    if !cache_disabled {
+        assert_eq!(d1.cached_objects, 0);
+        assert!(d1.compiled_objects >= 3, "expected >=3 units with -g: {:?}", d1);
+    }
+    // Edit ONLY pkg_app/main.tn: pkg_lib + runtime MUST hit `-g` `.o` cache!
+    fs::write(app_dir.join("main.tn"), "import pkg_lib\n\npub fn main() Int { pkg_lib.sq(9) }\n").unwrap();
+    let d2 = run_dbg(81);
+    if !cache_disabled {
+        assert_eq!(d2.compiled_objects, 1, "-g edit of pkg_app must recompile ONLY 1 unit: {:?}", d2);
+        assert!(d2.cached_objects >= 2, "-g pkg_lib + rt must remain cached: {:?}", d2);
+    }
+
+    let _ = fs::remove_dir_all(&ws);
+}

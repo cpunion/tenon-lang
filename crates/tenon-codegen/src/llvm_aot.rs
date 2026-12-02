@@ -385,7 +385,6 @@ pub fn compile_with_options(
         && is_host_target
         && !is_freestanding
         && !emit_obj_only_early
-        && !opts.debug_info
         && opts.emit_ll_path.is_none()
         && opts.pgo_gen.is_none()
         && opts.pgo_use.is_none();
@@ -2155,8 +2154,6 @@ pub fn emit_llvm_ir_units_with_build_options(
     // DWARF debug info metadata builder (allocated IDs >= 100 so TBAA !0..!10 stay untouched!)
     let mut next_md_id: u32 = 110;
     let mut dbg_files: Vec<(u32, String, String)> = Vec::new();
-    let mut dbg_subprograms: Vec<(u32, String, String, u32, u32)> = Vec::new();
-    let mut dbg_locs: Vec<(u32, u32, u32, u32)> = Vec::new();
     if debug_info {
         let files = if program.source_files.is_empty() {
             vec!["main.tn".to_string()]
@@ -2179,6 +2176,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             dbg_files.push((fid, fname, dir));
         }
     }
+    let dbg_unit_md_start = next_md_id;
 
     let mut drop_registrations: Vec<(i64, String, bool)> = Vec::new();
     let mut drop_tags: BTreeSet<i64> = BTreeSet::new();
@@ -2247,6 +2245,9 @@ pub fn emit_llvm_ir_units_with_build_options(
         string_globals: Vec<(String, String)>,
         string_intern: BTreeMap<String, String>,
         unit_enum_tags: BTreeSet<i64>,
+        dbg_subprograms: Vec<(u32, String, String, u32, u32)>,
+        dbg_locs: Vec<(u32, u32, u32, u32)>,
+        next_md_id: u32,
     }
 
     let pkg_of_fn = |f: &FnDecl| -> u32 {
@@ -2257,7 +2258,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             .unwrap_or(0)
     };
     let mut distinct_pkgs: BTreeSet<u32> = BTreeSet::new();
-    if split_by_package && !debug_info {
+    if split_by_package {
         for f in &sync_fns {
             distinct_pkgs.insert(pkg_of_fn(f));
         }
@@ -2265,7 +2266,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             distinct_pkgs.insert(pkg_of_fn(f));
         }
     }
-    let multi_unit = split_by_package && !debug_info && distinct_pkgs.len() >= 2;
+    let multi_unit = split_by_package && distinct_pkgs.len() >= 2;
     let root_pkg_id = if multi_unit {
         sync_fns
             .iter()
@@ -2277,15 +2278,22 @@ pub fn emit_llvm_ir_units_with_build_options(
         0
     };
     let mut units: BTreeMap<u32, IrUnitAcc> = BTreeMap::new();
-    fn get_unit<'a>(units: &'a mut BTreeMap<u32, IrUnitAcc>, pkg_id: u32) -> &'a mut IrUnitAcc {
+    fn get_unit<'a>(
+        units: &'a mut BTreeMap<u32, IrUnitAcc>,
+        pkg_id: u32,
+        md_start: u32,
+    ) -> &'a mut IrUnitAcc {
         units.entry(pkg_id).or_insert_with(|| IrUnitAcc {
             fn_defs: String::new(),
             string_globals: Vec::new(),
             string_intern: BTreeMap::new(),
             unit_enum_tags: BTreeSet::new(),
+            dbg_subprograms: Vec::new(),
+            dbg_locs: Vec::new(),
+            next_md_id: md_start,
         })
     }
-    let _ = get_unit(&mut units, root_pkg_id);
+    let _ = get_unit(&mut units, root_pkg_id, dbg_unit_md_start);
     // Keep unused single-unit scratch vars eliminated cleanly
     let _ = (&mut fn_defs, &mut string_globals, &mut string_intern, &mut unit_enum_tags);
 
@@ -2302,16 +2310,17 @@ pub fn emit_llvm_ir_units_with_build_options(
         } else {
             ".str.".to_string()
         };
+        let acc = get_unit(&mut units, uid, dbg_unit_md_start);
         let sp_id = if debug_info {
-            let id = next_md_id;
-            next_md_id += 1;
+            let id = acc.next_md_id;
+            acc.next_md_id += 1;
             let file_md = dbg_files
                 .get(f.span.file_id as usize)
                 .or_else(|| dbg_files.first())
                 .map(|(id, _, _)| *id)
                 .unwrap_or(110);
             let line = f.span.line.max(1) as u32;
-            dbg_subprograms.push((
+            acc.dbg_subprograms.push((
                 id,
                 f.name.clone(),
                 format!("tenon_fn_{}", sanitize(&f.name)),
@@ -2322,7 +2331,6 @@ pub fn emit_llvm_ir_units_with_build_options(
         } else {
             None
         };
-        let acc = get_unit(&mut units, uid);
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -2351,8 +2359,8 @@ pub fn emit_llvm_ir_units_with_build_options(
             &mut acc.string_intern,
             &mut acc.unit_enum_tags,
             sp_id,
-            &mut dbg_locs,
-            &mut next_md_id,
+            &mut acc.dbg_locs,
+            &mut acc.next_md_id,
         );
         cg.source_files = &program.source_files;
         cg.drop_tags = &drop_tags;
@@ -2400,8 +2408,8 @@ pub fn emit_llvm_ir_units_with_build_options(
                 &mut acc.string_intern,
                 &mut acc.unit_enum_tags,
                 None,
-                &mut dbg_locs,
-                &mut next_md_id,
+                &mut acc.dbg_locs,
+                &mut acc.next_md_id,
             );
             cg_sret.drop_tags = &drop_tags;
             cg_sret.c_abi_arch = c_abi_arch;
@@ -2439,8 +2447,8 @@ pub fn emit_llvm_ir_units_with_build_options(
                 &mut acc.string_intern,
                 &mut acc.unit_enum_tags,
                 None,
-                &mut dbg_locs,
-                &mut next_md_id,
+                &mut acc.dbg_locs,
+                &mut acc.next_md_id,
             );
             cg_opt.drop_tags = &drop_tags;
             cg_opt.c_abi_arch = c_abi_arch;
@@ -2481,7 +2489,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         if layout.fields.is_empty() || layout.c_layout.is_some() {
             continue;
         }
-        let acc = get_unit(&mut units, root_pkg_id);
+        let acc = get_unit(&mut units, root_pkg_id, dbg_unit_md_start);
         let spfx = if multi_unit {
             format!(".u{}.str.", root_pkg_id)
         } else {
@@ -2515,8 +2523,8 @@ pub fn emit_llvm_ir_units_with_build_options(
             &mut acc.string_intern,
             &mut acc.unit_enum_tags,
             None,
-            &mut dbg_locs,
-            &mut next_md_id,
+            &mut acc.dbg_locs,
+            &mut acc.next_md_id,
         );
         cg.drop_tags = &drop_tags;
         cg.c_abi_arch = c_abi_arch;
@@ -2533,7 +2541,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         } else {
             ".str.".to_string()
         };
-        let acc = get_unit(&mut units, uid);
+        let acc = get_unit(&mut units, uid, dbg_unit_md_start);
         let mut cg = LlvmFnGen::new(
             &alias_bases,
             &records,
@@ -2562,8 +2570,8 @@ pub fn emit_llvm_ir_units_with_build_options(
             &mut acc.string_intern,
             &mut acc.unit_enum_tags,
             None,
-            &mut dbg_locs,
-            &mut next_md_id,
+            &mut acc.dbg_locs,
+            &mut acc.next_md_id,
         );
         cg.drop_tags = &drop_tags;
         cg.has_drops = !drop_registrations.is_empty();
@@ -2818,7 +2826,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         ir.push_str(&acc.fn_defs);
         ir.push_str(TENON_TBAA_METADATA);
 
-        if debug_info && uid == root_pkg_id {
+        if debug_info {
             let primary_file_id = dbg_files.first().map(|(id, _, _)| *id).unwrap_or(110);
             ir.push_str("\n!llvm.dbg.cu = !{!100}\n");
             ir.push_str("!llvm.module.flags = !{!101, !102}\n");
@@ -2838,13 +2846,13 @@ pub fn emit_llvm_ir_units_with_build_options(
                     dir.replace('\\', "\\\\").replace('"', "\\\"")
                 ));
             }
-            for (sp_id, name, linkage, file_id, line) in &dbg_subprograms {
+            for (sp_id, name, linkage, file_id, line) in &acc.dbg_subprograms {
                 ir.push_str(&format!(
                     "!{} = distinct !DISubprogram(name: \"{}\", linkageName: \"{}\", scope: !{}, file: !{}, line: {}, type: !103, scopeLine: {}, spFlags: DISPFlagDefinition, unit: !100)\n",
                     sp_id, name, linkage, file_id, file_id, line, line
                 ));
             }
-            for (loc_id, line, col, scope_id) in &dbg_locs {
+            for (loc_id, line, col, scope_id) in &acc.dbg_locs {
                 ir.push_str(&format!(
                     "!{} = !DILocation(line: {}, column: {}, scope: !{})\n",
                     loc_id, line, col, scope_id

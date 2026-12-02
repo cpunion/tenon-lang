@@ -17,8 +17,8 @@ pub mod wasm_llvm;
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block as ClifBlock, InstBuilder, MemFlags, StackSlotData, StackSlotKind, TrapCode,
-    Type, Value, types,
+    AbiParam, ArgumentPurpose, Block as ClifBlock, InstBuilder, MemFlags, StackSlotData,
+    StackSlotKind, TrapCode, Type, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -1356,18 +1356,54 @@ impl JitProgram {
         func_ids.insert("print_int".into(), print_int_id);
         declare_core_syscalls(&mut module, rt.str_concat, rt.raw_memcpy, &mut func_ids, &mut fn_metas)?;
 
-        // Declare resolved `extern "C"` functions with exact C ABI Cranelift signatures!
+        // Declare resolved `extern "C"` functions with exact C ABI Cranelift signatures
+        // (including by-value `@repr(C)` structs: AAPCS64 HFA/16B/sret, SysV x86_64 eightbyte pairs/byval/sret, Win64)!
         let mut extern_func_ids: BTreeMap<String, FuncId> = BTreeMap::new();
         for (ename, ef) in &extern_fns {
+            let ret_cstruct = ef.ret_ty.as_ref().and_then(|rt| {
+                jit_c_struct_layout_of_ty(rt, &alias_bases, &layout_engine)
+            });
             if resolved_externs.contains(ename) {
                 let mut sig = module.make_signature();
-                for p in &ef.params {
-                    sig.params.push(AbiParam::new(c_abi_clif_type(&p.ty, &alias_bases)));
-                }
-                if let Some(rt_ty) = &ef.ret_ty {
+                if let Some(ref rlay) = ret_cstruct {
+                    match jit_classify_c_struct_abi(rlay, &alias_bases, &layout_engine) {
+                        JitCStructAbi::Direct(ref rtys) => {
+                            for &t in rtys {
+                                sig.returns.push(AbiParam::new(t));
+                            }
+                        }
+                        JitCStructAbi::Indirect { .. } => {
+                            sig.params.push(AbiParam::special(types::I64, ArgumentPurpose::StructReturn));
+                        }
+                    }
+                } else if let Some(rt_ty) = &ef.ret_ty {
                     let rb = resolve_alias_ty(rt_ty, &alias_bases);
                     if !matches!(&rb, TypeExpr::Named { name, .. } if name == "CVoid") {
                         sig.returns.push(AbiParam::new(c_abi_clif_type(&rb, &alias_bases)));
+                    }
+                }
+                for p in &ef.params {
+                    if let Some(play) = jit_c_struct_layout_of_ty(&p.ty, &alias_bases, &layout_engine) {
+                        match jit_classify_c_struct_abi(&play, &alias_bases, &layout_engine) {
+                            JitCStructAbi::Direct(ref ptys) => {
+                                for &t in ptys {
+                                    sig.params.push(AbiParam::new(t));
+                                }
+                            }
+                            JitCStructAbi::Indirect { size, use_byval, .. } => {
+                                if use_byval {
+                                    let aligned = ((size + 7) & !7).max(8) as u32;
+                                    sig.params.push(AbiParam::special(
+                                        types::I64,
+                                        ArgumentPurpose::StructArgument(aligned),
+                                    ));
+                                } else {
+                                    sig.params.push(AbiParam::new(types::I64));
+                                }
+                            }
+                        }
+                    } else {
+                        sig.params.push(AbiParam::new(c_abi_clif_type(&p.ty, &alias_bases)));
                     }
                 }
                 let fid = module
@@ -1381,7 +1417,7 @@ impl JitProgram {
                     params_inout: vec![false; ef.params.len()],
                     param_tys: ef.params.iter().map(|p| p.ty.clone()).collect(),
                     ret_ty: ef.ret_ty.clone(),
-                    returns_rc: false,
+                    returns_rc: ret_cstruct.is_some(),
                 },
             );
         }
@@ -2297,6 +2333,163 @@ fn c_abi_clif_type(ty: &TypeExpr, aliases: &BTreeMap<String, TypeExpr>) -> Type 
     }
 }
 
+#[derive(Debug, Clone)]
+enum JitCStructAbi {
+    Direct(Vec<Type>),
+    Indirect { size: usize, use_byval: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JitCAbiLeafKind {
+    Int,
+    F32,
+    F64,
+}
+
+fn jit_c_struct_layout_of_ty(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    layout_engine: &LayoutEngine,
+) -> Option<StructByteLayout> {
+    match resolve_alias_ty(ty, aliases) {
+        TypeExpr::Named { name, args, .. } if args.is_empty() => {
+            layout_engine.struct_layout(&name)
+        }
+        _ => None,
+    }
+}
+
+fn jit_collect_c_abi_leaves(
+    ty: &TypeExpr,
+    base_off: usize,
+    aliases: &BTreeMap<String, TypeExpr>,
+    layout_engine: &LayoutEngine,
+    out: &mut Vec<(usize, usize, JitCAbiLeafKind)>,
+) {
+    match resolve_alias_ty(ty, aliases) {
+        TypeExpr::Named { name, args, .. } => {
+            if args.is_empty() {
+                if let Some(sub) = layout_engine.struct_layout(&name) {
+                    for f in &sub.fields {
+                        jit_collect_c_abi_leaves(&f.ty, base_off + f.byte_offset, aliases, layout_engine, out);
+                    }
+                    return;
+                }
+            }
+            match ScalarKind::from_name(&name) {
+                Some(ScalarKind::F32) => out.push((base_off, 4, JitCAbiLeafKind::F32)),
+                Some(ScalarKind::F64) => out.push((base_off, 8, JitCAbiLeafKind::F64)),
+                Some(sk) => out.push((base_off, sk.byte_size(), JitCAbiLeafKind::Int)),
+                None => {
+                    let sz = if name == "Bool" { 1 } else { 8 };
+                    out.push((base_off, sz, JitCAbiLeafKind::Int));
+                }
+            }
+        }
+        TypeExpr::Array { elem, len, .. } => {
+            let esz = layout_engine.size_and_align(&elem).0.max(1);
+            for i in 0..len {
+                jit_collect_c_abi_leaves(&elem, base_off + i * esz, aliases, layout_engine, out);
+            }
+        }
+        _ => out.push((base_off, 8, JitCAbiLeafKind::Int)),
+    }
+}
+
+fn jit_classify_c_struct_abi(
+    lay: &StructByteLayout,
+    aliases: &BTreeMap<String, TypeExpr>,
+    layout_engine: &LayoutEngine,
+) -> JitCStructAbi {
+    let sz = lay.size.max(1);
+    let mut leaves = Vec::new();
+    for f in &lay.fields {
+        jit_collect_c_abi_leaves(&f.ty, f.byte_offset, aliases, layout_engine, &mut leaves);
+    }
+    if cfg!(target_arch = "aarch64") {
+        if !lay.is_packed && !lay.is_union && !leaves.is_empty() && leaves.len() <= 4 {
+            if leaves.iter().all(|&(_, _, k)| k == JitCAbiLeafKind::F32) && sz == leaves.len() * 4 {
+                return JitCStructAbi::Direct(vec![types::F32; leaves.len()]);
+            }
+            if leaves.iter().all(|&(_, _, k)| k == JitCAbiLeafKind::F64) && sz == leaves.len() * 8 {
+                return JitCStructAbi::Direct(vec![types::F64; leaves.len()]);
+            }
+        }
+        if sz <= 1 {
+            JitCStructAbi::Direct(vec![types::I8])
+        } else if sz <= 2 {
+            JitCStructAbi::Direct(vec![types::I16])
+        } else if sz <= 4 {
+            JitCStructAbi::Direct(vec![types::I32])
+        } else if sz <= 8 {
+            JitCStructAbi::Direct(vec![types::I64])
+        } else if sz <= 16 {
+            JitCStructAbi::Direct(vec![types::I64, types::I64])
+        } else {
+            JitCStructAbi::Indirect { size: sz, use_byval: false }
+        }
+    } else if cfg!(target_os = "windows") {
+        match sz {
+            1 => JitCStructAbi::Direct(vec![types::I8]),
+            2 => JitCStructAbi::Direct(vec![types::I16]),
+            4 => JitCStructAbi::Direct(vec![types::I32]),
+            8 => JitCStructAbi::Direct(vec![types::I64]),
+            _ => JitCStructAbi::Indirect { size: sz, use_byval: false },
+        }
+    } else {
+        // SysV x86_64
+        if sz > 16 || lay.is_packed {
+            return JitCStructAbi::Indirect { size: sz, use_byval: true };
+        }
+        let classify_eb = |eb_idx: usize| -> Type {
+            let start = eb_idx * 8;
+            let end = sz.min(start + 8);
+            let mut any_int = false;
+            let mut f32_cnt = 0usize;
+            let mut f64_cnt = 0usize;
+            let mut max_end = start;
+            for &(off, lsz, kind) in &leaves {
+                let lend = off + lsz;
+                if lend > start && off < end {
+                    if lend.min(end) > max_end {
+                        max_end = lend.min(end);
+                    }
+                    match kind {
+                        JitCAbiLeafKind::Int => any_int = true,
+                        JitCAbiLeafKind::F32 => f32_cnt += 1,
+                        JitCAbiLeafKind::F64 => f64_cnt += 1,
+                    }
+                }
+            }
+            if !any_int && (f32_cnt > 0 || f64_cnt > 0) {
+                if f64_cnt > 0 || f32_cnt >= 2 {
+                    types::F64
+                } else {
+                    types::F32
+                }
+            } else {
+                let span = max_end.saturating_sub(start).max(1);
+                if span <= 1 {
+                    types::I8
+                } else if span <= 2 {
+                    types::I16
+                } else if span <= 4 {
+                    types::I32
+                } else {
+                    types::I64
+                }
+            }
+        };
+        let eb0 = classify_eb(0);
+        if sz <= 8 {
+            JitCStructAbi::Direct(vec![eb0])
+        } else {
+            let eb1 = classify_eb(1);
+            JitCStructAbi::Direct(vec![eb0, eb1])
+        }
+    }
+}
+
 pub(crate) fn parse_syscall_ret_ty(spec: &str) -> TypeExpr {
     if let Some((head, rest)) = spec.split_once('[') {
         if let Some(inner) = rest.strip_suffix(']') {
@@ -2988,7 +3181,25 @@ impl<'a, 'b> FnLower<'a, 'b> {
     ) -> Result<Value, String> {
         let tscope = self.temp_rc_scopes.len();
         self.temp_rc_scopes.push(Vec::new());
-        let mut c_args = Vec::with_capacity(args.len());
+
+        let ret_cstruct = ef
+            .ret_ty
+            .as_ref()
+            .and_then(|rt| jit_c_struct_layout_of_ty(rt, self.alias_bases, self.layout_engine));
+        let ret_abi = ret_cstruct
+            .as_ref()
+            .map(|lay| jit_classify_c_struct_abi(lay, self.alias_bases, self.layout_engine));
+
+        let mut c_args = Vec::with_capacity(args.len() + 2);
+        let mut sret_obj: Option<Value> = None;
+        if let (Some(rlay), Some(JitCStructAbi::Indirect { .. })) = (&ret_cstruct, &ret_abi) {
+            let sz_v = self.builder.ins().iconst(types::I64, rlay.size.max(1) as i64);
+            let out_obj = self.call_rt_1(self.rt.cstruct_alloc, sz_v);
+            let out_ptr = self.call_rt_1(self.rt.cstruct_data_ptr, out_obj);
+            c_args.push(out_ptr);
+            sret_obj = Some(out_obj);
+        }
+
         for (i, a) in args.iter().enumerate() {
             let mut atemps = Vec::new();
             let raw = self.lower_expr_borrowed(&a.value, &mut atemps)?;
@@ -2998,9 +3209,42 @@ impl<'a, 'b> FnLower<'a, 'b> {
             }
             self.temp_rc_scopes[tscope].extend(atemps);
             let pty = ef.params.get(i).map(|p| &p.ty);
-            let cval = if let Some(pt) = pty {
+            if let Some(pt) = pty {
+                if let Some(play) = jit_c_struct_layout_of_ty(pt, self.alias_bases, self.layout_engine) {
+                    let src_ptr = self.call_rt_1(self.rt.cstruct_data_ptr, raw);
+                    let sz = play.size.max(1);
+                    let padded = ((sz + 7) & !7).max(16) as u32;
+                    let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                        StackSlotKind::ExplicitSlot,
+                        padded,
+                        3,
+                    ));
+                    let slot_addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+                    let zero64 = self.builder.ins().iconst(types::I64, 0);
+                    let mut zoff = 0i32;
+                    while (zoff as u32) < padded {
+                        self.builder.ins().stack_store(zero64, slot, zoff);
+                        zoff += 8;
+                    }
+                    let sz_v = self.builder.ins().iconst(types::I64, sz as i64);
+                    let _ = self.call_rt_3(self.rt.raw_memcpy, slot_addr, src_ptr, sz_v);
+                    match jit_classify_c_struct_abi(&play, self.alias_bases, self.layout_engine) {
+                        JitCStructAbi::Direct(ref ptys) => {
+                            let mut off = 0i32;
+                            for &cty in ptys {
+                                let v = self.builder.ins().stack_load(cty, slot, off);
+                                c_args.push(v);
+                                off += cty.bytes() as i32;
+                            }
+                        }
+                        JitCStructAbi::Indirect { .. } => {
+                            c_args.push(slot_addr);
+                        }
+                    }
+                    continue;
+                }
                 let pb = resolve_alias_ty(pt, self.alias_bases);
-                match scalar_kind_of_ty(&pb, self.alias_bases) {
+                let cval = match scalar_kind_of_ty(&pb, self.alias_bases) {
                     Some(ScalarKind::I8 | ScalarKind::U8) => self.builder.ins().ireduce(types::I8, raw),
                     Some(ScalarKind::I16 | ScalarKind::U16 | ScalarKind::F16 | ScalarKind::BF16) => self.builder.ins().ireduce(types::I16, raw),
                     Some(ScalarKind::I32 | ScalarKind::U32) => self.builder.ins().ireduce(types::I32, raw),
@@ -3013,17 +3257,44 @@ impl<'a, 'b> FnLower<'a, 'b> {
                         self.builder.ins().ireduce(types::I8, raw)
                     }
                     _ => raw,
-                }
+                };
+                c_args.push(cval);
             } else {
-                raw
-            };
-            c_args.push(cval);
+                c_args.push(raw);
+            }
         }
         let temps = self.temp_rc_scopes.pop().unwrap();
         let callee = self.module.declare_func_in_func(fid, self.builder.func);
         let call = self.builder.ins().call(callee, &c_args);
         let results = self.builder.inst_results(call).to_vec();
         self.flush_temps(&temps);
+
+        if let Some(out_obj) = sret_obj {
+            return Ok(out_obj);
+        }
+        if let (Some(rlay), Some(JitCStructAbi::Direct(rtys))) = (&ret_cstruct, &ret_abi) {
+            let sz = rlay.size.max(1);
+            let padded = ((sz + 7) & !7).max(16) as u32;
+            let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                padded,
+                3,
+            ));
+            let mut off = 0i32;
+            for (idx, &cty) in rtys.iter().enumerate() {
+                if let Some(&rv) = results.get(idx) {
+                    self.builder.ins().stack_store(rv, slot, off);
+                }
+                off += cty.bytes() as i32;
+            }
+            let sz_v = self.builder.ins().iconst(types::I64, sz as i64);
+            let out_obj = self.call_rt_1(self.rt.cstruct_alloc, sz_v);
+            let dst_ptr = self.call_rt_1(self.rt.cstruct_data_ptr, out_obj);
+            let slot_addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+            let _ = self.call_rt_3(self.rt.raw_memcpy, dst_ptr, slot_addr, sz_v);
+            return Ok(out_obj);
+        }
+
         if let (Some(&rval), Some(rt)) = (results.first(), &ef.ret_ty) {
             let rb = resolve_alias_ty(rt, self.alias_bases);
             let out = match scalar_kind_of_ty(&rb, self.alias_bases) {
