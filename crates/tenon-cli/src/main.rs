@@ -1852,11 +1852,15 @@ fn run_polyglot_export(
     lib_opts.output_kind = tenon_codegen::llvm_aot::OutputKind::StaticLib;
     lib_opts.emit_header_path = Some(header_path.clone());
     let art = tenon_codegen::llvm_aot::compile_with_options(prog, &static_lib_path, &lib_opts)?;
+    let abi_path = export_dir.join(format!("{}.abi.json", mod_name));
+    fs::write(&abi_path, tenon_codegen::polyglot::emit_abi_json(prog, &mod_name))
+        .map_err(|e| e.to_string())?;
     println!(
-        "  [core]   `{}` ({} bytes) + `{}`",
+        "  [core]   `{}` ({} bytes) + `{}` + `{}`",
         static_lib_path.display(),
         art.binary_bytes,
-        header_path.display()
+        header_path.display(),
+        abi_path.display()
     );
 
     let is_macos = cfg!(target_os = "macos");
@@ -2093,6 +2097,7 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
     let mut emit_java: Option<PathBuf> = None;
     let mut emit_rust: Option<PathBuf> = None;
     let mut emit_zig: Option<PathBuf> = None;
+    let mut emit_abi_json: Option<PathBuf> = None;
     let mut emit_modulemap: Option<PathBuf> = None;
     let mut export_langs: Option<String> = None;
     let mut export_dir: Option<PathBuf> = None;
@@ -2145,6 +2150,10 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
             }
             "--emit-header" if i + 1 < args.len() => {
                 opts.emit_header_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--emit-abi-json" if i + 1 < args.len() => {
+                emit_abi_json = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--emit-ts" if i + 1 < args.len() => {
@@ -2401,6 +2410,10 @@ fn cmd_build_aot(args: &[String]) -> ExitCode {
     if let Some(p) = &emit_zig {
         let _ = fs::write(p, tenon_codegen::polyglot::emit_zig_bindings(&prog));
         println!("Emitted Zig FFI bindings -> `{}`", p.display());
+    }
+    if let Some(p) = &emit_abi_json {
+        let _ = fs::write(p, tenon_codegen::polyglot::emit_abi_json(&prog, &mod_stem));
+        println!("Emitted ABI JSON manifest -> `{}`", p.display());
     }
     if let Some(dir) = &emit_python {
         let _ = fs::create_dir_all(dir);

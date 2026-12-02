@@ -23,7 +23,44 @@ enum BridgeTy {
     ListInt,
     ListFloat,
     Record(String),
+    CStruct(String),
     Void,
+}
+
+fn collect_c_structs(program: &Program) -> Vec<&RecordDecl> {
+    let mut out = Vec::new();
+    for item in &program.items {
+        if let Item::Record(r) = item {
+            let exported = r.attrs.iter().any(|a| a.name == "export");
+            let is_c = r.attrs.iter().any(|a| a.name == "repr" || a.name == "packed" || a.name == "align");
+            if is_c
+                && (exported || (r.is_pub && is_user_source_file(program, r.span.file_id)))
+                && r.type_params.is_empty()
+                && !r.fields.is_empty()
+                && r.fields.iter().all(|f| {
+                    let tn = f.ty.display_name();
+                    tenon_syntax::ScalarKind::from_name(&tn).is_some() || tn == "Bool"
+                })
+            {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn c_scalar_decl(ty: &TypeExpr) -> &'static str {
+    let tn = ty.display_name();
+    if tn == "Bool" {
+        return "bool";
+    }
+    tenon_syntax::ScalarKind::from_name(&tn)
+        .map(|sk| sk.c_ty())
+        .unwrap_or("int64_t")
+}
+
+fn c_scalar_is_float(ty: &TypeExpr) -> bool {
+    tenon_syntax::ScalarKind::from_name(&ty.display_name()).is_some_and(|sk| sk.is_float())
 }
 
 fn collect_aliases(program: &Program) -> BTreeMap<String, TypeExpr> {
@@ -115,10 +152,11 @@ fn collect_export_fns(program: &Program) -> Vec<(&FnDecl, String)> {
     out
 }
 
-fn resolve_bridge_ty(
+fn resolve_bridge_ty_with_c(
     ty: &TypeExpr,
     aliases: &BTreeMap<String, TypeExpr>,
     rec_names: &BTreeSet<String>,
+    c_struct_names: &BTreeSet<String>,
 ) -> BridgeTy {
     let mut cur = ty;
     for _ in 0..16 {
@@ -136,25 +174,36 @@ fn resolve_bridge_ty(
             "Float32" => BridgeTy::Float32,
             "Bool" => BridgeTy::Bool,
             "Text" => BridgeTy::Text,
-            "List" if args.len() == 1 => match resolve_bridge_ty(&args[0], aliases, rec_names) {
+            "List" if args.len() == 1 => match resolve_bridge_ty_with_c(&args[0], aliases, rec_names, c_struct_names) {
                 BridgeTy::Float => BridgeTy::ListFloat,
                 _ => BridgeTy::ListInt,
             },
             "CVoid" | "Unit" => BridgeTy::Void,
             other if rec_names.contains(other) => BridgeTy::Record(other.to_string()),
+            other if c_struct_names.contains(other) => BridgeTy::CStruct(other.to_string()),
             _ => BridgeTy::Int,
         },
         _ => BridgeTy::Int,
     }
 }
 
-fn c_abi_ty(bt: &BridgeTy) -> &'static str {
+fn resolve_bridge_ty(
+    ty: &TypeExpr,
+    aliases: &BTreeMap<String, TypeExpr>,
+    rec_names: &BTreeSet<String>,
+) -> BridgeTy {
+    static EMPTY: BTreeSet<String> = BTreeSet::new();
+    resolve_bridge_ty_with_c(ty, aliases, rec_names, &EMPTY)
+}
+
+fn c_abi_ty(bt: &BridgeTy) -> String {
     match bt {
-        BridgeTy::Float => "double",
-        BridgeTy::Float32 => "float",
-        BridgeTy::Bool => "bool",
-        BridgeTy::Void => "void",
-        _ => "int64_t",
+        BridgeTy::Float => "double".into(),
+        BridgeTy::Float32 => "float".into(),
+        BridgeTy::Bool => "bool".into(),
+        BridgeTy::Void => "void".into(),
+        BridgeTy::CStruct(n) => format!("TnC_{}", sanitize_ident(n)),
+        _ => "int64_t".into(),
     }
 }
 
@@ -188,7 +237,9 @@ fn sanitize_ident(s: &str) -> String {
 pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
     let aliases = collect_aliases(program);
     let records = collect_export_records(program);
+    let c_structs = collect_c_structs(program);
     let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
+    let c_struct_names: BTreeSet<String> = c_structs.iter().map(|r| r.name.clone()).collect();
     let fns = collect_export_fns(program);
     let mident = sanitize_ident(mod_name);
 
@@ -199,6 +250,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          #include <Python.h>\n\
          #include <stdbool.h>\n\
          #include <stdint.h>\n\
+         #include <stdlib.h>\n\
          #include <string.h>\n\n\
          /* Tenon Perceus Runtime C ABI */\n\
          extern int64_t tenon_rc_alloc(int64_t tag, int64_t len);\n\
@@ -216,7 +268,8 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          extern int64_t tenon_rt_live_objects(void);\n\n\
          static inline int64_t tn_f64_to_bits(double v) {{ int64_t b; memcpy(&b, &v, 8); return b; }}\n\
          static inline double tn_bits_to_f64(int64_t b) {{ double v; memcpy(&v, &b, 8); return v; }}\n\n\
-         /* Zero-Dependency Standard DLPack C ABI (kDLCPU=1, kDLInt=0, kDLFloat=2) */\n\
+         /* Zero-Dependency Standard N-D DLPack C ABI (kDLCPU=1, kDLInt=0, kDLFloat=2) */\n\
+         #define TN_MAX_NDIM 8\n\
          typedef struct {{ int32_t device_type; int32_t device_id; }} TnDLDevice;\n\
          typedef struct {{ uint8_t code; uint8_t bits; uint16_t lanes; }} TnDLDataType;\n\
          typedef struct {{\n\
@@ -231,14 +284,44 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              PyObject_HEAD\n\
              int64_t handle;\n\
              int64_t length;\n\
+             int32_t ndim;\n\
+             int64_t shape[TN_MAX_NDIM];\n\
+             int64_t strides[TN_MAX_NDIM];\n\
              int is_float; /* 1 = float64 ('d'), 0 = int64 ('q') */\n\
+             int32_t device_type;\n\
+             int32_t device_id;\n\
          }} PyTenonTensor;\n\
          typedef struct {{\n\
              TnDLManagedTensor managed;\n\
-             int64_t shape[1];\n\
-             int64_t strides[1];\n\
+             int64_t shape[TN_MAX_NDIM];\n\
+             int64_t strides[TN_MAX_NDIM];\n\
              int64_t handle;\n\
          }} TnDLPackBox;\n\
+         static void tn_fill_contig_strides(int32_t ndim, const int64_t* shape, int64_t* strides) {{\n\
+             int64_t st = 1;\n\
+             for (int32_t d = ndim - 1; d >= 0; d--) {{\n\
+                 strides[d] = st;\n\
+                 st *= (shape[d] > 0 ? shape[d] : 1);\n\
+             }}\n\
+         }}\n\
+         static int tn_parse_shape_arg(PyObject* shape_obj, int64_t expected_len, int32_t* out_ndim, int64_t* out_shape) {{\n\
+             PyObject* seq = PySequence_Fast(shape_obj, \"shape must be a tuple/list of non-negative ints\");\n\
+             if (!seq) return -1;\n\
+             Py_ssize_t nd = PySequence_Fast_GET_SIZE(seq);\n\
+             if (nd < 1 || nd > TN_MAX_NDIM) {{ Py_DECREF(seq); PyErr_SetString(PyExc_ValueError, \"ndim must be between 1 and 8\"); return -1; }}\n\
+             int64_t prod = 1;\n\
+             PyObject** items = PySequence_Fast_ITEMS(seq);\n\
+             for (Py_ssize_t d = 0; d < nd; d++) {{\n\
+                 long long dim = PyLong_AsLongLong(items[d]);\n\
+                 if (dim < 0 || (dim == -1 && PyErr_Occurred())) {{ Py_DECREF(seq); if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, \"shape dimensions must be >= 0\"); return -1; }}\n\
+                 out_shape[d] = (int64_t)dim;\n\
+                 prod *= (int64_t)dim;\n\
+             }}\n\
+             Py_DECREF(seq);\n\
+             if (prod != expected_len) {{ PyErr_Format(PyExc_ValueError, \"cannot reshape tensor of size %lld into shape with product %lld\", (long long)expected_len, (long long)prod); return -1; }}\n\
+             *out_ndim = (int32_t)nd;\n\
+             return 0;\n\
+         }}\n\
          static void tn_dlpack_deleter(TnDLManagedTensor* self) {{\n\
              if (!self) return;\n\
              TnDLPackBox* box = (TnDLPackBox*)self->manager_ctx;\n\
@@ -255,21 +338,30 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
          }}\n\
          static int PyTenonTensor_getbuffer(PyObject* exporter, Py_buffer* view, int flags) {{\n\
              PyTenonTensor* t = (PyTenonTensor*)exporter;\n\
+             int32_t nd = t->ndim > 0 ? t->ndim : 1;\n\
+             Py_ssize_t* meta = (Py_ssize_t*)malloc(sizeof(Py_ssize_t) * (size_t)(nd * 2));\n\
+             if (!meta) {{ PyErr_NoMemory(); return -1; }}\n\
+             for (int32_t d = 0; d < nd; d++) {{\n\
+                 meta[d] = (Py_ssize_t)t->shape[d];\n\
+                 meta[nd + d] = (Py_ssize_t)(t->strides[d] * 8);\n\
+             }}\n\
              view->obj = exporter;\n\
              Py_INCREF(exporter);\n\
              view->buf = t->handle ? tenon_obj_fields_ptr(t->handle) : NULL;\n\
              view->itemsize = 8;\n\
              view->len = (Py_ssize_t)(t->length * 8);\n\
              view->readonly = 1;\n\
-             view->ndim = 1;\n\
+             view->ndim = nd;\n\
              view->format = (flags & PyBUF_FORMAT) ? (t->is_float ? \"d\" : \"q\") : NULL;\n\
-             view->shape = &view->len;\n\
-             static Py_ssize_t s_itemsize = 8;\n\
-             view->strides = &s_itemsize;\n\
+             view->shape = meta;\n\
+             view->strides = meta + nd;\n\
              view->suboffsets = NULL;\n\
-             view->internal = (void*)(intptr_t)t->length;\n\
-             view->shape = (Py_ssize_t*)&view->internal;\n\
+             view->internal = meta;\n\
              return 0;\n\
+         }}\n\
+         static void PyTenonTensor_releasebuffer(PyObject* exporter, Py_buffer* view) {{\n\
+             (void)exporter;\n\
+             if (view && view->internal) {{ free(view->internal); view->internal = NULL; }}\n\
          }}\n\
          static PyObject* PyTenonTensor_dlpack(PyTenonTensor* self, PyObject* args, PyObject* kwds) {{\n\
              (void)args; (void)kwds;\n\
@@ -277,13 +369,13 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              if (!box) return PyErr_NoMemory();\n\
              box->handle = self->handle;\n\
              if (box->handle) tenon_rc_inc(box->handle);\n\
-             box->shape[0] = self->length;\n\
-             box->strides[0] = 1;\n\
+             int32_t nd = self->ndim > 0 ? self->ndim : 1;\n\
+             for (int32_t d = 0; d < nd; d++) {{ box->shape[d] = self->shape[d]; box->strides[d] = self->strides[d]; }}\n\
              box->managed.dl_tensor.data = box->handle ? tenon_obj_fields_ptr(box->handle) : NULL;\n\
-             box->managed.dl_tensor.device.device_type = 1; /* kDLCPU */\n\
-             box->managed.dl_tensor.device.device_id = 0;\n\
-             box->managed.dl_tensor.ndim = 1;\n\
-             box->managed.dl_tensor.dtype.code = self->is_float ? 2 : 0; /* kDLFloat / kDLInt */\n\
+             box->managed.dl_tensor.device.device_type = self->device_type ? self->device_type : 1;\n\
+             box->managed.dl_tensor.device.device_id = self->device_id;\n\
+             box->managed.dl_tensor.ndim = nd;\n\
+             box->managed.dl_tensor.dtype.code = self->is_float ? 2 : 0;\n\
              box->managed.dl_tensor.dtype.bits = 64;\n\
              box->managed.dl_tensor.dtype.lanes = 1;\n\
              box->managed.dl_tensor.shape = box->shape;\n\
@@ -296,8 +388,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              return cap;\n\
          }}\n\
          static PyObject* PyTenonTensor_dlpack_device(PyTenonTensor* self, PyObject* Py_UNUSED(ignored)) {{\n\
-             (void)self;\n\
-             return Py_BuildValue(\"(ii)\", 1, 0);\n\
+             return Py_BuildValue(\"(ii)\", self->device_type ? self->device_type : 1, self->device_id);\n\
          }}\n\
          static PyObject* PyTenonTensor_tolist(PyTenonTensor* self, PyObject* Py_UNUSED(ignored)) {{\n\
              PyObject* lst = PyList_New((Py_ssize_t)self->length);\n\
@@ -311,13 +402,46 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              }}\n\
              return lst;\n\
          }}\n\
+         static PyObject* tn_wrap_tensor_nd(int64_t h, int is_float, int32_t ndim, const int64_t* shape);\n\
+         static PyObject* PyTenonTensor_reshape(PyTenonTensor* self, PyObject* arg) {{\n\
+             int32_t nd = 0; int64_t sh[TN_MAX_NDIM];\n\
+             if (tn_parse_shape_arg(arg, self->length, &nd, sh) < 0) return NULL;\n\
+             if (self->handle) tenon_rc_inc(self->handle);\n\
+             return tn_wrap_tensor_nd(self->handle, self->is_float, nd, sh);\n\
+         }}\n\
+         static PyObject* PyTenonTensor_get_shape(PyTenonTensor* self, void* closure) {{\n\
+             (void)closure;\n\
+             PyObject* tup = PyTuple_New((Py_ssize_t)self->ndim);\n\
+             if (!tup) return NULL;\n\
+             for (int32_t d = 0; d < self->ndim; d++) PyTuple_SET_ITEM(tup, (Py_ssize_t)d, PyLong_FromLongLong(self->shape[d]));\n\
+             return tup;\n\
+         }}\n\
+         static PyObject* PyTenonTensor_get_strides(PyTenonTensor* self, void* closure) {{\n\
+             (void)closure;\n\
+             PyObject* tup = PyTuple_New((Py_ssize_t)self->ndim);\n\
+             if (!tup) return NULL;\n\
+             for (int32_t d = 0; d < self->ndim; d++) PyTuple_SET_ITEM(tup, (Py_ssize_t)d, PyLong_FromLongLong(self->strides[d]));\n\
+             return tup;\n\
+         }}\n\
+         static PyObject* PyTenonTensor_get_ndim(PyTenonTensor* self, void* closure) {{ (void)closure; return PyLong_FromLong(self->ndim); }}\n\
+         static PyObject* PyTenonTensor_get_nbytes(PyTenonTensor* self, void* closure) {{ (void)closure; return PyLong_FromLongLong(self->length * 8); }}\n\
+         static PyObject* PyTenonTensor_get_dtype(PyTenonTensor* self, void* closure) {{ (void)closure; return PyUnicode_FromString(self->is_float ? \"float64\" : \"int64\"); }}\n\
          static Py_ssize_t PyTenonTensor_len(PyObject* obj) {{ return (Py_ssize_t)((PyTenonTensor*)obj)->length; }}\n\
          static PySequenceMethods PyTenonTensor_as_seq = {{ .sq_length = PyTenonTensor_len }};\n\
-         static PyBufferProcs PyTenonTensor_as_buf = {{ .bf_getbuffer = PyTenonTensor_getbuffer, .bf_releasebuffer = NULL }};\n\
+         static PyBufferProcs PyTenonTensor_as_buf = {{ .bf_getbuffer = PyTenonTensor_getbuffer, .bf_releasebuffer = PyTenonTensor_releasebuffer }};\n\
+         static PyGetSetDef PyTenonTensor_getset[] = {{\n\
+             {{\"shape\", (getter)PyTenonTensor_get_shape, NULL, \"N-D tensor shape tuple\", NULL}},\n\
+             {{\"strides\", (getter)PyTenonTensor_get_strides, NULL, \"N-D element strides tuple\", NULL}},\n\
+             {{\"ndim\", (getter)PyTenonTensor_get_ndim, NULL, \"Number of tensor dimensions\", NULL}},\n\
+             {{\"nbytes\", (getter)PyTenonTensor_get_nbytes, NULL, \"Total byte size\", NULL}},\n\
+             {{\"dtype\", (getter)PyTenonTensor_get_dtype, NULL, \"Element dtype name\", NULL}},\n\
+             {{NULL, NULL, NULL, NULL, NULL}}\n\
+         }};\n\
          static PyMethodDef PyTenonTensor_methods[] = {{\n\
-             {{\"__dlpack__\", (PyCFunction)PyTenonTensor_dlpack, METH_VARARGS | METH_KEYWORDS, \"Export zero-copy DLPack capsule (kDLCPU)\"}},\n\
-             {{\"__dlpack_device__\", (PyCFunction)PyTenonTensor_dlpack_device, METH_NOARGS, \"Return (kDLCPU, 0)\"}},\n\
-             {{\"tolist\", (PyCFunction)PyTenonTensor_tolist, METH_NOARGS, \"Convert to Python list\"}},\n\
+             {{\"__dlpack__\", (PyCFunction)PyTenonTensor_dlpack, METH_VARARGS | METH_KEYWORDS, \"Export zero-copy N-D DLPack capsule (kDLCPU)\"}},\n\
+             {{\"__dlpack_device__\", (PyCFunction)PyTenonTensor_dlpack_device, METH_NOARGS, \"Return (device_type, device_id)\"}},\n\
+             {{\"reshape\", (PyCFunction)PyTenonTensor_reshape, METH_O, \"Zero-copy N-D view sharing Perceus RC buffer\"}},\n\
+             {{\"tolist\", (PyCFunction)PyTenonTensor_tolist, METH_NOARGS, \"Convert to flat Python list\"}},\n\
              {{NULL, NULL, 0, NULL}}\n\
          }};\n\
          static PyTypeObject PyTenonTensor_Type = {{\n\
@@ -328,28 +452,45 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              .tp_as_sequence = &PyTenonTensor_as_seq,\n\
              .tp_as_buffer = &PyTenonTensor_as_buf,\n\
              .tp_flags = Py_TPFLAGS_DEFAULT,\n\
-             .tp_doc = \"Zero-copy Perceus RC Tensor implementing PEP 3118 buffer & DLPack protocols\",\n\
+             .tp_doc = \"Zero-copy N-D Perceus RC Tensor implementing PEP 3118 buffer & DLPack protocols\",\n\
              .tp_methods = PyTenonTensor_methods,\n\
+             .tp_getset = PyTenonTensor_getset,\n\
          }};\n\
-         static PyObject* tn_wrap_tensor(int64_t h, int is_float) {{\n\
+         static PyObject* tn_wrap_tensor_nd(int64_t h, int is_float, int32_t ndim, const int64_t* shape) {{\n\
              PyTenonTensor* t = PyObject_New(PyTenonTensor, &PyTenonTensor_Type);\n\
              if (!t) {{ tenon_rc_dec(h); return NULL; }}\n\
              t->handle = h;\n\
              t->length = tenon_rc_get_len(h);\n\
              t->is_float = is_float;\n\
+             t->device_type = 1;\n\
+             t->device_id = 0;\n\
+             if (ndim > 0 && ndim <= TN_MAX_NDIM && shape) {{\n\
+                 t->ndim = ndim;\n\
+                 for (int32_t d = 0; d < ndim; d++) t->shape[d] = shape[d];\n\
+             }} else {{\n\
+                 t->ndim = 1;\n\
+                 t->shape[0] = t->length;\n\
+             }}\n\
+             tn_fill_contig_strides(t->ndim, t->shape, t->strides);\n\
              return (PyObject*)t;\n\
+         }}\n\
+         static PyObject* tn_wrap_tensor(int64_t h, int is_float) {{\n\
+             int64_t sh[1] = {{ tenon_rc_get_len(h) }};\n\
+             return tn_wrap_tensor_nd(h, is_float, 1, sh);\n\
          }}\n\n\
-         /* Zero-Copy TenonTensor + DLPack + PEP 3118 Buffer Protocol Fast-Path (NumPy/PyTorch/JAX/memoryview) */\n\
-         static int64_t tn_dlpack_to_list(PyObject* obj, int want_float) {{\n\
+         /* Zero-Copy N-D TenonTensor + DLPack + PEP 3118 Buffer Protocol Fast-Path (NumPy/PyTorch/JAX/memoryview) */\n\
+         static int64_t tn_dlpack_to_list_nd(PyObject* obj, int want_float, int32_t* out_ndim, int64_t* out_shape) {{\n\
              if (!PyObject_HasAttrString(obj, \"__dlpack__\")) return 0;\n\
              PyObject* cap = PyObject_CallMethod(obj, \"__dlpack__\", NULL);\n\
              if (!cap) {{ PyErr_Clear(); return 0; }}\n\
              if (!PyCapsule_IsValid(cap, \"dltensor\")) {{ Py_DECREF(cap); return 0; }}\n\
              TnDLManagedTensor* m = (TnDLManagedTensor*)PyCapsule_GetPointer(cap, \"dltensor\");\n\
              int64_t h = 0;\n\
-             if (m && m->dl_tensor.device.device_type == 1 && m->dl_tensor.ndim >= 1) {{\n\
+             if (m && m->dl_tensor.device.device_type == 1 && m->dl_tensor.ndim >= 1 && m->dl_tensor.ndim <= TN_MAX_NDIM) {{\n\
+                 int32_t nd = m->dl_tensor.ndim;\n\
                  int64_t n = 1;\n\
-                 for (int32_t d = 0; d < m->dl_tensor.ndim; d++) n *= m->dl_tensor.shape[d];\n\
+                 for (int32_t d = 0; d < nd; d++) {{ n *= m->dl_tensor.shape[d]; if (out_shape) out_shape[d] = m->dl_tensor.shape[d]; }}\n\
+                 if (out_ndim) *out_ndim = nd;\n\
                  const uint8_t* base = ((const uint8_t*)m->dl_tensor.data) + m->dl_tensor.byte_offset;\n\
                  if (want_float && m->dl_tensor.dtype.code == 2 && m->dl_tensor.dtype.bits == 64) {{\n\
                      h = tenon_list_filled(n, 0, 0);\n\
@@ -366,6 +507,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              }}\n\
              Py_DECREF(cap);\n\
              return h;\n\
+         }}\n\
+         static int64_t tn_dlpack_to_list(PyObject* obj, int want_float) {{\n\
+             return tn_dlpack_to_list_nd(obj, want_float, NULL, NULL);\n\
          }}\n\
          static int64_t tn_py_to_list_int(PyObject* seq) {{\n\
              if (Py_IS_TYPE(seq, &PyTenonTensor_Type)) {{\n\
@@ -465,43 +609,172 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
              tenon_rc_dec(h);\n\
              return lst;\n\
          }}\n\
-         static PyObject* py_tn_as_tensor_f64(PyObject* self, PyObject* arg) {{\n\
+         static PyObject* py_tn_as_tensor_f64(PyObject* self, PyObject* args) {{\n\
              (void)self;\n\
-             int64_t h = tn_py_to_list_f64(arg);\n\
+             PyObject* data = NULL; PyObject* shape_obj = NULL;\n\
+             if (!PyArg_ParseTuple(args, \"O|O\", &data, &shape_obj)) return NULL;\n\
+             int64_t h = tn_py_to_list_f64(data);\n\
              if (!h) return NULL;\n\
+             if (shape_obj && shape_obj != Py_None) {{\n\
+                 int32_t nd = 0; int64_t sh[TN_MAX_NDIM];\n\
+                 if (tn_parse_shape_arg(shape_obj, tenon_rc_get_len(h), &nd, sh) < 0) {{ tenon_rc_dec(h); return NULL; }}\n\
+                 return tn_wrap_tensor_nd(h, 1, nd, sh);\n\
+             }}\n\
              return tn_wrap_tensor(h, 1);\n\
          }}\n\
-         static PyObject* py_tn_as_tensor_i64(PyObject* self, PyObject* arg) {{\n\
+         static PyObject* py_tn_as_tensor_i64(PyObject* self, PyObject* args) {{\n\
              (void)self;\n\
-             int64_t h = tn_py_to_list_int(arg);\n\
+             PyObject* data = NULL; PyObject* shape_obj = NULL;\n\
+             if (!PyArg_ParseTuple(args, \"O|O\", &data, &shape_obj)) return NULL;\n\
+             int64_t h = tn_py_to_list_int(data);\n\
              if (!h) return NULL;\n\
+             if (shape_obj && shape_obj != Py_None) {{\n\
+                 int32_t nd = 0; int64_t sh[TN_MAX_NDIM];\n\
+                 if (tn_parse_shape_arg(shape_obj, tenon_rc_get_len(h), &nd, sh) < 0) {{ tenon_rc_dec(h); return NULL; }}\n\
+                 return tn_wrap_tensor_nd(h, 0, nd, sh);\n\
+             }}\n\
              return tn_wrap_tensor(h, 0);\n\
          }}\n\
          static PyObject* py_tn_from_dlpack(PyObject* self, PyObject* arg) {{\n\
              (void)self;\n\
-             int64_t hf = tn_dlpack_to_list(arg, 1);\n\
-             if (hf != 0) return tn_wrap_tensor(hf, 1);\n\
-             int64_t hi = tn_dlpack_to_list(arg, 0);\n\
-             if (hi != 0) return tn_wrap_tensor(hi, 0);\n\
+             int32_t nd = 0; int64_t sh[TN_MAX_NDIM];\n\
+             int64_t hf = tn_dlpack_to_list_nd(arg, 1, &nd, sh);\n\
+             if (hf != 0) return tn_wrap_tensor_nd(hf, 1, nd, sh);\n\
+             int64_t hi = tn_dlpack_to_list_nd(arg, 0, &nd, sh);\n\
+             if (hi != 0) return tn_wrap_tensor_nd(hi, 0, nd, sh);\n\
              PyErr_SetString(PyExc_TypeError, \"expected object implementing CPU DLPack (float64/float32/int64)\");\n\
              return NULL;\n\
          }}\n\n",
         mident
     ));
 
+    // Emit `@repr(C)` / `@packed` / `@align` C struct typedefs & Python value-type wrappers!
+    for cs in &c_structs {
+        let cn = sanitize_ident(&cs.name);
+        let mut attrs_c = String::new();
+        if tenon_syntax::has_packed_attr(&cs.attrs) {
+            attrs_c.push_str(" __attribute__((packed))");
+        }
+        if let Some(al) = tenon_syntax::explicit_align_attr(&cs.attrs) {
+            attrs_c.push_str(&format!(" __attribute__((aligned({})))", al));
+        }
+        out.push_str(&format!("typedef struct{attrs_c} TnC_{cn} {{\n"));
+        for f in &cs.fields {
+            out.push_str(&format!("    {} {};\n", c_scalar_decl(&f.ty), sanitize_ident(&f.name)));
+        }
+        out.push_str(&format!("}} TnC_{cn};\n"));
+        out.push_str(&format!(
+            "typedef struct {{ PyObject_HEAD TnC_{cn} data; }} PyTenonC_{cn};\n\
+             static PyTypeObject PyTenonC_{cn}_Type;\n\
+             static PyObject* tn_wrap_c_{cn}(TnC_{cn} val) {{\n\
+                 PyTenonC_{cn}* o = PyObject_New(PyTenonC_{cn}, &PyTenonC_{cn}_Type);\n\
+                 if (!o) return NULL;\n\
+                 o->data = val;\n\
+                 return (PyObject*)o;\n\
+             }}\n"
+        ));
+        for f in &cs.fields {
+            let fnm = sanitize_ident(&f.name);
+            let tn = f.ty.display_name();
+            if c_scalar_is_float(&f.ty) {
+                out.push_str(&format!(
+                    "static PyObject* PyTenonC_{cn}_get_{fnm}(PyTenonC_{cn}* self, void* c) {{ (void)c; return PyFloat_FromDouble((double)self->data.{fnm}); }}\n\
+                     static int PyTenonC_{cn}_set_{fnm}(PyTenonC_{cn}* self, PyObject* v, void* c) {{ (void)c; double x = PyFloat_AsDouble(v); if (x == -1.0 && PyErr_Occurred()) return -1; self->data.{fnm} = ({})x; return 0; }}\n",
+                    c_scalar_decl(&f.ty)
+                ));
+            } else if tn == "Bool" {
+                out.push_str(&format!(
+                    "static PyObject* PyTenonC_{cn}_get_{fnm}(PyTenonC_{cn}* self, void* c) {{ (void)c; return PyBool_FromLong(self->data.{fnm} ? 1 : 0); }}\n\
+                     static int PyTenonC_{cn}_set_{fnm}(PyTenonC_{cn}* self, PyObject* v, void* c) {{ (void)c; int b = PyObject_IsTrue(v); if (b < 0) return -1; self->data.{fnm} = (b != 0); return 0; }}\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "static PyObject* PyTenonC_{cn}_get_{fnm}(PyTenonC_{cn}* self, void* c) {{ (void)c; return PyLong_FromLongLong((long long)self->data.{fnm}); }}\n\
+                     static int PyTenonC_{cn}_set_{fnm}(PyTenonC_{cn}* self, PyObject* v, void* c) {{ (void)c; long long x = PyLong_AsLongLong(v); if (x == -1 && PyErr_Occurred()) return -1; self->data.{fnm} = ({})x; return 0; }}\n",
+                    c_scalar_decl(&f.ty)
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "static int PyTenonC_{cn}_init(PyTenonC_{cn}* self, PyObject* args, PyObject* kwds) {{\n\
+                 (void)kwds;\n\
+                 memset(&self->data, 0, sizeof(TnC_{cn}));\n\
+                 Py_ssize_t nargs = PyTuple_GET_SIZE(args);\n\
+                 if (nargs == 0) return 0;\n\
+                 if (nargs != {}) {{ PyErr_Format(PyExc_TypeError, \"{}() takes 0 or {} arguments (%zd given)\", nargs); return -1; }}\n",
+            cs.fields.len(),
+            cs.name,
+            cs.fields.len()
+        ));
+        for (fi, f) in cs.fields.iter().enumerate() {
+            let fnm = sanitize_ident(&f.name);
+            out.push_str(&format!(
+                "    if (PyTenonC_{cn}_set_{fnm}(self, PyTuple_GET_ITEM(args, {fi}), NULL) < 0) return -1;\n"
+            ));
+        }
+        out.push_str("    return 0;\n}\n");
+        out.push_str(&format!(
+            "static PyObject* PyTenonC_{cn}_to_bytes(PyTenonC_{cn}* self, PyObject* Py_UNUSED(ignored)) {{\n\
+                 return PyBytes_FromStringAndSize((const char*)&self->data, (Py_ssize_t)sizeof(TnC_{cn}));\n\
+             }}\n\
+             static PyObject* PyTenonC_{cn}_from_bytes(PyObject* cls, PyObject* arg) {{\n\
+                 (void)cls;\n\
+                 Py_buffer view;\n\
+                 if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) < 0) return NULL;\n\
+                 if ((size_t)view.len != sizeof(TnC_{cn})) {{ PyBuffer_Release(&view); PyErr_Format(PyExc_ValueError, \"expected %zu bytes for {}\", sizeof(TnC_{cn})); return NULL; }}\n\
+                 TnC_{cn} val; memcpy(&val, view.buf, sizeof(TnC_{cn}));\n\
+                 PyBuffer_Release(&view);\n\
+                 return tn_wrap_c_{cn}(val);\n\
+             }}\n\
+             static PyObject* PyTenonC_{cn}_sizeof(PyObject* cls, PyObject* Py_UNUSED(ignored)) {{\n\
+                 (void)cls; return PyLong_FromSize_t(sizeof(TnC_{cn}));\n\
+             }}\n",
+            cs.name
+        ));
+        out.push_str(&format!("static PyGetSetDef PyTenonC_{cn}_getset[] = {{\n"));
+        for f in &cs.fields {
+            let fnm = sanitize_ident(&f.name);
+            out.push_str(&format!(
+                "    {{\"{}\", (getter)PyTenonC_{cn}_get_{fnm}, (setter)PyTenonC_{cn}_set_{fnm}, \"@repr(C) field `{}`\", NULL}},\n",
+                f.name, f.name
+            ));
+        }
+        out.push_str("    {NULL, NULL, NULL, NULL, NULL}\n};\n");
+        out.push_str(&format!(
+            "static PyMethodDef PyTenonC_{cn}_methods[] = {{\n\
+                 {{\"to_bytes\", (PyCFunction)PyTenonC_{cn}_to_bytes, METH_NOARGS, \"Serialize exact C-ABI bytes\"}},\n\
+                 {{\"from_bytes\", (PyCFunction)PyTenonC_{cn}_from_bytes, METH_O | METH_CLASS, \"Deserialize exact C-ABI bytes\"}},\n\
+                 {{\"sizeof\", (PyCFunction)PyTenonC_{cn}_sizeof, METH_NOARGS | METH_CLASS, \"Exact C sizeof()\"}},\n\
+                 {{NULL, NULL, 0, NULL}}\n\
+             }};\n\
+             static PyTypeObject PyTenonC_{cn}_Type = {{\n\
+                 PyVarObject_HEAD_INIT(NULL, 0)\n\
+                 .tp_name = \"{mident}.{}\",\n\
+                 .tp_basicsize = sizeof(PyTenonC_{cn}),\n\
+                 .tp_flags = Py_TPFLAGS_DEFAULT,\n\
+                 .tp_doc = \"Tenon @repr(C) value struct `{}`\",\n\
+                 .tp_methods = PyTenonC_{cn}_methods,\n\
+                 .tp_getset = PyTenonC_{cn}_getset,\n\
+                 .tp_init = (initproc)PyTenonC_{cn}_init,\n\
+                 .tp_new = PyType_GenericNew,\n\
+             }};\n\n",
+            cs.name, cs.name
+        ));
+    }
+
     // Forward declarations of exported C functions & impl methods
     for (f, csym) in &fns {
         let rt = f
             .ret_ty
             .as_ref()
-            .map(|t| resolve_bridge_ty(t, &aliases, &rec_names))
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
             .unwrap_or(BridgeTy::Void);
         let ps: Vec<String> = if f.params.is_empty() {
             vec!["void".into()]
         } else {
             f.params
                 .iter()
-                .map(|p| c_abi_ty(&resolve_bridge_ty(&p.ty, &aliases, &rec_names)).to_string())
+                .map(|p| c_abi_ty(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names)))
                 .collect()
         };
         out.push_str(&format!("extern {} {}({});\n", c_abi_ty(&rt), csym, ps.join(", ")));
@@ -849,7 +1122,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         let rt = f
             .ret_ty
             .as_ref()
-            .map(|t| resolve_bridge_ty(t, &aliases, &rec_names))
+            .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
             .unwrap_or(BridgeTy::Void);
         if f.params.is_empty() {
             out.push_str(&format!("static PyObject* py_tn_{fn_ident}(PyObject* self, PyObject* Py_UNUSED(ignored)) {{\n    (void)self;\n"));
@@ -866,7 +1139,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         let mut call_args = Vec::new();
         let mut cleanups = Vec::new();
         for (pi, p) in f.params.iter().enumerate() {
-            let pt = resolve_bridge_ty(&p.ty, &aliases, &rec_names);
+            let pt = resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names);
             match &pt {
                 BridgeTy::Float => {
                     out.push_str(&format!("    double a{pi} = PyFloat_AsDouble(args[{pi}]); if (a{pi} == -1.0 && PyErr_Occurred()) return NULL;\n"));
@@ -897,6 +1170,11 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                     let sr = sanitize_ident(sub);
                     out.push_str(&format!("    if (!PyObject_TypeCheck(args[{pi}], &PyTenon_{sr}_Type)) {{ PyErr_SetString(PyExc_TypeError, \"expected {sub}\"); return NULL; }}\n"));
                     call_args.push(format!("((PyTenon_{sr}*)args[{pi}])->handle"));
+                }
+                BridgeTy::CStruct(sub) => {
+                    let sc = sanitize_ident(sub);
+                    out.push_str(&format!("    if (!PyObject_TypeCheck(args[{pi}], &PyTenonC_{sc}_Type)) {{ PyErr_SetString(PyExc_TypeError, \"expected @repr(C) {sub}\"); return NULL; }}\n"));
+                    call_args.push(format!("((PyTenonC_{sc}*)args[{pi}])->data"));
                 }
                 _ => {
                     out.push_str(&format!("    long long a{pi} = PyLong_AsLongLong(args[{pi}]); if (a{pi} == -1 && PyErr_Occurred()) return NULL;\n"));
@@ -957,9 +1235,9 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
             f.name, f.name
         ));
     }
-    out.push_str("    {\"as_tensor_f64\", py_tn_as_tensor_f64, METH_O, \"Wrap sequence/buffer/DLPack as zero-copy float64 TenonTensor\"},\n");
-    out.push_str("    {\"as_tensor_i64\", py_tn_as_tensor_i64, METH_O, \"Wrap sequence/buffer/DLPack as zero-copy int64 TenonTensor\"},\n");
-    out.push_str("    {\"from_dlpack\", py_tn_from_dlpack, METH_O, \"Import zero-copy CPU DLPack tensor (PyTorch/JAX/NumPy)\"},\n");
+    out.push_str("    {\"as_tensor_f64\", py_tn_as_tensor_f64, METH_VARARGS, \"Wrap sequence/buffer/DLPack as zero-copy N-D float64 TenonTensor\"},\n");
+    out.push_str("    {\"as_tensor_i64\", py_tn_as_tensor_i64, METH_VARARGS, \"Wrap sequence/buffer/DLPack as zero-copy N-D int64 TenonTensor\"},\n");
+    out.push_str("    {\"from_dlpack\", py_tn_from_dlpack, METH_O, \"Import zero-copy N-D CPU DLPack tensor (PyTorch/JAX/NumPy)\"},\n");
     out.push_str("    {\"live_objects\", py_tn_live_objects, METH_NOARGS, \"Return live Perceus heap object count (0 == zero leaks)\"},\n");
     out.push_str("    {NULL, NULL, 0, NULL}\n};\n\n");
 
@@ -974,6 +1252,10 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         let rn = sanitize_ident(&r.name);
         out.push_str(&format!("    if (PyType_Ready(&PyTenon_{rn}_Type) < 0) return NULL;\n"));
     }
+    for cs in &c_structs {
+        let cn = sanitize_ident(&cs.name);
+        out.push_str(&format!("    if (PyType_Ready(&PyTenonC_{cn}_Type) < 0) return NULL;\n"));
+    }
     out.push_str("    PyObject* m = PyModule_Create(&tenon_module_def);\n    if (!m) return NULL;\n");
     out.push_str(
         "    Py_INCREF(&PyTenonTensor_Type);\n\
@@ -985,6 +1267,14 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
             "    Py_INCREF(&PyTenon_{rn}_Type);\n\
                  if (PyModule_AddObject(m, \"{}\", (PyObject*)&PyTenon_{rn}_Type) < 0) {{ Py_DECREF(&PyTenon_{rn}_Type); Py_DECREF(m); return NULL; }}\n",
             r.name
+        ));
+    }
+    for cs in &c_structs {
+        let cn = sanitize_ident(&cs.name);
+        out.push_str(&format!(
+            "    Py_INCREF(&PyTenonC_{cn}_Type);\n\
+                 if (PyModule_AddObject(m, \"{}\", (PyObject*)&PyTenonC_{cn}_Type) < 0) {{ Py_DECREF(&PyTenonC_{cn}_Type); Py_DECREF(m); return NULL; }}\n",
+            cs.name
         ));
     }
     out.push_str("    return m;\n}\n");
@@ -1020,6 +1310,9 @@ fn emit_py_return(out: &mut String, rt: &BridgeTy, raw_bits: bool) {
         BridgeTy::Record(sub) => {
             out.push_str(&format!("    return tn_wrap_{}({var});\n", sanitize_ident(sub)));
         }
+        BridgeTy::CStruct(sub) => {
+            out.push_str(&format!("    return tn_wrap_c_{}({var});\n", sanitize_ident(sub)));
+        }
         BridgeTy::Int => out.push_str(&format!("    return PyLong_FromLongLong({var});\n")),
     }
 }
@@ -1032,7 +1325,7 @@ fn py_stub_ty(bt: &BridgeTy) -> String {
         BridgeTy::Text => "str".into(),
         BridgeTy::ListInt => "list[int]".into(),
         BridgeTy::ListFloat => "list[float]".into(),
-        BridgeTy::Record(r) => r.clone(),
+        BridgeTy::Record(r) | BridgeTy::CStruct(r) => r.clone(),
         BridgeTy::Void => "None".into(),
     }
 }
@@ -1041,31 +1334,49 @@ fn py_stub_ty(bt: &BridgeTy) -> String {
 pub fn emit_python_pyi(program: &Program, mod_name: &str) -> String {
     let aliases = collect_aliases(program);
     let records = collect_export_records(program);
+    let c_structs = collect_c_structs(program);
     let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
+    let c_struct_names: BTreeSet<String> = c_structs.iter().map(|r| r.name.clone()).collect();
     let fns = collect_export_fns(program);
 
     let mut out = format!("# Auto-generated PEP-484 typing stub by Tenon (`--export python` -> `{}`)\n\n", mod_name);
+    for cs in &c_structs {
+        out.push_str(&format!("class {}:\n", cs.name));
+        for f in &cs.fields {
+            let pt = py_stub_ty(&resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names));
+            out.push_str(&format!("    {}: {}\n", f.name, pt));
+        }
+        let init_args: Vec<String> = cs
+            .fields
+            .iter()
+            .map(|f| format!("{}: {} = ...", f.name, py_stub_ty(&resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names))))
+            .collect();
+        out.push_str(&format!("    def __init__(self, {}) -> None: ...\n", init_args.join(", ")));
+        out.push_str("    def to_bytes(self) -> bytes: ...\n");
+        out.push_str(&format!("    @classmethod\n    def from_bytes(cls, data: bytes) -> {}: ...\n", cs.name));
+        out.push_str("    @classmethod\n    def sizeof(cls) -> int: ...\n\n");
+    }
     for r in &records {
         out.push_str(&format!("class {}:\n", r.name));
         for f in &r.fields {
-            let pt = py_stub_ty(&resolve_bridge_ty(&f.ty, &aliases, &rec_names));
+            let pt = py_stub_ty(&resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names));
             out.push_str(&format!("    {}: {}\n", f.name, pt));
         }
         let init_args: Vec<String> = r
             .fields
             .iter()
-            .map(|f| format!("{}: {}", f.name, py_stub_ty(&resolve_bridge_ty(&f.ty, &aliases, &rec_names))))
+            .map(|f| format!("{}: {}", f.name, py_stub_ty(&resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names))))
             .collect();
         out.push_str(&format!("    def __init__(self, {}) -> None: ...\n", init_args.join(", ")));
         for m in collect_record_methods(program, &r.name) {
             let ps: Vec<String> = m.params[1..]
                 .iter()
-                .map(|p| format!("{}: {}", p.name, py_stub_ty(&resolve_bridge_ty(&p.ty, &aliases, &rec_names))))
+                .map(|p| format!("{}: {}", p.name, py_stub_ty(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names))))
                 .collect();
             let rt = m
                 .ret_ty
                 .as_ref()
-                .map(|t| py_stub_ty(&resolve_bridge_ty(t, &aliases, &rec_names)))
+                .map(|t| py_stub_ty(&resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names)))
                 .unwrap_or_else(|| "None".into());
             let self_args = if ps.is_empty() {
                 "self".to_string()
@@ -1080,22 +1391,28 @@ pub fn emit_python_pyi(program: &Program, mod_name: &str) -> String {
         let ps: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{}: {}", p.name, py_stub_ty(&resolve_bridge_ty(&p.ty, &aliases, &rec_names))))
+            .map(|p| format!("{}: {}", p.name, py_stub_ty(&resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names))))
             .collect();
         let rt = f
             .ret_ty
             .as_ref()
-            .map(|t| py_stub_ty(&resolve_bridge_ty(t, &aliases, &rec_names)))
+            .map(|t| py_stub_ty(&resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names)))
             .unwrap_or_else(|| "None".into());
         out.push_str(&format!("def {}({}) -> {}: ...\n", f.name, ps.join(", "), rt));
     }
     out.push_str("class TenonTensor:\n");
+    out.push_str("    @property\n    def shape(self) -> tuple[int, ...]: ...\n");
+    out.push_str("    @property\n    def strides(self) -> tuple[int, ...]: ...\n");
+    out.push_str("    @property\n    def ndim(self) -> int: ...\n");
+    out.push_str("    @property\n    def nbytes(self) -> int: ...\n");
+    out.push_str("    @property\n    def dtype(self) -> str: ...\n");
     out.push_str("    def __len__(self) -> int: ...\n");
     out.push_str("    def __dlpack__(self, stream: object = None) -> object: ...\n");
     out.push_str("    def __dlpack_device__(self) -> tuple[int, int]: ...\n");
+    out.push_str("    def reshape(self, shape: tuple[int, ...]) -> TenonTensor: ...\n");
     out.push_str("    def tolist(self) -> list[float] | list[int]: ...\n\n");
-    out.push_str("def as_tensor_f64(data: object) -> TenonTensor: ...\n");
-    out.push_str("def as_tensor_i64(data: object) -> TenonTensor: ...\n");
+    out.push_str("def as_tensor_f64(data: object, shape: tuple[int, ...] | None = None) -> TenonTensor: ...\n");
+    out.push_str("def as_tensor_i64(data: object, shape: tuple[int, ...] | None = None) -> TenonTensor: ...\n");
     out.push_str("def from_dlpack(obj: object) -> TenonTensor: ...\n");
     out.push_str("def live_objects() -> int: ...\n");
     out
@@ -1569,7 +1886,7 @@ pub fn emit_napi_dts(program: &Program, mod_name: &str) -> String {
             BridgeTy::Bool => "boolean".into(),
             BridgeTy::Text => "string".into(),
             BridgeTy::ListInt | BridgeTy::ListFloat => "number[]".into(),
-            BridgeTy::Record(r) => r.clone(),
+            BridgeTy::Record(r) | BridgeTy::CStruct(r) => r.clone(),
             BridgeTy::Void => "void".into(),
         }
     };
@@ -2086,6 +2403,168 @@ pub fn emit_zig_bindings(program: &Program) -> String {
     out
 }
 
+/// Emits a stable, versioned machine-readable JSON ABI manifest (`--emit-abi-json`)
+/// describing exported functions (including `is_async` / `is_pure` / contracts), Perceus RC records,
+/// `@repr(C)` structs with exact `LayoutEngine` byte sizes/aligns/offsets, and enums so external
+/// polyglot bindgens can operate cleanly outside compiler internals.
+pub fn emit_abi_json(program: &Program, mod_name: &str) -> String {
+    let aliases = collect_aliases(program);
+    let records = collect_export_records(program);
+    let c_structs = collect_c_structs(program);
+    let rec_names: BTreeSet<String> = records.iter().map(|r| r.name.clone()).collect();
+    let c_struct_names: BTreeSet<String> = c_structs.iter().map(|r| r.name.clone()).collect();
+    let fns = collect_export_fns(program);
+    let layout = tenon_syntax::LayoutEngine::from_program(program);
+
+    let fn_json: Vec<serde_json::Value> = fns
+        .iter()
+        .map(|(f, csym)| {
+            let rt = f
+                .ret_ty
+                .as_ref()
+                .map(|t| resolve_bridge_ty_with_c(t, &aliases, &rec_names, &c_struct_names))
+                .unwrap_or(BridgeTy::Void);
+            let params: Vec<serde_json::Value> = f
+                .params
+                .iter()
+                .map(|p| {
+                    let bt = resolve_bridge_ty_with_c(&p.ty, &aliases, &rec_names, &c_struct_names);
+                    serde_json::json!({
+                        "name": p.name,
+                        "type": p.ty.display_name(),
+                        "c_type": c_abi_ty(&bt),
+                        "is_rc": is_rc_bridge_ty(&bt),
+                        "is_inout": p.is_inout,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "name": f.name,
+                "c_symbol": csym,
+                "is_async": f.is_async,
+                "is_pure": f.is_pure,
+                "params": params,
+                "return_type": f.ret_ty.as_ref().map(|t| t.display_name()).unwrap_or_else(|| "Unit".into()),
+                "return_c_type": c_abi_ty(&rt),
+                "return_is_rc": is_rc_bridge_ty(&rt),
+            })
+        })
+        .collect();
+
+    let rec_json: Vec<serde_json::Value> = records
+        .iter()
+        .map(|r| {
+            let fields: Vec<serde_json::Value> = r
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let bt = resolve_bridge_ty_with_c(&f.ty, &aliases, &rec_names, &c_struct_names);
+                    serde_json::json!({
+                        "index": idx,
+                        "name": f.name,
+                        "type": f.ty.display_name(),
+                        "c_type": c_abi_ty(&bt),
+                        "is_rc": is_rc_bridge_ty(&bt),
+                    })
+                })
+                .collect();
+            let methods: Vec<serde_json::Value> = collect_record_methods(program, &r.name)
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "name": m.name,
+                        "c_symbol": format!("tenon_fn___m__{}__{}", sanitize_ident(&r.name), sanitize_ident(&m.name)),
+                        "is_async": m.is_async,
+                        "is_pure": m.is_pure,
+                        "param_count": m.params.len().saturating_sub(1),
+                        "return_type": m.ret_ty.as_ref().map(|t| t.display_name()).unwrap_or_else(|| "Unit".into()),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "name": r.name,
+                "rc_mask": rec_rc_mask(r, &aliases, &rec_names),
+                "fields": fields,
+                "methods": methods,
+            })
+        })
+        .collect();
+
+    let c_struct_json: Vec<serde_json::Value> = c_structs
+        .iter()
+        .map(|cs| {
+            let sl = layout.struct_layout(&cs.name);
+            let fields: Vec<serde_json::Value> = cs
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let (off, sz, al) = sl
+                        .as_ref()
+                        .and_then(|s| s.fields.get(idx))
+                        .map(|fl| (fl.byte_offset, fl.byte_size, fl.align))
+                        .unwrap_or((idx * 8, 8, 8));
+                    serde_json::json!({
+                        "name": f.name,
+                        "type": f.ty.display_name(),
+                        "c_type": c_scalar_decl(&f.ty),
+                        "byte_offset": off,
+                        "byte_size": sz,
+                        "align": al,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "name": cs.name,
+                "size_bytes": sl.as_ref().map(|s| s.size).unwrap_or(0),
+                "align_bytes": sl.as_ref().map(|s| s.align).unwrap_or(1),
+                "is_packed": sl.as_ref().is_some_and(|s| s.is_packed),
+                "fields": fields,
+            })
+        })
+        .collect();
+
+    let enum_json: Vec<serde_json::Value> = program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Enum(e)
+                if (e.is_pub && is_user_source_file(program, e.span.file_id))
+                    && e.type_params.is_empty() =>
+            {
+                let vs: Vec<serde_json::Value> = e
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(tag, v)| {
+                        serde_json::json!({
+                            "tag": tag,
+                            "name": v.name,
+                            "payload_types": v.fields.iter().map(|f| f.ty.display_name()).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                Some(serde_json::json!({
+                    "name": e.name,
+                    "variants": vs,
+                }))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let manifest = serde_json::json!({
+        "abi_version": 1,
+        "module": mod_name,
+        "functions": fn_json,
+        "records": rec_json,
+        "c_structs": c_struct_json,
+        "enums": enum_json,
+    });
+    serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| "{}".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2094,6 +2573,11 @@ mod tests {
     #[test]
     fn emits_all_polyglot_bridges_cleanly() {
         let src = r#"
+@repr(C)
+pub record Vec2C {
+    x Float32
+    y Float32
+}
 pub record Box2D {
     name Text
     width Float
@@ -2105,25 +2589,43 @@ impl Box2D {
 pub fn greet(who Text) Text { "hi " ++ who }
 @export
 pub fn add_i(a Int, b Int) Int { a + b }
+@export
+pub fn scale_vec(v Vec2C, k Float32) Vec2C {
+    Vec2C { x = v.x * k, y = v.y * k }
+}
 "#;
         let prog = parse(src).expect("parse");
         let py_c = emit_python_c_ext(&prog, "demo");
         assert!(py_c.contains("PyInit_demo"));
         assert!(py_c.contains("PyTenon_Box2D_Type"));
+        assert!(py_c.contains("PyTenonC_Vec2C_Type"));
+        assert!(py_c.contains("TnC_Vec2C"));
         assert!(py_c.contains("tenon_fn___m__Box2D__area"));
         assert!(py_c.contains("Py_BEGIN_ALLOW_THREADS"));
         assert!(py_c.contains("METH_FASTCALL"));
         assert!(py_c.contains("PyObject_GetBuffer"));
         assert!(py_c.contains("PyTenonTensor_Type"));
+        assert!(py_c.contains("PyTenonTensor_releasebuffer"));
+        assert!(py_c.contains("PyTenonTensor_reshape"));
         assert!(py_c.contains("TnDLManagedTensor"));
         assert!(py_c.contains("__dlpack__"));
         assert!(py_c.contains("py_tn_from_dlpack"));
 
         let pyi = emit_python_pyi(&prog, "demo");
         assert!(pyi.contains("class Box2D:"));
+        assert!(pyi.contains("class Vec2C:"));
         assert!(pyi.contains("class TenonTensor:"));
+        assert!(pyi.contains("def reshape(self, shape: tuple[int, ...]) -> TenonTensor:"));
         assert!(pyi.contains("def from_dlpack(obj: object) -> TenonTensor:"));
         assert!(pyi.contains("def greet(who: str) -> str:"));
+
+        let abi_json = emit_abi_json(&prog, "demo");
+        let parsed: serde_json::Value = serde_json::from_str(&abi_json).expect("valid abi json");
+        assert_eq!(parsed["abi_version"], 1);
+        assert_eq!(parsed["module"], "demo");
+        assert_eq!(parsed["c_structs"][0]["name"], "Vec2C");
+        assert_eq!(parsed["c_structs"][0]["size_bytes"], 8);
+        assert_eq!(parsed["c_structs"][0]["fields"][1]["byte_offset"], 4);
 
         let pyproject = emit_python_pyproject("demo");
         assert!(pyproject.contains("name = \"demo\"") && pyproject.contains("DLPack"));
