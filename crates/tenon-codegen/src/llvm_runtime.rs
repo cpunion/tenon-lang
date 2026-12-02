@@ -406,8 +406,41 @@ int64_t tenon_gpu_gid_y(void) { return 0; }
 int64_t tenon_gpu_gid_z(void) { return 0; }
 int64_t tenon_gpu_lid_x(void) { return 0; }
 int64_t tenon_gpu_lid_y(void) { return 0; }
+int64_t tenon_gpu_lid_z(void) { return 0; }
 int64_t tenon_gpu_wgid_x(void) { return 0; }
 int64_t tenon_gpu_wgid_y(void) { return 0; }
+int64_t tenon_gpu_wgid_z(void) { return 0; }
+int64_t tenon_gpu_lane_id(void) { return 0; }
+int64_t tenon_gpu_sg_id(void) { return 0; }
+int64_t tenon_gpu_simd_sum(int64_t x) { return x; }
+int64_t tenon_gpu_simd_max(int64_t x) { return x; }
+int64_t tenon_gpu_u16_bits_to_f32(int64_t u) {
+    uint16_t h = (uint16_t)(u & 0xFFFF);
+    uint32_t s = ((uint32_t)(h >> 15)) << 31;
+    uint32_t e = (h >> 10) & 31;
+    uint32_t m = h & 1023;
+    uint32_t f32 = 0;
+    if (e == 0) {
+        if (m != 0) {
+            int sh = 0; while ((m & 1024) == 0) { m <<= 1; sh++; }
+            f32 = s | ((uint32_t)(127 - 14 - sh) << 23) | ((m & 1023) << 13);
+        } else { f32 = s; }
+    } else if (e == 31) {
+        f32 = s | (255u << 23) | (m << 13);
+    } else {
+        f32 = s | ((e + 112u) << 23) | (m << 13);
+    }
+    return (int64_t)f32;
+}
+int64_t tenon_gpu_u8_to_i8_f32(int64_t b) {
+    float v = (float)(int8_t)(b & 0xFF);
+    uint32_t u; memcpy(&u, &v, 4); return (int64_t)u;
+}
+int64_t tenon_gpu_fma(int64_t a, int64_t b, int64_t c) {
+    float fa, fb, fc; uint32_t ua = (uint32_t)a, ub = (uint32_t)b, uc = (uint32_t)c;
+    memcpy(&fa, &ua, 4); memcpy(&fb, &ub, 4); memcpy(&fc, &uc, 4);
+    float r = fa * fb + fc; uint32_t ur; memcpy(&ur, &r, 4); return (int64_t)ur;
+}
 int64_t tenon_gpu_barrier(void) { return 0; }
 int64_t tenon_gpu_shared_f32(int64_t n) { int64_t z = 0; return tenon_flat_list_filled(n, 4, &z); }
 int64_t tenon_gpu_shared_f16(int64_t n) { int64_t z = 0; return tenon_flat_list_filled(n, 2, &z); }

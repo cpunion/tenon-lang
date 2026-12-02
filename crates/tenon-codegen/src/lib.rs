@@ -501,8 +501,17 @@ pub(crate) const CORE_SYSCALLS: &[CoreSyscallSpec] = &[
     CoreSyscallSpec { tenon_name: "gpu_global_id_z", c_symbol: "tenon_gpu_gid_z", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "gpu_local_id_x", c_symbol: "tenon_gpu_lid_x", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "gpu_local_id_y", c_symbol: "tenon_gpu_lid_y", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "gpu_local_id_z", c_symbol: "tenon_gpu_lid_z", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "gpu_group_id_x", c_symbol: "tenon_gpu_wgid_x", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "gpu_group_id_y", c_symbol: "tenon_gpu_wgid_y", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "gpu_group_id_z", c_symbol: "tenon_gpu_wgid_z", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "gpu_lane_id", c_symbol: "tenon_gpu_lane_id", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "gpu_simdgroup_id", c_symbol: "tenon_gpu_sg_id", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
+    CoreSyscallSpec { tenon_name: "gpu_simd_sum", c_symbol: "tenon_gpu_simd_sum", arity: 1, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
+    CoreSyscallSpec { tenon_name: "gpu_simd_max", c_symbol: "tenon_gpu_simd_max", arity: 1, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
+    CoreSyscallSpec { tenon_name: "gpu_u16_bits_to_f32", c_symbol: "tenon_gpu_u16_bits_to_f32", arity: 1, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
+    CoreSyscallSpec { tenon_name: "gpu_u8_to_i8_f32", c_symbol: "tenon_gpu_u8_to_i8_f32", arity: 1, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
+    CoreSyscallSpec { tenon_name: "gpu_fma", c_symbol: "tenon_gpu_fma", arity: 3, returns_rc: false, returns_text: false, returns_float: true, ret_ty: "Float32" },
     CoreSyscallSpec { tenon_name: "gpu_barrier", c_symbol: "tenon_gpu_barrier", arity: 0, returns_rc: false, returns_text: false, returns_float: false, ret_ty: "Int" },
     CoreSyscallSpec { tenon_name: "gpu_shared_f32", c_symbol: "tenon_gpu_shared_f32", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "List[Float32]" },
     CoreSyscallSpec { tenon_name: "gpu_shared_f16", c_symbol: "tenon_gpu_shared_f16", arity: 1, returns_rc: true, returns_text: false, returns_float: false, ret_ty: "List[Float16]" },
@@ -1045,8 +1054,17 @@ impl JitProgram {
         jit_builder.symbol("tenon_gpu_gid_z", systems::tenon_gpu_gid_z as *const u8);
         jit_builder.symbol("tenon_gpu_lid_x", systems::tenon_gpu_lid_x as *const u8);
         jit_builder.symbol("tenon_gpu_lid_y", systems::tenon_gpu_lid_y as *const u8);
+        jit_builder.symbol("tenon_gpu_lid_z", systems::tenon_gpu_lid_z as *const u8);
         jit_builder.symbol("tenon_gpu_wgid_x", systems::tenon_gpu_wgid_x as *const u8);
         jit_builder.symbol("tenon_gpu_wgid_y", systems::tenon_gpu_wgid_y as *const u8);
+        jit_builder.symbol("tenon_gpu_wgid_z", systems::tenon_gpu_wgid_z as *const u8);
+        jit_builder.symbol("tenon_gpu_lane_id", systems::tenon_gpu_lane_id as *const u8);
+        jit_builder.symbol("tenon_gpu_sg_id", systems::tenon_gpu_sg_id as *const u8);
+        jit_builder.symbol("tenon_gpu_simd_sum", systems::tenon_gpu_simd_sum as *const u8);
+        jit_builder.symbol("tenon_gpu_simd_max", systems::tenon_gpu_simd_max as *const u8);
+        jit_builder.symbol("tenon_gpu_u16_bits_to_f32", systems::tenon_gpu_u16_bits_to_f32 as *const u8);
+        jit_builder.symbol("tenon_gpu_u8_to_i8_f32", systems::tenon_gpu_u8_to_i8_f32 as *const u8);
+        jit_builder.symbol("tenon_gpu_fma", systems::tenon_gpu_fma as *const u8);
         jit_builder.symbol("tenon_gpu_barrier", systems::tenon_gpu_barrier as *const u8);
         jit_builder.symbol("tenon_gpu_shared_f32", systems::tenon_gpu_shared_f32 as *const u8);
         jit_builder.symbol("tenon_gpu_shared_f16", systems::tenon_gpu_shared_f16 as *const u8);

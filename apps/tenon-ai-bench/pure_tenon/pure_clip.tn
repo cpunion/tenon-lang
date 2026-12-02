@@ -1,0 +1,609 @@
+// apps/tenon-ai-bench/pure_tenon/pure_clip.tn
+// 100% Pure-Tenon OpenCLIP ViT-H/14 BPE Tokenizer + 23-Layer Metal GPU Text Encoder
+//
+// Loads real `stabilityai/sd-turbo` `tokenizer/{vocab.json,merges.txt}` and
+// `text_encoder/model.fp16.safetensors` (372 FP16 tensors) via zero-copy mmap
+// and executes all 23 causal Transformer layers in ONE single Metal CommandBuffer!
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "std/text/builder.tn"
+import "gpu_rt.tn"
+import "../formats/pure_safetensors.tn"
+
+const CLIP_HASH_SIZE Int = 131072
+const CLIP_HASH_MASK Int = 131071
+
+pub record ClipTokenizer {
+    vocab_keys    List[Text]
+    vocab_ids     List[Int]
+    vocab_buckets List[Int] // 131072-entry FNV-1a table -> idx + 1
+    merge_keys    List[Text]
+    merge_ranks   List[Int]
+    merge_buckets List[Int] // 131072-entry FNV-1a table -> idx + 1
+}
+
+pure fn clip_fnv1a(s Text) Int {
+    var h = 2166136261
+    let n = len(s)
+    var i = 0
+    while i < n {
+        h = ((h ^ byte_at(s, i)) * 16777619) & 2147483647
+        i += 1
+    }
+    h
+}
+
+pure fn clip_skip_ws(buf Bytes, n Int, p Int) Int {
+    var i = p
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+pure fn clip_parse_jstr(buf Bytes, n Int, p Int) (Text, Int) {
+    var i = clip_skip_ws(buf, n, p)
+    if i >= n || (bytes_get(buf, i) as Int) != 34 { return ("", i) }
+    i += 1
+    let h = buf_new()
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 34 { return (buf_finish(h), i + 1) }
+        if b == 92 && i + 1 < n {
+            let nb = bytes_get(buf, i + 1) as Int
+            if nb == 117 && i + 5 < n {
+                // \uXXXX escape (handles ASCII/Latin-1 escapes if any)
+                var code = 0
+                var k = 0
+                while k < 4 {
+                    let hc = bytes_get(buf, i + 2 + k) as Int
+                    let d = if hc >= 48 && hc <= 57 { hc - 48 }
+                        else if hc >= 97 && hc <= 102 { hc - 87 }
+                        else if hc >= 65 && hc <= 70 { hc - 55 }
+                        else { 0 }
+                    code = code * 16 + d
+                    k += 1
+                }
+                if code < 128 {
+                    let _ = buf_push_byte(h, code)
+                } else if code < 2048 {
+                    let _ = buf_push_byte(h, 192 | (code >> 6))
+                    let _ = buf_push_byte(h, 128 | (code & 63))
+                } else {
+                    let _ = buf_push_byte(h, 224 | (code >> 12))
+                    let _ = buf_push_byte(h, 128 | ((code >> 6) & 63))
+                    let _ = buf_push_byte(h, 128 | (code & 63))
+                }
+                i += 6
+            } else if nb == 110 { let _ = buf_push_byte(h, 10); i += 2 }
+            else if nb == 114 { let _ = buf_push_byte(h, 13); i += 2 }
+            else if nb == 116 { let _ = buf_push_byte(h, 9); i += 2 }
+            else { let _ = buf_push_byte(h, nb); i += 2 }
+        } else {
+            let _ = buf_push_byte(h, b)
+            i += 1
+        }
+    }
+    (buf_finish(h), i)
+}
+
+pure fn clip_parse_jint(buf Bytes, n Int, p Int) (Int, Int) {
+    var i = clip_skip_ws(buf, n, p)
+    var v = 0
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); i += 1 } else { break }
+    }
+    (v, i)
+}
+
+pub pure fn parse_clip_tokenizer(vocab_bytes Bytes, merges_bytes Bytes) ClipTokenizer {
+    var vkeys List[Text] = []
+    var vids List[Int] = []
+    var vbuckets List[Int] = list_filled(CLIP_HASH_SIZE, 0)
+
+    let vn = bytes_len(vocab_bytes)
+    var p = clip_skip_ws(vocab_bytes, vn, 0)
+    if p < vn && (bytes_get(vocab_bytes, p) as Int) == 123 { p += 1 }
+    while p < vn {
+        p = clip_skip_ws(vocab_bytes, vn, p)
+        if p >= vn { break }
+        let ch = bytes_get(vocab_bytes, p) as Int
+        if ch == 125 { break }
+        if ch == 44 { p += 1; continue }
+        let (key, p1) = clip_parse_jstr(vocab_bytes, vn, p)
+        p = clip_skip_ws(vocab_bytes, vn, p1)
+        if p < vn && (bytes_get(vocab_bytes, p) as Int) == 58 { p += 1 }
+        let (tid, p2) = clip_parse_jint(vocab_bytes, vn, p)
+        p = p2
+        let idx = len(vkeys)
+        vkeys = push(vkeys, key)
+        vids = push(vids, tid)
+        var slot = clip_fnv1a(key) & CLIP_HASH_MASK
+        var pr = 0
+        while pr < 128 {
+            if vbuckets[slot] == 0 {
+                vbuckets[slot] = idx + 1
+                break
+            }
+            slot = (slot + 1) & CLIP_HASH_MASK
+            pr += 1
+        }
+    }
+
+    var mkeys List[Text] = []
+    var mranks List[Int] = []
+    var mbuckets List[Int] = list_filled(CLIP_HASH_SIZE, 0)
+
+    let mn = bytes_len(merges_bytes)
+    var mp = 0
+    // Skip first line (`#version: 0.2`)
+    while mp < mn && (bytes_get(merges_bytes, mp) as Int) != 10 { mp += 1 }
+    if mp < mn { mp += 1 }
+
+    var rank = 0
+    while mp < mn {
+        let h = buf_new()
+        var line_len = 0
+        while mp < mn {
+            let b = bytes_get(merges_bytes, mp) as Int
+            mp += 1
+            if b == 10 { break }
+            if b != 13 {
+                let _ = buf_push_byte(h, b)
+                line_len += 1
+            }
+        }
+        let line = buf_finish(h)
+        if line_len > 0 {
+            let idx = len(mkeys)
+            mkeys = push(mkeys, line)
+            mranks = push(mranks, rank)
+            var slot = clip_fnv1a(line) & CLIP_HASH_MASK
+            var pr = 0
+            while pr < 128 {
+                if mbuckets[slot] == 0 {
+                    mbuckets[slot] = idx + 1
+                    break
+                }
+                slot = (slot + 1) & CLIP_HASH_MASK
+                pr += 1
+            }
+            rank += 1
+        }
+    }
+
+    ClipTokenizer {
+        vocab_keys = vkeys,
+        vocab_ids = vids,
+        vocab_buckets = vbuckets,
+        merge_keys = mkeys,
+        merge_ranks = mranks,
+        merge_buckets = mbuckets,
+    }
+}
+
+pure fn clip_vocab_lookup(tok ClipTokenizer, s Text) Int {
+    var slot = clip_fnv1a(s) & CLIP_HASH_MASK
+    var pr = 0
+    while pr < 128 {
+        let e = tok.vocab_buckets[slot]
+        if e == 0 { return -1 }
+        let idx = e - 1
+        if idx >= 0 && idx < len(tok.vocab_keys) && tok.vocab_keys[idx] == s {
+            return tok.vocab_ids[idx]
+        }
+        slot = (slot + 1) & CLIP_HASH_MASK
+        pr += 1
+    }
+    -1
+}
+
+pure fn clip_merge_rank(tok ClipTokenizer, a Text, b Text) Int {
+    let pair = a ++ " " ++ b
+    var slot = clip_fnv1a(pair) & CLIP_HASH_MASK
+    var pr = 0
+    while pr < 128 {
+        let e = tok.merge_buckets[slot]
+        if e == 0 { return 999999999 }
+        let idx = e - 1
+        if idx >= 0 && idx < len(tok.merge_keys) && tok.merge_keys[idx] == pair {
+            return tok.merge_ranks[idx]
+        }
+        slot = (slot + 1) & CLIP_HASH_MASK
+        pr += 1
+    }
+    999999999
+}
+
+pure fn is_ascii_alpha(b Int) Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+pure fn is_ascii_digit(b Int) Bool {
+    b >= 48 && b <= 57
+}
+
+pure fn is_ascii_space(b Int) Bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Applies exact CLIP BPE merge ranks to a lowercase pre-token word.
+pure fn clip_bpe_word(tok ClipTokenizer, word Text) List[Int] {
+    let n = len(word)
+    if n == 0 { return [] }
+    var syms List[Text] = []
+    var i = 0
+    while i < n {
+        let ch = str_slice(word, i, i + 1)
+        if i == n - 1 {
+            syms = push(syms, ch ++ "</w>")
+        } else {
+            syms = push(syms, ch)
+        }
+        i += 1
+    }
+
+    while len(syms) > 1 {
+        var best_rank = 999999999
+        var best_i = -1
+        var j = 0
+        while j + 1 < len(syms) {
+            let r = clip_merge_rank(tok, syms[j], syms[j + 1])
+            if r < best_rank {
+                best_rank = r
+                best_i = j
+            }
+            j += 1
+        }
+        if best_i < 0 { break }
+        let merged = syms[best_i] ++ syms[best_i + 1]
+        var next_syms List[Text] = []
+        var k = 0
+        while k < len(syms) {
+            if k == best_i {
+                next_syms = push(next_syms, merged)
+                k += 2
+            } else {
+                next_syms = push(next_syms, syms[k])
+                k += 1
+            }
+        }
+        syms = next_syms
+    }
+
+    var out List[Int] = []
+    var s = 0
+    while s < len(syms) {
+        let tid = clip_vocab_lookup(tok, syms[s])
+        if tid >= 0 {
+            out = push(out, tid)
+        }
+        s += 1
+    }
+    out
+}
+
+/// Encodes a prompt into exact 77 `Int32` CLIP token IDs (`[49406, ..., 49407, 0, ...]`).
+pub pure fn clip_tokenize_77(tok ClipTokenizer, prompt Text) List[Int32] {
+    // Lowercase ASCII
+    let h = buf_new()
+    let pn = len(prompt)
+    var i = 0
+    while i < pn {
+        let b = byte_at(prompt, i)
+        if b >= 65 && b <= 90 { let _ = buf_push_byte(h, b + 32) }
+        else { let _ = buf_push_byte(h, b) }
+        i += 1
+    }
+    let low = buf_finish(h)
+
+    var ids List[Int] = [49406] // <|startoftext|>
+    let ln = len(low)
+    var pos = 0
+    while pos < ln && len(ids) < 76 {
+        let b = byte_at(low, pos)
+        if is_ascii_space(b) {
+            pos += 1
+            continue
+        }
+        var end = pos + 1
+        if is_ascii_alpha(b) {
+            while end < ln && is_ascii_alpha(byte_at(low, end)) { end += 1 }
+        } else if is_ascii_digit(b) {
+            // CLIP regex matches single digits (`[\p{N}]`)
+            end = pos + 1
+        } else {
+            while end < ln {
+                let nb = byte_at(low, end)
+                if is_ascii_space(nb) || is_ascii_alpha(nb) || is_ascii_digit(nb) { break }
+                end += 1
+            }
+        }
+        let piece = str_slice(low, pos, end)
+        let pids = clip_bpe_word(tok, piece)
+        var k = 0
+        while k < len(pids) && len(ids) < 76 {
+            ids = push(ids, pids[k])
+            k += 1
+        }
+        pos = end
+    }
+    ids = push(ids, 49407) // <|endoftext|>
+
+    var out List[Int32] = list_filled(77, 0 as Int32)
+    var j = 0
+    while j < len(ids) && j < 77 {
+        out[j] = ids[j] as Int32
+        j += 1
+    }
+    out
+}
+
+// =========================================================================
+// Pure-Tenon 23-Layer OpenCLIP ViT-H/14 Metal GPU Forward Pass
+// =========================================================================
+
+pub record ClipLayerOffs {
+    ln1_w Int
+    ln1_b Int
+    q_w   Int
+    q_b   Int
+    k_w   Int
+    k_b   Int
+    v_w   Int
+    v_b   Int
+    o_w   Int
+    o_b   Int
+    ln2_w Int
+    ln2_b Int
+    fc1_w Int
+    fc1_b Int
+    fc2_w Int
+    fc2_b Int
+}
+
+pub record PureClipModel {
+    mmap_buf   Int
+    tok        ClipTokenizer
+    tok_emb    Int
+    pos_emb    Int
+    final_ln_w Int
+    final_ln_b Int
+    layers     List[ClipLayerOffs]
+    // Reusable GPU scratch buffers
+    b_ids      Int
+    b_x        Int
+    b_xn       Int
+    b_q        Int
+    b_k        Int
+    b_v        Int
+    b_attn     Int
+    b_mlp      Int
+    b_out      Int
+}
+
+fn read_file_via_mmap(path Text) Result[Bytes, Text] {
+    let h = gpu_mmap_file(path)
+    if h == 0 { return Err("Failed to mmap file: " ++ path) }
+    let sz = gpu_mmap_size(h)
+    let data = gpu_mmap_read_bytes(h, 0, sz)
+    gpu_buf_free(h)
+    Ok(data)
+}
+
+pub fn pure_clip_load(model_dir Text) Result[PureClipModel, Text] {
+    let vocab_b = match read_file_via_mmap(model_dir ++ "/tokenizer/vocab.json") {
+        Ok(b) => b
+        Err(e) => { return Err(e) }
+    }
+    let merges_b = match read_file_via_mmap(model_dir ++ "/tokenizer/merges.txt") {
+        Ok(b) => b
+        Err(e) => { return Err(e) }
+    }
+    let tok = parse_clip_tokenizer(vocab_b, merges_b)
+
+    let st_path = model_dir ++ "/text_encoder/model.fp16.safetensors"
+    let mmap_buf = gpu_mmap_file(st_path)
+    if mmap_buf == 0 { return Err("Failed to mmap CLIP safetensors: " ++ st_path) }
+    let hdr_prefix = gpu_mmap_read_bytes(mmap_buf, 0, 8)
+    let hlen = bytes_read_u64_le(hdr_prefix, 0) as Int
+    let hdr_all = gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
+    let st = match parse_safetensors_header(hdr_all) {
+        Ok(s) => s
+        Err(e) => { gpu_buf_free(mmap_buf); return Err(e) }
+    }
+
+    let tok_emb = st_find_off(st, "text_model.embeddings.token_embedding.weight")
+    let pos_emb = st_find_off(st, "text_model.embeddings.position_embedding.weight")
+    let final_ln_w = st_find_off(st, "text_model.final_layer_norm.weight")
+    let final_ln_b = st_find_off(st, "text_model.final_layer_norm.bias")
+    if tok_emb < 0 || pos_emb < 0 || final_ln_w < 0 {
+        gpu_buf_free(mmap_buf)
+        return Err("Missing CLIP embedding/final_layer_norm tensors")
+    }
+
+    var layers List[ClipLayerOffs] = []
+    var l = 0
+    while l < 23 {
+        let p = "text_model.encoder.layers." ++ int_to_text(l) ++ "."
+        let lo = ClipLayerOffs {
+            ln1_w = st_find_off(st, p ++ "layer_norm1.weight"),
+            ln1_b = st_find_off(st, p ++ "layer_norm1.bias"),
+            q_w   = st_find_off(st, p ++ "self_attn.q_proj.weight"),
+            q_b   = st_find_off(st, p ++ "self_attn.q_proj.bias"),
+            k_w   = st_find_off(st, p ++ "self_attn.k_proj.weight"),
+            k_b   = st_find_off(st, p ++ "self_attn.k_proj.bias"),
+            v_w   = st_find_off(st, p ++ "self_attn.v_proj.weight"),
+            v_b   = st_find_off(st, p ++ "self_attn.v_proj.bias"),
+            o_w   = st_find_off(st, p ++ "self_attn.out_proj.weight"),
+            o_b   = st_find_off(st, p ++ "self_attn.out_proj.bias"),
+            ln2_w = st_find_off(st, p ++ "layer_norm2.weight"),
+            ln2_b = st_find_off(st, p ++ "layer_norm2.bias"),
+            fc1_w = st_find_off(st, p ++ "mlp.fc1.weight"),
+            fc1_b = st_find_off(st, p ++ "mlp.fc1.bias"),
+            fc2_w = st_find_off(st, p ++ "mlp.fc2.weight"),
+            fc2_b = st_find_off(st, p ++ "mlp.fc2.bias"),
+        }
+        if lo.q_w < 0 || lo.fc2_w < 0 {
+            gpu_buf_free(mmap_buf)
+            return Err("Missing CLIP layer tensor at " ++ int_to_text(l))
+        }
+        layers = push(layers, lo)
+        l += 1
+    }
+
+    Ok(PureClipModel {
+        mmap_buf = mmap_buf,
+        tok = tok,
+        tok_emb = tok_emb,
+        pos_emb = pos_emb,
+        final_ln_w = final_ln_w,
+        final_ln_b = final_ln_b,
+        layers = layers,
+        b_ids  = gpu_buf_alloc(77 * 4),
+        b_x    = gpu_buf_alloc(77 * 1024 * 4),
+        b_xn   = gpu_buf_alloc(77 * 1024 * 4),
+        b_q    = gpu_buf_alloc(77 * 1024 * 4),
+        b_k    = gpu_buf_alloc(77 * 1024 * 4),
+        b_v    = gpu_buf_alloc(77 * 1024 * 4),
+        b_attn = gpu_buf_alloc(77 * 1024 * 4),
+        b_mlp  = gpu_buf_alloc(77 * 4096 * 4),
+        b_out  = gpu_buf_alloc(77 * 1024 * 4),
+    })
+}
+
+pub fn pure_clip_free(c PureClipModel) {
+    gpu_buf_free(c.mmap_buf)
+    gpu_buf_free(c.b_ids)
+    gpu_buf_free(c.b_x)
+    gpu_buf_free(c.b_xn)
+    gpu_buf_free(c.b_q)
+    gpu_buf_free(c.b_k)
+    gpu_buf_free(c.b_v)
+    gpu_buf_free(c.b_attn)
+    gpu_buf_free(c.b_mlp)
+    gpu_buf_free(c.b_out)
+}
+
+/// Encodes `prompt` through ALL 23 OpenCLIP ViT-H/14 layers on Metal GPU -> `[77, 1024]` in `c.b_out`!
+pub fn pure_clip_encode(c PureClipModel, p AiPipelines, prompt Text) List[Int32] {
+    let ids = clip_tokenize_77(c.tok, prompt)
+    gpu_buf_write_i32(c.b_ids, 0, ids)
+
+    let _ = gpu_cmd_begin()
+    let mb = c.mmap_buf
+
+    // Token + Position Embedding (`77 * 1024 = 78848`)
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.clip_embed,
+            mb, c.tok_emb, mb, c.pos_emb, c.b_ids, 0, c.b_x, 0, 0, 0, 0, 0, 4,
+            77, 1024, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            (78848 + 255) / 256, 1, 1, 256, 1, 1,
+        )
+    }
+
+    let gm_77 = (77 + 31) / 32
+    let gn_1024 = 1024 / 32
+    let gn_4096 = 4096 / 32
+
+    var l = 0
+    while l < 23 {
+        let lo = c.layers[l]
+        // LayerNorm1 -> xn
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.layernorm_f16,
+                c.b_x, 0, mb, lo.ln1_w, mb, lo.ln1_b, c.b_xn, 0, 0, 0, 0, 0, 4,
+                77, 1024, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
+                77, 1, 1, 256, 1, 1,
+            )
+        }
+        // Q, K, V projections `[77, 1024]`
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                c.b_xn, 0, mb, lo.q_w, mb, lo.q_b, c.b_q, 0, 0, 0, 0, 0, 4,
+                77, 1024, 1024, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                gn_1024, gm_77, 1, 16, 16, 1,
+            )
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                c.b_xn, 0, mb, lo.k_w, mb, lo.k_b, c.b_k, 0, 0, 0, 0, 0, 4,
+                77, 1024, 1024, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                gn_1024, gm_77, 1, 16, 16, 1,
+            )
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                c.b_xn, 0, mb, lo.v_w, mb, lo.v_b, c.b_v, 0, 0, 0, 0, 0, 4,
+                77, 1024, 1024, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                gn_1024, gm_77, 1, 16, 16, 1,
+            )
+        }
+        // Causal 16-head Self-Attention (`head_dim = 64`, `scale = 0.125`)
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.mha_d64,
+                c.b_q, 0, c.b_k, 0, c.b_v, 0, c.b_attn, 0, 0, 0, 0, 0, 4,
+                77, 77, 16, 1, 0, 0, 0, 0, 0.125, 0.0, 0.0, 0.0,
+                77, 16, 1, 64, 1, 1,
+            )
+        }
+        // Out projection + residual add into b_x
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                c.b_attn, 0, mb, lo.o_w, mb, lo.o_b, c.b_x, 0, 0, 0, 0, 0, 4,
+                77, 1024, 1024, 1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                gn_1024, gm_77, 1, 16, 16, 1,
+            )
+        }
+        // LayerNorm2 -> xn
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.layernorm_f16,
+                c.b_x, 0, mb, lo.ln2_w, mb, lo.ln2_b, c.b_xn, 0, 0, 0, 0, 0, 4,
+                77, 1024, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
+                77, 1, 1, 256, 1, 1,
+            )
+        }
+        // MLP FC1 `[77, 4096]` + GELU + FC2 `[77, 1024]` + residual add into b_x
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                c.b_xn, 0, mb, lo.fc1_w, mb, lo.fc1_b, c.b_mlp, 0, 0, 0, 0, 0, 4,
+                77, 4096, 1024, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                gn_4096, gm_77, 1, 16, 16, 1,
+            )
+            tn_gpu_dispatch(
+                p.gelu_f32,
+                c.b_mlp, 0, c.b_mlp, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                77 * 4096, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                (77 * 4096 + 255) / 256, 1, 1, 256, 1, 1,
+            )
+            tn_gpu_dispatch(
+                p.gemm_f16,
+                c.b_mlp, 0, mb, lo.fc2_w, mb, lo.fc2_b, c.b_x, 0, 0, 0, 0, 0, 4,
+                77, 1024, 4096, 1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                gn_1024, gm_77, 1, 16, 16, 1,
+            )
+        }
+        l += 1
+    }
+
+    // Final LayerNorm -> `c.b_out` (`[77, 1024]`)
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            p.layernorm_f16,
+            c.b_x, 0, mb, c.final_ln_w, mb, c.final_ln_b, c.b_out, 0, 0, 0, 0, 0, 4,
+            77, 1024, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
+            77, 1, 1, 256, 1, 1,
+        )
+    }
+
+    let _ = gpu_cmd_commit_wait()
+    ids
+}

@@ -1,0 +1,135 @@
+// apps/tenon-ai-bench/formats/formats_test.tn
+// Cross-Platform Pure-Tenon Unit Tests (Linux + macOS, zero Metal/FFI dependencies)
+// Verifies GGUF v3 binary parsing, Llama-3 tokenizer/detokenizer round-trip, and `.safetensors` O(1) index.
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "pure_gguf.tn"
+import "pure_safetensors.tn"
+
+pure fn push_u32_le(inout b Bytes, v Int) {
+    b = bytes_push(b, v & 255)
+    b = bytes_push(b, (v >> 8) & 255)
+    b = bytes_push(b, (v >> 16) & 255)
+    b = bytes_push(b, (v >> 24) & 255)
+}
+
+pure fn push_u64_le(inout b Bytes, v Int) {
+    push_u32_le(b, v & 4294967295)
+    push_u32_le(b, (v >> 32) & 4294967295)
+}
+
+pure fn push_gguf_str(inout b Bytes, s Text) {
+    let n = len(s)
+    push_u64_le(b, n)
+    var i = 0
+    while i < n {
+        b = bytes_push(b, byte_at(s, i))
+        i += 1
+    }
+}
+
+pure fn push_raw_text(inout b Bytes, s Text) {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        b = bytes_push(b, byte_at(s, i))
+        i += 1
+    }
+}
+
+test fn test_pure_gguf_v3_and_tokenizer_roundtrip() {
+    var b = bytes_new(0)
+    // Header: magic="GGUF", version=3, n_tensors=2, n_kv=4
+    push_u32_le(b, 1179993927)
+    push_u32_le(b, 3)
+    push_u64_le(b, 2)
+    push_u64_le(b, 4)
+
+    // KV 0: llama.block_count = 16 (u32)
+    push_gguf_str(b, "llama.block_count")
+    push_u32_le(b, GGUF_TYPE_UINT32)
+    push_u32_le(b, 16)
+
+    // KV 1: llama.embedding_length = 2048 (u32)
+    push_gguf_str(b, "llama.embedding_length")
+    push_u32_le(b, GGUF_TYPE_UINT32)
+    push_u32_le(b, 2048)
+
+    // KV 2: general.alignment = 32 (u32)
+    push_gguf_str(b, "general.alignment")
+    push_u32_le(b, GGUF_TYPE_UINT32)
+    push_u32_le(b, 32)
+
+    // KV 3: tokenizer.ggml.tokens = ["Hello", "Ġworld", "!"]
+    push_gguf_str(b, "tokenizer.ggml.tokens")
+    push_u32_le(b, GGUF_TYPE_ARRAY)
+    push_u32_le(b, GGUF_TYPE_STRING)
+    push_u64_le(b, 3)
+    push_gguf_str(b, "Hello")
+    // "Ġworld" = 0xC4 0xA0 + "world"
+    push_u64_le(b, 7)
+    b = bytes_push(b, 196); b = bytes_push(b, 160)
+    push_raw_text(b, "world")
+    push_gguf_str(b, "!")
+
+    // Tensor 0: token_embd.weight [2048, 3] Q8_0 rel_off=0
+    push_gguf_str(b, "token_embd.weight")
+    push_u32_le(b, 2)
+    push_u64_le(b, 2048)
+    push_u64_le(b, 3)
+    push_u32_le(b, 8)
+    push_u64_le(b, 0)
+
+    // Tensor 1: output_norm.weight [2048] F32 rel_off=4096
+    push_gguf_str(b, "output_norm.weight")
+    push_u32_le(b, 1)
+    push_u64_le(b, 2048)
+    push_u32_le(b, 0)
+    push_u64_le(b, 4096)
+
+    let meta = match parse_gguf_full(b) {
+        Ok(m) => m
+        Err(e) => { assert(false); return }
+    }
+    assert(meta.n_layers == 16)
+    assert(meta.d_model == 2048)
+    assert(meta.vocab_size == 3)
+    assert((meta.data_start % 32) == 0)
+
+    let off0 = gguf_find_tensor_off(meta, "token_embd.weight")
+    let off1 = gguf_find_tensor_off(meta, "output_norm.weight")
+    assert(off0 == meta.data_start)
+    assert(off1 == meta.data_start + 4096)
+    assert(gguf_find_tensor_off(meta, "missing.weight") == -1)
+
+    let ids = gguf_encode_segment(meta, "Hello world!")
+    assert(len(ids) == 3)
+    assert(ids[0] == 0)
+    assert(ids[1] == 1)
+    assert(ids[2] == 2)
+    assert(gguf_decode_token(meta, 0) == "Hello")
+    assert(gguf_decode_token(meta, 1) == " world")
+    assert(gguf_decode_token(meta, 2) == "!")
+}
+
+test fn test_pure_safetensors_o1_index() {
+    let hdr_json = "{\"__metadata__\":{\"format\":\"pt\"},\"conv_in.weight\":{\"dtype\":\"F16\",\"shape\":[320,4,3,3],\"data_offsets\":[0,23040]},\"conv_in.bias\":{\"dtype\":\"F16\",\"shape\":[320],\"data_offsets\":[23040,23680]}}"
+    var b = bytes_new(0)
+    push_u64_le(b, len(hdr_json))
+    push_raw_text(b, hdr_json)
+
+    let st = match parse_safetensors_header(b) {
+        Ok(s) => s
+        Err(_) => { assert(false); return }
+    }
+    let expected_base = 8 + len(hdr_json)
+    assert(st.header_end == expected_base)
+    assert(len(st.tensors) == 2)
+    assert(st_has(st, "conv_in.weight"))
+    assert(st_has(st, "conv_in.bias"))
+    assert(!st_has(st, "__metadata__"))
+    assert(!st_has(st, "nonexistent.weight"))
+    assert(st_find_off(st, "conv_in.weight") == expected_base)
+    assert(st_find_off(st, "conv_in.bias") == expected_base + 23040)
+}
