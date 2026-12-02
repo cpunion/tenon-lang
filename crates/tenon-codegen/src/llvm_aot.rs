@@ -2454,10 +2454,11 @@ pub fn emit_llvm_ir_units_with_build_options(
     // Keep unused single-unit scratch vars eliminated cleanly
     let _ = (&mut fn_defs, &mut string_globals, &mut string_intern, &mut unit_enum_tags);
 
-    let is_bare_target = opts
-        .resolved_target
-        .as_ref()
-        .is_some_and(|t| t.freestanding || t.is_wasm());
+    let is_bare_target = opts.output_kind == OutputKind::Object
+        || opts
+            .resolved_target
+            .as_ref()
+            .is_some_and(|t| t.freestanding || t.is_wasm());
     let enable_trace_flag = !is_bare_target
         && !opts.optimize_size
         && !matches!(opts.opt_level.as_str(), "O3" | "-O3" | "Os" | "-Os" | "Oz" | "-Oz")

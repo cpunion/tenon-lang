@@ -8583,3 +8583,20 @@ fn step5_parallel_build_size_optimization_and_cache_gc() {
 
     let _ = fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn standalone_object_build_omits_runtime_trace_hooks() {
+    let src = "pub pure fn add1(x Int) Int { x + 1 }\npub fn main() Int { add1(41) }\n";
+    let prog = tenon_syntax::parse(src).unwrap();
+    let opts = BuildOptions {
+        output_kind: OutputKind::Object,
+        opt_level: "O0".into(),
+        ..Default::default()
+    };
+    let combined = emit_llvm_ir_with_build_options(&prog, &opts).expect("emit object IR");
+    assert!(
+        !combined.contains("call void @tenon_trace_push")
+            && !combined.contains("call void @tenon_trace_pop"),
+        "standalone OutputKind::Object IR must not call tenon_trace_push/pop without tenon_rt"
+    );
+}
