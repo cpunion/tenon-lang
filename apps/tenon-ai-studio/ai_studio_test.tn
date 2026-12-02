@@ -1,0 +1,73 @@
+// apps/tenon-ai-studio/ai_studio_test.tn — Cross-Platform AI Studio Verification Suite (`live=0`)
+// Verifies RFC 2083 PNG encoder + Prompt-Steered 3D PBR Raytracer, OpenAI Chat/Image JSON & SSE Codecs,
+// Refinement Bounds, Base64 PNG Encoding, and Live HTTP Studio Server!
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "std/sync/sync.tn"
+import "std/net/http.tn"
+import "std/web/app.tn"
+
+test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
+    // 1. Verify Pure-Tenon RFC 2083 PNG Encoder + 3D PBR Raytracer!
+    let png = render_prompt_pbr_png("cyber neon futuristic gallery", 64, 64)
+    assert bytes_len(png) > 64 * 64 * 3
+    // PNG 8-byte magic header: 137 80 78 71 13 10 26 10
+    assert (bytes_get(png, 0) as Int) == 137 && (bytes_get(png, 1) as Int) == 80
+    assert (bytes_get(png, 2) as Int) == 78 && (bytes_get(png, 3) as Int) == 71
+    // IHDR chunk tag at bytes 12..15 ('I','H','D','R')
+    assert (bytes_get(png, 12) as Int) == 73 && (bytes_get(png, 13) as Int) == 72
+    assert (bytes_get(png, 14) as Int) == 68 && (bytes_get(png, 15) as Int) == 82
+
+    // 2. Verify OpenAI Chat & Image payload parsing + refinement clamping
+    let (m1, p1, max1, st1, err1) = parse_chat_payload("{\"model\":\"llama-3.2\",\"stream\":true,\"max_tokens\":9999,\"messages\":[{\"role\":\"user\",\"content\":\"hello tenon\"}]}")
+    assert err1 == "" && m1 == "llama-3.2" && st1 && max1 == 2048
+    assert p1.contains("hello tenon") && p1.contains("<|start_header_id|>assistant<|end_header_id|>")
+
+    let (ip, im, iw, ih, ist, ierr) = parse_image_payload("{\"prompt\":\"golden sunset sphere\",\"size\":\"256x256\",\"steps\":4}")
+    assert ierr == "" && ip == "golden sunset sphere" && iw == 256 && ih == 256 && ist == 4
+
+    // 3. Verify OpenAI SSE streaming delta & completion JSON encoding
+    let sse = format_sse_delta_chunk("chatcmpl-1", "llama-3.2", "Hello \"Tenon\"!\n")
+    assert sse.contains("data: ") && sse.contains("Hello \\\"Tenon\\\"!\\n")
+    let done = format_sse_done_chunk("chatcmpl-1", "llama-3.2", 16, 32, 18, 945)
+    assert done.contains("\"tok_per_sec\":94.5") && done.contains("data: [DONE]")
+
+    // 4. Verify live HTTP loopback OpenAI `/v1/images/generations` & Web UI `/`!
+    let app = web_app_new()
+        .get("/", |ctx| http_response(200, "text/html; charset=utf-8", studio_ui_html("Llama-3.2-1B-Q4_0", true)))
+        .post("/v1/images/generations", |ctx| {
+            let (prompt, _, w, h, _, err) = parse_image_payload(ctx.body())
+            if len(err) > 0 { return ctx.bad_request(err) }
+            let (_, json_resp) = generate_native_image_json(prompt, w, h, "/images/1.png")
+            ctx.json_raw(200, json_resp)
+        })
+    let port_box = atomic_new(0)
+    let stop_flag = atomic_new(0)
+    let srv = thread_start(|| app.serve("127.0.0.1:0", 2, port_box, stop_flag))
+    var port = 0
+    while port == 0 {
+        port = port_box.load(ORDER_SEQ_CST)
+        if port == 0 { sleep_ms(2) }
+    }
+    var conn = match http_connect("127.0.0.1:" ++ int_to_text(port)) {
+        Ok(c) => c
+        Err(_) => {
+            stop_flag.store(1, ORDER_SEQ_CST)
+            let _ = srv.join()
+            assert false
+            return
+        }
+    }
+    match conn.get("/") {
+        Ok(r) => { assert r.status == 200 && r.body.contains("Tenon AI Studio") }
+        Err(_) => { assert false }
+    }
+    match conn.post("/v1/images/generations", "application/json", "{\"prompt\":\"emerald forest crystal\",\"width\":64,\"height\":64,\"steps\":4}") {
+        Ok(r) => { assert r.status == 200 && r.body.contains("\"b64_json\":\"iVBORw0KGgo") }
+        Err(_) => { assert false }
+    }
+    let _ = net_close(conn.fd)
+    stop_flag.store(1, ORDER_SEQ_CST)
+    let _ = srv.join()
+}

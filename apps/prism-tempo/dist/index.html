@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>PRISM TEMPO · 棱镜节拍 — Tenon Wasm32 + WebGL2</title>
+<style>
+  :root {
+    --glass: rgba(12, 18, 30, 0.76);
+    --border: rgba(148, 214, 255, 0.34);
+    --cyan: #5ce6ff;
+    --crimson: #f43f5e;
+    --gold: #fbbf24;
+    --ink: #f1f5f9;
+    --muted: #94a3b8;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #dce6f2; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif; color: var(--ink); }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  .hud-card {
+    position: fixed; background: var(--glass); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px;
+    box-shadow: 0 12px 32px rgba(8, 15, 28, 0.25); pointer-events: none;
+  }
+  #top-left { top: 18px; left: 18px; min-width: 340px; }
+  #top-left h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.06em; }
+  #top-left .stats { margin-top: 6px; font-size: 13px; color: var(--cyan); font-weight: 600; font-variant-numeric: tabular-nums; }
+  #top-left .sub { margin-top: 4px; font-size: 11px; color: var(--muted); }
+  #time-bar {
+    position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+    width: 240px; height: 22px; background: var(--glass); border: 1px solid var(--border);
+    border-radius: 999px; padding: 4px; pointer-events: none;
+  }
+  #time-fill { height: 100%; width: 10%; border-radius: 999px; background: var(--cyan); transition: background 0.1s; }
+  #banner {
+    position: fixed; top: 56px; left: 50%; transform: translateX(-50%);
+    padding: 8px 18px; border-radius: 10px; background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(251, 191, 36, 0.45); color: var(--gold);
+    font-size: 14px; font-weight: 700; letter-spacing: 0.08em; display: none; pointer-events: none;
+  }
+  #top-right { top: 18px; right: 18px; pointer-events: auto; display: flex; gap: 8px; padding: 8px 10px; }
+  .btn {
+    background: rgba(30, 41, 59, 0.9); color: var(--ink); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn.active { background: rgba(14, 165, 233, 0.35); border-color: var(--cyan); color: #fff; }
+  #bot-left { bottom: 18px; left: 18px; min-width: 240px; }
+  .hp-row { display: flex; gap: 6px; margin-top: 7px; }
+  .pip { width: 28px; height: 11px; border-radius: 4px; background: rgba(148,163,184,0.22); }
+  .pip.on { background: var(--crimson); box-shadow: 0 0 10px rgba(244,63,94,0.55); }
+  #bot-right { bottom: 18px; right: 18px; text-align: right; min-width: 280px; }
+  #weapon-lbl { font-size: 16px; font-weight: 800; letter-spacing: 0.05em; }
+  #hint-lbl { margin-top: 5px; font-size: 11px; color: var(--muted); }
+  #crosshair {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    width: 28px; height: 28px; pointer-events: none;
+  }
+  #crosshair::before, #crosshair::after {
+    content: ""; position: absolute; background: var(--crimson); border-radius: 2px;
+  }
+  #crosshair::before { width: 2px; height: 28px; left: 13px; top: 0; }
+  #crosshair::after { height: 2px; width: 28px; top: 13px; left: 0; }
+  #crosshair i {
+    position: absolute; width: 6px; height: 6px; left: 11px; top: 11px;
+    background: #fff; border-radius: 50%; box-shadow: 0 0 6px #000;
+  }
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at center, rgba(15,23,42,0.45), rgba(15,23,42,0.82));
+  }
+  .modal {
+    max-width: 560px; width: 92%; background: rgba(12, 18, 30, 0.92);
+    border: 1px solid var(--border); border-radius: 16px; padding: 28px;
+    text-align: center; box-shadow: 0 24px 64px rgba(0,0,0,0.45);
+  }
+  .modal h2 { font-size: 26px; letter-spacing: 0.1em; margin-bottom: 8px; }
+  .modal p { color: var(--muted); font-size: 13px; line-height: 1.65; margin-bottom: 18px; }
+  .modal .actions { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  .cta {
+    background: linear-gradient(135deg, #0ea5e9, #2563eb); color: #fff; border: none;
+    border-radius: 10px; padding: 11px 22px; font-size: 14px; font-weight: 700; cursor: pointer;
+  }
+  .cta.alt { background: linear-gradient(135deg, #f43f5e, #e11d48); }
+  #relic-modal { display: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="top-left" class="hud-card">
+  <h1 id="title-lbl">PRISM TEMPO · 棱镜节拍</h1>
+  <div id="stats-lbl" class="stats">SCORE 0 · COMBO x0 · HOSTILES 3 · TIME 4%</div>
+  <div id="sub-lbl" class="sub">Tenon Wasm32 (zero-sysroot, live=0) · WebGL2 Fresnel PBR</div>
+</div>
+
+<div id="time-bar"><div id="time-fill"></div></div>
+<div id="banner"></div>
+
+<div id="top-right" class="hud-card">
+  <button id="btn-bot" class="btn">Auto-Demo [Tab]</button>
+  <button id="btn-reset" class="btn">Reset [R]</button>
+  <button id="btn-audio" class="btn active">SFX On</button>
+</div>
+
+<div id="bot-left" class="hud-card">
+  <div id="hp-lbl" style="font-size:13px;font-weight:700">VITALS HP 4/4 · SHIELD 0</div>
+  <div id="hp-pips" class="hp-row"></div>
+</div>
+
+<div id="bot-right" class="hud-card">
+  <div id="weapon-lbl">PISTOL · AMMO 4</div>
+  <div id="hint-lbl">WASD Move · Mouse Aim · LMB Fire · RMB/E Throw-Catch · Shift Dash</div>
+</div>
+
+<div id="crosshair"><i></i></div>
+
+<div id="overlay">
+  <div id="start-modal" class="modal">
+    <h2>PRISM TEMPO · 棱镜节拍</h2>
+    <p>
+      <b>时间随行动而流动</b> — Time Moves Only When You Move.<br/>
+      Single-source formally verified <b>Tenon</b> 3D engine (259 proofs, 0 Perceus leaks) running live on <b>Wasm32 + WebGL2</b>.<br/>
+      Shatter Fresnel glass walls, slice enemy bullets with a katana, disarm &amp; catch mid-air weapons across 5 architectural arenas.
+    </p>
+    <div class="actions">
+      <button id="btn-play" class="cta alt">▶ Play FPS (Pointer Lock)</button>
+      <button id="btn-demo" class="cta">⚡ Watch Chrono-Assassin Auto-Demo</button>
+    </div>
+  </div>
+  <div id="relic-modal" class="modal">
+    <h2>ARENA CLEARED · 选择遗物</h2>
+    <p>Select a Chrono Relic to advance to the next gallery:</p>
+    <div class="actions">
+      <button class="cta" data-relic="1">[1] PRISM EDGE (+1 Max HP, Full Heal)</button>
+      <button class="cta" data-relic="2">[2] GLASS AEGIS (+1 Shield)</button>
+      <button class="cta alt" data-relic="3">[3] CHRONO BURST (+500 Score)</button>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { loadTenonWasm } from './prism_tempo.mjs';
+
+// =========================================================================
+// 1. WebGL2 Hardware Depth-Buffered 3D PBR + Fresnel Glass Renderer
+// =========================================================================
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+if (!gl) { document.body.innerHTML = '<h2 style="padding:32px;color:#111">WebGL2 required</h2>'; throw new Error('No WebGL2'); }
+
+const VS = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_norm;
+layout(location=2) in vec4 i_pos_yaw;  // cx, cy, cz, yaw
+layout(location=3) in vec4 i_size_mat; // sx, sy, sz, mat
+layout(location=4) in vec4 i_col;      // r, g, b, a
+uniform vec3 u_cam, u_right, u_up, u_fwd;
+uniform vec4 u_proj; // f_inv, aspect, near, far
+out vec3 v_wp, v_n, v_luv;
+out vec4 v_col;
+out float v_mat;
+void main() {
+  vec3 sp = a_pos * i_size_mat.xyz;
+  float cy = cos(i_pos_yaw.w), sy = sin(i_pos_yaw.w);
+  vec3 wp = vec3(i_pos_yaw.x + sp.x * cy - sp.z * sy, i_pos_yaw.y + sp.y, i_pos_yaw.z + sp.x * sy + sp.z * cy);
+  vec3 wn = normalize(vec3(a_norm.x * cy - a_norm.z * sy, a_norm.y, a_norm.x * sy + a_norm.z * cy));
+  vec3 d = wp - u_cam;
+  float vx = dot(d, u_right), vy = dot(d, u_up), depth = dot(d, u_fwd);
+  float n = u_proj.z, f = u_proj.w;
+  float z_ndc = ((f + n) * depth - 2.0 * f * n) / (f - n);
+  gl_Position = vec4(vx * (u_proj.x / u_proj.y), vy * u_proj.x, z_ndc, depth);
+  v_wp = wp; v_n = wn; v_luv = a_pos + 0.5; v_col = i_col; v_mat = i_size_mat.w;
+}`;
+
+const FS = `#version 300 es
+precision highp float;
+in vec3 v_wp, v_n, v_luv;
+in vec4 v_col;
+in float v_mat;
+uniform vec3 u_cam;
+uniform vec3 u_fx; // time_scale, flash, recoil
+out vec4 o_col;
+void main() {
+  vec3 N = normalize(v_n);
+  vec3 V = normalize(u_cam - v_wp);
+  vec3 L1 = normalize(vec3(0.42, 0.86, 0.32));
+  vec3 L2 = normalize(vec3(-0.55, 0.45, -0.68));
+  float ndl1 = max(dot(N, L1), 0.0), ndl2 = max(dot(N, L2), 0.0);
+  vec3 H1 = normalize(L1 + V);
+  float fresnel = pow(1.0 - clamp(abs(dot(N, V)), 0.0, 1.0), 3.0);
+  int m = int(v_mat + 0.5);
+  vec3 col = v_col.rgb;
+  float alpha = v_col.a;
+  if (m == 4 || m == 5 || m == 7) {
+    col *= (1.28 + 0.45 * fresnel);
+  } else if (m == 1 || m == 8) {
+    float spec = pow(max(dot(N, H1), 0.0), 48.0);
+    vec2 edge = abs(v_luv.xy - 0.5);
+    float frame = (max(edge.x, edge.y) > 0.46) ? 1.0 : 0.0;
+    col = mix(col * (0.72 + 0.4 * ndl1), vec3(0.88, 0.97, 1.0), clamp(fresnel * 0.85 + frame * 0.45, 0.0, 1.0)) + vec3(spec * 0.85);
+    alpha = clamp(alpha + fresnel * 0.42 + frame * 0.25, 0.24, 0.92);
+  } else if (m == 2 || m == 3 || m == 9) {
+    float spec = pow(max(dot(N, H1), 0.0), 32.0);
+    col = col * (0.34 + 0.20 * N.y + 0.78 * ndl1 + 0.28 * ndl2) + vec3(1.0, 0.85, 0.82) * spec * 0.55 + col * fresnel * 0.45;
+  } else if (m == 6 || m == 10) {
+    float spec = pow(max(dot(N, H1), 0.0), 40.0);
+    col = col * (0.28 + 0.16 * N.y + 0.72 * ndl1 + 0.25 * ndl2) + vec3(0.75, 0.84, 0.96) * spec * 0.45 + vec3(0.20, 0.28, 0.40) * fresnel * 0.35;
+  } else {
+    float shade = 0.52 + 0.16 * N.y + 0.46 * ndl1 + 0.16 * ndl2;
+    if (N.y > 0.75 && v_wp.y < 0.08) {
+      float gx = abs(fract(v_wp.x * 0.5) - 0.5), gz = abs(fract(v_wp.z * 0.5) - 0.5);
+      float grid = (gx > 0.482 || gz > 0.482) ? 1.0 : 0.0;
+      float chk = ((int(floor(v_wp.x * 0.5)) + int(floor(v_wp.z * 0.5))) & 1) != 0 ? 0.975 : 1.0;
+      col = mix(col * chk, vec3(0.72, 0.77, 0.84), grid * 0.55);
+    } else {
+      col *= (smoothstep(0.0, 0.35, v_wp.y) * 0.10 + 0.90);
+    }
+    col *= shade;
+  }
+  float dist = length(v_wp - u_cam);
+  float fogT = clamp((dist - 10.0) / 34.0, 0.0, 0.52);
+  float slowT = clamp((0.35 - u_fx.x) * 2.5, 0.0, 1.0);
+  col = mix(col, mix(vec3(0.89, 0.92, 0.96), vec3(0.80, 0.90, 0.98), slowT), fogT);
+  if (u_fx.y > 0.01) col = mix(col, vec3(0.98, 0.16, 0.20), u_fx.y * 0.35);
+  o_col = vec4(clamp(col, 0.0, 1.0), alpha);
+}`;
+
+function mkShader(type, src) {
+  const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, mkShader(gl.VERTEX_SHADER, VS));
+gl.attachShader(prog, mkShader(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+// Unit cube 36 vertices (pos + normal)
+const faces = [
+  [[0,0,1], [-0.5,-0.5,0.5],[0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,-0.5,0.5],[0.5,0.5,0.5],[-0.5,0.5,0.5]],
+  [[0,0,-1],[0.5,-0.5,-0.5],[-0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[0.5,-0.5,-0.5],[-0.5,0.5,-0.5],[0.5,0.5,-0.5]],
+  [[1,0,0], [0.5,-0.5,0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[0.5,-0.5,0.5],[0.5,0.5,-0.5],[0.5,0.5,0.5]],
+  [[-1,0,0],[-0.5,-0.5,-0.5],[-0.5,-0.5,0.5],[-0.5,0.5,0.5],[-0.5,-0.5,-0.5],[-0.5,0.5,0.5],[-0.5,0.5,-0.5]],
+  [[0,1,0], [-0.5,0.5,0.5],[0.5,0.5,0.5],[0.5,0.5,-0.5],[-0.5,0.5,0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5]],
+  [[0,-1,0],[-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,-0.5,0.5],[-0.5,-0.5,-0.5],[0.5,-0.5,0.5],[-0.5,-0.5,0.5]],
+];
+const cubeVerts = new Float32Array(36 * 6);
+let vi = 0;
+for (const f of faces) {
+  const n = f[0];
+  for (let k = 1; k <= 6; k++) {
+    cubeVerts.set(f[k], vi); cubeVerts.set(n, vi + 3); vi += 6;
+  }
+}
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const vbo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+gl.bufferData(gl.ARRAY_BUFFER, cubeVerts, gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+
+const ibo = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, ibo);
+gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 48, 0); gl.vertexAttribDivisor(2, 1);
+gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 48, 16); gl.vertexAttribDivisor(3, 1);
+gl.enableVertexAttribArray(4); gl.vertexAttribPointer(4, 4, gl.FLOAT, false, 48, 32); gl.vertexAttribDivisor(4, 1);
+
+const uCam = gl.getUniformLocation(prog, 'u_cam');
+const uRight = gl.getUniformLocation(prog, 'u_right');
+const uUp = gl.getUniformLocation(prog, 'u_up');
+const uFwd = gl.getUniformLocation(prog, 'u_fwd');
+const uProj = gl.getUniformLocation(prog, 'u_proj');
+const uFx = gl.getUniformLocation(prog, 'u_fx');
+
+// =========================================================================
+// 2. Procedural WebAudio Synth (Gunshot / Glass Shatter / Catch / Slow-Mo)
+// =========================================================================
+let audioCtx = null, sfxOn = true;
+function playSfx(mask, ts) {
+  if (!sfxOn || !mask) return;
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  const now = audioCtx.currentTime;
+  const pitchScale = 0.65 + ts * 0.4;
+  if (mask & 1) { // Shot
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(220 * pitchScale, now);
+    o.frequency.exponentialRampToValueAtTime(48, now + 0.14);
+    g.gain.setValueAtTime(0.18, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    o.connect(g).connect(audioCtx.destination); o.start(now); o.stop(now + 0.16);
+  }
+  if (mask & 2) { // Crystal glass shatter
+    for (let k = 0; k < 4; k++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime((1400 + k * 520) * pitchScale, now + k * 0.015);
+      g.gain.setValueAtTime(0.09, now + k * 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.24 + k * 0.02);
+      o.connect(g).connect(audioCtx.destination); o.start(now + k * 0.015); o.stop(now + 0.28);
+    }
+  }
+  if (mask & 4) { // Catch / Slice chime
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'sine'; o.frequency.setValueAtTime(640, now);
+    o.frequency.exponentialRampToValueAtTime(1280, now + 0.12);
+    g.gain.setValueAtTime(0.14, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+    o.connect(g).connect(audioCtx.destination); o.start(now); o.stop(now + 0.16);
+  }
+}
+
+// =========================================================================
+// 3. Boot Tenon Wasm32 Core & Live 60 FPS Render Loop
+// =========================================================================
+const wasmBytes = await (await fetch('./prism_tempo.wasm')).arrayBuffer();
+const api = await loadTenonWasm(wasmBytes);
+
+let state = '';
+let snap = null;
+let botMode = false;
+let started = false;
+const keys = new Set();
+let pendingBtns = 0, accDx = 0, accDy = 0;
+
+function unpack(raw) {
+  const nl = raw.indexOf('\n');
+  state = raw.slice(0, nl);
+  snap = JSON.parse(raw.slice(nl + 1));
+  if (snap.sfx) playSfx(snap.sfx, snap.ts);
+}
+function resetGame(seed = (Date.now() & 0xffffff)) {
+  unpack(api.wasm_init(seed, 1));
+  updateHud();
+}
+
+const $title = document.getElementById('title-lbl');
+const $stats = document.getElementById('stats-lbl');
+const $sub = document.getElementById('sub-lbl');
+const $tfill = document.getElementById('time-fill');
+const $banner = document.getElementById('banner');
+const $hp = document.getElementById('hp-lbl');
+const $pips = document.getElementById('hp-pips');
+const $wpn = document.getElementById('weapon-lbl');
+const $overlay = document.getElementById('overlay');
+const $startModal = document.getElementById('start-modal');
+const $relicModal = document.getElementById('relic-modal');
+const $btnBot = document.getElementById('btn-bot');
+
+function updateHud() {
+  if (!snap) return;
+  $title.textContent = `PRISM TEMPO · 棱镜节拍  [${snap.arenaName}]`;
+  $stats.textContent = `SCORE ${snap.score} · COMBO x${snap.combo} · HOSTILES ${snap.aliveEnemies} · TIME ${Math.round(snap.ts * 100)}%`;
+  const live = typeof api.liveObjects === 'function' ? api.liveObjects() : 0;
+  $sub.textContent = `Tenon Wasm32 (Perceus live=${live}) · WebGL2 Fresnel PBR · ${botMode ? 'AUTO-DEMO' : 'MANUAL FPS'}`;
+  $tfill.style.width = `${Math.max(4, Math.min(100, snap.ts * 100))}%`;
+  $tfill.style.background = snap.ts < 0.25 ? '#5ce6ff' : '#f43f5e';
+  if (snap.msg) { $banner.textContent = snap.msg; $banner.style.display = 'block'; }
+  else { $banner.style.display = 'none'; }
+  $hp.textContent = `VITALS HP ${snap.hp}/${snap.maxHp} · SHIELD ${snap.shield}`;
+  let pipHtml = '';
+  for (let i = 0; i < snap.maxHp; i++) pipHtml += `<div class="pip ${i < snap.hp ? 'on' : ''}"></div>`;
+  $pips.innerHTML = pipHtml;
+  $wpn.textContent = `${snap.weapon} · AMMO ${snap.ammo}`;
+
+  if (snap.phase === 2 && !botMode) {
+    $overlay.style.display = 'flex';
+    $startModal.style.display = 'none';
+    $relicModal.style.display = 'block';
+    if (document.pointerLockElement) document.exitPointerLock();
+  } else if (started) {
+    $overlay.style.display = 'none';
+  }
+}
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+}
+window.addEventListener('resize', resize);
+resize();
+
+window.addEventListener('keydown', e => {
+  keys.add(e.code);
+  if (e.code === 'Tab') { e.preventDefault(); botMode = !botMode; $btnBot.classList.toggle('active', botMode); }
+  if (e.code === 'KeyR') resetGame();
+  if (e.code === 'KeyE' || e.code === 'KeyQ') pendingBtns |= 2;
+  if (e.code === 'Space' || e.code === 'KeyF') pendingBtns |= 1;
+  if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') pendingBtns |= 4;
+  if (snap && snap.phase === 2 && ['Digit1','Digit2','Digit3'].includes(e.code)) {
+    unpack(api.wasm_pick_relic(state, Number(e.code.slice(5))));
+  }
+});
+window.addEventListener('keyup', e => keys.delete(e.code));
+canvas.addEventListener('mousedown', e => {
+  if (!started) return;
+  if (!botMode && !document.pointerLockElement) canvas.requestPointerLock?.();
+  if (e.button === 0) pendingBtns |= 1;
+  if (e.button === 2) pendingBtns |= 2;
+});
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('mousemove', e => {
+  if (document.pointerLockElement === canvas) {
+    accDx += e.movementX; accDy += e.movementY;
+  }
+});
+
+document.getElementById('btn-play').onclick = () => {
+  started = true; botMode = false; $btnBot.classList.remove('active');
+  $overlay.style.display = 'none'; canvas.requestPointerLock?.();
+};
+document.getElementById('btn-demo').onclick = () => {
+  started = true; botMode = true; $btnBot.classList.add('active');
+  $overlay.style.display = 'none';
+};
+$btnBot.onclick = () => { botMode = !botMode; started = true; $overlay.style.display = 'none'; $btnBot.classList.toggle('active', botMode); };
+document.getElementById('btn-reset').onclick = () => resetGame();
+document.getElementById('btn-audio').onclick = e => { sfxOn = !sfxOn; e.target.textContent = sfxOn ? 'SFX On' : 'SFX Off'; e.target.classList.toggle('active', sfxOn); };
+document.querySelectorAll('[data-relic]').forEach(b => b.onclick = () => {
+  unpack(api.wasm_pick_relic(state, Number(b.dataset.relic)));
+  $overlay.style.display = 'none';
+});
+
+const opArr = new Float32Array(2048 * 12);
+const glArr = new Float32Array(1024 * 12);
+
+function renderScene() {
+  if (!snap) return;
+  const [cx, cy, cz, yaw, pitch] = snap.cam;
+  const cY = Math.cos(yaw), sY = Math.sin(yaw), cP = Math.cos(pitch), sP = Math.sin(pitch);
+  const fx = sY * cP, fy = sP, fz = -cY * cP;
+  const rx = cY, ry = 0, rz = sY;
+  const ux = -sY * sP, uy = cP, uz = cY * sP;
+
+  let nOp = 0, nGl = 0;
+  const bs = snap.boxes;
+  for (let i = 0; i + 11 < bs.length; i += 12) {
+    const a = bs[i + 10];
+    const dst = a < 0.99 ? glArr : opArr;
+    const base = (a < 0.99 ? nGl++ : nOp++) * 12;
+    dst[base] = bs[i]; dst[base+1] = bs[i+1]; dst[base+2] = bs[i+2]; dst[base+3] = bs[i+6]; // cx,cy,cz,yaw
+    dst[base+4] = bs[i+3]; dst[base+5] = bs[i+4]; dst[base+6] = bs[i+5]; dst[base+7] = bs[i+11]; // sx,sy,sz,mat
+    dst[base+8] = bs[i+7]; dst[base+9] = bs[i+8]; dst[base+10] = bs[i+9]; dst[base+11] = a; // r,g,b,a
+  }
+  // 3D First-Person Weapon Viewmodel
+  if (snap.weaponId > 0) {
+    const kick = snap.recoil * 0.10;
+    const wx = cx + rx * 0.30 + ux * (-0.24 + kick * 0.25) + fx * (0.56 - kick);
+    const wy = cy + ry * 0.30 + uy * (-0.24 + kick * 0.25) + fy * (0.56 - kick);
+    const wz = cz + rz * 0.30 + uz * (-0.24 + kick * 0.25) + fz * (0.56 - kick);
+    const b = nOp++ * 12;
+    opArr[b] = wx; opArr[b+1] = wy; opArr[b+2] = wz; opArr[b+3] = yaw;
+    if (snap.weaponId === 3) { opArr.set([0.032,0.04,0.68,10, 0.86,0.93,1.0,1], b+4); }
+    else if (snap.weaponId === 2) { opArr.set([0.075,0.085,0.56,10, 0.16,0.20,0.27,1], b+4); }
+    else { opArr.set([0.055,0.075,0.30,10, 0.14,0.17,0.23,1], b+4); }
+  }
+
+  const slowT = Math.max(0, Math.min(1, (0.35 - snap.ts) * 2.5));
+  gl.clearColor(0.89 - 0.08 * slowT, 0.92 - 0.02 * slowT, 0.96 + 0.02 * slowT, 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+
+  gl.uniform3f(uCam, cx, cy, cz);
+  gl.uniform3f(uRight, rx, ry, rz);
+  gl.uniform3f(uUp, ux, uy, uz);
+  gl.uniform3f(uFwd, fx, fy, fz);
+  gl.uniform4f(uProj, 1.0 / Math.tan(70 * 0.5 * Math.PI / 180), canvas.width / Math.max(1, canvas.height), 0.08, 85.0);
+  gl.uniform3f(uFx, snap.ts, snap.flash, snap.recoil);
+
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, ibo);
+
+  // Pass 1: Opaque 3D Geometry
+  if (nOp > 0) {
+    gl.disable(gl.BLEND); gl.depthMask(true);
+    gl.bufferData(gl.ARRAY_BUFFER, opArr.subarray(0, nOp * 12), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, nOp);
+  }
+  // Pass 2: Translucent Fresnel Glass & Lasers
+  if (nGl > 0) {
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    gl.bufferData(gl.ARRAY_BUFFER, glArr.subarray(0, nGl * 12), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, nGl);
+    gl.depthMask(true);
+  }
+}
+
+resetGame(202604);
+let lastT = performance.now();
+function loop(now) {
+  const dtMs = Math.max(4, Math.min(45, Math.round(now - lastT)));
+  lastT = now;
+  if (started) {
+    const mx = ((keys.has('KeyD') || keys.has('ArrowRight')) ? 100 : 0) - ((keys.has('KeyA') || keys.has('ArrowLeft')) ? 100 : 0);
+    const mz = ((keys.has('KeyW') || keys.has('ArrowUp')) ? 100 : 0) - ((keys.has('KeyS') || keys.has('ArrowDown')) ? 100 : 0);
+    const dyaw = Math.round(accDx * 3.0), dpitch = Math.round(-accDy * 2.5);
+    accDx = 0; accDy = 0;
+    const btns = pendingBtns; pendingBtns = 0;
+    unpack(api.wasm_step(state, dtMs, mx, mz, dyaw, dpitch, btns, botMode ? 1 : 0));
+    updateHud();
+  }
+  renderScene();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>

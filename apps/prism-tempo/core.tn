@@ -1,0 +1,1730 @@
+// apps/prism-tempo/core.tn — Prism Tempo (棱镜节拍)
+// Single-Source Formally Verified 3D Time-Freeze Gallery Action Game Core.
+// Compiles identically to:
+//   1. Native macOS Apple Silicon Metal 3D Desktop App (`desktop_main.tn` + `metal_3d_engine.m`)
+//   2. Standalone WebAssembly `wasm32-unknown-unknown` + WebGL2 Browser Build (`wasm_entry.tn` + `dist/index.html`)
+//   3. Zero-leak Perceus RC (`live=0`) verified campaign & bot balance test suite (`prism_test.tn`)
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "std/text/builder.tn"
+
+// =========================================================================
+// 1. Formally Verified Refined Types & Constants
+// =========================================================================
+
+pub type ArenaId = Int where 1 <= self && self <= 5
+pub type HealthPts = Int where 0 <= self && self <= 10
+pub type AmmoPts = Int where 0 <= self && self <= 8
+
+pub const TOTAL_ARENAS Positive = 5
+
+pub const WEAPON_FISTS   Int = 0
+pub const WEAPON_PISTOL  Int = 1
+pub const WEAPON_SHOTGUN Int = 2
+pub const WEAPON_KATANA  Int = 3
+pub const WEAPON_BOTTLE  Int = 4
+
+pub const ENEMY_STRIKER    Int = 0
+pub const ENEMY_MARKSMAN   Int = 1
+pub const ENEMY_SHOTGUNNER Int = 2
+pub const ENEMY_SENTINEL   Int = 3
+
+pub const PHASE_TITLE      Int = 0
+pub const PHASE_PLAYING    Int = 1
+pub const PHASE_RELIC      Int = 2
+pub const PHASE_VICTORY    Int = 3
+pub const PHASE_GAMEOVER   Int = 4
+
+// Material IDs shared by Native Metal 3D & WebGL2 Shaders
+pub const MAT_MARBLE       Int = 0
+pub const MAT_GLASS        Int = 1
+pub const MAT_CRIMSON      Int = 2
+pub const MAT_GOLD_BOSS    Int = 3
+pub const MAT_BULLET_ENEMY Int = 4
+pub const MAT_BULLET_ALLY  Int = 5
+pub const MAT_WEAPON       Int = 6
+pub const MAT_LASER        Int = 7
+pub const MAT_SHARD_GLASS  Int = 8
+pub const MAT_SHARD_RED    Int = 9
+pub const MAT_OBSIDIAN     Int = 10
+
+// Input bitmask flags
+pub const BTN_FIRE   Int = 1
+pub const BTN_THROW  Int = 2
+pub const BTN_DASH   Int = 4
+pub const BTN_RETRY  Int = 8
+
+// Relic bitmask flags
+pub const RELIC_DEFLECT    Int = 1
+pub const RELIC_ARMOR      Int = 2
+pub const RELIC_MAGNET     Int = 4
+pub const RELIC_BLINK      Int = 8
+pub const RELIC_FULL_CATCH Int = 16
+pub const RELIC_NOVA       Int = 32
+
+pub const PI_F Float = 3.141592653589793
+pub const TWO_PI_F Float = 6.283185307179586
+pub const HALF_PI_F Float = 1.5707963267948966
+
+// =========================================================================
+// 2. Portable Zero-Libm Math (Identical across Native ARM64 & Wasm32!)
+// =========================================================================
+
+pub pure fn pt_abs(x Float) Float {
+    if x < 0.0 { -x } else { x }
+}
+
+pub pure fn pt_min(a Float, b Float) Float {
+    if a < b { a } else { b }
+}
+
+pub pure fn pt_max(a Float, b Float) Float {
+    if a > b { a } else { b }
+}
+
+pub pure fn pt_clamp(x Float, lo Float, hi Float) Float {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub pure fn pt_sqrt(x Float) Float {
+    if x <= 0.0 { return 0.0 }
+    var g = if x > 1.0 { x * 0.5 } else { 1.0 }
+    var i = 0
+    while i < 14 {
+        g = 0.5 * (g + x / g)
+        i += 1
+    }
+    g
+}
+
+pub pure fn pt_wrap_angle(a Float) Float {
+    var r = a
+    var guard = 0
+    while r > PI_F && guard < 16 {
+        r = r - TWO_PI_F
+        guard += 1
+    }
+    while r < -PI_F && guard < 32 {
+        r = r + TWO_PI_F
+        guard += 1
+    }
+    r
+}
+
+pub pure fn pt_sin(x Float) Float {
+    var a = pt_wrap_angle(x)
+    if a > HALF_PI_F { a = PI_F - a }
+    else if a < -HALF_PI_F { a = -PI_F - a }
+    let a2 = a * a
+    let t3 = a * a2 / 6.0
+    let t5 = t3 * a2 / 20.0
+    let t7 = t5 * a2 / 42.0
+    let t9 = t7 * a2 / 72.0
+    a - t3 + t5 - t7 + t9
+}
+
+pub pure fn pt_cos(x Float) Float {
+    pt_sin(x + HALF_PI_F)
+}
+
+pub pure fn pt_atan_unit(z Float) Float {
+    // High-accuracy minimax rational approximation for |z| <= 1
+    let z2 = z * z
+    z * (0.9998660 + z2 * (-0.3302995 + z2 * (0.1801410 + z2 * (-0.0851330 + z2 * 0.0208351))))
+}
+
+pub pure fn pt_atan2(y Float, x Float) Float {
+    let ax = pt_abs(x)
+    let ay = pt_abs(y)
+    if ax < 0.000001 && ay < 0.000001 { return 0.0 }
+    var base = 0.0
+    if ax >= ay {
+        base = pt_atan_unit(ay / ax)
+    } else {
+        base = HALF_PI_F - pt_atan_unit(ax / ay)
+    }
+    if x < 0.0 { base = PI_F - base }
+    if y < 0.0 { -base } else { base }
+}
+
+/// Deterministic LCG PRNG step returning `(next_seed, rand_unit_0_1)`.
+pub pure fn rng_next(seed Int) (Int, Float) {
+    let n = ((seed * 1103515245 + 12345) & 2147483647)
+    let u = int_to_float(n & 65535) / 65536.0
+    (n, u)
+}
+
+pub pure fn weapon_max_ammo(w Int) AmmoPts {
+    if w == WEAPON_PISTOL { 4 }
+    else if w == WEAPON_SHOTGUN { 2 }
+    else if w == WEAPON_KATANA { 2 }
+    else if w == WEAPON_BOTTLE { 1 }
+    else { 0 }
+}
+
+pub pure fn weapon_name_en(w Int) Text {
+    if w == WEAPON_PISTOL { "PISTOL" }
+    else if w == WEAPON_SHOTGUN { "SHOTGUN" }
+    else if w == WEAPON_KATANA { "KATANA" }
+    else if w == WEAPON_BOTTLE { "BOTTLE" }
+    else { "FISTS" }
+}
+
+pub pure fn arena_title(a ArenaId) Text {
+    if a == 1 { "01 CORRIDOR AMBUSH" }
+    else if a == 2 { "02 MARBLE BAR" }
+    else if a == 3 { "03 GLASS HALL" }
+    else if a == 4 { "04 OBSIDIAN ATRIUM" }
+    else { "05 CROWN PENTHOUSE" }
+}
+
+// =========================================================================
+// 3. 3D World Entities & State Records
+// =========================================================================
+
+pub record ObstacleBox {
+    cx         Float
+    cy         Float
+    cz         Float
+    sx         Float
+    sy         Float
+    sz         Float
+    mat        Int
+    blocks_los Bool
+}
+
+pub record GlassPane {
+    cx     Float
+    cy     Float
+    cz     Float
+    sx     Float
+    sy     Float
+    sz     Float
+    intact Bool
+}
+
+pub record WorldWeapon {
+    id     Int
+    kind   Int
+    ammo   AmmoPts
+    x      Float
+    y      Float
+    z      Float
+    vx     Float
+    vy     Float
+    vz     Float
+    yaw    Float
+    mode   Int // 0=pedestal, 1=airborne, 2=thrown, 3=dropped
+    age    Float
+    alive  Bool
+}
+
+pub record EnemyUnit {
+    id        Int
+    kind      Int
+    weapon    Int
+    x         Float
+    y         Float
+    z         Float
+    vx        Float
+    vz        Float
+    yaw       Float
+    hp        Int
+    max_hp    Int
+    radius    Float
+    fire_cd   Float
+    telegraph Float
+    stunned   Float
+    strafe    Float
+    alive     Bool
+    disarmed  Bool
+}
+
+pub record Bullet {
+    id      Int
+    owner   Int // 0=enemy, 1=player
+    x       Float
+    y       Float
+    z       Float
+    px      Float
+    py      Float
+    pz      Float
+    vx      Float
+    vy      Float
+    vz      Float
+    age     Float
+    alive   Bool
+}
+
+pub record Shard {
+    x      Float
+    y      Float
+    z      Float
+    vx     Float
+    vy     Float
+    vz     Float
+    yaw    Float
+    scale  Float
+    mat    Int
+    age    Float
+    alive  Bool
+}
+
+pub record PlayerState {
+    x          Float
+    y          Float
+    z          Float
+    yaw        Float
+    pitch      Float
+    hp         HealthPts
+    max_hp     HealthPts
+    shield     Int
+    weapon     Int
+    ammo       AmmoPts
+    attack_cd  Float
+    throw_cd   Float
+    dash_cd    Float
+    dash_t     Float
+    dash_dx    Float
+    dash_dz    Float
+    invuln     Float
+    recoil     Float
+    flash      Float
+    combo      NonNegative
+    combo_t    Float
+    score      NonNegative
+    kills      NonNegative
+    catches    NonNegative
+    shattered  NonNegative
+    sliced     NonNegative
+}
+
+pub record PrismWorld {
+    seed        Int
+    phase       Int
+    arena       ArenaId
+    half_w      Float
+    half_d      Float
+    time_scale  Float
+    hitstop     Float
+    sim_time    Float
+    real_time   Float
+    relics      Int
+    next_id     Int
+    player      PlayerState
+    obstacles   List[ObstacleBox]
+    glass_walls List[GlassPane]
+    enemies     List[EnemyUnit]
+    weapons     List[WorldWeapon]
+    bullets     List[Bullet]
+    shards      List[Shard]
+    flash_msg   Text
+    flash_t     Float
+    sfx_mask    Int // bit0=shot, bit1=shatter, bit2=kill, bit3=catch, bit4=slice, bit5=hurt, bit6=dash
+}
+
+pub record FrameInput {
+    dt          Float
+    move_x      Float // -1..1 right
+    move_z      Float // -1..1 forward
+    dyaw        Float
+    dpitch      Float
+    buttons     Int   // BTN_* bitmask
+}
+
+// =========================================================================
+// 4. 3D Geometry & Collision Primitives
+// =========================================================================
+
+pub pure fn box_contains_xz(cx Float, cz Float, sx Float, sz Float, px Float, pz Float, pad Float) Bool {
+    let hx = sx * 0.5 + pad
+    let hz = sz * 0.5 + pad
+    px >= cx - hx && px <= cx + hx && pz >= cz - hz && pz <= cz + hz
+}
+
+pub pure fn slide_against_box(
+    px Float, pz Float, rad Float,
+    cx Float, cz Float, sx Float, sz Float,
+) (Float, Float) {
+    let hx = sx * 0.5 + rad
+    let hz = sz * 0.5 + rad
+    let dx = px - cx
+    let dz = pz - cz
+    if pt_abs(dx) < hx && pt_abs(dz) < hz {
+        let ox = hx - pt_abs(dx)
+        let oz = hz - pt_abs(dz)
+        if ox < oz {
+            let nx = if dx >= 0.0 { cx + hx } else { cx - hx }
+            return (nx, pz)
+        } else {
+            let nz = if dz >= 0.0 { cz + hz } else { cz - hz }
+            return (px, nz)
+        }
+    }
+    (px, pz)
+}
+
+pub pure fn resolve_world_xz(
+    x Float, z Float, rad Float,
+    half_w Float, half_d Float,
+    obs List[ObstacleBox],
+    glass List[GlassPane],
+) (Float, Float) {
+    var nx = pt_clamp(x, -half_w + rad, half_w - rad)
+    var nz = pt_clamp(z, -half_d + rad, half_d - rad)
+    var i = 0
+    while i < len(obs) {
+        let b = obs[i]
+        let (sx, sz) = slide_against_box(nx, nz, rad, b.cx, b.cz, b.sx, b.sz)
+        nx = sx
+        nz = sz
+        i += 1
+    }
+    var g = 0
+    while g < len(glass) {
+        let gp = glass[g]
+        if gp.intact {
+            let (sx, sz) = slide_against_box(nx, nz, rad, gp.cx, gp.cz, gp.sx, gp.sz)
+            nx = sx
+            nz = sz
+        }
+        g += 1
+    }
+    (pt_clamp(nx, -half_w + rad, half_w - rad), pt_clamp(nz, -half_d + rad, half_d - rad))
+}
+
+pub pure fn point_hits_box3(
+    px Float, py Float, pz Float,
+    cx Float, cy Float, cz Float,
+    sx Float, sy Float, sz Float,
+    pad Float,
+) Bool {
+    pt_abs(px - cx) <= sx * 0.5 + pad &&
+        pt_abs(py - cy) <= sy * 0.5 + pad &&
+        pt_abs(pz - cz) <= sz * 0.5 + pad
+}
+
+pub pure fn segment_blocked_by_obs(
+    ax Float, az Float, bx Float, bz Float,
+    obs List[ObstacleBox],
+) Bool {
+    var step = 1
+    while step <= 7 {
+        let t = int_to_float(step) / 8.0
+        let sx = ax + (bx - ax) * t
+        let sz = az + (bz - az) * t
+        var i = 0
+        while i < len(obs) {
+            let o = obs[i]
+            if o.blocks_los && box_contains_xz(o.cx, o.cz, o.sx, o.sz, sx, sz, 0.05) {
+                return true
+            }
+            i += 1
+        }
+        step += 1
+    }
+    false
+}
+
+// =========================================================================
+// 5. 5 Architectural 3D Arenas (Glass-Tempo Gallery Aesthetic)
+// =========================================================================
+
+pub pure fn make_enemy(id Int, kind Int, x Float, z Float) EnemyUnit {
+    let w = if kind == ENEMY_SHOTGUNNER { WEAPON_SHOTGUN }
+        else if kind == ENEMY_STRIKER { WEAPON_PISTOL }
+        else if kind == ENEMY_SENTINEL { WEAPON_SHOTGUN }
+        else { WEAPON_PISTOL }
+    let hp = if kind == ENEMY_SENTINEL { 3 } else { 1 }
+    let rad = if kind == ENEMY_SENTINEL { 0.62 } else { 0.45 }
+    EnemyUnit {
+        id = id, kind = kind, weapon = w,
+        x = x, y = 0.0, z = z, vx = 0.0, vz = 0.0, yaw = 0.0,
+        hp = hp, max_hp = hp, radius = rad,
+        fire_cd = 0.75 + int_to_float(id % 3) * 0.25,
+        telegraph = 0.0, stunned = 0.0,
+        strafe = if (id % 2) == 0 { 1.0 } else { -1.0 },
+        alive = true, disarmed = false,
+    }
+}
+
+pub pure fn make_pedestal_weapon(id Int, kind Int, x Float, y Float, z Float) WorldWeapon {
+    WorldWeapon {
+        id = id, kind = kind, ammo = weapon_max_ammo(kind),
+        x = x, y = y, z = z, vx = 0.0, vy = 0.0, vz = 0.0,
+        yaw = 0.4, mode = 0, age = 0.0, alive = true,
+    }
+}
+
+pub pure fn build_arena_world(
+    seed Int,
+    arena ArenaId,
+    prev_score NonNegative,
+    prev_kills NonNegative,
+    prev_catches NonNegative,
+    prev_shattered NonNegative,
+    prev_sliced NonNegative,
+    relics Int,
+) PrismWorld {
+    var half_w = 8.0
+    var half_d = 11.2
+    var start_weapon = WEAPON_PISTOL
+    var obs List[ObstacleBox] = []
+    var glass List[GlassPane] = []
+    var enemies List[EnemyUnit] = []
+    var weapons List[WorldWeapon] = []
+
+    if arena == 1 {
+        // 01 Corridor Ambush
+        half_w = 7.4
+        half_d = 11.2
+        start_weapon = WEAPON_PISTOL
+        obs = [
+            ObstacleBox { cx = -2.0, cy = 0.46, cz = 5.4, sx = 0.9, sy = 0.92, sz = 0.9, mat = MAT_MARBLE, blocks_los = false },
+            ObstacleBox { cx = 2.0, cy = 0.46, cz = 5.4, sx = 0.9, sy = 0.92, sz = 0.9, mat = MAT_MARBLE, blocks_los = false },
+            ObstacleBox { cx = -3.7, cy = 2.6, cz = 0.6, sx = 1.2, sy = 5.2, sz = 1.2, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 3.7, cy = 2.6, cz = 0.6, sx = 1.2, sy = 5.2, sz = 1.2, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 0.0, cy = 0.55, cz = 2.4, sx = 2.8, sy = 1.1, sz = 0.85, mat = MAT_OBSIDIAN, blocks_los = false }
+        ]
+        glass = [
+            GlassPane { cx = 0.0, cy = 1.35, cz = -1.6, sx = 5.8, sy = 2.7, sz = 0.16, intact = true }
+        ]
+        weapons = [
+            make_pedestal_weapon(1, WEAPON_KATANA, -2.0, 1.22, 5.4),
+            make_pedestal_weapon(2, WEAPON_BOTTLE, 2.0, 1.18, 5.4),
+            make_pedestal_weapon(3, WEAPON_SHOTGUN, 0.0, 1.26, 2.4)
+        ]
+        enemies = [
+            make_enemy(10, ENEMY_STRIKER, -3.1, -4.8),
+            make_enemy(11, ENEMY_MARKSMAN, 0.0, -7.2),
+            make_enemy(12, ENEMY_STRIKER, 3.2, -4.4)
+        ]
+    } else if arena == 2 {
+        // 02 Marble Bar Standoff
+        half_w = 9.4
+        half_d = 10.6
+        start_weapon = WEAPON_BOTTLE
+        obs = [
+            ObstacleBox { cx = 0.0, cy = 0.55, cz = 2.2, sx = 6.2, sy = 1.1, sz = 1.1, mat = MAT_OBSIDIAN, blocks_los = false },
+            ObstacleBox { cx = -5.2, cy = 0.55, cz = -2.2, sx = 1.1, sy = 1.1, sz = 4.2, mat = MAT_OBSIDIAN, blocks_los = false },
+            ObstacleBox { cx = -4.2, cy = 2.6, cz = 4.6, sx = 1.2, sy = 5.2, sz = 1.2, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 4.2, cy = 2.6, cz = 4.6, sx = 1.2, sy = 5.2, sz = 1.2, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 4.5, cy = 2.6, cz = -4.0, sx = 1.3, sy = 5.2, sz = 1.3, mat = MAT_MARBLE, blocks_los = true }
+        ]
+        glass = [
+            GlassPane { cx = 4.6, cy = 1.35, cz = 0.2, sx = 4.0, sy = 2.7, sz = 0.16, intact = true },
+            GlassPane { cx = -1.6, cy = 1.35, cz = -4.2, sx = 4.0, sy = 2.7, sz = 0.16, intact = true }
+        ]
+        weapons = [
+            make_pedestal_weapon(1, WEAPON_SHOTGUN, 0.0, 1.3, 2.2),
+            make_pedestal_weapon(2, WEAPON_PISTOL, -2.2, 1.3, 2.2),
+            make_pedestal_weapon(3, WEAPON_KATANA, -5.2, 1.3, -1.6)
+        ]
+        enemies = [
+            make_enemy(10, ENEMY_MARKSMAN, -3.0, -2.4),
+            make_enemy(11, ENEMY_SHOTGUNNER, 1.8, -3.5),
+            make_enemy(12, ENEMY_STRIKER, 5.6, -1.8),
+            make_enemy(13, ENEMY_MARKSMAN, -0.6, -7.2)
+        ]
+    } else if arena == 3 {
+        // 03 Glass Partition Hall
+        half_w = 10.0
+        half_d = 10.8
+        start_weapon = WEAPON_KATANA
+        obs = [
+            ObstacleBox { cx = -5.5, cy = 2.6, cz = 1.5, sx = 1.2, sy = 5.2, sz = 1.2, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 5.5, cy = 2.6, cz = 1.5, sx = 1.2, sy = 5.2, sz = 1.2, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 0.0, cy = 2.6, cz = -3.8, sx = 1.5, sy = 5.2, sz = 1.5, mat = MAT_OBSIDIAN, blocks_los = true }
+        ]
+        glass = [
+            GlassPane { cx = -3.2, cy = 1.35, cz = 2.2, sx = 3.8, sy = 2.7, sz = 0.16, intact = true },
+            GlassPane { cx = 3.2, cy = 1.35, cz = 0.0, sx = 3.8, sy = 2.7, sz = 0.16, intact = true },
+            GlassPane { cx = 0.0, cy = 1.35, cz = -1.8, sx = 4.6, sy = 2.7, sz = 0.16, intact = true }
+        ]
+        weapons = [
+            make_pedestal_weapon(1, WEAPON_PISTOL, 2.4, 1.2, 5.4),
+            make_pedestal_weapon(2, WEAPON_SHOTGUN, -2.4, 1.2, 5.4)
+        ]
+        enemies = [
+            make_enemy(10, ENEMY_MARKSMAN, -4.2, -3.0),
+            make_enemy(11, ENEMY_SHOTGUNNER, 0.0, -6.5),
+            make_enemy(12, ENEMY_MARKSMAN, 4.4, -3.2),
+            make_enemy(13, ENEMY_STRIKER, -1.6, -1.0)
+        ]
+    } else if arena == 4 {
+        // 04 Obsidian Atrium
+        half_w = 10.6
+        half_d = 11.2
+        start_weapon = WEAPON_SHOTGUN
+        obs = [
+            ObstacleBox { cx = -4.0, cy = 2.6, cz = 3.2, sx = 1.4, sy = 5.2, sz = 1.4, mat = MAT_OBSIDIAN, blocks_los = true },
+            ObstacleBox { cx = 4.0, cy = 2.6, cz = 3.2, sx = 1.4, sy = 5.2, sz = 1.4, mat = MAT_OBSIDIAN, blocks_los = true },
+            ObstacleBox { cx = -4.0, cy = 2.6, cz = -3.6, sx = 1.4, sy = 5.2, sz = 1.4, mat = MAT_OBSIDIAN, blocks_los = true },
+            ObstacleBox { cx = 4.0, cy = 2.6, cz = -3.6, sx = 1.4, sy = 5.2, sz = 1.4, mat = MAT_OBSIDIAN, blocks_los = true },
+            ObstacleBox { cx = 0.0, cy = 0.55, cz = 0.0, sx = 3.2, sy = 1.1, sz = 3.2, mat = MAT_MARBLE, blocks_los = false }
+        ]
+        glass = [
+            GlassPane { cx = 0.0, cy = 1.35, cz = 3.2, sx = 5.2, sy = 2.7, sz = 0.16, intact = true },
+            GlassPane { cx = 0.0, cy = 1.35, cz = -3.6, sx = 5.2, sy = 2.7, sz = 0.16, intact = true }
+        ]
+        weapons = [
+            make_pedestal_weapon(1, WEAPON_KATANA, 0.0, 1.3, 0.0),
+            make_pedestal_weapon(2, WEAPON_PISTOL, -2.0, 1.2, 6.2),
+            make_pedestal_weapon(3, WEAPON_BOTTLE, 2.0, 1.2, 6.2)
+        ]
+        enemies = [
+            make_enemy(10, ENEMY_SHOTGUNNER, -5.8, -1.0),
+            make_enemy(11, ENEMY_SHOTGUNNER, 5.8, -1.0),
+            make_enemy(12, ENEMY_MARKSMAN, -2.4, -7.2),
+            make_enemy(13, ENEMY_MARKSMAN, 2.4, -7.2),
+            make_enemy(14, ENEMY_STRIKER, 0.0, -5.0)
+        ]
+    } else {
+        // 05 Crown Penthouse (Sentinel Boss!)
+        half_w = 11.0
+        half_d = 11.4
+        start_weapon = WEAPON_PISTOL
+        obs = [
+            ObstacleBox { cx = -5.2, cy = 2.8, cz = 3.5, sx = 1.5, sy = 5.6, sz = 1.5, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 5.2, cy = 2.8, cz = 3.5, sx = 1.5, sy = 5.6, sz = 1.5, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = -5.2, cy = 2.8, cz = -4.2, sx = 1.5, sy = 5.6, sz = 1.5, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 5.2, cy = 2.8, cz = -4.2, sx = 1.5, sy = 5.6, sz = 1.5, mat = MAT_MARBLE, blocks_los = true },
+            ObstacleBox { cx = 0.0, cy = 0.5, cz = 3.2, sx = 3.6, sy = 1.0, sz = 0.9, mat = MAT_OBSIDIAN, blocks_los = false }
+        ]
+        glass = [
+            GlassPane { cx = -2.4, cy = 1.35, cz = -0.8, sx = 3.4, sy = 2.7, sz = 0.16, intact = true },
+            GlassPane { cx = 2.4, cy = 1.35, cz = -0.8, sx = 3.4, sy = 2.7, sz = 0.16, intact = true }
+        ]
+        weapons = [
+            make_pedestal_weapon(1, WEAPON_SHOTGUN, -1.4, 1.25, 3.2),
+            make_pedestal_weapon(2, WEAPON_KATANA, 1.4, 1.25, 3.2),
+            make_pedestal_weapon(3, WEAPON_BOTTLE, 0.0, 1.25, 6.2)
+        ]
+        enemies = [
+            make_enemy(10, ENEMY_SENTINEL, 0.0, -6.5),
+            make_enemy(11, ENEMY_MARKSMAN, -5.8, -5.2),
+            make_enemy(12, ENEMY_MARKSMAN, 5.8, -5.2),
+            make_enemy(13, ENEMY_STRIKER, -2.6, -3.2),
+            make_enemy(14, ENEMY_STRIKER, 2.6, -3.2)
+        ]
+    }
+
+    let shield_start = if (relics & RELIC_ARMOR) != 0 { 1 } else { 0 }
+    let player = PlayerState {
+        x = 0.0, y = 0.0, z = half_d - 2.4,
+        yaw = 0.0, pitch = -0.02,
+        hp = 4, max_hp = 4, shield = shield_start,
+        weapon = start_weapon, ammo = weapon_max_ammo(start_weapon),
+        attack_cd = 0.0, throw_cd = 0.0, dash_cd = 0.0, dash_t = 0.0,
+        dash_dx = 0.0, dash_dz = -1.0,
+        invuln = 0.35, recoil = 0.0, flash = 0.0,
+        combo = 0, combo_t = 0.0,
+        score = prev_score, kills = prev_kills,
+        catches = prev_catches, shattered = prev_shattered, sliced = prev_sliced,
+    }
+
+    PrismWorld {
+        seed = seed, phase = PHASE_PLAYING, arena = arena,
+        half_w = half_w, half_d = half_d,
+        time_scale = 0.038, hitstop = 0.0, sim_time = 0.0, real_time = 0.0,
+        relics = relics, next_id = 100,
+        player = player,
+        obstacles = obs, glass_walls = glass,
+        enemies = enemies, weapons = weapons,
+        bullets = [], shards = [],
+        flash_msg = arena_title(arena), flash_t = 1.6, sfx_mask = 0,
+    }
+}
+
+pub pure fn prism_new_world(seed Int, start_arena ArenaId) PrismWorld {
+    build_arena_world(seed, start_arena, 0, 0, 0, 0, 0, 0)
+}
+
+pub pure fn prism_alive_enemies(enemies List[EnemyUnit]) NonNegative {
+    var cnt NonNegative = 0
+    var i = 0
+    while i < len(enemies) {
+        if enemies[i].alive { cnt += 1 }
+        i += 1
+    }
+    cnt
+}
+
+pub pure fn spawn_shatter_burst(
+    shards List[Shard], seed Int,
+    cx Float, cy Float, cz Float, mat Int, count Int,
+) (List[Shard], Int) {
+    var out = shards
+    var s = seed
+    var i = 0
+    while i < count && len(out) < 72 {
+        let (s1, u1) = rng_next(s)
+        let (s2, u2) = rng_next(s1)
+        let (s3, u3) = rng_next(s2)
+        s = s3
+        out = push(out, Shard {
+            x = cx + (u1 - 0.5) * 0.8,
+            y = pt_max(0.2, cy + (u2 - 0.5) * 0.9),
+            z = cz + (u3 - 0.5) * 0.8,
+            vx = (u1 - 0.5) * 9.5,
+            vy = 1.5 + u2 * 5.2,
+            vz = (u3 - 0.5) * 9.5,
+            yaw = u1 * TWO_PI_F,
+            scale = 0.14 + u3 * 0.18,
+            mat = mat,
+            age = 0.0,
+            alive = true,
+        })
+        i += 1
+    }
+    (out, s)
+}
+
+// =========================================================================
+// 6. Fixed-Step 3D Time-Freeze Simulation (`prism_step`)
+// =========================================================================
+
+pub pure fn prism_pick_relic(w PrismWorld, choice Int) PrismWorld {
+    let bit = if choice == 1 { RELIC_DEFLECT }
+        else if choice == 2 { RELIC_ARMOR }
+        else { RELIC_MAGNET }
+    let next_relics = w.relics | bit
+    if w.arena < TOTAL_ARENAS {
+        let next_a ArenaId = w.arena + 1
+        build_arena_world(
+            w.seed + 97, next_a,
+            w.player.score, w.player.kills, w.player.catches,
+            w.player.shattered, w.player.sliced, next_relics
+        )
+    } else {
+        PrismWorld {
+            seed = w.seed, phase = PHASE_VICTORY, arena = w.arena,
+            half_w = w.half_w, half_d = w.half_d,
+            time_scale = 0.04, hitstop = 0.0, sim_time = w.sim_time, real_time = w.real_time,
+            relics = next_relics, next_id = w.next_id,
+            player = w.player, obstacles = w.obstacles, glass_walls = w.glass_walls,
+            enemies = w.enemies, weapons = w.weapons, bullets = [], shards = w.shards,
+            flash_msg = "GALLERY CLEARED", flash_t = 3.0, sfx_mask = 0,
+        }
+    }
+}
+
+pub pure fn prism_step(w PrismWorld, inp FrameInput) PrismWorld {
+    if (inp.buttons & BTN_RETRY) != 0 {
+        return prism_new_world(w.seed + 13, 1)
+    }
+    if w.phase != PHASE_PLAYING {
+        return w
+    }
+    let dt = pt_clamp(inp.dt, 0.001, 0.05)
+    var sfx = 0
+    var seed = w.seed
+    var next_id = w.next_id
+    var p = w.player
+    var glass = w.glass_walls
+    var enemies = w.enemies
+    var weapons = w.weapons
+    var bullets = w.bullets
+    var shards = w.shards
+    var hitstop = if w.hitstop > dt { w.hitstop - dt } else { 0.0 }
+    var flash_msg = w.flash_msg
+    var flash_t = if w.flash_t > dt { w.flash_t - dt } else { 0.0 }
+
+    // 1. Look orientation (yaw=0 looks along -Z)
+    let nyaw = pt_wrap_angle(p.yaw + inp.dyaw)
+    let npitch = pt_clamp(p.pitch + inp.dpitch, -0.85, 0.85)
+    let fwd_x = pt_sin(nyaw)
+    let fwd_z = -pt_cos(nyaw)
+    let right_x = pt_cos(nyaw)
+    let right_z = pt_sin(nyaw)
+
+    // 2. SUPERHOT Time-Scale calculation
+    let move_mag = pt_sqrt(inp.move_x * inp.move_x + inp.move_z * inp.move_z)
+    let look_mag = pt_abs(inp.dyaw) + pt_abs(inp.dpitch)
+    let fire_req = (inp.buttons & BTN_FIRE) != 0
+    let throw_req = (inp.buttons & BTN_THROW) != 0
+    let dash_req = (inp.buttons & BTN_DASH) != 0
+    var target_ts = 0.038
+    if move_mag > 0.05 { target_ts = pt_max(target_ts, pt_min(1.0, move_mag)) }
+    if look_mag > 0.004 { target_ts = pt_max(target_ts, pt_min(0.65, look_mag * 28.0)) }
+    if fire_req || throw_req || dash_req || p.dash_t > 0.0 { target_ts = 1.0 }
+    var ts = w.time_scale + (target_ts - w.time_scale) * pt_min(1.0, dt * 16.0)
+    if hitstop > 0.0 { ts = 0.01 }
+    let sim_dt = dt * ts
+
+    // 3. Player Movement & Blink Dash
+    var px = p.x
+    var pz = p.z
+    var dash_cd = pt_max(0.0, p.dash_cd - sim_dt)
+    var dash_t = pt_max(0.0, p.dash_t - dt)
+    var dash_dx = p.dash_dx
+    var dash_dz = p.dash_dz
+    if dash_req && dash_cd <= 0.0 {
+        let dir_x = if move_mag > 0.1 { right_x * inp.move_x + fwd_x * inp.move_z } else { fwd_x }
+        let dir_z = if move_mag > 0.1 { right_z * inp.move_x + fwd_z * inp.move_z } else { fwd_z }
+        let dlen = pt_max(0.001, pt_sqrt(dir_x * dir_x + dir_z * dir_z))
+        dash_dx = dir_x / dlen
+        dash_dz = dir_z / dlen
+        dash_t = 0.14
+        dash_cd = if (w.relics & RELIC_BLINK) != 0 { 0.85 } else { 1.4 }
+        sfx = sfx | 64
+    }
+    if dash_t > 0.0 {
+        px = px + dash_dx * 18.5 * dt
+        pz = pz + dash_dz * 18.5 * dt
+    } else if move_mag > 0.01 {
+        let inv_m = 1.0 / pt_max(1.0, move_mag)
+        let wx = (right_x * inp.move_x + fwd_x * inp.move_z) * inv_m
+        let wz = (right_z * inp.move_x + fwd_z * inp.move_z) * inv_m
+        px = px + wx * 6.8 * dt
+        pz = pz + wz * 6.8 * dt
+    }
+    let (rx, rz) = resolve_world_xz(px, pz, 0.46, w.half_w, w.half_d, w.obstacles, glass)
+    px = rx
+    pz = rz
+
+    // 4. Cooldowns & Auto/Active Weapon Actions
+    var attack_cd = pt_max(0.0, p.attack_cd - sim_dt)
+    var throw_cd = pt_max(0.0, p.throw_cd - sim_dt)
+    var invuln = pt_max(0.0, p.invuln - sim_dt)
+    var recoil = pt_max(0.0, p.recoil - dt * 5.0)
+    var flash = pt_max(0.0, p.flash - dt * 2.5)
+    var cur_weapon = p.weapon
+    var cur_ammo = p.ammo
+    var combo = p.combo
+    var combo_t = pt_max(0.0, p.combo_t - sim_dt)
+    if combo_t <= 0.0 { combo = 0 }
+    var score = p.score
+    var kills = p.kills
+    var catches = p.catches
+    var shattered = p.shattered
+    var sliced = p.sliced
+
+    // Throw or Catch Weapon (Right Click / E)
+    if throw_req && throw_cd <= 0.0 {
+        let grab_range = if (w.relics & RELIC_MAGNET) != 0 { 8.5 } else { 5.4 }
+        var caught_idx = -1
+        var best_d = grab_range
+        var wi = 0
+        while wi < len(weapons) {
+            let it = weapons[wi]
+            if it.alive && it.mode != 2 {
+                let dx = it.x - px
+                let dz = it.z - pz
+                let d = pt_sqrt(dx * dx + dz * dz)
+                if d < best_d {
+                    best_d = d
+                    caught_idx = wi
+                }
+            }
+            wi += 1
+        }
+        if cur_weapon == WEAPON_FISTS && caught_idx >= 0 {
+            let it = weapons[caught_idx]
+            cur_weapon = it.kind
+            cur_ammo = if (w.relics & RELIC_FULL_CATCH) != 0 { weapon_max_ammo(it.kind) } else { it.ammo }
+            if it.mode == 1 {
+                catches += 1
+                score += 250
+                flash_msg = "MID-AIR CATCH +250"
+                flash_t = 1.1
+            }
+            var next_ws List[WorldWeapon] = []
+            var k = 0
+            while k < len(weapons) {
+                let c = weapons[k]
+                if k == caught_idx {
+                    next_ws = push(next_ws, WorldWeapon {
+                        id = c.id, kind = c.kind, ammo = c.ammo, x = c.x, y = c.y, z = c.z,
+                        vx = c.vx, vy = c.vy, vz = c.vz, yaw = c.yaw, mode = c.mode, age = c.age, alive = false,
+                    })
+                } else {
+                    next_ws = push(next_ws, c)
+                }
+                k += 1
+            }
+            weapons = next_ws
+            throw_cd = 0.22
+            sfx = sfx | 8
+        } else if cur_weapon != WEAPON_FISTS {
+            // Throw equipped weapon forward to stun & disarm!
+            let aim_y = pt_sin(npitch)
+            let flat = pt_cos(npitch)
+            weapons = push(weapons, WorldWeapon {
+                id = next_id, kind = cur_weapon, ammo = cur_ammo,
+                x = px + fwd_x * 0.7, y = 1.45, z = pz + fwd_z * 0.7,
+                vx = fwd_x * flat * 22.0, vy = aim_y * 14.0 + 1.4, vz = fwd_z * flat * 22.0,
+                yaw = nyaw, mode = 2, age = 0.0, alive = true,
+            })
+            next_id += 1
+            cur_weapon = WEAPON_FISTS
+            cur_ammo = 0
+            throw_cd = 0.24
+            recoil = 0.6
+            sfx = sfx | 1
+        }
+    }
+
+    // Primary Fire / Katana Slash / Punch
+    if fire_req && attack_cd <= 0.0 {
+        let aim_y = pt_sin(npitch)
+        let flat = pt_cos(npitch)
+        if cur_weapon == WEAPON_PISTOL && cur_ammo > 0 {
+            let sx = px + fwd_x * 0.75
+            let sy = 1.46
+            let sz = pz + fwd_z * 0.75
+            bullets = push(bullets, Bullet {
+                id = next_id, owner = 1, x = sx, y = sy, z = sz, px = sx, py = sy, pz = sz,
+                vx = fwd_x * flat * 26.0, vy = aim_y * 26.0, vz = fwd_z * flat * 26.0,
+                age = 0.0, alive = true,
+            })
+            next_id += 1
+            cur_ammo = cur_ammo - 1
+            attack_cd = 0.28
+            recoil = 1.0
+            sfx = sfx | 1
+        } else if cur_weapon == WEAPON_SHOTGUN && cur_ammo > 0 {
+            var p_idx = -2
+            while p_idx <= 2 {
+                let spread = int_to_float(p_idx) * 0.065
+                let syaw = nyaw + spread
+                let sfx_d = pt_sin(syaw) * flat
+                let sfz_d = -pt_cos(syaw) * flat
+                let sx = px + sfx_d * 0.75
+                let sz = pz + sfz_d * 0.75
+                bullets = push(bullets, Bullet {
+                    id = next_id, owner = 1, x = sx, y = 1.45, z = sz, px = sx, py = 1.45, pz = sz,
+                    vx = sfx_d * 23.0, vy = aim_y * 23.0, vz = sfz_d * 23.0,
+                    age = 0.0, alive = true,
+                })
+                next_id += 1
+                p_idx += 1
+            }
+            cur_ammo = cur_ammo - 1
+            attack_cd = 0.42
+            recoil = 1.2
+            sfx = sfx | 1
+        } else if cur_weapon == WEAPON_KATANA || cur_weapon == WEAPON_FISTS {
+            // Melee slash / bullet slice!
+            let reach = if cur_weapon == WEAPON_KATANA { 3.3 } else { 2.2 }
+            // 1. Slice nearby enemy bullets in front of player!
+            if cur_weapon == WEAPON_KATANA || (w.relics & RELIC_DEFLECT) != 0 {
+                var nb List[Bullet] = []
+                var bi = 0
+                while bi < len(bullets) {
+                    let b = bullets[bi]
+                    if b.alive && b.owner == 0 {
+                        let d = pt_sqrt((b.x - px) * (b.x - px) + (b.z - pz) * (b.z - pz))
+                        if d < reach + 0.6 {
+                            sliced += 1
+                            score += 200
+                            sfx = sfx | 16
+                            flash_msg = "BULLET SLICED +200"
+                            flash_t = 0.9
+                            if (w.relics & RELIC_DEFLECT) != 0 {
+                                nb = push(nb, Bullet {
+                                    id = b.id, owner = 1, x = b.x, y = b.y, z = b.z, px = b.x, py = b.y, pz = b.z,
+                                    vx = fwd_x * 26.0, vy = 0.0, vz = fwd_z * 26.0, age = 0.0, alive = true,
+                                })
+                            }
+                        } else {
+                            nb = push(nb, b)
+                        }
+                    } else {
+                        nb = push(nb, b)
+                    }
+                    bi += 1
+                }
+                bullets = nb
+            }
+            // 2. Melee shatter enemies in cone
+            var ne List[EnemyUnit] = []
+            var ei = 0
+            while ei < len(enemies) {
+                let e = enemies[ei]
+                if e.alive {
+                    let dx = e.x - px
+                    let dz = e.z - pz
+                    let d = pt_sqrt(dx * dx + dz * dz)
+                    let dot = if d > 0.001 { (dx * fwd_x + dz * fwd_z) / d } else { 1.0 }
+                    if d < reach && dot > 0.35 {
+                        let nhp = e.hp - (if cur_weapon == WEAPON_KATANA { 2 } else { 1 })
+                        if nhp <= 0 {
+                            kills += 1
+                            combo += 1
+                            combo_t = 4.0
+                            score += 150 * combo
+                            hitstop = 0.05
+                            sfx = sfx | 4
+                            let (sh2, s2) = spawn_shatter_burst(shards, seed, e.x, 1.1, e.z, MAT_SHARD_RED, 10)
+                            shards = sh2
+                            seed = s2
+                            ne = push(ne, EnemyUnit {
+                                id = e.id, kind = e.kind, weapon = e.weapon, x = e.x, y = e.y, z = e.z,
+                                vx = 0.0, vz = 0.0, yaw = e.yaw, hp = 0, max_hp = e.max_hp, radius = e.radius,
+                                fire_cd = e.fire_cd, telegraph = 0.0, stunned = 0.0, strafe = e.strafe,
+                                alive = false, disarmed = true,
+                            })
+                        } else {
+                            ne = push(ne, EnemyUnit {
+                                id = e.id, kind = e.kind, weapon = e.weapon, x = e.x, y = e.y, z = e.z,
+                                vx = e.vx, vz = e.vz, yaw = e.yaw, hp = nhp, max_hp = e.max_hp, radius = e.radius,
+                                fire_cd = e.fire_cd, telegraph = 0.0, stunned = 0.8, strafe = e.strafe,
+                                alive = true, disarmed = e.disarmed,
+                            })
+                        }
+                    } else {
+                        ne = push(ne, e)
+                    }
+                } else {
+                    ne = push(ne, e)
+                }
+                ei += 1
+            }
+            enemies = ne
+            attack_cd = 0.25
+            recoil = 0.85
+            sfx = sfx | 1
+        } else if cur_weapon == WEAPON_BOTTLE {
+            // Bottle throws on primary fire too!
+            let aim_y = pt_sin(npitch)
+            let flat = pt_cos(npitch)
+            weapons = push(weapons, WorldWeapon {
+                id = next_id, kind = WEAPON_BOTTLE, ammo = 1,
+                x = px + fwd_x * 0.7, y = 1.45, z = pz + fwd_z * 0.7,
+                vx = fwd_x * flat * 22.0, vy = aim_y * 14.0 + 1.4, vz = fwd_z * flat * 22.0,
+                yaw = nyaw, mode = 2, age = 0.0, alive = true,
+            })
+            next_id += 1
+            cur_weapon = WEAPON_FISTS
+            cur_ammo = 0
+            attack_cd = 0.24
+            recoil = 0.75
+            sfx = sfx | 1
+        }
+    }
+
+    // 5. Update World Weapons (Airborne spin & Thrown weapon stun/disarm!)
+    var next_weapons List[WorldWeapon] = []
+    var wi = 0
+    while wi < len(weapons) {
+        var it = weapons[wi]
+        if it.alive {
+            if it.mode == 0 {
+                // Pedestal float spin
+                next_weapons = push(next_weapons, WorldWeapon {
+                    id = it.id, kind = it.kind, ammo = it.ammo,
+                    x = it.x, y = it.y, z = it.z, vx = 0.0, vy = 0.0, vz = 0.0,
+                    yaw = pt_wrap_angle(it.yaw + sim_dt * 2.2), mode = 0, age = it.age + sim_dt, alive = true,
+                })
+            } else {
+                var nx = it.x + it.vx * sim_dt
+                var ny = it.y + it.vy * sim_dt
+                var nz = it.z + it.vz * sim_dt
+                var nvy = it.vy - 11.5 * sim_dt
+                var nvx = it.vx
+                var nvz = it.vz
+                var nmode = it.mode
+                var nalive = true
+
+                // Thrown weapon shatters glass or disarms enemy!
+                if nmode == 2 {
+                    var gi = 0
+                    var next_g List[GlassPane] = []
+                    while gi < len(glass) {
+                        let gp = glass[gi]
+                        if gp.intact && point_hits_box3(nx, ny, nz, gp.cx, gp.cy, gp.cz, gp.sx, gp.sy, gp.sz, 0.3) {
+                            shattered += 1
+                            hitstop = 0.045
+                            sfx = sfx | 2
+                            let (sh2, s2) = spawn_shatter_burst(shards, seed, nx, ny, nz, MAT_SHARD_GLASS, 12)
+                            shards = sh2
+                            seed = s2
+                            next_g = push(next_g, GlassPane { cx = gp.cx, cy = gp.cy, cz = gp.cz, sx = gp.sx, sy = gp.sy, sz = gp.sz, intact = false })
+                        } else {
+                            next_g = push(next_g, gp)
+                        }
+                        gi += 1
+                    }
+                    glass = next_g
+
+                    var ei = 0
+                    var ne List[EnemyUnit] = []
+                    while ei < len(enemies) {
+                        let e = enemies[ei]
+                        if e.alive && nalive && pt_sqrt((nx - e.x) * (nx - e.x) + (nz - e.z) * (nz - e.z)) < e.radius + 0.45 {
+                            // Hit enemy: bottle shatters & kills normal enemy; thrown gun stuns & disarms into mid-air!
+                            if it.kind == WEAPON_BOTTLE || it.kind == WEAPON_KATANA {
+                                let nhp = e.hp - 1
+                                if nhp <= 0 {
+                                    kills += 1
+                                    combo += 1
+                                    combo_t = 4.0
+                                    score += 180 * combo
+                                    hitstop = 0.05
+                                    sfx = sfx | 4
+                                    let (sh2, s2) = spawn_shatter_burst(shards, seed, e.x, 1.1, e.z, MAT_SHARD_RED, 10)
+                                    shards = sh2
+                                    seed = s2
+                                }
+                                ne = push(ne, EnemyUnit {
+                                    id = e.id, kind = e.kind, weapon = WEAPON_FISTS, x = e.x, y = e.y, z = e.z,
+                                    vx = 0.0, vz = 0.0, yaw = e.yaw, hp = if nhp > 0 { nhp } else { 0 }, max_hp = e.max_hp,
+                                    radius = e.radius, fire_cd = 1.2, telegraph = 0.0, stunned = 1.4, strafe = e.strafe,
+                                    alive = nhp > 0, disarmed = true,
+                                })
+                                if it.kind == WEAPON_BOTTLE { nalive = false } else { nmode = 1; nvx = -nvx * 0.25; nvz = -nvz * 0.25; nvy = 3.5 }
+                            } else {
+                                // Disarm enemy: pop their weapon into slow-mo mid-air toward player!
+                                if !e.disarmed && e.weapon != WEAPON_FISTS {
+                                    let tox = px - e.x
+                                    let toz = pz - e.z
+                                    let td = pt_max(0.1, pt_sqrt(tox * tox + toz * toz))
+                                    next_weapons = push(next_weapons, WorldWeapon {
+                                        id = next_id, kind = e.weapon, ammo = weapon_max_ammo(e.weapon),
+                                        x = e.x, y = 1.4, z = e.z,
+                                        vx = (tox / td) * 5.2, vy = 3.8, vz = (toz / td) * 5.2,
+                                        yaw = e.yaw, mode = 1, age = 0.0, alive = true,
+                                    })
+                                    next_id += 1
+                                    flash_msg = "DISARMED! CATCH MID-AIR"
+                                    flash_t = 1.2
+                                }
+                                score += 100
+                                hitstop = 0.04
+                                sfx = sfx | 2
+                                ne = push(ne, EnemyUnit {
+                                    id = e.id, kind = e.kind, weapon = WEAPON_FISTS, x = e.x, y = e.y, z = e.z,
+                                    vx = 0.0, vz = 0.0, yaw = e.yaw, hp = e.hp, max_hp = e.max_hp,
+                                    radius = e.radius, fire_cd = 1.4, telegraph = 0.0, stunned = 1.8, strafe = e.strafe,
+                                    alive = true, disarmed = true,
+                                })
+                                nmode = 1
+                                nvx = -nvx * 0.2
+                                nvz = -nvz * 0.2
+                                nvy = 2.6
+                            }
+                        } else {
+                            ne = push(ne, e)
+                        }
+                        ei += 1
+                    }
+                    enemies = ne
+                }
+
+                if ny <= 0.35 {
+                    ny = 0.35
+                    nvx = nvx * 0.5
+                    nvz = nvz * 0.5
+                    nvy = 0.0
+                    nmode = 3
+                }
+                if nalive && it.age < 18.0 {
+                    next_weapons = push(next_weapons, WorldWeapon {
+                        id = it.id, kind = it.kind, ammo = it.ammo,
+                        x = pt_clamp(nx, -w.half_w + 0.5, w.half_w - 0.5),
+                        y = ny,
+                        z = pt_clamp(nz, -w.half_d + 0.5, w.half_d - 0.5),
+                        vx = nvx, vy = nvy, vz = nvz,
+                        yaw = pt_wrap_angle(it.yaw + sim_dt * 6.0),
+                        mode = nmode, age = it.age + sim_dt, alive = true,
+                    })
+                }
+            }
+        }
+        wi += 1
+    }
+    weapons = next_weapons
+
+    // 6. Update Bullets (Glass Shattering, Obstacle Hits, Enemy Kills & Player Hits!)
+    var next_bullets List[Bullet] = []
+    var php = p.hp
+    var pshield = p.shield
+    var bi = 0
+    while bi < len(bullets) {
+        let b = bullets[bi]
+        if b.alive {
+            let nx = b.x + b.vx * sim_dt
+            let ny = b.y + b.vy * sim_dt
+            let nz = b.z + b.vz * sim_dt
+            let mx = (b.x + nx) * 0.5
+            let my = (b.y + ny) * 0.5
+            let mz = (b.z + nz) * 0.5
+            var alive = b.age + sim_dt < 3.5 &&
+                pt_abs(nx) < w.half_w && pt_abs(nz) < w.half_d && ny > 0.05 && ny < 5.4
+
+            // Check solid obstacle hit (swept midpoint + endpoint prevents fast-bullet tunneling)
+            if alive {
+                var oi = 0
+                while oi < len(w.obstacles) {
+                    let ob = w.obstacles[oi]
+                    if point_hits_box3(mx, my, mz, ob.cx, ob.cy, ob.cz, ob.sx, ob.sy, ob.sz, 0.08) ||
+                        point_hits_box3(nx, ny, nz, ob.cx, ob.cy, ob.cz, ob.sx, ob.sy, ob.sz, 0.08) {
+                        alive = false
+                    }
+                    oi += 1
+                }
+            }
+
+            // Check Glass Wall shatter (bullet pierces through glass! swept check prevents tunneling)
+            if alive {
+                var gi = 0
+                var ng List[GlassPane] = []
+                while gi < len(glass) {
+                    let gp = glass[gi]
+                    if gp.intact && (point_hits_box3(mx, my, mz, gp.cx, gp.cy, gp.cz, gp.sx, gp.sy, gp.sz, 0.28) ||
+                        point_hits_box3(nx, ny, nz, gp.cx, gp.cy, gp.cz, gp.sx, gp.sy, gp.sz, 0.28)) {
+                        shattered += 1
+                        score += 50
+                        hitstop = 0.04
+                        sfx = sfx | 2
+                        let (sh2, s2) = spawn_shatter_burst(shards, seed, nx, ny, nz, MAT_SHARD_GLASS, 14)
+                        shards = sh2
+                        seed = s2
+                        ng = push(ng, GlassPane { cx = gp.cx, cy = gp.cy, cz = gp.cz, sx = gp.sx, sy = gp.sy, sz = gp.sz, intact = false })
+                    } else {
+                        ng = push(ng, gp)
+                    }
+                    gi += 1
+                }
+                glass = ng
+            }
+
+            // Player bullet vs Enemies (swept midpoint + endpoint check)
+            if alive && b.owner == 1 {
+                var ei = 0
+                var ne List[EnemyUnit] = []
+                while ei < len(enemies) {
+                    let e = enemies[ei]
+                    let hit_e = pt_sqrt((nx - e.x) * (nx - e.x) + (nz - e.z) * (nz - e.z)) < e.radius + 0.24 ||
+                        pt_sqrt((mx - e.x) * (mx - e.x) + (mz - e.z) * (mz - e.z)) < e.radius + 0.24
+                    if e.alive && alive && hit_e && ny < 2.1 {
+                        alive = false
+                        let nhp = e.hp - 1
+                        if nhp <= 0 {
+                            kills += 1
+                            combo += 1
+                            combo_t = 4.2
+                            score += 120 * combo
+                            hitstop = 0.052
+                            sfx = sfx | 4
+                            let (sh2, s2) = spawn_shatter_burst(shards, seed, e.x, 1.1, e.z, MAT_SHARD_RED, 12)
+                            shards = sh2
+                            seed = s2
+                            // Drop enemy weapon airborne for mid-air catch!
+                            if !e.disarmed && e.weapon != WEAPON_FISTS {
+                                let tox = px - e.x
+                                let toz = pz - e.z
+                                let td = pt_max(0.1, pt_sqrt(tox * tox + toz * toz))
+                                weapons = push(weapons, WorldWeapon {
+                                    id = next_id, kind = e.weapon, ammo = weapon_max_ammo(e.weapon),
+                                    x = e.x, y = 1.35, z = e.z,
+                                    vx = (tox / td) * 3.8, vy = 3.6, vz = (toz / td) * 3.8,
+                                    yaw = e.yaw, mode = 1, age = 0.0, alive = true,
+                                })
+                                next_id += 1
+                            }
+                            ne = push(ne, EnemyUnit {
+                                id = e.id, kind = e.kind, weapon = WEAPON_FISTS, x = e.x, y = e.y, z = e.z,
+                                vx = 0.0, vz = 0.0, yaw = e.yaw, hp = 0, max_hp = e.max_hp, radius = e.radius,
+                                fire_cd = e.fire_cd, telegraph = 0.0, stunned = 0.0, strafe = e.strafe,
+                                alive = false, disarmed = true,
+                            })
+                        } else {
+                            sfx = sfx | 2
+                            ne = push(ne, EnemyUnit {
+                                id = e.id, kind = e.kind, weapon = e.weapon, x = e.x, y = e.y, z = e.z,
+                                vx = e.vx, vz = e.vz, yaw = e.yaw, hp = nhp, max_hp = e.max_hp, radius = e.radius,
+                                fire_cd = e.fire_cd, telegraph = 0.0, stunned = 0.45, strafe = e.strafe,
+                                alive = true, disarmed = e.disarmed,
+                            })
+                        }
+                    } else {
+                        ne = push(ne, e)
+                    }
+                    ei += 1
+                }
+                enemies = ne
+            }
+
+            // Enemy bullet vs Player
+            if alive && b.owner == 0 && invuln <= 0.0 {
+                let dp = pt_sqrt((nx - px) * (nx - px) + (nz - pz) * (nz - pz))
+                if dp < 0.52 {
+                    alive = false
+                    invuln = 0.55
+                    flash = 1.0
+                    sfx = sfx | 32
+                    if pshield > 0 {
+                        pshield = pshield - 1
+                        flash_msg = "GLASS ARMOR ABSORBED"
+                        flash_t = 1.0
+                    } else if php > 0 {
+                        php = php - 1
+                        combo = 0
+                        flash_msg = "TIME FRACTURE -1 HP"
+                        flash_t = 1.0
+                    }
+                }
+            }
+
+            if alive {
+                next_bullets = push(next_bullets, Bullet {
+                    id = b.id, owner = b.owner, x = nx, y = ny, z = nz,
+                    px = b.x, py = b.y, pz = b.z,
+                    vx = b.vx, vy = b.vy, vz = b.vz,
+                    age = b.age + sim_dt, alive = true,
+                })
+            }
+        }
+        bi += 1
+    }
+    bullets = next_bullets
+
+    // 7. Enemy AI Movement, Telegraphing & Slow-Mo Firing
+    var next_enemies List[EnemyUnit] = []
+    var ei = 0
+    while ei < len(enemies) {
+        let e = enemies[ei]
+        if e.alive {
+            let dx = px - e.x
+            let dz = pz - e.z
+            let dist = pt_max(0.01, pt_sqrt(dx * dx + dz * dz))
+            let dir_x = dx / dist
+            let dir_z = dz / dist
+            let eyaw = pt_atan2(dir_x, -dir_z)
+            var stun = pt_max(0.0, e.stunned - sim_dt)
+            var fcd = pt_max(0.0, e.fire_cd - sim_dt)
+            var tele = e.telegraph
+            var ex = e.x
+            var ez = e.z
+
+            if stun <= 0.0 {
+                let want_dist = if e.disarmed { 1.4 } else if e.kind == ENEMY_SHOTGUNNER { 4.2 } else { 7.2 }
+                let move_fwd = if dist > want_dist + 0.8 { 1.0 } else if dist < want_dist - 0.8 { -0.5 } else { 0.0 }
+                let spd = if e.kind == ENEMY_SENTINEL { 2.4 } else { 2.9 }
+                let mx = (dir_x * move_fwd + (-dir_z) * e.strafe * 0.55) * spd * sim_dt
+                let mz = (dir_z * move_fwd + dir_x * e.strafe * 0.55) * spd * sim_dt
+                let (rx2, rz2) = resolve_world_xz(ex + mx, ez + mz, e.radius, w.half_w, w.half_d, w.obstacles, glass)
+                ex = rx2
+                ez = rz2
+
+                let blocked = segment_blocked_by_obs(ex, ez, px, pz, w.obstacles)
+                if !e.disarmed && !blocked && fcd <= 0.0 {
+                    if tele <= 0.0 {
+                        tele = 0.42
+                    } else {
+                        tele = tele - sim_dt
+                        if tele <= 0.0 {
+                            // Fire slow-motion crimson bullet!
+                            let bspd = if e.kind == ENEMY_MARKSMAN { 13.5 } else { 10.5 }
+                            if e.kind == ENEMY_SHOTGUNNER || e.kind == ENEMY_SENTINEL {
+                                var sp = -1
+                                while sp <= 1 {
+                                    let a = eyaw + int_to_float(sp) * 0.12
+                                    let bx = pt_sin(a)
+                                    let bz = -pt_cos(a)
+                                    bullets = push(bullets, Bullet {
+                                        id = next_id, owner = 0,
+                                        x = ex + bx * 0.7, y = 1.38, z = ez + bz * 0.7,
+                                        px = ex + bx * 0.7, py = 1.38, pz = ez + bz * 0.7,
+                                        vx = bx * bspd, vy = 0.0, vz = bz * bspd, age = 0.0, alive = true,
+                                    })
+                                    next_id += 1
+                                    sp += 1
+                                }
+                            } else {
+                                bullets = push(bullets, Bullet {
+                                    id = next_id, owner = 0,
+                                    x = ex + dir_x * 0.7, y = 1.38, z = ez + dir_z * 0.7,
+                                    px = ex + dir_x * 0.7, py = 1.38, pz = ez + dir_z * 0.7,
+                                    vx = dir_x * bspd, vy = 0.0, vz = dir_z * bspd, age = 0.0, alive = true,
+                                })
+                                next_id += 1
+                            }
+                            fcd = if e.kind == ENEMY_SENTINEL { 1.15 } else { 1.65 }
+                            sfx = sfx | 1
+                        }
+                    }
+                } else if e.disarmed && dist < 1.35 && invuln <= 0.0 && fcd <= 0.0 {
+                    // Disarmed melee lunge
+                    invuln = 0.7
+                    flash = 1.0
+                    sfx = sfx | 32
+                    if php > 0 { php = php - 1 }
+                    fcd = 1.2
+                }
+            }
+            next_enemies = push(next_enemies, EnemyUnit {
+                id = e.id, kind = e.kind, weapon = e.weapon,
+                x = ex, y = 0.0, z = ez, vx = 0.0, vz = 0.0, yaw = eyaw,
+                hp = e.hp, max_hp = e.max_hp, radius = e.radius,
+                fire_cd = fcd, telegraph = tele, stunned = stun, strafe = e.strafe,
+                alive = true, disarmed = e.disarmed,
+            })
+        } else {
+            next_enemies = push(next_enemies, e)
+        }
+        ei += 1
+    }
+    enemies = next_enemies
+
+    // 8. Update Shattering 3D Crystal Fragments
+    var next_shards List[Shard] = []
+    var si = 0
+    while si < len(shards) {
+        let sh = shards[si]
+        if sh.alive && sh.age + sim_dt < 2.2 {
+            let ny = pt_max(0.08, sh.y + sh.vy * sim_dt)
+            let nvy = if ny <= 0.09 { -sh.vy * 0.3 } else { sh.vy - 12.0 * sim_dt }
+            next_shards = push(next_shards, Shard {
+                x = sh.x + sh.vx * sim_dt, y = ny, z = sh.z + sh.vz * sim_dt,
+                vx = sh.vx * 0.96, vy = nvy, vz = sh.vz * 0.96,
+                yaw = pt_wrap_angle(sh.yaw + sim_dt * 7.0),
+                scale = sh.scale, mat = sh.mat, age = sh.age + sim_dt, alive = true,
+            })
+        }
+        si += 1
+    }
+    shards = next_shards
+
+    // 9. Phase Transitions (Victory / Relic Draft / Game Over)
+    let rem_enemies = prism_alive_enemies(enemies)
+    var next_phase = PHASE_PLAYING
+    if php == 0 {
+        next_phase = PHASE_GAMEOVER
+        flash_msg = "SHATTERED - PRESS R TO RETRY"
+        flash_t = 4.0
+    } else if rem_enemies == 0 {
+        if w.arena < TOTAL_ARENAS {
+            next_phase = PHASE_RELIC
+            flash_msg = "ARENA CLEAR! PICK RELIC (1/2/3)"
+            flash_t = 4.0
+        } else {
+            next_phase = PHASE_VICTORY
+            flash_msg = "PRISM TEMPO CLEARED!"
+            flash_t = 5.0
+        }
+    }
+
+    let next_player = PlayerState {
+        x = px, y = 0.0, z = pz, yaw = nyaw, pitch = npitch,
+        hp = php, max_hp = p.max_hp, shield = pshield,
+        weapon = cur_weapon, ammo = cur_ammo,
+        attack_cd = attack_cd, throw_cd = throw_cd,
+        dash_cd = dash_cd, dash_t = dash_t, dash_dx = dash_dx, dash_dz = dash_dz,
+        invuln = invuln, recoil = recoil, flash = flash,
+        combo = combo, combo_t = combo_t, score = score, kills = kills,
+        catches = catches, shattered = shattered, sliced = sliced,
+    }
+
+    PrismWorld {
+        seed = seed, phase = next_phase, arena = w.arena,
+        half_w = w.half_w, half_d = w.half_d,
+        time_scale = ts, hitstop = hitstop,
+        sim_time = w.sim_time + sim_dt, real_time = w.real_time + dt,
+        relics = w.relics, next_id = next_id,
+        player = next_player,
+        obstacles = w.obstacles, glass_walls = glass,
+        enemies = enemies, weapons = weapons, bullets = bullets, shards = shards,
+        flash_msg = flash_msg, flash_t = flash_t, sfx_mask = sfx,
+    }
+}
+
+// =========================================================================
+// 7. Autonomous Chrono-Assassin Demo & Balance Bot (`prism_bot_input`)
+// =========================================================================
+
+pub pure fn prism_bot_input(w PrismWorld, dt Float) FrameInput {
+    let p = w.player
+    // Find nearest alive enemy
+    var best_e = -1
+    var best_d = 999.0
+    var i = 0
+    while i < len(w.enemies) {
+        let e = w.enemies[i]
+        if e.alive {
+            let d = pt_sqrt((e.x - p.x) * (e.x - p.x) + (e.z - p.z) * (e.z - p.z))
+            if d < best_d {
+                best_d = d
+                best_e = i
+            }
+        }
+        i += 1
+    }
+    var dyaw = 0.0
+    var mx = 0.0
+    var mz = 0.0
+    var btns = 0
+
+    // Dodge closest incoming enemy bullet laterally!
+    var bi = 0
+    while bi < len(w.bullets) {
+        let b = w.bullets[bi]
+        if b.alive && b.owner == 0 {
+            let d = pt_sqrt((b.x - p.x) * (b.x - p.x) + (b.z - p.z) * (b.z - p.z))
+            if d < 4.5 {
+                mx = 1.0
+                if d < 2.2 && p.dash_cd <= 0.0 { btns = btns | BTN_DASH }
+            }
+        }
+        bi += 1
+    }
+
+    if best_e >= 0 {
+        let e = w.enemies[best_e]
+        let tyaw = pt_atan2(e.x - p.x, -(e.z - p.z))
+        let diff = pt_wrap_angle(tyaw - p.yaw)
+        dyaw = pt_clamp(diff, -0.22, 0.22)
+        if pt_abs(diff) < 0.16 {
+            if (p.weapon == WEAPON_PISTOL || p.weapon == WEAPON_SHOTGUN) && p.ammo > 0 {
+                btns = btns | BTN_FIRE
+            } else if p.weapon == WEAPON_BOTTLE {
+                btns = btns | BTN_FIRE
+            } else if p.weapon == WEAPON_KATANA && best_d < 3.0 {
+                btns = btns | BTN_FIRE
+            } else if p.weapon != WEAPON_FISTS && p.ammo == 0 {
+                btns = btns | BTN_THROW
+            } else if p.weapon == WEAPON_FISTS {
+                // Grab nearby weapon or rush melee
+                btns = btns | BTN_THROW
+                mz = 1.0
+                if best_d < 2.1 { btns = btns | BTN_FIRE }
+            } else {
+                mz = 1.0
+            }
+        } else {
+            mz = 0.45
+        }
+        if best_d > 5.0 && mx == 0.0 { mz = 0.85 }
+    }
+    FrameInput { dt = dt, move_x = mx, move_z = mz, dyaw = dyaw, dpitch = -p.pitch * 0.2, buttons = btns }
+}
+
+// =========================================================================
+// 8. Unified 3D Box Geometry Emitter (12 Floats/Box -> Metal 3D & WebGL2!)
+//    Layout per box: [cx, cy, cz, sx, sy, sz, yaw, r, g, b, alpha, mat]
+// =========================================================================
+
+pub pure fn push_box12(
+    inout out List[Float32],
+    cx Float, cy Float, cz Float,
+    sx Float, sy Float, sz Float,
+    yaw Float,
+    r Float, g Float, b Float, a Float,
+    mat Int,
+) {
+    out = push(out, cx as Float32)
+    out = push(out, cy as Float32)
+    out = push(out, cz as Float32)
+    out = push(out, sx as Float32)
+    out = push(out, sy as Float32)
+    out = push(out, sz as Float32)
+    out = push(out, yaw as Float32)
+    out = push(out, r as Float32)
+    out = push(out, g as Float32)
+    out = push(out, b as Float32)
+    out = push(out, a as Float32)
+    out = push(out, int_to_float(mat) as Float32)
+}
+
+pub pure fn prism_emit_scene_boxes(w PrismWorld) List[Float32] {
+    var out List[Float32] = []
+    let hw = w.half_w
+    let hd = w.half_d
+
+    // Gallery floor slab & perimeter architectural walls
+    push_box12(out, 0.0, -0.15, 0.0, hw * 2.0 + 1.0, 0.3, hd * 2.0 + 1.0, 0.0, 0.91, 0.92, 0.95, 1.0, MAT_MARBLE)
+    push_box12(out, 0.0, 2.8, -hd - 0.3, hw * 2.0 + 1.2, 5.6, 0.6, 0.0, 0.88, 0.90, 0.94, 1.0, MAT_MARBLE)
+    push_box12(out, 0.0, 2.8, hd + 0.3, hw * 2.0 + 1.2, 5.6, 0.6, 0.0, 0.88, 0.90, 0.94, 1.0, MAT_MARBLE)
+    push_box12(out, -hw - 0.3, 2.8, 0.0, 0.6, 5.6, hd * 2.0 + 1.2, 0.0, 0.86, 0.88, 0.92, 1.0, MAT_MARBLE)
+    push_box12(out, hw + 0.3, 2.8, 0.0, 0.6, 5.6, hd * 2.0 + 1.2, 0.0, 0.86, 0.88, 0.92, 1.0, MAT_MARBLE)
+
+    // Architectural obstacles
+    var oi = 0
+    while oi < len(w.obstacles) {
+        let o = w.obstacles[oi]
+        if o.mat == MAT_OBSIDIAN {
+            push_box12(out, o.cx, o.cy, o.cz, o.sx, o.sy, o.sz, 0.0, 0.16, 0.18, 0.24, 1.0, MAT_OBSIDIAN)
+        } else {
+            push_box12(out, o.cx, o.cy, o.cz, o.sx, o.sy, o.sz, 0.0, 0.94, 0.95, 0.97, 1.0, MAT_MARBLE)
+        }
+        oi += 1
+    }
+
+    // Faceted Crimson / Gold Crystalline 3D Enemies (torso + head + weapon + telegraph laser!)
+    var ei = 0
+    while ei < len(w.enemies) {
+        let e = w.enemies[ei]
+        if e.alive {
+            let is_boss = e.kind == ENEMY_SENTINEL
+            let er = if is_boss { 0.96 } else if e.stunned > 0.0 { 1.0 } else { 0.88 }
+            let eg = if is_boss { 0.72 } else if e.stunned > 0.0 { 0.78 } else { 0.10 }
+            let eb = if is_boss { 0.14 } else if e.stunned > 0.0 { 0.22 } else { 0.16 }
+            let emat = if is_boss { MAT_GOLD_BOSS } else { MAT_CRIMSON }
+            let sc = if is_boss { 1.28 } else { 1.0 }
+            // Legs + Torso + Head
+            push_box12(out, e.x, 0.48 * sc, e.z, 0.42 * sc, 0.92 * sc, 0.32 * sc, e.yaw, er * 0.85, eg * 0.85, eb * 0.85, 1.0, emat)
+            push_box12(out, e.x, 1.18 * sc, e.z, 0.56 * sc, 0.62 * sc, 0.36 * sc, e.yaw, er, eg, eb, 1.0, emat)
+            push_box12(out, e.x, 1.68 * sc, e.z, 0.34 * sc, 0.34 * sc, 0.34 * sc, e.yaw, er * 1.08, eg + 0.08, eb + 0.08, 1.0, emat)
+            // Telegraph laser beam when enemy is about to fire!
+            if e.telegraph > 0.0 {
+                let lx = e.x + pt_sin(e.yaw) * 4.2
+                let lz = e.z - pt_cos(e.yaw) * 4.2
+                push_box12(out, lx, 1.38, lz, 0.04, 0.04, 8.0, e.yaw, 1.0, 0.18, 0.22, 0.85, MAT_LASER)
+            }
+        }
+        ei += 1
+    }
+
+    // Floating / Spinning / Thrown 3D Weapons
+    var wi = 0
+    while wi < len(w.weapons) {
+        let it = w.weapons[wi]
+        if it.alive {
+            let bob = pt_sin(it.age * 4.0) * 0.08
+            if it.kind == WEAPON_KATANA {
+                push_box12(out, it.x, it.y + bob, it.z, 0.08, 0.08, 1.15, it.yaw, 0.82, 0.88, 0.98, 1.0, MAT_WEAPON)
+            } else if it.kind == WEAPON_BOTTLE {
+                push_box12(out, it.x, it.y + bob, it.z, 0.18, 0.42, 0.18, it.yaw, 0.22, 0.85, 0.92, 0.82, MAT_GLASS)
+            } else if it.kind == WEAPON_SHOTGUN {
+                push_box12(out, it.x, it.y + bob, it.z, 0.14, 0.18, 0.92, it.yaw, 0.14, 0.16, 0.22, 1.0, MAT_WEAPON)
+            } else {
+                push_box12(out, it.x, it.y + bob, it.z, 0.12, 0.20, 0.44, it.yaw, 0.12, 0.14, 0.18, 1.0, MAT_WEAPON)
+            }
+        }
+        wi += 1
+    }
+
+    // Glowing Slow-Motion Bullets + Crimson/Cyan Ribbon Trails!
+    var bi = 0
+    while bi < len(w.bullets) {
+        let b = w.bullets[bi]
+        if b.alive {
+            let byaw = pt_atan2(b.vx, -b.vz)
+            if b.owner == 0 {
+                push_box12(out, b.x, b.y, b.z, 0.14, 0.14, 0.55, byaw, 1.0, 0.16, 0.12, 1.0, MAT_BULLET_ENEMY)
+                push_box12(out, (b.x + b.px) * 0.5, b.y, (b.z + b.pz) * 0.5, 0.05, 0.05, 1.35, byaw, 0.98, 0.12, 0.18, 0.65, MAT_LASER)
+            } else {
+                push_box12(out, b.x, b.y, b.z, 0.12, 0.12, 0.60, byaw, 0.12, 0.92, 1.0, 1.0, MAT_BULLET_ALLY)
+            }
+        }
+        bi += 1
+    }
+
+    // Tumbling 3D Shatter Fragments
+    var si = 0
+    while si < len(w.shards) {
+        let sh = w.shards[si]
+        if sh.alive {
+            if sh.mat == MAT_SHARD_GLASS {
+                push_box12(out, sh.x, sh.y, sh.z, sh.scale, sh.scale * 1.4, sh.scale * 0.35, sh.yaw, 0.55, 0.92, 1.0, 0.78, MAT_SHARD_GLASS)
+            } else {
+                push_box12(out, sh.x, sh.y, sh.z, sh.scale, sh.scale * 1.2, sh.scale * 0.8, sh.yaw, 0.92, 0.14, 0.20, 0.95, MAT_SHARD_RED)
+            }
+        }
+        si += 1
+    }
+
+    // Translucent Fresnel Glass Partition Walls (drawn last for clean alpha blending!)
+    var gi = 0
+    while gi < len(w.glass_walls) {
+        let gp = w.glass_walls[gi]
+        if gp.intact {
+            push_box12(out, gp.cx, gp.cy, gp.cz, gp.sx, gp.sy, gp.sz, 0.0, 0.58, 0.88, 0.98, 0.36, MAT_GLASS)
+        }
+        gi += 1
+    }
+    out
+}
+
+// =========================================================================
+// 9. Compact JSON Render Snapshot for Wasm32 <-> WebGL2 Browser Bridge
+// =========================================================================
+
+pub pure fn f_q(v Float) Text {
+    // Fast deterministic 2-decimal number formatting (zero libc `snprintf` needed on Wasm32!)
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = float_to_int(av * 100.0 + 0.5)
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let pfx = if neg && scaled > 0 { "-" } else { "" }
+    let fstr = if frac < 10 { "0" ++ int_to_text(frac) } else { int_to_text(frac) }
+    pfx ++ int_to_text(whole) ++ "." ++ fstr
+}
+
+pub pure fn prism_render_json(w PrismWorld) Text {
+    let boxes = prism_emit_scene_boxes(w)
+    let nb = len(boxes) / 12
+    var tb = TextBuilder.new()
+    tb.push("{\"phase\":")
+    tb.push(int_to_text(w.phase))
+    tb.push(",\"arena\":")
+    tb.push(int_to_text(w.arena))
+    tb.push(",\"arenaName\":\"")
+    tb.push(arena_title(w.arena))
+    tb.push("\",\"ts\":")
+    tb.push(f_q(w.time_scale))
+    tb.push(",\"hp\":")
+    tb.push(int_to_text(w.player.hp))
+    tb.push(",\"maxHp\":")
+    tb.push(int_to_text(w.player.max_hp))
+    tb.push(",\"shield\":")
+    tb.push(int_to_text(w.player.shield))
+    tb.push(",\"weapon\":\"")
+    tb.push(weapon_name_en(w.player.weapon))
+    tb.push("\",\"weaponId\":")
+    tb.push(int_to_text(w.player.weapon))
+    tb.push(",\"ammo\":")
+    tb.push(int_to_text(w.player.ammo))
+    tb.push(",\"combo\":")
+    tb.push(int_to_text(w.player.combo))
+    tb.push(",\"score\":")
+    tb.push(int_to_text(w.player.score))
+    tb.push(",\"kills\":")
+    tb.push(int_to_text(w.player.kills))
+    tb.push(",\"aliveEnemies\":")
+    tb.push(int_to_text(prism_alive_enemies(w.enemies)))
+    tb.push(",\"shattered\":")
+    tb.push(int_to_text(w.player.shattered))
+    tb.push(",\"catches\":")
+    tb.push(int_to_text(w.player.catches))
+    tb.push(",\"sliced\":")
+    tb.push(int_to_text(w.player.sliced))
+    tb.push(",\"recoil\":")
+    tb.push(f_q(w.player.recoil))
+    tb.push(",\"flash\":")
+    tb.push(f_q(w.player.flash))
+    tb.push(",\"sfx\":")
+    tb.push(int_to_text(w.sfx_mask))
+    tb.push(",\"msg\":\"")
+    tb.push(w.flash_msg)
+    tb.push("\",\"cam\":[")
+    tb.push(f_q(w.player.x))
+    tb.push(",")
+    tb.push(f_q(1.58))
+    tb.push(",")
+    tb.push(f_q(w.player.z))
+    tb.push(",")
+    tb.push(f_q(w.player.yaw))
+    tb.push(",")
+    tb.push(f_q(w.player.pitch))
+    tb.push("],\"boxes\":[")
+    var i = 0
+    while i < nb {
+        if i > 0 { tb.push(",") }
+        let base = i * 12
+        tb.push(f_q(boxes[base] as Float))
+        var k = 1
+        while k < 12 {
+            tb.push(",")
+            tb.push(f_q(boxes[base + k] as Float))
+            k += 1
+        }
+        i += 1
+    }
+    tb.push("]}")
+    tb.finish()
+}
