@@ -1,0 +1,162 @@
+// apps/tenon-ai-bench/pure_tenon/gpu_rt.tn
+// Clean Tenon Bindings for the Generic Metal Compute Driver (`metal_compute.m`) + Tenon `@kernel` MSL Pipelines
+
+import "std/core/types.tn"
+import "ai_kernels.tn"
+
+@c_src("metal_compute.m")
+@link(framework = "Metal")
+@link(framework = "Foundation")
+extern "C" {
+    fn tn_gpu_init() Int
+    fn tn_gpu_device_name() Ptr[UInt8]
+    fn tn_gpu_mmap_file(path_cstr Ptr[UInt8]) Int
+    fn tn_gpu_mmap_size(h Int) Int
+    fn tn_gpu_mmap_read(h Int, byte_off Int, dst_ptr Ptr[UInt8], byte_len Int) Int
+    fn tn_gpu_buf_alloc(byte_len Int) Int
+    fn tn_gpu_buf_write(h Int, byte_off Int, src_ptr Ptr[UInt8], byte_len Int) Int
+    fn tn_gpu_buf_read(h Int, byte_off Int, dst_ptr Ptr[UInt8], byte_len Int) Int
+    fn tn_gpu_buf_free(h Int) Int
+    fn tn_gpu_lib_compile(msl_cstr Ptr[UInt8]) Int
+    fn tn_gpu_pipe_get(lib_h Int, fn_cstr Ptr[UInt8]) Int
+    fn tn_gpu_cmd_begin() Int
+    fn tn_gpu_dispatch(
+        pipe_h Int,
+        b0 Int, o0 Int, b1 Int, o1 Int, b2 Int, o2 Int,
+        b3 Int, o3 Int, b4 Int, o4 Int, b5 Int, o5 Int,
+        n_bufs Int,
+        p0 Int, p1 Int, p2 Int, p3 Int,
+        p4 Int, p5 Int, p6 Int, p7 Int,
+        f0 Float, f1 Float, f2 Float, f3 Float,
+        gx Int, gy Int, gz Int,
+        tx Int, ty Int, tz Int,
+    ) Int
+    fn tn_gpu_cmd_commit_wait() Int
+    fn tn_gpu_now_ms() Float
+    fn tn_gpu_rss_mb() Int
+    fn tn_gpu_file_write(path_cstr Ptr[UInt8], ptr Ptr[UInt8], len Int) Int
+}
+
+pub fn gpu_init() Bool { unsafe { tn_gpu_init() != 0 } }
+pub fn gpu_device_name() Text { unsafe { cstr_to_text(tn_gpu_device_name()) } }
+pub fn gpu_now_ms() Float { unsafe { tn_gpu_now_ms() } }
+pub fn gpu_rss_mb() Int { unsafe { tn_gpu_rss_mb() } }
+pub fn gpu_mmap_file(path Text) Int { unsafe { tn_gpu_mmap_file(text_cstr_ptr(path)) } }
+pub fn gpu_mmap_size(h Int) Int { unsafe { tn_gpu_mmap_size(h) } }
+pub fn gpu_buf_alloc(byte_len Int) Int { unsafe { tn_gpu_buf_alloc(byte_len) } }
+pub fn gpu_buf_free(h Int) { let _ = unsafe { tn_gpu_buf_free(h) } }
+pub fn gpu_cmd_begin() Bool { unsafe { tn_gpu_cmd_begin() != 0 } }
+pub fn gpu_cmd_commit_wait() Bool { unsafe { tn_gpu_cmd_commit_wait() != 0 } }
+
+pub fn gpu_mmap_read_bytes(h Int, byte_off Int, byte_len Int) Bytes {
+    let out = bytes_filled(byte_len, 0)
+    let _ = unsafe { tn_gpu_mmap_read(h, byte_off, bytes_ptr(out), byte_len) }
+    out
+}
+
+pub fn gpu_buf_write_f32(h Int, byte_off Int, xs List[Float32]) {
+    let _ = unsafe { tn_gpu_buf_write(h, byte_off, list_data_ptr(xs), len(xs) * 4) }
+}
+
+pub fn gpu_buf_read_f32(h Int, byte_off Int, count Int) List[Float32] {
+    let out List[Float32] = list_filled(count, 0.0 as Float32)
+    let _ = unsafe { tn_gpu_buf_read(h, byte_off, list_data_ptr(out), count * 4) }
+    out
+}
+
+pub fn gpu_buf_write_i32(h Int, byte_off Int, xs List[Int32]) {
+    let _ = unsafe { tn_gpu_buf_write(h, byte_off, list_data_ptr(xs), len(xs) * 4) }
+}
+
+pub fn gpu_buf_read_i32(h Int, byte_off Int, count Int) List[Int32] {
+    let out List[Int32] = list_filled(count, 0 as Int32)
+    let _ = unsafe { tn_gpu_buf_read(h, byte_off, list_data_ptr(out), count * 4) }
+    out
+}
+
+pub fn gpu_buf_read_bytes(h Int, byte_off Int, count Int) Bytes {
+    let out = bytes_filled(count, 0)
+    let _ = unsafe { tn_gpu_buf_read(h, byte_off, bytes_ptr(out), count) }
+    out
+}
+
+pub fn gpu_write_file_bytes(path Text, data Bytes) Bool {
+    unsafe { tn_gpu_file_write(text_cstr_ptr(path), bytes_ptr(data), bytes_len(data)) != 0 }
+}
+
+pub record AiPipelines {
+    lib           Int
+    embed_q8_0    Int
+    rmsnorm       Int
+    q8_0_gemv     Int
+    rope_kv       Int
+    gqa_attn      Int
+    swiglu_mul    Int
+    add_vec       Int
+    argmax_s1     Int
+    argmax_s2     Int
+    gemm_f16      Int
+    im2col_f32    Int
+    clip_embed    Int
+    layernorm_f16 Int
+    groupnorm_f16 Int
+    mha_d64       Int
+    mha_d512      Int
+    gelu_f32      Int
+    geglu_f32     Int
+    silu_f32      Int
+    add_temb_chw  Int
+    transpose_chw Int
+    upsample2x    Int
+    concat_ch     Int
+    axpby_f32     Int
+    chw_to_rgb24  Int
+}
+
+/// Compiles ALL 25 pure-Tenon `@kernel` compute shaders emitted by Tenon's own `gpu_embedded_msl()`!
+pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
+    if !gpu_init() {
+        return Err("Metal GPU init failed")
+    }
+    let msl = gpu_embedded_msl()
+    let lib = unsafe { tn_gpu_lib_compile(text_cstr_ptr(msl)) }
+    if lib == 0 {
+        return Err("Failed to compile Tenon-emitted MSL library")
+    }
+    let p = AiPipelines {
+        lib = lib,
+        embed_q8_0    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0")) },
+        rmsnorm       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm")) },
+        q8_0_gemv     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
+        rope_kv       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_write")) },
+        gqa_attn      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_attn")) },
+        swiglu_mul    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul")) },
+        add_vec       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_vec")) },
+        argmax_s1     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage1")) },
+        argmax_s2     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage2")) },
+        gemm_f16      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemm_f16_tiled")) },
+        im2col_f32    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_im2col_f32")) },
+        clip_embed    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_clip_embed")) },
+        layernorm_f16 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_layernorm_f16")) },
+        groupnorm_f16 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_groupnorm_f16")) },
+        mha_d64       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_mha_d64")) },
+        mha_d512      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_mha_d512")) },
+        gelu_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gelu_f32")) },
+        geglu_f32     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_geglu_f32")) },
+        silu_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_silu_f32")) },
+        add_temb_chw  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_temb_chw")) },
+        transpose_chw = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_chw_hwc")) },
+        upsample2x    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_upsample2x_chw")) },
+        concat_ch     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_concat_ch")) },
+        axpby_f32     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_axpby_f32")) },
+        chw_to_rgb24  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_chw_to_rgb24")) },
+    }
+    if p.q8_0_gemv == 0 || p.gemm_f16 == 0 || p.mha_d64 == 0 || p.groupnorm_f16 == 0 {
+        return Err("One or more Tenon @kernel Metal pipelines failed to build")
+    }
+    Ok(p)
+}
+
+pub pure fn ceil_div(a Int, b Int) Int {
+    if b <= 0 { 1 } else { (a + b - 1) / b }
+}
