@@ -1,0 +1,147 @@
+// packages/tenon-web/redis.tn — Pure-Tenon Redis RESP2/RESP3 Wire Codec & Client Helpers
+// Zero external dependencies, deterministic Perceus RC (live=0).
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "std/text/builder.tn"
+
+pub enum RespValue {
+    RespSimple(Text)
+    RespErr(Text)
+    RespInt(Int)
+    RespBulk(Text)
+    RespNull
+    RespArray(List[RespValue])
+}
+
+pub record RespParsed {
+    value RespValue
+    next  NonNegative
+}
+
+/// Encodes a Redis command array in RESP wire format (`*N\r\n$len\r\narg\r\n...`).
+pub pure fn resp_encode_command(args List[Text]) Text
+    requires len(args) > 0
+{
+    var b = TextBuilder.new()
+    b.push("*")
+    b.push(int_to_text(len(args)))
+    b.push("\r\n")
+    var i = 0
+    while i < len(args) {
+        let arg = args[i]
+        b.push("$")
+        b.push(int_to_text(len(arg)))
+        b.push("\r\n")
+        b.push(arg)
+        b.push("\r\n")
+        i += 1
+    }
+    b.finish()
+}
+
+pub pure fn resp_cmd_ping() Text { resp_encode_command(["PING"]) }
+pub pure fn resp_cmd_get(key Text) Text { resp_encode_command(["GET", key]) }
+pub pure fn resp_cmd_set(key Text, val Text) Text { resp_encode_command(["SET", key, val]) }
+pub pure fn resp_cmd_expire(key Text, ttl_secs Positive) Text {
+    resp_encode_command(["EXPIRE", key, int_to_text(ttl_secs)])
+}
+
+pure fn _resp_find_crlf(src Text, pos NonNegative) Int {
+    let n = len(src)
+    var i = pos
+    while i + 1 < n {
+        if byte_at(src, i) == 13 && byte_at(src, i + 1) == 10 {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+pure fn _resp_parse_int(s Text) Result[Int, Text] {
+    let n = len(s)
+    if n == 0 { return Err("resp: empty integer") }
+    var sign = 1
+    var i = 0
+    if byte_at(s, 0) == 45 {
+        sign = -1
+        i = 1
+    }
+    if i >= n { return Err("resp: invalid integer") }
+    var acc = 0
+    while i < n {
+        let ch = byte_at(s, i)
+        if ch < 48 || ch > 57 { return Err("resp: non-digit in integer") }
+        acc = acc * 10 + (ch - 48)
+        i += 1
+    }
+    Ok(sign * acc)
+}
+
+/// Decodes one RESP2/RESP3 value starting at `pos` in `src`.
+pub pure fn resp_decode_at(src Text, pos NonNegative) Result[RespParsed, Text] {
+    let n = len(src)
+    if pos >= n {
+        return Err("resp: unexpected EOF")
+    }
+    let tag = byte_at(src, pos)
+    let crlf = _resp_find_crlf(src, pos + 1)
+    if crlf < 0 {
+        return Err("resp: missing CRLF")
+    }
+    let line = str_slice(src, pos + 1, crlf)
+    let after = clamp_non_neg(crlf + 2)
+    // '+' simple string
+    if tag == 43 {
+        return Ok(RespParsed { value = RespSimple(line), next = after })
+    }
+    // '-' error
+    if tag == 45 {
+        return Ok(RespParsed { value = RespErr(line), next = after })
+    }
+    // ':' integer
+    if tag == 58 {
+        let iv = _resp_parse_int(line)?
+        return Ok(RespParsed { value = RespInt(iv), next = after })
+    }
+    // '_' RESP3 null
+    if tag == 95 {
+        return Ok(RespParsed { value = RespNull, next = after })
+    }
+    // '$' bulk string
+    if tag == 36 {
+        let blen = _resp_parse_int(line)?
+        if blen < 0 {
+            return Ok(RespParsed { value = RespNull, next = after })
+        }
+        if after + blen + 2 > n {
+            return Err("resp: truncated bulk string")
+        }
+        let body = str_slice(src, after, after + blen)
+        return Ok(RespParsed { value = RespBulk(body), next = clamp_non_neg(after + blen + 2) })
+    }
+    // '*' array
+    if tag == 42 {
+        let count = _resp_parse_int(line)?
+        if count < 0 {
+            return Ok(RespParsed { value = RespNull, next = after })
+        }
+        var cur = after
+        var items List[RespValue] = []
+        var idx = 0
+        while idx < count {
+            let elem = resp_decode_at(src, cur)?
+            items = push(items, elem.value)
+            cur = elem.next
+            idx += 1
+        }
+        return Ok(RespParsed { value = RespArray(items), next = cur })
+    }
+    Err("resp: unknown prefix byte")
+}
+
+pub pure fn resp_decode(src Text) Result[RespValue, Text] {
+    let p = resp_decode_at(src, 0)?
+    Ok(p.value)
+}

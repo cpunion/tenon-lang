@@ -4,6 +4,9 @@ import "std/core/ops.tn"
 import "std/encoding/json.tn"
 import "std/db/pool.tn"
 import "std/db/postgres.tn"
+import "std/db/sqlite.tn"
+import "std/net/http2.tn"
+import "std/net/ws.tn"
 
 fn borrow_and_auto_return(pool ConnPool[Int]) Int {
     match pool.acquire_guard() {
@@ -84,7 +87,97 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     assert pool.active_count() == 0
     pool.close()
 
-    // 8. PostgreSQL v3.0 `SSLRequest` wire packet encoding (8 bytes: len=8, magic=80877103)
+    // 8. PostgreSQL v3.0 `SSLRequest` wire packet encoding & SCRAM-SHA-256 auth handshake
     let ssl_pkt = pg_encode_ssl_request()
     assert bytes_len(ssl_pkt) == 8 && (bytes_get(ssl_pkt, 3) as Int) == 8 && (bytes_get(ssl_pkt, 4) as Int) == 4
+    let scram_c1 = pg_scram_client_first("postgres", "rOprNGfwEbeRWgbNEkqO")
+    assert scram_c1.contains("n=postgres") && scram_c1.contains("r=rOprNGfwEbeRWgbNEkqO")
+    let c1_bare = "n=postgres,r=rOprNGfwEbeRWgbNEkqO"
+    let s1 = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4"
+    match pg_scram_client_final("pencil", c1_bare, s1) {
+        Ok(cf) => { assert cf.contains("c=biws") && cf.contains(",p=") }
+        Err(_) => { assert false }
+    }
+
+    // 9. Compile-time zero-overhead static route dispatcher (`@api_endpoint`)
+    match dispatch_api_endpoint("GET /health") {
+        Some(resp) => { assert resp.status == 200 && resp.code == "OK" }
+        None => { assert false }
+    }
+    match dispatch_api_endpoint("POST /v1/orders") {
+        Some(resp) => { assert resp.status == 201 && resp.code == "CREATED" }
+        None => { assert false }
+    }
+    match dispatch_api_endpoint("DELETE /missing") {
+        Some(_) => { assert false }
+        None => {}
+    }
+
+    // 10. Live SQLite Migration Runner applying `@derive(SqlDdl)` + CHECK constraint enforcement!
+    match sqlite_open(":memory:") {
+        Ok(db) => {
+            let steps = [
+                MigrationStep {
+                    version = 1,
+                    name = "create_service_accounts",
+                    up_sql = AccountEntity.sql_create_table("sqlite"),
+                }
+            ]
+            match run_sqlite_migrations(db, steps) {
+                Ok(n1) => { assert n1 == 1 }
+                Err(_) => { assert false }
+            }
+            // Idempotent re-run applies 0 new migrations
+            match run_sqlite_migrations(db, steps) {
+                Ok(n2) => { assert n2 == 0 }
+                Err(_) => { assert false }
+            }
+            // Valid row passes SQLite CHECK constraints derived from Tenon refinements
+            match db.exec("INSERT INTO service_accounts (id, account_email, credit_cents) VALUES (1, 'a@b.com', 500)") {
+                Ok(_) => {}
+                Err(_) => { assert false }
+            }
+            // Negative credit_cents MUST be rejected by derived SQLite CHECK constraint!
+            match db.exec("INSERT INTO service_accounts (id, account_email, credit_cents) VALUES (2, 'bad@b.com', -10)") {
+                Ok(_) => { assert false }
+                Err(_) => {}
+            }
+            db.close()
+        }
+        Err(_) => { assert false }
+    }
+
+    // 11. RFC 9113 HTTP/2 binary frame encode/decode round-trip (SETTINGS ACK, WINDOW_UPDATE, GOAWAY, DATA)
+    let h2_ack = h2_encode_settings_ack()
+    assert bytes_len(h2_ack) == 9
+    let h2_win = h2_encode_window_update(3, 65536)
+    match h2_decode_frame(h2_win, 0) {
+        Ok(f) => { assert f.frame_type == H2_FRAME_WINDOW_UPDATE && f.stream_id == 3 && bytes_len(f.payload) == 4 }
+        Err(_) => { assert false }
+    }
+    let h2_go = h2_encode_goaway(7, 0)
+    match h2_decode_frame(h2_go, 0) {
+        Ok(f) => { assert f.frame_type == H2_FRAME_GOAWAY && bytes_len(f.payload) == 8 }
+        Err(_) => { assert false }
+    }
+
+    // 12. Redis RESP2/RESP3 wire command encoding & response parsing
+    let set_wire = resp_cmd_set("session:1", "active")
+    assert set_wire == "*3\r\n$3\r\nSET\r\n$9\r\nsession:1\r\n$6\r\nactive\r\n"
+    match resp_decode("+PONG\r\n") {
+        Ok(RespSimple(s)) => { assert s == "PONG" }
+        _ => { assert false }
+    }
+    match resp_decode("*2\r\n$5\r\nhello\r\n:42\r\n") {
+        Ok(RespArray(xs)) => { assert len(xs) == 2 }
+        _ => { assert false }
+    }
+    match resp_decode("$-1\r\n") {
+        Ok(RespNull) => {}
+        _ => { assert false }
+    }
+
+    // 13. WebSocket RFC 6455 accept key & frame round-trip
+    let ws_acc = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert ws_acc == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 }

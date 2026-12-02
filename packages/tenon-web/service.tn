@@ -50,7 +50,24 @@ pub comptime fn build_openapi_31_catalog() Text {
     "pub pure fn service_openapi_31_json() Text {\n    \"" ++ spec ++ "\"\n}\n"
 }
 
+/// Pure-Tenon compile-time zero-overhead static route dispatcher generated from `@api_endpoint`.
+pub comptime fn build_static_endpoint_dispatcher() Text {
+    let eps = fns_with_attr("api_endpoint")
+    var body = ""
+    var i = 0
+    while i < len(eps) {
+        let ep = eps[i]
+        body = body ++ "    if method_path == \"" ++ ep.arg ++ "\" { return Some(" ++ ep.name ++ "()) }\n"
+        i += 1
+    }
+    "pub pure fn dispatch_api_endpoint(method_path Text) Option[ApiEnvelope] {\n" ++
+        body ++
+        "    None\n" ++
+        "}\n"
+}
+
 build_openapi_31_catalog!()
+build_static_endpoint_dispatcher!()
 
 /// Verified API response envelope with compile-time derived JSON codec & JSON Schema!
 @derive(ToJson, FromJson, JsonSchema)

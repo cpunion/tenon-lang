@@ -392,3 +392,61 @@ pub fn https_serve_stream(stream TlsStream, handler fn(HttpRequest) HttpResponse
     }
     0
 }
+
+/// Thread-safe cooperative graceful shutdown token for HTTP/HTTPS/Reactor servers.
+pub record ShutdownToken {
+    stopped AtomicInt
+}
+
+impl ShutdownToken {
+    pub fn new() ShutdownToken {
+        ShutdownToken { stopped = atomic_new(0) }
+    }
+
+    pub fn request_shutdown(self) {
+        atomic_store(self.stopped, 1, 3)
+    }
+
+    pub fn is_shutdown(self) Bool {
+        atomic_load(self.stopped, 2) != 0
+    }
+}
+
+/// Upgrades an already-connected TCP descriptor (e.g. after PostgreSQL `pg_negotiate_ssl(fd)`
+/// returns `Ok(true)` or SMTP/IMAP STARTTLS) into an authenticated `TlsStream`.
+pub fn tls_upgrade_fd(ctx TlsContext, fd Int, sni_host Text) Result[TlsStream, Text] {
+    if fd < 0 {
+        return Err("tls_upgrade_fd: invalid socket fd")
+    }
+    ctx.connect_fd_sni(fd, sni_host)
+}
+
+/// Serves accepted HTTPS connections on `listener_fd` until `shutdown.is_shutdown()` becomes true
+/// or `max_requests` (if `> 0`) have been handled. Each connection's `TlsStream` is closed deterministically.
+pub fn https_serve_loop(
+    listener_fd Int,
+    ctx TlsContext,
+    shutdown ShutdownToken,
+    max_requests Int,
+    handler fn(HttpRequest) HttpResponse,
+) Int {
+    var handled = 0
+    while !shutdown.is_shutdown() {
+        if max_requests > 0 && handled >= max_requests {
+            break
+        }
+        let client_fd = net_tcp_accept(listener_fd)
+        if client_fd < 0 {
+            break
+        }
+        match ctx.accept_fd(client_fd) {
+            Ok(stream) => {
+                handled += https_serve_stream(stream, handler)
+                stream.close()
+            }
+            Err(_) => {}
+        }
+        let _ = net_close(client_fd)
+    }
+    handled
+}
