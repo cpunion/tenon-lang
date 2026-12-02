@@ -1,0 +1,7 @@
+[package]
+name = "tenon_ai_studio"
+version = "1.0.0"
+
+[config]
+env = "production"
+service = "tenon-ai-studio"
