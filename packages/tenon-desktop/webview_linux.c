@@ -11,7 +11,16 @@
 
 #if defined(__linux__)
 #  include <dlfcn.h>
+#  include <sys/types.h>
 #endif
+
+static char* tenon_linux_strdup(const char* s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char* p = (char*)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
 
 typedef struct {
     char*    path;
@@ -90,8 +99,8 @@ int32_t tenon_webview_register_asset(void* handle, const char* path_utf8, const 
     if (!next) return -1;
     h->assets = next;
     TenonLinuxAsset* slot = &h->assets[h->asset_count++];
-    slot->path = strdup(path_utf8);
-    slot->mime = strdup(mime_utf8);
+    slot->path = tenon_linux_strdup(path_utf8);
+    slot->mime = tenon_linux_strdup(mime_utf8);
     slot->len = len;
     slot->data = len > 0 ? (uint8_t*)malloc(len) : NULL;
     if (len > 0 && slot->data && bytes) memcpy(slot->data, bytes, len);
