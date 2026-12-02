@@ -801,3 +801,108 @@ impl[T] Weak[T] {
         weak_is_alive(self)
     }
 }
+
+// =========================================================================
+// Pure-Tenon Compile-Time `@derive_impl` Generators (ADR-0005)
+// Replaces compiler-hardcoded Eq / Hash / Display derivation via generic
+// TypeInfo/FieldInfo reflection with zero runtime overhead.
+// =========================================================================
+
+comptime fn _is_prim_eq_ty(bt Text) Bool {
+    bt == "Int" || bt == "Int8" || bt == "Int16" || bt == "Int32" || bt == "Int64" ||
+        bt == "UInt8" || bt == "UInt16" || bt == "UInt32" || bt == "UInt64" ||
+        bt == "ISize" || bt == "USize" || bt == "Byte" ||
+        bt == "Float" || bt == "Float32" || bt == "Float64" ||
+        bt == "Bool" || bt == "Text"
+}
+
+@derive_impl(Eq)
+pub comptime fn derive_eq_impl(info TypeInfo) Text {
+    if info.kind != "Record" || len(info.type_params) > 0 {
+        return ""
+    }
+    var expr = ""
+    var i = 0
+    while i < len(info.fields) {
+        let f = info.fields[i]
+        if i > 0 {
+            expr = expr ++ " && "
+        }
+        if _is_prim_eq_ty(f.base_ty) {
+            expr = expr ++ "self." ++ f.name ++ " == other." ++ f.name
+        } else {
+            expr = expr ++ "self." ++ f.name ++ ".eq(other." ++ f.name ++ ")"
+        }
+        i += 1
+    }
+    if len(expr) == 0 {
+        expr = "true"
+    }
+    "impl Eq for " ++ info.name ++ " {\n" ++
+        "    pub pure fn eq(self, other " ++ info.name ++ ") Bool {\n" ++
+        "        " ++ expr ++ "\n" ++
+        "    }\n" ++
+        "}\n"
+}
+
+@derive_impl(Hash)
+pub comptime fn derive_hash_impl(info TypeInfo) Text {
+    if info.kind != "Record" || len(info.type_params) > 0 {
+        return ""
+    }
+    var body = "        var __h = 2166136261\n"
+    var i = 0
+    while i < len(info.fields) {
+        let f = info.fields[i]
+        body = body ++ "        __h = (__h ^ self." ++ f.name ++ ".hash()) * 16777619\n"
+        i += 1
+    }
+    body = body ++ "        __h & 9223372036854775807\n"
+    "impl Hash for " ++ info.name ++ " {\n" ++
+        "    pub pure fn hash(self) NonNegative {\n" ++
+        body ++
+        "    }\n" ++
+        "}\n"
+}
+
+@derive_impl(Display)
+pub comptime fn derive_display_impl(info TypeInfo) Text {
+    if info.kind != "Record" || len(info.type_params) > 0 {
+        return ""
+    }
+    var expr = "\"" ++ info.name ++ "(\""
+    var i = 0
+    while i < len(info.fields) {
+        let f = info.fields[i]
+        if i > 0 {
+            expr = expr ++ " ++ \", \""
+        }
+        expr = expr ++ " ++ \"" ++ f.name ++ "=\""
+        if has_attr(f, "redact") {
+            expr = expr ++ " ++ \"<redacted>\""
+        } else if f.base_ty == "Int" || f.base_ty == "Int64" || f.base_ty == "ISize" {
+            expr = expr ++ " ++ int_to_text(self." ++ f.name ++ ")"
+        } else if f.base_ty == "Int8" || f.base_ty == "Int16" || f.base_ty == "Int32" ||
+            f.base_ty == "UInt8" || f.base_ty == "UInt16" || f.base_ty == "UInt32" ||
+            f.base_ty == "UInt64" || f.base_ty == "USize" || f.base_ty == "Byte" {
+            expr = expr ++ " ++ int_to_text(self." ++ f.name ++ " as Int)"
+        } else if f.base_ty == "Float" || f.base_ty == "Float64" {
+            expr = expr ++ " ++ float_to_text(self." ++ f.name ++ ")"
+        } else if f.base_ty == "Float32" {
+            expr = expr ++ " ++ float_to_text(self." ++ f.name ++ " as Float)"
+        } else if f.base_ty == "Bool" {
+            expr = expr ++ " ++ (if self." ++ f.name ++ " { \"true\" } else { \"false\" })"
+        } else if f.base_ty == "Text" {
+            expr = expr ++ " ++ self." ++ f.name
+        } else {
+            expr = expr ++ " ++ self." ++ f.name ++ ".display()"
+        }
+        i += 1
+    }
+    expr = expr ++ " ++ \")\""
+    "impl Display for " ++ info.name ++ " {\n" ++
+        "    pub pure fn display(self) Text {\n" ++
+        "        " ++ expr ++ "\n" ++
+        "    }\n" ++
+        "}\n"
+}

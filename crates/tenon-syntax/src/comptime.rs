@@ -59,10 +59,14 @@ pub struct ComptimeContext {
     pub derive_impls: BTreeMap<String, FnDecl>,
     pub build_config: BTreeMap<String, String>,
     pub all_fns_ordered: Vec<FnDecl>,
+    pub all_records_ordered: Vec<RecordDecl>,
+    pub all_enums_ordered: Vec<EnumDecl>,
+    pub layout: crate::layout::LayoutEngine,
 }
 
 impl ComptimeContext {
     pub fn from_program(prog: &Program) -> Self {
+        let layout = crate::layout::LayoutEngine::from_program(prog);
         let mut ctx = Self {
             fns: BTreeMap::new(),
             macros: BTreeMap::new(),
@@ -76,6 +80,9 @@ impl ComptimeContext {
             derive_impls: BTreeMap::new(),
             build_config: prog.build_config.clone(),
             all_fns_ordered: Vec::new(),
+            all_records_ordered: Vec::new(),
+            all_enums_ordered: Vec::new(),
+            layout,
         };
         // Built-in primitive conformances
         for prim in ["Int", "Int64", "Int32", "UInt8", "UInt16", "UInt32", "UInt64", "Bool", "Text", "Float", "Float32", "Float64"] {
@@ -119,9 +126,11 @@ impl ComptimeContext {
                         }
                     }
                     self.records.insert(r.name.clone(), r.clone());
+                    self.all_records_ordered.push(r.clone());
                 }
                 Item::Enum(e) => {
                     self.enums.insert(e.name.clone(), e.clone());
+                    self.all_enums_ordered.push(e.clone());
                 }
                 Item::Bitfield(b) => {
                     self.bitfields.insert(b.name.clone(), b.clone());
@@ -209,6 +218,69 @@ impl ComptimeContext {
         }
     }
 
+    fn resolve_base_ty_name(&self, ty: &TypeExpr) -> String {
+        let mut cur = ty;
+        for _ in 0..8 {
+            if let TypeExpr::Named { name, args, .. } = cur {
+                if args.is_empty() {
+                    if let Some(a) = self.aliases.get(name) {
+                        cur = &a.base;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        cur.display_name()
+    }
+
+    fn format_attr_arg(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Str(s) => s.clone(),
+            ExprKind::Ident(s) => s.clone(),
+            ExprKind::Int(n) => n.to_string(),
+            ExprKind::Bool(b) => if *b { "true".into() } else { "false".into() },
+            _ => format_expr_src(e),
+        }
+    }
+
+    fn attr_entries_val(attrs: &[Attr]) -> CtVal {
+        let entries = attrs
+            .iter()
+            .map(|a| {
+                let mut m = BTreeMap::new();
+                m.insert("name".into(), CtVal::Text(a.name.clone()));
+                let arg0 = a
+                    .args
+                    .first()
+                    .map(|ca| Self::format_attr_arg(&ca.value))
+                    .unwrap_or_default();
+                let all_args: Vec<CtVal> = a
+                    .args
+                    .iter()
+                    .map(|ca| CtVal::Text(Self::format_attr_arg(&ca.value)))
+                    .collect();
+                let mut named_keys = Vec::new();
+                let mut named_vals = Vec::new();
+                for ca in &a.args {
+                    if let Some(k) = &ca.key {
+                        named_keys.push(CtVal::Text(k.clone()));
+                        named_vals.push(CtVal::Text(Self::format_attr_arg(&ca.value)));
+                    }
+                }
+                m.insert("arg".into(), CtVal::Text(arg0));
+                m.insert("args".into(), CtVal::List(all_args));
+                m.insert("named_keys".into(), CtVal::List(named_keys));
+                m.insert("named_vals".into(), CtVal::List(named_vals));
+                CtVal::Record {
+                    name: "AttrInfo".into(),
+                    fields: m,
+                }
+            })
+            .collect();
+        CtVal::List(entries)
+    }
+
     fn fields_of_type(&self, ty: &TypeExpr) -> Vec<CtVal> {
         let TypeExpr::Named { name, .. } = ty else {
             return Vec::new();
@@ -219,14 +291,35 @@ impl ComptimeContext {
             name.clone()
         };
         if let Some(rec) = self.records.get(&resolved_name) {
+            let struct_lay = self.layout.struct_layout(&resolved_name);
             return rec
                 .fields
                 .iter()
                 .enumerate()
                 .map(|(idx, f)| {
                     let mut m = BTreeMap::new();
+                    let ty_name = f.ty.display_name();
+                    let base_ty = self.resolve_base_ty_name(&f.ty);
+                    let alias_pred = self
+                        .aliases
+                        .get(&ty_name)
+                        .and_then(|a| a.predicate.as_ref());
+                    let ref_str = match (&f.predicate, alias_pred) {
+                        (Some(fp), Some(ap)) => {
+                            format!("({}) && ({})", format_expr_src(ap), format_expr_src(fp))
+                        }
+                        (Some(fp), None) => format_expr_src(fp),
+                        (None, Some(ap)) => format_expr_src(ap),
+                        (None, None) => String::new(),
+                    };
+                    let (byte_offset, byte_size, align) = struct_lay
+                        .as_ref()
+                        .and_then(|sl| sl.fields.get(idx))
+                        .map(|fl| (fl.byte_offset as i64, fl.byte_size as i64, fl.align as i64))
+                        .unwrap_or((idx as i64 * 8, 8, 8));
                     m.insert("name".into(), CtVal::Text(f.name.clone()));
-                    m.insert("ty".into(), CtVal::Text(f.ty.display_name()));
+                    m.insert("ty".into(), CtVal::Text(ty_name));
+                    m.insert("base_ty".into(), CtVal::Text(base_ty));
                     m.insert("index".into(), CtVal::Int(idx as i64));
                     m.insert(
                         "attrs".into(),
@@ -237,14 +330,23 @@ impl ComptimeContext {
                                 .collect(),
                         ),
                     );
+                    m.insert("attr_entries".into(), Self::attr_entries_val(&f.attrs));
                     m.insert(
                         "has_refinement".into(),
-                        CtVal::Bool(
-                            f.predicate.is_some()
-                                || self
-                                    .aliases
-                                    .get(&f.ty.display_name())
-                                    .is_some_and(|a| a.predicate.is_some()),
+                        CtVal::Bool(!ref_str.is_empty()),
+                    );
+                    m.insert("refinement".into(), CtVal::Text(ref_str));
+                    m.insert("byte_offset".into(), CtVal::Int(byte_offset));
+                    m.insert("byte_size".into(), CtVal::Int(byte_size));
+                    m.insert("align".into(), CtVal::Int(align));
+                    m.insert("has_default".into(), CtVal::Bool(f.default.is_some()));
+                    m.insert(
+                        "default_src".into(),
+                        CtVal::Text(
+                            f.default
+                                .as_ref()
+                                .map(format_expr_src)
+                                .unwrap_or_default(),
                         ),
                     );
                     CtVal::Record {
@@ -265,79 +367,243 @@ impl ComptimeContext {
         let fields = self.fields_of_type(ty);
         m.insert("field_count".into(), CtVal::Int(fields.len() as i64));
         m.insert("fields".into(), CtVal::List(fields));
-        let type_attrs: Vec<CtVal> = if let Some(rec) = self.records.get(&tname) {
-            rec.attrs.iter().map(|a| CtVal::Text(a.name.clone())).collect()
-        } else if let Some(en) = self.enums.get(&tname) {
-            en.attrs.iter().map(|a| CtVal::Text(a.name.clone())).collect()
-        } else {
-            Vec::new()
-        };
+        let (type_attrs_slice, where_clauses, type_params): (&[Attr], Vec<CtVal>, Vec<CtVal>) =
+            if let Some(rec) = self.records.get(&tname) {
+                (
+                    &rec.attrs,
+                    rec.where_clauses
+                        .iter()
+                        .map(|w| CtVal::Text(format_expr_src(w)))
+                        .collect(),
+                    rec.type_params.iter().map(|t| CtVal::Text(t.clone())).collect(),
+                )
+            } else if let Some(en) = self.enums.get(&tname) {
+                (
+                    &en.attrs,
+                    Vec::new(),
+                    en.type_params.iter().map(|t| CtVal::Text(t.clone())).collect(),
+                )
+            } else {
+                (&[], Vec::new(), Vec::new())
+            };
+        let type_attrs: Vec<CtVal> = type_attrs_slice
+            .iter()
+            .map(|a| CtVal::Text(a.name.clone()))
+            .collect();
         m.insert("attrs".into(), CtVal::List(type_attrs));
-        let variants: Vec<CtVal> = if let Some(en) = self.enums.get(&tname) {
-            en.variants
-                .iter()
-                .map(|v| CtVal::Text(v.name.clone()))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        m.insert("attr_entries".into(), Self::attr_entries_val(type_attrs_slice));
+        m.insert("where_clauses".into(), CtVal::List(where_clauses));
+        m.insert("type_params".into(), CtVal::List(type_params));
+        let (variants, variant_infos): (Vec<CtVal>, Vec<CtVal>) =
+            if let Some(en) = self.enums.get(&tname) {
+                let vs = en
+                    .variants
+                    .iter()
+                    .map(|v| CtVal::Text(v.name.clone()))
+                    .collect();
+                let vis = en
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(vidx, v)| {
+                        let mut vm = BTreeMap::new();
+                        vm.insert("name".into(), CtVal::Text(v.name.clone()));
+                        vm.insert("index".into(), CtVal::Int(vidx as i64));
+                        vm.insert("payload_count".into(), CtVal::Int(v.fields.len() as i64));
+                        vm.insert(
+                            "payload_types".into(),
+                            CtVal::List(
+                                v.fields
+                                    .iter()
+                                    .map(|f| CtVal::Text(f.ty.display_name()))
+                                    .collect(),
+                            ),
+                        );
+                        vm.insert(
+                            "field_names".into(),
+                            CtVal::List(
+                                v.fields
+                                    .iter()
+                                    .map(|f| CtVal::Text(f.name.clone()))
+                                    .collect(),
+                            ),
+                        );
+                        CtVal::Record {
+                            name: "VariantInfo".into(),
+                            fields: vm,
+                        }
+                    })
+                    .collect();
+                (vs, vis)
+            } else {
+                (Vec::new(), Vec::new())
+            };
         m.insert("variants".into(), CtVal::List(variants));
+        m.insert("variant_infos".into(), CtVal::List(variant_infos));
+        let (sz, al) = self.layout.size_and_align(ty);
+        let sl = self.layout.struct_layout(&tname);
+        m.insert("size_bytes".into(), CtVal::Int(sz as i64));
+        m.insert("align_bytes".into(), CtVal::Int(al as i64));
+        m.insert("is_repr_c".into(), CtVal::Bool(sl.as_ref().is_some_and(|s| s.is_c_repr)));
+        m.insert("is_packed".into(), CtVal::Bool(sl.as_ref().is_some_and(|s| s.is_packed)));
         CtVal::Record {
             name: "TypeInfo".into(),
             fields: m,
         }
     }
 
+    fn fn_info_val(&self, f: &FnDecl, matched_attr: Option<&Attr>) -> CtVal {
+        let attr_name = matched_attr.map(|a| a.name.clone()).unwrap_or_default();
+        let arg0 = matched_attr
+            .and_then(|a| a.args.first())
+            .map(|ca| Self::format_attr_arg(&ca.value))
+            .unwrap_or_default();
+        let matched_args: Vec<CtVal> = matched_attr
+            .map(|a| {
+                a.args
+                    .iter()
+                    .map(|ca| CtVal::Text(Self::format_attr_arg(&ca.value)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pnames: Vec<CtVal> = f
+            .params
+            .iter()
+            .map(|p| CtVal::Text(p.name.clone()))
+            .collect();
+        let ptypes: Vec<CtVal> = f
+            .params
+            .iter()
+            .map(|p| CtVal::Text(p.ty.display_name()))
+            .collect();
+        let ret_ty = f
+            .ret_ty
+            .as_ref()
+            .map(|t| t.display_name())
+            .unwrap_or_else(|| "Unit".into());
+        let reqs: Vec<CtVal> = f
+            .requires
+            .iter()
+            .map(|e| CtVal::Text(format_expr_src(e)))
+            .collect();
+        let enss: Vec<CtVal> = f
+            .ensures
+            .iter()
+            .map(|e| CtVal::Text(format_expr_src(e)))
+            .collect();
+        let mut m = BTreeMap::new();
+        m.insert("name".into(), CtVal::Text(f.name.clone()));
+        m.insert("attr".into(), CtVal::Text(attr_name));
+        m.insert("arg".into(), CtVal::Text(arg0));
+        m.insert("args".into(), CtVal::List(matched_args));
+        m.insert(
+            "attrs".into(),
+            CtVal::List(f.attrs.iter().map(|a| CtVal::Text(a.name.clone())).collect()),
+        );
+        m.insert("attr_entries".into(), Self::attr_entries_val(&f.attrs));
+        m.insert("param_count".into(), CtVal::Int(f.params.len() as i64));
+        m.insert("param_names".into(), CtVal::List(pnames));
+        m.insert("param_types".into(), CtVal::List(ptypes));
+        m.insert("ret_ty".into(), CtVal::Text(ret_ty));
+        m.insert("is_pub".into(), CtVal::Bool(f.is_pub));
+        m.insert("is_pure".into(), CtVal::Bool(f.is_pure));
+        m.insert("is_async".into(), CtVal::Bool(f.is_async));
+        m.insert("is_unsafe".into(), CtVal::Bool(f.is_unsafe));
+        m.insert("requires".into(), CtVal::List(reqs));
+        m.insert("ensures".into(), CtVal::List(enss));
+        CtVal::Record {
+            name: "FnInfo".into(),
+            fields: m,
+        }
+    }
+
+    fn all_fns_of_program(&self) -> Vec<CtVal> {
+        self.all_fns_ordered
+            .iter()
+            .map(|f| self.fn_info_val(f, None))
+            .collect()
+    }
+
+    fn records_with_attr_of_program(&self, target_attr: &str) -> Vec<CtVal> {
+        self.all_records_ordered
+            .iter()
+            .filter(|r| r.attrs.iter().any(|a| a.name == target_attr))
+            .map(|r| {
+                self.type_info_val(&TypeExpr::Named {
+                    name: r.name.clone(),
+                    version: None,
+                    args: Vec::new(),
+                    span: r.span,
+                })
+            })
+            .collect()
+    }
+
+    fn all_records_of_program(&self) -> Vec<CtVal> {
+        self.all_records_ordered
+            .iter()
+            .map(|r| {
+                self.type_info_val(&TypeExpr::Named {
+                    name: r.name.clone(),
+                    version: None,
+                    args: Vec::new(),
+                    span: r.span,
+                })
+            })
+            .collect()
+    }
+
+    fn all_enums_of_program(&self) -> Vec<CtVal> {
+        self.all_enums_ordered
+            .iter()
+            .map(|e| {
+                self.type_info_val(&TypeExpr::Named {
+                    name: e.name.clone(),
+                    version: None,
+                    args: Vec::new(),
+                    span: e.span,
+                })
+            })
+            .collect()
+    }
+
+    /// Backwards-compatible adapter over generic `fns_with_attr` scanning HTTP route attributes.
+    /// Domain frameworks (`std/web/app.tn`, `packages/tenon-web`) should call `fns_with_attr(...)` directly.
     fn routes_of_program(&self) -> Vec<CtVal> {
+        let verbs = [
+            ("get", "GET"),
+            ("post", "POST"),
+            ("put", "PUT"),
+            ("delete", "DELETE"),
+            ("patch", "PATCH"),
+            ("head", "HEAD"),
+            ("ws", "GET"),
+            ("sse", "GET"),
+        ];
         let mut out = Vec::new();
         for f in &self.all_fns_ordered {
             for attr in &f.attrs {
-                let method = match attr.name.as_str() {
-                    "get" => "GET",
-                    "post" => "POST",
-                    "put" => "PUT",
-                    "delete" => "DELETE",
-                    "patch" => "PATCH",
-                    "head" => "HEAD",
-                    "ws" => "GET",
-                    "sse" => "GET",
-                    _ => continue,
+                let Some((_, method)) = verbs.iter().find(|(k, _)| *k == attr.name.as_str()) else {
+                    continue;
                 };
-                let path = attr
-                    .args
-                    .first()
-                    .and_then(|a| match &a.value.kind {
-                        ExprKind::Str(s) => Some(s.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| "/".into());
-                let pnames: Vec<CtVal> = f
-                    .params
-                    .iter()
-                    .map(|p| CtVal::Text(p.name.clone()))
-                    .collect();
-                let ptypes: Vec<CtVal> = f
-                    .params
-                    .iter()
-                    .map(|p| CtVal::Text(p.ty.display_name()))
-                    .collect();
-                let ret_ty = f
-                    .ret_ty
-                    .as_ref()
-                    .map(|t| t.display_name())
-                    .unwrap_or_else(|| "Unit".into());
-                let mut m = BTreeMap::new();
-                m.insert("method".into(), CtVal::Text(method.into()));
-                m.insert("path".into(), CtVal::Text(path));
-                m.insert("handler".into(), CtVal::Text(f.name.clone()));
-                m.insert("param_count".into(), CtVal::Int(f.params.len() as i64));
-                m.insert("param_names".into(), CtVal::List(pnames));
-                m.insert("param_types".into(), CtVal::List(ptypes));
-                m.insert("ret_ty".into(), CtVal::Text(ret_ty));
-                out.push(CtVal::Record {
-                    name: "RouteInfo".into(),
-                    fields: m,
-                });
+                let info = self.fn_info_val(f, Some(attr));
+                if let CtVal::Record { mut fields, .. } = info {
+                    let path = match fields.get("arg") {
+                        Some(CtVal::Text(s)) if !s.is_empty() => s.clone(),
+                        _ => "/".into(),
+                    };
+                    let handler = match fields.get("name") {
+                        Some(CtVal::Text(s)) => s.clone(),
+                        _ => f.name.clone(),
+                    };
+                    fields.insert("method".into(), CtVal::Text((*method).into()));
+                    fields.insert("path".into(), CtVal::Text(path));
+                    fields.insert("handler".into(), CtVal::Text(handler));
+                    out.push(CtVal::Record {
+                        name: "RouteInfo".into(),
+                        fields,
+                    });
+                }
             }
         }
         out
@@ -400,29 +666,12 @@ impl ComptimeContext {
         false
     }
 
-    fn annotated_fns_of_program(&self, target_attr: &str) -> Vec<CtVal> {
+    fn fns_with_attr_of_program(&self, target_attr: &str) -> Vec<CtVal> {
         let mut out = Vec::new();
         for f in &self.all_fns_ordered {
             for attr in &f.attrs {
                 if attr.name == target_attr {
-                    let arg0 = attr
-                        .args
-                        .first()
-                        .and_then(|a| match &a.value.kind {
-                            ExprKind::Str(s) => Some(s.clone()),
-                            ExprKind::Ident(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .unwrap_or_default();
-                    let mut m = BTreeMap::new();
-                    m.insert("name".into(), CtVal::Text(f.name.clone()));
-                    m.insert("attr".into(), CtVal::Text(attr.name.clone()));
-                    m.insert("arg".into(), CtVal::Text(arg0));
-                    m.insert("param_count".into(), CtVal::Int(f.params.len() as i64));
-                    out.push(CtVal::Record {
-                        name: "AnnotatedFn".into(),
-                        fields: m,
-                    });
+                    out.push(self.fn_info_val(f, Some(attr)));
                 }
             }
         }
@@ -466,9 +715,19 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
     }
 
     // Pass 1b: expand user-defined `@derive_impl(TraitName)` generators on records and enums (ADR-0005).
+    // Manual `impl Trait for T` always takes precedence; `@derive_impl(Trait)` takes precedence over built-in `derive.rs`.
     {
         let ctx = ComptimeContext::from_program(program);
         if !ctx.derive_impls.is_empty() {
+            let mut existing_explicit_impls: BTreeSet<(String, String)> = BTreeSet::new();
+            for item in &program.items {
+                if let Item::Impl(imp) = item {
+                    if let Some(iface) = &imp.interface {
+                        existing_explicit_impls
+                            .insert((imp.target_ty.display_name(), iface.display_name()));
+                    }
+                }
+            }
             let mut derived_items = Vec::new();
             for item in &program.items {
                 let (tname, attrs, span) = match item {
@@ -484,6 +743,9 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
                         let ExprKind::Ident(dname) = &arg.value.kind else {
                             continue;
                         };
+                        if existing_explicit_impls.contains(&(tname.clone(), dname.clone())) {
+                            continue;
+                        }
                         if let Some(gen_fn) = ctx.derive_impls.get(dname) {
                             let info = ctx.type_info_val(&TypeExpr::Named {
                                 name: tname.clone(),
@@ -499,7 +761,10 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
                                 )
                             })?;
                             let items = splice_items_from_ctval(&val, span.file_id)?;
-                            derived_items.extend(items);
+                            if !items.is_empty() {
+                                existing_explicit_impls.insert((tname.clone(), dname.clone()));
+                                derived_items.extend(items);
+                            }
                         }
                     }
                 }
@@ -826,7 +1091,14 @@ fn expand_expr(
                 ExprKind::Ident(fname)
                     if matches!(
                         fname.as_str(),
-                        "type_name" | "type_kind" | "field_count" | "field_names" | "has_field"
+                        "type_name"
+                            | "type_kind"
+                            | "field_count"
+                            | "field_names"
+                            | "has_field"
+                            | "size_of_c"
+                            | "align_of_c"
+                            | "offset_of_c"
                     )
             ) && !type_args.iter().any(|t| type_mentions_type_params(t, type_params)),
             ExprKind::Ident(fname) => {
@@ -1616,6 +1888,28 @@ impl<'a> Evaluator<'a> {
                             let sub = self.ctx.is_refinement_subtype(ty, &type_args[1]);
                             return Ok(CtVal::Bool(sub));
                         }
+                        "type_info" => {
+                            return Ok(self.ctx.type_info_val(ty));
+                        }
+                        "size_of" | "size_of_c" => {
+                            let (sz, _) = self.ctx.layout.size_and_align(ty);
+                            return Ok(CtVal::Int(sz as i64));
+                        }
+                        "align_of" | "align_of_c" => {
+                            let (_, al) = self.ctx.layout.size_and_align(ty);
+                            return Ok(CtVal::Int(al as i64));
+                        }
+                        "offset_of" | "offset_of_c" if args.len() == 1 => {
+                            let field_name = expect_text(&self.eval_expr_env(&args[0].value, env)?)?;
+                            let tname = ty.display_name();
+                            return match self.ctx.layout.offset_of(&tname, &field_name) {
+                                Some(off) => Ok(CtVal::Int(off as i64)),
+                                None => Err(Flow::Err(format!(
+                                    "unknown field `{}` on type `{}` in comptime offset_of",
+                                    field_name, tname
+                                ))),
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -1647,6 +1941,10 @@ impl<'a> Evaluator<'a> {
             match (&recv, field.as_str()) {
                 (CtVal::Text(s), "len" | "byte_len") => return Ok(CtVal::Int(s.len() as i64)),
                 (CtVal::List(xs), "len") => return Ok(CtVal::Int(xs.len() as i64)),
+                (CtVal::Text(s), "is_empty") => return Ok(CtVal::Bool(s.is_empty())),
+                (CtVal::List(xs), "is_empty") => return Ok(CtVal::Bool(xs.is_empty())),
+                (CtVal::Text(s), "to_lower") => return Ok(CtVal::Text(s.to_ascii_lowercase())),
+                (CtVal::Text(s), "to_upper") => return Ok(CtVal::Text(s.to_ascii_uppercase())),
                 (CtVal::Text(s), "contains") if vals.len() == 1 => {
                     return Ok(CtVal::Bool(s.contains(&expect_text(&vals[0])?)));
                 }
@@ -1660,6 +1958,15 @@ impl<'a> Evaluator<'a> {
                     return Ok(CtVal::Text(
                         s.replace(&expect_text(&vals[0])?, &expect_text(&vals[1])?),
                     ));
+                }
+                (CtVal::Text(s), "split") if vals.len() == 1 => {
+                    let sep = expect_text(&vals[0])?;
+                    let parts = if sep.is_empty() {
+                        s.chars().map(|c| CtVal::Text(c.to_string())).collect()
+                    } else {
+                        s.split(&sep).map(|p| CtVal::Text(p.to_string())).collect()
+                    };
+                    return Ok(CtVal::List(parts));
                 }
                 (CtVal::Text(s), "trim") => return Ok(CtVal::Text(s.trim().to_string())),
                 _ => {}
@@ -1677,9 +1984,51 @@ impl<'a> Evaluator<'a> {
 
         match fname.as_str() {
             "routes_of" => return Ok(CtVal::List(self.ctx.routes_of_program())),
-            "annotated_fns" if vals.len() == 1 => {
+            "fns_with_attr" | "annotated_fns" if vals.len() == 1 => {
                 let aname = expect_text(&vals[0])?;
-                return Ok(CtVal::List(self.ctx.annotated_fns_of_program(&aname)));
+                return Ok(CtVal::List(self.ctx.fns_with_attr_of_program(&aname)));
+            }
+            "all_fns" if vals.is_empty() => {
+                return Ok(CtVal::List(self.ctx.all_fns_of_program()));
+            }
+            "records_with_attr" if vals.len() == 1 => {
+                let aname = expect_text(&vals[0])?;
+                return Ok(CtVal::List(self.ctx.records_with_attr_of_program(&aname)));
+            }
+            "all_records" if vals.is_empty() => {
+                return Ok(CtVal::List(self.ctx.all_records_of_program()));
+            }
+            "all_enums" if vals.is_empty() => {
+                return Ok(CtVal::List(self.ctx.all_enums_of_program()));
+            }
+            "type_info_of" if vals.len() == 1 => {
+                let tname = expect_text(&vals[0])?;
+                return Ok(self.ctx.type_info_val(&TypeExpr::Named {
+                    name: tname,
+                    version: None,
+                    args: Vec::new(),
+                    span: callee.span,
+                }));
+            }
+            "offset_of" | "offset_of_c" if vals.len() == 2 => {
+                let tname = match &vals[0] {
+                    CtVal::Type(t) => t.display_name(),
+                    CtVal::Text(s) => s.clone(),
+                    other => {
+                        return Err(Flow::Err(format!(
+                            "offset_of expects a Type or Text type name as first arg, got {:?}",
+                            other
+                        )));
+                    }
+                };
+                let field_name = expect_text(&vals[1])?;
+                return match self.ctx.layout.offset_of(&tname, &field_name) {
+                    Some(off) => Ok(CtVal::Int(off as i64)),
+                    None => Err(Flow::Err(format!(
+                        "unknown field `{}` on type `{}` in comptime offset_of",
+                        field_name, tname
+                    ))),
+                };
             }
             "has_attr" if vals.len() == 2 => {
                 let target = expect_text(&vals[1])?;
@@ -1693,6 +2042,66 @@ impl<'a> Evaluator<'a> {
                     _ => false,
                 };
                 return Ok(CtVal::Bool(found));
+            }
+            "attr_arg" if vals.len() == 2 => {
+                let target = expect_text(&vals[1])?;
+                let found = extract_attr_entry_field(&vals[0], &target, "arg")
+                    .and_then(|v| match v {
+                        CtVal::Text(s) => Some(s),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                return Ok(CtVal::Text(found));
+            }
+            "attr_args" if vals.len() == 2 => {
+                let target = expect_text(&vals[1])?;
+                let found = extract_attr_entry_field(&vals[0], &target, "args")
+                    .and_then(|v| match v {
+                        CtVal::List(xs) => Some(xs),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                return Ok(CtVal::List(found));
+            }
+            "attr_named_arg" if vals.len() == 3 => {
+                let target = expect_text(&vals[1])?;
+                let key = expect_text(&vals[2])?;
+                let found = extract_attr_named_arg(&vals[0], &target, &key).unwrap_or_default();
+                return Ok(CtVal::Text(found));
+            }
+            "compile_error" if vals.len() == 1 => {
+                let msg = expect_text(&vals[0])?;
+                return Err(Flow::Err(format!("compile_error: {}", msg)));
+            }
+            "comptime_assert" if vals.len() == 2 => {
+                let ok = matches!(vals[0], CtVal::Bool(true));
+                let msg = expect_text(&vals[1])?;
+                if !ok {
+                    return Err(Flow::Err(format!("comptime assertion failed: {}", msg)));
+                }
+                return Ok(CtVal::Unit);
+            }
+            "join" if vals.len() == 2 => {
+                let sep = expect_text(&vals[1])?;
+                let CtVal::List(xs) = &vals[0] else {
+                    return Err(Flow::Err("join() expects List[Text] in comptime".into()));
+                };
+                let mut parts = Vec::with_capacity(xs.len());
+                for x in xs {
+                    parts.push(expect_text(x)?);
+                }
+                return Ok(CtVal::Text(parts.join(&sep)));
+            }
+            "index_of" if vals.len() == 2 => {
+                let hay = expect_text(&vals[0])?;
+                let needle = expect_text(&vals[1])?;
+                let pos = hay.find(&needle).map(|i| i as i64).unwrap_or(-1);
+                return Ok(CtVal::Int(pos));
+            }
+            "str_repeat" if vals.len() == 2 => {
+                let s = expect_text(&vals[0])?;
+                let n = expect_int(&vals[1])?.max(0) as usize;
+                return Ok(CtVal::Text(s.repeat(n.min(4096))));
             }
             "config" if vals.len() == 1 => {
                 let k = expect_text(&vals[0])?;
@@ -1820,6 +2229,50 @@ fn expect_text(v: &CtVal) -> Result<String, Flow> {
         CtVal::Text(s) => Ok(s.clone()),
         other => Err(Flow::Err(format!("expected Text in comptime, got {:?}", other))),
     }
+}
+
+fn extract_attr_entry_field(val: &CtVal, attr_name: &str, field: &str) -> Option<CtVal> {
+    let CtVal::Record { fields, .. } = val else {
+        return None;
+    };
+    let Some(CtVal::List(entries)) = fields.get("attr_entries") else {
+        return None;
+    };
+    for entry in entries {
+        if let CtVal::Record { fields: ef, .. } = entry {
+            if matches!(ef.get("name"), Some(CtVal::Text(n)) if n == attr_name) {
+                return ef.get(field).cloned();
+            }
+        }
+    }
+    None
+}
+
+fn extract_attr_named_arg(val: &CtVal, attr_name: &str, key: &str) -> Option<String> {
+    let CtVal::Record { fields, .. } = val else {
+        return None;
+    };
+    let Some(CtVal::List(entries)) = fields.get("attr_entries") else {
+        return None;
+    };
+    for entry in entries {
+        if let CtVal::Record { fields: ef, .. } = entry {
+            if matches!(ef.get("name"), Some(CtVal::Text(n)) if n == attr_name) {
+                if let (Some(CtVal::List(ks)), Some(CtVal::List(vs))) =
+                    (ef.get("named_keys"), ef.get("named_vals"))
+                {
+                    for (k, v) in ks.iter().zip(vs.iter()) {
+                        if matches!(k, CtVal::Text(kn) if kn == key) {
+                            if let CtVal::Text(vv) = v {
+                                return Some(vv.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn apply_assign_op(cur: CtVal, op: AssignOp, rhs: CtVal) -> Result<CtVal, Flow> {

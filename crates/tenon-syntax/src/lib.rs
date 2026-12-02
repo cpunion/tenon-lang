@@ -511,4 +511,78 @@ pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, disti
             );
         }
     }
+
+    #[test]
+    fn generic_comptime_reflection_layout_and_derive_impl_precedence() {
+        let src = r#"
+pub attr my_tag(label Text)
+pub attr my_cmd(name Text, mode Text)
+
+pub type Port = Int where self >= 1 && self <= 65535
+
+@repr(C)
+@my_tag("gpu_ubo")
+@derive(Eq)
+pub record Vec4Ubo {
+    x Float32
+    y Float32
+    z Float32
+    w Float32
+}
+
+@my_tag("entity")
+pub record ServerCfg {
+    @sql_col("listen_port")
+    port Port
+    max_conns Int where self > 0
+}
+
+@my_cmd("ping", mode = "fast")
+pub fn handle_ping(x Int) Int { x }
+
+@derive_impl(Eq)
+comptime fn custom_eq(info TypeInfo) Text {
+    "impl Eq for " ++ info.name ++ " {\n    pub pure fn eq(self, other " ++ info.name ++ ") Bool { true }\n}\n"
+}
+
+comptime {
+    comptime_assert(size_of[Vec4Ubo]() == 16, "Vec4Ubo must be 16 bytes")
+    comptime_assert(align_of[Vec4Ubo]() == 4, "Vec4Ubo align must be 4")
+    comptime_assert(offset_of(Vec4Ubo, "w") == 12, "w offset must be 12")
+    comptime_assert(offset_of[Vec4Ubo]("z") == 8, "z offset must be 8")
+
+    let cmds = fns_with_attr("my_cmd")
+    comptime_assert(len(cmds) == 1, "expected 1 my_cmd fn")
+    comptime_assert(cmds[0].name == "handle_ping", "cmd fn name")
+    comptime_assert(cmds[0].arg == "ping", "cmd arg0")
+    comptime_assert(attr_named_arg(cmds[0], "my_cmd", "mode") == "fast", "named arg mode")
+
+    let recs = records_with_attr("my_tag")
+    comptime_assert(len(recs) == 2, "expected 2 my_tag records")
+
+    let cfg = type_info[ServerCfg]()
+    comptime_assert(cfg.fields[0].base_ty == "Int", "Port base_ty must be Int")
+    comptime_assert(contains(cfg.fields[0].refinement, "65535"), "Port refinement exposed")
+    comptime_assert(attr_arg(cfg.fields[0], "sql_col") == "listen_port", "field attr_arg")
+    comptime_assert(contains(cfg.fields[1].refinement, "self > 0"), "inline refinement exposed")
+    ""
+}
+"#;
+        let mut prog = parse(src).expect("generic reflection program must parse & expand");
+        expand_derives(&mut prog);
+        // Exactly ONE `impl Eq for Vec4Ubo` (from `@derive_impl(Eq)`), NOT duplicated by `derive.rs`!
+        let eq_impls: Vec<_> = prog
+            .items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    Item::Impl(imp)
+                        if imp.target_ty.display_name() == "Vec4Ubo"
+                            && imp.interface.as_ref().is_some_and(|x| x.display_name() == "Eq")
+                )
+            })
+            .collect();
+        assert_eq!(eq_impls.len(), 1, "user @derive_impl(Eq) must override derive.rs without duplicate impl");
+    }
 }

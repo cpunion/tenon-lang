@@ -66,6 +66,7 @@ pub pure fn verified_matmul(
     n Positive
 ) List[Float]
     requires len(a) == m * k && len(b) == k * n
+    ensures len(result) == m * n
 {
     let total = m * n
     var out = list_filled(total, 0.0)
@@ -99,6 +100,7 @@ pub pure fn verified_matmul(
 @export
 pub pure fn ai_rmsnorm(x List[Float], weight List[Float], eps Float) List[Float]
     requires len(x) > 0 && len(x) == len(weight) && eps > 0.0
+    ensures len(result) == len(x)
 {
     let n = len(x)
     var sq_sum = 0.0
@@ -125,6 +127,7 @@ pub pure fn ai_rmsnorm(x List[Float], weight List[Float], eps Float) List[Float]
 @export
 pub pure fn ai_softmax(logits List[Float]) List[Float]
     requires len(logits) > 0
+    ensures len(result) == len(logits)
 {
     let n = len(logits)
     var max_v = logits[0]
@@ -165,6 +168,7 @@ pub pure fn verified_layernorm(
     eps Float
 ) List[Float]
     requires len(x) > 0 && len(x) == len(gamma) && len(x) == len(beta) && eps > 0.0
+    ensures len(result) == len(x)
 {
     let n = len(x)
     let nf = int_to_float(n)
@@ -196,7 +200,9 @@ pub pure fn verified_layernorm(
 
 /// Fast GELU activation (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`).
 @export
-pub pure fn ai_gelu(x List[Float]) List[Float] {
+pub pure fn ai_gelu(x List[Float]) List[Float]
+    ensures len(result) == len(x)
+{
     let n = len(x)
     var out List[Float] = []
     var i = 0
@@ -232,6 +238,7 @@ pub pure fn verified_adamw_step(
 ) AdamWState
     requires len(st.param) == len(grad) && len(st.m) == len(grad) && len(st.v) == len(grad)
     requires lr >= 0.0 && eps > 0.0 && beta1 > 0.0 && beta1 < 1.0 && beta2 > 0.0 && beta2 < 1.0
+    ensures len(result.param) == len(grad) && len(result.m) == len(grad) && len(result.v) == len(grad)
 {
     let n = len(grad)
     var np = list_filled(n, 0.0)

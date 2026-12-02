@@ -457,13 +457,6 @@ fn cmd_check(args: &[String]) -> ExitCode {
         }
     }
 
-    if !report.sql_checks.is_empty() {
-        println!("Derived SQLite CHECK constraints:");
-        for (rec, sql) in &report.sql_checks {
-            println!("  record {} => {}", rec, sql);
-        }
-    }
-
     if let Some(m) = &report.manifest {
         println!("Derived DistributedAppManifest (Universal SyncKernel):");
         println!("  partitioned entities: {:?}", m.partitioned_entities);

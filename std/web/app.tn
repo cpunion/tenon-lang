@@ -163,23 +163,35 @@ impl WebApp {
 }
 
 /// Compile-time metaprogramming generator macro!
-/// Scans ALL `@get`/`@post`/`@put`/`@delete`/`@patch`/`@ws`/`@sse` annotated handler functions
-/// via `routes_of()` and generates:
+/// Scans ALL `@get`/`@post`/`@put`/`@delete`/`@patch`/`@head`/`@ws`/`@sse` annotated handler
+/// functions via the generic `fns_with_attr(attr)` reflection primitive (zero web-specific
+/// compiler hardcoding!) and generates:
 ///   1. `pub pure fn mount_routes(app WebApp) WebApp` (zero-reflection compiled Radix router wiring)
 ///   2. `pub pure fn generated_openapi_json() Text` (compile-time OpenAPI 3.1 specification!)
 pub comptime fn mount_annotated_routes() Text {
-    let rs = routes_of()
+    let verb_attrs = ["get", "post", "put", "delete", "patch", "head", "ws", "sse"]
+    let verb_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "GET", "GET"]
     var mount_body = "    var out = app\n"
     var spec = "{\\\"openapi\\\":\\\"3.1.0\\\",\\\"info\\\":{\\\"title\\\":\\\"Tenon Web API\\\",\\\"version\\\":\\\"1.0.0\\\"},\\\"paths\\\":{"
-    var i = 0
-    while i < len(rs) {
-        let r = rs[i]
-        mount_body = mount_body ++ "    out = out.route(\"" ++ r.method ++ "\", \"" ++ r.path ++ "\", |ctx| " ++ r.handler ++ "(ctx))\n"
-        if i > 0 {
-            spec = spec ++ ","
+    var emitted = 0
+    var vi = 0
+    while vi < len(verb_attrs) {
+        let attr_name = verb_attrs[vi]
+        let method = verb_methods[vi]
+        let fns = fns_with_attr(attr_name)
+        var i = 0
+        while i < len(fns) {
+            let f = fns[i]
+            let path = if len(f.arg) > 0 { f.arg } else { "/" }
+            mount_body = mount_body ++ "    out = out.route(\"" ++ method ++ "\", \"" ++ path ++ "\", |ctx| " ++ f.name ++ "(ctx))\n"
+            if emitted > 0 {
+                spec = spec ++ ","
+            }
+            spec = spec ++ "\\\"" ++ method ++ " " ++ path ++ "\\\":{\\\"operationId\\\":\\\"" ++ f.name ++ "\\\",\\\"x-return-type\\\":\\\"" ++ f.ret_ty ++ "\\\"}"
+            emitted += 1
+            i += 1
         }
-        spec = spec ++ "\\\"" ++ r.method ++ " " ++ r.path ++ "\\\":{\\\"operationId\\\":\\\"" ++ r.handler ++ "\\\"}"
-        i += 1
+        vi += 1
     }
     spec = spec ++ "}}"
     let fn_openapi = "pub pure fn generated_openapi_json() Text {\n    \"" ++ spec ++ "\"\n}\n\n"

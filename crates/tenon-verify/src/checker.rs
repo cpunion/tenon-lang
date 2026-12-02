@@ -48,7 +48,6 @@ pub struct CheckReport {
     pub ok: bool,
     pub proofs: Vec<ProofRecord>,
     pub diagnostics: Vec<Diagnostic>,
-    pub sql_checks: BTreeMap<String, String>,
     pub manifest: Option<DistributedAppManifest>,
     /// Byte offsets (`span.start`) of `target[index]` expressions statically proved in-bounds (`0 <= i < len(target)`).
     #[serde(default)]
@@ -119,9 +118,6 @@ pub fn check_program(program: &Program) -> CheckReport {
         }
     };
 
-    // Derive SQL CHECK constraints for visible refined records
-    let sql_checks = derive_sqlite_checks(program);
-
     // Polish verification diagnostics: sanitize counterexample models to business-level
     // variables (stripping internal SSA/temp symbols & unrelated global constants, formatting
     // flattened fields as `order.qty`) and explicitly classify concrete refutation vs
@@ -156,7 +152,6 @@ pub fn check_program(program: &Program) -> CheckReport {
         ok: ctx.diagnostics.is_empty(),
         proofs: ctx.proofs,
         diagnostics: ctx.diagnostics,
-        sql_checks,
         manifest,
         proved_safe_indices: ctx.proved_safe_indices,
         infallible_casts: ctx.infallible_casts,
@@ -5672,7 +5667,7 @@ impl CheckerCtx {
                         };
                     let pre_list_filled_n: Option<AbsInt> = match &value.kind {
                         ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
+                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
                                 && args.len() == 2 =>
                         {
                             Some(env.eval_abs_int(&args[0].value, None))
@@ -5889,100 +5884,17 @@ impl CheckerCtx {
                         }
                     }
                     // Track symbolic List / Bytes lengths `__len__<name>` for bounds-check elimination!
-                    match &value.kind {
-                        ExprKind::List(elems) => {
-                            let lk = format!("__len__{}", name);
-                            let n = elems.len() as i64;
-                            env.set_int(lk.clone(), AbsInt::exact(n as i128));
-                            smt_int_vars.insert(lk.clone());
-                            smt_premises.push((
-                                Expr {
-                                    kind: ExprKind::Binary {
-                                        op: BinOp::Eq,
-                                        left: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
-                                        right: Box::new(Expr { kind: ExprKind::Int(n), span: *span }),
-                                    },
-                                    span: *span,
-                                },
-                                BTreeMap::new(),
-                            ));
-                        }
-                        ExprKind::Call { callee, args }
-                            if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
-                                && args.len() == 2 =>
-                        {
-                            let lk = format!("__len__{}", name);
-                            let n_abs = pre_list_filled_n.unwrap_or_else(AbsInt::top);
-                            let non_neg_iv = Interval {
-                                min: n_abs.interval.min.max(0),
-                                max: n_abs.interval.max.max(0),
-                            };
-                            env.set_int(lk.clone(), AbsInt::top().refine_interval(non_neg_iv));
-                            smt_int_vars.insert(lk.clone());
-                            if n_abs.interval.min >= 0 {
-                                if let ExprKind::Ident(nvar) = &args[0].value.kind {
-                                    env.diffs.insert((lk.clone(), nvar.clone()), 0);
-                                    env.diffs.insert((nvar.clone(), lk.clone()), 0);
-                                    if let Some(prods) = env.product_lbs.get(nvar).cloned() {
-                                        for (a, b) in prods {
-                                            env.record_product_lb(lk.clone(), a, b);
-                                        }
-                                    }
-                                } else if let ExprKind::Binary {
-                                    op: BinOp::Mul,
-                                    left: ma,
-                                    right: mb,
-                                } = &args[0].value.kind
-                                {
-                                    if let (Some(a), Some(b)) = (
-                                        expr_simple_path(ma),
-                                        expr_simple_path(mb),
-                                    ) {
-                                        env.record_product_lb(lk.clone(), a, b);
-                                    }
-                                }
-                                if self.expr_smt_encodable(&args[0].value) {
-                                    smt_premises.push((
-                                        Expr {
-                                            kind: ExprKind::Binary {
-                                                op: BinOp::Eq,
-                                                left: Box::new(Expr { kind: ExprKind::Ident(lk), span: *span }),
-                                                right: Box::new(args[0].value.clone()),
-                                            },
-                                            span: *span,
-                                        },
-                                        BTreeMap::new(),
-                                    ));
-                                }
-                                // `__arr__<name>` has SMT sort `(Array Int Int)`, so only emit
-                                // `((as const (Array Int Int)) val)` for integer-typed element lists!
-                                let fill_elem_ty = self.infer_expr_type(&args[1].value, var_types);
-                                if self.is_int_ty(&fill_elem_ty)
-                                    && self.expr_smt_encodable(&args[1].value)
-                                {
-                                    let ak = format!("__arr__{}", name);
-                                    smt_premises.push((
-                                        Expr {
-                                            kind: ExprKind::Binary {
-                                                op: BinOp::Eq,
-                                                left: Box::new(Expr { kind: ExprKind::Ident(ak), span: *span }),
-                                                right: Box::new(Expr {
-                                                    kind: ExprKind::Call {
-                                                        callee: Box::new(Expr { kind: ExprKind::Ident("__smt_const_array".into()), span: *span }),
-                                                        args: vec![CallArg { name: None, value: args[1].value.clone() }],
-                                                    },
-                                                    span: *span,
-                                                }),
-                                            },
-                                            span: *span,
-                                        },
-                                        BTreeMap::new(),
-                                    ));
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.track_let_list_length(
+                        name,
+                        value,
+                        &effective_ty,
+                        pre_list_filled_n,
+                        *span,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                    );
                     // Transfer unified call postcondition return symbol (`__call_ret_*` -> `name`)
                     // instantiated ONCE during `check_expr(value)` -> `apply_call_postconditions`.
                     if let Some(crs) = call_ret_sym {
@@ -12315,6 +12227,59 @@ impl CheckerCtx {
                         }
                     }
                 }
+            } else {
+                // Propagate symbolic length `__len__<ret_sym>` for direct List/Text/Bytes returns!
+                let rlk = format!("__len__{}", ret_sym);
+                match &te.kind {
+                    ExprKind::List(elems) => {
+                        check_env.set_int(rlk, AbsInt::exact(elems.len() as i128));
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
+                            && args.len() == 2 =>
+                    {
+                        let n_abs = env.eval_abs_int(&args[0].value, None);
+                        if n_abs.interval.min >= 0 {
+                            check_env.set_int(rlk.clone(), n_abs);
+                            if let ExprKind::Ident(nvar) = &args[0].value.kind {
+                                check_env.diffs.insert((rlk.clone(), nvar.clone()), 0);
+                                check_env.diffs.insert((nvar.clone(), rlk.clone()), 0);
+                            }
+                        }
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "push")
+                            && args.len() == 2 =>
+                    {
+                        if let Some(fp) = expr_simple_path(&args[0].value) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            let sl_abs = env.get_int(&slk);
+                            check_env.set_int(
+                                rlk,
+                                AbsInt::top().refine_interval(sl_abs.interval.add(Interval::exact(1))),
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(fp) = expr_simple_path(te) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            check_env.set_int(rlk.clone(), env.get_int(&slk));
+                            check_env.diffs.insert((rlk.clone(), slk.clone()), 0);
+                            check_env.diffs.insert((slk.clone(), rlk.clone()), 0);
+                            if let Some(prods) = env.product_lbs.get(&slk).cloned() {
+                                for (a, b) in prods {
+                                    check_env.record_product_lb(rlk.clone(), a, b);
+                                }
+                            }
+                        } else if let Some(crs) = self
+                            .cur_call_ret_syms
+                            .get(&(te.span.start, te.span.end))
+                            .cloned()
+                        {
+                            check_env.rename_symbol(&crs, &ret_sym);
+                        }
+                    }
+                }
             }
         }
 
@@ -12389,12 +12354,68 @@ impl CheckerCtx {
                         q.premises.push(format!("(= {} {})", rlk, slk));
                     }
                 }
-            } else if q.add_binding_eq(&ret_sym, te, &BTreeMap::new()).is_ok() {
-                // bound structurally via `(= <ret_sym> <te>)`
-            } else if q.is_block_declared(&f.body, &BTreeMap::new())
-                && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
-            {
-                q.premises.push(format!("(= {} {})", ret_sym, body_smt));
+            } else {
+                // Propagate symbolic length `__len__<ret_sym>` into SMT premises for direct List/Text/Bytes returns!
+                let rlk = format!("__len__{}", ret_sym);
+                match &te.kind {
+                    ExprKind::List(elems) => {
+                        q.declare_int(rlk.clone());
+                        q.premises.push(format!("(= {} {})", rlk, elems.len()));
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
+                            && args.len() == 2 =>
+                    {
+                        if let Ok(n_smt) = q.encode_expr(&args[0].value, &BTreeMap::new()) {
+                            q.declare_int(rlk.clone());
+                            q.premises.push(format!("(= {} (ite (>= {} 0) {} 0))", rlk, n_smt, n_smt));
+                        }
+                    }
+                    ExprKind::Call { callee, args }
+                        if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "push")
+                            && args.len() == 2 =>
+                    {
+                        if let Some(fp) = expr_simple_path(&args[0].value) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            q.declare_int(rlk.clone());
+                            q.declare_int(slk.clone());
+                            q.premises.push(format!("(= {} (+ {} 1))", rlk, slk));
+                        }
+                    }
+                    _ => {
+                        if let Some(fp) = expr_simple_path(te) {
+                            let slk = format!("__len__{}", fp.replace('.', "__"));
+                            q.declare_int(rlk.clone());
+                            q.declare_int(slk.clone());
+                            q.premises.push(format!("(= {} {})", rlk, slk));
+                        } else if let Some(crs) = self
+                            .cur_call_ret_syms
+                            .get(&(te.span.start, te.span.end))
+                            .cloned()
+                        {
+                            let slk = format!("__len__{}", crs);
+                            q.declare_int(rlk.clone());
+                            q.declare_int(slk.clone());
+                            q.premises.push(format!("(= {} {})", rlk, slk));
+                            if q.is_expr_declared(
+                                &Expr {
+                                    kind: ExprKind::Ident(crs.clone()),
+                                    span: te.span,
+                                },
+                                &BTreeMap::new(),
+                            ) {
+                                q.premises.push(format!("(= {} {})", ret_sym, crs));
+                            }
+                        }
+                    }
+                }
+                if q.add_binding_eq(&ret_sym, te, &BTreeMap::new()).is_ok() {
+                    // bound structurally via `(= <ret_sym> <te>)`
+                } else if q.is_block_declared(&f.body, &BTreeMap::new())
+                    && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
+                {
+                    q.premises.push(format!("(= {} {})", ret_sym, body_smt));
+                }
             }
         } else if q.is_block_declared(&f.body, &BTreeMap::new())
             && let Ok(body_smt) = q.encode_block_with_default_fp(&f.body, &BTreeMap::new(), ret_fp_sort)
@@ -12889,6 +12910,204 @@ impl CheckerCtx {
             ));
         }
         CastVerdict::Fallible
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn track_let_list_length(
+        &self,
+        name: &str,
+        value: &Expr,
+        effective_ty: &TypeExpr,
+        pre_list_filled_n: Option<AbsInt>,
+        span: Span,
+        env: &mut L0Env,
+        smt_int_vars: &mut BTreeSet<String>,
+        smt_premises: &mut Vec<(Expr, BTreeMap<String, String>)>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) {
+        match &value.kind {
+            ExprKind::List(elems) => {
+                let lk = format!("__len__{}", name);
+                let n = elems.len() as i64;
+                env.set_int(lk.clone(), AbsInt::exact(n as i128));
+                smt_int_vars.insert(lk.clone());
+                smt_premises.push((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                            right: Box::new(Expr { kind: ExprKind::Int(n), span }),
+                        },
+                        span,
+                    },
+                    BTreeMap::new(),
+                ));
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "bytes_new")
+                    && args.is_empty() =>
+            {
+                let lk = format!("__len__{}", name);
+                env.set_int(lk.clone(), AbsInt::exact(0));
+                smt_int_vars.insert(lk.clone());
+                smt_premises.push((
+                    Expr {
+                        kind: ExprKind::Binary {
+                            op: BinOp::Eq,
+                            left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                            right: Box::new(Expr { kind: ExprKind::Int(0), span }),
+                        },
+                        span,
+                    },
+                    BTreeMap::new(),
+                ));
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled" || fnm == "bytes_filled")
+                    && args.len() == 2 =>
+            {
+                let lk = format!("__len__{}", name);
+                let n_abs = pre_list_filled_n.unwrap_or_else(AbsInt::top);
+                let non_neg_iv = Interval {
+                    min: n_abs.interval.min.max(0),
+                    max: n_abs.interval.max.max(0),
+                };
+                env.set_int(lk.clone(), AbsInt::top().refine_interval(non_neg_iv));
+                smt_int_vars.insert(lk.clone());
+                if n_abs.interval.min >= 0 {
+                    if let ExprKind::Ident(nvar) = &args[0].value.kind {
+                        env.diffs.insert((lk.clone(), nvar.clone()), 0);
+                        env.diffs.insert((nvar.clone(), lk.clone()), 0);
+                        if let Some(prods) = env.product_lbs.get(nvar).cloned() {
+                            for (a, b) in prods {
+                                env.record_product_lb(lk.clone(), a, b);
+                            }
+                        }
+                    } else if let ExprKind::Binary {
+                        op: BinOp::Mul,
+                        left: ma,
+                        right: mb,
+                    } = &args[0].value.kind
+                    {
+                        if let (Some(a), Some(b)) = (expr_simple_path(ma), expr_simple_path(mb)) {
+                            env.record_product_lb(lk.clone(), a, b);
+                        }
+                    }
+                    if self.expr_smt_encodable(&args[0].value) {
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                    right: Box::new(args[0].value.clone()),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                    let fill_elem_ty = self.infer_expr_type(&args[1].value, var_types);
+                    if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "list_filled")
+                        && self.is_int_ty(&fill_elem_ty)
+                        && self.expr_smt_encodable(&args[1].value)
+                    {
+                        let ak = format!("__arr__{}", name);
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(ak), span }),
+                                    right: Box::new(Expr {
+                                        kind: ExprKind::Call {
+                                            callee: Box::new(Expr {
+                                                kind: ExprKind::Ident("__smt_const_array".into()),
+                                                span,
+                                            }),
+                                            args: vec![CallArg {
+                                                name: None,
+                                                value: args[1].value.clone(),
+                                            }],
+                                        },
+                                        span,
+                                    }),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fnm) if fnm == "push")
+                    && args.len() == 2 =>
+            {
+                if let Some(sp_src) = expr_simple_path(&args[0].value) {
+                    if sp_src != name {
+                        let lk = format!("__len__{}", name);
+                        let slk = format!("__len__{}", sp_src.replace('.', "__"));
+                        let sl_abs = env.get_int(&slk);
+                        env.set_int(
+                            lk.clone(),
+                            AbsInt::top().refine_interval(sl_abs.interval.add(Interval::exact(1))),
+                        );
+                        smt_int_vars.insert(lk.clone());
+                        smt_int_vars.insert(slk.clone());
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                    right: Box::new(Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Add,
+                                            left: Box::new(Expr { kind: ExprKind::Ident(slk), span }),
+                                            right: Box::new(Expr { kind: ExprKind::Int(1), span }),
+                                        },
+                                        span,
+                                    }),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                if let Some(sp_src) = expr_simple_path(value) {
+                    let eff_name = effective_ty.display_name();
+                    if sp_src != name
+                        && (eff_name.starts_with("List[") || eff_name == "Text" || eff_name == "Bytes")
+                    {
+                        let lk = format!("__len__{}", name);
+                        let slk = format!("__len__{}", sp_src.replace('.', "__"));
+                        env.set_int(lk.clone(), env.get_int(&slk));
+                        env.diffs.insert((lk.clone(), slk.clone()), 0);
+                        env.diffs.insert((slk.clone(), lk.clone()), 0);
+                        if let Some(prods) = env.product_lbs.get(&slk).cloned() {
+                            for (a, b) in prods {
+                                env.record_product_lb(lk.clone(), a, b);
+                            }
+                        }
+                        smt_int_vars.insert(lk.clone());
+                        smt_int_vars.insert(slk.clone());
+                        smt_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(Expr { kind: ExprKind::Ident(lk), span }),
+                                    right: Box::new(Expr { kind: ExprKind::Ident(slk), span }),
+                                },
+                                span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn transfer_call_ret_sym(
@@ -14461,89 +14680,6 @@ fn substitute_self_fields(expr: &Expr) -> Expr {
     Expr {
         kind,
         span: expr.span,
-    }
-}
-
-/// Automatically derive SQLite CHECK clauses from direct scalar predicates on records.
-pub fn derive_sqlite_checks(program: &Program) -> BTreeMap<String, String> {
-    let mut aliases: BTreeMap<String, Expr> = BTreeMap::new();
-    for item in &program.items {
-        if let Item::TypeAlias(ta) = item {
-            if let Some(p) = &ta.predicate {
-                aliases.insert(ta.name.clone(), p.clone());
-            }
-        }
-    }
-    let mut checks = BTreeMap::new();
-    for item in &program.items {
-        if let Item::Record(r) = item {
-            let mut clauses = Vec::new();
-            for f in &r.fields {
-                if let Some(ap) = aliases.get(&f.ty.display_name()) {
-                    if let Some(sql) = expr_to_sql(ap, Some(&f.name)) {
-                        clauses.push(format!("({})", sql));
-                    }
-                }
-                if let Some(pred) = &f.predicate {
-                    if let Some(sql) = expr_to_sql(pred, Some(&f.name)) {
-                        clauses.push(format!("({})", sql));
-                    }
-                }
-            }
-            for wc in &r.where_clauses {
-                if let Some(sql) = expr_to_sql(&substitute_self_fields(wc), None) {
-                    clauses.push(format!("({})", sql));
-                }
-            }
-            if !clauses.is_empty() {
-                checks.insert(r.name.clone(), format!("CHECK (({}) IS 1)", clauses.join(" AND ")));
-            }
-        }
-    }
-    checks
-}
-
-fn expr_to_sql(expr: &Expr, self_col: Option<&str>) -> Option<String> {
-    match &expr.kind {
-        ExprKind::Int(n) => Some(n.to_string()),
-        ExprKind::Bool(b) => Some(if *b { "1".into() } else { "0".into() }),
-        ExprKind::Ident(s) => {
-            let col = if s == "self" {
-                self_col?
-            } else {
-                s.as_str()
-            };
-            Some(format!("\"{}\"", col))
-        }
-        ExprKind::Unary { op, expr } => {
-            let inner = expr_to_sql(expr, self_col)?;
-            match op {
-                UnOp::Neg => Some(format!("(-{})", inner)),
-                UnOp::Not => Some(format!("(NOT {})", inner)),
-                UnOp::BitNot => None,
-            }
-        }
-        ExprKind::Binary { op, left, right } => {
-            let l = expr_to_sql(left, self_col)?;
-            let r = expr_to_sql(right, self_col)?;
-            let sym = match op {
-                BinOp::And => "AND",
-                BinOp::Or => "OR",
-                BinOp::Eq => "=",
-                BinOp::Ne => "!=",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Mod => "%",
-                _ => return None,
-            };
-            Some(format!("({} {} {})", l, sym, r))
-        }
-        _ => None,
     }
 }
 
