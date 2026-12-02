@@ -77,4 +77,62 @@ test fn test_game_math_no_heap_alloc_ecs_and_collisions() {
     // 5. Compile-time registered `@ecs_system` schedule (zero runtime reflection!)
     let syss = registered_ecs_systems()
     assert len(syss) == 2 && syss[0] == "fixed_update:sys_integrate_physics" && syss[1] == "collision:sys_broadphase_aabb"
+
+    // 6. Contiguous SoA Archetype ECS batch physics integration
+    let tbl0 = ArchetypePhysicsTable.new()
+        .spawn(0.0, 10.0, 0.0, 2.0, 0.0, 0.0, 1.0, 0.5)
+        .spawn(5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert tbl0.count() == 2
+    if len(tbl0.px) == 2 && len(tbl0.py) == 2 && len(tbl0.pz) == 2 &&
+        len(tbl0.vx) == 2 && len(tbl0.vy) == 2 && len(tbl0.vz) == 2 &&
+        len(tbl0.inv_mass) == 2 && len(tbl0.radius) == 2 {
+        let tbl1 = tbl0.integrate_all(0.5, -10.0)
+        // Dynamic entity 0: vy = -5.0, py = 10.0 + (-5.0)*0.5 = 7.5, px = 1.0; static entity 1 unchanged
+        assert abs_float(tbl1.px[0] - 1.0) < 0.001 && abs_float(tbl1.py[0] - 7.5) < 0.001
+        assert abs_float(tbl1.py[1] - 0.0) < 0.001
+    } else {
+        assert false
+    }
+
+    // 7. `@no_heap_alloc` 3D narrowphase collisions (Sphere, AABB3, Capsule) & Newtonian impulse solver
+    assert sphere_sphere_overlaps(0.0, 0.0, 0.0, 1.0, 1.5, 0.0, 0.0, 1.0)
+    assert !sphere_sphere_overlaps(0.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 1.0)
+    assert abs_float(sphere_sphere_penetration(0.0, 0.0, 0.0, 1.0, 1.5, 0.0, 0.0, 1.0) - 0.5) < 0.001
+    assert sphere_aabb3_overlaps(1.5, 0.0, 0.0, 0.6, 0.0, -1.0, -1.0, 1.0, 1.0, 1.0)
+    assert capsule_sphere_overlaps(0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.5, 0.8, 2.0, 0.0, 0.5)
+    assert !capsule_sphere_overlaps(0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.5, 2.0, 2.0, 0.0, 0.5)
+    let imp = compute_contact_impulse(-4.0, 0.5, 1.0, 1.0)
+    assert abs_float(imp - 3.0) < 0.0001
+
+    // 8. Render Graph dependency validation, glTF 2.0 JSON loader & `@no_heap_alloc` audio/input
+    let valid_rg = [
+        RenderGraphNode { name = "shadow_map", reads = [], writes = ["shadow_depth"] },
+        RenderGraphNode { name = "pbr_forward", reads = ["shadow_depth"], writes = ["hdr_color"] },
+        RenderGraphNode { name = "tonemap", reads = ["hdr_color"], writes = ["swapchain"] },
+    ]
+    match validate_render_graph(valid_rg) {
+        Ok(cnt) => { assert cnt == 3 }
+        Err(_) => { assert false }
+    }
+    let bad_rg = [
+        RenderGraphNode { name = "tonemap", reads = ["missing_hdr"], writes = ["swapchain"] },
+    ]
+    match validate_render_graph(bad_rg) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+
+    let gltf_src = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{},{}],\"nodes\":[{}],\"accessors\":[{},{},{}]}"
+    match parse_gltf_summary(gltf_src) {
+        Ok(gs) => { assert gs.version == "2.0" && gs.mesh_count == 2 && gs.node_count == 1 && gs.accessor_count == 3 }
+        Err(_) => { assert false }
+    }
+
+    assert abs_float(mix_audio_sample(0.6, 1.0, 0.7, 1.0) - 1.0) < 0.0001
+    let inp = InputFrame {
+        move_x = 1.0 as Float32, move_y = 0.0 as Float32,
+        look_x = 0.0 as Float32, look_y = 0.0 as Float32,
+        buttons = 5 as UInt32, frame_seq = 12 as UInt32,
+    }
+    assert input_button_down(inp, 0) && !input_button_down(inp, 1) && input_button_down(inp, 2)
 }

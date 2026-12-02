@@ -2,6 +2,7 @@
 
 import "std/core/ops.tn"
 import "std/encoding/json.tn"
+import "std/ui/scene.tn"
 
 test fn test_webview_ipc_and_state_machine_zero_leaks() {
     let rect = NativeWindowRect { x = 0 as Int32, y = 0 as Int32, width = 1280 as Int32, height = 720 as Int32 }
@@ -66,4 +67,38 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
         Ok(r4) => { assert r4.ok && r4.result == "reset" }
         Err(_) => { assert false }
     }
+
+    // 4. In-app `tenon://` custom-scheme asset resolution with path-traversal rejection
+    let assets = [
+        VirtualAsset { path = "/index.html", mime = "text/html", body = "<h1>Tenon</h1>" },
+        VirtualAsset { path = "/app.js", mime = "application/javascript", body = "console.log(1)" },
+    ]
+    match resolve_virtual_asset(assets, "tenon://app/index.html") {
+        Ok(a) => { assert a.mime == "text/html" && a.body.contains("Tenon") }
+        Err(_) => { assert false }
+    }
+    match resolve_virtual_asset(assets, "tenon://app/../etc/passwd") {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+
+    // 5. Native GPU UI 2D scissor clipping, verified shelf GlyphAtlasPacker & A11y tree
+    let packer0 = GlyphAtlasPacker.new(64, 64)
+    match packer0.alloc_glyph(65, 32, 16) {
+        Ok((p1, g1)) => {
+            assert g1.x == 0 && g1.y == 0
+            match p1.alloc_glyph(66, 40, 16) {
+                Ok((_, g2)) => { assert g2.x == 0 && g2.y == 16 }
+                Err(_) => { assert false }
+            }
+        }
+        Err(_) => { assert false }
+    }
+    let q0 = SceneQuad {
+        x = 0.0 as Float32, y = 0.0 as Float32, w = 100.0 as Float32, h = 100.0 as Float32,
+        r = 1.0 as Float32, g = 1.0 as Float32, b = 1.0 as Float32, a = 1.0 as Float32,
+        radius = 0.0 as Float32, border_w = 0.0 as Float32, br = 0.0 as Float32, bg = 0.0 as Float32,
+    }
+    let clipped = scene_clip_quads(SceneGraph { width = 200, height = 200, quads = [q0] }, ClipRect { x = 50.0, y = 50.0, w = 100.0, h = 100.0 })
+    assert len(clipped.quads) == 1 && (clipped.quads[0].w as Float) == 50.0
 }

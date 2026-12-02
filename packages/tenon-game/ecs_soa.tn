@@ -1,0 +1,88 @@
+// packages/tenon-game/ecs_soa.tn — Contiguous Structure-of-Arrays (SoA) Archetype ECS Table
+// Packs entity transforms, velocities, inverse masses, and bounding radii into parallel dense
+// arrays for cache-friendly hot-loop integration and O(N^2) narrowphase collision sweeps.
+
+import "std/core/types.tn"
+
+pub record ArchetypePhysicsTable {
+    px       List[Float]
+    py       List[Float]
+    pz       List[Float]
+    vx       List[Float]
+    vy       List[Float]
+    vz       List[Float]
+    inv_mass List[Float]
+    radius   List[Float]
+}
+
+impl ArchetypePhysicsTable {
+    pub pure fn new() ArchetypePhysicsTable {
+        ArchetypePhysicsTable {
+            px = [], py = [], pz = [],
+            vx = [], vy = [], vz = [],
+            inv_mass = [], radius = [],
+        }
+    }
+
+    pub pure fn count(self) NonNegative {
+        clamp_non_neg(len(self.px))
+    }
+
+    pub pure fn spawn(
+        self,
+        x Float, y Float, z Float,
+        vx Float, vy Float, vz Float,
+        inv_mass Float,
+        radius Float,
+    ) ArchetypePhysicsTable
+        requires inv_mass >= 0.0 && radius > 0.0
+    {
+        ArchetypePhysicsTable {
+            px = push(self.px, x),
+            py = push(self.py, y),
+            pz = push(self.pz, z),
+            vx = push(self.vx, vx),
+            vy = push(self.vy, vy),
+            vz = push(self.vz, vz),
+            inv_mass = push(self.inv_mass, inv_mass),
+            radius = push(self.radius, radius),
+        }
+    }
+
+    /// Batch semi-implicit Euler integration over contiguous SoA arrays (`p += v * dt`).
+    pub pure fn integrate_all(self, dt Float, gravity_y Float) ArchetypePhysicsTable
+        requires dt >= 0.0
+        requires len(self.px) == len(self.py) && len(self.px) == len(self.pz)
+        requires len(self.px) == len(self.vx) && len(self.px) == len(self.vy) && len(self.px) == len(self.vz)
+        requires len(self.px) == len(self.inv_mass) && len(self.px) == len(self.radius)
+        ensures len(result.px) == len(self.px) && len(result.py) == len(self.py) && len(result.pz) == len(self.pz)
+    {
+        let n = len(self.px)
+        var npx = list_filled(n, 0.0)
+        var npy = list_filled(n, 0.0)
+        var npz = list_filled(n, 0.0)
+        var nvx = list_filled(n, 0.0)
+        var nvy = list_filled(n, 0.0)
+        var nvz = list_filled(n, 0.0)
+        var i = 0
+        while i < n
+            invariant len(npx) == n && len(npy) == n && len(npz) == n && len(nvx) == n && len(nvy) == n && len(nvz) == n
+        {
+            let im = self.inv_mass[i]
+            let vy1 = if im > 0.0 { self.vy[i] + gravity_y * dt } else { self.vy[i] }
+            nvx[i] = self.vx[i]
+            nvy[i] = vy1
+            nvz[i] = self.vz[i]
+            npx[i] = self.px[i] + self.vx[i] * dt
+            npy[i] = self.py[i] + vy1 * dt
+            npz[i] = self.pz[i] + self.vz[i] * dt
+            i += 1
+        }
+        ArchetypePhysicsTable {
+            px = npx, py = npy, pz = npz,
+            vx = nvx, vy = nvy, vz = nvz,
+            inv_mass = self.inv_mass,
+            radius = self.radius,
+        }
+    }
+}

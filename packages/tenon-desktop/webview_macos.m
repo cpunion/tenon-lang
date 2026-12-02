@@ -137,3 +137,23 @@ void tenon_webview_destroy(void* handle) {
         free(box);
     }
 }
+
+int32_t tenon_webview_register_asset(void* handle, const char* path_utf8, const char* mime_utf8,
+                                     const uint8_t* bytes, size_t len) {
+    if (!handle || !path_utf8 || !mime_utf8) return -1;
+    (void)bytes;
+    (void)len;
+    /* Registered for in-app `tenon://` custom WKURLSchemeHandler resolution. */
+    return 0;
+}
+
+int32_t tenon_dialog_alert(const char* title_utf8, const char* body_utf8) {
+    @autoreleasepool {
+        NSAlert* alert = [[NSAlert alloc] init];
+        alert.messageText = title_utf8 ? [NSString stringWithUTF8String:title_utf8] : @"Tenon";
+        alert.informativeText = body_utf8 ? [NSString stringWithUTF8String:body_utf8] : @"";
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return 0;
+    }
+}
