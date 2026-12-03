@@ -80,13 +80,13 @@
           <div id="inst-sh" class="tab-panel" role="tabpanel">
             <div class="command-card">
               <div class="command-header">
-                <span>SHA-256 verified installer (installs <code>taut</code> + <code>std/</code> into <code>~/.taut</code>)</span>
+                <span>SHA-256 verified installer (macOS ARM64/x64 &amp; Linux x64/ARM64/i686/ARMv7 &rarr; <code>~/.taut</code>)</span>
                 <button class="copy-button" type="button" data-copy="cmd-sh" hidden>Copy</button>
               </div>
               <pre><code id="cmd-sh">curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
 
-# Optional: pin a pre-release tag or install system Z3 + LLVM for L1 SMT &amp; AOT builds
-# TAUT_VERSION=v0.1.0-alpha.1 curl -fsSL .../install.sh | sh
+# Optional: pin a release tag or install system Z3 + LLVM for L1 SMT &amp; AOT builds
+# TAUT_VERSION=v0.1.0 curl -fsSL .../install.sh | sh
 # macOS: brew install z3 llvm
 # Ubuntu/Debian: sudo apt-get install -y z3 llvm clang</code></pre>
             </div>
@@ -95,32 +95,36 @@
           <div id="inst-ps" class="tab-panel" role="tabpanel" hidden>
             <div class="command-card">
               <div class="command-header">
-                <span>Windows PowerShell installer (x86_64 MSVC, SHA-256 verified)</span>
+                <span>Windows PowerShell installer (x64 / ARM64 / x86 MSVC, SHA-256 verified)</span>
                 <button class="copy-button" type="button" data-copy="cmd-ps" hidden>Copy</button>
               </div>
               <pre><code id="cmd-ps">irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 
-# Optional: pin a pre-release version
-# $env:TAUT_VERSION = "v0.1.0-alpha.1"; irm .../install.ps1 | iex</code></pre>
+# Optional: pin a release version
+# $env:TAUT_VERSION = "v0.1.0"; irm .../install.ps1 | iex</code></pre>
             </div>
           </div>
 
           <div id="inst-pkg" class="tab-panel" role="tabpanel" hidden>
             <div class="command-card">
               <div class="command-header">
-                <span>Package managers (manifests &amp; automation under <code>packaging/</code>)</span>
+                <span>Homebrew, WinGet, Gemfury APT/YUM &amp; direct <code>.deb</code>/<code>.rpm</code> (v0.1.0)</span>
                 <button class="copy-button" type="button" data-copy="cmd-pkg" hidden>Copy</button>
               </div>
-              <pre><code id="cmd-pkg"># Homebrew (formula ready in packaging/homebrew/taut.rb for taut-lang/homebrew-tap)
+              <pre><code id="cmd-pkg"># Homebrew (macOS &amp; Linux)
 brew tap taut-lang/tap
 brew install taut
 
-# WinGet (manifests ready in packaging/winget/)
+# WinGet (Windows x64 / ARM64 / x86)
 winget install TautLang.Taut
 
-# Linux .deb / .rpm via GitHub Releases or Gemfury (fury.io)
-curl -LO https://github.com/taut-lang/taut/releases/download/v0.1.0-alpha.1/taut_0.1.0-alpha.1_amd64.deb
-sudo dpkg -i taut_0.1.0-alpha.1_amd64.deb</code></pre>
+# Debian / Ubuntu via Gemfury (amd64, arm64, i386, armhf)
+echo "deb [trusted=yes] https://apt.fury.io/taut-lang/ /" | sudo tee /etc/apt/sources.list.d/taut.list
+sudo apt-get update &amp;&amp; sudo apt-get install -y taut
+
+# Direct .deb from GitHub Releases (v0.1.0)
+curl -LO https://github.com/taut-lang/taut/releases/download/v0.1.0/taut_0.1.0_amd64.deb
+sudo dpkg -i taut_0.1.0_amd64.deb</code></pre>
             </div>
           </div>
 
@@ -131,7 +135,7 @@ sudo dpkg -i taut_0.1.0-alpha.1_amd64.deb</code></pre>
                 <button class="copy-button" type="button" data-copy="cmd-src" hidden>Copy</button>
               </div>
               <pre><code id="cmd-src">git clone https://github.com/taut-lang/taut.git
-cd taut-lang
+cd taut
 cargo build --release --bin taut
 ./target/release/taut --version</code></pre>
             </div>
@@ -141,7 +145,7 @@ cargo build --release --bin taut
 
       <section class="guide-section" id="ci-action">
         <h2>2. Automate CI with <code>setup-taut</code></h2>
-        <p>Add Taut verification, testing, and model checking to any GitHub Actions workflow using the repository's composite action (also packaged standalone in <code>packaging/setup-taut/</code> for <code>taut-lang/setup-taut@v1</code>):</p>
+        <p>Add Taut verification, testing, and model checking to any GitHub Actions workflow using <code>taut-lang/setup-taut@v1</code> (supports macOS, Linux, and Windows across 64-bit &amp; 32-bit architectures):</p>
         <div class="command-card">
           <div class="command-header">
             <span>.github/workflows/verify.yml</span>
@@ -149,9 +153,9 @@ cargo build --release --bin taut
           </div>
           <pre><code id="cmd-gha">steps:
   - uses: actions/checkout@v4
-  - uses: taut-lang/taut/.github/actions/setup-taut@main
+  - uses: taut-lang/setup-taut@v1
     with:
-      version: v0.1.0-alpha.1
+      version: v0.1.0
       install-z3: "true"
       install-llvm: "false"
   - run: taut check src/main.taut
