@@ -336,6 +336,8 @@ pub struct ParamDecl {
     pub name: String,
     pub ty: TypeExpr,
     pub predicate: Option<Expr>,
+    #[serde(default)]
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -841,6 +843,7 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    MatMul,
     Concat,
     BitOr,
     BitXor,
@@ -866,6 +869,7 @@ impl BinOp {
             BinOp::Mul => "*",
             BinOp::Div => "/",
             BinOp::Mod => "%",
+            BinOp::MatMul => "@",
             BinOp::Concat => "++",
             BinOp::BitOr => "|",
             BinOp::BitXor => "^",
@@ -881,6 +885,186 @@ pub enum UnOp {
     Neg,
     Not,
     BitNot,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedCallArg {
+    pub arg: CallArg,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallArgError {
+    PositionalAfterNamed {
+        span: Span,
+    },
+    UnknownNamed {
+        name: String,
+        span: Span,
+    },
+    DuplicateArg {
+        name: String,
+        span: Span,
+    },
+    TooManyPositional {
+        expected_min: usize,
+        expected_max: usize,
+        found: usize,
+        span: Span,
+    },
+    MissingRequired {
+        missing: Vec<String>,
+        expected_min: usize,
+        expected_max: usize,
+        found: usize,
+        span: Span,
+    },
+}
+
+/// Canonicalizes positional, keyword-named (`seed = 71`), and default (`seed Int = 42`)
+/// call arguments into parameter declaration order.
+pub fn resolve_call_args(
+    params: &[ParamDecl],
+    args: &[CallArg],
+    call_span: Span,
+) -> Result<Vec<ResolvedCallArg>, Vec<CallArgError>> {
+    let mut slots: Vec<Option<ResolvedCallArg>> = vec![None; params.len()];
+    let mut errors: Vec<CallArgError> = Vec::new();
+    let mut seen_named = false;
+    let mut next_pos = 0usize;
+
+    for a in args {
+        if let Some(ref k) = a.name {
+            seen_named = true;
+            if let Some(idx) = params.iter().position(|p| p.name == *k) {
+                if slots[idx].is_some() {
+                    errors.push(CallArgError::DuplicateArg {
+                        name: k.clone(),
+                        span: a.value.span,
+                    });
+                } else {
+                    slots[idx] = Some(ResolvedCallArg {
+                        arg: CallArg {
+                            name: None,
+                            value: a.value.clone(),
+                        },
+                        is_default: false,
+                    });
+                }
+            } else {
+                errors.push(CallArgError::UnknownNamed {
+                    name: k.clone(),
+                    span: a.value.span,
+                });
+            }
+        } else if seen_named {
+            errors.push(CallArgError::PositionalAfterNamed { span: a.value.span });
+        } else {
+            if next_pos < params.len() {
+                slots[next_pos] = Some(ResolvedCallArg {
+                    arg: CallArg {
+                        name: None,
+                        value: a.value.clone(),
+                    },
+                    is_default: false,
+                });
+            }
+            next_pos += 1;
+        }
+    }
+
+    let expected_min = params.iter().filter(|p| p.default.is_none()).count();
+    if next_pos > params.len() {
+        errors.push(CallArgError::TooManyPositional {
+            expected_min,
+            expected_max: params.len(),
+            found: args.len(),
+            span: call_span,
+        });
+    }
+
+    let mut missing = Vec::new();
+    for (idx, p) in params.iter().enumerate() {
+        if slots[idx].is_none() {
+            if let Some(ref def) = p.default {
+                slots[idx] = Some(ResolvedCallArg {
+                    arg: CallArg {
+                        name: None,
+                        value: def.clone(),
+                    },
+                    is_default: true,
+                });
+            } else {
+                missing.push(p.name.clone());
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        errors.push(CallArgError::MissingRequired {
+            missing,
+            expected_min,
+            expected_max: params.len(),
+            found: args.len(),
+            span: call_span,
+        });
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok(slots.into_iter().map(|s| s.unwrap()).collect())
+}
+
+/// Best-effort canonicalization for type inference / error recovery: places positional and
+/// matching named arguments into parameter order and fills available defaults without failing.
+pub fn resolve_call_args_best_effort(
+    params: &[ParamDecl],
+    args: &[CallArg],
+) -> Vec<Option<ResolvedCallArg>> {
+    let mut slots: Vec<Option<ResolvedCallArg>> = vec![None; params.len()];
+    let mut next_pos = 0usize;
+    let mut seen_named = false;
+    for a in args {
+        if let Some(ref k) = a.name {
+            seen_named = true;
+            if let Some(idx) = params.iter().position(|p| p.name == *k) {
+                if slots[idx].is_none() {
+                    slots[idx] = Some(ResolvedCallArg {
+                        arg: CallArg {
+                            name: None,
+                            value: a.value.clone(),
+                        },
+                        is_default: false,
+                    });
+                }
+            }
+        } else if !seen_named && next_pos < params.len() {
+            slots[next_pos] = Some(ResolvedCallArg {
+                arg: CallArg {
+                    name: None,
+                    value: a.value.clone(),
+                },
+                is_default: false,
+            });
+            next_pos += 1;
+        }
+    }
+    for (idx, p) in params.iter().enumerate() {
+        if slots[idx].is_none() {
+            if let Some(ref def) = p.default {
+                slots[idx] = Some(ResolvedCallArg {
+                    arg: CallArg {
+                        name: None,
+                        value: def.clone(),
+                    },
+                    is_default: true,
+                });
+            }
+        }
+    }
+    slots
 }
 
 /// Resolves positional, keyword-named (`DType = Float16`), default (`DType = Float32`),

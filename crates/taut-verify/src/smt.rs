@@ -782,6 +782,132 @@ impl SmtQuery {
             .and_then(|e| self.find_undefined_callee(e))
     }
 
+    fn canonicalize_expr_calls(&self, expr: &Expr) -> Expr {
+        let sp = expr.span;
+        let kind = match &expr.kind {
+            ExprKind::Call { callee, args } => {
+                let nc = self.canonicalize_expr_calls(callee);
+                let raw_args: Vec<CallArg> = args
+                    .iter()
+                    .map(|a| CallArg {
+                        name: a.name.clone(),
+                        value: self.canonicalize_expr_calls(&a.value),
+                    })
+                    .collect();
+                let final_args = if let ExprKind::Ident(fname) = &nc.kind {
+                    if let Some(fdecl) = self.pure_fns.get(fname) {
+                        if let Ok(resolved) = resolve_call_args(&fdecl.params, &raw_args, sp) {
+                            resolved
+                                .into_iter()
+                                .map(|r| CallArg {
+                                    name: None,
+                                    value: self.canonicalize_expr_calls(&r.arg.value),
+                                })
+                                .collect()
+                        } else {
+                            raw_args
+                        }
+                    } else {
+                        raw_args
+                    }
+                } else {
+                    raw_args
+                };
+                ExprKind::Call {
+                    callee: Box::new(nc),
+                    args: final_args,
+                }
+            }
+            ExprKind::Binary { op, left, right } => ExprKind::Binary {
+                op: *op,
+                left: Box::new(self.canonicalize_expr_calls(left)),
+                right: Box::new(self.canonicalize_expr_calls(right)),
+            },
+            ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.canonicalize_expr_calls(inner)),
+            },
+            ExprKind::Cast { expr: inner, ty } => ExprKind::Cast {
+                expr: Box::new(self.canonicalize_expr_calls(inner)),
+                ty: ty.clone(),
+            },
+            ExprKind::Old(inner) => ExprKind::Old(Box::new(self.canonicalize_expr_calls(inner))),
+            ExprKind::Field { target, field } => ExprKind::Field {
+                target: Box::new(self.canonicalize_expr_calls(target)),
+                field: field.clone(),
+            },
+            ExprKind::Index { target, index } => ExprKind::Index {
+                target: Box::new(self.canonicalize_expr_calls(target)),
+                index: Box::new(self.canonicalize_expr_calls(index)),
+            },
+            ExprKind::If { cond, then_block, else_branch } => ExprKind::If {
+                cond: Box::new(self.canonicalize_expr_calls(cond)),
+                then_block: self.canonicalize_block_calls(then_block),
+                else_branch: else_branch
+                    .as_deref()
+                    .map(|e| Box::new(self.canonicalize_expr_calls(e))),
+            },
+            ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+                scrutinee: Box::new(self.canonicalize_expr_calls(scrutinee)),
+                arms: arms
+                    .iter()
+                    .map(|a| MatchArm {
+                        patterns: a.patterns.clone(),
+                        guard: a.guard.as_ref().map(|g| self.canonicalize_expr_calls(g)),
+                        body: self.canonicalize_expr_calls(&a.body),
+                        span: a.span,
+                    })
+                    .collect(),
+            },
+            ExprKind::Block(blk) => ExprKind::Block(self.canonicalize_block_calls(blk)),
+            ExprKind::Quantifier { is_forall, var, lo, hi, body } => ExprKind::Quantifier {
+                is_forall: *is_forall,
+                var: var.clone(),
+                lo: Box::new(self.canonicalize_expr_calls(lo)),
+                hi: Box::new(self.canonicalize_expr_calls(hi)),
+                body: Box::new(self.canonicalize_expr_calls(body)),
+            },
+            other => other.clone(),
+        };
+        Expr { kind, span: sp }
+    }
+
+    fn canonicalize_block_calls(&self, blk: &Block) -> Block {
+        Block {
+            stmts: blk
+                .stmts
+                .iter()
+                .map(|s| match s {
+                    Stmt::Let { name, ty, value, is_mut, span } => Stmt::Let {
+                        name: name.clone(),
+                        ty: ty.clone(),
+                        value: self.canonicalize_expr_calls(value),
+                        is_mut: *is_mut,
+                        span: *span,
+                    },
+                    Stmt::Return { value, span } => Stmt::Return {
+                        value: value.as_ref().map(|v| self.canonicalize_expr_calls(v)),
+                        span: *span,
+                    },
+                    Stmt::Expr { expr, span } => Stmt::Expr {
+                        expr: self.canonicalize_expr_calls(expr),
+                        span: *span,
+                    },
+                    Stmt::Assert { cond, span } => Stmt::Assert {
+                        cond: self.canonicalize_expr_calls(cond),
+                        span: *span,
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+            tail: blk
+                .tail
+                .as_deref()
+                .map(|t| Box::new(self.canonicalize_expr_calls(t))),
+            span: blk.span,
+        }
+    }
+
     pub fn encode_expr(
         &self,
         expr: &Expr,
@@ -796,6 +922,8 @@ impl SmtQuery {
         subst: &BTreeMap<String, String>,
         default_fp: Option<SmtSort>,
     ) -> Result<String, String> {
+        let canon_expr = self.canonicalize_expr_calls(expr);
+        let expr = &canon_expr;
         if let Some(missing) = self.find_undefined_callee(expr) {
             return Err(format!(
                 "expression references function `{}` which has no SMT definition",
@@ -850,6 +978,8 @@ impl SmtQuery {
         subst: &BTreeMap<String, String>,
         default_fp: Option<SmtSort>,
     ) -> Result<String, String> {
+        let canon_blk = self.canonicalize_block_calls(blk);
+        let blk = &canon_blk;
         if let Some(missing) = self.find_undefined_callee_block(blk) {
             return Err(format!(
                 "block references function `{}` which has no SMT definition",

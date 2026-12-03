@@ -37,6 +37,10 @@ pub interface Div {
     pure fn div(self, other Self) Self
 }
 
+pub interface MatMul {
+    pure fn matmul(self, other Self) Self
+}
+
 pub interface Neg {
     pure fn neg(self) Self
 }

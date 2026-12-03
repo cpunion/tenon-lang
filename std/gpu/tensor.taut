@@ -369,6 +369,78 @@ pub pure fn tensor2d_add_relu(a Tensor2D, b Tensor2D) Tensor2D
     Tensor2D { rows = a.rows, cols = a.cols, data = out }
 }
 
+impl Tensor2D {
+    /// Compile-time shape-verified matrix multiplication (`x @ w`).
+    /// Statically proves `self.cols == rhs.rows` (rejects mismatches with `E0440`)
+    /// and propagates exact output shape `[self.rows, rhs.cols]` (`Matrix[R, C]`).
+    pub pure fn matmul(self, rhs Tensor2D) Tensor2D
+        requires self.rows <= 4096 && self.cols <= 4096 && rhs.cols <= 4096
+        requires self.cols == rhs.rows
+        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+        ensures result.rows == self.rows && result.cols == rhs.cols && len(result.data) == self.rows * rhs.cols
+    {
+        let c = tensor2d_matmul(self, rhs)
+        Tensor2D { rows = self.rows, cols = rhs.cols, data = c.data }
+    }
+
+    /// Compile-time shape-verified elementwise addition (`a + b`, supporting `[R, C] + [R, C]` and `[R, C] + [1, C]` broadcast).
+    pub pure fn add(self, rhs Tensor2D) Tensor2D
+        requires self.rows <= 4096 && self.cols <= 4096
+        requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
+        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+        ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
+    {
+        let total = self.rows * self.cols
+        let zero Float32 = 0.0 as Float32
+        var out List[Float32] = list_filled(total, zero)
+        var i = 0
+        while i < total invariant len(out) == total {
+            let j = if rhs.rows == 1 { i % rhs.cols } else { i }
+            out[i] = self.data[i] + rhs.data[j]
+            i += 1
+        }
+        Tensor2D { rows = self.rows, cols = self.cols, data = out }
+    }
+
+    /// Compile-time shape-verified elementwise subtraction (`a - b`, supporting `[R, C] - [R, C]` and `[R, C] - [1, C]` broadcast).
+    pub pure fn sub(self, rhs Tensor2D) Tensor2D
+        requires self.rows <= 4096 && self.cols <= 4096
+        requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
+        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+        ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
+    {
+        let total = self.rows * self.cols
+        let zero Float32 = 0.0 as Float32
+        var out List[Float32] = list_filled(total, zero)
+        var i = 0
+        while i < total invariant len(out) == total {
+            let j = if rhs.rows == 1 { i % rhs.cols } else { i }
+            out[i] = self.data[i] - rhs.data[j]
+            i += 1
+        }
+        Tensor2D { rows = self.rows, cols = self.cols, data = out }
+    }
+
+    /// Compile-time shape-verified elementwise Hadamard product (`a * b`, supporting `[R, C] * [R, C]` and `[R, C] * [1, C]` broadcast).
+    pub pure fn mul(self, rhs Tensor2D) Tensor2D
+        requires self.rows <= 4096 && self.cols <= 4096
+        requires (rhs.rows == 1 || self.rows == rhs.rows) && self.cols == rhs.cols
+        requires len(self.data) == self.rows * self.cols && len(rhs.data) == rhs.rows * rhs.cols
+        ensures result.rows == self.rows && result.cols == self.cols && len(result.data) == self.rows * self.cols
+    {
+        let total = self.rows * self.cols
+        let zero Float32 = 0.0 as Float32
+        var out List[Float32] = list_filled(total, zero)
+        var i = 0
+        while i < total invariant len(out) == total {
+            let j = if rhs.rows == 1 { i % rhs.cols } else { i }
+            out[i] = self.data[i] * rhs.data[j]
+            i += 1
+        }
+        Tensor2D { rows = self.rows, cols = self.cols, data = out }
+    }
+}
+
 // ===== Declarative Dependent-Typed Tensor Dataflow Graph Primitives (`@gpu_graph`) =====
 // Pure shape-carrying ops verified by Z3 at compile time and lowered by Taut's Tensor Dataflow
 // Compiler (`tensor_graph.rs`) into auto-fused StableHLO (TPU), CUDA (NVIDIA), and Metal (Apple)

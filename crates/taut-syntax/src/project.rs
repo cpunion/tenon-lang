@@ -711,9 +711,17 @@ impl ProjectLoader {
             items: Vec<Item>,
         }
         let mut parsed_files = Vec::new();
+        let mut preloaded_exports: Vec<PackageExports> = Vec::new();
         for fpath in files {
             let canon = fs::canonicalize(fpath).unwrap_or_else(|_| fpath.to_path_buf());
             if !self.loaded_files.insert(canon.clone()) {
+                if let Some(prev) = self.visited.get(&PackageKey::File(canon.clone())) {
+                    preloaded_exports.push(prev.clone());
+                } else if let Some(parent) = canon.parent() {
+                    if let Some(prev) = self.visited.get(&PackageKey::Dir(parent.to_path_buf())) {
+                        preloaded_exports.push(prev.clone());
+                    }
+                }
                 continue;
             }
             let file_id = self.source_files.len() as u32;
@@ -960,6 +968,14 @@ impl ProjectLoader {
             pub_symbols: BTreeMap::new(),
             all_symbols: BTreeSet::new(),
         };
+        for prev in preloaded_exports {
+            for (k, v) in prev.pub_symbols {
+                exports.pub_symbols.entry(k).or_insert(v);
+            }
+            for s in prev.all_symbols {
+                exports.all_symbols.insert(s);
+            }
+        }
 
         for pf in &parsed_files {
             for item in &pf.items {
@@ -1508,6 +1524,9 @@ fn rewrite_item_bindings(item: &mut Item, bindings: &LocalBindings) {
             for m in &mut iface.methods {
                 for p in &mut m.params {
                     rewrite_type_bindings(&mut p.ty, bindings);
+                    if let Some(def) = &mut p.default {
+                        rewrite_expr_bindings(def, bindings);
+                    }
                 }
                 if let Some(rt) = &mut m.ret_ty {
                     rewrite_type_bindings(rt, bindings);
@@ -1549,6 +1568,9 @@ fn rewrite_fn_bindings(f: &mut FnDecl, bindings: &LocalBindings) {
         rewrite_type_bindings(&mut p.ty, bindings);
         if let Some(pr) = &mut p.predicate {
             rewrite_expr_bindings(pr, bindings);
+        }
+        if let Some(def) = &mut p.default {
+            rewrite_expr_bindings(def, bindings);
         }
     }
     if let Some(rt) = &mut f.ret_ty {

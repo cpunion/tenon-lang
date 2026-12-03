@@ -2800,8 +2800,16 @@ impl L0Env {
                     }
                 }
                 if let ExprKind::Ident(fname) = &callee.kind {
+                    let resolved_args: Vec<CallArg> = if let Some(fdecl) = self.pure_fns.get(fname) {
+                        match resolve_call_args(&fdecl.params, args, expr.span) {
+                            Ok(res) => res.into_iter().map(|r| r.arg).collect(),
+                            Err(_) => return None,
+                        }
+                    } else {
+                        args.clone()
+                    };
                     let mut vals = Vec::new();
-                    for a in args {
+                    for a in &resolved_args {
                         match self.ctfe_expr(&a.value, locals, budget - 1)? {
                             CtfeFlow::Return(rv) => return Some(CtfeFlow::Return(rv)),
                             CtfeFlow::Value(v) => vals.push(v),
@@ -2835,6 +2843,9 @@ fn canonical_pred_call(callee: &Expr, args: &[CallArg], self_var: Option<&str>) 
     let ExprKind::Ident(fname) = &callee.kind else {
         return None;
     };
+    if args.iter().any(|a| a.name.is_some()) {
+        return None;
+    }
     let mut parts = Vec::with_capacity(args.len());
     for a in args {
         if let Some(v) = expr_var_name(&a.value, self_var) {

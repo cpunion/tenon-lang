@@ -5967,6 +5967,7 @@ impl<'a> LensEval<'a> {
                     self.infer_expr_static_ty(right, ty_env, defs)?;
                     Ok(mk_named("Bool"))
                 }
+                BinOp::MatMul => Err("matrix multiplication operator `@` is not supported in evolution lenses".into()),
                 BinOp::Add
                 | BinOp::Sub
                 | BinOp::Mul

@@ -169,3 +169,158 @@ test fn test_mixed_precision_fp16_amp_and_grad_scaler() {
     }
     assert len(mp.weight_f16) == 4 && scaler.scale >= 1024.0
 }
+
+pure fn verified_matmul_op(a Matrix[2, 3], b Matrix[3, 2]) Matrix[2, 2] {
+    a @ b
+}
+
+pure fn verified_chained_matmul_op(a Matrix[2, 3], b Matrix[3, 4], c Matrix[4, 2]) Matrix[2, 2] {
+    (a @ b) @ c
+}
+
+test fn test_matmul_operator_and_elementwise_matrix_ops() {
+    let a Matrix[2, 3] = tensor2d_from_data(2, 3, [
+        1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
+        4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
+    ])
+    let b Matrix[3, 2] = tensor2d_from_data(3, 2, [
+        7.0 as Float32, 8.0 as Float32,
+        9.0 as Float32, 10.0 as Float32,
+        11.0 as Float32, 12.0 as Float32,
+    ])
+    let c Matrix[2, 2] = verified_matmul_op(a, b)
+    assert c.rows == 2 && c.cols == 2
+    assert float_to_int(c.data[0] as Float) == 58
+    assert float_to_int(c.data[3] as Float) == 154
+
+    let d Matrix[2, 2] = tensor2d_from_data(2, 2, [
+        2.0 as Float32, 4.0 as Float32,
+        1.0 as Float32, 6.0 as Float32,
+    ])
+    let sum Matrix[2, 2] = c + d
+    let diff Matrix[2, 2] = c - d
+    let prod Matrix[2, 2] = d * d
+    assert float_to_int(sum.data[0] as Float) == 60
+    assert float_to_int(diff.data[3] as Float) == 148
+    assert float_to_int(prod.data[1] as Float) == 16
+
+    // Chained compile-time verified matmul `(2x3 @ 3x4) @ 4x2 -> 2x2`
+    let m34 Matrix[3, 4] = tensor2d_from_data(3, 4, [
+        1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
+        0.0 as Float32, 1.0 as Float32, 0.0 as Float32, 0.0 as Float32,
+        0.0 as Float32, 0.0 as Float32, 1.0 as Float32, 0.0 as Float32,
+    ])
+    let m42 Matrix[4, 2] = tensor2d_from_data(4, 2, [
+        7.0 as Float32, 8.0 as Float32,
+        9.0 as Float32, 10.0 as Float32,
+        11.0 as Float32, 12.0 as Float32,
+        0.0 as Float32, 0.0 as Float32,
+    ])
+    let ch Matrix[2, 2] = verified_chained_matmul_op(a, m34, m42)
+    assert float_to_int(ch.data[0] as Float) == 58
+    assert float_to_int(ch.data[3] as Float) == 154
+}
+
+test fn test_pythonic_oop_autograd_operators_and_gradcheck() {
+    // Verify analytical gradients through `@`, `+`, `-`, `*`, `/`, unary `-`, and repeated param use (`x * x + x`)
+    let p = Parameter.new(1, 2, [2.0, -3.0])
+    let q = Parameter.new(1, 2, [4.0, 2.0])
+    let target = tensor2d(1, 2, [0.0, 0.0])
+    let pt = p.tensor()
+    let qt = q.tensor()
+    // expr = (p * p + p - (-q)) / q  => at p=[2,-3], q=[4,2]:
+    //   elem0: (4 + 2 + 4)/4 = 2.5, d/dp0 = (2*2 + 1)/4 = 1.25
+    //   elem1: (9 - 3 + 2)/2 = 4.0, d/dp1 = (2*(-3) + 1)/2 = -2.5
+    // mse_loss against [0, 0]: L = 0.5 * (e0^2 + e1^2), dL/de_i = e_i
+    //   dL/dp0 = 2.5 * 1.25 = 3.125
+    //   dL/dp1 = 4.0 * (-2.5) = -10.0
+    let expr = (pt * pt + pt - (-qt)) / qt
+    let loss = mse_loss(expr, target)
+    loss.backward()
+    let gp = p.grad()
+    assert nn_abs(gp[0] - 3.125) < 0.0001
+    assert nn_abs(gp[1] - (-10.0)) < 0.0001
+
+    // Verify finite-difference gradient check on callable `LinearLayer` with named/default args
+    let x = tensor2d(4, 2, [
+        -1.0, -1.0,
+        -1.0,  1.0,
+         1.0, -1.0,
+         1.0,  1.0,
+    ])
+    let y List[Int] = [0, 1, 1, 0]
+    let l1 = Linear(2, 4, seed=7)
+    let l2 = Linear(4, 2, seed=19)
+    let logits = l2(l1(x).gelu())
+    let ce = cross_entropy(logits, y)
+    ce.backward()
+    let g_w1 = l1.weight.grad()
+    let base_w = l1.weight.data()
+    let eps = 0.0001
+    var wi = 0
+    while wi < len(base_w) {
+        var wp = base_w
+        var wm = base_w
+        wp[wi] = base_w[wi] + eps
+        wm[wi] = base_w[wi] - eps
+        var pd = mutex_get(l1.weight.cell)
+        pd.data = wp
+        let _ = mutex_set(l1.weight.cell, pd)
+        let lp = cross_entropy(l2(l1(x).gelu()), y).item()
+        pd.data = wm
+        let _ = mutex_set(l1.weight.cell, pd)
+        let lm = cross_entropy(l2(l1(x).gelu()), y).item()
+        pd.data = base_w
+        let _ = mutex_set(l1.weight.cell, pd)
+        let num_g = (lp - lm) / (2.0 * eps)
+        assert nn_abs(g_w1[wi] - num_g) < 0.001
+        wi += 1
+    }
+}
+
+test fn test_pythonic_oop_transformer_convergence_and_sgd() {
+    let seq = tensor2d(3, 4, [
+        1.0,  0.2, -0.5,  0.3,
+       -0.4,  1.1,  0.2, -0.8,
+        0.5, -0.6,  1.2,  0.4,
+    ])
+    let targets List[Int] = [0, 1, 0]
+    let encoder = TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
+    let head    = Linear(4, 2, seed=71)
+    var opt     = AdamW(encoder.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
+
+    var first_loss = 0.0
+    var last_loss = 0.0
+    var ep = 0
+    while ep < 25 {
+        opt.zero_grad()
+        let h = encoder(seq)
+        let logits = head(h)
+        let loss = cross_entropy(logits, targets)
+        let lval = loss.item()
+        if ep == 0 { first_loss = lval }
+        last_loss = lval
+        loss.backward()
+        opt.step()
+        ep += 1
+    }
+    assert last_loss < first_loss * 0.4
+
+    // Also test SGD with `add_params` and default args
+    let lin = Linear(2, 2)
+    var sgd = SGD(lr=0.1)
+    sgd.add_params(lin.parameters())
+    let x2 = tensor2d(2, 2, [1.0, -1.0, -1.0, 1.0])
+    let y2 List[Int] = [0, 1]
+    let l0 = cross_entropy(lin.forward(x2), y2).item()
+    var step = 0
+    while step < 15 {
+        sgd.zero_grad()
+        let loss2 = cross_entropy(lin(x2), y2)
+        loss2.backward()
+        sgd.step()
+        step += 1
+    }
+    let l1_end = cross_entropy(lin(x2), y2).item()
+    assert l1_end < l0 * 0.5
+}

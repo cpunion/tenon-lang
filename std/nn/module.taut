@@ -26,7 +26,7 @@ pub record LinearIds {
 }
 
 impl Linear {
-    pub pure fn new(in_f Dim, out_f Dim, seed Int) Linear {
+    pub pure fn new(in_f Dim, out_f Dim, seed Int = 42) Linear {
         // Xavier/Glorot scale: sqrt(2 / (in_f + out_f))
         let scale = nn_sqrt(2.0 / int_to_float(in_f + out_f))
         var w List[Float] = []
@@ -76,7 +76,7 @@ pub record AttnIds {
 }
 
 impl SelfAttention {
-    pub pure fn new(d_model Dim, seed Int) SelfAttention {
+    pub pure fn new(d_model Dim, seed Int = 42) SelfAttention {
         SelfAttention {
             d_model = d_model,
             wq = Linear.new(d_model, d_model, seed + 11),
@@ -124,7 +124,7 @@ pub record TransformerIds {
 }
 
 impl TransformerBlock {
-    pub pure fn new(d_model Dim, d_ff Dim, seed Int) TransformerBlock {
+    pub pure fn new(d_model Dim, d_ff Dim, seed Int = 42) TransformerBlock {
         TransformerBlock {
             d_model = d_model,
             attn = SelfAttention.new(d_model, seed + 101),
@@ -164,7 +164,7 @@ pub record MixedPrecisionLinear {
 }
 
 impl MixedPrecisionLinear {
-    pub pure fn new(in_f Dim, out_f Dim, seed Int) MixedPrecisionLinear {
+    pub pure fn new(in_f Dim, out_f Dim, seed Int = 42) MixedPrecisionLinear {
         let base = Linear.new(in_f, out_f, seed)
         var wf16 List[Float16] = []
         var i = 0

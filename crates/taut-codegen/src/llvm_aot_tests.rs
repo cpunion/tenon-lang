@@ -9412,3 +9412,143 @@ pub fn main() Int {{
         "LLVM AOT must fail-closed on illegal production read of ghost field"
     );
 }
+
+#[test]
+fn pythonic_matmul_named_default_args_callable_ctor_and_oop_nn_jit_and_aot() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let src = r#"
+import std.nn as nn
+
+pub pure fn sub_pair(a Int, b Int = 5) Int {
+    a - b
+}
+
+pub record Affine {
+    scale Int
+    bias  Int
+}
+
+impl Affine {
+    pub pure fn new(scale Int, bias Int = 10) Affine {
+        Affine { scale = scale, bias = bias }
+    }
+
+    pub pure fn call(self, x Int, extra Int = 1) Int {
+        self.scale * x + self.bias + extra
+    }
+}
+
+pub record Holder {
+    layer Affine
+}
+
+impl Holder {
+    pub pure fn eval(self, x Int) Int {
+        self.layer(x, extra=2)
+    }
+}
+
+pub pure fn verified_matmul(x Matrix[2, 3], w Matrix[3, 2]) Matrix[2, 2] {
+    x @ w
+}
+
+pub fn main() Int {
+    // 1. Named arg reordering & default values
+    assert sub_pair(b=3, a=10) == 7
+    assert sub_pair(10) == 5
+
+    // 2. Record constructor call `Affine(...)` & callable objects `aff(x)` / `h.eval(x)`
+    let aff1 = Affine(3)
+    let aff2 = Affine(bias=4, scale=2)
+    assert aff1(5) == 26
+    assert aff2(5, extra=0) == 14
+    let holder = Holder { layer = aff2 }
+    assert holder.eval(5) == 16
+
+    // 3. Compile-time shape-verified `@` operator on `Matrix[2, 3] @ Matrix[3, 2] -> Matrix[2, 2]`
+    let a Matrix[2, 3] = tensor2d_from_data(2, 3, [
+        1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
+        4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
+    ])
+    let b Matrix[3, 2] = tensor2d_from_data(3, 2, [
+        7.0 as Float32, 8.0 as Float32,
+        9.0 as Float32, 10.0 as Float32,
+        11.0 as Float32, 12.0 as Float32,
+    ])
+    let c Matrix[2, 2] = verified_matmul(a, b)
+    assert float_to_int(c.data[0] as Float) == 58
+    assert float_to_int(c.data[3] as Float) == 154
+
+    // 4. Pythonic OOP Transformer training (`nn.TransformerEncoderLayer`, `nn.Linear`, `nn.AdamW`, `loss.backward()`, `opt.step()`)
+    let seq = nn.tensor2d(3, 4, [
+        1.0,  0.2, -0.5,  0.3,
+       -0.4,  1.1,  0.2, -0.8,
+        0.5, -0.6,  1.2,  0.4,
+    ])
+    let targets List[Int] = [0, 1, 0]
+    let encoder = nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
+    let head    = nn.Linear(4, 2, seed=71)
+    var opt     = nn.AdamW(encoder.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
+
+    var first_loss = 0.0
+    var last_loss = 0.0
+    var ep = 0
+    while ep < 25 {
+        opt.zero_grad()
+        let loss = nn.cross_entropy(head(encoder(seq)), targets)
+        let lval = loss.item()
+        if ep == 0 { first_loss = lval }
+        last_loss = lval
+        loss.backward()
+        opt.step()
+        ep += 1
+    }
+    assert last_loss < first_loss * 0.4
+    42
+}
+"#;
+    let tmp_taut = repo_root.join(format!(
+        "std/nn/.tmp_pythonic_nn_test_{}.taut",
+        std::process::id()
+    ));
+    fs::write(&tmp_taut, src).unwrap();
+    let prog = taut_syntax::load_program_with_imports(&tmp_taut).expect("load pythonic nn prog");
+    let _ = fs::remove_file(&tmp_taut);
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "pythonic nn verify failed: {:?}", rep.diagnostics);
+
+    // Cranelift JIT + Perceus leak check (`live_objects == 0`)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        taut_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile pythonic nn");
+        let rv = jit.call_0("main").expect("JIT run pythonic nn");
+        assert_eq!(rv, 42, "JIT pythonic nn result mismatch");
+        let stats = taut_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT pythonic nn leaked Perceus objects: {:?}", stats);
+    }
+
+    // LLVM AOT -O2 + Perceus leak check (`live_objects == 0`)
+    let aot_bin = std::env::temp_dir().join(format!("taut_pythonic_nn_aot_{}", std::process::id()));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT pythonic nn");
+    let _ = fs::remove_file(&aot_bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && aot_out.contains("main() => 42") && aot_out.contains("live_objects=0"),
+        "AOT pythonic nn mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
