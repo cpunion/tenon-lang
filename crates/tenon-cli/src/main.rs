@@ -1093,6 +1093,12 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
                 inv,
                 c.counterexample_trace.join(" -> ")
             );
+            if !c.counterexample_events.is_empty() {
+                println!(
+                    "         replay events: [{}]",
+                    c.counterexample_events.join(", ")
+                );
+            }
         }
     }
     if !exported.is_empty() {

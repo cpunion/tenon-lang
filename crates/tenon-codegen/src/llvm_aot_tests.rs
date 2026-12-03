@@ -8600,3 +8600,266 @@ fn standalone_object_build_omits_runtime_trace_hooks() {
         "standalone OutputKind::Object IR must not call tenon_trace_push/pop without tenon_rt"
     );
 }
+
+#[test]
+fn lease_fence_mir_modelcheck_and_compiled_counterexample_replay() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let lease_path = repo_root.join("examples/protocols/lease_fence.tn");
+    let prog = tenon_syntax::load_package(&lease_path, tenon_syntax::LoadMode::Production)
+        .expect("load lease_fence.tn");
+
+    // 1. Full static verification + embedded `@model_check` must pass!
+    let rep = tenon_verify::check_program(&prog);
+    assert!(
+        rep.ok,
+        "lease_fence.tn verification failed: {:?}",
+        rep.diagnostics
+    );
+
+    // 2. Inspect modelcheck results directly:
+    //    - Safe LeaseFence: ExhaustiveInModel, 12 states (matching TLC 2.19 on LeaseFence.tla!)
+    //    - No-epoch-fence negative control: CounterexampleFound violating `no_stale_commit`
+    //    - No-run-fence negative control: CounterexampleFound violating `no_terminal_resurrection`
+    let mrep = tenon_verify::check_program_protocols(&prog);
+    assert!(mrep.ok, "modelcheck failed: {:?}", mrep.cases);
+    let safe_case = mrep
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_lease_fence_safe")
+        .expect("safe case");
+    assert_eq!(safe_case.verdict, tenon_verify::ModelCheckVerdict::ExhaustiveInModel);
+    assert_eq!(safe_case.states_explored, 12, "must match TLC distinct state count (12)");
+
+    let no_epoch_case = mrep
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_lease_fence_no_epoch_fence")
+        .expect("no_epoch case");
+    assert_eq!(
+        no_epoch_case.verdict,
+        tenon_verify::ModelCheckVerdict::CounterexampleFound
+    );
+    assert_eq!(
+        no_epoch_case.violated_invariant.as_deref(),
+        Some("no_stale_commit")
+    );
+    assert!(
+        !no_epoch_case.counterexample_events.is_empty(),
+        "must emit concrete replayable counterexample events"
+    );
+
+    let no_run_case = mrep
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_lease_fence_no_run_fence")
+        .expect("no_run case");
+    assert_eq!(
+        no_run_case.verdict,
+        tenon_verify::ModelCheckVerdict::CounterexampleFound
+    );
+    assert_eq!(
+        no_run_case.violated_invariant.as_deref(),
+        Some("no_terminal_resurrection")
+    );
+    assert!(
+        !no_run_case.counterexample_events.is_empty(),
+        "must emit concrete replayable counterexample events"
+    );
+
+    // 3. Splice the ACTUAL counterexample event traces emitted by the shared-MIR model checker
+    //    into a replay harness calling production `replay(init_*(), [...])`, and execute through
+    //    BOTH Cranelift JIT and LLVM AOT (`-O2`, zero Perceus leaks)!
+    let ce_no_epoch_lit = format!("[{}]", no_epoch_case.counterexample_events.join(", "));
+    let ce_no_run_lit = format!("[{}]", no_run_case.counterexample_events.join(", "));
+    let base_src = fs::read_to_string(&lease_path).unwrap();
+    let base_without_main = base_src
+        .split("pub fn main() Int {")
+        .next()
+        .expect("strip main");
+    let replay_src = format!(
+        "{base_without_main}
+pub fn main() Int {{
+    let r_epoch = replay(init_no_epoch(), {ce_no_epoch_lit})
+    let hit_stale = match r_epoch {{
+        Ok(st) => if !no_stale_commit(st) && st.stale_write {{ 100 }} else {{ 1 }}
+        Err(_) => 2
+    }}
+    let r_run = replay(init_no_run(), {ce_no_run_lit})
+    let hit_term = match r_run {{
+        Ok(st) => if !no_terminal_resurrection(st) && st.terminal_write {{ 10 }} else {{ 3 }}
+        Err(_) => 4
+    }}
+    let r_safe_1 = replay(init_safe(), {ce_no_epoch_lit})
+    let safe_blocked_1 = match r_safe_1 {{
+        Err(StaleEpochFence) => 1
+        _ => 0
+    }}
+    let r_safe_2 = replay(init_safe(), {ce_no_run_lit})
+    let safe_blocked_2 = match r_safe_2 {{
+        Err(TerminalRunFence) => 1000
+        _ => 0
+    }}
+    safe_blocked_2 + hit_stale + hit_term + safe_blocked_1
+}}
+"
+    );
+    let replay_file = repo_root.join(format!(
+        "examples/protocols/.tmp_lease_replay_{}.tn",
+        std::process::id()
+    ));
+    fs::write(&replay_file, &replay_src).unwrap();
+    let replay_prog = tenon_syntax::load_package(&replay_file, tenon_syntax::LoadMode::Production)
+        .expect("load replay harness");
+    let _ = fs::remove_file(&replay_file);
+
+    let replay_vrep = tenon_verify::check_program(&replay_prog);
+    assert!(
+        replay_vrep.ok,
+        "replay harness verification failed: {:?}",
+        replay_vrep.diagnostics
+    );
+
+    // 3a. Cranelift JIT replay
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&replay_prog)
+            .unwrap_or_else(|e| panic!("JIT compile failed for LeaseFence replay: {e}"));
+        assert_eq!(
+            jit.call_0("main").unwrap(),
+            1111,
+            "Cranelift JIT must replay BOTH counterexamples to exact violating states and block both in safe mode"
+        );
+    }
+
+    // 3b. LLVM AOT (-O2) replay + Perceus live_objects=0 check
+    let bin = std::env::temp_dir().join(format!("tenon_lease_replay_{}", std::process::id()));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&replay_vrep.mir);
+    let (_, run) = compile_and_run_for_test(&replay_prog, &bin, &opts)
+        .unwrap_or_else(|e| panic!("LLVM AOT failed for LeaseFence replay: {e}"));
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success());
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        aot_out.contains("main() => 1111") && aot_out.contains("live_objects=0"),
+        "LLVM AOT replay mismatch or leak: {aot_out}"
+    );
+}
+
+#[test]
+fn mir_modelcheck_narrow_int_wrapping_and_rejection_parity_with_jit_and_aot() {
+    let src = r#"
+interface StateMachine {
+    type Event
+    type Rejection
+    pure fn step(self, event Self.Event) Result[Self, Self.Rejection]
+}
+
+pure fn replay[M StateMachine](initial M, events List[M.Event]) Result[M, M.Rejection] {
+    var state = initial
+    for event in events {
+        state = state.step(event)?
+    }
+    Ok(state)
+}
+
+record WrapCounter {
+    u UInt8
+    s Int8
+}
+
+enum WrapEv {
+    IncU
+    IncS
+    RejectMe
+}
+
+enum WrapErr {
+    Rejected
+}
+
+impl StateMachine for WrapCounter {
+    type Event = WrapEv
+    type Rejection = WrapErr
+
+    @strict_match
+    pure fn step(self, event WrapEv) Result[WrapCounter, WrapErr] {
+        match event {
+            IncU => Ok(WrapCounter { u = wrapping_add(self.u as Int, 1) as UInt8, s = self.s })
+            IncS => Ok(WrapCounter { u = self.u, s = wrapping_add(self.s as Int, 1) as Int8 })
+            RejectMe => Err(Rejected)
+        }
+    }
+}
+
+pure fn init_wrap() WrapCounter {
+    WrapCounter { u = 254 as UInt8, s = 126 as Int8 }
+}
+
+pure fn wrap_events() List[WrapEv] {
+    [IncU, IncS, RejectMe]
+}
+
+pure fn never_wraps_both(c WrapCounter) Bool {
+    !((c.u as Int) == 0 && (c.s as Int) == -128)
+}
+
+@model_check(
+    init = init_wrap,
+    events = wrap_events,
+    invariants = [never_wraps_both],
+    expect_violation = "never_wraps_both",
+    max_states = 200
+)
+pure fn check_wrap() Bool { true }
+
+pub fn main() Int {
+    let r = replay(init_wrap(), [IncU, IncU, IncS, IncS])
+    match r {
+        Ok(c) => if (c.u as Int) == 0 && (c.s as Int) == -128 { 42 } else { 1 }
+        Err(_) => 2
+    }
+}
+"#;
+    let prog = tenon_syntax::parse(src).unwrap();
+    let vrep = tenon_verify::check_program(&prog);
+    assert!(vrep.ok, "wrap parity verify failed: {:?}", vrep.diagnostics);
+
+    let mrep = tenon_verify::check_program_protocols(&prog);
+    assert!(mrep.ok, "wrap modelcheck failed: {:?}", mrep.cases);
+    let case = &mrep.cases[0];
+    assert_eq!(case.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
+    assert_eq!(case.violated_invariant.as_deref(), Some("never_wraps_both"));
+    assert_eq!(case.counterexample_events.len(), 4, "shortest wrap trace is 4 steps");
+
+    // Splice exact counterexample trace into replay and verify BOTH JIT and LLVM AOT agree!
+    let ce_lit = format!("[{}]", case.counterexample_events.join(", "));
+    let replay_src = src.replace("[IncU, IncU, IncS, IncS]", &ce_lit);
+    let rprog = tenon_syntax::parse(&replay_src).unwrap();
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&rprog).expect("JIT wrap replay");
+        assert_eq!(jit.call_0("main").unwrap(), 42);
+    }
+    let bin = std::env::temp_dir().join(format!("tenon_wrap_parity_{}", std::process::id()));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&rprog, &bin, &opts).expect("AOT wrap replay");
+    let _ = fs::remove_file(&bin);
+    assert!(run.status.success());
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("main() => 42"), "AOT wrap mismatch: {out}");
+}

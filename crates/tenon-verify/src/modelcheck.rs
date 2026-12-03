@@ -45,6 +45,8 @@ pub struct ModelCheckCaseResult {
     pub diagnostic_span: Option<Span>,
     pub counterexample_trace: Vec<String>,
     #[serde(default)]
+    pub counterexample_events: Vec<String>,
+    #[serde(default)]
     pub counterexample_states: Vec<String>,
 }
 
@@ -298,6 +300,7 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                 counterexample_trace: cycle_level
                     .map(|c| vec![format!("cycle detected on lock level `{}`", c)])
                     .unwrap_or_default(),
+                counterexample_events: Vec::new(),
                 counterexample_states: Vec::new(),
             });
         }
@@ -358,6 +361,7 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                     reason: violation.clone(),
                     diagnostic_span: violation.as_ref().map(|_| attr.span),
                     counterexample_trace: violation.into_iter().collect(),
+                    counterexample_events: Vec::new(),
                     counterexample_states: Vec::new(),
                 });
             }
@@ -393,6 +397,7 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                         )),
                         diagnostic_span: Some(fault.span),
                         counterexample_trace: Vec::new(),
+                        counterexample_events: Vec::new(),
                         counterexample_states: Vec::new(),
                     });
                     continue;
@@ -406,6 +411,11 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
             }
         }
     }
+
+    // 3. Shared-MIR Executable `StateMachine` Model Checking (`@model_check(...)`)!
+    //    Explores the EXACT production `pure fn step(self, event) Result[Self, Rejection]`
+    //    via `tenon-mir` CFG evaluation, producing Tenon-replayable event counterexamples.
+    cases.extend(check_executable_state_machines(program));
 
     let ok = cases.iter().all(|c| c.passed);
     ModelCheckSuiteReport { ok, cases }
@@ -468,6 +478,7 @@ fn unknown_case(
         reason: Some(reason),
         diagnostic_span: Some(span),
         counterexample_trace: Vec::new(),
+        counterexample_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }
@@ -643,6 +654,7 @@ fn explore_ast_protocol(
                     reason,
                     diagnostic_span: Some(inv.span),
                     counterexample_trace: trace,
+                    counterexample_events: Vec::new(),
                     counterexample_states: state_snaps,
                 };
             }
@@ -754,6 +766,893 @@ fn explore_ast_protocol(
         reason,
         diagnostic_span: span,
         counterexample_trace: Vec::new(),
+        counterexample_events: Vec::new(),
+        counterexample_states: Vec::new(),
+    }
+}
+
+// =========================================================================
+// Shared-MIR Executable `StateMachine` Model Checker (`@model_check(...)`)
+// =========================================================================
+
+struct ExecutableModelSpec {
+    machine_name: String,
+    case_name: String,
+    init_fn: String,
+    events_fn: String,
+    step_fn: String,
+    invariants: Vec<String>,
+    witnesses: Vec<String>,
+    max_states: usize,
+    expect_violation: Option<String>,
+    span: Span,
+}
+
+fn attr_arg_name(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(s) | ExprKind::Str(s) => Some(s.clone()),
+        ExprKind::Field { target, field } => {
+            let base = attr_arg_name(target)?;
+            Some(format!("{}.{}", base, field))
+        }
+        _ => None,
+    }
+}
+
+fn attr_arg_name_list(expr: &Expr) -> Result<Vec<String>, (Span, String)> {
+    match &expr.kind {
+        ExprKind::List(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                match attr_arg_name(e) {
+                    Some(n) => out.push(n),
+                    None => {
+                        return Err((
+                            e.span,
+                            "expected function/invariant identifier or string in `@model_check` list".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        _ => match attr_arg_name(expr) {
+            Some(n) => Ok(vec![n]),
+            None => Err((
+                expr.span,
+                "expected list `[fn1, fn2]` or identifier in `@model_check`".into(),
+            )),
+        },
+    }
+}
+
+fn parse_model_check_attr(
+    attr: &Attr,
+    default_machine: Option<String>,
+    default_case: String,
+    fn_ret_names: &BTreeMap<String, String>,
+) -> Result<ExecutableModelSpec, (Span, String)> {
+    let mut machine = default_machine;
+    let mut case_name = default_case;
+    let mut init_fn: Option<String> = None;
+    let mut events_fn: Option<String> = None;
+    let mut step_fn: Option<String> = None;
+    let mut invariants: Vec<String> = Vec::new();
+    let mut witnesses: Vec<String> = Vec::new();
+    let mut max_states: usize = 50_000;
+    let mut expect_violation: Option<String> = None;
+
+    for arg in &attr.args {
+        let Some(key) = arg.key.as_deref() else {
+            return Err((
+                arg.value.span,
+                "`@model_check` requires named arguments (`init = ..., events = ...`)".into(),
+            ));
+        };
+        match key {
+            "machine" => {
+                machine = Some(attr_arg_name(&arg.value).ok_or_else(|| {
+                    (arg.value.span, "`machine` must be a record/type name".into())
+                })?);
+            }
+            "name" | "case" => {
+                case_name = attr_arg_name(&arg.value).ok_or_else(|| {
+                    (arg.value.span, "`name` must be a string or identifier".into())
+                })?;
+            }
+            "init" => {
+                init_fn = Some(attr_arg_name(&arg.value).ok_or_else(|| {
+                    (arg.value.span, "`init` must be a pure function name".into())
+                })?);
+            }
+            "events" => {
+                events_fn = Some(attr_arg_name(&arg.value).ok_or_else(|| {
+                    (arg.value.span, "`events` must be a pure function name".into())
+                })?);
+            }
+            "step" | "fault_step" => {
+                step_fn = Some(attr_arg_name(&arg.value).ok_or_else(|| {
+                    (arg.value.span, "`step` must be a pure function name".into())
+                })?);
+            }
+            "invariants" => {
+                invariants = attr_arg_name_list(&arg.value)?;
+            }
+            "witnesses" => {
+                witnesses = attr_arg_name_list(&arg.value)?;
+            }
+            "max_states" => {
+                if let ExprKind::Int(n) = arg.value.kind {
+                    if n >= 1 {
+                        max_states = n as usize;
+                    } else {
+                        return Err((
+                            arg.value.span,
+                            format!("`max_states` must be >= 1, got {}", n),
+                        ));
+                    }
+                } else {
+                    return Err((
+                        arg.value.span,
+                        "`max_states` must be a positive integer literal".into(),
+                    ));
+                }
+            }
+            "expect_violation" => {
+                expect_violation = Some(attr_arg_name(&arg.value).ok_or_else(|| {
+                    (
+                        arg.value.span,
+                        "`expect_violation` must be an invariant name or string".into(),
+                    )
+                })?);
+            }
+            other => {
+                return Err((
+                    arg.value.span,
+                    format!("unknown `@model_check` argument `{}`", other),
+                ));
+            }
+        }
+    }
+
+    let init_name = init_fn.ok_or_else(|| {
+        (
+            attr.span,
+            "`@model_check` requires `init = <pure_fn>`".into(),
+        )
+    })?;
+    let events_name = events_fn.ok_or_else(|| {
+        (
+            attr.span,
+            "`@model_check` requires `events = <pure_fn>`".into(),
+        )
+    })?;
+    let machine_name = machine
+        .or_else(|| fn_ret_names.get(&init_name).cloned())
+        .ok_or_else(|| {
+            (
+                attr.span,
+                format!(
+                    "`@model_check` could not infer state-machine type from `init = {}`; pass `machine = TypeName`",
+                    init_name
+                ),
+            )
+        })?;
+    let resolved_step = step_fn.unwrap_or_else(|| format!("{}.step", machine_name));
+
+    Ok(ExecutableModelSpec {
+        machine_name,
+        case_name,
+        init_fn: init_name,
+        events_fn: events_name,
+        step_fn: resolved_step,
+        invariants,
+        witnesses,
+        max_states,
+        expect_violation,
+        span: attr.span,
+    })
+}
+
+fn synthesize_record_where_helpers(program: &Program, target_records: &BTreeSet<String>) -> (Program, BTreeMap<String, Vec<(String, String, Span)>>) {
+    let mut cloned = program.clone();
+    let mut where_fns: BTreeMap<String, Vec<(String, String, Span)>> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::Record(r) = item {
+            if !target_records.contains(&r.name) || r.where_clauses.is_empty() {
+                continue;
+            }
+            for (idx, wexpr) in r.where_clauses.iter().enumerate() {
+                let helper_name = format!("__mc_where_{}_{}", r.name, idx);
+                let disp_name = if r.where_clauses.len() == 1 {
+                    format!("{}::where", r.name)
+                } else {
+                    format!("{}::where#{}", r.name, idx)
+                };
+                // Bind every field name as `let field = self.field` so both `epoch >= 1` and `self.epoch >= 1` work!
+                let mut stmts = Vec::with_capacity(r.fields.len());
+                for fl in &r.fields {
+                    stmts.push(Stmt::Let {
+                        name: fl.name.clone(),
+                        is_mut: false,
+                        ty: None,
+                        value: Expr {
+                            kind: ExprKind::Field {
+                                target: Box::new(Expr {
+                                    kind: ExprKind::Ident("self".into()),
+                                    span: wexpr.span,
+                                }),
+                                field: fl.name.clone(),
+                            },
+                            span: wexpr.span,
+                        },
+                        span: wexpr.span,
+                    });
+                }
+                let fdecl = FnDecl {
+                    attrs: Vec::new(),
+                    is_pub: false,
+                    is_pure: true,
+                    is_async: false,
+                    is_comptime: false,
+                    is_test: false,
+                    is_ghost: false,
+                    is_unsafe: false,
+                    name: helper_name.clone(),
+                    type_params: Vec::new(),
+                    type_param_bounds: BTreeMap::new(),
+                    params: vec![ParamDecl {
+                        name: "self".into(),
+                        is_inout: false,
+                        is_comptime: false,
+                        ty: TypeExpr::Named {
+                            name: r.name.clone(),
+                            version: None,
+                            args: Vec::new(),
+                            span: r.span,
+                        },
+                        predicate: None,
+                        span: r.span,
+                    }],
+                    ret_ty: Some(TypeExpr::Named {
+                        name: "Bool".into(),
+                        version: None,
+                        args: Vec::new(),
+                        span: wexpr.span,
+                    }),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    body: Block {
+                        stmts,
+                        tail: Some(Box::new(wexpr.clone())),
+                        span: wexpr.span,
+                    },
+                    span: wexpr.span,
+                };
+                cloned.items.push(Item::Fn(fdecl));
+                where_fns
+                    .entry(r.name.clone())
+                    .or_default()
+                    .push((disp_name, helper_name, wexpr.span));
+            }
+        }
+    }
+    (cloned, where_fns)
+}
+
+fn check_executable_state_machines(program: &Program) -> Vec<ModelCheckCaseResult> {
+    let mut fn_ret_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut fn_meta: BTreeMap<String, (bool, usize, Span)> = BTreeMap::new();
+    for item in &program.items {
+        match item {
+            Item::Fn(f) => {
+                fn_meta.insert(f.name.clone(), (f.is_pure, f.params.len(), f.span));
+                if let Some(rt) = &f.ret_ty {
+                    fn_ret_names.insert(f.name.clone(), rt.display_name());
+                }
+            }
+            Item::Impl(imp) => {
+                let tname = imp.target_ty.display_name();
+                for m in &imp.methods {
+                    let qname = format!("{}.{}", tname, m.name);
+                    fn_meta.insert(qname.clone(), (m.is_pure, m.params.len(), m.span));
+                    if let Some(rt) = &m.ret_ty {
+                        let rdisp = if rt.display_name() == "Self" {
+                            tname.clone()
+                        } else {
+                            rt.display_name()
+                        };
+                        fn_ret_names.insert(qname, rdisp);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut specs: Vec<Result<ExecutableModelSpec, (String, String, Span, String)>> = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Impl(imp) => {
+                let tname = imp.target_ty.display_name();
+                let mut idx = 0usize;
+                for attr in &imp.attrs {
+                    if attr.name == "model_check" {
+                        let def_case = if idx == 0 {
+                            "state_machine_safety".to_string()
+                        } else {
+                            format!("state_machine_safety_{}", idx)
+                        };
+                        idx += 1;
+                        match parse_model_check_attr(attr, Some(tname.clone()), def_case.clone(), &fn_ret_names) {
+                            Ok(s) => specs.push(Ok(s)),
+                            Err((sp, msg)) => specs.push(Err((tname.clone(), def_case, sp, msg))),
+                        }
+                    }
+                }
+            }
+            Item::Fn(f) => {
+                let mut idx = 0usize;
+                for attr in &f.attrs {
+                    if attr.name == "model_check" {
+                        let def_case = if idx == 0 {
+                            f.name.clone()
+                        } else {
+                            format!("{}_{}", f.name, idx)
+                        };
+                        idx += 1;
+                        match parse_model_check_attr(attr, None, def_case.clone(), &fn_ret_names) {
+                            Ok(s) => specs.push(Ok(s)),
+                            Err((sp, msg)) => specs.push(Err((f.name.clone(), def_case, sp, msg))),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if specs.is_empty() {
+        return Vec::new();
+    }
+
+    let mut target_records = BTreeSet::new();
+    for sp in &specs {
+        if let Ok(s) = sp {
+            target_records.insert(s.machine_name.clone());
+        }
+    }
+    let (synth_prog, record_where_fns) = synthesize_record_where_helpers(program, &target_records);
+    let mir = tenon_mir::lower_program_to_mir(&synth_prog);
+
+    let mut results = Vec::with_capacity(specs.len());
+    for sp in specs {
+        match sp {
+            Err((proto, case, span, msg)) => {
+                results.push(unknown_case(&proto, &case, false, None, 0, span, msg));
+            }
+            Ok(spec) => {
+                results.push(explore_mir_state_machine(
+                    &mir,
+                    &spec,
+                    &fn_meta,
+                    record_where_fns.get(&spec.machine_name).map(|v| v.as_slice()).unwrap_or(&[]),
+                ));
+            }
+        }
+    }
+    results
+}
+
+fn check_mir_fn_ready(
+    mir: &tenon_mir::MirProgram,
+    fn_meta: &BTreeMap<String, (bool, usize, Span)>,
+    fn_name: &str,
+    allowed_arities: &[usize],
+    fallback_span: Span,
+    role: &str,
+) -> Result<(usize, Span), (Span, String)> {
+    let (is_pure, arity, span) = fn_meta.get(fn_name).copied().ok_or_else(|| {
+        (
+            fallback_span,
+            format!("`@model_check` {} function `{}` not found", role, fn_name),
+        )
+    })?;
+    if !is_pure {
+        return Err((
+            span,
+            format!(
+                "`@model_check` {} function `{}` must be declared `pure fn`",
+                role, fn_name
+            ),
+        ));
+    }
+    if !allowed_arities.contains(&arity) {
+        return Err((
+            span,
+            format!(
+                "`@model_check` {} function `{}` has {} param(s), expected one of {:?}",
+                role, fn_name, arity, allowed_arities
+            ),
+        ));
+    }
+    let mf = mir
+        .functions
+        .iter()
+        .find(|f| f.name == fn_name)
+        .ok_or_else(|| {
+            (
+                span,
+                format!(
+                    "`@model_check` {} function `{}` was not lowered to MIR (generic or ghost function unsupported)",
+                    role, fn_name
+                ),
+            )
+        })?;
+    if let Err(errs) = tenon_mir::verify_mir_fn(mf) {
+        let joined = errs
+            .into_iter()
+            .map(|e| e.message)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err((
+            span,
+            format!("MIR IR verification failed for `{}`: {}", fn_name, joined),
+        ));
+    }
+    Ok((arity, span))
+}
+
+fn explore_mir_state_machine(
+    mir: &tenon_mir::MirProgram,
+    spec: &ExecutableModelSpec,
+    fn_meta: &BTreeMap<String, (bool, usize, Span)>,
+    record_where_fns: &[(String, String, Span)],
+) -> ModelCheckCaseResult {
+    let expect_violation = spec.expect_violation.is_some();
+    let exp_inv = spec.expect_violation.clone();
+
+    if let Err((sp, msg)) = check_mir_fn_ready(mir, fn_meta, &spec.init_fn, &[0], spec.span, "init") {
+        return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+    }
+    let events_arity = match check_mir_fn_ready(mir, fn_meta, &spec.events_fn, &[0, 1], spec.span, "events") {
+        Ok((a, _)) => a,
+        Err((sp, msg)) => {
+            return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+        }
+    };
+    if let Err((sp, msg)) = check_mir_fn_ready(mir, fn_meta, &spec.step_fn, &[2], spec.span, "step") {
+        return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+    }
+
+    let mut state_invs: Vec<(String, String, Span)> = Vec::new();
+    let mut action_invs: Vec<(String, String, Span)> = Vec::new();
+    for (disp, helper, sp) in record_where_fns {
+        if let Some(mf) = mir.functions.iter().find(|f| f.name == *helper) {
+            if let Err(errs) = tenon_mir::verify_mir_fn(mf) {
+                let joined = errs.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ");
+                return unknown_case(
+                    &spec.machine_name,
+                    &spec.case_name,
+                    expect_violation,
+                    exp_inv,
+                    0,
+                    *sp,
+                    format!("MIR IR verification failed for record where-clause `{}`: {}", disp, joined),
+                );
+            }
+            state_invs.push((disp.clone(), helper.clone(), *sp));
+        }
+    }
+    for inv in &spec.invariants {
+        match check_mir_fn_ready(mir, fn_meta, inv, &[1, 3], spec.span, "invariant") {
+            Ok((1, sp)) => state_invs.push((inv.clone(), inv.clone(), sp)),
+            Ok((3, sp)) => action_invs.push((inv.clone(), inv.clone(), sp)),
+            Ok(_) => unreachable!(),
+            Err((sp, msg)) => {
+                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+            }
+        }
+    }
+
+    let mut witness_fns: Vec<(String, Span)> = Vec::new();
+    for w in &spec.witnesses {
+        match check_mir_fn_ready(mir, fn_meta, w, &[1], spec.span, "witness") {
+            Ok((_, sp)) => witness_fns.push((w.clone(), sp)),
+            Err((sp, msg)) => {
+                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+            }
+        }
+    }
+
+    let init_state = match tenon_mir::eval_mir_fn(mir, &spec.init_fn, &[]) {
+        Ok(v) => v,
+        Err(e) => {
+            return unknown_case(
+                &spec.machine_name,
+                &spec.case_name,
+                expect_violation,
+                exp_inv,
+                0,
+                spec.span,
+                format!("MIR evaluation failed in init `{}`: {}", spec.init_fn, e),
+            );
+        }
+    };
+
+    let mut visited: BTreeSet<tenon_mir::MirValue> = BTreeSet::new();
+    let mut queue: VecDeque<(tenon_mir::MirValue, Vec<String>, Vec<String>, Vec<String>)> =
+        VecDeque::new();
+    let init_snap = init_state.format_tenon_expr();
+    visited.insert(init_state.clone());
+    queue.push_back((
+        init_state,
+        vec!["Init".into()],
+        Vec::new(),
+        vec![init_snap],
+    ));
+
+    let mut witnesses_hit: BTreeSet<String> = BTreeSet::new();
+    let mut truncated = false;
+    let mut dropped_successors = 0usize;
+
+    let make_ce = |inv_name: String,
+                   inv_span: Span,
+                   trace: Vec<String>,
+                   ev_exprs: Vec<String>,
+                   snaps: Vec<String>,
+                   explored: usize|
+     -> ModelCheckCaseResult {
+        let (passed, reason) = match &exp_inv {
+            Some(expected) => {
+                if &inv_name == expected {
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some(format!(
+                            "violated invariant `{}`, but negative control expected `{}`",
+                            inv_name, expected
+                        )),
+                    )
+                }
+            }
+            None => (
+                false,
+                Some(format!(
+                    "executable state-machine invariant `{}` violated in `{}`",
+                    inv_name, spec.machine_name
+                )),
+            ),
+        };
+        ModelCheckCaseResult {
+            protocol: spec.machine_name.clone(),
+            case_name: spec.case_name.clone(),
+            expect_violation,
+            passed,
+            verdict: ModelCheckVerdict::CounterexampleFound,
+            states_explored: explored,
+            violated_invariant: Some(inv_name),
+            expected_invariant: exp_inv.clone(),
+            fault_traversed: if expect_violation { Some(true) } else { None },
+            reason,
+            diagnostic_span: Some(inv_span),
+            counterexample_trace: trace,
+            counterexample_events: ev_exprs,
+            counterexample_states: snaps,
+        }
+    };
+
+    while let Some((state, trace, ev_exprs, snaps)) = queue.pop_front() {
+        // 1. Check all single-state invariants & record `where` clauses
+        for (inv_disp, inv_fn, inv_span) in &state_invs {
+            match tenon_mir::eval_mir_fn(mir, inv_fn, std::slice::from_ref(&state)) {
+                Ok(tenon_mir::MirValue::Bool(true)) => {}
+                Ok(tenon_mir::MirValue::Bool(false)) => {
+                    return make_ce(
+                        inv_disp.clone(),
+                        *inv_span,
+                        trace,
+                        ev_exprs,
+                        snaps,
+                        visited.len(),
+                    );
+                }
+                Ok(other) => {
+                    return unknown_case(
+                        &spec.machine_name,
+                        &spec.case_name,
+                        expect_violation,
+                        exp_inv,
+                        visited.len(),
+                        *inv_span,
+                        format!(
+                            "invariant `{}` returned non-Bool `{}`",
+                            inv_disp,
+                            other.format_tenon_expr()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    return unknown_case(
+                        &spec.machine_name,
+                        &spec.case_name,
+                        expect_violation,
+                        exp_inv,
+                        visited.len(),
+                        *inv_span,
+                        format!("MIR evaluation failed in invariant `{}`: {}", inv_disp, e),
+                    );
+                }
+            }
+        }
+
+        // 2. Track witness reachability
+        for (w_fn, w_span) in &witness_fns {
+            if !witnesses_hit.contains(w_fn) {
+                match tenon_mir::eval_mir_fn(mir, w_fn, std::slice::from_ref(&state)) {
+                    Ok(tenon_mir::MirValue::Bool(true)) => {
+                        witnesses_hit.insert(w_fn.clone());
+                    }
+                    Ok(tenon_mir::MirValue::Bool(false)) => {}
+                    Ok(other) => {
+                        return unknown_case(
+                            &spec.machine_name,
+                            &spec.case_name,
+                            expect_violation,
+                            exp_inv,
+                            visited.len(),
+                            *w_span,
+                            format!(
+                                "witness `{}` returned non-Bool `{}`",
+                                w_fn,
+                                other.format_tenon_expr()
+                            ),
+                        );
+                    }
+                    Err(e) => {
+                        return unknown_case(
+                            &spec.machine_name,
+                            &spec.case_name,
+                            expect_violation,
+                            exp_inv,
+                            visited.len(),
+                            *w_span,
+                            format!("MIR evaluation failed in witness `{}`: {}", w_fn, e),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Enumerate finite input events from `events()` or `events(state)`
+        let ev_args: Vec<tenon_mir::MirValue> = if events_arity == 0 {
+            Vec::new()
+        } else {
+            vec![state.clone()]
+        };
+        let ev_list = match tenon_mir::eval_mir_fn(mir, &spec.events_fn, &ev_args) {
+            Ok(tenon_mir::MirValue::List(xs)) => xs,
+            Ok(other) => {
+                return unknown_case(
+                    &spec.machine_name,
+                    &spec.case_name,
+                    expect_violation,
+                    exp_inv,
+                    visited.len(),
+                    spec.span,
+                    format!(
+                        "`events` function `{}` returned non-List `{}`",
+                        spec.events_fn,
+                        other.format_tenon_expr()
+                    ),
+                );
+            }
+            Err(e) => {
+                return unknown_case(
+                    &spec.machine_name,
+                    &spec.case_name,
+                    expect_violation,
+                    exp_inv,
+                    visited.len(),
+                    spec.span,
+                    format!("MIR evaluation failed in events `{}`: {}", spec.events_fn, e),
+                );
+            }
+        };
+
+        // 4. Execute the EXACT production `step(state, ev)` over shared MIR!
+        for ev in ev_list {
+            let ev_expr = ev.format_tenon_expr();
+            let step_res = match tenon_mir::eval_mir_fn(
+                mir,
+                &spec.step_fn,
+                &[state.clone(), ev.clone()],
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    return unknown_case(
+                        &spec.machine_name,
+                        &spec.case_name,
+                        expect_violation,
+                        exp_inv,
+                        visited.len(),
+                        spec.span,
+                        format!(
+                            "MIR evaluation failed in `{}` on event `{}`: {}",
+                            spec.step_fn, ev_expr, e
+                        ),
+                    );
+                }
+            };
+            match step_res {
+                tenon_mir::MirValue::Enum {
+                    variant,
+                    mut fields,
+                    ..
+                } if variant == "Ok" && fields.len() == 1 => {
+                    let next = fields.remove(0);
+                    let next_snap = next.format_tenon_expr();
+                    let mut next_trace = trace.clone();
+                    next_trace.push(ev_expr.clone());
+                    let mut next_evs = ev_exprs.clone();
+                    next_evs.push(ev_expr.clone());
+                    let mut next_snaps = snaps.clone();
+                    next_snaps.push(next_snap);
+
+                    // Check all two-state action invariants `(prev, ev, next) -> Bool`
+                    for (ainv_disp, ainv_fn, ainv_span) in &action_invs {
+                        match tenon_mir::eval_mir_fn(
+                            mir,
+                            ainv_fn,
+                            &[state.clone(), ev.clone(), next.clone()],
+                        ) {
+                            Ok(tenon_mir::MirValue::Bool(true)) => {}
+                            Ok(tenon_mir::MirValue::Bool(false)) => {
+                                return make_ce(
+                                    ainv_disp.clone(),
+                                    *ainv_span,
+                                    next_trace,
+                                    next_evs,
+                                    next_snaps,
+                                    visited.len(),
+                                );
+                            }
+                            Ok(other) => {
+                                return unknown_case(
+                                    &spec.machine_name,
+                                    &spec.case_name,
+                                    expect_violation,
+                                    exp_inv,
+                                    visited.len(),
+                                    *ainv_span,
+                                    format!(
+                                        "action invariant `{}` returned non-Bool `{}`",
+                                        ainv_disp,
+                                        other.format_tenon_expr()
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                return unknown_case(
+                                    &spec.machine_name,
+                                    &spec.case_name,
+                                    expect_violation,
+                                    exp_inv,
+                                    visited.len(),
+                                    *ainv_span,
+                                    format!(
+                                        "MIR evaluation failed in action invariant `{}`: {}",
+                                        ainv_disp, e
+                                    ),
+                                );
+                            }
+                        }
+                    }
+
+                    if !visited.contains(&next) {
+                        if visited.len() >= spec.max_states {
+                            truncated = true;
+                            dropped_successors += 1;
+                            continue;
+                        }
+                        visited.insert(next.clone());
+                        queue.push_back((next, next_trace, next_evs, next_snaps));
+                    }
+                }
+                tenon_mir::MirValue::Enum { variant, .. } if variant == "Err" => {
+                    // Cleanly rejected / disabled event in this state (ADR-0004 §3).
+                }
+                other => {
+                    return unknown_case(
+                        &spec.machine_name,
+                        &spec.case_name,
+                        expect_violation,
+                        exp_inv,
+                        visited.len(),
+                        spec.span,
+                        format!(
+                            "`{}` must return `Result[Self, Rejection]` (`Ok`/`Err`), got `{}`",
+                            spec.step_fn,
+                            other.format_tenon_expr()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    if truncated {
+        return unknown_case(
+            &spec.machine_name,
+            &spec.case_name,
+            expect_violation,
+            exp_inv,
+            visited.len(),
+            spec.span,
+            format!(
+                "executable StateMachine budget exhausted at {} states ({} unexplored successor edge(s) truncated); verdict is Unknown",
+                spec.max_states, dropped_successors
+            ),
+        );
+    }
+
+    // Check reachability witnesses on safe exhaustive runs
+    if !expect_violation {
+        for (w_fn, w_span) in &witness_fns {
+            if !witnesses_hit.contains(w_fn) {
+                return ModelCheckCaseResult {
+                    protocol: spec.machine_name.clone(),
+                    case_name: spec.case_name.clone(),
+                    expect_violation: false,
+                    passed: false,
+                    verdict: ModelCheckVerdict::CounterexampleFound,
+                    states_explored: visited.len(),
+                    violated_invariant: Some(format!("witness::{}", w_fn)),
+                    expected_invariant: None,
+                    fault_traversed: None,
+                    reason: Some(format!(
+                        "reachability witness `{}` was NEVER satisfied across all {} reachable states",
+                        w_fn,
+                        visited.len()
+                    )),
+                    diagnostic_span: Some(*w_span),
+                    counterexample_trace: Vec::new(),
+                    counterexample_events: Vec::new(),
+                    counterexample_states: Vec::new(),
+                };
+            }
+        }
+    }
+
+    let (passed, reason, span) = if let Some(expected) = &exp_inv {
+        (
+            false,
+            Some(format!(
+                "negative control expected violation of `{}`, but all {} reachable states satisfied every invariant",
+                expected,
+                visited.len()
+            )),
+            Some(spec.span),
+        )
+    } else {
+        (true, None, None)
+    };
+
+    ModelCheckCaseResult {
+        protocol: spec.machine_name.clone(),
+        case_name: spec.case_name.clone(),
+        expect_violation,
+        passed,
+        verdict: ModelCheckVerdict::ExhaustiveInModel,
+        states_explored: visited.len(),
+        violated_invariant: None,
+        expected_invariant: exp_inv,
+        fault_traversed: if expect_violation { Some(false) } else { None },
+        reason,
+        diagnostic_span: span,
+        counterexample_trace: Vec::new(),
+        counterexample_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }
@@ -1380,6 +2279,7 @@ where
                 reason: None,
                 diagnostic_span: None,
                 counterexample_trace: trace,
+                counterexample_events: Vec::new(),
                 counterexample_states: Vec::new(),
             };
         }
@@ -1409,6 +2309,7 @@ where
         },
         diagnostic_span: None,
         counterexample_trace: Vec::new(),
+        counterexample_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }

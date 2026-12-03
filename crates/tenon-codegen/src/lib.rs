@@ -726,6 +726,144 @@ pub(crate) fn scalar_kind_of_ty(
     }
 }
 
+/// Rewrites `self.<field>` references inside a `record` `where` clause into bare `<field>`
+/// identifiers so synthesized `Record::validate(f0, f1, ...)` constructors in both Cranelift JIT
+/// and LLVM AOT accept both `where epoch >= 1` and `where self.epoch >= 1`.
+pub(crate) fn rewrite_self_fields_to_idents(expr: &Expr, field_names: &BTreeSet<String>) -> Expr {
+    let span = expr.span;
+    let kind = match &expr.kind {
+        ExprKind::Field { target, field } => {
+            if let ExprKind::Ident(name) = &target.kind {
+                if name == "self" && field_names.contains(field) {
+                    return Expr {
+                        kind: ExprKind::Ident(field.clone()),
+                        span,
+                    };
+                }
+            }
+            ExprKind::Field {
+                target: Box::new(rewrite_self_fields_to_idents(target, field_names)),
+                field: field.clone(),
+            }
+        }
+        ExprKind::Binary { op, left, right } => ExprKind::Binary {
+            op: *op,
+            left: Box::new(rewrite_self_fields_to_idents(left, field_names)),
+            right: Box::new(rewrite_self_fields_to_idents(right, field_names)),
+        },
+        ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+            op: *op,
+            expr: Box::new(rewrite_self_fields_to_idents(inner, field_names)),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: Box::new(rewrite_self_fields_to_idents(callee, field_names)),
+            args: args
+                .iter()
+                .map(|a| CallArg {
+                    name: a.name.clone(),
+                    value: rewrite_self_fields_to_idents(&a.value, field_names),
+                })
+                .collect(),
+        },
+        ExprKind::TupleIndex { target, index } => ExprKind::TupleIndex {
+            target: Box::new(rewrite_self_fields_to_idents(target, field_names)),
+            index: *index,
+        },
+        ExprKind::Index { target, index } => ExprKind::Index {
+            target: Box::new(rewrite_self_fields_to_idents(target, field_names)),
+            index: Box::new(rewrite_self_fields_to_idents(index, field_names)),
+        },
+        ExprKind::Try(inner) => {
+            ExprKind::Try(Box::new(rewrite_self_fields_to_idents(inner, field_names)))
+        }
+        ExprKind::Range { start, end } => ExprKind::Range {
+            start: Box::new(rewrite_self_fields_to_idents(start, field_names)),
+            end: Box::new(rewrite_self_fields_to_idents(end, field_names)),
+        },
+        ExprKind::Cast { expr: inner, ty } => ExprKind::Cast {
+            expr: Box::new(rewrite_self_fields_to_idents(inner, field_names)),
+            ty: ty.clone(),
+        },
+        ExprKind::TryCast { expr: inner, ty } => ExprKind::TryCast {
+            expr: Box::new(rewrite_self_fields_to_idents(inner, field_names)),
+            ty: ty.clone(),
+        },
+        ExprKind::Tuple(es) => ExprKind::Tuple(
+            es.iter()
+                .map(|e| rewrite_self_fields_to_idents(e, field_names))
+                .collect(),
+        ),
+        ExprKind::List(es) => ExprKind::List(
+            es.iter()
+                .map(|e| rewrite_self_fields_to_idents(e, field_names))
+                .collect(),
+        ),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => ExprKind::If {
+            cond: Box::new(rewrite_self_fields_to_idents(cond, field_names)),
+            then_block: rewrite_self_fields_in_block(then_block, field_names),
+            else_branch: else_branch
+                .as_ref()
+                .map(|eb| Box::new(rewrite_self_fields_to_idents(eb, field_names))),
+        },
+        ExprKind::Match { scrutinee, arms } => ExprKind::Match {
+            scrutinee: Box::new(rewrite_self_fields_to_idents(scrutinee, field_names)),
+            arms: arms
+                .iter()
+                .map(|arm| MatchArm {
+                    patterns: arm.patterns.clone(),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|g| rewrite_self_fields_to_idents(g, field_names)),
+                    body: rewrite_self_fields_to_idents(&arm.body, field_names),
+                    span: arm.span,
+                })
+                .collect(),
+        },
+        ExprKind::Block(b) => ExprKind::Block(rewrite_self_fields_in_block(b, field_names)),
+        other => other.clone(),
+    };
+    Expr { kind, span }
+}
+
+fn rewrite_self_fields_in_block(blk: &Block, field_names: &BTreeSet<String>) -> Block {
+    Block {
+        stmts: blk
+            .stmts
+            .iter()
+            .map(|st| match st {
+                Stmt::Let {
+                    name,
+                    is_mut,
+                    ty,
+                    value,
+                    span,
+                } => Stmt::Let {
+                    name: name.clone(),
+                    is_mut: *is_mut,
+                    ty: ty.clone(),
+                    value: rewrite_self_fields_to_idents(value, field_names),
+                    span: *span,
+                },
+                Stmt::Expr { expr: e, span } => Stmt::Expr {
+                    expr: rewrite_self_fields_to_idents(e, field_names),
+                    span: *span,
+                },
+                other => other.clone(),
+            })
+            .collect(),
+        tail: blk
+            .tail
+            .as_ref()
+            .map(|t| Box::new(rewrite_self_fields_to_idents(t, field_names))),
+        span: blk.span,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FieldLayout {
     name: String,
@@ -1860,9 +1998,12 @@ impl JitProgram {
                     }
                 }
 
+                let rec_field_names: BTreeSet<String> =
+                    layout.fields.iter().map(|f| f.name.clone()).collect();
                 for wc in &layout.where_clauses {
+                    let rewritten_wc = rewrite_self_fields_to_idents(wc, &rec_field_names);
                     let mut temps = Vec::new();
-                    let cond_val = lower.lower_expr_borrowed(wc, &mut temps)?;
+                    let cond_val = lower.lower_expr_borrowed(&rewritten_wc, &mut temps)?;
                     lower.flush_temps(&temps);
                     let zero = lower.builder.ins().iconst(types::I64, 0);
                     let ok = lower.builder.ins().icmp(IntCC::NotEqual, cond_val, zero);

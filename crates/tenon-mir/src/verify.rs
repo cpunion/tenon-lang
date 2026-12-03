@@ -394,10 +394,17 @@ pub fn inst_def(inst: &MirInst) -> Option<(MirVal, MirType)> {
         MirInst::BinOp { dst, ty, .. } => Some((*dst, *ty)),
         MirInst::LoadIndex { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::CastInt { dst, .. } => Some((*dst, MirType::Int)),
-        MirInst::AllocRecord { dst, .. } => Some((*dst, MirType::Any)),
+        MirInst::AllocRecord { dst, .. }
+        | MirInst::AllocEnum { dst, .. }
+        | MirInst::AllocTuple { dst, .. }
+        | MirInst::AllocList { dst, .. } => Some((*dst, MirType::Any)),
+        MirInst::EnumTagEq { dst, .. } => Some((*dst, MirType::Bool)),
+        MirInst::EnumFieldLoad { dst, ty, .. } | MirInst::TupleLoad { dst, ty, .. } => {
+            Some((*dst, *ty))
+        }
         MirInst::FieldLoad { dst, ty, .. } => Some((*dst, *ty)),
         MirInst::FieldStore { dst, .. } => Some((*dst, MirType::Any)),
-        MirInst::Call { dst, ty, .. } => Some((*dst, *ty)),
+        MirInst::Call { dst, ty, .. } | MirInst::MethodCall { dst, ty, .. } => Some((*dst, *ty)),
         MirInst::Unsupported { dst, .. } => Some((*dst, MirType::Any)),
         MirInst::StoreLocal { .. } | MirInst::StoreIndex { .. } | MirInst::RcMove { .. } => None,
     }
@@ -412,9 +419,20 @@ pub fn inst_uses(inst: &MirInst) -> Vec<MirVal> {
         MirInst::StoreIndex { index, val, .. } => vec![*index, *val],
         MirInst::CastInt { operand, .. } => vec![*operand],
         MirInst::AllocRecord { fields, .. } => fields.iter().map(|(_, v)| *v).collect(),
+        MirInst::AllocEnum { fields, .. } => fields.clone(),
+        MirInst::EnumTagEq { target, .. }
+        | MirInst::EnumFieldLoad { target, .. }
+        | MirInst::TupleLoad { target, .. } => vec![*target],
+        MirInst::AllocTuple { elems, .. } | MirInst::AllocList { elems, .. } => elems.clone(),
         MirInst::FieldLoad { target, .. } => vec![*target],
         MirInst::FieldStore { target, val, .. } => vec![*target, *val],
         MirInst::Call { args, .. } => args.clone(),
+        MirInst::MethodCall { receiver, args, .. } => {
+            let mut v = Vec::with_capacity(args.len() + 1);
+            v.push(*receiver);
+            v.extend(args.iter().copied());
+            v
+        }
         MirInst::ConstInt { .. }
         | MirInst::ConstFloat { .. }
         | MirInst::ConstBool { .. }
