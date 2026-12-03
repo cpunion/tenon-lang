@@ -315,6 +315,14 @@ impl VarBuilder {
         Ok(GpuTensor.view_2d(self.mmap_buf, off, dtype, rows, cols))
     }
 
+    pub pure fn tensor_3d(self, name Text, dtype Int, d0 Int, d1 Int, d2 Int) Result[GpuTensor, Text] {
+        let off = self.find_offset(name)
+        if off < 0 {
+            return Err("VarBuilder: missing tensor `" ++ self.full_name(name) ++ "`")
+        }
+        Ok(GpuTensor.view_3d(self.mmap_buf, off, dtype, d0, d1, d2))
+    }
+
     pub pure fn tensor_4d(self, name Text, dtype Int, n Int, h Int, w Int, c Int) Result[GpuTensor, Text] {
         let off = self.find_offset(name)
         if off < 0 {

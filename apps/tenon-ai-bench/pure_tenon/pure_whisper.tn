@@ -1,0 +1,881 @@
+// apps/tenon-ai-bench/pure_tenon/pure_whisper.tn
+// 100% Pure-Tenon Metal Whisper ASR (`openai/whisper-tiny`, FP16 GPU) — Composed with `gpu_nn.tn`!
+//
+// ZERO Python, ZERO PyTorch, ZERO whisper.cpp, ZERO MPSGraph, ZERO external DSP/tokenizer libs:
+//   - Pure-Tenon RIFF/WAVE 16-bit PCM loader & 30s reflect padder (`formats/whisper_audio.tn`)
+//   - Pure-Tenon Metal `@kernel` GPU Log-Mel Spectrogram (STFT 400-pt + Slaney 80-mel + log10 + norm -> FP16)
+//   - Zero-copy `.safetensors` mmap + single-dispatch GPU F32->F16 weight cast (`VarBuilder.from_safetensors`)
+//   - Whisper Audio Encoder composed as ONE PyTorch-style `Sequential`:
+//       `Conv1d(80->384, s=1) -> GELUExact -> Conv1d(384->384, s=2) -> GELUExact -> WhisperPosAdd -> 4x WhisperEncoderBlock -> LayerNorm`
+//   - Whisper Text Decoder composed as `Sequential` of 4x `WhisperDecoderBlock` with:
+//       * Zero-copy Self-Attention KV Cache (`[448, 384]` per layer)
+//       * Precomputed Cross-Attention K/V Cache (`[1500, 384]` per layer, computed once in Encoder CommandBuffer)
+//       * Tied `embed_tokens` FP16 GEMV -> FP32 logits + 2-stage GPU Argmax
+//   - Pure-Tenon GPT-2 byte-level BPE decoder reading `vocab.json` directly
+//
+// Usage:
+//   PURE_BENCH_MODE=whisper PURE_WHISPER_MODEL=/tmp/models/whisper-tiny PURE_WHISPER_AUDIO=/opt/homebrew/share/whisper-cpp/jfk.wav /tmp/pure_tenon_ai
+//   PURE_WHISPER_MODEL=/tmp/models/whisper-tiny PURE_WHISPER_AUDIO=/opt/homebrew/share/whisper-cpp/jfk.wav /tmp/pure_whisper_tenon
+
+import "std/core/types.tn"
+import "std/os/io.tn"
+import "std/text/text.tn"
+import "std/text/builder.tn"
+import "std/math/math.tn"
+import "std/math/fft.tn"
+import "gpu_rt.tn"
+import "../formats/pure_safetensors.tn"
+import "../formats/tensor_nn.tn"
+import "../formats/whisper_audio.tn"
+import "gpu_nn.tn"
+
+pub const WHISPER_D_MODEL     Int   = 384
+pub const WHISPER_N_HEADS     Int   = 6
+pub const WHISPER_HEAD_DIM    Int   = 64
+pub const WHISPER_D_FF        Int   = 1536
+pub const WHISPER_ENC_LAYERS  Int   = 4
+pub const WHISPER_DEC_LAYERS  Int   = 4
+pub const WHISPER_ENC_SEQ     Int   = 1500
+pub const WHISPER_DEC_MAX_SEQ Int   = 448
+pub const WHISPER_VOCAB_SIZE  Int   = 51865
+pub const WHISPER_LN_EPS      Float = 0.00001
+pub const WHISPER_ATTN_SCALE  Float = 0.125 // 1 / sqrt(64)
+
+// =========================================================================
+// 1. Composable `GpuModule` Blocks for Whisper Encoder & Decoder
+// =========================================================================
+
+/// Adds learned/sinusoidal encoder positional embedding `[1500, 384]` in-place (`x += pos_emb`).
+pub record WhisperPosAdd {
+    pos_emb GpuTensor
+}
+
+impl GpuModule for WhisperPosAdd {
+    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+        let n = x.numel()
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                ctx.pipes.add_vec_f16,
+                x.buf, x.off, self.pos_emb.buf, self.pos_emb.off, x.buf, x.off, 0, 0, 0, 0, 0, 0, 3,
+                n, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                ceil_div(n, 256), 1, 1, 256, 1, 1,
+            )
+        }
+        x
+    }
+}
+
+/// Complete Whisper Audio Encoder Transformer Block (`impl GpuModule` for `Sequential`!).
+pub record WhisperEncoderBlock {
+    self_attn_ln LayerNorm
+    q_proj       Linear
+    k_proj       Linear
+    v_proj       Linear
+    out_proj     Linear
+    final_ln     LayerNorm
+    fc1          Linear
+    gelu         GELUExact
+    fc2          Linear
+}
+
+impl WhisperEncoderBlock {
+    pub pure fn load(vb VarBuilder) Result[WhisperEncoderBlock, Text] {
+        let sa_ln = match LayerNorm.load(vb.pp("self_attn_layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) {
+            Ok(x) => x
+            Err(e) => { return Err(e) }
+        }
+        let sa = vb.pp("self_attn")
+        let q = match Linear.load(sa.pp("q_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let k = match Linear.load(sa.pp("k_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let v = match Linear.load(sa.pp("v_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let o = match Linear.load(sa.pp("out_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let f_ln = match LayerNorm.load(vb.pp("final_layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) {
+            Ok(x) => x
+            Err(e) => { return Err(e) }
+        }
+        let fc1 = match Linear.load(vb.pp("fc1"), WHISPER_D_MODEL, WHISPER_D_FF, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let fc2 = match Linear.load(vb.pp("fc2"), WHISPER_D_FF, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        Ok(WhisperEncoderBlock {
+            self_attn_ln = sa_ln,
+            q_proj = q,
+            k_proj = k,
+            v_proj = v,
+            out_proj = o,
+            final_ln = f_ln,
+            fc1 = fc1,
+            gelu = GELUExact {},
+            fc2 = fc2,
+        })
+    }
+}
+
+impl GpuModule for WhisperEncoderBlock {
+    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+        let seq = x.d0
+        let mark = ctx.arena.mark()
+        let xn = self.self_attn_ln.forward(ctx, x)
+        let q = self.q_proj.forward(ctx, xn)
+        let k = self.k_proj.forward(ctx, xn)
+        let v = self.v_proj.forward(ctx, xn)
+        let attn = ctx.arena.alloc_2d(DTYPE_F16, seq, WHISPER_D_MODEL)
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                ctx.pipes.mha_d64,
+                q.buf, q.off, k.buf, k.off, v.buf, v.off, attn.buf, attn.off, 0, 0, 0, 0, 4,
+                seq, seq, WHISPER_N_HEADS, 0, 0, 0, 0, 0, WHISPER_ATTN_SCALE, 0.0, 0.0, 0.0,
+                ceil_div(seq, 4), WHISPER_N_HEADS, 1, 128, 1, 1,
+            )
+        }
+        let _ = self.out_proj.forward_add(ctx, attn, x)
+        ctx.arena.rewind(mark)
+
+        let fn_ = self.final_ln.forward(ctx, x)
+        let h = self.fc1.forward(ctx, fn_)
+        let g = self.gelu.forward(ctx, h)
+        let _ = self.fc2.forward_add(ctx, g, x)
+        ctx.arena.rewind(mark)
+        x
+    }
+}
+
+/// Complete Whisper Text Decoder Transformer Block (`impl GpuModule` for `Sequential`!)
+/// with zero-copy Self-Attention KV cache & precomputed Cross-Attention K/V cache!
+pub record WhisperDecoderBlock {
+    self_attn_ln   LayerNorm
+    self_q         Linear
+    self_k_proj    Linear
+    self_v_proj    Linear
+    self_out       Linear
+    cross_attn_ln  LayerNorm
+    cross_q        Linear
+    cross_out      Linear
+    final_ln       LayerNorm
+    fc1            Linear
+    gelu           GELUExact
+    fc2            Linear
+    // Persistent per-layer KV cache views
+    self_k_cache   GpuTensor // [448, 384] FP16
+    self_v_cache   GpuTensor // [448, 384] FP16
+    cross_k_cache  GpuTensor // [1500, 384] FP16
+    cross_v_cache  GpuTensor // [1500, 384] FP16
+}
+
+impl WhisperDecoderBlock {
+    pub pure fn load(
+        vb VarBuilder,
+        self_k_cache GpuTensor,
+        self_v_cache GpuTensor,
+        cross_k_cache GpuTensor,
+        cross_v_cache GpuTensor,
+    ) Result[WhisperDecoderBlock, Text] {
+        let sa_ln = match LayerNorm.load(vb.pp("self_attn_layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+        let sa = vb.pp("self_attn")
+        let sq = match Linear.load(sa.pp("q_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let sk = match Linear.load(sa.pp("k_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, false) { Ok(x) => x Err(e) => { return Err(e) } }
+        let sv = match Linear.load(sa.pp("v_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let so = match Linear.load(sa.pp("out_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+
+        let ca_ln = match LayerNorm.load(vb.pp("encoder_attn_layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+        let ca = vb.pp("encoder_attn")
+        let cq = match Linear.load(ca.pp("q_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let co = match Linear.load(ca.pp("out_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+
+        let f_ln = match LayerNorm.load(vb.pp("final_layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) { Ok(x) => x Err(e) => { return Err(e) } }
+        let fc1 = match Linear.load(vb.pp("fc1"), WHISPER_D_MODEL, WHISPER_D_FF, true) { Ok(x) => x Err(e) => { return Err(e) } }
+        let fc2 = match Linear.load(vb.pp("fc2"), WHISPER_D_FF, WHISPER_D_MODEL, true) { Ok(x) => x Err(e) => { return Err(e) } }
+
+        Ok(WhisperDecoderBlock {
+            self_attn_ln = sa_ln,
+            self_q = sq,
+            self_k_proj = sk,
+            self_v_proj = sv,
+            self_out = so,
+            cross_attn_ln = ca_ln,
+            cross_q = cq,
+            cross_out = co,
+            final_ln = f_ln,
+            fc1 = fc1,
+            gelu = GELUExact {},
+            fc2 = fc2,
+            self_k_cache = self_k_cache,
+            self_v_cache = self_v_cache,
+            cross_k_cache = cross_k_cache,
+            cross_v_cache = cross_v_cache,
+        })
+    }
+}
+
+impl GpuModule for WhisperDecoderBlock {
+    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+        let n_tok = x.d0
+        let start_pos = ctx.prefill_start
+        let kv_len = start_pos + n_tok
+        let causal = if n_tok > 1 { 1 } else { 0 }
+        let row_bytes = WHISPER_D_MODEL * 2
+        let mark = ctx.arena.mark()
+
+        // 1. Causal Self-Attention with Zero-Copy KV Cache Write
+        let xn = self.self_attn_ln.forward(ctx, x)
+        let q = self.self_q.forward(ctx, xn)
+        let k_dst = GpuTensor.view_2d(self.self_k_cache.buf, self.self_k_cache.off + start_pos * row_bytes, DTYPE_F16, n_tok, WHISPER_D_MODEL)
+        let v_dst = GpuTensor.view_2d(self.self_v_cache.buf, self.self_v_cache.off + start_pos * row_bytes, DTYPE_F16, n_tok, WHISPER_D_MODEL)
+        let _ = self.self_k_proj.forward_into(ctx, xn, k_dst)
+        let _ = self.self_v_proj.forward_into(ctx, xn, v_dst)
+        let attn = ctx.arena.alloc_2d(DTYPE_F16, n_tok, WHISPER_D_MODEL)
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                ctx.pipes.mha_d64,
+                q.buf, q.off, self.self_k_cache.buf, self.self_k_cache.off, self.self_v_cache.buf, self.self_v_cache.off, attn.buf, attn.off, 0, 0, 0, 0, 4,
+                n_tok, kv_len, WHISPER_N_HEADS, causal, 0, 0, 0, 0, WHISPER_ATTN_SCALE, 0.0, 0.0, 0.0,
+                ceil_div(n_tok, 4), WHISPER_N_HEADS, 1, 128, 1, 1,
+            )
+        }
+        let _ = self.self_out.forward_add(ctx, attn, x)
+        ctx.arena.rewind(mark)
+
+        // 2. Encoder-Decoder Cross-Attention using Precomputed Cross-K/V Cache
+        let xn2 = self.cross_attn_ln.forward(ctx, x)
+        let qc = self.cross_q.forward(ctx, xn2)
+        let attnc = ctx.arena.alloc_2d(DTYPE_F16, n_tok, WHISPER_D_MODEL)
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                ctx.pipes.mha_d64,
+                qc.buf, qc.off, self.cross_k_cache.buf, self.cross_k_cache.off, self.cross_v_cache.buf, self.cross_v_cache.off, attnc.buf, attnc.off, 0, 0, 0, 0, 4,
+                n_tok, WHISPER_ENC_SEQ, WHISPER_N_HEADS, 0, 0, 0, 0, 0, WHISPER_ATTN_SCALE, 0.0, 0.0, 0.0,
+                ceil_div(n_tok, 4), WHISPER_N_HEADS, 1, 128, 1, 1,
+            )
+        }
+        let _ = self.cross_out.forward_add(ctx, attnc, x)
+        ctx.arena.rewind(mark)
+
+        // 3. Feed-Forward Network (`fc1 -> exact GELU -> fc2 + residual`)
+        let fn_ = self.final_ln.forward(ctx, x)
+        let h = self.fc1.forward(ctx, fn_)
+        let g = self.gelu.forward(ctx, h)
+        let _ = self.fc2.forward_add(ctx, g, x)
+        ctx.arena.rewind(mark)
+        x
+    }
+}
+
+// =========================================================================
+// 2. Complete Pure-Tenon Whisper Model & Inference Engine
+// =========================================================================
+
+pub record PureWhisperModel {
+    weights_buf   Int
+    ctx           GpuContext
+    vocab         WhisperVocab
+    // Composed Encoder & Decoder (`Sequential` of `dyn GpuModule`!)
+    enc_seq       Sequential
+    dec_seq       Sequential
+    dec_tok_emb   GpuTensor
+    dec_pos_emb   GpuTensor
+    dec_ln        LayerNorm
+    lm_head       Linear
+    // Cross-attention K/V projections (run ONCE per audio right after encoder!)
+    cross_k_projs List[Linear]
+    cross_v_projs List[Linear]
+    cross_k_views List[GpuTensor]
+    cross_v_views List[GpuTensor]
+    // Persistent GPU buffers (Mel front-end, KV caches, decoder I/O)
+    b_sig         Int
+    b_mel_tbl     Int
+    b_mel_filters Int
+    b_mel_f32     Int
+    b_frame_max   Int
+    b_gmax        Int
+    b_mel_f16     Int
+    b_self_k      Int
+    b_self_v      Int
+    b_cross_k     Int
+    b_cross_v     Int
+    b_dec_ids     Int
+    b_dec_x       Int
+    b_logits      Int
+}
+
+pub record WhisperResult {
+    text       Text
+    tokens     List[Int]
+    audio_sec  Float
+    wav_ms     Float
+    encode_ms  Float
+    decode_ms  Float
+    total_ms   Float
+}
+
+fn whisper_read_file(path Text) Result[Bytes, Text] {
+    let h = gpu_mmap_file(path)
+    if h == 0 {
+        return Err("Failed to open file: " ++ path)
+    }
+    let sz = gpu_mmap_size(h)
+    let data = gpu_mmap_read_bytes(h, 0, sz)
+    gpu_buf_free(h)
+    Ok(data)
+}
+
+pure fn build_gpu_mel_trig_table() List[Float32] {
+    var tbl List[Float32] = list_filled(1200, 0.0 as Float32)
+    let win = build_whisper_hann_window()
+    var i = 0
+    while i < 400 {
+        tbl[i] = win[i]
+        let ang = TAU * int_to_float(i) / 400.0
+        tbl[400 + i] = cos_f64(ang) as Float32
+        tbl[800 + i] = (0.0 - sin_f64(ang)) as Float32
+        i += 1
+    }
+    tbl
+}
+
+pub fn pure_whisper_load(model_dir Text) Result[PureWhisperModel, Text] {
+    let pipes = match ai_compile_pipelines() {
+        Ok(p) => p
+        Err(e) => { return Err(e) }
+    }
+
+    // 1. Parse GPT-2 BPE vocab.json directly in Pure Tenon
+    let vocab_bytes = match whisper_read_file(model_dir ++ "/vocab.json") {
+        Ok(b) => b
+        Err(e) => { return Err(e) }
+    }
+    let vocab = match parse_whisper_vocab(vocab_bytes) {
+        Ok(v) => v
+        Err(e) => { return Err(e) }
+    }
+
+    // 2. Zero-copy mmap `model.safetensors`, parse header, and convert F32 -> FP16 on GPU in < 0.5 ms!
+    let st_path = model_dir ++ "/model.safetensors"
+    let mmap_buf = gpu_mmap_file(st_path)
+    if mmap_buf == 0 {
+        return Err("Failed to mmap safetensors: " ++ st_path)
+    }
+    let fsize = gpu_mmap_size(mmap_buf)
+    let hdr_prefix = gpu_mmap_read_bytes(mmap_buf, 0, 8)
+    let hlen = bytes_read_u64_le(hdr_prefix, 0) as Int
+    let hdr_all = gpu_mmap_read_bytes(mmap_buf, 0, 8 + hlen)
+    let st_raw = match parse_safetensors_header(hdr_all) {
+        Ok(s) => s
+        Err(e) => {
+            gpu_buf_free(mmap_buf)
+            return Err(e)
+        }
+    }
+
+    var weights_buf = mmap_buf
+    var st_idx = st_raw
+    // Detect F32 vs F16 safetensors from first tensor's byte_len
+    var is_f32 = true
+    if len(st_raw.tensors) > 0 {
+        let t0 = st_raw.tensors[0]
+        let ne0 = t0.d0 * t0.d1 * t0.d2 * t0.d3
+        if ne0 > 0 && t0.byte_len == ne0 * 2 {
+            is_f32 = false
+        }
+    }
+    if is_f32 {
+        let payload_bytes = fsize - st_raw.header_end
+        let n_elems = payload_bytes / 4
+        let fp16_buf = gpu_buf_alloc(n_elems * 2 + 65536)
+        if fp16_buf == 0 {
+            gpu_buf_free(mmap_buf)
+            return Err("Failed to allocate GPU FP16 weights buffer")
+        }
+        let _ = gpu_cmd_begin()
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                pipes.f32_to_f16,
+                mmap_buf, st_raw.header_end, fp16_buf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+                n_elems, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                ceil_div(n_elems, 256), 1, 1, 256, 1, 1,
+            )
+        }
+        let _ = gpu_cmd_commit_wait()
+        // Release the 151 MiB F32 mmap immediately so peak RSS stays lean!
+        gpu_buf_free(mmap_buf)
+        weights_buf = fp16_buf
+        st_idx = st_rescale_f32_to_f16(st_raw)
+    }
+
+    let vb = VarBuilder.from_safetensors(weights_buf, st_idx)
+    let enc_vb = vb.pp("model").pp("encoder")
+    let dec_vb = vb.pp("model").pp("decoder")
+
+    // 3. Build Composable Whisper Audio Encoder via `Sequential` (10 heterogeneous `dyn GpuModule` layers!)
+    let conv1 = match Conv1d.load(enc_vb.pp("conv1"), WHISPER_N_MELS, WHISPER_D_MODEL, 1) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    let conv2 = match Conv1d.load(enc_vb.pp("conv2"), WHISPER_D_MODEL, WHISPER_D_MODEL, 2) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    let enc_pos = match enc_vb.pp("embed_positions").tensor_2d("weight", DTYPE_F16, WHISPER_ENC_SEQ, WHISPER_D_MODEL) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    var enc_seq = Sequential.new()
+        .add(conv1)
+        .add(GELUExact {})
+        .add(conv2)
+        .add(GELUExact {})
+        .add(WhisperPosAdd { pos_emb = enc_pos })
+
+    var el = 0
+    while el < WHISPER_ENC_LAYERS {
+        let blk = match WhisperEncoderBlock.load(enc_vb.pp("layers").pp(int_to_text(el))) {
+            Ok(b) => b
+            Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+        }
+        enc_seq = enc_seq.add(blk)
+        el += 1
+    }
+    let enc_ln = match LayerNorm.load(enc_vb.pp("layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    enc_seq = enc_seq.add(enc_ln)
+
+    // 4. Allocate Persistent KV Caches & Build Composable Whisper Text Decoder (`Sequential` of 4 blocks!)
+    let self_kv_layer_bytes = WHISPER_DEC_MAX_SEQ * WHISPER_D_MODEL * 2
+    let cross_kv_layer_bytes = WHISPER_ENC_SEQ * WHISPER_D_MODEL * 2
+    let b_self_k = gpu_buf_alloc(WHISPER_DEC_LAYERS * self_kv_layer_bytes + 4096)
+    let b_self_v = gpu_buf_alloc(WHISPER_DEC_LAYERS * self_kv_layer_bytes + 4096)
+    let b_cross_k = gpu_buf_alloc(WHISPER_DEC_LAYERS * cross_kv_layer_bytes + 4096)
+    let b_cross_v = gpu_buf_alloc(WHISPER_DEC_LAYERS * cross_kv_layer_bytes + 4096)
+
+    let dec_tok_emb = match dec_vb.pp("embed_tokens").tensor_2d("weight", DTYPE_F16, WHISPER_VOCAB_SIZE, WHISPER_D_MODEL) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    let dec_pos_emb = match dec_vb.pp("embed_positions").tensor_2d("weight", DTYPE_F16, WHISPER_DEC_MAX_SEQ, WHISPER_D_MODEL) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    let dec_ln = match LayerNorm.load(dec_vb.pp("layer_norm"), WHISPER_D_MODEL, WHISPER_LN_EPS) {
+        Ok(x) => x
+        Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+    }
+    let lm_head = Linear.from_weight(dec_tok_emb, None, WHISPER_D_MODEL, WHISPER_VOCAB_SIZE)
+
+    var dec_seq = Sequential.new()
+    var cross_k_projs List[Linear] = []
+    var cross_v_projs List[Linear] = []
+    var cross_k_views List[GpuTensor] = []
+    var cross_v_views List[GpuTensor] = []
+    var dl = 0
+    while dl < WHISPER_DEC_LAYERS {
+        let lvb = dec_vb.pp("layers").pp(int_to_text(dl))
+        let sk_v = GpuTensor.view_2d(b_self_k, dl * self_kv_layer_bytes, DTYPE_F16, WHISPER_DEC_MAX_SEQ, WHISPER_D_MODEL)
+        let sv_v = GpuTensor.view_2d(b_self_v, dl * self_kv_layer_bytes, DTYPE_F16, WHISPER_DEC_MAX_SEQ, WHISPER_D_MODEL)
+        let ck_v = GpuTensor.view_2d(b_cross_k, dl * cross_kv_layer_bytes, DTYPE_F16, WHISPER_ENC_SEQ, WHISPER_D_MODEL)
+        let cv_v = GpuTensor.view_2d(b_cross_v, dl * cross_kv_layer_bytes, DTYPE_F16, WHISPER_ENC_SEQ, WHISPER_D_MODEL)
+
+        let ck_p = match Linear.load(lvb.pp("encoder_attn").pp("k_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, false) {
+            Ok(x) => x
+            Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+        }
+        let cv_p = match Linear.load(lvb.pp("encoder_attn").pp("v_proj"), WHISPER_D_MODEL, WHISPER_D_MODEL, true) {
+            Ok(x) => x
+            Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+        }
+        let dblk = match WhisperDecoderBlock.load(lvb, sk_v, sv_v, ck_v, cv_v) {
+            Ok(b) => b
+            Err(e) => { gpu_buf_free(weights_buf); return Err(e) }
+        }
+        dec_seq = dec_seq.add(dblk)
+        cross_k_projs = push(cross_k_projs, ck_p)
+        cross_v_projs = push(cross_v_projs, cv_p)
+        cross_k_views = push(cross_k_views, ck_v)
+        cross_v_views = push(cross_v_views, cv_v)
+        dl += 1
+    }
+
+    // 5. Allocate GPU Mel Front-End Tables & Reusable Scratch Buffers
+    let b_mel_tbl = gpu_buf_alloc(1200 * 4)
+    gpu_buf_write_f32(b_mel_tbl, 0, build_gpu_mel_trig_table())
+    let b_mel_filters = gpu_buf_alloc(WHISPER_N_MELS * WHISPER_N_FREQS * 4)
+    gpu_buf_write_f32(b_mel_filters, 0, build_whisper_mel_filters())
+
+    let ctx = GpuContext.new(pipes, 32 * 1024 * 1024, 256, 1)
+
+    Ok(PureWhisperModel {
+        weights_buf = weights_buf,
+        ctx = ctx,
+        vocab = vocab,
+        enc_seq = enc_seq,
+        dec_seq = dec_seq,
+        dec_tok_emb = dec_tok_emb,
+        dec_pos_emb = dec_pos_emb,
+        dec_ln = dec_ln,
+        lm_head = lm_head,
+        cross_k_projs = cross_k_projs,
+        cross_v_projs = cross_v_projs,
+        cross_k_views = cross_k_views,
+        cross_v_views = cross_v_views,
+        b_sig = gpu_buf_alloc((WHISPER_N_SAMPLES + 400) * 4),
+        b_mel_tbl = b_mel_tbl,
+        b_mel_filters = b_mel_filters,
+        b_mel_f32 = gpu_buf_alloc(WHISPER_N_FRAMES * WHISPER_N_MELS * 4),
+        b_frame_max = gpu_buf_alloc(WHISPER_N_FRAMES * 4),
+        b_gmax = gpu_buf_alloc(256),
+        b_mel_f16 = gpu_buf_alloc((WHISPER_N_FRAMES + 64) * WHISPER_N_MELS * 2),
+        b_self_k = b_self_k,
+        b_self_v = b_self_v,
+        b_cross_k = b_cross_k,
+        b_cross_v = b_cross_v,
+        b_dec_ids = gpu_buf_alloc(64),
+        b_dec_x = gpu_buf_alloc(64 * WHISPER_D_MODEL * 2),
+        b_logits = gpu_buf_alloc(WHISPER_VOCAB_SIZE * 4),
+    })
+}
+
+pub fn pure_whisper_free(m PureWhisperModel) {
+    m.ctx.free()
+    gpu_buf_free(m.weights_buf)
+    gpu_buf_free(m.b_sig)
+    gpu_buf_free(m.b_mel_tbl)
+    gpu_buf_free(m.b_mel_filters)
+    gpu_buf_free(m.b_mel_f32)
+    gpu_buf_free(m.b_frame_max)
+    gpu_buf_free(m.b_gmax)
+    gpu_buf_free(m.b_mel_f16)
+    gpu_buf_free(m.b_self_k)
+    gpu_buf_free(m.b_self_v)
+    gpu_buf_free(m.b_cross_k)
+    gpu_buf_free(m.b_cross_v)
+    gpu_buf_free(m.b_dec_ids)
+    gpu_buf_free(m.b_dec_x)
+    gpu_buf_free(m.b_logits)
+}
+
+fn whisper_dispatch_argmax(ctx GpuContext, logits_buf Int) {
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            ctx.pipes.argmax_s1,
+            logits_buf, 0, ctx.b_pv, 0, ctx.b_pi, 0, 0, 0, 0, 0, 0, 0, 3,
+            WHISPER_VOCAB_SIZE, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            256, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            ctx.pipes.argmax_s2,
+            ctx.b_pv, 0, ctx.b_pi, 0, ctx.b_tok, 0, 0, 0, 0, 0, 0, 0, 3,
+            256, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            1, 1, 1, 256, 1, 1,
+        )
+    }
+}
+
+/// Runs end-to-end Whisper ASR (WAV -> GPU Mel -> Encoder -> Greedy Decode -> BPE Text).
+pub fn pure_whisper_transcribe(
+    inout m PureWhisperModel,
+    wav_path Text,
+    dump_mel_path Text,
+) Result[WhisperResult, Text] {
+    let t0 = gpu_now_ms()
+    let raw_wav = match whisper_read_file(wav_path) {
+        Ok(b) => b
+        Err(e) => { return Err(e) }
+    }
+    let wav = match parse_wav_pcm16_mono(raw_wav) {
+        Ok(w) => w
+        Err(e) => { return Err(e) }
+    }
+    let audio_sec = int_to_float(wav.num_samples) / 16000.0
+    let ref_sig = whisper_pad_and_reflect(wav.samples)
+    gpu_buf_write_f32(m.b_sig, 0, ref_sig)
+    let t_wav = gpu_now_ms()
+
+    // Stage 1: ONE single Metal CommandBuffer runs GPU Log-Mel + Full 10-layer Encoder `Sequential` + Cross-KV Precompute!
+    let _ = gpu_cmd_begin()
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            m.ctx.pipes.whisper_mel_s1,
+            m.b_sig, 0, m.b_mel_tbl, 0, m.b_mel_filters, 0, m.b_mel_f32, 0, m.b_frame_max, 0, 0, 0, 5,
+            WHISPER_N_FRAMES, WHISPER_HOP_LENGTH, WHISPER_N_MELS, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            WHISPER_N_FRAMES, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            m.ctx.pipes.whisper_mel_max,
+            m.b_frame_max, 0, m.b_gmax, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            WHISPER_N_FRAMES, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            1, 1, 1, 256, 1, 1,
+        )
+        tn_gpu_dispatch(
+            m.ctx.pipes.whisper_mel_norm,
+            m.b_mel_f32, 0, m.b_gmax, 0, m.b_mel_f16, 0, 0, 0, 0, 0, 0, 0, 3,
+            WHISPER_N_FRAMES * WHISPER_N_MELS, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            ceil_div(WHISPER_N_FRAMES * WHISPER_N_MELS, 256), 1, 1, 256, 1, 1,
+        )
+    }
+
+    m.ctx.reset_arena()
+    let mel_t = GpuTensor.view_2d(m.b_mel_f16, 0, DTYPE_F16, WHISPER_N_FRAMES, WHISPER_N_MELS)
+    let enc_out = m.enc_seq.forward(m.ctx, mel_t)
+
+    // Precompute Cross-Attention K & V caches for all 4 decoder layers ONCE!
+    var cl = 0
+    while cl < WHISPER_DEC_LAYERS {
+        let _ = m.cross_k_projs[cl].forward_into(m.ctx, enc_out, m.cross_k_views[cl])
+        let _ = m.cross_v_projs[cl].forward_into(m.ctx, enc_out, m.cross_v_views[cl])
+        cl += 1
+    }
+    let _ = gpu_cmd_commit_wait()
+    let t_enc = gpu_now_ms()
+
+    if len(dump_mel_path) > 0 {
+        let mel_bytes = gpu_buf_read_bytes(m.b_mel_f16, 0, WHISPER_N_FRAMES * WHISPER_N_MELS * 2)
+        let _ = gpu_write_file_bytes(dump_mel_path, mel_bytes)
+    }
+
+    // Stage 2: Decoder 4-Token Forced Prefix Prefill `[50258, 50259, 50359, 50363]`
+    var prefix_i32 List[Int32] = [
+        WHISPER_SOT_ID as Int32,
+        WHISPER_LANG_EN_ID as Int32,
+        WHISPER_TRANSCRIBE_ID as Int32,
+        WHISPER_NO_TIMESTAMPS_ID as Int32,
+    ]
+    gpu_buf_write_i32(m.b_dec_ids, 0, prefix_i32)
+
+    let logits_t = GpuTensor.view_1d(m.b_logits, 0, DTYPE_F32, WHISPER_VOCAB_SIZE)
+    let _ = gpu_cmd_begin()
+    m.ctx.reset_arena()
+    m.ctx.prefill_start = 0
+    let _ = unsafe {
+        tn_gpu_dispatch(
+            m.ctx.pipes.whisper_embed_f16,
+            m.dec_tok_emb.buf, m.dec_tok_emb.off, m.dec_pos_emb.buf, m.dec_pos_emb.off, m.b_dec_ids, 0, m.b_dec_x, 0, 0, 0, 0, 0, 4,
+            4, WHISPER_D_MODEL, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+            ceil_div(4 * WHISPER_D_MODEL, 256), 1, 1, 256, 1, 1,
+        )
+    }
+    let h_pre = m.dec_seq.forward(m.ctx, GpuTensor.view_2d(m.b_dec_x, 0, DTYPE_F16, 4, WHISPER_D_MODEL))
+    let h_last = h_pre.row_slice(3)
+    let xn_pre = m.dec_ln.forward(m.ctx, h_last)
+    let _ = m.lm_head.forward_f32_into(m.ctx, xn_pre, logits_t)
+    whisper_dispatch_argmax(m.ctx, m.b_logits)
+    let _ = gpu_cmd_commit_wait()
+
+    let tok0_vec = gpu_buf_read_i32(m.ctx.b_tok, 0, 1)
+    var next_tok = tok0_vec[0] as Int
+
+    var tokens List[Int] = [
+        WHISPER_SOT_ID,
+        WHISPER_LANG_EN_ID,
+        WHISPER_TRANSCRIBE_ID,
+        WHISPER_NO_TIMESTAMPS_ID,
+        next_tok,
+    ]
+
+    // Stage 3: Greedy Autoregressive Decode Loop (max 224 new tokens, stop on 50257 `<|endoftext|>`)
+    var step_id List[Int32] = [0 as Int32]
+    var pos = 4
+    var gen = 1
+    while next_tok != WHISPER_EOT_ID && gen < 224 && pos < WHISPER_DEC_MAX_SEQ {
+        step_id[0] = next_tok as Int32
+        gpu_buf_write_i32(m.b_dec_ids, 0, step_id)
+
+        let _ = gpu_cmd_begin()
+        m.ctx.reset_arena()
+        m.ctx.prefill_start = pos
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                m.ctx.pipes.whisper_embed_f16,
+                m.dec_tok_emb.buf, m.dec_tok_emb.off, m.dec_pos_emb.buf, m.dec_pos_emb.off, m.b_dec_ids, 0, m.b_dec_x, 0, 0, 0, 0, 0, 4,
+                1, WHISPER_D_MODEL, pos, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                ceil_div(WHISPER_D_MODEL, 256), 1, 1, 256, 1, 1,
+            )
+        }
+        let h_step = m.dec_seq.forward(m.ctx, GpuTensor.view_2d(m.b_dec_x, 0, DTYPE_F16, 1, WHISPER_D_MODEL))
+        let xn_step = m.dec_ln.forward(m.ctx, h_step)
+        let _ = m.lm_head.forward_f32_into(m.ctx, xn_step, logits_t)
+        whisper_dispatch_argmax(m.ctx, m.b_logits)
+        let _ = gpu_cmd_commit_wait()
+
+        let tv = gpu_buf_read_i32(m.ctx.b_tok, 0, 1)
+        next_tok = tv[0] as Int
+        tokens = push(tokens, next_tok)
+        pos += 1
+        gen += 1
+    }
+
+    let t_dec = gpu_now_ms()
+    let text = whisper_decode_tokens(m.vocab, tokens)
+
+    Ok(WhisperResult {
+        text = text,
+        tokens = tokens,
+        audio_sec = audio_sec,
+        wav_ms = t_wav - t0,
+        encode_ms = t_enc - t_wav,
+        decode_ms = t_dec - t_enc,
+        total_ms = t_dec - t0,
+    })
+}
+
+pure fn w_fmt2(v Float) Text {
+    let neg = v < 0.0
+    let av = if neg { 0.0 - v } else { v }
+    let s = float_to_int(av * 100.0 + 0.5)
+    let whole = s / 100
+    let frac = s % 100
+    let fstr = if frac < 10 { "0" ++ int_to_text(frac) } else { int_to_text(frac) }
+    if neg { "-" ++ int_to_text(whole) ++ "." ++ fstr } else { int_to_text(whole) ++ "." ++ fstr }
+}
+
+pure fn w_fmt4(v Float) Text {
+    let av = if v < 0.0 { 0.0 - v } else { v }
+    let s = float_to_int(av * 10000.0 + 0.5)
+    let whole = s / 10000
+    let frac = s % 10000
+    let p0 = if frac < 10 { "000" } else if frac < 100 { "00" } else if frac < 1000 { "0" } else { "" }
+    int_to_text(whole) ++ "." ++ p0 ++ int_to_text(frac)
+}
+
+pure fn w_tokens_json(toks List[Int]) Text {
+    var tb = TextBuilder.new()
+    tb.push("[")
+    var i = 0
+    while i < len(toks) {
+        if i > 0 { tb.push(",") }
+        tb.push(int_to_text(toks[i]))
+        i += 1
+    }
+    tb.push("]")
+    tb.finish()
+}
+
+pure fn w_json_escape(s Text) Text {
+    let h = buf_new()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 34 { let _ = buf_push_byte(h, 92); let _ = buf_push_byte(h, 34) }
+        else if b == 92 { let _ = buf_push_byte(h, 92); let _ = buf_push_byte(h, 92) }
+        else if b == 10 { let _ = buf_push_byte(h, 92); let _ = buf_push_byte(h, 110) }
+        else if b == 13 { let _ = buf_push_byte(h, 92); let _ = buf_push_byte(h, 114) }
+        else if b == 9  { let _ = buf_push_byte(h, 92); let _ = buf_push_byte(h, 116) }
+        else { let _ = buf_push_byte(h, b) }
+        i += 1
+    }
+    buf_finish(h)
+}
+
+pure fn w_parse_pos_int(s Text, def_v Int) Int {
+    if len(s) == 0 { return def_v }
+    var v = 0
+    var i = 0
+    while i < len(s) {
+        let b = byte_at(s, i)
+        if b >= 48 && b <= 57 {
+            v = v * 10 + (b - 48)
+        } else {
+            return def_v
+        }
+        i += 1
+    }
+    if v > 0 { v } else { def_v }
+}
+
+pure fn w_median(xs List[Float]) Float {
+    let n = len(xs)
+    if n == 0 { return 0.0 }
+    var arr = xs
+    var i = 1
+    while i < n {
+        let key = arr[i]
+        var j = i - 1
+        while j >= 0 && arr[j] > key {
+            arr[j + 1] = arr[j]
+            j -= 1
+        }
+        arr[j + 1] = key
+        i += 1
+    }
+    arr[n / 2]
+}
+
+pub fn run_pure_whisper_bench() Int {
+    let t_start = gpu_now_ms()
+    let model_env = sys_env("PURE_WHISPER_MODEL")
+    let model_dir = if len(model_env) > 0 { model_env } else { "/tmp/models/whisper-tiny" }
+    let audio_env = sys_env("PURE_WHISPER_AUDIO")
+    let audio_path = if len(audio_env) > 0 { audio_env } else { "/opt/homebrew/share/whisper-cpp/jfk.wav" }
+    let dump_mel = sys_env("PURE_WHISPER_DUMP_MEL")
+    let runs = w_parse_pos_int(sys_env("PURE_WHISPER_RUNS"), 1)
+
+    let t_load0 = gpu_now_ms()
+    var m = match pure_whisper_load(model_dir) {
+        Ok(x) => x
+        Err(e) => {
+            println("WHISPER LOAD ERROR: " ++ e)
+            return 1
+        }
+    }
+    let load_ms = gpu_now_ms() - t_load0
+
+    // Run 0: cold inference (includes first-run Metal pipeline warmup)
+    let r0 = match pure_whisper_transcribe(m, audio_path, dump_mel) {
+        Ok(r) => r
+        Err(e) => {
+            println("WHISPER TRANSCRIBE ERROR: " ++ e)
+            pure_whisper_free(m)
+            return 1
+        }
+    }
+    let cold_total_ms = gpu_now_ms() - t_start
+
+    var warm_totals List[Float] = []
+    var warm_enc List[Float] = []
+    var warm_dec List[Float] = []
+    var warm_wav List[Float] = []
+    var last_r = r0
+
+    var ri = 1
+    while ri < runs {
+        let rr = match pure_whisper_transcribe(m, audio_path, "") {
+            Ok(r) => r
+            Err(e) => {
+                println("WHISPER TRANSCRIBE ERROR: " ++ e)
+                pure_whisper_free(m)
+                return 1
+            }
+        }
+        warm_totals = push(warm_totals, rr.total_ms)
+        warm_enc = push(warm_enc, rr.encode_ms)
+        warm_dec = push(warm_dec, rr.decode_ms)
+        warm_wav = push(warm_wav, rr.wav_ms)
+        last_r = rr
+        ri += 1
+    }
+
+    let rss = gpu_rss_mb()
+    let warm_ms = if len(warm_totals) > 0 { w_median(warm_totals) } else { r0.total_ms }
+    let warm_enc_ms = if len(warm_enc) > 0 { w_median(warm_enc) } else { r0.encode_ms }
+    let warm_dec_ms = if len(warm_dec) > 0 { w_median(warm_dec) } else { r0.decode_ms }
+    let warm_wav_ms = if len(warm_wav) > 0 { w_median(warm_wav) } else { r0.wav_ms }
+    let rtf = if last_r.audio_sec > 0.0 { (warm_ms / 1000.0) / last_r.audio_sec } else { 0.0 }
+    let xrt = if warm_ms > 0.0 { (last_r.audio_sec * 1000.0) / warm_ms } else { 0.0 }
+
+    println("=== 100% PURE-TENON METAL WHISPER ASR (`openai/whisper-tiny`, `gpu_nn.tn` Sequential) ===")
+    println("GPU: " ++ gpu_device_name() ++ " | Audio: " ++ audio_path ++ " (" ++ w_fmt2(last_r.audio_sec) ++ "s)")
+    println("Load (mmap + F32->FP16 + MSL + vocab): " ++ w_fmt2(load_ms) ++ " ms | Cold Total: " ++ w_fmt2(cold_total_ms) ++ " ms | PhysMem: " ++ int_to_text(rss) ++ " MiB")
+    println("Warm Median (" ++ int_to_text(len(warm_totals)) ++ " runs): wav=" ++ w_fmt2(warm_wav_ms) ++
+        " ms | mel+encode=" ++ w_fmt2(warm_enc_ms) ++ " ms | decode=" ++ w_fmt2(warm_dec_ms) ++
+        " ms | total=" ++ w_fmt2(warm_ms) ++ " ms | RTF=" ++ w_fmt4(rtf) ++ " (" ++ w_fmt2(xrt) ++ "x RT)")
+    println("Tokens (" ++ int_to_text(len(last_r.tokens)) ++ "): " ++ w_tokens_json(last_r.tokens))
+    println("Transcript: " ++ last_r.text)
+    println("JSON_WHISPER={\"engine\":\"pure-tenon\",\"model\":\"openai/whisper-tiny\",\"audio_sec\":" ++ w_fmt2(last_r.audio_sec) ++
+        ",\"load_ms\":" ++ w_fmt2(load_ms) ++ ",\"cold_total_ms\":" ++ w_fmt2(cold_total_ms) ++
+        ",\"cold_infer_ms\":" ++ w_fmt2(r0.total_ms) ++ ",\"warm_wav_ms\":" ++ w_fmt2(warm_wav_ms) ++
+        ",\"warm_encode_ms\":" ++ w_fmt2(warm_enc_ms) ++ ",\"warm_decode_ms\":" ++ w_fmt2(warm_dec_ms) ++
+        ",\"warm_total_ms\":" ++ w_fmt2(warm_ms) ++ ",\"rtf\":" ++ w_fmt4(rtf) ++ ",\"xrt\":" ++ w_fmt2(xrt) ++
+        ",\"phys_mb\":" ++ int_to_text(rss) ++ ",\"tokens\":" ++ w_tokens_json(last_r.tokens) ++
+        ",\"text\":\"" ++ w_json_escape(last_r.text) ++ "\"}")
+
+    pure_whisper_free(m)
+    0
+}
