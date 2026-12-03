@@ -1,0 +1,59 @@
+# Source-built formula template for submission to `Homebrew/homebrew-core`
+# (Formula/t/taut.rb) on the next tagged release (e.g., v0.2.0).
+#
+# Before opening the PR against Homebrew/homebrew-core:
+#   1. Replace `url` with the final tagged release tarball URL and update `sha256`.
+#   2. Validate locally with:
+#        brew audit --new --strict --online Formula/t/taut.rb
+#        brew install --build-from-source Formula/t/taut.rb
+#        brew test taut
+class Taut < Formula
+  desc "Statically verified systems and AI language with zero-GC memory safety"
+  homepage "https://taut-lang.github.io/"
+  url "https://github.com/taut-lang/taut/archive/refs/tags/v0.2.0.tar.gz"
+  sha256 "REPLACE_WITH_RELEASE_TARBALL_SHA256"
+  license "MIT"
+  head "https://github.com/taut-lang/taut.git", branch: "main"
+
+  depends_on "rust" => :build
+  depends_on "z3"
+
+  uses_from_macos "llvm"
+  uses_from_macos "sqlite"
+
+  on_linux do
+    depends_on "curl"
+    depends_on "openssl@3"
+  end
+
+  def install
+    system "cargo", "install", *std_cargo_args(path: "crates/taut-cli")
+    system "cargo", "install", *std_cargo_args(path: "crates/taut-llm")
+    system "cargo", "install", *std_cargo_args(path: "crates/taut-dist")
+
+    # Install Taut standard library into share/taut/std (auto-discovered by `taut` via ../share/taut/std)
+    pkgshare.install "std"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/taut --version")
+
+    (testpath/"percent.taut").write <<~TAUT
+      import std.core.types
+
+      pub type Percent = Int where 0 <= self && self <= 100
+
+      pub pure fn remaining(used Percent) Percent {
+          100 - used
+      }
+
+      pub fn main() Int {
+          print_int(remaining(42))
+          0
+      }
+    TAUT
+
+    assert_match "PASS", shell_output("#{bin}/taut check #{testpath}/percent.taut")
+    assert_match "58", shell_output("#{bin}/taut run #{testpath}/percent.taut")
+  end
+end

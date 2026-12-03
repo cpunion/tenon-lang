@@ -85,6 +85,31 @@ fn is_buffer_param(ty: &TypeExpr) -> bool {
     matches!(ty, TypeExpr::Named { name, .. } if name == "List" || name == "Bytes")
 }
 
+/// Returns `(byte_width, is_signed)` for packed sub-32-bit storage buffers on WGSL
+/// (which packs `UInt8`/`Int8`/`UInt16`/`Int16` inside `array<u32>`).
+fn subword_buf_info(ty: &TypeExpr) -> Option<(u8, bool)> {
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            if name == "Bytes" {
+                return Some((1, false));
+            }
+            if name == "List" && args.len() == 1 {
+                if let TypeExpr::Named { name: elem, .. } = &args[0] {
+                    return match elem.as_str() {
+                        "UInt8" => Some((1, false)),
+                        "Int8" => Some((1, true)),
+                        "UInt16" => Some((2, false)),
+                        "Int16" => Some((2, true)),
+                        _ => None,
+                    };
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Scans a block (recursively) for `let/var name = gpu_shared_f32(N)` / `gpu_shared_f16(N)`
 /// declarations (used for WGSL module-level `var<workgroup>`). Returns `(name, len, is_f16)`.
 fn collect_shared_arrays(blk: &Block, out: &mut Vec<(String, i64, bool)>) {
@@ -341,6 +366,7 @@ struct ShaderEmitCtx<'a> {
     subst_idents: &'a BTreeMap<String, String>,
     subst_buf_reads: &'a BTreeMap<String, String>,
     struct_fields: &'a BTreeMap<(String, String), String>,
+    subword_bufs: BTreeMap<String, (u8, bool)>,
     var_types: BTreeMap<String, String>,
     rename_env: BTreeMap<String, String>,
     visible_names: BTreeSet<String>,
@@ -357,9 +383,13 @@ impl<'a> ShaderEmitCtx<'a> {
         params: &[ParamDecl],
     ) -> Self {
         let mut var_types = BTreeMap::new();
+        let mut subword_bufs = BTreeMap::new();
         let mut visible_names = BTreeSet::new();
         for p in params {
             var_types.insert(p.name.clone(), map_type_name(&p.ty, target));
+            if let Some(sw) = subword_buf_info(&p.ty) {
+                subword_bufs.insert(p.name.clone(), sw);
+            }
             visible_names.insert(p.name.clone());
         }
         visible_names.extend(subst_idents.keys().cloned());
@@ -369,6 +399,7 @@ impl<'a> ShaderEmitCtx<'a> {
             subst_idents,
             subst_buf_reads,
             struct_fields,
+            subword_bufs,
             var_types,
             rename_env: BTreeMap::new(),
             visible_names,
@@ -387,8 +418,49 @@ impl<'a> ShaderEmitCtx<'a> {
         }
     }
 
+    fn is_wgsl_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "NULL" | "Self" | "abstract" | "active" | "alignas" | "alignof" | "as" | "asm"
+            | "asm_fragment" | "async" | "attribute" | "auto" | "await" | "become"
+            | "binding_array" | "cast" | "catch" | "class" | "co_await" | "co_return"
+            | "co_yield" | "coherent" | "column_major" | "common" | "compile"
+            | "compile_fragment" | "concept" | "const_cast" | "consteval" | "constexpr"
+            | "constinit" | "crate" | "debugger" | "decltype" | "delete" | "demote"
+            | "demote_to_helper" | "do" | "dynamic_cast" | "enum" | "explicit" | "export"
+            | "extends" | "extern" | "external" | "fallthrough" | "filter" | "final"
+            | "finally" | "friend" | "from" | "fxgroup" | "get" | "goto" | "groupshared"
+            | "highp" | "impl" | "implements" | "import" | "inline" | "instanceof"
+            | "interface" | "layout" | "lowp" | "macro" | "macro_rules" | "match"
+            | "mediump" | "meta" | "mod" | "module" | "move" | "mut" | "mutable"
+            | "namespace" | "new" | "nil" | "noexcept" | "noinline" | "nointerpolation"
+            | "noperspective" | "null" | "nullptr" | "of" | "operator" | "package"
+            | "packoffset" | "partition" | "pass" | "patch" | "pixelfragment" | "precise"
+            | "precision" | "premerge" | "priv" | "protected" | "pub" | "public"
+            | "readonly" | "ref" | "regardless" | "register" | "reinterpret_cast"
+            | "require" | "resource" | "restrict" | "self" | "set" | "shared" | "sizeof"
+            | "smooth" | "snorm" | "static" | "static_assert" | "static_cast" | "std"
+            | "subroutine" | "super" | "target" | "template" | "this" | "thread_local"
+            | "throw" | "trait" | "try" | "type" | "typedef" | "typeid" | "typename"
+            | "typeof" | "union" | "unless" | "unorm" | "unsafe" | "unsized" | "use"
+            | "using" | "varying" | "virtual" | "volatile" | "wgsl" | "where" | "with"
+            | "writeonly" | "yield"
+    )
+}
+
+    fn is_msl_reserved(name: &str) -> bool {
+        matches!(
+            name,
+            "half" | "device" | "thread" | "threadgroup" | "constant" | "kernel"
+                | "uchar" | "ushort" | "uint" | "ulong" | "bfloat" | "sampler"
+        )
+    }
+
     fn bind_local(&mut self, name: &str, cty: String) -> String {
-        let emit_name = if self.visible_names.contains(name) {
+        let must_mangle = self.visible_names.contains(name)
+            || (self.target == ShaderTarget::Wgsl && Self::is_wgsl_reserved(name))
+            || (self.target == ShaderTarget::Msl && Self::is_msl_reserved(name));
+        let emit_name = if must_mangle {
             self.next_shadow += 1;
             let mut candidate = format!("{}__s{}", name, self.next_shadow);
             while self.visible_names.contains(&candidate) {
@@ -668,6 +740,27 @@ impl<'a> ShaderEmitCtx<'a> {
                 }
                 let ts = self.emit_expr(t, indent, None, out);
                 let is = self.emit_expr(index, indent, None, out);
+                if self.target == ShaderTarget::Wgsl {
+                    if let ExprKind::Ident(name) = &t.kind {
+                        if let Some(&(bytes, signed)) = self.subword_bufs.get(name) {
+                            return match (bytes, signed) {
+                                (1, false) => format!(
+                                    "(({ts}[u32({is}) >> 2u] >> ((u32({is}) & 3u) * 8u)) & 0xffu)"
+                                ),
+                                (1, true) => format!(
+                                    "((i32({ts}[u32({is}) >> 2u] >> ((u32({is}) & 3u) * 8u)) << 24) >> 24)"
+                                ),
+                                (2, false) => format!(
+                                    "(({ts}[u32({is}) >> 1u] >> ((u32({is}) & 1u) * 16u)) & 0xffffu)"
+                                ),
+                                (2, true) => format!(
+                                    "((i32({ts}[u32({is}) >> 1u] >> ((u32({is}) & 1u) * 16u)) << 16) >> 16)"
+                                ),
+                                _ => format!("{}[{}]", ts, is),
+                            };
+                        }
+                    }
+                }
                 format!("{}[{}]", ts, is)
             }
             ExprKind::Cast { expr: inner, ty } => {
@@ -870,14 +963,14 @@ impl<'a> ShaderEmitCtx<'a> {
                             return if self.target == ShaderTarget::Msl {
                                 "(int)(lane_id)".into()
                             } else {
-                                "i32(lid.x & 31u)".into()
+                                "i32(sg_lane_id)".into()
                             };
                         }
                         "gpu_simdgroup_id" => {
                             return if self.target == ShaderTarget::Msl {
                                 "(int)(sg_id)".into()
                             } else {
-                                "i32(lid.x >> 5u)".into()
+                                "i32(sg_id)".into()
                             };
                         }
                         "gpu_simd_sum" => {
@@ -885,7 +978,7 @@ impl<'a> ShaderEmitCtx<'a> {
                             return if self.target == ShaderTarget::Msl {
                                 format!("simd_sum({})", av.join(", "))
                             } else {
-                                av.first().cloned().unwrap_or_else(|| "0.0".into())
+                                format!("subgroupAdd({})", av.join(", "))
                             };
                         }
                         "gpu_simd_max" => {
@@ -893,7 +986,7 @@ impl<'a> ShaderEmitCtx<'a> {
                             return if self.target == ShaderTarget::Msl {
                                 format!("simd_max({})", av.join(", "))
                             } else {
-                                av.first().cloned().unwrap_or_else(|| "0.0".into())
+                                format!("subgroupMax({})", av.join(", "))
                             };
                         }
                         "gpu_u16_bits_to_f32" => {
@@ -2153,9 +2246,43 @@ pub fn emit_stablehlo(program: &Program, _verified: &VerifiedMir) -> Result<Stri
 }
 
 fn bounded_workgroup(f: &FnDecl) -> Option<[i64; 3]> {
-    let attr = taut_verify::gpu_writes::bounded_attribute(f)?;
-    let (_, group) = taut_verify::gpu_writes::wgsl_geometry(attr).ok()?;
-    Some(group)
+    if let Some(attr) = taut_verify::gpu_writes::bounded_attribute(f) {
+        if let Ok((_, group)) = taut_verify::gpu_writes::wgsl_geometry(attr) {
+            return Some(group);
+        }
+    }
+    for attr in &f.attrs {
+        if attr.name != "kernel" {
+            continue;
+        }
+        for arg in &attr.args {
+            if arg.key.as_deref() == Some("workgroup_size") {
+                match &arg.value.kind {
+                    ExprKind::Int(x) if *x > 0 => return Some([*x, 1, 1]),
+                    ExprKind::Tuple(elems) if !elems.is_empty() && elems.len() <= 3 => {
+                        let mut dims = [1i64; 3];
+                        let mut ok = true;
+                        for (i, e) in elems.iter().enumerate() {
+                            if let ExprKind::Int(v) = e.kind {
+                                if v > 0 {
+                                    dims[i] = v;
+                                } else {
+                                    ok = false;
+                                }
+                            } else {
+                                ok = false;
+                            }
+                        }
+                        if ok {
+                            return Some(dims);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Emits Vulkan 1.3 GLSL 460 compute shader source (`.comp`, directly compilable to SPIR-V via `glslc`)!
@@ -2288,14 +2415,25 @@ pub fn emit_wgsl(program: &Program, verified: &VerifiedMir) -> Result<String, St
         return Err(format!("WGSL cannot preserve the 2-byte BFloat16 representation in `{name}`; use Float32 buffers with an explicit conversion or export native Metal"));
     }
     let wgsl = emit_shaders(program, verified, ShaderTarget::Wgsl);
+    let mut enables = String::new();
     if wgsl.contains("<f16>") || wgsl.contains("<f16,") || wgsl.contains(": f16") || wgsl.contains("f16(") {
+        enables.push_str("enable f16;\n");
+    }
+    if wgsl.contains("subgroupAdd(")
+        || wgsl.contains("subgroupMax(")
+        || wgsl.contains("@builtin(subgroup_invocation_id)")
+        || wgsl.contains("@builtin(subgroup_id)")
+    {
+        enables.push_str("enable subgroups;\n");
+    }
+    if !enables.is_empty() {
         if let Some(rest) = wgsl.strip_prefix("// Auto-generated by Taut Single-Source GPU Compiler (WebGPU WGSL)\n") {
             return Ok(format!(
-                "// Auto-generated by Taut Single-Source GPU Compiler (WebGPU WGSL)\nenable f16;\n{}",
-                rest
+                "// Auto-generated by Taut Single-Source GPU Compiler (WebGPU WGSL)\n{}{}",
+                enables, rest
             ));
         }
-        return Ok(format!("enable f16;\n{}", wgsl));
+        return Ok(format!("{}{}", enables, wgsl));
     }
     Ok(wgsl)
 }
@@ -2419,6 +2557,9 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     out.push_str("}\n\n");
                 }
                 ShaderTarget::Wgsl => {
+                    if uses_mma {
+                        continue;
+                    }
                     let mut subst = BTreeMap::new();
                     for (sname, sz, is_f16) in &shared_arrs {
                         let mname = wgsl_global_name(&mut wgsl_globals, &f.name, sname);
@@ -2429,7 +2570,11 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     for (idx, p) in f.params.iter().enumerate() {
                         let global = wgsl_global_name(&mut wgsl_globals, &f.name, &p.name);
                         subst.insert(p.name.clone(), global.clone());
-                        let base_t = map_type_name(&p.ty, target);
+                        let base_t = if subword_buf_info(&p.ty).is_some() {
+                            "u32".to_string()
+                        } else {
+                            map_type_name(&p.ty, target)
+                        };
                         if is_buffer_param(&p.ty) {
                             let acc = if p.is_inout { "read_write" } else { "read" };
                             out.push_str(&format!(
@@ -2449,6 +2594,12 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
                     }
                     if uses_group {
                         bparams.push("@builtin(workgroup_id) wgid: vec3<u32>".to_string());
+                    }
+                    if uses_lane {
+                        bparams.push("@builtin(subgroup_invocation_id) sg_lane_id: u32".to_string());
+                    }
+                    if uses_sg {
+                        bparams.push("@builtin(subgroup_id) sg_id: u32".to_string());
                     }
                     let [x, y, z] = bounded_workgroup(f).unwrap_or_else(|| {
                         if uses_local || !shared_arrs.is_empty() { [4, 4, 1] } else { [64, 1, 1] }
@@ -3658,6 +3809,62 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
             glsl.contains("const int lane__s1 = 0;") && glsl.contains("x = 7;"),
             "expected SPIR-V GLSL backend to preserve block statements:\n{}",
             glsl
+        );
+    }
+
+    #[test]
+    fn wgsl_supports_subword_unpacking_subgroups_workgroup_size_and_reserved_words() {
+        let src = r#"
+@kernel(workgroup_size = (128, 1, 1))
+pub fn k_subword_subgroup_demo(
+    w_u8 List[UInt8],
+    w_u16 List[UInt16],
+    inout out List[Float32],
+    n Int,
+) {
+    let row = gpu_group_id_x() * 4 + gpu_simdgroup_id()
+    let lane = gpu_lane_id()
+    let patch = (w_u8[lane] as Int) + (w_u16[lane] as Int)
+    let sum = gpu_simd_sum(patch as Float32)
+    if row < n && lane == 0 {
+        out[row] = sum
+    }
+}
+"#;
+        let prog = taut_syntax::parse(src).expect("parse wgsl subword/subgroup kernel");
+        let rep = taut_verify::check_program(&prog);
+        assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
+
+        let wgsl = emit_wgsl(&prog, &rep.mir).expect("emit wgsl");
+        assert!(
+            wgsl.contains("enable subgroups;"),
+            "expected `enable subgroups;` in WGSL:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("@workgroup_size(128, 1, 1)"),
+            "expected `@workgroup_size(128, 1, 1)` from `@kernel(workgroup_size = ...)`: \n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("@builtin(subgroup_invocation_id)")
+                && wgsl.contains("@builtin(subgroup_id)")
+                && wgsl.contains("subgroupAdd("),
+            "expected hardware subgroup builtins & subgroupAdd in WGSL:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("var<storage, read> k_subword_subgroup_demo__w_u8: array<u32>;")
+                && wgsl.contains("var<storage, read> k_subword_subgroup_demo__w_u16: array<u32>;")
+                && wgsl.contains("& 0xffu")
+                && wgsl.contains("& 0xffffu"),
+            "expected automatic UInt8/UInt16 packed array<u32> unpacking in WGSL:\n{}",
+            wgsl
+        );
+        assert!(
+            wgsl.contains("let patch__s") && !wgsl.contains("let patch ="),
+            "expected WGSL reserved word `patch` to be escaped:\n{}",
+            wgsl
         );
     }
 }

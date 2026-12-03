@@ -1,0 +1,337 @@
+// apps/taut-ai-bench/pure_taut/webgpu_llama.taut
+// 100% Pure-Taut Browser WebGPU LLM Host Engine (`taut build --target wasm32`)!
+//
+// ZERO AI/GGUF/tokenizer/Transformer logic in JavaScript:
+//   - Parses GGUF v3 header & 128k vocabulary in Pure-Taut WASM (`pure_gguf.taut`)
+//   - Registers every weight tensor slice (`Q8_0`, `Q4_0`, `Q4_1`, `Q6_K`, `F32`) with the thin WebGPU HAL
+//   - Encodes the ENTIRE Transformer forward pass (`k_embed_*`, `k_rmsnorm`, `k_*_gemv`, `k_rope_kv_write`,
+//     `k_gqa_attn`, `k_swiglu_mul`, `k_argmax_stage1/2`) from Pure-Taut WASM -> Taut-emitted WGSL!
+//   - Tokenizes prompts and decodes generated token IDs to UTF-8 in Pure-Taut WASM!
+//   - Calls ONLY 5 generic WebGPU HAL imports (`webgpu_hal.mjs`, ~160 lines, zero AI knowledge).
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/text/builder.taut"
+import "../formats/pure_gguf.taut"
+
+extern "C" {
+    fn tn_wgpu_buf_alloc(byte_len Int) Int
+    fn tn_wgpu_tensor_register(file_off Int, byte_len Int) Int
+    fn tn_wgpu_pipe_get(name_ptr Ptr[UInt8], name_len Int) Int
+    fn tn_wgpu_cmd_begin() Int
+    fn tn_wgpu_dispatch(
+        pipe Int,
+        b0 Int, b1 Int, b2 Int, b3 Int, b4 Int, b5 Int,
+        n_bufs Int,
+        p0 Int, p1 Int, p2 Int, p3 Int, p4 Int,
+        f0 Float,
+        gx Int, gy Int, gz Int,
+    ) Int
+}
+
+pure fn wgpu_ceil_div(a Int, b Int) Int {
+    if b <= 0 { 1 } else { (a + b - 1) / b }
+}
+
+fn wgpu_pipe(name Text) Int {
+    unsafe { tn_wgpu_pipe_get(text_cstr_ptr(name), len(name)) }
+}
+
+fn wgpu_reg_tensor(meta GgufModelMeta, name Text) (Int, Int) {
+    match gguf_find_tensor_info(meta, name) {
+        Some(info) => {
+            let blen = gguf_tensor_byte_len(info)
+            let h = unsafe { tn_wgpu_tensor_register(info.byte_off, blen) }
+            (h, info.ggml_ty)
+        }
+        None => (0, -1)
+    }
+}
+
+pub record WgpuPipelines {
+    embed_q8_0 Int
+    embed_q4_0 Int
+    embed_q6_k Int
+    rmsnorm    Int
+    q8_0_gemv  Int
+    q4_0_gemv  Int
+    q4_1_gemv  Int
+    q6_k_gemv  Int
+    rope_kv    Int
+    gqa_attn   Int
+    swiglu_mul Int
+    argmax_s1  Int
+    argmax_s2  Int
+}
+
+pub record WgpuLayer {
+    attn_norm Int
+    wq        Int
+    wq_ty     Int
+    wk        Int
+    wk_ty     Int
+    wv        Int
+    wv_ty     Int
+    wo        Int
+    wo_ty     Int
+    ffn_norm  Int
+    wgate     Int
+    wgate_ty  Int
+    wup       Int
+    wup_ty    Int
+    wdown     Int
+    wdown_ty  Int
+    kcache    Int
+    vcache    Int
+}
+
+pub record WgpuLlamaModel {
+    valid      Bool
+    meta       GgufModelMeta
+    pipes      WgpuPipelines
+    embd       Int
+    embd_ty    Int
+    lm         Int
+    lm_ty      Int
+    out_norm   Int
+    rope_freqs Int
+    has_freqs  Int
+    layers     List[WgpuLayer]
+    b_x        Int
+    b_xn       Int
+    b_q        Int
+    b_k        Int
+    b_v        Int
+    b_attn     Int
+    b_gate     Int
+    b_up       Int
+    b_swi      Int
+    b_logits   Int
+    b_pv       Int
+    b_pi       Int
+    b_tok      Int
+    max_ctx    Int
+}
+
+fn empty_wgpu_model() WgpuLlamaModel {
+    let empty_meta = GgufModelMeta {
+        arch = "", n_layers = 0, d_model = 0, d_ff = 0, n_heads = 0, n_kv = 0,
+        n_experts = 0, n_experts_used = 0, d_ff_expert = 0, d_ff_shared = 0,
+        vocab_size = 0, bos_id = 0, eos_id = 0, rope_theta = 0.0, rms_eps = 0.0,
+        data_start = 0, vocab = [], tok_buckets = [], tensors = [],
+    }
+    let empty_p = WgpuPipelines {
+        embed_q8_0 = 0, embed_q4_0 = 0, embed_q6_k = 0, rmsnorm = 0,
+        q8_0_gemv = 0, q4_0_gemv = 0, q4_1_gemv = 0, q6_k_gemv = 0,
+        rope_kv = 0, gqa_attn = 0, swiglu_mul = 0, argmax_s1 = 0, argmax_s2 = 0,
+    }
+    WgpuLlamaModel {
+        valid = false, meta = empty_meta, pipes = empty_p,
+        embd = 0, embd_ty = 0, lm = 0, lm_ty = 0, out_norm = 0, rope_freqs = 0, has_freqs = 0,
+        layers = [], b_x = 0, b_xn = 0, b_q = 0, b_k = 0, b_v = 0, b_attn = 0,
+        b_gate = 0, b_up = 0, b_swi = 0, b_logits = 0, b_pv = 0, b_pi = 0, b_tok = 0, max_ctx = 0,
+    }
+}
+
+/// Initializes a WebGPU Llama model directly from the GGUF header `Bytes` in Pure-Taut WASM!
+pub fn wgpu_llama_init(hdr_bytes Bytes, max_ctx Int) WgpuLlamaModel {
+    let meta = match parse_gguf_full(hdr_bytes) {
+        Ok(m) => m
+        Err(_) => { return empty_wgpu_model() }
+    }
+    let pipes = WgpuPipelines {
+        embed_q8_0 = wgpu_pipe("k_embed_q8_0"),
+        embed_q4_0 = wgpu_pipe("k_embed_q4_0"),
+        embed_q6_k = wgpu_pipe("k_embed_q6_k"),
+        rmsnorm    = wgpu_pipe("k_rmsnorm"),
+        q8_0_gemv  = wgpu_pipe("k_q8_0_gemv"),
+        q4_0_gemv  = wgpu_pipe("k_q4_0_gemv"),
+        q4_1_gemv  = wgpu_pipe("k_q4_1_gemv"),
+        q6_k_gemv  = wgpu_pipe("k_q6_k_gemv"),
+        rope_kv    = wgpu_pipe("k_rope_kv_write"),
+        gqa_attn   = wgpu_pipe("k_gqa_attn"),
+        swiglu_mul = wgpu_pipe("k_swiglu_mul"),
+        argmax_s1  = wgpu_pipe("k_argmax_stage1"),
+        argmax_s2  = wgpu_pipe("k_argmax_stage2"),
+    }
+
+    let (embd, embd_ty) = wgpu_reg_tensor(meta, "token_embd.weight")
+    let (raw_lm, raw_lm_ty) = wgpu_reg_tensor(meta, "output.weight")
+    let lm = if raw_lm > 0 { raw_lm } else { embd }
+    let lm_ty = if raw_lm > 0 { raw_lm_ty } else { embd_ty }
+    let (out_norm, _) = wgpu_reg_tensor(meta, "output_norm.weight")
+    let (raw_freqs, _) = wgpu_reg_tensor(meta, "rope_freqs.weight")
+    let has_freqs = if raw_freqs > 0 { 1 } else { 0 }
+    let rope_freqs = if raw_freqs > 0 { raw_freqs } else { unsafe { tn_wgpu_buf_alloc(256) } }
+    if embd == 0 || out_norm == 0 {
+        return empty_wgpu_model()
+    }
+
+    let d = meta.d_model
+    let nh = meta.n_heads
+    let nkv = meta.n_kv
+    let hd = if nh > 0 { d / nh } else { 64 }
+    let kv_dim = nkv * hd
+    let kv_bytes = max_ctx * kv_dim * 2
+
+    var layers List[WgpuLayer] = []
+    var l = 0
+    while l < meta.n_layers {
+        let pfx = "blk." ++ int_to_text(l) ++ "."
+        let (attn_norm, _) = wgpu_reg_tensor(meta, pfx ++ "attn_norm.weight")
+        let (wq, wq_ty) = wgpu_reg_tensor(meta, pfx ++ "attn_q.weight")
+        let (wk, wk_ty) = wgpu_reg_tensor(meta, pfx ++ "attn_k.weight")
+        let (wv, wv_ty) = wgpu_reg_tensor(meta, pfx ++ "attn_v.weight")
+        let (wo, wo_ty) = wgpu_reg_tensor(meta, pfx ++ "attn_output.weight")
+        let (ffn_norm, _) = wgpu_reg_tensor(meta, pfx ++ "ffn_norm.weight")
+        let (wgate, wgate_ty) = wgpu_reg_tensor(meta, pfx ++ "ffn_gate.weight")
+        let (wup, wup_ty) = wgpu_reg_tensor(meta, pfx ++ "ffn_up.weight")
+        let (wdown, wdown_ty) = wgpu_reg_tensor(meta, pfx ++ "ffn_down.weight")
+        let kcache = unsafe { tn_wgpu_buf_alloc(kv_bytes) }
+        let vcache = unsafe { tn_wgpu_buf_alloc(kv_bytes) }
+        layers = push(layers, WgpuLayer {
+            attn_norm = attn_norm,
+            wq = wq, wq_ty = wq_ty,
+            wk = wk, wk_ty = wk_ty,
+            wv = wv, wv_ty = wv_ty,
+            wo = wo, wo_ty = wo_ty,
+            ffn_norm = ffn_norm,
+            wgate = wgate, wgate_ty = wgate_ty,
+            wup = wup, wup_ty = wup_ty,
+            wdown = wdown, wdown_ty = wdown_ty,
+            kcache = kcache, vcache = vcache,
+        })
+        l += 1
+    }
+
+    WgpuLlamaModel {
+        valid = true,
+        meta = meta,
+        pipes = pipes,
+        embd = embd, embd_ty = embd_ty,
+        lm = lm, lm_ty = lm_ty,
+        out_norm = out_norm,
+        rope_freqs = rope_freqs,
+        has_freqs = has_freqs,
+        layers = layers,
+        b_x      = unsafe { tn_wgpu_buf_alloc(d * 4) },
+        b_xn     = unsafe { tn_wgpu_buf_alloc(d * 4) },
+        b_q      = unsafe { tn_wgpu_buf_alloc(d * 4) },
+        b_k      = unsafe { tn_wgpu_buf_alloc(kv_dim * 4) },
+        b_v      = unsafe { tn_wgpu_buf_alloc(kv_dim * 4) },
+        b_attn   = unsafe { tn_wgpu_buf_alloc(d * 4) },
+        b_gate   = unsafe { tn_wgpu_buf_alloc(meta.d_ff * 4) },
+        b_up     = unsafe { tn_wgpu_buf_alloc(meta.d_ff * 4) },
+        b_swi    = unsafe { tn_wgpu_buf_alloc(meta.d_ff * 4) },
+        b_logits = unsafe { tn_wgpu_buf_alloc(meta.vocab_size * 4) },
+        b_pv     = unsafe { tn_wgpu_buf_alloc(256 * 4) },
+        b_pi     = unsafe { tn_wgpu_buf_alloc(256 * 4) },
+        b_tok    = unsafe { tn_wgpu_buf_alloc(16) },
+        max_ctx  = max_ctx,
+    }
+}
+
+fn wgpu_dispatch_gemv(p WgpuPipelines, w_h Int, w_ty Int, x_h Int, out_h Int, n_rows Int, k_dim Int, add_out Int) {
+    if w_ty == 2 {
+        let _ = unsafe { tn_wgpu_dispatch(p.q4_0_gemv, w_h, x_h, out_h, 0, 0, 0, 3, n_rows, k_dim, add_out, 0, 0, 0.0, wgpu_ceil_div(n_rows, 8), 1, 1) }
+    } else if w_ty == 3 {
+        let _ = unsafe { tn_wgpu_dispatch(p.q4_1_gemv, w_h, x_h, out_h, 0, 0, 0, 3, n_rows, k_dim, add_out, 0, 0, 0.0, wgpu_ceil_div(n_rows, 8), 1, 1) }
+    } else if w_ty == 14 {
+        let _ = unsafe { tn_wgpu_dispatch(p.q6_k_gemv, w_h, x_h, out_h, 0, 0, 0, 3, n_rows, k_dim, add_out, 0, 0, 0.0, wgpu_ceil_div(n_rows, 4), 1, 1) }
+    } else {
+        let _ = unsafe { tn_wgpu_dispatch(p.q8_0_gemv, w_h, x_h, out_h, 0, 0, 0, 3, n_rows, k_dim, add_out, 0, 0, 0.0, wgpu_ceil_div(n_rows, 4), 1, 1) }
+    }
+}
+
+/// Encodes one full 16-layer Transformer forward step via thin WebGPU HAL and returns `b_tok` buffer handle!
+pub fn wgpu_llama_encode_step(m WgpuLlamaModel, tok_id Int, pos Int, compute_logits Int) Int {
+    if !m.valid { return 0 }
+    let p = m.pipes
+    let d = m.meta.d_model
+    let dff = m.meta.d_ff
+    let nh = m.meta.n_heads
+    let nkv = m.meta.n_kv
+    let hd = if nh > 0 { d / nh } else { 64 }
+    let kv_dim = nkv * hd
+    let eps = m.meta.rms_eps
+    let theta = m.meta.rope_theta
+    let attn_scale = if hd == 128 { 0.0883883476 } else { 0.125 }
+
+    let _ = unsafe { tn_wgpu_cmd_begin() }
+
+    // 1. Token Embedding Lookup (Q8_0 / Q4_0 / Q6_K)
+    let emb_pipe = if m.embd_ty == 2 { p.embed_q4_0 } else if m.embd_ty == 14 { p.embed_q6_k } else { p.embed_q8_0 }
+    let _ = unsafe { tn_wgpu_dispatch(emb_pipe, m.embd, m.b_x, 0, 0, 0, 0, 2, tok_id, d, 0, 0, 0, 0.0, wgpu_ceil_div(d, 256), 1, 1) }
+
+    // 2. All Transformer Layers
+    var l = 0
+    while l < len(m.layers) {
+        let lo = m.layers[l]
+        let _ = unsafe { tn_wgpu_dispatch(p.rmsnorm, m.b_x, lo.attn_norm, m.b_xn, 0, 0, 0, 3, d, 0, 0, 0, 0, eps, 1, 1, 1) }
+        wgpu_dispatch_gemv(p, lo.wq, lo.wq_ty, m.b_xn, m.b_q, d, d, 0)
+        wgpu_dispatch_gemv(p, lo.wk, lo.wk_ty, m.b_xn, m.b_k, kv_dim, d, 0)
+        wgpu_dispatch_gemv(p, lo.wv, lo.wv_ty, m.b_xn, m.b_v, kv_dim, d, 0)
+        let _ = unsafe { tn_wgpu_dispatch(p.rope_kv, m.b_q, m.b_k, m.b_v, lo.kcache, lo.vcache, m.rope_freqs, 6, pos, nh, nkv, hd, m.has_freqs, theta, 1, nh, 1) }
+        let _ = unsafe { tn_wgpu_dispatch(p.gqa_attn, m.b_q, lo.kcache, lo.vcache, m.b_attn, 0, 0, 4, pos + 1, nh, nkv, hd, 0, attn_scale, wgpu_ceil_div(nh, 4), 1, 1) }
+        wgpu_dispatch_gemv(p, lo.wo, lo.wo_ty, m.b_attn, m.b_x, d, d, 1)
+        let _ = unsafe { tn_wgpu_dispatch(p.rmsnorm, m.b_x, lo.ffn_norm, m.b_xn, 0, 0, 0, 3, d, 0, 0, 0, 0, eps, 1, 1, 1) }
+        wgpu_dispatch_gemv(p, lo.wgate, lo.wgate_ty, m.b_xn, m.b_gate, dff, d, 0)
+        wgpu_dispatch_gemv(p, lo.wup, lo.wup_ty, m.b_xn, m.b_up, dff, d, 0)
+        let _ = unsafe { tn_wgpu_dispatch(p.swiglu_mul, m.b_gate, m.b_up, m.b_swi, 0, 0, 0, 3, dff, 0, 0, 0, 0, 0.0, wgpu_ceil_div(dff, 256), 1, 1) }
+        wgpu_dispatch_gemv(p, lo.wdown, lo.wdown_ty, m.b_swi, m.b_x, d, dff, 1)
+        l += 1
+    }
+
+    // 3. Final RMSNorm + LM Head + 2-Stage GPU Argmax
+    if compute_logits != 0 {
+        let _ = unsafe { tn_wgpu_dispatch(p.rmsnorm, m.b_x, m.out_norm, m.b_xn, 0, 0, 0, 3, d, 0, 0, 0, 0, eps, 1, 1, 1) }
+        wgpu_dispatch_gemv(p, m.lm, m.lm_ty, m.b_xn, m.b_logits, m.meta.vocab_size, d, 0)
+        let _ = unsafe { tn_wgpu_dispatch(p.argmax_s1, m.b_logits, m.b_pv, m.b_pi, 0, 0, 0, 3, m.meta.vocab_size, 0, 0, 0, 0, 0.0, 256, 1, 1) }
+        let _ = unsafe { tn_wgpu_dispatch(p.argmax_s2, m.b_pv, m.b_pi, m.b_tok, 0, 0, 0, 3, 256, 0, 0, 0, 0, 0.0, 1, 1, 1) }
+    }
+    m.b_tok
+}
+
+/// Tokenizes a raw prompt string (with BOS prepended) into comma-separated token IDs in Pure-Taut WASM!
+pub pure fn wgpu_llama_encode_prompt(m WgpuLlamaModel, prompt Text) Text {
+    let ids = gguf_encode_segment(m.meta, prompt)
+    let tb = TextBuilder.new()
+    tb.push(int_to_text(m.meta.bos_id))
+    var i = 0
+    while i < len(ids) {
+        tb.push(",")
+        tb.push(int_to_text(ids[i]))
+        i += 1
+    }
+    tb.finish()
+}
+
+/// Tokenizes a Llama-3 Instruct chat turn into comma-separated token IDs in Pure-Taut WASM!
+pub pure fn wgpu_llama_encode_chat(m WgpuLlamaModel, sys_msg Text, user_msg Text) Text {
+    let ids = gguf_encode_llama3_chat(m.meta, sys_msg, user_msg)
+    let tb = TextBuilder.new()
+    var i = 0
+    while i < len(ids) {
+        if i > 0 { tb.push(",") }
+        tb.push(int_to_text(ids[i]))
+        i += 1
+    }
+    tb.finish()
+}
+
+/// Decodes a token ID back to clean UTF-8 text in Pure-Taut WASM!
+pub pure fn wgpu_llama_decode_token(m WgpuLlamaModel, tok_id Int) Text {
+    gguf_decode_token(m.meta, tok_id)
+}
+
+/// Returns compact JSON model metadata extracted by Pure-Taut GGUF parser!
+pub pure fn wgpu_llama_meta_json(m WgpuLlamaModel) Text {
+    "{\"valid\":" ++ (if m.valid { "true" } else { "false" }) ++
+        ",\"arch\":\"" ++ m.meta.arch ++
+        "\",\"nLayers\":" ++ int_to_text(m.meta.n_layers) ++
+        ",\"d\":" ++ int_to_text(m.meta.d_model) ++
+        ",\"vocabSize\":" ++ int_to_text(m.meta.vocab_size) ++
+        ",\"bos\":" ++ int_to_text(m.meta.bos_id) ++
+        ",\"eos\":" ++ int_to_text(m.meta.eos_id) ++
+        ",\"embdTy\":" ++ int_to_text(m.embd_ty) ++ "}"
+}

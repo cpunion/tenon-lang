@@ -41,7 +41,6 @@ pure fn read_gguf_str(buf Bytes, off Int) (Text, Int) {
     let slen = bytes_read_u64_le(buf, off) as Int
     let start = off + 8
     if slen <= 0 || start + slen > blen { return ("", start) }
-    // Copy slice bytes into a Text (zero intermediate slice allocation!)
     let h = buf_new()
     var i = 0
     while i < slen {
@@ -88,25 +87,31 @@ pub record GgufTensorInfo {
     ndims    Int
     d0       Int
     d1       Int
+    d2       Int
     ggml_ty  Int
     byte_off Int // Absolute byte offset from start of GGUF file!
 }
 
 pub record GgufModelMeta {
-    n_layers    Int
-    d_model     Int
-    d_ff        Int
-    n_heads     Int
-    n_kv        Int
-    vocab_size  Int
-    bos_id      Int
-    eos_id      Int
-    rope_theta  Float
-    rms_eps     Float
-    data_start  Int
-    vocab       List[Text]
-    tok_buckets List[Int] // 262144-entry FNV-1a open-addressed hash table -> tok_id + 1 (0=empty)
-    tensors     List[GgufTensorInfo]
+    arch          Text
+    n_layers      Int
+    d_model       Int
+    d_ff          Int
+    n_heads       Int
+    n_kv          Int
+    n_experts     Int
+    n_experts_used Int
+    d_ff_expert   Int
+    d_ff_shared   Int
+    vocab_size    Int
+    bos_id        Int
+    eos_id        Int
+    rope_theta    Float
+    rms_eps       Float
+    data_start    Int
+    vocab         List[Text]
+    tok_buckets   List[Int] // 262144-entry FNV-1a open-addressed hash table -> tok_id + 1 (0=empty)
+    tensors       List[GgufTensorInfo]
 }
 
 const TOK_HASH_MASK Int = 262143
@@ -132,11 +137,16 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
     let n_tensors = bytes_read_u64_le(hdr_buf, 8) as Int
     let n_kv = bytes_read_u64_le(hdr_buf, 16) as Int
 
+    var arch = "llama"
     var n_layers = 16
     var d_model = 2048
     var d_ff = 8192
     var n_heads = 32
     var n_kv_heads = 8
+    var n_experts = 0
+    var n_experts_used = 0
+    var d_ff_expert = 0
+    var d_ff_shared = 0
     var bos_id = 128000
     var eos_id = 128009
     var rope_theta = 500000.0
@@ -153,25 +163,41 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
         let vtype = bytes_read_u32_le(hdr_buf, p1) as Int
         let vpos = p1 + 4
 
-        if key == "llama.block_count" && vtype == 4 {
+        if key == "general.architecture" && vtype == 8 {
+            let (a_str, next_p) = read_gguf_str(hdr_buf, vpos)
+            arch = a_str
+            cur = next_p
+        } else if (key == "llama.block_count" || key == arch ++ ".block_count") && vtype == 4 {
             n_layers = bytes_read_u32_le(hdr_buf, vpos) as Int
             cur = vpos + 4
-        } else if key == "llama.embedding_length" && vtype == 4 {
+        } else if (key == "llama.embedding_length" || key == arch ++ ".embedding_length") && vtype == 4 {
             d_model = bytes_read_u32_le(hdr_buf, vpos) as Int
             cur = vpos + 4
-        } else if key == "llama.feed_forward_length" && vtype == 4 {
+        } else if (key == "llama.feed_forward_length" || key == arch ++ ".feed_forward_length") && vtype == 4 {
             d_ff = bytes_read_u32_le(hdr_buf, vpos) as Int
             cur = vpos + 4
-        } else if key == "llama.attention.head_count" && vtype == 4 {
+        } else if key == arch ++ ".expert_count" && vtype == 4 {
+            n_experts = bytes_read_u32_le(hdr_buf, vpos) as Int
+            cur = vpos + 4
+        } else if key == arch ++ ".expert_used_count" && vtype == 4 {
+            n_experts_used = bytes_read_u32_le(hdr_buf, vpos) as Int
+            cur = vpos + 4
+        } else if key == arch ++ ".expert_feed_forward_length" && vtype == 4 {
+            d_ff_expert = bytes_read_u32_le(hdr_buf, vpos) as Int
+            cur = vpos + 4
+        } else if key == arch ++ ".expert_shared_feed_forward_length" && vtype == 4 {
+            d_ff_shared = bytes_read_u32_le(hdr_buf, vpos) as Int
+            cur = vpos + 4
+        } else if (key == "llama.attention.head_count" || key == arch ++ ".attention.head_count") && vtype == 4 {
             n_heads = bytes_read_u32_le(hdr_buf, vpos) as Int
             cur = vpos + 4
-        } else if key == "llama.attention.head_count_kv" && vtype == 4 {
+        } else if (key == "llama.attention.head_count_kv" || key == arch ++ ".attention.head_count_kv") && vtype == 4 {
             n_kv_heads = bytes_read_u32_le(hdr_buf, vpos) as Int
             cur = vpos + 4
-        } else if key == "llama.rope.freq_base" && vtype == 6 {
+        } else if (key == "llama.rope.freq_base" || key == arch ++ ".rope.freq_base") && vtype == 6 {
             rope_theta = u32_bits_to_f64(bytes_read_u32_le(hdr_buf, vpos) as Int)
             cur = vpos + 4
-        } else if key == "llama.attention.layer_norm_rms_epsilon" && vtype == 6 {
+        } else if (key == "llama.attention.layer_norm_rms_epsilon" || key == arch ++ ".attention.layer_norm_rms_epsilon") && vtype == 6 {
             rms_eps = u32_bits_to_f64(bytes_read_u32_le(hdr_buf, vpos) as Int)
             cur = vpos + 4
         } else if key == "tokenizer.ggml.bos_token_id" && vtype == 4 {
@@ -217,6 +243,7 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
     var raw_nd List[Int] = []
     var raw_d0 List[Int] = []
     var raw_d1 List[Int] = []
+    var raw_d2 List[Int] = []
     var raw_ty List[Int] = []
     var raw_off List[Int] = []
 
@@ -228,11 +255,13 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
         var p2 = p1 + 4
         var d0 = 1
         var d1 = 1
+        var d2 = 1
         var di = 0
         while di < nd && p2 + 8 <= blen {
             let dv = bytes_read_u64_le(hdr_buf, p2) as Int
             if di == 0 { d0 = dv }
             else if di == 1 { d1 = dv }
+            else if di == 2 { d2 = dv }
             p2 += 8
             di += 1
         }
@@ -243,6 +272,7 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
         raw_nd = push(raw_nd, nd)
         raw_d0 = push(raw_d0, d0)
         raw_d1 = push(raw_d1, d1)
+        raw_d2 = push(raw_d2, d2)
         raw_ty = push(raw_ty, gty)
         raw_off = push(raw_off, rel_off)
         cur = p2 + 12
@@ -259,6 +289,7 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
             ndims = raw_nd[j],
             d0 = raw_d0[j],
             d1 = raw_d1[j],
+            d2 = raw_d2[j],
             ggml_ty = raw_ty[j],
             byte_off = data_start + raw_off[j],
         })
@@ -266,11 +297,16 @@ pub pure fn parse_gguf_full(hdr_buf Bytes) Result[GgufModelMeta, Text] {
     }
 
     Ok(GgufModelMeta {
+        arch = arch,
         n_layers = n_layers,
         d_model = d_model,
         d_ff = d_ff,
         n_heads = n_heads,
         n_kv = n_kv_heads,
+        n_experts = n_experts,
+        n_experts_used = n_experts_used,
+        d_ff_expert = d_ff_expert,
+        d_ff_shared = d_ff_shared,
         vocab_size = len(vocab),
         bos_id = bos_id,
         eos_id = eos_id,
@@ -292,6 +328,42 @@ pub pure fn gguf_find_tensor_off(meta GgufModelMeta, name Text) Int {
         i += 1
     }
     -1
+}
+
+pub pure fn gguf_find_tensor_type(meta GgufModelMeta, name Text) Int {
+    var i = 0
+    while i < len(meta.tensors) {
+        if meta.tensors[i].name == name {
+            return meta.tensors[i].ggml_ty
+        }
+        i += 1
+    }
+    -1
+}
+
+pub pure fn gguf_find_tensor_info(meta GgufModelMeta, name Text) Option[GgufTensorInfo] {
+    var i = 0
+    while i < len(meta.tensors) {
+        if meta.tensors[i].name == name {
+            return Some(meta.tensors[i])
+        }
+        i += 1
+    }
+    None
+}
+
+pub pure fn gguf_tensor_byte_len(info GgufTensorInfo) Int {
+    let elems = info.d0 * info.d1 * info.d2
+    let ty = info.ggml_ty
+    if ty == 0 { elems * 4 }
+    else if ty == 1 { elems * 2 }
+    else if ty == 2 { (elems / 32) * 18 }
+    else if ty == 3 { (elems / 32) * 20 }
+    else if ty == 8 { (elems / 32) * 34 }
+    else if ty == 12 { (elems / 256) * 144 }
+    else if ty == 13 { (elems / 256) * 176 }
+    else if ty == 14 { (elems / 256) * 210 }
+    else { elems * 2 }
 }
 
 // =========================================================================

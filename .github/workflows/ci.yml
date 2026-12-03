@@ -13,39 +13,96 @@ env:
   TAUT_NO_CACHE: "1"
 
 jobs:
-  verify-and-test:
-    name: Build, Verify, Stdlib, LSP & Stage-3 Bootstrap (${{ matrix.os }})
+  rust-tests:
+    name: Cargo Workspace & Doc Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15]
-
     steps:
       - uses: actions/checkout@v4
-
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: rust-tests-${{ matrix.os }}
       - name: Install Z3 & LLVM/Clang (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y z3 cvc5 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev python3-dev
-
       - name: Install Z3 & LLVM (macOS)
         if: runner.os == 'macOS'
-        run: |
-          brew install z3 llvm
-
+        run: brew install z3 llvm
       - name: Run full Cargo workspace & doc tests (cold cache)
         run: |
           cargo test --workspace
           cargo test --doc -p taut-rt
 
+  build-release:
+    name: Build Release Binaries (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev libssl-dev libcurl4-openssl-dev
       - name: Build release taut binaries (taut, taut-llm, taut-dist)
         run: cargo build --release --bin taut --bin taut-llm --bin taut-dist
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: taut-release-${{ matrix.os }}
+          path: |
+            target/release/taut
+            target/release/taut-llm
+            target/release/taut-dist
+          retention-days: 1
 
+  gpu-and-targets:
+    name: GPU Shaders, Proofs, Targets & Shims (${{ matrix.os }})
+    needs: [build-release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: taut-release-${{ matrix.os }}
+          path: target/release
+      - name: Mark binaries executable
+        run: chmod +x target/release/taut target/release/taut-llm target/release/taut-dist
+      - name: Install Z3, LLVM, Vulkan, Wasm & QEMU (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3 cvc5 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev mesa-vulkan-drivers glslc lld wasi-libc qemu-user qemu-system-arm qemu-system-riscv
+      - name: Install Z3 & LLVM (macOS)
+        if: runner.os == 'macOS'
+        run: brew install z3 llvm
+      - uses: denoland/setup-deno@v2
+        if: runner.os == 'Linux'
+        with:
+          deno-version: v2.x
       - name: Check the CodSpeed verification benchmarks
         if: runner.os == 'Linux'
         shell: bash
@@ -59,7 +116,6 @@ jobs:
           printf '%s\n' "$cold_summary" "$warm_summary"
           [[ "$cold_summary" == *"cache=MISS)" ]]
           [[ "$warm_summary" == *"cache=HIT)" ]]
-
       - name: Replay bounded proof certificates with Z3 and cvc5
         if: runner.os == 'Linux'
         run: |
@@ -67,16 +123,6 @@ jobs:
           ./target/release/taut check --emit-proofs "$proofs" tests/gpu/bounded_copy.taut
           ./target/release/taut verify-proofs "$proofs" --solver z3
           ./target/release/taut verify-proofs "$proofs" --solver cvc5
-
-      - name: Install Vulkan and Wasm tools for differential execution
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y mesa-vulkan-drivers glslc lld wasi-libc qemu-user qemu-system-arm qemu-system-riscv
-
-      - uses: denoland/setup-deno@v2
-        if: runner.os == 'Linux'
-        with:
-          deno-version: v2.x
-
       - name: Execute generated shader cases against independent scalar results
         shell: bash
         run: |
@@ -99,7 +145,6 @@ jobs:
             python3 tests/gpu/dense_stages.py --metal
             swift tests/gpu/metal_qkv.swift "$RUNNER_TEMP/qkv.metal" || test "$?" -eq 77
           fi
-
       - name: Execute Wasm, Vulkan and StableHLO regressions
         if: runner.os == 'Linux'
         shell: bash
@@ -115,13 +160,11 @@ jobs:
           bash tests/gpu/check_cross_target.sh
           bash tests/targets/check_riscv64.sh
           bash tests/targets/check_freestanding.sh
-
       - name: Execute one- and two-layer graphs through Cranelift and LLVM
         shell: bash
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then expected=cpu; else expected=auto; fi
           python3 tests/gpu/check_mlp.py --expect "$expected"
-
       - name: Check tensor reference results in JIT and LLVM AOT
         env:
           TAUT_PRINT_STATS: "1"
@@ -139,10 +182,49 @@ jobs:
               esac
             done
           done
-
       - name: Check unique and shared snapshot clone counts
         run: python3 benchmarks/snapshots/run.py --rounds 1
+      - name: Verify zero-Rust portable C-ABI GPU & Window/WebView shims compile cleanly
+        run: |
+          clang -O2 -Wall -Wextra -c std/gpu/vulkan/vulkan_shim.c -o /tmp/vulkan_shim.o
+          clang -O2 -Wall -Wextra -c std/gpu/window/glfw_vulkan_window.c -o /tmp/glfw_win.o
+          clang -O2 -Wall -Wextra -Werror -c packages/taut-desktop/webview_linux.c -o /tmp/webview_linux.o
+          clang -O2 -Wall -Wextra -Werror -c packages/taut-desktop/webview_windows.c -o /tmp/webview_windows.o
+          clang -O2 -Wall -Wextra -Werror -c packages/taut-ai/nccl_shim.c -o /tmp/nccl_shim.o
+          clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
+          /tmp/rocm-self-test
+          if [ "${RUNNER_OS:-}" = "macOS" ]; then
+            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c packages/taut-desktop/webview_macos.m -o /tmp/webview_macos.o
+            rm -f /tmp/webview_macos.o
+          fi
+          rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o /tmp/webview_linux.o /tmp/webview_windows.o /tmp/nccl_shim.o /tmp/rocm-self-test
 
+  stdlib-and-bootstrap:
+    name: Stdlib, Benchmarks & Stage-3 Bootstrap (${{ matrix.os }})
+    needs: [build-release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: taut-release-${{ matrix.os }}
+          path: target/release
+      - name: Mark binaries executable
+        run: chmod +x target/release/taut target/release/taut-llm target/release/taut-dist
+      - name: Install Z3 & LLVM/Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3 clang llvm libsqlite3-dev libssl-dev libcurl4-openssl-dev
+      - name: Install Z3 & LLVM (macOS)
+        if: runner.os == 'macOS'
+        run: brew install z3 llvm
       - name: Verify Taut stdlib suites (collections, r3, nn, ui, gpu, sync, net, db, web_app)
         run: |
           ./target/release/taut test std/stdlib_r3_test.taut
@@ -153,7 +235,6 @@ jobs:
           ./target/release/taut test std/gpu/tensor_test.taut
           ./target/release/taut test std/sync
           ./target/release/taut test examples/web_app
-
       - name: Verify std/stdlib_collections_test.taut & std/testing/stdlib_phase1_test.taut (Cranelift JIT + LLVM AOT, zero leaks)
         run: |
           set -euo pipefail
@@ -179,7 +260,6 @@ jobs:
           echo "$aot_p1" | head -n 1 | grep -qx "7"
           echo "$aot_p1" | grep -q "live_objects=0"
           rm -f /tmp/taut_stdlib_phase1_test
-
       - name: Verify container benchmarks (LLVM -O3 AOT, exact checksums, zero COW, zero leaks)
         run: |
           set -euo pipefail
@@ -208,17 +288,49 @@ jobs:
           check_bench 14_binary_heap 546211995804446
           check_bench 15_ordered_map 8596145345
           check_bench 16_pod_record_vec 42482301608634
-
       - name: Verify compile-time shape bug rejection (Taut-Torch negative control)
         run: |
           if ./target/release/taut check examples/showcase/bad_nn_shape.taut; then
             echo "ERROR: expected bad_nn_shape.taut to be rejected at compile time!"
             exit 1
           fi
-
       - name: Verify Stage-3 -> Stage-4 Bit-Exact Fixed-Point Self-Hosting Bootstrap (0% Rust)
         run: ./examples/bootstrap/stage3/verify_fixed_point.sh
+      - name: Verify binary size report (--size --report-size) and LLDB/GDB pretty-printer self-tests
+        run: |
+          ./target/release/taut build examples/systems_test.taut --size --report-size -o "$RUNNER_TEMP/systems_size"
+          "$RUNNER_TEMP/systems_size"
+          python3 editors/lldb_taut.py
+          python3 editors/gdb_taut.py
 
+  ecosystem-apps-and-site:
+    name: Ecosystem, Pure-Taut AI, Polyglot, LSP & Site (${{ matrix.os }})
+    needs: [build-release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust stable (for Rust polyglot export check)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Download release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: taut-release-${{ matrix.os }}
+          path: target/release
+      - name: Mark binaries executable
+        run: chmod +x target/release/taut target/release/taut-llm target/release/taut-dist
+      - name: Install Z3, LLVM, LLD & Python dev (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3 clang llvm lld libsqlite3-dev libssl-dev libcurl4-openssl-dev python3-dev
+      - name: Install Z3 & LLVM (macOS)
+        if: runner.os == 'macOS'
+        run: brew install z3 llvm
       - name: Verify standalone ecosystem workspace packages (taut-ai, taut-web, taut-desktop, taut-game)
         run: |
           ./target/release/taut check --mir-verify --workspace
@@ -227,8 +339,7 @@ jobs:
           ./target/release/taut pkg export-repo --workspace --out "$RUNNER_TEMP/split_repos"
           ./target/release/taut check examples/showcase/language_tour.taut
           ./target/release/taut run examples/showcase/language_tour.taut | grep -q "live_objects=0"
-
-      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Taut Forge, Taut AI Studio & AI Bench)
+      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Taut Forge, Taut AI Studio & Pure-Taut AI/WebGPU)
         shell: bash
         run: |
           set -euo pipefail
@@ -243,10 +354,13 @@ jobs:
           python3 -m py_compile apps/taut-ai-studio/diffusion_worker.py
           ./target/release/taut check --mir-verify apps/taut-ai-bench/kernels/ai_kernels.taut
           ./target/release/taut test apps/taut-ai-bench/formats
+          ./target/release/taut check apps/taut-ai-bench/webgpu/webgpu_llama.taut
           ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_py_client" apps/taut-ai-bench/python_interop/taut_py_client.taut
           python3 -m py_compile apps/taut-ai-bench/python_interop/py_llm_worker.py apps/taut-ai-bench/python_interop/py_sd_worker.py
           if [ "${RUNNER_OS:-}" = "Linux" ] || command -v wasm-ld >/dev/null 2>&1; then
             bash apps/prism-tempo/build_web.sh
+            ./target/release/taut build --target wasm32 --opt O2 -o "$RUNNER_TEMP/webgpu_llama.wasm" apps/taut-ai-bench/webgpu/webgpu_llama.taut
+            test -s "$RUNNER_TEMP/webgpu_llama.wasm"
           fi
           if [ "${RUNNER_OS:-}" = "macOS" ]; then
             clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/prism-tempo/desktop/metal_3d_engine.m -o "$RUNNER_TEMP/metal_3d_engine.o"
@@ -255,14 +369,6 @@ jobs:
             clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/taut-ai-bench/pure_taut/metal_compute.m -o "$RUNNER_TEMP/metal_compute.o"
             ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/pure_taut_ai" apps/taut-ai-bench/pure_taut/main.taut
           fi
-
-      - name: Verify binary size report (--size --report-size) and LLDB/GDB pretty-printer self-tests
-        run: |
-          ./target/release/taut build examples/systems_test.taut --size --report-size -o "$RUNNER_TEMP/systems_size"
-          "$RUNNER_TEMP/systems_size"
-          python3 editors/lldb_taut.py
-          python3 editors/gdb_taut.py
-
       - name: Verify Polyglot Python N-D DLPack, C++17, Safe Rust, @repr(C) structs & --emit-abi-json
         run: |
           set -euo pipefail
@@ -296,29 +402,12 @@ jobs:
           assert m.live_objects() == 0, f"expected live_objects() == 0, got {m.live_objects()}"
           print("Polyglot Python N-D DLPack + ABI JSON OK (live_objects=0)")
           PY
-
       - name: Verify VS Code extension & live LSP 1.5 protocol tests
         run: |
           cd editors/vscode
           npm test
-
       - name: Verify README examples, website AI/LLM/Python Cookbook, WASM Playground & Browser AI Demo
         run: python3 scripts/verify_site_and_examples.py
-
-      - name: Verify zero-Rust portable C-ABI GPU & Window/WebView shims compile cleanly
-        run: |
-          clang -O2 -Wall -Wextra -c std/gpu/vulkan/vulkan_shim.c -o /tmp/vulkan_shim.o
-          clang -O2 -Wall -Wextra -c std/gpu/window/glfw_vulkan_window.c -o /tmp/glfw_win.o
-          clang -O2 -Wall -Wextra -Werror -c packages/taut-desktop/webview_linux.c -o /tmp/webview_linux.o
-          clang -O2 -Wall -Wextra -Werror -c packages/taut-desktop/webview_windows.c -o /tmp/webview_windows.o
-          clang -O2 -Wall -Wextra -Werror -c packages/taut-ai/nccl_shim.c -o /tmp/nccl_shim.o
-          clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
-          /tmp/rocm-self-test
-          if [ "${RUNNER_OS:-}" = "macOS" ]; then
-            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c packages/taut-desktop/webview_macos.m -o /tmp/webview_macos.o
-            rm -f /tmp/webview_macos.o
-          fi
-          rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o /tmp/webview_linux.o /tmp/webview_windows.o /tmp/nccl_shim.o /tmp/rocm-self-test
 
   rocm-hiprtc:
     name: Compile ROCm kernels with HIPRTC
