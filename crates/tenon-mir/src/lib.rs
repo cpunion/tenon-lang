@@ -19,7 +19,7 @@
 pub mod eval;
 pub mod verify;
 
-pub use eval::{MirValue, eval_mir_fn};
+pub use eval::{MirValue, eval_mir_fn, eval_mir_fn_with_output};
 pub use verify::{MirVerifyError, verify_mir_fn, verify_mir_program};
 
 use serde::{Deserialize, Serialize};

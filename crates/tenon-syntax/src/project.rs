@@ -1130,6 +1130,14 @@ fn resolve_legacy_import_path(current_file: &Path, import_rel: &str) -> Result<P
             return Ok(cand);
         }
     }
+    if let Some(rest) = import_rel.strip_prefix("std/") {
+        if let Some(std_root) = find_std_root(current_file) {
+            let cand = std_root.join(rest);
+            if cand.exists() {
+                return Ok(cand);
+            }
+        }
+    }
     Err(format!(
         "cannot resolve import `{}` from `{}`",
         import_rel,
@@ -1137,7 +1145,25 @@ fn resolve_legacy_import_path(current_file: &Path, import_rel: &str) -> Result<P
     ))
 }
 
+fn is_valid_std_dir(p: &Path) -> bool {
+    p.is_dir() && p.join("core").is_dir()
+}
+
 fn find_std_root(start: &Path) -> Option<PathBuf> {
+    // 1. Explicit environment override (`TENON_STD_DIR` or `TENON_HOME/std`)
+    if let Some(env_dir) = std::env::var_os("TENON_STD_DIR") {
+        let cand = PathBuf::from(env_dir);
+        if is_valid_std_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    if let Some(home_dir) = std::env::var_os("TENON_HOME") {
+        let cand = PathBuf::from(home_dir).join("std");
+        if is_valid_std_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    // 2. Local project / workspace ancestor walk & CWD
     let base = if start.is_file() {
         start.parent().unwrap_or_else(|| Path::new("."))
     } else {
@@ -1146,7 +1172,7 @@ fn find_std_root(start: &Path) -> Option<PathBuf> {
     let mut cur = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
     for _ in 0..12 {
         let cand = cur.join("std");
-        if cand.is_dir() && cand.join("core").is_dir() {
+        if is_valid_std_dir(&cand) {
             return Some(cand);
         }
         if !cur.pop() {
@@ -1155,11 +1181,29 @@ fn find_std_root(start: &Path) -> Option<PathBuf> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         let cand = cwd.join("std");
-        if cand.is_dir() && cand.join("core").is_dir() {
+        if is_valid_std_dir(&cand) {
             return Some(cand);
         }
     }
-    // Compile-time fallback to workspace `std/` directory
+    // 3. Installed release / package-manager layout relative to `tenon` binary:
+    //    <exe_dir>/std, <prefix>/std, <prefix>/share/tenon/std (Homebrew, .deb, .rpm), <prefix>/lib/tenon/std
+    if let Ok(exe) = std::env::current_exe() {
+        let resolved_exe = fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(exe_dir) = resolved_exe.parent() {
+            let mut rel_candidates = vec![exe_dir.join("std")];
+            if let Some(prefix) = exe_dir.parent() {
+                rel_candidates.push(prefix.join("std"));
+                rel_candidates.push(prefix.join("share").join("tenon").join("std"));
+                rel_candidates.push(prefix.join("lib").join("tenon").join("std"));
+            }
+            for cand in rel_candidates {
+                if is_valid_std_dir(&cand) {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    // 4. Compile-time fallback to workspace `std/` directory
     let repo_std = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(|p| p.parent())

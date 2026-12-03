@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Pure-WASM Tenon Playground: run the real Rust Tenon compiler, L0 verifier, ghost non-interference checker, and Shared-MIR model checker 100% in your browser.">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Playground (Pure WASM) — Tenon</title>
+  <link rel="icon" href="../mark.png" type="image/png">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="stylesheet" href="./playground.css">
+  <script src="../site.js" defer></script>
+  <script src="./wasm-client.js" defer></script>
+  <script src="./presets.js" defer></script>
+  <script src="./playground.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to playground</a>
+  <header class="site-header">
+    <nav class="container-wide topbar" aria-label="Main navigation">
+      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <ul class="nav-links">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/">Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="../stdlib/">Stdlib</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a class="nav-pill" href="./" aria-current="page">Playground</a></li>
+        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+      </ul>
+      <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
+    </nav>
+    <div id="site-menu" class="nav-drawer" popover="auto">
+      <ul class="nav-drawer-list">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/">Language Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="../stdlib/">Standard Library</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a href="./" aria-current="page">WASM Playground</a></li>
+        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+      </ul>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="pg-toolbar" aria-label="Playground actions">
+      <div class="container-wide pg-toolbar-inner">
+        <div class="pg-group">
+          <label for="pg-preset" style="font-size:.84rem;font-weight:700;color:var(--muted);">Preset</label>
+          <select id="pg-preset" class="pg-select" aria-label="Select Tenon example preset"></select>
+          <span id="pg-status" class="pg-status" data-state="loading">
+            <span class="pg-status-dot" aria-hidden="true"></span>
+            <span id="pg-status-text">Loading tenon_playground.wasm...</span>
+          </span>
+        </div>
+        <div class="pg-group">
+          <button type="button" class="button button-primary button-sm" data-pg-action="check" title="Check L0 refinements, ghost E0703, and protocols">Check</button>
+          <button type="button" class="button button-secondary button-sm" data-pg-action="run" title="Verify &amp; Run main() in Shared-MIR (Ctrl/Cmd+Enter)">Run</button>
+          <button type="button" class="button button-secondary button-sm" data-pg-action="modelcheck" title="Run exhaustive BFS &amp; Tarjan-SCC liveness (Ctrl/Cmd+Shift+Enter)">Model Check</button>
+          <button type="button" class="button button-ghost button-sm" data-pg-action="tla">TLA+</button>
+          <button type="button" class="button button-ghost button-sm" data-pg-action="mir">MIR</button>
+          <button type="button" class="button button-ghost button-sm" data-pg-action="format" title="Format source (Ctrl/Cmd+Shift+F)">Format</button>
+          <button type="button" class="button button-ghost button-sm" id="pg-share">Share URL</button>
+          <button type="button" class="button button-ghost button-sm" id="pg-download">.tn</button>
+        </div>
+      </div>
+    </section>
+
+    <div class="pg-preset-strip">
+      <div class="container-wide pg-preset-desc">
+        <div id="pg-preset-desc">Pure WebAssembly compiler running <code>tenon-syntax</code>, <code>tenon-mir</code>, and <code>tenon-verify</code> locally in your browser with zero server calls.</div>
+        <div style="font-family:var(--mono);font-size:.78rem;">Shortcuts: <code>⌘/Ctrl+Enter</code> Run · <code>⌘/Ctrl+⇧+Enter</code> Model Check · <code>⌘/Ctrl+⇧+F</code> Format</div>
+      </div>
+    </div>
+
+    <section class="pg-workspace" aria-label="Tenon code editor and verification output">
+      <div class="pg-pane pg-editor-pane">
+        <div class="pg-pane-head">
+          <span class="file-name"><span class="file-mark" aria-hidden="true"></span>playground.tn</span>
+          <span id="pg-cursor" style="font-family:var(--mono);opacity:.8;">Ln 1, Col 1</span>
+        </div>
+        <div class="pg-editor-wrap">
+          <div id="pg-gutter" class="pg-gutter" aria-hidden="true">1</div>
+          <textarea id="pg-editor" class="pg-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Tenon source code editor"></textarea>
+        </div>
+      </div>
+
+      <div class="pg-pane pg-output-pane">
+        <div class="pg-pane-head">
+          <strong id="pg-output-title">Compiler &amp; Verifier Output</strong>
+          <span style="font-family:var(--mono);font-size:.77rem;color:var(--muted);">Browser WASM: L0 + Ghost + Shared-MIR Model Check + MIR Eval · Local CLI adds Z3/cvc5 &amp; LLVM AOT</span>
+        </div>
+        <div id="pg-output" class="pg-output-body" aria-live="polite">
+          <div class="pg-banner"><strong>Initializing tenon_playground.wasm...</strong></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container-wide footer-inner">
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="footer-links">
+        <a href="../guide/">Guide</a>
+        <a href="../spec/">Spec</a>
+        <a href="../cookbook/">Cookbook</a>
+        <a href="../stdlib/">Stdlib</a>
+        <a href="../references/">References</a>
+        <a href="https://github.com/cpunion/tenon-lang">GitHub</a>
+      </div>
+      <span>Compiled from Rust to <code>wasm32-unknown-unknown</code> · MIT License</span>
+    </div>
+  </footer>
+</body>
+</html>

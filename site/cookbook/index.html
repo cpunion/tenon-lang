@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Tenon Cookbook: 8 practical copy-ready recipes for refinement types, executable StateMachine + ghost proofs, WF/SF liveness, zero-GC systems, GPU kernels, schema evolution lenses, lock lattices, and polyglot FFI.">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Cookbook — Tenon</title>
+  <link rel="icon" href="../mark.png" type="image/png">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="container topbar" aria-label="Main navigation">
+      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <ul class="nav-links">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/">Spec</a></li>
+        <li><a href="./" aria-current="page">Cookbook</a></li>
+        <li><a href="../stdlib/">Stdlib</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a class="nav-pill" href="../playground/">Playground</a></li>
+        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+      </ul>
+      <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
+    </nav>
+    <div id="site-menu" class="nav-drawer" popover="auto">
+      <ul class="nav-drawer-list">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/">Language Spec</a></li>
+        <li><a href="./" aria-current="page">Cookbook</a></li>
+        <li><a href="../stdlib/">Standard Library</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a href="../playground/">WASM Playground</a></li>
+        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+      </ul>
+    </div>
+  </header>
+
+  <main id="main" class="container guide-layout">
+    <aside class="guide-aside" aria-label="Cookbook recipes">
+      <nav>
+        <h2>Recipes</h2>
+        <a href="#refinements">1. Dependent Date &amp; Refinements</a>
+        <a href="#state-machine">2. StateMachine + ghost Proof</a>
+        <a href="#ghost-e0703">3. Enforcing Ghost Non-Interference</a>
+        <a href="#liveness">4. WF vs SF Crash-Loop Liveness</a>
+        <a href="#zero-gc">5. Zero-GC @repr(C) &amp; @no_heap_alloc</a>
+        <a href="#gpu">6. Single-Source @kernel GPU</a>
+        <a href="#evolution">7. Lossless Schema Evolution Lens</a>
+        <a href="#locks-ffi">8. Lock Lattice &amp; Polyglot FFI</a>
+      </nav>
+    </aside>
+
+    <div class="guide-content">
+      <div class="guide-intro">
+        <p class="eyebrow">Practical Cookbook</p>
+        <h1>Real patterns across every orthogonal pillar</h1>
+        <p>Focused, self-contained recipes you can copy directly into your project or run immediately in the <a href="../playground/">Pure-WASM Playground</a>.</p>
+      </div>
+
+      <section class="guide-section" id="refinements">
+        <h2>1. Dependent Record Invariants (Calendar <code>Date</code>)</h2>
+        <p>Encode cross-field invariants directly in a record so invalid dates like <code>2023-02-29</code> are rejected at compile time in L0 without writing a single runtime validation branch.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>date_record.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=date-record">Open in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-1" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-1">pub pure fn is_leap_year(y Int) Bool {
+    (y % 4 == 0 &amp;&amp; y % 100 != 0) || (y % 400 == 0)
+}
+
+pub pure fn days_in_month(y Int, m Int where 1 &lt;= self &amp;&amp; self &lt;= 12) Int
+    ensures 28 &lt;= result &amp;&amp; result &lt;= 31
+{
+    match m {
+        2 =&gt; if is_leap_year(y) { 29 } else { 28 }
+        4 | 6 | 9 | 11 =&gt; 30
+        _ =&gt; 31
+    }
+}
+
+pub record Date {
+    year  Int where 1 &lt;= self &amp;&amp; self &lt;= 9999
+    month Int where 1 &lt;= self &amp;&amp; self &lt;= 12
+    day   Int where 1 &lt;= self &amp;&amp; self &lt;= days_in_month(year, month)
+}
+
+pub fn valid_leap() Date { Date { year = 2024, month = 2, day = 29 } }</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="state-machine">
+        <h2>2. Code-as-Verification: <code>StateMachine</code> + <code>ghost</code> + Negative Control</h2>
+        <p>Verify safety invariants directly on the executable <code>step</code> method, track historical state with an erased <code>ghost</code> field, and pair a mutated init with <code>baseline = ...</code> to prove your invariant catches real bugs (<code>fault_traversed = true</code>).</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>lease_state_machine.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=state-machine">Model-check in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-2" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-2">pub record Lease {
+    owner Int
+    epoch Int
+    allow_reopen_bug Bool
+    ghost ever_revoked Bool   // erased in Cranelift &amp; LLVM (0 runtime bytes)
+}
+
+pub pure fn revoked_never_reacquires(s Lease) Bool {
+    !(s.ever_revoked &amp;&amp; s.owner == 1)
+}
+
+@model_check(
+    init = init_safe,
+    events = lease_events,
+    invariants = [revoked_never_reacquires],
+    max_states = 128
+)
+pub pure fn verify_lease_safe() Bool { true }
+
+@model_check(
+    baseline = verify_lease_safe,
+    init = init_buggy,
+    events = lease_events,
+    invariants = [revoked_never_reacquires],
+    expect_violation = "revoked_never_reacquires",
+    max_states = 128
+)
+pub pure fn verify_lease_reopen_bug_caught() Bool { true }</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="ghost-e0703">
+        <h2>3. Guaranteeing Zero Runtime Coupling with <code>E0703</code></h2>
+        <p>Because <code>ghost</code> fields do not exist in compiled binaries, Tenon's non-interference checker forbids production code from branching on, returning, or writing non-ghost state derived from a <code>ghost</code> field.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>ghost_noninterference.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=ghost-leak">Trigger E0703 in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-3" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-3">pub record Ledger {
+    balance Int
+    ghost ever_overdrawn Bool
+}
+
+// OK: production code may update ghost history
+pub pure fn withdraw(l Ledger, amount Int) Ledger {
+    let next = l.balance - amount
+    Ledger { balance = next, ever_overdrawn = l.ever_overdrawn || (next &lt; 0) }
+}
+
+// E0703: rejected statically before Cranelift/LLVM erasure!
+pub pure fn bad_branch(l Ledger) Int {
+    if l.ever_overdrawn { 0 } else { l.balance }
+}</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="liveness">
+        <h2>4. Debugging Crash-Loop Liveness: <code>weak_fair</code> vs <code>strong_fair</code></h2>
+        <p>In two-phase crash-recovery protocols, Weak Fairness (<code>WF</code>) is often insufficient when a crash can repeatedly disable the completion action. Tenon's Tarjan-SCC checker finds the exact lasso cycle under <code>WF</code> and proves termination under <code>SF</code>.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>outbox_liveness.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=liveness-fairness">Run SCC Check in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-4" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-4">// Proved under Strong Fairness: MarkSettled eventually succeeds despite crash cutpoints
+@model_check(
+    init = init_outbox,
+    events = outbox_events,
+    invariants = [consistent],
+    leads_to = [(is_pending, is_done)],
+    weak_fair = [Settle],
+    strong_fair = [MarkSettled],
+    max_states = 64
+)
+pub pure fn verify_liveness_with_sf() Bool { true }
+
+// Negative control: downgrading SF -&gt; WF catches Settle -&gt; CrashBeforeMark lasso!
+@model_check(
+    init = init_outbox,
+    events = outbox_events,
+    invariants = [consistent],
+    leads_to = [(is_pending, is_done)],
+    weak_fair = [Settle, MarkSettled],
+    expect_violation = "leads_to::is_pending~&gt;is_done",
+    max_states = 64
+)
+pub pure fn verify_wf_catches_crash_loop() Bool { true }</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="zero-gc">
+        <h2>5. Zero-GC Systems: <code>@repr(C)</code>, <code>@no_heap_alloc</code> &amp; <code>@fip</code></h2>
+        <p>Combine deterministic C-ABI struct layouts with statically checked zero-allocation functions for kernels, network parsers, and real-time audio/DSP loops.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>packet_header.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=zero-gc-systems">Run in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-5" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-5">@repr(C)
+pub record PacketHeader {
+    magic Int
+    length Int
+    checksum Int
+}
+
+@no_heap_alloc
+pub pure fn checksum_series(n Int where 0 &lt;= self &amp;&amp; self &lt;= 1000) Int {
+    var acc Int = 0
+    var i Int = 1
+    while i &lt;= n {
+        acc = acc + (i * 31)
+        i = i + 1
+    }
+    acc
+}</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="gpu">
+        <h2>6. Single-Source Verified <code>@kernel</code> GPU Compute</h2>
+        <p>Write a GPU compute kernel once in Tenon. The compiler checks thread-indexed memory safety and emits Metal (MSL), CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP from the exact same source — the foundation powering Tenon's 116-kernel LLM/Whisper/Kokoro/SmolVLM2 engine.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>saxpy_kernel.tn (see <code>apps/tenon-ai-bench/kernels/ai_kernels.tn</code>)</span>
+            <button class="copy-button" type="button" data-copy="cb-6" hidden>Copy</button>
+          </div>
+          <pre><code id="cb-6">@kernel(grid = (256, 1, 1), group = (64, 1, 1))
+pub fn k_saxpy_f32(
+    x List[Float32],
+    y List[Float32],
+    out List[Float32],
+    alpha Float32,
+    n Int
+) {
+    let tid = gpu_global_id_x()
+    if tid &lt; n {
+        out[tid] = alpha * x[tid] + y[tid]
+    }
+}
+
+// Compile to Metal, CUDA, SPIR-V, WGSL, or HIP:
+// tenon check --mir-verify saxpy_kernel.tn
+// tenon build --opt O3 saxpy_kernel.tn</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="evolution">
+        <h2>7. Lossless Schema Evolution Lenses</h2>
+        <p>Declare bidirectional schema migrations directly in Tenon so SMT verifies round-trip equivalence and the CLI can generate expand/contract SQL migrations.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>account_evolution.tn</span>
+            <button class="copy-button" type="button" data-copy="cb-7" hidden>Copy</button>
+          </div>
+          <pre><code id="cb-7">pub record Account@v1 {
+    id Int
+    cents Int where self &gt;= 0
+}
+
+pub record Account@v2 {
+    id Int
+    cents Int where self &gt;= 0
+    currency_code Int where self &gt;= 0
+}
+
+evolution Account@v1 -&gt; Account@v2 {
+    forward(a Account@v1) Account@v2 {
+        Account@v2 { id = a.id, cents = a.cents, currency_code = 840 }
+    }
+    backward(b Account@v2) Account@v1 {
+        Account@v1 { id = b.id, cents = b.cents }
+    }
+}
+// tenon evolve account_evolution.tn --emit-sql migration.sql</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="locks-ffi">
+        <h2>8. Deadlock-Free <code>lock_lattice</code> &amp; Polyglot FFI</h2>
+        <p>Eliminate lock-order inversions statically at compile time with <code>lock_lattice</code>, and export verified functions cleanly to Python (N-D DLPack), C++17, or Safe Rust.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>locks_and_export.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=protocol-desugar">Check in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-8" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-8">pub lock_lattice KernelLocks {
+    SessionLock &lt; StorageTxnLock &lt; ReceiptLock
+}
+
+@acquires("SessionLock", "StorageTxnLock", "ReceiptLock")
+@export("tenon_commit_turn")
+pub fn commit_turn_safely(epoch Int) Int {
+    epoch + 1
+}
+
+// Export polyglot bindings + ABI manifest:
+// tenon build --emit-c-header out.h --emit-abi-json abi.json locks_and_export.tn</code></pre>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="footer-links">
+        <a href="../">Overview</a>
+        <a href="../guide/">Guide</a>
+        <a href="../spec/">Spec</a>
+        <a href="../stdlib/">Stdlib</a>
+        <a href="../references/">References</a>
+        <a href="../playground/">Playground</a>
+      </div>
+      <span>Open source under the MIT License.</span>
+    </div>
+  </footer>
+</body>
+</html>

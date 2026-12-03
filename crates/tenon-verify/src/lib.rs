@@ -41,8 +41,8 @@ pub use modelcheck::{
     TraceEvent, TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
     check_program_protocols, desugar_protocol_to_state_machine, export_program_tla_specs,
     export_tla_specs, extract_ast_protocol_graph, extract_desugared_mir_protocol_graph,
-    find_fair_liveness_counterexample, replay_trace_jsonl_file, run_all_protocol_checks,
-    verify_runtime_trace,
+    find_fair_liveness_counterexample, render_program_tla_specs, replay_trace_jsonl_file,
+    run_all_protocol_checks, verify_runtime_trace,
 };
 pub use sync_solver::{
     DistributedAppManifest, ResolvedStreamSpec, ResolvedSubscriberSpec, ResolvedViewSpec,

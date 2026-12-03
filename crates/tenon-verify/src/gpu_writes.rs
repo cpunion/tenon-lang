@@ -504,12 +504,14 @@ fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
     base.push_str("(assert (or (distinct x1 x2) (distinct y1 y2) (distinct z1 z2)))\n");
     base.push_str("(declare-const write_index Int)\n");
     vars.insert("write_index".into(), SmtSort::Int);
+    #[cfg(not(target_arch = "wasm32"))]
     let started = std::time::Instant::now();
     for (i, a) in threads[0].sites.iter().enumerate() {
         for b in &threads[1].sites[i..] {
             if a.buffer != b.buffer {
                 continue;
             }
+            #[cfg(not(target_arch = "wasm32"))]
             if started.elapsed() >= std::time::Duration::from_secs(5) {
                 return Err("write-pair solver budget exhausted".into());
             }
