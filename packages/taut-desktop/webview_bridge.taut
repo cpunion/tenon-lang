@@ -212,7 +212,7 @@ pub pure fn is_safe_asset_path(p Text) Bool {
 
 pub pure fn resolve_virtual_asset(assets List[VirtualAsset], req_url Text) Result[VirtualAsset, Text] {
     let path = if req_url.starts_with("taut://app") {
-        str_slice(req_url, 11, len(req_url))
+        str_slice(req_url, 10, len(req_url))
     } else {
         req_url
     }
