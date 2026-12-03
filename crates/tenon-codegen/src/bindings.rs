@@ -143,7 +143,7 @@ pub fn emit_typescript_bindings(program: &Program) -> String {
         match item {
             Item::Record(r) if r.is_pub && r.type_params.is_empty() => {
                 out.push_str(&format!("export interface {} {{\n", r.name));
-                for f in &r.fields {
+                for f in r.fields.iter().filter(|f| !f.is_ghost) {
                     out.push_str(&format!("  readonly {}: {};\n", f.name, ts_type(&f.ty, &aliases)));
                 }
                 out.push_str("}\n\n");
@@ -366,7 +366,7 @@ pub fn emit_swift_bindings(program: &Program) -> String {
         if let Item::Record(r) = item {
             if r.is_pub && r.type_params.is_empty() {
                 out.push_str(&format!("public struct {}: Codable, Equatable {{\n", r.name));
-                for f in &r.fields {
+                for f in r.fields.iter().filter(|f| !f.is_ghost) {
                     out.push_str(&format!("    public let {}: {}\n", f.name, swift_type(&f.ty, &aliases)));
                 }
                 out.push_str("}\n\n");
@@ -408,10 +408,11 @@ pub fn emit_kotlin_bindings(program: &Program, package_name: &str) -> String {
     );
     for item in &program.items {
         if let Item::Record(r) = item {
-            if r.is_pub && r.type_params.is_empty() && !r.fields.is_empty() {
+            if r.is_pub && r.type_params.is_empty() && r.fields.iter().any(|f| !f.is_ghost) {
                 let fs: Vec<String> = r
                     .fields
                     .iter()
+                    .filter(|f| !f.is_ghost)
                     .map(|f| format!("val {}: {}", f.name, kotlin_type(&f.ty, &aliases)))
                     .collect();
                 out.push_str(&format!("data class {}({})\n\n", r.name, fs.join(", ")));

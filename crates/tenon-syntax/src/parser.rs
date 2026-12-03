@@ -1071,13 +1071,40 @@ impl Parser {
             }
             let f_attrs = self.parse_attrs()?;
             self.skip_newlines();
-            fields.push(self.parse_field(f_attrs)?);
+            fields.push(self.parse_field_ext(f_attrs, true)?);
             self.eat_sep();
         }
     }
 
     fn parse_field(&mut self, attrs: Vec<Attr>) -> Result<FieldDecl, ParseError> {
-        let (name, start) = self.expect_ident()?;
+        self.parse_field_ext(attrs, false)
+    }
+
+    fn parse_field_ext(
+        &mut self,
+        attrs: Vec<Attr>,
+        allow_ghost: bool,
+    ) -> Result<FieldDecl, ParseError> {
+        // Contextual `ghost` field modifier: `ghost ever_settled Bool`.
+        // Disambiguated without breaking a field literally named `ghost` (e.g. `ghost Int`)
+        // by requiring same-line `ghost <ident> <type-start>` (not followed by Newline/Where/Eq/LBracket/Comma/RBrace).
+        let (is_ghost, ghost_span) = if allow_ghost
+            && matches!(&self.peek().kind, TokenKind::Ident(s) if s == "ghost")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Ident(_))
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::Ident(_) | TokenKind::LParen | TokenKind::Fn | TokenKind::Dyn)
+            ) {
+            let gs = self.bump().span;
+            (true, Some(gs))
+        } else {
+            (false, None)
+        };
+        let (name, name_span) = self.expect_ident()?;
+        let start = ghost_span.map(|gs| gs.merge(name_span)).unwrap_or(name_span);
         let ty = self.parse_type_expr()?;
         let predicate = if self.peek().kind == TokenKind::Where {
             self.bump();
@@ -1098,6 +1125,7 @@ impl Parser {
             .unwrap_or(start);
         Ok(FieldDecl {
             attrs,
+            is_ghost,
             name,
             ty,
             predicate,
@@ -1163,6 +1191,7 @@ impl Parser {
                     let ty = self.parse_type_expr()?;
                     fields.push(FieldDecl {
                         attrs: Vec::new(),
+                        is_ghost: false,
                         name: format!("_{}", idx),
                         ty,
                         predicate: None,

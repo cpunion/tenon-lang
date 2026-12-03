@@ -2,6 +2,7 @@ pub mod checker;
 pub(crate) mod checker_builtins;
 pub mod db;
 pub mod evolve;
+pub mod ghost;
 pub mod gpu_graph;
 pub mod gpu_writes;
 pub mod l0;
@@ -8391,6 +8392,276 @@ pure fn paired_against_incomplete_base() Bool { true }
                     proto.name, ac.case_name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ghost_field_ever_settled_non_interference_and_modelcheck() {
+        // 1. Contextual syntax disambiguation: ordinary records & impls need zero annotations,
+        //    and even an ordinary field literally named `ghost Int` parses with `is_ghost == false`.
+        let compat_src = r#"
+pub record LegacyNamedGhost {
+    ghost Int
+    other Bool
+}
+pub fn use_legacy(r LegacyNamedGhost) Int {
+    if r.other { r.ghost + 1 } else { r.ghost }
+}
+"#;
+        let compat_prog = parse(compat_src).expect("parse field literally named ghost");
+        let rec = compat_prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                tenon_syntax::Item::Record(r) => Some(r),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(rec.fields[0].name, "ghost");
+        assert!(!rec.fields[0].is_ghost);
+        let compat_rep = check_program(&compat_prog);
+        assert!(compat_rep.ok, "legacy field named `ghost` must pass: {:?}", compat_rep.diagnostics);
+
+        // 2. Real industrial protocol `examples/protocols/effect_budget_protocol.tn` with
+        //    `ghost ever_settled Bool`: zero extra annotations on `impl StateMachine` or `record`,
+        //    model checker still explores all 1,846 safe states AND catches reopen settled bug!
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let eb_path = repo_root.join("examples/protocols/effect_budget_protocol.tn");
+        let eb_prog = tenon_syntax::load_package(&eb_path, tenon_syntax::LoadMode::Production)
+            .expect("load effect_budget_protocol.tn");
+        let eb_rec = eb_prog
+            .items
+            .iter()
+            .find_map(|it| match it {
+                tenon_syntax::Item::Record(r) if r.name == "EffectBudget" => Some(r),
+                _ => None,
+            })
+            .expect("EffectBudget record");
+        assert_eq!(eb_rec.fields.len(), 17);
+        assert_eq!(
+            eb_rec.fields.iter().filter(|f| f.is_ghost).map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["ever_settled"]
+        );
+        let eb_rep = check_program(&eb_prog);
+        assert!(eb_rep.ok, "effect_budget_protocol.tn failed verification: {:?}", eb_rep.diagnostics);
+        let eb_mc = check_program_protocols(&eb_prog);
+        assert!(eb_mc.ok, "effect_budget_protocol.tn modelcheck failed: {:?}", eb_mc.cases);
+        let safe_case = eb_mc
+            .cases
+            .iter()
+            .find(|c| c.case_name == "verify_effect_budget_safe")
+            .unwrap();
+        assert_eq!(safe_case.verdict, ModelCheckVerdict::ExhaustiveInModel);
+        assert_eq!(safe_case.states_explored, 1846);
+        let reopen_case = eb_mc
+            .cases
+            .iter()
+            .find(|c| c.case_name == "verify_effect_budget_reopen_settled_bug_caught")
+            .unwrap();
+        assert!(reopen_case.passed);
+        assert_eq!(reopen_case.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert_eq!(
+            reopen_case.violated_invariant.as_deref(),
+            Some("settled_reservation_never_reopens")
+        );
+        assert_eq!(reopen_case.fault_traversed, Some(true));
+
+        // 3. Allowed pure ghost patterns: multi-step ghost local flowing strictly to ghost field
+        //    + `ghost { assert ... }` + `@model_check` invariant reading ghost field.
+        let allowed_src = r#"
+pub record Ledger {
+    settled Bool
+    hold Int
+    ghost ever_settled Bool
+}
+pub pure fn inv_no_reopen(s Ledger) Bool {
+    if s.ever_settled { s.settled && s.hold == 0 } else { true }
+}
+pub pure fn init_ledger() Ledger {
+    Ledger { settled = false, hold = 20, ever_settled = false }
+}
+pub pure fn settle(s Ledger) Ledger {
+    let next_ever = s.ever_settled || true
+    var next = s
+    mutate next {
+        next.settled = true
+        next.hold = 0
+        next.ever_settled = next_ever
+    }
+    ghost {
+        assert next.ever_settled
+    }
+    next
+}
+"#;
+        let allowed_prog = parse(allowed_src).expect("parse allowed ghost patterns");
+        // Note: `inv_no_reopen` is NOT registered in `@model_check` here, so test BOTH:
+        // (a) unregistered `inv_no_reopen` MUST be rejected as a production function leaking ghost!
+        let unreg_diags = crate::ghost::check_ghost_field_non_interference(&allowed_prog);
+        assert!(
+            unreg_diags.iter().any(|d| d.code == "E0703" && d.message.contains("inv_no_reopen")),
+            "unregistered pure fn returning ghost-dependent value must be rejected with E0703, got: {:?}",
+            unreg_diags
+        );
+        // (b) When `inv_no_reopen` IS registered in `@model_check`, it is allowed as spec-only!
+        let allowed_with_mc = format!(
+            "{allowed_src}\n@model_check(init = init_ledger, invariants = [inv_no_reopen])\npub pure fn check_l() Bool {{ true }}\n"
+        );
+        let allowed_mc_prog = parse(&allowed_with_mc).expect("parse allowed with @model_check");
+        let allowed_diags = crate::ghost::check_ghost_field_non_interference(&allowed_mc_prog);
+        assert!(
+            allowed_diags.is_empty(),
+            "valid pure ghost update + @model_check invariant must have 0 E0703 diagnostics, got: {:?}",
+            allowed_diags
+        );
+
+        // 4. Non-interference negative controls: EVERY attempt for `ever_settled` to affect
+        //    production branches, loops, non-ghost writes, return values, or effects MUST fail with E0703!
+        let base_rec = r#"
+pub record Ledger {
+    settled Bool
+    hold Int
+    ghost ever_settled Bool
+}
+pub pure fn inv_no_reopen(s Ledger) Bool {
+    if s.ever_settled { s.settled && s.hold == 0 } else { true }
+}
+pub pure fn init_ledger() Ledger {
+    Ledger { settled = false, hold = 20, ever_settled = false }
+}
+@model_check(init = init_ledger, invariants = [inv_no_reopen])
+pub pure fn spec_reg() Bool { true }
+"#;
+        let bad_cases: &[(&str, &str)] = &[
+            (
+                "production if branch on ghost field",
+                r#"
+pub fn bad_branch(s Ledger) Int {
+    if s.ever_settled { 1 } else { 0 }
+}
+"#,
+            ),
+            (
+                "production if statement mutating non-ghost field under ghost guard",
+                r#"
+pub fn bad_guard_write(s Ledger) Ledger {
+    var next = s
+    if s.ever_settled {
+        mutate next {
+            next.hold = 0
+        }
+    }
+    next
+}
+"#,
+            ),
+            (
+                "direct write of ghost field into non-ghost field",
+                r#"
+pub fn bad_direct_write(s Ledger) Ledger {
+    var next = s
+    mutate next {
+        next.settled = s.ever_settled
+    }
+    next
+}
+"#,
+            ),
+            (
+                "ghost field flowing into non-ghost RecordLit field",
+                r#"
+pub fn bad_record_lit(s Ledger) Ledger {
+    Ledger { settled = s.ever_settled, hold = s.hold, ever_settled = s.ever_settled }
+}
+"#,
+            ),
+            (
+                "indirect taint via local variable into production branch and write",
+                r#"
+pub fn bad_indirect_taint(s Ledger) Ledger {
+    let flag = s.ever_settled
+    let h = if flag { 0 } else { s.hold }
+    var next = s
+    mutate next {
+        next.hold = h
+    }
+    next
+}
+"#,
+            ),
+            (
+                "production match branch on ghost field",
+                r#"
+pub fn bad_match(s Ledger) Int {
+    match s.ever_settled {
+        true => 1
+        false => 0
+    }
+}
+"#,
+            ),
+            (
+                "production while loop conditioned on ghost field",
+                r#"
+pub fn bad_while(s Ledger) Int {
+    var i = 0
+    while s.ever_settled && i < 1 {
+        i += 1
+    }
+    i
+}
+"#,
+            ),
+            (
+                "production main calling spec-only ghost-observing invariant in branch",
+                r#"
+pub fn main() Int {
+    let s = init_ledger()
+    if inv_no_reopen(s) { 1 } else { 0 }
+}
+"#,
+            ),
+            (
+                "impure side-effecting call inside ghost field update",
+                r#"
+pub fn impure_side_effect() Bool {
+    let _ = print_int(1)
+    true
+}
+pub fn bad_impure_ghost_write(s Ledger) Ledger {
+    var next = s
+    mutate next {
+        next.ever_settled = impure_side_effect()
+    }
+    next
+}
+"#,
+            ),
+            (
+                "runtime assert depending on ghost field",
+                r#"
+pub fn bad_runtime_assert(s Ledger) Int {
+    assert !s.ever_settled
+    0
+}
+"#,
+            ),
+        ];
+
+        for (label, snippet) in bad_cases {
+            let full = format!("{base_rec}\n{snippet}");
+            let p = parse(&full).unwrap_or_else(|e| panic!("parse failed for `{label}`: {e}"));
+            let rep = check_program(&p);
+            assert!(
+                !rep.ok && rep.diagnostics.iter().any(|d| d.code == "E0703"),
+                "non-interference negative control `{label}` MUST be rejected with E0703, got ok={} diags={:?}",
+                rep.ok,
+                rep.diagnostics
+            );
         }
     }
 }

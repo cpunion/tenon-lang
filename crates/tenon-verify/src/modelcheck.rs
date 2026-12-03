@@ -3958,6 +3958,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
         .iter()
         .map(|sv| FieldDecl {
             attrs: Vec::new(),
+            is_ghost: false,
             name: sv.name.clone(),
             ty: sv.ty.clone(),
             predicate: None,
