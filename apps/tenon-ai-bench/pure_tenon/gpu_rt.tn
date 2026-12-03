@@ -91,14 +91,20 @@ pub record AiPipelines {
     embed_q8_0_batch   Int
     rmsnorm            Int
     rmsnorm_f16        Int
-    q8_0_gemv          Int
-    q8_0_gemm_mma      Int
-    splitk_reduce      Int
-    rope_kv            Int
-    rope_kv_batch      Int
-    gqa_attn           Int
-    gqa_prefill_attn   Int
-    swiglu_mul         Int
+    q8_0_gemv            Int
+    q8_0_gemm_mma        Int
+    q8_0_gemm_batch_mma  Int
+    splitk_reduce        Int
+    rope_kv              Int
+    rope_kv_batch        Int
+    rope_pos_batch       Int
+    paged_kv_scatter     Int
+    gqa_attn             Int
+    gqa_prefill_attn     Int
+    paged_gqa_decode     Int
+    paged_gqa_decode_f32 Int
+    paged_gqa_prefill    Int
+    swiglu_mul           Int
     swiglu_mul_f16     Int
     add_vec            Int
     argmax_s1          Int
@@ -154,14 +160,20 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
         embed_q8_0_batch   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0_batch")) },
         rmsnorm            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm")) },
         rmsnorm_f16        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm_f16")) },
-        q8_0_gemv          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
-        q8_0_gemm_mma      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemm_mma")) },
-        splitk_reduce      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_splitk_reduce")) },
-        rope_kv            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_write")) },
-        rope_kv_batch      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_batch")) },
-        gqa_attn           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_attn")) },
-        gqa_prefill_attn   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_prefill_attn")) },
-        swiglu_mul         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul")) },
+        q8_0_gemv            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
+        q8_0_gemm_mma        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemm_mma")) },
+        q8_0_gemm_batch_mma  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemm_batch_mma")) },
+        splitk_reduce        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_splitk_reduce")) },
+        rope_kv              = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_write")) },
+        rope_kv_batch        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_kv_batch")) },
+        rope_pos_batch       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_pos_batch")) },
+        paged_kv_scatter     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_paged_kv_scatter")) },
+        gqa_attn             = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_attn")) },
+        gqa_prefill_attn     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_prefill_attn")) },
+        paged_gqa_decode     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_paged_gqa_decode")) },
+        paged_gqa_decode_f32 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_paged_gqa_decode_f32")) },
+        paged_gqa_prefill    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_paged_gqa_prefill")) },
+        swiglu_mul           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul")) },
         swiglu_mul_f16     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_mul_f16")) },
         add_vec            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add_vec")) },
         argmax_s1          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_argmax_stage1")) },
@@ -199,7 +211,7 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
         axpby_f32          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_axpby_f32")) },
         nhwc_to_rgb24      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_nhwc_f16_to_rgb24")) },
     }
-    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 {
+    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 {
         return Err("One or more Tenon @kernel Metal pipelines failed to build")
     }
     Ok(p)

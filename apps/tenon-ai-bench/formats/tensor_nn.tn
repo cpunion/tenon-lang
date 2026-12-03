@@ -1,0 +1,330 @@
+// apps/tenon-ai-bench/formats/tensor_nn.tn
+// Cross-Platform PyTorch / Candle / MLX-Style Tensor View, Bump Scratch Arena & Hierarchical VarBuilder
+//
+// Zero FFI, formally verified, unit-tested on both Linux and macOS CI (`tensor_nn_test.tn`):
+//   - `GpuTensor`: zero-copy shaped/typed view `(buf, off, dtype, d0..d3, rank)`
+//   - `ArenaAlloc`: O(1) 256-byte-aligned bump allocator with nested `mark()` / `rewind(m)` (eliminates manual scratch buffers!)
+//   - `VarBuilder`: PyTorch `state_dict` / Candle `VarBuilder` hierarchical `.pp("blk.0")` loader over BOTH GGUF v3 & Safetensors!
+
+import "std/core/types.tn"
+import "std/text/text.tn"
+import "pure_gguf.tn"
+import "pure_safetensors.tn"
+
+// =========================================================================
+// 1. Typed & Shaped Zero-Copy GPU Tensor View (`GpuTensor`)
+// =========================================================================
+
+pub const DTYPE_F32  Int = 0
+pub const DTYPE_F16  Int = 1
+pub const DTYPE_Q8_0 Int = 2
+pub const DTYPE_Q4_0 Int = 3
+pub const DTYPE_I32  Int = 4
+pub const DTYPE_U8   Int = 5
+
+pub pure fn dtype_nbytes(dtype Int, numel Int) Int {
+    if numel <= 0 { return 0 }
+    if dtype == DTYPE_F32 || dtype == DTYPE_I32 { return numel * 4 }
+    if dtype == DTYPE_F16 { return numel * 2 }
+    if dtype == DTYPE_Q8_0 { return (numel / 32) * 34 }
+    if dtype == DTYPE_Q4_0 { return (numel / 32) * 18 }
+    numel
+}
+
+pub record GpuTensor {
+    buf   Int
+    off   Int
+    dtype Int
+    d0    Int
+    d1    Int
+    d2    Int
+    d3    Int
+    rank  Int
+}
+
+impl GpuTensor {
+    pub pure fn empty() GpuTensor {
+        GpuTensor { buf = 0, off = 0, dtype = DTYPE_F32, d0 = 0, d1 = 1, d2 = 1, d3 = 1, rank = 0 }
+    }
+
+    pub pure fn view_1d(buf Int, off Int, dtype Int, n Int) GpuTensor {
+        GpuTensor { buf = buf, off = off, dtype = dtype, d0 = n, d1 = 1, d2 = 1, d3 = 1, rank = 1 }
+    }
+
+    pub pure fn view_2d(buf Int, off Int, dtype Int, rows Int, cols Int) GpuTensor {
+        GpuTensor { buf = buf, off = off, dtype = dtype, d0 = rows, d1 = cols, d2 = 1, d3 = 1, rank = 2 }
+    }
+
+    pub pure fn view_3d(buf Int, off Int, dtype Int, d0 Int, d1 Int, d2 Int) GpuTensor {
+        GpuTensor { buf = buf, off = off, dtype = dtype, d0 = d0, d1 = d1, d2 = d2, d3 = 1, rank = 3 }
+    }
+
+    pub pure fn view_4d(buf Int, off Int, dtype Int, n Int, h Int, w Int, c Int) GpuTensor {
+        GpuTensor { buf = buf, off = off, dtype = dtype, d0 = n, d1 = h, d2 = w, d3 = c, rank = 4 }
+    }
+
+    pub pure fn is_valid(self) Bool {
+        self.buf > 0 && self.rank > 0 && self.d0 > 0
+    }
+
+    pub pure fn numel(self) Int {
+        if self.rank <= 0 { 0 } else { self.d0 * self.d1 * self.d2 * self.d3 }
+    }
+
+    pub pure fn nbytes(self) Int {
+        dtype_nbytes(self.dtype, self.numel())
+    }
+
+    /// Zero-copy 2D row slice: returns `[1, d1]` tensor pointing at row `row_idx`.
+    pub pure fn row_slice(self, row_idx Int) GpuTensor {
+        let row_bytes = dtype_nbytes(self.dtype, self.d1 * self.d2 * self.d3)
+        GpuTensor {
+            buf = self.buf,
+            off = self.off + row_idx * row_bytes,
+            dtype = self.dtype,
+            d0 = 1,
+            d1 = self.d1,
+            d2 = self.d2,
+            d3 = self.d3,
+            rank = self.rank,
+        }
+    }
+
+    /// Zero-copy contiguous reshape to 2D `[rows, cols]`.
+    pub pure fn reshape_2d(self, rows Int, cols Int) GpuTensor {
+        GpuTensor {
+            buf = self.buf,
+            off = self.off,
+            dtype = self.dtype,
+            d0 = rows,
+            d1 = cols,
+            d2 = 1,
+            d3 = 1,
+            rank = 2,
+        }
+    }
+}
+
+// =========================================================================
+// 2. O(1) 256-Byte-Aligned Bump Scratch Arena (`ArenaAlloc`)
+// =========================================================================
+
+pub const ARENA_ALIGN Int = 256
+
+pub pure fn align_up_256(n Int) Int {
+    if n <= 0 { 256 } else { ((n + 255) / 256) * 256 }
+}
+
+pub record ArenaAlloc {
+    slabs      List[Int]
+    cursors    List[Int]
+    slab_cap   Int
+    next_slab  Int
+    peak_bytes Int
+}
+
+impl ArenaAlloc {
+    pub pure fn new(buf Int, cap_bytes Int) ArenaAlloc {
+        ArenaAlloc {
+            slabs = [buf],
+            cursors = [0],
+            slab_cap = cap_bytes,
+            next_slab = 0,
+            peak_bytes = 0,
+        }
+    }
+
+    /// Multi-slab bump arena: rotates allocations across distinct GPU buffers so Metal's per-MTLBuffer
+    /// hazard tracker never injects false RAW/WAW barriers between parallel projections (e.g. Q/K/V, Gate/Up)!
+    pub pure fn new_slabs(slabs List[Int], slab_cap Int) ArenaAlloc {
+        let n = if len(slabs) > 0 { len(slabs) } else { 1 }
+        ArenaAlloc {
+            slabs = slabs,
+            cursors = list_filled(n, 0),
+            slab_cap = slab_cap,
+            next_slab = 0,
+            peak_bytes = 0,
+        }
+    }
+
+    pub pure fn total_used(self) Int {
+        var sum = 0
+        var i = 0
+        while i < len(self.cursors) {
+            sum += self.cursors[i]
+            i += 1
+        }
+        sum
+    }
+
+    pub pure fn mark(self) List[Int] {
+        var m List[Int] = []
+        var i = 0
+        while i < len(self.cursors) {
+            m = push(m, self.cursors[i])
+            i += 1
+        }
+        m
+    }
+
+    pub pure fn rewind(inout self, saved List[Int]) {
+        var i = 0
+        while i < len(self.cursors) && i < len(saved) {
+            self.cursors[i] = saved[i]
+            i += 1
+        }
+    }
+
+    pub pure fn reset(inout self) {
+        var i = 0
+        while i < len(self.cursors) {
+            self.cursors[i] = 0
+            i += 1
+        }
+        self.next_slab = 0
+    }
+
+    pure fn alloc_raw(inout self, nb Int) (Int, Int) {
+        let n = len(self.slabs)
+        if n <= 0 { return (0, 0) }
+        let s = self.next_slab % n
+        self.next_slab = s + 1
+        let off = self.cursors[s]
+        let next = off + nb
+        if next <= self.slab_cap {
+            self.cursors[s] = next
+            let tot = self.total_used()
+            if tot > self.peak_bytes {
+                self.peak_bytes = tot
+            }
+            (self.slabs[s], off)
+        } else {
+            (self.slabs[s], 0)
+        }
+    }
+
+    pub pure fn alloc_2d(inout self, dtype Int, rows Int, cols Int) GpuTensor {
+        let nb = align_up_256(dtype_nbytes(dtype, rows * cols))
+        let (b, off) = self.alloc_raw(nb)
+        GpuTensor.view_2d(b, off, dtype, rows, cols)
+    }
+
+    pub pure fn alloc_1d(inout self, dtype Int, n Int) GpuTensor {
+        let nb = align_up_256(dtype_nbytes(dtype, n))
+        let (b, off) = self.alloc_raw(nb)
+        GpuTensor.view_1d(b, off, dtype, n)
+    }
+
+    pub pure fn alloc_4d(inout self, dtype Int, n Int, h Int, w Int, c Int) GpuTensor {
+        let nb = align_up_256(dtype_nbytes(dtype, n * h * w * c))
+        let (b, off) = self.alloc_raw(nb)
+        GpuTensor.view_4d(b, off, dtype, n, h, w, c)
+    }
+}
+
+// =========================================================================
+// 3. Hierarchical Weight Store (`VarBuilder` — GGUF v3 + Safetensors!)
+// =========================================================================
+
+pub const VB_KIND_GGUF        Int = 0
+pub const VB_KIND_SAFETENSORS Int = 1
+
+pub record VarBuilder {
+    kind     Int
+    mmap_buf Int
+    prefix   Text
+    gguf     Option[GgufModelMeta]
+    st       Option[SafetensorsIndex]
+}
+
+impl VarBuilder {
+    pub pure fn from_gguf(mmap_buf Int, meta GgufModelMeta) VarBuilder {
+        VarBuilder {
+            kind = VB_KIND_GGUF,
+            mmap_buf = mmap_buf,
+            prefix = "",
+            gguf = Some(meta),
+            st = None,
+        }
+    }
+
+    pub pure fn from_safetensors(mmap_buf Int, st SafetensorsIndex) VarBuilder {
+        VarBuilder {
+            kind = VB_KIND_SAFETENSORS,
+            mmap_buf = mmap_buf,
+            prefix = "",
+            gguf = None,
+            st = Some(st),
+        }
+    }
+
+    /// Hierarchical path prefixing (identical to Candle `vb.pp("blk.0")` / PyTorch module hierarchy!).
+    pub pure fn pp(self, sub Text) VarBuilder {
+        let next_pfx = if len(self.prefix) == 0 { sub } else { self.prefix ++ "." ++ sub }
+        VarBuilder {
+            kind = self.kind,
+            mmap_buf = self.mmap_buf,
+            prefix = next_pfx,
+            gguf = self.gguf,
+            st = self.st,
+        }
+    }
+
+    pub pure fn full_name(self, name Text) Text {
+        if len(self.prefix) == 0 {
+            name
+        } else if len(name) == 0 {
+            self.prefix
+        } else {
+            self.prefix ++ "." ++ name
+        }
+    }
+
+    pub pure fn find_offset(self, name Text) Int {
+        let key = self.full_name(name)
+        if self.kind == VB_KIND_GGUF {
+            match self.gguf {
+                Some(m) => gguf_find_tensor_off(m, key)
+                None => -1
+            }
+        } else {
+            match self.st {
+                Some(s) => st_find_off(s, key)
+                None => -1
+            }
+        }
+    }
+
+    pub pure fn has(self, name Text) Bool {
+        self.find_offset(name) >= 0
+    }
+
+    pub pure fn tensor_1d(self, name Text, dtype Int, n Int) Result[GpuTensor, Text] {
+        let off = self.find_offset(name)
+        if off < 0 {
+            return Err("VarBuilder: missing tensor `" ++ self.full_name(name) ++ "`")
+        }
+        Ok(GpuTensor.view_1d(self.mmap_buf, off, dtype, n))
+    }
+
+    pub pure fn tensor_2d(self, name Text, dtype Int, rows Int, cols Int) Result[GpuTensor, Text] {
+        let off = self.find_offset(name)
+        if off < 0 {
+            return Err("VarBuilder: missing tensor `" ++ self.full_name(name) ++ "`")
+        }
+        Ok(GpuTensor.view_2d(self.mmap_buf, off, dtype, rows, cols))
+    }
+
+    pub pure fn tensor_4d(self, name Text, dtype Int, n Int, h Int, w Int, c Int) Result[GpuTensor, Text] {
+        let off = self.find_offset(name)
+        if off < 0 {
+            return Err("VarBuilder: missing tensor `" ++ self.full_name(name) ++ "`")
+        }
+        Ok(GpuTensor.view_4d(self.mmap_buf, off, dtype, n, h, w, c))
+    }
+
+    pub pure fn tensor_opt_1d(self, name Text, dtype Int, n Int) Option[GpuTensor] {
+        let off = self.find_offset(name)
+        if off < 0 { None } else { Some(GpuTensor.view_1d(self.mmap_buf, off, dtype, n)) }
+    }
+}

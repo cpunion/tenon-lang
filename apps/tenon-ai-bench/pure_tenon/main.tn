@@ -1,23 +1,32 @@
 // apps/tenon-ai-bench/pure_tenon/main.tn
-// Single Unified 100% Pure-Tenon Native AI Binary (~170 KB!)
-// Runs BOTH:
-//   - Llama-3.2-1B-Instruct (`Q8_0` GGUF) on Metal GPU via pure-Tenon `@kernel` MSL
+// Single Unified 100% Pure-Tenon Native AI Binary (~320 KiB!)
+// Runs ALL THREE:
+//   - Llama-3.2-1B-Instruct (`Q8_0` GGUF) single-stream & vLLM-grade PagedAttention Continuous Batching + SSE Server
 //   - stabilityai/sd-turbo (`FP16` safetensors CLIP + SD-2.1 UNet + VAE) -> 512x512 PNG!
 //
 // Usage:
-//   PURE_BENCH_MODE=llama /tmp/pure_tenon_ai
-//   PURE_BENCH_MODE=sd    /tmp/pure_tenon_ai
-//   PURE_BENCH_MODE=all   /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=llama      /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=vllm       /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=vllm_serve /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=sd         /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=all        /tmp/pure_tenon_ai
 
 import "std/core/types.tn"
 import "std/os/io.tn"
 import "pure_llama.tn"
+import "pure_vllm.tn"
 import "pure_sd_turbo.tn"
 
 pub fn main() Int {
     let mode = sys_env("PURE_BENCH_MODE")
     if mode == "llama" {
         return run_pure_llama_bench()
+    }
+    if mode == "vllm" {
+        return run_pure_vllm_bench()
+    }
+    if mode == "vllm_serve" {
+        return run_pure_vllm_server()
     }
     if mode == "sd" {
         return run_pure_sd_bench()
