@@ -827,6 +827,156 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 .platform-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; }
 .platform-grid pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
+/* Side-by-side code comparison (PyTorch vs Tenon, Llama Inference vs Training) */
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 1rem;
+  align-items: stretch;
+}
+.compare-grid > .command-card {
+  margin-top: 0;
+  display: flex;
+  flex-direction: column;
+}
+.compare-grid > .command-card pre {
+  flex: 1 1 auto;
+  overflow-x: auto;
+}
+.compare-foot {
+  margin-top: .95rem;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: .8rem;
+  flex-wrap: wrap;
+  font-size: .92rem;
+  color: var(--muted);
+}
+.compare-foot a {
+  color: var(--accent-dark);
+  font-weight: 660;
+  text-decoration: none;
+}
+.compare-foot a:hover { text-decoration: underline; }
+
+/* Browser AI Model Lab */
+.ai-lab-grid {
+  display: grid;
+  grid-template-columns: minmax(17.5rem, 21rem) minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+.ai-panel {
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  padding: 1.15rem 1.25rem;
+}
+.ai-panel h2, .ai-panel h3 { font-size: 1.05rem; letter-spacing: -.018em; }
+.ai-field { display: grid; gap: .32rem; margin-top: .85rem; }
+.ai-field label { font-size: .82rem; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.ai-select, .ai-textarea {
+  width: 100%;
+  border: 1px solid var(--line-strong);
+  border-radius: .45rem;
+  background: var(--paper);
+  color: var(--ink);
+  font: inherit;
+  font-size: .92rem;
+  padding: .52rem .72rem;
+}
+.ai-textarea { min-height: 4.8rem; resize: vertical; line-height: 1.5; }
+.ai-select:focus-visible, .ai-textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ai-progress {
+  margin-top: .85rem;
+  display: grid;
+  gap: .32rem;
+}
+.ai-progress-track {
+  height: .55rem;
+  border-radius: 999px;
+  background: #e8e9e1;
+  overflow: hidden;
+}
+.ai-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 120ms ease;
+}
+.ai-chat-log {
+  min-height: 22rem;
+  max-height: 34rem;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: .78rem;
+  padding: .85rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: .55rem;
+  margin-top: .85rem;
+}
+.ai-msg {
+  padding: .72rem .92rem;
+  border-radius: .55rem;
+  font-size: .93rem;
+  line-height: 1.58;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ai-msg-user {
+  align-self: flex-end;
+  max-width: 85%;
+  background: var(--ink);
+  color: var(--white);
+}
+.ai-msg-assistant {
+  align-self: flex-start;
+  max-width: 92%;
+  background: var(--white);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+.ai-msg-sys {
+  align-self: stretch;
+  background: var(--info-bg);
+  color: var(--info);
+  font-size: .86rem;
+  border: 1px solid rgba(33, 82, 115, .15);
+}
+.ai-msg-role {
+  display: block;
+  font-size: .74rem;
+  font-weight: 760;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  opacity: .72;
+  margin-bottom: .22rem;
+}
+.ai-prompts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  margin-top: .75rem;
+}
+.ai-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .55rem;
+  margin-top: .85rem;
+}
+.ai-metric {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: .45rem;
+  padding: .5rem .62rem;
+}
+.ai-metric strong { display: block; font-family: var(--mono); font-size: .96rem; color: var(--ink); }
+.ai-metric span { display: block; font-size: .74rem; color: var(--muted); }
+
 .callout, .diagnostic-note {
   margin-top: 1rem;
   padding: .85rem 1.05rem;
@@ -913,6 +1063,8 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
   .guide-aside { display: none; }
   .examples-layout { grid-template-columns: minmax(0, 1fr); }
   .ladder-step { grid-template-columns: minmax(0, 1fr); gap: .8rem; }
+  .compare-grid { grid-template-columns: minmax(0, 1fr); }
+  .ai-lab-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 38rem) {
   .container, .container-wide { width: calc(100% - 1.8rem); }

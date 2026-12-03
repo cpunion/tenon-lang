@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tenon Cookbook: 8 practical copy-ready recipes for refinement types, executable StateMachine + ghost proofs, WF/SF liveness, zero-GC systems, GPU kernels, schema evolution lenses, lock lattices, and polyglot FFI.">
+  <meta name="description" content="Tenon Cookbook: 11 practical copy-ready recipes for refinement types, executable StateMachine + ghost proofs, WF/SF liveness, zero-GC systems, GPU kernels, schema evolution lenses, PyTorch-style std/nn Transformers, Llama inference & training, and Python interop.">
   <meta name="theme-color" content="#f8f7f3">
   <title>Cookbook — Tenon</title>
   <link rel="icon" href="../mark.png" type="image/png">
@@ -22,6 +22,7 @@
         <li><a href="./" aria-current="page">Cookbook</a></li>
         <li><a href="../stdlib/">Stdlib</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
         <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
       </ul>
@@ -35,6 +36,7 @@
         <li><a href="./" aria-current="page">Cookbook</a></li>
         <li><a href="../stdlib/">Standard Library</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
         <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
       </ul>
@@ -53,6 +55,9 @@
         <a href="#gpu">6. Single-Source @kernel GPU</a>
         <a href="#evolution">7. Lossless Schema Evolution Lens</a>
         <a href="#locks-ffi">8. Lock Lattice &amp; Polyglot FFI</a>
+        <a href="#pytorch-nn">9. PyTorch-Style Transformer (std/nn)</a>
+        <a href="#llama-llm">10. Llama-3 Inference, LoRA &amp; Training</a>
+        <a href="#python-interop">11. Calling Python &amp; Zero-Copy NumPy</a>
       </nav>
     </aside>
 
@@ -316,6 +321,215 @@ pub fn commit_turn_safely(epoch Int) Int {
 
 // Export polyglot bindings + ABI manifest:
 // tenon build --emit-c-header out.h --emit-abi-json abi.json locks_and_export.tn</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="pytorch-nn">
+        <h2>9. PyTorch-Style ML &amp; Transformer Training (<code>std/nn</code>)</h2>
+        <p>Tenon's <code>std/nn</code> mirrors PyTorch's <code>Linear</code>, <code>TransformerBlock</code>, reverse-mode autograd, and <code>AdamW</code> — plus <strong>compile-time shape proofs</strong> on <code>Matrix[R, C]</code> and zero-GC Perceus memory management (<code>live_objects = 0</code>). Full tests including FP16 AMP (<code>MixedPrecisionLinear</code> + <code>GradScaler</code>) live in <a href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/nn_test.tn"><code>std/nn/nn_test.tn</code></a>.</p>
+        <div class="compare-grid">
+          <div class="command-card">
+            <div class="command-header">
+              <span>PyTorch Mental Model</span>
+              <span class="badge badge-neutral">Python</span>
+            </div>
+            <pre><code data-lang="python">import torch, torch.nn as nn
+
+blk = nn.TransformerEncoderLayer(4, 1, 8)
+head = nn.Linear(4, 2)
+opt = torch.optim.AdamW(
+    list(blk.parameters()) + list(head.parameters()),
+    lr=0.05, weight_decay=0.001,
+)
+
+for _ in range(25):
+    opt.zero_grad()
+    loss = nn.functional.cross_entropy(head(blk(seq)), y)
+    loss.backward()
+    opt.step()</code></pre>
+          </div>
+          <div class="command-card">
+            <div class="command-header">
+              <span>transformer_train.tn</span>
+              <button class="copy-button" type="button" data-copy="cb-9" hidden>Copy</button>
+            </div>
+            <pre><code id="cb-9" data-lang="tenon">import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+import "std/nn/tensor.tn"
+import "std/nn/module.tn"
+import "std/nn/optim.tn"
+
+// Caught AT COMPILE TIME if inner dims disagree (E0440)!
+pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Tensor2D {
+    nn_matmul_verified(x, w)
+}
+
+pub pure fn train_transformer() Float {
+    let seq List[Float] = [
+        1.0,  0.2, -0.5,  0.3,
+       -0.4,  1.1,  0.2, -0.8,
+        0.5, -0.6,  1.2,  0.4,
+    ]
+    let targets List[Int] = [0, 1, 0]
+    var blk    = TransformerBlock.new(4, 8, 17)
+    var head   = Linear.new(4, 2, 71)
+    var st_blk = transformer_adam_new(blk)
+    var st_h   = linear_adam_new(head)
+
+    var loss = 0.0
+    var ep = 0
+    while ep &lt; 25 {
+        var tape = tape_new()
+        let x_id = tape_leaf(tape, 3, 4, seq)
+        let tids = blk.forward(tape, x_id)
+        let hids = head.forward(tape, tids.out_id)
+        let loss_id = tape_cross_entropy(tape, hids.out_id, targets)
+        loss = tape_scalar(tape, loss_id)
+        tape_backward(tape, loss_id)
+        transformer_adam_step(blk, st_blk, tape, tids, 0.05, 0.001)
+        linear_adam_step(head, st_h, tape, hids, 0.05, 0.001)
+        ep += 1
+    }
+    loss
+}</code></pre>
+          </div>
+        </div>
+        <div class="callout">
+          <strong>Compile-time shape failure (<code>examples/showcase/bad_nn_shape.tn</code>)</strong>
+          <p>Change <code>Matrix[8, 2]</code> to <code>Matrix[6, 2]</code> and <code>tenon check</code> rejects it statically in L0: <code>error[E0440]: precondition requires of nn_matmul_verified violated — disjoint intervals [8..=8] == [6..=6]</code>.</p>
+        </div>
+      </section>
+
+      <section class="guide-section" id="llama-llm">
+        <h2>10. Llama-3 Inference, LoRA &amp; LLM Training (<code>gpu_nn</code>, <code>std/nn/train</code>)</h2>
+        <p>Compose PyTorch/Candle-style GPU modules (<code>GpuModule</code>, <code>Sequential</code>, <code>VarBuilder</code>, <code>RMSNorm</code>, <code>PagedGQAAttn</code>, <code>SwiGLUMLP</code>, <code>LoRALinear</code>, <code>LlamaModel</code>) over zero-copy mmap'd GGUF weights (<a href="https://github.com/cpunion/tenon-lang/blob/main/apps/tenon-ai-bench/pure_tenon/gpu_nn.tn"><code>gpu_nn.tn</code></a>, <a href="https://github.com/cpunion/tenon-lang/blob/main/apps/tenon-ai-bench/pure_tenon/pure_vllm.tn"><code>pure_vllm.tn</code></a>) — and pair them with declarative <code>@gpu_graph</code> FP16 AdamW and verified reverse-mode VJP training (<a href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/train.tn"><code>std/nn/train.tn</code></a>).</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>llama_block_and_lora.tn (excerpt from <code>apps/tenon-ai-bench/pure_tenon/gpu_nn.tn</code>)</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../ai-demo/">Try Live Browser AI Demo &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cb-10a" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cb-10a" data-lang="tenon">pub record LlamaBlock {
+    attn_norm RMSNorm
+    attn      PagedGQAAttn
+    ffn_norm  RMSNorm
+    mlp       SwiGLUMLP
+}
+
+impl GpuModule for LlamaBlock {
+    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+        let mark = ctx.arena.mark()
+        let h = self.attn_norm.forward(ctx, x)
+        let _ = self.attn.forward_add(ctx, h, x)   // fused GQA + residual add
+        ctx.arena.rewind(mark)
+        let f = self.ffn_norm.forward(ctx, x)
+        let _ = self.mlp.forward_add(ctx, f, x)    // fused SwiGLU + residual add
+        ctx.arena.rewind(mark)
+        x
+    }
+}
+
+// PEFT / Unsloth-style low-rank adapter wrapper (`Y = base(X) + scale * ((X @ A^T) @ B^T)`)
+pub record LoRALinear {
+    base   Linear
+    lora_a Linear
+    lora_b Linear
+    scale  Float
+}
+
+// Zero-copy mmap GGUF -&gt; Candle-style VarBuilder -&gt; Sequential(16 x LlamaBlock)
+// let vb    = VarBuilder.from_gguf(mmap_buf, meta)
+// let model = LlamaModel.load(vb, meta)?
+// model.forward_argmax(ctx, x_in, logits_dst, true)</code></pre>
+        </div>
+
+        <div class="command-card">
+          <div class="command-header">
+            <span>llm_train_step.tn (<code>std/nn/train.tn</code> + <code>@gpu_graph</code> FP16 AdamW)</span>
+            <button class="copy-button" type="button" data-copy="cb-10b" hidden>Copy</button>
+          </div>
+          <pre><code id="cb-10b" data-lang="tenon">import "std/core/types.tn"
+import "std/gpu/tensor.tn"
+import "std/nn/tensor.tn"
+import "std/nn/optim.tn"
+import "std/nn/train.tn"
+
+// Declarative GPU training op: master-weight-free FP16 AdamW with Philox stochastic rounding
+@gpu_graph("tensor_dataflow")
+pub pure fn llm_adamw_fp16(
+    p Matrix[1024, 4096, DType = Float16],
+    g Matrix[1024, 4096, DType = Float16],
+    m Matrix[1024, 4096, DType = Float16],
+    v Matrix[1024, 4096, DType = Float16],
+) Matrix[1024, 4096, DType = Float16] {
+    tg_adamw_step(p, g, m, v)
+}
+
+// Verified RMSNorm AMP training step: stateless RNG recomputation + analytical VJP + overflow skip
+pub pure fn run_rmsnorm_train_step() Result[TrainStepReceipt, Text] {
+    let x      = [1.0, -0.5, 0.25, 0.75]
+    let target = [0.5, -0.5, 0.5,  0.5]
+    var weight = [1.0, 1.0, 1.0, 1.0]
+    var adam   = adamw_state_new(4)
+    var scale  = 1024.0
+    var batches NonNegative = 0
+    var steps   NonNegative = 0
+    rmsnorm_amp_train_step(
+        x, target, 1, 4, 0.00001,
+        weight, adam, scale, batches, steps,
+        rng_key_new(42), 0.9, 0.01, false,
+    )
+}</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="python-interop">
+        <h2>11. Calling Python, NumPy &amp; PyTorch from Tenon (<code>std/interop/python</code>)</h2>
+        <p>Load CPython dynamically at runtime with <strong>zero linker flags</strong>, call any Python module (<code>math</code>, <code>numpy</code>, <code>torch</code>), share <code>List[Float32]</code> buffers <strong>zero-copy</strong> via <code>memoryview</code>, and subclass Python classes with native LLVM-compiled <code>@export</code> Tenon methods (<a href="https://github.com/cpunion/tenon-lang/blob/main/examples/showcase/python_and_objc_interop.tn"><code>python_and_objc_interop.tn</code></a>).</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>python_interop.tn</span>
+            <button class="copy-button" type="button" data-copy="cb-11" hidden>Copy</button>
+          </div>
+          <pre><code id="cb-11" data-lang="tenon">import "std/core/types.tn"
+import "std/os/io.tn"
+import "std/text/text.tn"
+import "std/interop/python.tn"
+
+// Native LLVM-compiled Tenon method injected directly onto a Python subclass!
+@export
+pub fn tenon_fast_score(py_self Int, x Int, y Int) Int {
+    let self_obj = PyObj { handle = py_self }
+    let mult_obj = self_obj.attr("multiplier")
+    let mult = mult_obj.to_int()
+    mult_obj.drop()
+    mult * (x * x + y * y)
+}
+
+pub fn main() Int {
+    assert py_init()
+
+    // 1. Import &amp; call any Python module (math, numpy, torch...) — zero linker flags
+    let math_mod = py_import("math")
+    let arg = py_float(144.0)
+    let res = math_mod.method1("sqrt", arg)
+    println("math.sqrt(144.0) = " ++ float_to_text(res.to_float()))
+    res.drop()
+    arg.drop()
+    math_mod.drop()
+
+    // 2. Zero-copy memoryview: share Tenon Float32 buffer directly with Python / NumPy
+    var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
+    let mv = py_memoryview_from_f32_list(buf, true)
+    let _ = py_set_global("tenon_mv", mv)
+    // Python (or np.frombuffer(tenon_mv, dtype=np.float32)) mutates Tenon memory in-place!
+    let _ = py_exec("import struct; struct.pack_into('f', tenon_mv, 8, 99.25)")
+    println("Tenon sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
+    mv.drop()
+    0
+}</code></pre>
         </div>
       </section>
     </div>

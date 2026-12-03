@@ -24,6 +24,7 @@
         <li><a href="./cookbook/">Cookbook</a></li>
         <li><a href="./stdlib/">Stdlib</a></li>
         <li><a href="./references/">References</a></li>
+        <li><a href="./ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="./playground/">Playground</a></li>
         <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
       </ul>
@@ -37,6 +38,7 @@
         <li><a href="./cookbook/">Cookbook</a></li>
         <li><a href="./stdlib/">Standard Library</a></li>
         <li><a href="./references/">References</a></li>
+        <li><a href="./ai-demo/">Live AI Demo</a></li>
         <li><a href="./playground/">Playground</a></li>
         <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
       </ul>
@@ -185,7 +187,215 @@
       </div>
     </section>
 
-    <section class="section section-bordered" id="benchmarks">
+    <section class="section section-bordered" id="ai-examples">
+      <div class="container">
+        <div class="section-intro">
+          <h2>Familiar for PyTorch, LLM &amp; Python developers</h2>
+          <p>Write PyTorch-style Transformers with <strong>compile-time shape proofs</strong>, compose Pure-Tenon Llama-3 engines, or call Python / NumPy / PyTorch zero-copy from native binaries.</p>
+        </div>
+
+        <div class="tabs-shell" data-tabs>
+          <div class="tab-bar" role="tablist" aria-label="AI, LLM, and Python interop examples">
+            <button type="button" role="tab" aria-selected="true" aria-controls="ex-pytorch">PyTorch &rarr; std/nn Transformer</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ex-llama">Llama-3 Inference &amp; Training</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ex-python">Tenon Calling Python &amp; NumPy</button>
+          </div>
+
+          <div id="ex-pytorch" class="tab-panel" role="tabpanel">
+            <div class="compare-grid">
+              <div class="command-card">
+                <div class="command-header">
+                  <span>PyTorch (Python) &mdash; shape bugs crash at runtime</span>
+                  <span class="badge badge-neutral">Python</span>
+                </div>
+                <pre><code data-lang="python">import torch
+import torch.nn as nn
+
+# Fails at RUNTIME if inner dim mismatches (8 != 6):
+# RuntimeError: mat1 and mat2 shapes cannot be multiplied
+def proj(x, w):
+    return x @ w
+
+blk = nn.TransformerEncoderLayer(d_model=4, nhead=1, dim_feedforward=8)
+head = nn.Linear(4, 2)
+opt = torch.optim.AdamW(list(blk.parameters()) + list(head.parameters()), lr=0.05)
+
+for _ in range(25):
+    opt.zero_grad()
+    logits = head(blk(seq))
+    loss = nn.functional.cross_entropy(logits, targets)
+    loss.backward()
+    opt.step()</code></pre>
+              </div>
+
+              <div class="command-card">
+                <div class="command-header">
+                  <span>Tenon <code>std/nn</code> &mdash; static shape proofs + value-semantic autograd</span>
+                  <span class="badge badge-ok">Verified L0/L1</span>
+                </div>
+                <pre><code data-lang="tenon">import "std/nn/tensor.tn"
+import "std/nn/module.tn"
+import "std/nn/optim.tn"
+
+// Changing Matrix[8, 2] -&gt; Matrix[6, 2] fails AT COMPILE TIME (E0440)!
+pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Tensor2D {
+    nn_matmul_verified(x, w)
+}
+
+var blk    = TransformerBlock.new(4, 8, 17)
+var head   = Linear.new(4, 2, 71)
+var st_blk = transformer_adam_new(blk)
+var st_h   = linear_adam_new(head)
+
+while ep &lt; 25 {
+    var tape = tape_new()
+    let x_id = tape_leaf(tape, 3, 4, seq)
+    let tids = blk.forward(tape, x_id)
+    let hids = head.forward(tape, tids.out_id)
+    let loss = tape_cross_entropy(tape, hids.out_id, targets)
+    tape_backward(tape, loss)
+    transformer_adam_step(blk, st_blk, tape, tids, 0.05, 0.001)
+    linear_adam_step(head, st_h, tape, hids, 0.05, 0.001)
+    ep += 1
+}</code></pre>
+              </div>
+            </div>
+            <div class="compare-foot">
+              <span>Negative control: passing <code>Matrix[6, 2]</code> fails statically with <code>error[E0440]: disjoint intervals [8..=8] == [6..=6]</code>.</span>
+              <a href="./cookbook/#pytorch-nn">Full PyTorch &rarr; std/nn recipe &rarr;</a>
+            </div>
+          </div>
+
+          <div id="ex-llama" class="tab-panel" role="tabpanel" hidden>
+            <div class="compare-grid">
+              <div class="command-card">
+                <div class="command-header">
+                  <span>Llama-3 Inference &amp; LoRA (<code>gpu_nn.tn</code>)</span>
+                  <span class="badge badge-info">612.9 tok/s (B=16)</span>
+                </div>
+                <pre><code data-lang="tenon">// Composable PyTorch/Candle-style GpuModule blocks on Metal
+pub record LlamaBlock {
+    attn_norm RMSNorm
+    attn      PagedGQAAttn
+    ffn_norm  RMSNorm
+    mlp       SwiGLUMLP
+}
+
+impl GpuModule for LlamaBlock {
+    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+        let mark = ctx.arena.mark()
+        let h = self.attn_norm.forward(ctx, x)
+        let _ = self.attn.forward_add(ctx, h, x)  // fused GQA + residual
+        ctx.arena.rewind(mark)
+        let f = self.ffn_norm.forward(ctx, x)
+        let _ = self.mlp.forward_add(ctx, f, x)   // SwiGLU + residual
+        ctx.arena.rewind(mark)
+        x
+    }
+}
+
+// Zero-copy mmap GGUF -&gt; Sequential(16 x LlamaBlock) + LoRALinear
+let vb    = VarBuilder.from_gguf(mmap_buf, meta)
+let model = LlamaModel.load(vb, meta)?
+model.forward_argmax(ctx, x_in, logits_dst, true)</code></pre>
+              </div>
+
+              <div class="command-card">
+                <div class="command-header">
+                  <span>LLM Training: <code>@gpu_graph</code> FP16 AdamW &amp; Verified VJP</span>
+                  <span class="badge badge-ok">std/nn/train.tn</span>
+                </div>
+                <pre><code data-lang="tenon">import "std/nn/train.tn"
+
+// Declarative GPU training graph (Philox SR FP16 AdamW, -50% VRAM)
+@gpu_graph("tensor_dataflow")
+pub pure fn llm_adamw_fp16(
+    p Matrix[1024, 4096, DType = Float16],
+    g Matrix[1024, 4096, DType = Float16],
+    m Matrix[1024, 4096, DType = Float16],
+    v Matrix[1024, 4096, DType = Float16],
+) Matrix[1024, 4096, DType = Float16] {
+    tg_adamw_step(p, g, m, v)
+}
+
+// Analytical RMSNorm reverse VJP + stateless RNG recomputation + overflow skip
+rmsnorm_amp_train_step(
+    x, target, 1, 4, 0.00001,
+    weight, adam, scale, batches, steps,
+    rng_key_new(42), 0.9, 0.01, false,
+)</code></pre>
+              </div>
+            </div>
+            <div class="compare-foot">
+              <span>Want to test a multilingual quantized small LLM directly in your browser right now?</span>
+              <div style="display:flex;gap:1rem;flex-wrap:wrap;">
+                <a href="./ai-demo/">Launch Live Browser AI Demo &rarr;</a>
+                <a href="./cookbook/#llama-llm">Full Llama recipe &rarr;</a>
+              </div>
+            </div>
+          </div>
+
+          <div id="ex-python" class="tab-panel" role="tabpanel" hidden>
+            <div class="compare-grid">
+              <div class="command-card">
+                <div class="command-header">
+                  <span>Call Python &amp; Zero-Copy <code>memoryview</code> (Zero Link Flags)</span>
+                  <span class="badge badge-ok">std/interop/python.tn</span>
+                </div>
+                <pre><code data-lang="tenon">import "std/interop/python.tn"
+
+pub fn main() Int {
+    assert py_init()
+
+    // 1. Dynamically import math / numpy / torch at runtime
+    let math_mod = py_import("math")
+    let arg = py_float(144.0)
+    let res = math_mod.method1("sqrt", arg)
+    println(float_to_text(res.to_float()))   // 12.0
+
+    // 2. Zero-copy buffer sharing with Python / NumPy
+    var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
+    let mv = py_memoryview_from_f32_list(buf, true)
+    let _ = py_set_global("tenon_mv", mv)
+    // Python mutates Tenon memory in-place (zero bytes copied!)
+    let _ = py_exec("import struct; struct.pack_into('f', tenon_mv, 8, 99.25)")
+    assert (buf[2] as Float) &gt; 99.2
+    0
+}</code></pre>
+              </div>
+
+              <div class="command-card">
+                <div class="command-header">
+                  <span>Subclass Python Classes with Native LLVM Tenon Methods</span>
+                  <span class="badge badge-info">Native @export</span>
+                </div>
+                <pre><code data-lang="tenon">// Compiled by LLVM to native machine code, attached to a Python class!
+@export
+pub fn tenon_fast_score(py_self Int, x Int, y Int) Int {
+    let self_obj = PyObj { handle = py_self }
+    let mult_obj = self_obj.attr("multiplier")
+    let mult = mult_obj.to_int()
+    mult_obj.drop()
+    mult * (x * x + y * y)
+}
+
+// Create a live Python subclass &amp; bind native Tenon method:
+let base_cls = py_eval("BaseStrategy")
+let sub_cls  = py_subclass(base_cls, "TenonAccelStrategy")
+let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
+// Python callers run `TenonAccelStrategy('BTC', 3).fast_score(5, 12)` -&gt; 507</code></pre>
+              </div>
+            </div>
+            <div class="compare-foot">
+              <span>Works alongside zero-copy Python N-D DLPack exports (<code>tenon bindgen</code>) and Apple Objective-C interop.</span>
+              <a href="./cookbook/#python-interop">Full Python interop recipe &rarr;</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-white" id="benchmarks">
       <div class="container">
         <div class="section-intro">
           <h2>Systems &amp; AI Performance Benchmarks</h2>
@@ -332,7 +542,7 @@
       </div>
     </section>
 
-    <section class="section section-white" id="ladder">
+    <section class="section section-bordered" id="ladder">
       <div class="container">
         <div class="section-intro">
           <h2>Progressive formalism: pay only for what you prove</h2>
@@ -382,7 +592,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
       </div>
     </section>
 
-    <section class="section section-bordered" id="explore">
+    <section class="section section-white" id="explore">
       <div class="container examples-layout">
         <div class="section-intro">
           <h2>Documentation &amp; Ecosystem</h2>
@@ -393,6 +603,10 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
             <span><strong>Interactive Playground</strong><span>Run real L0 verification, ghost E0703, Shared-MIR execution, BFS + Tarjan-SCC model checking, and TLA+ export right in your browser.</span></span>
             <span class="link-kind">Interactive</span>
           </a>
+          <a href="./ai-demo/">
+            <span><strong>Live Browser Multilingual LLM Demo</strong><span>Load and chat with quantized multilingual small models (Qwen2.5-0.5B, Qwen3-0.6B, Gemma-3-270M, Llama-3.2-1B) directly in your browser.</span></span>
+            <span class="link-kind">WebGPU / CPU</span>
+          </a>
           <a href="./guide/">
             <span><strong>Getting Started &amp; Installation Guide</strong><span>Pre-release binaries, Homebrew, WinGet, Gemfury, GitHub Action <code>setup-tenon</code>, and building from source.</span></span>
             <span class="link-kind">Guide</span>
@@ -402,8 +616,8 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
             <span class="link-kind">Specification</span>
           </a>
           <a href="./cookbook/">
-            <span><strong>Practical Cookbook</strong><span>8 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @repr(C)/@fip, GPU kernels, lenses, and polyglot FFI.</span></span>
-            <span class="link-kind">8 Recipes</span>
+            <span><strong>Practical Cookbook</strong><span>11 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @repr(C)/@fip, GPU kernels, PyTorch/std/nn, Llama inference &amp; training, and Python interop.</span></span>
+            <span class="link-kind">11 Recipes</span>
           </a>
           <a href="./stdlib/">
             <span><strong>Standard Library Reference</strong><span>Searchable catalog of all 21 <code>std/</code> namespaces (90+ modules): collections, nn, gpu, net, web, db, ui, crypto, sync, and more.</span></span>

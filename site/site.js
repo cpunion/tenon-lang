@@ -38,6 +38,13 @@
     "winget", "cd", "export", "sh", "bash", "irm", "iex", "python3"
   ]);
 
+  const PYTHON_KEYWORDS = new Set([
+    "import", "from", "as", "def", "class", "return", "for", "in", "while",
+    "if", "elif", "else", "with", "try", "except", "finally", "raise",
+    "pass", "break", "continue", "and", "or", "not", "is", "lambda",
+    "True", "False", "None", "assert", "yield", "async", "await"
+  ]);
+
   function escHtml(s) {
     return String(s)
       .replace(/&/g, "&amp;")
@@ -262,6 +269,79 @@
     }).join("\n");
   }
 
+  function highlightPython(code) {
+    let out = "";
+    let i = 0;
+    const n = code.length;
+    let expectDefName = false;
+
+    while (i < n) {
+      const ch = code[i];
+      if (ch === "#") {
+        let j = i + 1;
+        while (j < n && code[j] !== "\n") j += 1;
+        out += span("hl-cm", code.slice(i, j));
+        i = j;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < n && code[j] !== ch) {
+          if (code[j] === "\\" && j + 1 < n) j += 2;
+          else j += 1;
+        }
+        if (j < n) j += 1;
+        out += span("hl-str", code.slice(i, j));
+        i = j;
+        expectDefName = false;
+        continue;
+      }
+      if (ch === "@" && i + 1 < n && /[A-Za-z_]/.test(code[i + 1])) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_.]/.test(code[j])) j += 1;
+        out += span("hl-attr", code.slice(i, j));
+        i = j;
+        expectDefName = false;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[0-9_.]/.test(code[j])) j += 1;
+        out += span("hl-num", code.slice(i, j));
+        i = j;
+        expectDefName = false;
+        continue;
+      }
+      if (/[A-Za-z_]/.test(ch)) {
+        let j = i + 1;
+        while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
+        const word = code.slice(i, j);
+        let k = j;
+        while (k < n && code[k] === " ") k += 1;
+        const isCall = code[k] === "(";
+        if (expectDefName) {
+          out += span("hl-fn", word);
+          expectDefName = false;
+        } else if (PYTHON_KEYWORDS.has(word)) {
+          out += span("hl-kw", word);
+          if (word === "def" || word === "class") expectDefName = true;
+        } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word)) {
+          out += span("hl-ty", word);
+        } else if (isCall) {
+          out += span("hl-fn", word);
+        } else {
+          out += escHtml(word);
+        }
+        i = j;
+        continue;
+      }
+      if (!/\s/.test(ch)) expectDefName = false;
+      out += escHtml(ch);
+      i += 1;
+    }
+    return out;
+  }
+
   function highlightMir(code) {
     return code.split("\n").map((line) => {
       const trimmed = line.trimStart();
@@ -295,6 +375,9 @@
         return highlightYaml(code);
       case "tla":
         return highlightTla(code);
+      case "python":
+      case "py":
+        return highlightPython(code);
       case "mir":
         return highlightMir(code);
       case "none":
