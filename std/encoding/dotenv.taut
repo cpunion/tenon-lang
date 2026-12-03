@@ -1,0 +1,63 @@
+// Taut Standard Library — Layer 2: std/encoding/dotenv.taut
+// Pure `.env` parser returning structured `Map[Text, Text]` (`Dotenv.parse` & aliased `dotenv.parse`).
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/collections/map.taut"
+
+pub record Dotenv {
+    entries Map[Text, Text]
+}
+
+impl Dotenv {
+    pub pure fn parse(content Text) Map[Text, Text] {
+        var out = Map[Text, Text].new()
+        let n = content.len()
+        var pos = 0
+        while pos < n {
+            let p_ok = clamp_non_neg(pos)
+            let nl = content.find_from("\n", p_ok).unwrap_or(n)
+            let line = str_slice(content, p_ok, nl).trim()
+            pos = nl + 1
+            if line.is_empty() || byte_at(line, 0) == 35 {
+                continue
+            }
+            let clean = match line.strip_prefix("export ") {
+                Some(rest) => rest.trim()
+                None => line
+            }
+            match clean.find("=") {
+                None => { continue }
+                Some(eq) => {
+                    if eq == 0 {
+                        continue
+                    }
+                    let k = str_slice(clean, 0, eq).trim()
+                    var v = str_slice(clean, eq + 1, clean.len()).trim()
+                    let vlen = v.len()
+                    if vlen >= 2 {
+                        let first = byte_at(v, 0)
+                        let last = byte_at(v, vlen - 1)
+                        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+                            v = str_slice(v, 1, vlen - 1)
+                        }
+                    }
+                    out.set(k, v)
+                }
+            }
+        }
+        out
+    }
+
+    pub pure fn lookup(content Text, key Text) Option[Text] {
+        Dotenv.parse(content).get(key)
+    }
+}
+
+pub pure fn dotenv_parse(content Text) Map[Text, Text] {
+    Dotenv.parse(content)
+}
+
+pub pure fn dotenv_lookup(content Text, key Text) Option[Text] {
+    Dotenv.lookup(content, key)
+}

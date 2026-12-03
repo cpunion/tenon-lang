@@ -188,7 +188,7 @@ fn parse_val(b: &[u8], pos: &mut usize) -> JVal {
 }
 
 fn main() {
-    let sample = br#"{"type":"response.output_item.done","ok":true,"seq":42,"nums":[10,20,30,40,50],"item":{"id":"fc_123","name":"write_file","arguments":"{\"path\":\"src/main.tn\",\"content\":\"line1\\nline2 \\u4f60\\u597d\"}"}}"#;
+    let sample = br#"{"type":"response.output_item.done","ok":true,"seq":42,"nums":[10,20,30,40,50],"item":{"id":"fc_123","name":"write_file","arguments":"{\"path\":\"src/main.taut\",\"content\":\"line1\\nline2 \\u4f60\\u597d\"}"}}"#;
     let mut checksum: i64 = 0;
     for i in 0..5000i64 {
         let mut pos = 0;

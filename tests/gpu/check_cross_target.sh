@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run from the repository root. Requires Node, glslc, Vulkan and IREE.
 set -euo pipefail
-tenon=${TENON:-./target/release/tenon}
+taut=${TAUT:-./target/release/taut}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -15,19 +15,19 @@ run_wasm() {
     ' "$1"
 }
 for opt in O0 O2 O3; do
-    "$tenon" build tests/gpu/scalar_math.tn --target wasm32 --opt "$opt" -o "$tmp/math.wasm"
+    "$taut" build tests/gpu/scalar_math.taut --target wasm32 --opt "$opt" -o "$tmp/math.wasm"
     run_wasm "$tmp/math.wasm"
 done
-"$tenon" build-wasm tests/gpu/wasm_precision.tn -o "$tmp/mvp.wasm"
+"$taut" build-wasm tests/gpu/wasm_precision.taut -o "$tmp/mvp.wasm"
 run_wasm "$tmp/mvp.wasm"
-"$tenon" build tests/gpu/wasm_precision.tn --target wasm32 -o "$tmp/full.wasm"
+"$taut" build tests/gpu/wasm_precision.taut --target wasm32 -o "$tmp/full.wasm"
 run_wasm "$tmp/full.wasm"
 # A sqrt-only program needs no target C math archive.
-echo 'pub fn main() Int { (gpu_sqrt(9.0 as Float32) as Int) - 3 }' > "$tmp/sqrt.tn"
-WASI_SYSROOT="$tmp/missing" "$tenon" build "$tmp/sqrt.tn" --target wasm32 -o "$tmp/sqrt.wasm"
+echo 'pub fn main() Int { (gpu_sqrt(9.0 as Float32) as Int) - 3 }' > "$tmp/sqrt.taut"
+WASI_SYSROOT="$tmp/missing" "$taut" build "$tmp/sqrt.taut" --target wasm32 -o "$tmp/sqrt.wasm"
 run_wasm "$tmp/sqrt.wasm"
 
-"$tenon" build tests/gpu/pointwise_sub.tn -o "$tmp/host" \
+"$taut" build tests/gpu/pointwise_sub.taut -o "$tmp/host" \
     --emit-spirv-glsl "$tmp/pointwise.comp" --emit-stablehlo "$tmp/pointwise.mlir"
 glslc -fshader-stage=compute -mfmt=c "$tmp/pointwise.comp" -o "$tmp/pointwise.spv.inc"
 cc -g -O2 -I"$tmp" tests/gpu/pointwise_vulkan.c -lm -ldl -o "$tmp/vulkan"
@@ -50,8 +50,8 @@ check_rejection() {
     fi
     grep -F 'StableHLO cannot lower @kernel `bounded`' "$tmp/diagnostic"
 }
-check_rejection "$tenon" build tests/gpu/bounded_copy.tn -o "$tmp/host" --emit-stablehlo "$tmp/gather.mlir"
+check_rejection "$taut" build tests/gpu/bounded_copy.taut -o "$tmp/host" --emit-stablehlo "$tmp/gather.mlir"
 test ! -e "$tmp/gather.mlir"
-sed 's/pub fn main() Int { 0 }/pub fn main() Int { let data = gpu_embedded_stablehlo(); 0 }/' tests/gpu/bounded_copy.tn > "$tmp/embedded.tn"
-check_rejection "$tenon" run "$tmp/embedded.tn"
-check_rejection "$tenon" build "$tmp/embedded.tn" -o "$tmp/embedded"
+sed 's/pub fn main() Int { 0 }/pub fn main() Int { let data = gpu_embedded_stablehlo(); 0 }/' tests/gpu/bounded_copy.taut > "$tmp/embedded.taut"
+check_rejection "$taut" run "$tmp/embedded.taut"
+check_rejection "$taut" build "$tmp/embedded.taut" -o "$tmp/embedded"

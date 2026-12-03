@@ -2,7 +2,7 @@
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-// Tenon v19 Vulkan 1.3 Hardware Cooperative Matrix (`VK_KHR_cooperative_matrix`) 16x16x16 FP16 -> FP32 GEMM
+// Taut v19 Vulkan 1.3 Hardware Cooperative Matrix (`VK_KHR_cooperative_matrix`) 16x16x16 FP16 -> FP32 GEMM
 // Drives Intel Arc XMX, AMD RDNA3/4 WMMA, and NVIDIA Tensor Cores via one unified SPIR-V binary!
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 

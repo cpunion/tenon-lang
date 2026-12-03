@@ -1,16 +1,16 @@
 #!/usr/bin/env sh
-# Tenon SHA-256 verified installer for macOS & Linux.
+# Taut SHA-256 verified installer for macOS & Linux.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
 # Optional env vars:
-#   TENON_VERSION=v0.1.0-alpha.1   (defaults to latest release / pre-release)
-#   TENON_REPO=cpunion/tenon-lang  (set to tenon-lang/tenon after org migration)
-#   TENON_INSTALL_DIR=$HOME/.tenon
+#   TAUT_VERSION=v0.1.0-alpha.1   (defaults to latest release / pre-release)
+#   TAUT_REPO=taut-lang/taut      (override to install from a fork)
+#   TAUT_INSTALL_DIR=$HOME/.taut
 set -eu
 
-REPO="${TENON_REPO:-cpunion/tenon-lang}"
-INSTALL_DIR="${TENON_INSTALL_DIR:-$HOME/.tenon}"
-VERSION="${TENON_VERSION:-}"
+REPO="${TAUT_REPO:-taut-lang/taut}"
+INSTALL_DIR="${TAUT_INSTALL_DIR:-$HOME/.taut}"
+VERSION="${TAUT_VERSION:-}"
 
 need_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -46,17 +46,17 @@ esac
 TARGET="${ARCH_PART}-${OS_PART}"
 
 if [ -z "$VERSION" ]; then
-  echo "Resolving latest Tenon release from ${REPO}..."
+  echo "Resolving latest Taut release from ${REPO}..."
   # Query releases list (includes pre-releases if no stable release exists yet)
   API_URL="https://api.github.com/repos/${REPO}/releases?per_page=1"
   VERSION="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   if [ -z "$VERSION" ]; then
-    echo "error: could not resolve release tag from ${API_URL}; pass TENON_VERSION=v..." >&2
+    echo "error: could not resolve release tag from ${API_URL}; pass TAUT_VERSION=v..." >&2
     exit 1
   fi
 fi
 
-ARCHIVE="tenon-${VERSION}-${TARGET}.tar.gz"
+ARCHIVE="taut-${VERSION}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -89,24 +89,24 @@ fi
 echo "SHA-256 verified: ${ACTUAL_SHA}"
 
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
-UNPACKED="${TMP_DIR}/tenon-${VERSION}-${TARGET}"
+UNPACKED="${TMP_DIR}/taut-${VERSION}-${TARGET}"
 
-mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/share/tenon"
-cp "${UNPACKED}/bin/tenon" "${UNPACKED}/bin/tenon-llm" "${UNPACKED}/bin/tenon-dist" "${INSTALL_DIR}/bin/"
-chmod +x "${INSTALL_DIR}/bin/tenon" "${INSTALL_DIR}/bin/tenon-llm" "${INSTALL_DIR}/bin/tenon-dist"
-rm -rf "${INSTALL_DIR}/share/tenon/std"
-cp -R "${UNPACKED}/share/tenon/std" "${INSTALL_DIR}/share/tenon/std"
+mkdir -p "${INSTALL_DIR}/bin" "${INSTALL_DIR}/share/taut"
+cp "${UNPACKED}/bin/taut" "${UNPACKED}/bin/taut-llm" "${UNPACKED}/bin/taut-dist" "${INSTALL_DIR}/bin/"
+chmod +x "${INSTALL_DIR}/bin/taut" "${INSTALL_DIR}/bin/taut-llm" "${INSTALL_DIR}/bin/taut-dist"
+rm -rf "${INSTALL_DIR}/share/taut/std"
+cp -R "${UNPACKED}/share/taut/std" "${INSTALL_DIR}/share/taut/std"
 
 echo ""
-echo "Installed Tenon to ${INSTALL_DIR}:"
-"${INSTALL_DIR}/bin/tenon" --version
+echo "Installed Taut to ${INSTALL_DIR}:"
+"${INSTALL_DIR}/bin/taut" --version
 echo ""
 case ":${PATH}:" in
   *":${INSTALL_DIR}/bin:"*)
-    echo "tenon is already on your PATH."
+    echo "taut is already on your PATH."
     ;;
   *)
-    echo "Add Tenon to your PATH:"
+    echo "Add Taut to your PATH:"
     echo "  export PATH=\"${INSTALL_DIR}/bin:\$PATH\""
     ;;
 esac

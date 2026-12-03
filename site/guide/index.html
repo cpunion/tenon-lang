@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Install Tenon on macOS, Linux, or Windows, set up GitHub Actions with setup-tenon, and walk through progressive verification from everyday code to model-checked StateMachines.">
+  <meta name="description" content="Install Taut on macOS, Linux, or Windows, set up GitHub Actions with setup-taut, and walk through progressive verification from everyday code to model-checked StateMachines.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Getting Started Guide — Tenon</title>
+  <title>Getting Started Guide — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <script src="../site.js" defer></script>
@@ -14,7 +14,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="./" aria-current="page">Guide</a></li>
@@ -22,8 +22,9 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="../stdlib/">Stdlib</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -35,8 +36,9 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="../stdlib/">Standard Library</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -45,7 +47,7 @@
     <aside class="guide-aside" aria-label="Guide contents">
       <nav>
         <h2>Getting Started</h2>
-        <a href="#install">1. Install Tenon</a>
+        <a href="#install">1. Install Taut</a>
         <a href="#ci-action">2. GitHub Action</a>
         <a href="#first-program">3. First Verified Program</a>
         <a href="#progressive">4. Progressive Verification</a>
@@ -64,8 +66,8 @@
       </div>
 
       <section class="guide-section" id="install">
-        <h2>1. Install Tenon</h2>
-        <p>Pre-built multi-platform archives ship for <strong>macOS (Apple Silicon &amp; Intel)</strong>, <strong>Linux (x86_64 &amp; ARM64, plus <code>.deb</code>/<code>.rpm</code>)</strong>, and <strong>Windows (x86_64 MSVC)</strong>, each verified against <code>SHA256SUMS.txt</code>. You can also try Tenon instantly with zero install in the <a href="../playground/">Playground</a>.</p>
+        <h2>1. Install Taut</h2>
+        <p>Pre-built multi-platform archives ship for <strong>macOS (Apple Silicon &amp; Intel)</strong>, <strong>Linux (x86_64 &amp; ARM64, plus <code>.deb</code>/<code>.rpm</code>)</strong>, and <strong>Windows (x86_64 MSVC)</strong>, each verified against <code>SHA256SUMS.txt</code>. You can also try Taut instantly with zero install in the <a href="../playground/">Playground</a>.</p>
 
         <div class="tabs-shell" data-tabs>
           <div class="tab-bar" role="tablist" aria-label="Installation methods">
@@ -78,13 +80,13 @@
           <div id="inst-sh" class="tab-panel" role="tabpanel">
             <div class="command-card">
               <div class="command-header">
-                <span>SHA-256 verified installer (installs <code>tenon</code> + <code>std/</code> into <code>~/.tenon</code>)</span>
+                <span>SHA-256 verified installer (installs <code>taut</code> + <code>std/</code> into <code>~/.taut</code>)</span>
                 <button class="copy-button" type="button" data-copy="cmd-sh" hidden>Copy</button>
               </div>
-              <pre><code id="cmd-sh">curl -fsSL https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.sh | sh
+              <pre><code id="cmd-sh">curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
 
 # Optional: pin a pre-release tag or install system Z3 + LLVM for L1 SMT &amp; AOT builds
-# TENON_VERSION=v0.1.0-alpha.1 curl -fsSL .../install.sh | sh
+# TAUT_VERSION=v0.1.0-alpha.1 curl -fsSL .../install.sh | sh
 # macOS: brew install z3 llvm
 # Ubuntu/Debian: sudo apt-get install -y z3 llvm clang</code></pre>
             </div>
@@ -96,10 +98,10 @@
                 <span>Windows PowerShell installer (x86_64 MSVC, SHA-256 verified)</span>
                 <button class="copy-button" type="button" data-copy="cmd-ps" hidden>Copy</button>
               </div>
-              <pre><code id="cmd-ps">irm https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.ps1 | iex
+              <pre><code id="cmd-ps">irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 
 # Optional: pin a pre-release version
-# $env:TENON_VERSION = "v0.1.0-alpha.1"; irm .../install.ps1 | iex</code></pre>
+# $env:TAUT_VERSION = "v0.1.0-alpha.1"; irm .../install.ps1 | iex</code></pre>
             </div>
           </div>
 
@@ -109,16 +111,16 @@
                 <span>Package managers (manifests &amp; automation under <code>packaging/</code>)</span>
                 <button class="copy-button" type="button" data-copy="cmd-pkg" hidden>Copy</button>
               </div>
-              <pre><code id="cmd-pkg"># Homebrew (formula ready in packaging/homebrew/tenon.rb for tenon-lang/homebrew-tap)
-brew tap tenon-lang/tap
-brew install tenon
+              <pre><code id="cmd-pkg"># Homebrew (formula ready in packaging/homebrew/taut.rb for taut-lang/homebrew-tap)
+brew tap taut-lang/tap
+brew install taut
 
 # WinGet (manifests ready in packaging/winget/)
-winget install TenonLang.Tenon
+winget install TautLang.Taut
 
 # Linux .deb / .rpm via GitHub Releases or Gemfury (fury.io)
-curl -LO https://github.com/cpunion/tenon-lang/releases/download/v0.1.0-alpha.1/tenon_0.1.0-alpha.1_amd64.deb
-sudo dpkg -i tenon_0.1.0-alpha.1_amd64.deb</code></pre>
+curl -LO https://github.com/taut-lang/taut/releases/download/v0.1.0-alpha.1/taut_0.1.0-alpha.1_amd64.deb
+sudo dpkg -i taut_0.1.0-alpha.1_amd64.deb</code></pre>
             </div>
           </div>
 
@@ -128,18 +130,18 @@ sudo dpkg -i tenon_0.1.0-alpha.1_amd64.deb</code></pre>
                 <span>Build from source (Rust 1.85+ / Edition 2024, Z3, LLVM)</span>
                 <button class="copy-button" type="button" data-copy="cmd-src" hidden>Copy</button>
               </div>
-              <pre><code id="cmd-src">git clone https://github.com/cpunion/tenon-lang.git
-cd tenon-lang
-cargo build --release --bin tenon
-./target/release/tenon --version</code></pre>
+              <pre><code id="cmd-src">git clone https://github.com/taut-lang/taut.git
+cd taut-lang
+cargo build --release --bin taut
+./target/release/taut --version</code></pre>
             </div>
           </div>
         </div>
       </section>
 
       <section class="guide-section" id="ci-action">
-        <h2>2. Automate CI with <code>setup-tenon</code></h2>
-        <p>Add Tenon verification, testing, and model checking to any GitHub Actions workflow using the repository's composite action (also packaged standalone in <code>packaging/setup-tenon/</code> for <code>tenon-lang/setup-tenon@v1</code>):</p>
+        <h2>2. Automate CI with <code>setup-taut</code></h2>
+        <p>Add Taut verification, testing, and model checking to any GitHub Actions workflow using the repository's composite action (also packaged standalone in <code>packaging/setup-taut/</code> for <code>taut-lang/setup-taut@v1</code>):</p>
         <div class="command-card">
           <div class="command-header">
             <span>.github/workflows/verify.yml</span>
@@ -147,22 +149,22 @@ cargo build --release --bin tenon
           </div>
           <pre><code id="cmd-gha">steps:
   - uses: actions/checkout@v4
-  - uses: cpunion/tenon-lang/.github/actions/setup-tenon@main
+  - uses: taut-lang/taut/.github/actions/setup-taut@main
     with:
       version: v0.1.0-alpha.1
       install-z3: "true"
       install-llvm: "false"
-  - run: tenon check src/main.tn
-  - run: tenon test .</code></pre>
+  - run: taut check src/main.taut
+  - run: taut test .</code></pre>
         </div>
       </section>
 
       <section class="guide-section" id="first-program">
         <h2>3. Your First Verified Program</h2>
-        <p>Save the following file as <code>percent.tn</code>. It defines a refined integer subtype <code>Percent</code> and a pure function whose return type is proved statically in L0:</p>
+        <p>Save the following file as <code>percent.taut</code>. It defines a refined integer subtype <code>Percent</code> and a pure function whose return type is proved statically in L0:</p>
         <div class="command-card">
           <div class="command-header">
-            <span>percent.tn</span>
+            <span>percent.taut</span>
             <div style="display:flex;gap:.45rem;">
               <a class="term-btn" href="../playground/#preset=refinements">Open in Playground &rarr;</a>
               <button class="copy-button" type="button" data-copy="cmd-first" hidden>Copy</button>
@@ -186,64 +188,64 @@ pub fn main() Int {
             <span>Check, run with Cranelift JIT, or build a native LLVM AOT binary</span>
             <button class="copy-button" type="button" data-copy="cmd-run" hidden>Copy</button>
           </div>
-          <pre><code id="cmd-run">tenon check percent.tn                 # Static L0/L1 verification
-tenon run percent.tn                   # Fast Cranelift JIT execution (prints 58)
-tenon build --opt O3 -o percent percent.tn &amp;&amp; ./percent   # Native LLVM AOT binary</code></pre>
+          <pre><code id="cmd-run">taut check percent.taut                 # Static L0/L1 verification
+taut run percent.taut                   # Fast Cranelift JIT execution (prints 58)
+taut build --opt O3 -o percent percent.taut &amp;&amp; ./percent   # Native LLVM AOT binary</code></pre>
         </div>
       </section>
 
       <section class="guide-section" id="progressive">
         <h2>4. Progressive Verification: 4 Levels</h2>
         <ul>
-          <li><strong>Level 0 (Ordinary Tenon)</strong> — Write standard records, enums, <code>match</code>, loops, and collections with zero verification annotations.</li>
+          <li><strong>Level 0 (Ordinary Taut)</strong> — Write standard records, enums, <code>match</code>, loops, and collections with zero verification annotations.</li>
           <li><strong>Level 1 (Refinements &amp; Contracts)</strong> — Add <code>where</code> predicates, <code>requires</code>, and <code>ensures</code>. Discharged automatically in L0 algebra + L1 Z3/cvc5, eliminating runtime bounds/overflow checks.</li>
           <li><strong>Level 2 (Code-as-Verification)</strong> — Implement <code>StateMachine</code> on a real production record and annotate <code>@model_check(...)</code> for exhaustive Shared-MIR BFS + Tarjan-SCC <code>WF</code>/<code>SF</code> liveness.</li>
-          <li><strong>Level 3 (Systems, GPU &amp; Proof Audit)</strong> — Add <code>@no_heap_alloc</code>, <code>@fip</code>, <code>@repr(C)</code>, <code>@kernel</code> (Metal/CUDA/Vulkan/WGSL/ROCm), and audit proof certificates with <code>tenon verify-proofs</code>.</li>
+          <li><strong>Level 3 (Systems, GPU &amp; Proof Audit)</strong> — Add <code>@no_heap_alloc</code>, <code>@fip</code>, <code>@repr(C)</code>, <code>@kernel</code> (Metal/CUDA/Vulkan/WGSL/ROCm), and audit proof certificates with <code>taut verify-proofs</code>.</li>
         </ul>
       </section>
 
       <section class="guide-section" id="ghost-and-mc">
         <h2>5. Executable Model Checking &amp; Erased <code>ghost</code> Fields</h2>
-        <p>Unlike external TLA+ specifications that drift from production code, Tenon verifies the exact <code>impl StateMachine</code> MIR lowered to Cranelift and LLVM. When a safety invariant needs history state (such as <code>ever_settled</code> or <code>ever_revoked</code>), mark the field <code>ghost</code>:</p>
+        <p>Unlike external TLA+ specifications that drift from production code, Taut verifies the exact <code>impl StateMachine</code> MIR lowered to Cranelift and LLVM. When a safety invariant needs history state (such as <code>ever_settled</code> or <code>ever_revoked</code>), mark the field <code>ghost</code>:</p>
         <ul>
           <li><strong>Non-interference (<code>E0703</code>)</strong>: Production branches, loops, return values, and non-ghost writes are statically forbidden from reading <code>ghost</code> fields.</li>
           <li><strong>Runtime erasure</strong>: Cranelift JIT, LLVM AOT, C headers, and polyglot bindings completely strip <code>ghost</code> fields from struct layouts (0 runtime bytes).</li>
-          <li><strong>Non-vacuous negative controls</strong>: Pair a mutated init with <code>baseline = verify_safe</code> and <code>expect_violation = "..."</code> so Tenon confirms <code>fault_traversed = true</code>.</li>
+          <li><strong>Non-vacuous negative controls</strong>: Pair a mutated init with <code>baseline = verify_safe</code> and <code>expect_violation = "..."</code> so Taut confirms <code>fault_traversed = true</code>.</li>
         </ul>
         <div class="callout callout-ok">
           <strong>Try it now in your browser</strong>
-          <p>Run the live <a href="../playground/#preset=state-machine">StateMachine + ghost preset</a> or inspect the full 1,846-state industrial <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/protocols/effect_budget_protocol.tn"><code>EffectBudgetProtocol</code></a> in the repository.</p>
+          <p>Run the live <a href="../playground/#preset=state-machine">StateMachine + ghost preset</a> or inspect the full 1,846-state industrial <a href="https://github.com/taut-lang/taut/blob/main/examples/protocols/effect_budget_protocol.taut"><code>EffectBudgetProtocol</code></a> in the repository.</p>
         </div>
       </section>
 
       <section class="guide-section" id="diagnostics">
         <h2>6. Diagnostics &amp; Counterexample-to-Test</h2>
-        <p>When a contract fails, Tenon prints the exact violated predicate, source line, and a concrete counterexample model (business variable names, never raw SSA temporaries):</p>
+        <p>When a contract fails, Taut prints the exact violated predicate, source line, and a concrete counterexample model (business variable names, never raw SSA temporaries):</p>
         <div class="diagnostic-note">
           <code>E0410: argument `used` of `remaining` violates refinement type `Percent`</code>
-          <p>Use <code>tenon check --emit-repro-test repro_test.tn file.tn</code> to automatically turn any Z3 counterexample into a runnable regression <code>test fn</code>.</p>
+          <p>Use <code>taut check --emit-repro-test repro_test.taut file.taut</code> to automatically turn any Z3 counterexample into a runnable regression <code>test fn</code>.</p>
         </div>
       </section>
 
       <section class="guide-section" id="editor-lsp">
         <h2>7. Editor &amp; LSP Setup</h2>
-        <p>Tenon ships a built-in Language Server Protocol (LSP) server providing real-time L0/L1 proof badges, counterexample diagnostics, go-to-definition, hover types, and formatting, plus a VS Code extension under <code>editors/vscode/</code>.</p>
+        <p>Taut ships a built-in Language Server Protocol (LSP) server providing real-time L0/L1 proof badges, counterexample diagnostics, go-to-definition, hover types, and formatting, plus a VS Code extension under <code>editors/vscode/</code>.</p>
         <div class="command-card">
           <div class="command-header">
-            <span>Launch Tenon LSP or format files</span>
+            <span>Launch Taut LSP or format files</span>
             <button class="copy-button" type="button" data-copy="cmd-lsp" hidden>Copy</button>
           </div>
-          <pre><code id="cmd-lsp">tenon lsp                      # Start LSP over stdio
-tenon fmt src/main.tn          # Format source canonically
-tenon fmt --check src/main.tn  # CI formatting check</code></pre>
+          <pre><code id="cmd-lsp">taut lsp                      # Start LSP over stdio
+taut fmt src/main.taut          # Format source canonically
+taut fmt --check src/main.taut  # CI formatting check</code></pre>
         </div>
       </section>
 
       <section class="guide-section" id="next">
         <h2>8. Next Steps</h2>
         <ul class="guide-links">
-          <li><a href="../playground/">Experiment live in the Tenon Playground</a></li>
-          <li><a href="../cookbook/">Browse 8 practical recipes in the Tenon Cookbook</a></li>
+          <li><a href="../playground/">Experiment live in the Taut Playground</a></li>
+          <li><a href="../cookbook/">Browse 8 practical recipes in the Taut Cookbook</a></li>
           <li><a href="../spec/">Read the complete Language Specification</a></li>
           <li><a href="../stdlib/">Explore all 21 Standard Library namespaces</a></li>
           <li><a href="../references/">Look up CLI flags, error codes, attributes, and ADRs</a></li>
@@ -254,7 +256,7 @@ tenon fmt --check src/main.tn  # CI formatting check</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../spec/">Spec</a>

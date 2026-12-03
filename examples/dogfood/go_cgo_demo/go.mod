@@ -1,3 +1,3 @@
-module tenon_quant_go_demo
+module taut_quant_go_demo
 
 go 1.22

@@ -1,5 +1,5 @@
-/* Verified Tenon Playground Presets spanning all orthogonal language pillars. */
-window.TENON_PRESETS = [
+/* Verified Taut Playground Presets spanning all orthogonal language pillars. */
+window.TAUT_PRESETS = [
   {
     id: "refinements",
     title: "Refinements & L0 Proofs",
@@ -213,7 +213,7 @@ pub pure fn bad_branch(l Ledger) Int {
     source: `// Temporal Liveness & Fairness (leads_to + weak_fair vs strong_fair):
 // A two-phase settlement can suffer a crash before marking settled.
 // Under Strong Fairness (SF), MarkSettled eventually fires despite crash interruptions.
-// Under Weak Fairness (WF) alone, Tenon's Tarjan-SCC checker finds the exact crash-loop lasso!
+// Under Weak Fairness (WF) alone, Taut's Tarjan-SCC checker finds the exact crash-loop lasso!
 
 pub enum OutboxEvent {
     Enqueue
@@ -393,11 +393,11 @@ pub fn main() Int {
 `
   },
   {
-    id: "ordinary-tenon",
-    title: "Zero-Boilerplate Ordinary Tenon",
+    id: "ordinary-taut",
+    title: "Zero-Boilerplate Ordinary Taut",
     pillar: "Ergonomics",
     defaultAction: "run",
-    description: "Everyday Tenon requires ZERO proof annotations: clean records, enums, exhaustive `match`, `mutate`, and collections.",
+    description: "Everyday Taut requires ZERO proof annotations: clean records, enums, exhaustive `match`, `mutate`, and collections.",
     source: `// Progressive Formalism: Zero Extra Syntax for Everyday Code
 // Write ordinary, readable code — add \`where\`, \`ghost\`, or \`@model_check\` only where invariants matter.
 

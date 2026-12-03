@@ -1,8 +1,0 @@
-[package]
-name = "tenon_forge"
-version = "1.0.0"
-
-[config]
-env = "production"
-service = "tenon-forge"
-jwt_secret = "tenon-forge-hs256-prod-secret-2026"

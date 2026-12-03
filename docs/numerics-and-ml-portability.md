@@ -1,6 +1,6 @@
-# Tenon 数值计算、神经网络与跨平台执行设计
+# Taut 数值计算、神经网络与跨平台执行设计
 
-**设计审阅稿 · 2026-11-30 · 基线 `029a369`。** 已确认的方向是由业务声明所需语义，由运行时选择满足条件的实现，设备固定留在部署和调试层。本轮已确认数值兼容、纯图执行和训练范围三项原则，见[设计决议](#decisions)。具体 API、数值参数和平台资格仍待整体定稿。代码块中注明「拟议」的名称和签名均可调整。[基线源码](https://github.com/cpunion/tenon-lang/tree/029a36929693ec5f10619169aa38a748d4a447bf) · [已有 GPU 架构设计](adr/0003-declarative-gpu-and-unified-ui.md) · [库扩展边界](adr/0005-library-extension-boundaries.md)
+**设计审阅稿 · 2026-11-30 · 基线 `029a369`。** 已确认的方向是由业务声明所需语义，由运行时选择满足条件的实现，设备固定留在部署和调试层。本轮已确认数值兼容、纯图执行和训练范围三项原则，见[设计决议](#decisions)。具体 API、数值参数和平台资格仍待整体定稿。代码块中注明「拟议」的名称和签名均可调整。[基线源码](https://github.com/taut-lang/taut/tree/029a36929693ec5f10619169aa38a748d4a447bf) · [已有 GPU 架构设计](adr/0003-declarative-gpu-and-unified-ui.md) · [库扩展边界](adr/0005-library-extension-boundaries.md)
 
 **建议从同一套张量和算子契约出发。** 用户写 `matmul(a, b)`，库定义输入、乘积、累加和输出的语义。运行时在具体形状、布局和资源约束下选实现。训练在此基础上增加梯度、随机状态和提交点。分布式执行再增加参与者和通信约定。每增加一层，就有新的可观察结果要验收。
 
@@ -8,14 +8,14 @@
 
 <a id="baseline"></a>
 
-## 1. 从 Tenon 已有能力出发
+## 1. 从 Taut 已有能力出发
 
 | 现有入口 | 已有证据 | 设计要补齐的地方 |
 | --- | --- | --- |
-| 标量、数组与线性代数 | `std/math` 有整数、浮点、统计和定标小数。`std/gpu/tensor.tn` 有带维度精化的矩阵、N 维张量及部分广播、重排与矩阵运算。 | 统一类型提升、零长维度、视图、归约、复数与线性代数错误语义。现有维度类型和调用契约逐项做兼容评估。[标量库](../std/math/) · [张量库](../std/gpu/tensor.tn) |
-| 宿主计算图 | 一、两层特定 Float32 图可经 JIT/AOT 使用 Metal、CUDA 或 CPU，有实际后端回执。`tensor2d_matmul` 的 Float32 路径与泛型 `tg_matmul` 的宽累加路径各有语义。宿主 `tg_qmatmul` 等仍显式报告未支持。 | 按算子、数值模式及形状选择等价实现。把支持的前向图形状、着色器导出和 CPU 参考实现分别登记。[宿主执行](gpu-bounded-execution.md) · [tg 算子](../std/gpu/tensor.tn) |
-| 网络与训练 | `std/nn` 有反向 tape、Linear、注意力、SGD、AdamW、混合精度层和 GradScaler。测试包括 MLP 有限差分、XOR 收敛、注意力反传与 FP16 梯度缩放。 | 将梯度规则与可替换的前向算子对齐，验证设备上的整步训练、恢复和跨 rank 行为。[已有训练测试](../std/nn/nn_test.tn) · [优化器](../std/nn/optim.tn) |
-| 交换与部署 | 已有 DLTensor 结构和 FP16 list 包装、部分 SafeTensors、GGUF 读写，以及 Tile-IR、图导出和设备专用内核。 | 明确借用、同步、格式版本和执行语义；为可部署的算子子集提供覆盖清单。[DLPack 包装](../std/nn/dlpack.tn) · [SafeTensors](../std/nn/safetensors.tn) · [GGUF](../std/nn/gguf.tn) |
+| 标量、数组与线性代数 | `std/math` 有整数、浮点、统计和定标小数。`std/gpu/tensor.taut` 有带维度精化的矩阵、N 维张量及部分广播、重排与矩阵运算。 | 统一类型提升、零长维度、视图、归约、复数与线性代数错误语义。现有维度类型和调用契约逐项做兼容评估。[标量库](../std/math/) · [张量库](../std/gpu/tensor.taut) |
+| 宿主计算图 | 一、两层特定 Float32 图可经 JIT/AOT 使用 Metal、CUDA 或 CPU，有实际后端回执。`tensor2d_matmul` 的 Float32 路径与泛型 `tg_matmul` 的宽累加路径各有语义。宿主 `tg_qmatmul` 等仍显式报告未支持。 | 按算子、数值模式及形状选择等价实现。把支持的前向图形状、着色器导出和 CPU 参考实现分别登记。[宿主执行](gpu-bounded-execution.md) · [tg 算子](../std/gpu/tensor.taut) |
+| 网络与训练 | `std/nn` 有反向 tape、Linear、注意力、SGD、AdamW、混合精度层和 GradScaler。测试包括 MLP 有限差分、XOR 收敛、注意力反传与 FP16 梯度缩放。 | 将梯度规则与可替换的前向算子对齐，验证设备上的整步训练、恢复和跨 rank 行为。[已有训练测试](../std/nn/nn_test.taut) · [优化器](../std/nn/optim.taut) |
+| 交换与部署 | 已有 DLTensor 结构和 FP16 list 包装、部分 SafeTensors、GGUF 读写，以及 Tile-IR、图导出和设备专用内核。 | 明确借用、同步、格式版本和执行语义；为可部署的算子子集提供覆盖清单。[DLPack 包装](../std/nn/dlpack.taut) · [SafeTensors](../std/nn/safetensors.taut) · [GGUF](../std/nn/gguf.taut) |
 
 <a id="workloads"></a>
 
@@ -39,7 +39,7 @@
 | 契约项 | 建议规则与判例 |
 | --- | --- |
 | 类型提升与转换 | 提升规则由操作数的类型确定，在各设备上共用。标量字面量在目标类型可表示时按上下文解释。无损共同类型不存在或有符号性含糊时要求显式转换。布尔、整数、浮点、复数、定标小数和量化存储分别定义规则。发布每对类型和每类运算的静态用例。 |
-| 整数与索引 | 算术按 Tenon 对应标量的已定义语义处理。明确检查、回绕和饱和的调用入口。形状乘积、字节偏移、步长和分配大小做受检宽整数运算，再转换为设备索引宽度。包含 32 位目标和刚超过界限的负例。 |
+| 整数与索引 | 算术按 Taut 对应标量的已定义语义处理。明确检查、回绕和饱和的调用入口。形状乘积、字节偏移、步长和分配大小做受检宽整数运算，再转换为设备索引宽度。包含 32 位目标和刚超过界限的负例。 |
 | 浮点算术 | 区分存储类型、乘法输入有效精度、乘积舍入、累加类型和最终转换。明确是否允许 FMA、重排和分块归约，以及 NaN、无穷、带符号零和次正规数的行为。严格算术下，更宽的中间类型也可能改变结果。 |
 | 归约与数学函数 | `sum`、点积、argmax、scan 和 scatter 指定轴、累加类型、并列或重复索引规则及空输入语义。对 exp、log、sin 等按函数和适用域公布误差要求；除法、极值、排序、等值比较各自定义 NaN 行为。 |
 | 复数、线性代数与 FFT | 区分转置与共轭转置，明确复数点积约定。FFT 指定变换轴、正反方向、归一化、实数半谱和奇数长度。分解与求解报告奇异、非正定或未收敛；特征向量按子空间或残差验证，允许符号或相位自由度。 |
@@ -47,9 +47,9 @@
 
 **新 matmul 的默认值提案。** 两个同类型稠密输入时，建议 Float16/BFloat16 输入按各自格式读取，乘法前升到 Float32、以 Float32 累加，默认写回输入类型；Float32 和 Float64 暂按其本身精度乘加与输出。默认保留完整输入有效位数。普通并行 matmul 的契约可允许规定范围内的归约树和 FMA；确定性重放另固定算法，要求等同逐项乘再加时还需指定分离舍入。每个优化配置都要有可验的输入域和误差条款。混合 dtype 先走类型提升；无已定义组合时提示显式转换。既有两个 matmul 分配独立的算子版本和参考实现，旧调用点继续绑定原版本。
 
-**两个能区分实现的输入。** 在 `2²⁴ + lane` 处先转 Float64 再减基数，四个 lane 应得 `[0,1,2,3]`；提前转 Float32 会得到 `[0,0,2,4]`。另一个例子是 `[2²⁴,1,-2²⁴] · [1,1,1]`，顺序 Float32 累加得 0，顺序 Float64 累加后写回 Float32 得 1。运行时要为声明的契约选实现，不能单凭输入和输出都是 Float32 合并这两种调用。StableHLO 的点积算法描述也分别考虑输入精度和累加类型。PyTorch 记录了 TF32 和低精度归约对结果的影响。[Tenon 回归](../tests/gpu/differential.py) · [StableHLO dot_general](https://openxla.org/stablehlo/spec#dot_general) · [PyTorch 数值精度](https://docs.pytorch.org/docs/main/notes/numerical_accuracy.html)
+**两个能区分实现的输入。** 在 `2²⁴ + lane` 处先转 Float64 再减基数，四个 lane 应得 `[0,1,2,3]`；提前转 Float32 会得到 `[0,0,2,4]`。另一个例子是 `[2²⁴,1,-2²⁴] · [1,1,1]`，顺序 Float32 累加得 0，顺序 Float64 累加后写回 Float32 得 1。运行时要为声明的契约选实现，不能单凭输入和输出都是 Float32 合并这两种调用。StableHLO 的点积算法描述也分别考虑输入精度和累加类型。PyTorch 记录了 TF32 和低精度归约对结果的影响。[Taut 回归](../tests/gpu/differential.py) · [StableHLO dot_general](https://openxla.org/stablehlo/spec#dot_general) · [PyTorch 数值精度](https://docs.pytorch.org/docs/main/notes/numerical_accuracy.html)
 
-编制本稿时，用基线 JIT 和 LLVM AOT（O2）复测了第二个输入：两条宿主 API 分别通过 `tensor2d_matmul == 0`、`tg_matmul == 1` 的断言。另在两端复跑了仓库的 1×1 Float64 图，减去基数后均返回 1。神经网络基线套件五项通过，覆盖范围见第 1 节。[Float64 图用例](../tests/gpu/binary64_graph.tn) · [NN 套件](../std/nn/nn_test.tn)
+编制本稿时，用基线 JIT 和 LLVM AOT（O2）复测了第二个输入：两条宿主 API 分别通过 `tensor2d_matmul == 0`、`tg_matmul == 1` 的断言。另在两端复跑了仓库的 1×1 Float64 图，减去基数后均返回 1。神经网络基线套件五项通过，覆盖范围见第 1 节。[Float64 图用例](../tests/gpu/binary64_graph.taut) · [NN 套件](../std/nn/nn_test.taut)
 
 **可复现性单独声明。** 建议区分“符合算子误差契约”“在同设备、相同构建和执行计划下重复可得同一结果”“指定输入域和后端集合内逐位一致”。最后一项需要固定归约树、FMA 边界、舍入和特殊值规则，逐位范围还应说明是否包括 NaN 载荷。宽松策略可以允许张量核、近似数学或并行重排，但应列出具体许可。实测通过的误差范围记为验证数据；需要数学保证的上界还要有输入前提和论证。[Array API 类型提升规范](https://data-apis.org/array-api/2024.12/API_specification/type_promotion.html) · [cuBLAS 可复现性范围](https://docs.nvidia.com/cuda/cublas/index.html#results-reproducibility) · [ONNX QuantizeLinear](https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html)
 
@@ -66,7 +66,7 @@
 - **不同张量表示。** 稠密、ragged、CSR/COO、分块稀疏和量化块各自携带验证条件，如 row offsets 单调、最后一个 offset 等于有效元素数、重复坐标的合并规则。算子声明能接收的表示。可能超出内存预算的隐式稠密化应在规划时报告。
 - **库分层。** 标量与统计提供稳定累加、方差及随机分布。数组层提供逐元素、切片、广播、归约和排序。线性代数、FFT、稀疏与迭代求解在其上定义领域契约。NN 层组合卷积、归一化、注意力、损失与模块；训练层再管理参数树、梯度和优化器。厂商 BLAS、FFT、图编译器和手写内核都作为可选实现接入。布局重排和临时空间计入成本。[oneDNN 布局传播](https://uxlfoundation.github.io/oneDNN/v3.10/page_memory_format_propagation_cpp.html)
 
-```tenon
+```taut
 // 拟议的用户代码。科学计算由调用者选择确有必要的约束。
 let x = solve(a, b)?
 let r = norm(matvec(a, x) - b)
@@ -81,7 +81,7 @@ let totals = matmul(samples, weights, accumulate = Float64)
 
 业务默认写普通函数；部署方可请求计划和回执。下例中的 `score` 是一个纯计算图。选项沿用普通库记录和命名参数；API 名称供审阅。
 
-```tenon
+```taut
 // 拟议。开发机和服务运行同一份 score。
 let y = score(input, weights)
 
@@ -127,16 +127,16 @@ let output = run.output
 
 ### 自动微分、混合精度和可恢复训练
 
-建议初期以反向模式 VJP 覆盖训练核心算子。算子注册时声明可微输入、梯度 dtype、需要保存的值、重算条件和别名规则。广播的梯度须沿广播轴求和，重复 embedding 索引须累加。带最大值并列点、ReLU 零点和复数共轭的算子要有梯度约定。前向可执行但缺少梯度规则时，构建训练图应定位首个缺失节点。JVP、高阶导数和稀疏梯度可独立标记支持程度。[Tenon 反向 tape](../std/nn/tensor.tn) · [PyTorch 算子与梯度注册](https://docs.pytorch.org/docs/main/library.html)
+建议初期以反向模式 VJP 覆盖训练核心算子。算子注册时声明可微输入、梯度 dtype、需要保存的值、重算条件和别名规则。广播的梯度须沿广播轴求和，重复 embedding 索引须累加。带最大值并列点、ReLU 零点和复数共轭的算子要有梯度约定。前向可执行但缺少梯度规则时，构建训练图应定位首个缺失节点。JVP、高阶导数和稀疏梯度可独立标记支持程度。[Taut 反向 tape](../std/nn/tensor.taut) · [PyTorch 算子与梯度注册](https://docs.pytorch.org/docs/main/library.html)
 
-```tenon
+```taut
 // 拟议。policy 由训练入口传入，网络层可以复用同一个 forward。
 let step_key = split_step_key(seed, global_step)
 let (loss_value, grads) = value_and_grad(loss, params, batch, step_key, policy)?
 let update = optimizer.try_step(params, optimizer_state, grads, scaler)?
 ```
 
-建议让训练策略显式区分前向权重和激活、归约、梯度桶、主权重、优化器状态的精度。FP16、BF16 的动态范围不同，loss scaling 的需要取决于算子和数据。梯度累积跨微批应共享该步的缩放因子，在更新边界统一 unscale、检查有限性、裁剪并执行更新。出现 Inf/NaN 时跳过此次参数和动量更新，按策略更新 scaler，并分别记录「已消费的 batch」和「已提交的优化步」。BatchNorm 的训练统计、dropout 开关、权重共享和 train/eval 模式都是可观察状态。[Tenon GradScaler](../std/nn/optim.tn) · [PyTorch AMP 梯度累积与 unscale](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
+建议让训练策略显式区分前向权重和激活、归约、梯度桶、主权重、优化器状态的精度。FP16、BF16 的动态范围不同，loss scaling 的需要取决于算子和数据。梯度累积跨微批应共享该步的缩放因子，在更新边界统一 unscale、检查有限性、裁剪并执行更新。出现 Inf/NaN 时跳过此次参数和动量更新，按策略更新 scaler，并分别记录「已消费的 batch」和「已提交的优化步」。BatchNorm 的训练统计、dropout 开关、权重共享和 train/eval 模式都是可观察状态。[Taut GradScaler](../std/nn/optim.taut) · [PyTorch AMP 梯度累积与 unscale](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
 
 **数据管线。** 样本标识、打乱、分桶、变长序列的有效长度及缺失/尾批策略都是训练输入。预取、页锁定、异步上传和双缓冲应受内存预算约束。可重放运行记录采样器版本、epoch 和已提交批游标；工作线程数改变时需要说明顺序是否保持。对 `mean loss` 应传递有效样本或 token 计数，避免掩码和填充改变梯度权重。
 
@@ -152,7 +152,7 @@ let update = optimizer.try_step(params, optimizer_state, grads, scaler)?
 
 ## 7. 算子作者、图捕获和生态互操作
 
-**注册一个算子。** 建议库作者提交带版本的算子描述、shape/dtype 推导、数值与副作用契约，并给出 CPU 参考或独立测试判据。可按需注册 VJP/JVP、CPU SIMD、设备内核和子图融合。每个实现分别说明支持的输入域、确定性、工作区和输出别名。编译器按现有接口、记录和元编程能力读取这些描述；库作者不能用一个属性自行颁发“无数据竞争”或“满足误差上界”的证明。[Tenon 扩展机制](adr/0005-library-extension-boundaries.md) · [PyTorch 自定义算子注册](https://docs.pytorch.org/tutorials/advanced/python_custom_ops_registrations.html)
+**注册一个算子。** 建议库作者提交带版本的算子描述、shape/dtype 推导、数值与副作用契约，并给出 CPU 参考或独立测试判据。可按需注册 VJP/JVP、CPU SIMD、设备内核和子图融合。每个实现分别说明支持的输入域、确定性、工作区和输出别名。编译器按现有接口、记录和元编程能力读取这些描述；库作者不能用一个属性自行颁发“无数据竞争”或“满足误差上界”的证明。[Taut 扩展机制](adr/0005-library-extension-boundaries.md) · [PyTorch 自定义算子注册](https://docs.pytorch.org/tutorials/advanced/python_custom_ops_registrations.html)
 
 以 RMSNorm 为例：设最后一轴宽 K，定义 `y = x * rsqrt(mean(x*x) + eps) * weight`。描述应写清 K 的合法范围、weight 长度、epsilon、归约精度、rsqrt 误差和输出 dtype。CPU 参考、厂商实现及 Tile-IR 运行同一组小幅值、奇数 K、非连续输入与尾部用例。只有宣称支持反向的实现才参与训练选型，前向路径也可搭配已经验证且兼容其保存值的独立反向实现。添加新后端通常只需新增实现与资格记录；算子语义有变化时发布新的版本。
 
@@ -162,7 +162,7 @@ let update = optimizer.try_step(params, optimizer_state, grads, scaler)?
 | --- | --- |
 | Python / C / Rust / 其他运行时 | 用描述符交换 dtype、device、shape、strides、byte offset、可写性、所有者及释放回调。零拷贝前核对布局、生命周期与生产者/消费者流。拒绝不允许的隐式复制，异步销毁等最后一个消费者完成。[DLPack Python 规范](https://dmlc.github.io/dlpack/latest/python_spec.html) |
 | 模型、图与权重 | 为 ONNX opset 或 StableHLO 版本列出可导入/导出的算子子集、动态形状和数值属性。未知算子或缺失量化元数据指到节点返回错误。SafeTensors、GGUF 只承载其格式描述的信息；加载后核对权重名称、轴、字节范围和量化块。用独立框架做来回转换与中间层数值比对。[StableHLO 规范](https://openxla.org/stablehlo/spec) · [ONNX 量化算子](https://onnx.ai/onnx/operators/onnx__QuantizeLinear.html) |
-| 现有科学库 | 通过适配器接入 BLAS/LAPACK、FFT 与稀疏求解库；明确调用约定、复数表示、行/列主序、线程池、workspace、错误码和索引宽度。基本 API 可借鉴 NumPy 的 FFT 归一化和 SciPy 的稀疏格式，保留 Tenon 类型与错误处理。[NumPy FFT](https://numpy.org/doc/stable/reference/routines.fft.html) · [SciPy 稀疏数组](https://docs.scipy.org/doc/scipy/reference/sparse.html) |
+| 现有科学库 | 通过适配器接入 BLAS/LAPACK、FFT 与稀疏求解库；明确调用约定、复数表示、行/列主序、线程池、workspace、错误码和索引宽度。基本 API 可借鉴 NumPy 的 FFT 归一化和 SciPy 的稀疏格式，保留 Taut 类型与错误处理。[NumPy FFT](https://numpy.org/doc/stable/reference/routines.fft.html) · [SciPy 稀疏数组](https://docs.scipy.org/doc/scipy/reference/sparse.html) |
 
 <a id="qualification"></a>
 
@@ -187,10 +187,10 @@ let update = optimizer.try_step(params, optimizer_state, grads, scaler)?
 
 | 顺序 | 最小可验收交付 | 当前落地与本机验证状态（macOS Arm64 / Apple M4 Max） |
 | --- | --- | --- |
-| 1 · 公共语义 | 发布 dtype/提升表、视图和错误模型，确定 matmul、reduce、cast 的数值契约。完成 CPU JIT/AOT 的独立判据，锁定既有两类 matmul 的行为。 | **已完成并验收**：`std/math/numerics.tn` 落地 `DTypeKind`、`promote_dtype`、`checked_numel`、`approx_eq_tol`、`matmul_f32_contract`（`StrictFloat32 == 0.0` vs `WideFloat64 == 1.0` 对 `2²⁴` 抵消用例独立判据）、`reduce_sum_f64_kahan` / 空均值域错误，两端 JIT 与 LLVM AOT `-O2` 均通过。 |
-| 2 · 数值、推理与调度 | 给稠密、归约、归一化、广播与量化示例接上计划和回执，比较 CPU、Metal、CUDA，并走通缺能力和禁止回传的负例。建立科学计算的 solve/FFT 参考子集。 | **核心子集已完成并验收**：`std/math/numerics.tn` 落地 `DeviceCap`/`PlacementPolicy`/`OpRequirement`/`ExecutionPlan`/`StageReceipt`/`plan_graph`（含 `metal0 -> cpu0` 回退回执与 `forbid_host_copy` 派发前拒绝负例）；`std/math/linalg.tn` 落地带部分主元与迭代改进的 `lu_solve`、`cholesky_solve` 及 LAPACK 尺度化残差；`std/math/fft.tn` 落地 `dft_reference`、`fft_radix2` 与 Parseval 能量验收。物理 CUDA / 远端云 GPU 对比受限于本机硬件。 |
-| 3 · 单机训练与库扩展 | 第三方提供一个 RMSNorm 实现及其梯度；独立验证梯度、混合精度一步更新、重算和检查点。模型与 DLPack 互操作分别验证数值和释放时机。 | **已完成并验收**：`std/nn/train.tn` 落地 `OpRegistration`、`rmsnorm_forward`、`rmsnorm_vjp`（奇数 `K=5` 小幅值中心有限差分独立验证 `dx`/`dw`）、无状态 `split_step_key` 与激活重算、`rmsnorm_amp_train_step`（注入 Inf 溢出跳步不改权重并折半 scale）、`checkpoint_save`/`checkpoint_validate_restore`；`std/nn/interop.tn` 落地 DLPack 零拷贝布局/广播零步长写保护/跨流同步/消费者计数释放验证、SafeTensors 编解码往返与 ONNX opset/量化元数据校验。 |
-| 4 · 跨设备与长尾平台 | 两设备数据并行和一次通信故障恢复。利用同一套工件集中验证 AMD、非 Apple Vulkan、TPU/NPU 等平台；逐路径发布实机结果，再讨论默认启用。 | **本机模拟闭环已完成，长尾硬件待物理设备会话**：`std/nn/train.tn` 落地 `dp_allreduce_weighted`（两 rank 非等长微批加权归约与单设备一致、单 rank 溢出全组跳步共识 `AllRanksSkipOverflow`、单 rank 失联协调中止恢复 `GroupAbortRecover`）。物理 AMD ROCm、非 Apple Vulkan、实机 TPU/NPU 以及原生 Windows/Android 实机数值与性能采样因本机仅具 Apple M4 Max 而明确标记为硬件门控待测项。 |
+| 1 · 公共语义 | 发布 dtype/提升表、视图和错误模型，确定 matmul、reduce、cast 的数值契约。完成 CPU JIT/AOT 的独立判据，锁定既有两类 matmul 的行为。 | **已完成并验收**：`std/math/numerics.taut` 落地 `DTypeKind`、`promote_dtype`、`checked_numel`、`approx_eq_tol`、`matmul_f32_contract`（`StrictFloat32 == 0.0` vs `WideFloat64 == 1.0` 对 `2²⁴` 抵消用例独立判据）、`reduce_sum_f64_kahan` / 空均值域错误，两端 JIT 与 LLVM AOT `-O2` 均通过。 |
+| 2 · 数值、推理与调度 | 给稠密、归约、归一化、广播与量化示例接上计划和回执，比较 CPU、Metal、CUDA，并走通缺能力和禁止回传的负例。建立科学计算的 solve/FFT 参考子集。 | **核心子集已完成并验收**：`std/math/numerics.taut` 落地 `DeviceCap`/`PlacementPolicy`/`OpRequirement`/`ExecutionPlan`/`StageReceipt`/`plan_graph`（含 `metal0 -> cpu0` 回退回执与 `forbid_host_copy` 派发前拒绝负例）；`std/math/linalg.taut` 落地带部分主元与迭代改进的 `lu_solve`、`cholesky_solve` 及 LAPACK 尺度化残差；`std/math/fft.taut` 落地 `dft_reference`、`fft_radix2` 与 Parseval 能量验收。物理 CUDA / 远端云 GPU 对比受限于本机硬件。 |
+| 3 · 单机训练与库扩展 | 第三方提供一个 RMSNorm 实现及其梯度；独立验证梯度、混合精度一步更新、重算和检查点。模型与 DLPack 互操作分别验证数值和释放时机。 | **已完成并验收**：`std/nn/train.taut` 落地 `OpRegistration`、`rmsnorm_forward`、`rmsnorm_vjp`（奇数 `K=5` 小幅值中心有限差分独立验证 `dx`/`dw`）、无状态 `split_step_key` 与激活重算、`rmsnorm_amp_train_step`（注入 Inf 溢出跳步不改权重并折半 scale）、`checkpoint_save`/`checkpoint_validate_restore`；`std/nn/interop.taut` 落地 DLPack 零拷贝布局/广播零步长写保护/跨流同步/消费者计数释放验证、SafeTensors 编解码往返与 ONNX opset/量化元数据校验。 |
+| 4 · 跨设备与长尾平台 | 两设备数据并行和一次通信故障恢复。利用同一套工件集中验证 AMD、非 Apple Vulkan、TPU/NPU 等平台；逐路径发布实机结果，再讨论默认启用。 | **本机模拟闭环已完成，长尾硬件待物理设备会话**：`std/nn/train.taut` 落地 `dp_allreduce_weighted`（两 rank 非等长微批加权归约与单设备一致、单 rank 溢出全组跳步共识 `AllRanksSkipOverflow`、单 rank 失联协调中止恢复 `GroupAbortRecover`）。物理 AMD ROCm、非 Apple Vulkan、实机 TPU/NPU 以及原生 Windows/Android 实机数值与性能采样因本机仅具 Apple M4 Max 而明确标记为硬件门控待测项。 |
 
 <a id="decisions"></a>
 

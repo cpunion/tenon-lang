@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Same-Machine Google Cloud TPU v5e-1 Head-to-Head Benchmark Harness:
-  Tenon Direct PJRT (Zero Python) vs JAX (jax.jit + lax.scan) vs TensorFlow (XLA) vs PyTorch/XLA
+  Taut Direct PJRT (Zero Python) vs JAX (jax.jit + lax.scan) vs TensorFlow (XLA) vs PyTorch/XLA
 Anchored on Physical TPU v5e-1 Silicon Roofline Ceiling: 197 TFLOPS BF16 MXU / 819 GB/s HBM!
 
 Each framework runs in an isolated OS subprocess so /dev/vfio/0 (libtpu.so) has 100% exclusive ownership.
@@ -147,7 +147,7 @@ for tag, seq, mode, iters in [
     res[f"{tag}_ms"] = ms
     res[f"{tag}_toks"] = toks
 
-# 4. Statically-Unrolled + Horizontally-Fused 16-Layer Llama-3.2-1B (BF16 / W8A16 / Native INT4 W4A16 — exact match to Tenon!)
+# 4. Statically-Unrolled + Horizontally-Fused 16-Layer Llama-3.2-1B (BF16 / W8A16 / Native INT4 W4A16 — exact match to Taut!)
 def run_llama16(seq, qbits, iters):
     L, D, F = 16, 2048, 8192
     wdtype = jnp.bfloat16 if qbits == 16 else (jnp.int8 if qbits == 8 else jnp.int4)
@@ -367,8 +367,8 @@ def run_py_worker(code, label):
             return json.loads(line[len("JSON_RESULT:"):])
     return {"framework": label, "error": (p.stderr or p.stdout)[-400:]}
 
-def parse_tenon_output(stdout):
-    res = {"framework": "Tenon Native PJRT (0-Python)"}
+def parse_taut_output(stdout):
+    res = {"framework": "Taut Native PJRT (0-Python)"}
     for line in stdout.splitlines():
         m = re.search(r"TPU_MXU_BF16 4096x4096x4096 ms=([0-9.]+) TFLOPS=([0-9.]+)", line)
         if m:
@@ -430,13 +430,13 @@ def fmt(v, unit="", pct_of=None):
     return s
 
 def main():
-    tenon_bin = sys.argv[1] if len(sys.argv) > 1 else "/tmp/tenon_tpu_bench"
-    print("=== [1/4] Running Tenon Direct PJRT C-API (Zero Python) ===")
-    tp = subprocess.run([tenon_bin], capture_output=True, text=True)
+    taut_bin = sys.argv[1] if len(sys.argv) > 1 else "/tmp/taut_tpu_bench"
+    print("=== [1/4] Running Taut Direct PJRT C-API (Zero Python) ===")
+    tp = subprocess.run([taut_bin], capture_output=True, text=True)
     print(tp.stdout)
     if tp.returncode != 0:
-        print("TENON STDERR:", tp.stderr[-500:])
-    r_tenon = parse_tenon_output(tp.stdout)
+        print("TAUT STDERR:", tp.stderr[-500:])
+    r_taut = parse_taut_output(tp.stdout)
 
     print("=== [2/4] Running JAX (jax.jit unrolled+fused+W4A16) in isolated subprocess ===")
     r_jax = run_py_worker(JAX_WORKER, "JAX")
@@ -450,7 +450,7 @@ def main():
     r_pt = run_py_worker(TORCH_XLA_WORKER, "PyTorch/XLA")
     print("PT_XLA:", r_pt)
 
-    rows = [r_tenon, r_jax, r_tf, r_pt]
+    rows = [r_taut, r_jax, r_tf, r_pt]
     print("\n================ SAME-MACHINE TPU v5e-1 HEAD-TO-HEAD (Silicon Ceiling: 197T BF16 / 394T INT8 / 819 GB/s) ================")
     hdr = f"{'Framework':<28} | {'MXU BF16':<14} | {'MXU INT8':<14} | {'W4A8 GB/s':<13} | {'S=512 W8A8':<11} | {'B=128 W4A8':<11} | {'B=32 W4A8':<10} | {'B=1 W4A8':<9} | {'B=1 W4A16':<9}"
     print(hdr)
@@ -470,10 +470,10 @@ def main():
             f"{fmt(r.get('gqa_decode_b1_w4a8_toks')):<9} | "
             f"{fmt(r.get('decode_b1_w4_toks')):<9}"
         )
-    if r_tenon.get("hbm_w4a8_pack_gbs") or r_tenon.get("gqa_decode_b1_w4a8_pack_toks"):
-        print("\n--- Tenon TPU v5e-1 W4A8_PACK (`i8`-DMA 0.5B/wt + VPU Shift Unpack + Algebraic Fused RMSNorm+INT8) ---")
-        print(f"  1x16384^2 HBM: W4A8_i4={fmt(r_tenon.get('hbm_w4a8_gbs'), ' GB/s', TPU_PEAK_GBS)} | W4A8_PACK_SPLIT={fmt(r_tenon.get('hbm_w4a8_pack_gbs'), ' GB/s', TPU_PEAK_GBS)} | W4A8_PACK_CONCAT={fmt(r_tenon.get('hbm_w4a8_packc_gbs'), ' GB/s', TPU_PEAK_GBS)}")
-        print(f"  1B GQA Decode: B=1={fmt(r_tenon.get('gqa_decode_b1_w4a8_pack_toks'), ' tok/s')} | B=32={fmt(r_tenon.get('gqa_decode_b32_w4a8_pack_toks'), ' tok/s')} | B=128={fmt(r_tenon.get('gqa_decode_b128_w4a8_pack_toks'), ' tok/s')}")
+    if r_taut.get("hbm_w4a8_pack_gbs") or r_taut.get("gqa_decode_b1_w4a8_pack_toks"):
+        print("\n--- Taut TPU v5e-1 W4A8_PACK (`i8`-DMA 0.5B/wt + VPU Shift Unpack + Algebraic Fused RMSNorm+INT8) ---")
+        print(f"  1x16384^2 HBM: W4A8_i4={fmt(r_taut.get('hbm_w4a8_gbs'), ' GB/s', TPU_PEAK_GBS)} | W4A8_PACK_SPLIT={fmt(r_taut.get('hbm_w4a8_pack_gbs'), ' GB/s', TPU_PEAK_GBS)} | W4A8_PACK_CONCAT={fmt(r_taut.get('hbm_w4a8_packc_gbs'), ' GB/s', TPU_PEAK_GBS)}")
+        print(f"  1B GQA Decode: B=1={fmt(r_taut.get('gqa_decode_b1_w4a8_pack_toks'), ' tok/s')} | B=32={fmt(r_taut.get('gqa_decode_b32_w4a8_pack_toks'), ' tok/s')} | B=128={fmt(r_taut.get('gqa_decode_b128_w4a8_pack_toks'), ' tok/s')}")
 
 if __name__ == "__main__":
     main()

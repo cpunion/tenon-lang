@@ -1,0 +1,160 @@
+// Taut Standard Library — Dense Generational SlotMap `Store[T]` & `Handle`
+// Enables safe cyclic graphs, doubly-linked lists, and order books in value semantics
+// with zero dangling handles, O(1) lookup/insert/remove/values, zero Option boxing,
+// and immediate Perceus RC element release on BOTH `remove(h)` and `clear()`.
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+
+@derive(Eq, Hash)
+pub record Handle {
+    index Int
+    gen   Int
+}
+
+pub record Store[T] {
+    /// Sparse slot -> dense item index (`>= 0` when alive, `-1` when free)
+    sparse        List[Int32]
+    /// Sparse slot generation counter (monotonically increasing, ABA-safe)
+    gens          List[Int]
+    /// Tightly-packed live items (`len(items) == count` always; immediate RC drop on remove/clear)
+    items         List[T]
+    /// Back-pointer from dense index -> sparse slot index
+    dense_to_slot List[Int32]
+    /// Reusable free sparse slot indices
+    free_list     List[Int32]
+    count         Int
+    epoch         Int
+    max_gen       Int
+}
+
+pub fn store_new[T]() Store[T] {
+    Store[T].new()
+}
+
+impl[T] Store[T] {
+    pub pure fn new() Store[T] {
+        let es List[Int32] = []
+        let eg List[Int] = []
+        let ei List[T] = []
+        let ed List[Int32] = []
+        let ef List[Int32] = []
+        Store {
+            sparse = es,
+            gens = eg,
+            items = ei,
+            dense_to_slot = ed,
+            free_list = ef,
+            count = 0,
+            epoch = 1,
+            max_gen = 1
+        }
+    }
+
+    pub pure fn len(self) Int {
+        self.count
+    }
+
+    pub pure fn is_empty(self) Bool {
+        self.count == 0
+    }
+
+    pub pure fn is_valid(self, h Handle) Bool {
+        if h.index < 0 || h.index >= len(self.sparse) {
+            return false
+        }
+        (self.sparse[h.index] as Int) >= 0 && self.gens[h.index] == h.gen
+    }
+
+    pub pure fn contains(self, h Handle) Bool {
+        self.is_valid(h)
+    }
+
+    pub fn insert(inout self, val T) Handle {
+        let d = len(self.items)
+        let fl_len = len(self.free_list)
+        if fl_len > 0 {
+            let slot = self.free_list[fl_len - 1] as Int
+            self.free_list = list_pop_shrink(self.free_list)
+            self.items = push(self.items, val)
+            self.dense_to_slot = push(self.dense_to_slot, slot as Int32)
+            self.sparse[slot] = d as Int32
+            self.count += 1
+            return Handle { index = slot, gen = self.gens[slot] }
+        }
+        let slot = len(self.sparse)
+        let g = self.epoch
+        self.sparse = push(self.sparse, d as Int32)
+        self.gens = push(self.gens, g)
+        self.items = push(self.items, val)
+        self.dense_to_slot = push(self.dense_to_slot, slot as Int32)
+        self.count += 1
+        Handle { index = slot, gen = g }
+    }
+
+    pub pure fn get(self, h Handle) Option[T] {
+        if !self.is_valid(h) {
+            return None
+        }
+        let d = self.sparse[h.index] as Int
+        Some(self.items[d])
+    }
+
+    pub fn set(inout self, h Handle, val T) Bool {
+        if !self.is_valid(h) {
+            return false
+        }
+        let d = self.sparse[h.index] as Int
+        self.items[d] = val
+        true
+    }
+
+    /// O(1) swap-remove: immediately drops the removed element's RC reference and bumps generation.
+    pub fn remove(inout self, h Handle) Bool {
+        if !self.is_valid(h) {
+            return false
+        }
+        let d = self.sparse[h.index] as Int
+        let last = len(self.items) - 1
+        if d != last {
+            let moved_slot = self.dense_to_slot[last] as Int
+            self.items[d] = self.items[last]
+            self.dense_to_slot[d] = moved_slot as Int32
+            self.sparse[moved_slot] = d as Int32
+        }
+        self.items = list_pop_shrink(self.items)
+        self.dense_to_slot = list_pop_shrink(self.dense_to_slot)
+        self.sparse[h.index] = -1 as Int32
+        let next_g = self.gens[h.index] + 1
+        self.gens[h.index] = next_g
+        if next_g > self.max_gen {
+            self.max_gen = next_g
+        }
+        self.free_list = push(self.free_list, h.index as Int32)
+        self.count -= 1
+        true
+    }
+
+    /// O(1) COW snapshot of all currently live values.
+    pub pure fn values(self) List[T] {
+        self.items
+    }
+
+    /// O(1) clear: immediately releases all live elements and permanently invalidates all prior handles.
+    pub fn clear(inout self) {
+        let next_epoch = self.max_gen + 1
+        self.epoch = next_epoch
+        self.max_gen = next_epoch
+        let es List[Int32] = []
+        let eg List[Int] = []
+        let ei List[T] = []
+        let ed List[Int32] = []
+        let ef List[Int32] = []
+        self.sparse = es
+        self.gens = eg
+        self.items = ei
+        self.dense_to_slot = ed
+        self.free_list = ef
+        self.count = 0
+    }
+}

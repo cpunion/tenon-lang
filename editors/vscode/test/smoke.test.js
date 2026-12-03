@@ -9,18 +9,18 @@ const { spawn } = require('node:child_process');
 const EXT_DIR = path.resolve(__dirname, '..');
 const REPO_ROOT = path.resolve(EXT_DIR, '..', '..');
 
-function findTenonBin() {
-  if (process.env.TENON_BIN && fs.existsSync(process.env.TENON_BIN)) {
-    return process.env.TENON_BIN;
+function findTautBin() {
+  if (process.env.TAUT_BIN && fs.existsSync(process.env.TAUT_BIN)) {
+    return process.env.TAUT_BIN;
   }
-  const candidates = ['target/release/tenon', 'target/debug/tenon']
+  const candidates = ['target/release/taut', 'target/debug/taut']
     .map((rel) => path.join(REPO_ROOT, rel))
     .filter((p) => fs.existsSync(p))
     .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
   if (candidates.length > 0) {
     return candidates[0];
   }
-  throw new Error('Could not find compiled `tenon` binary under target/release or target/debug');
+  throw new Error('Could not find compiled `taut` binary under target/release or target/debug');
 }
 
 function encodeRpc(obj) {
@@ -79,16 +79,16 @@ function createRpcClient(binPath) {
 
 test('manifest, language configuration, and TextMate grammar are valid JSON', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'package.json'), 'utf8'));
-  assert.equal(pkg.name, 'tenon-language');
-  assert.equal(pkg.contributes.languages[0].extensions[0], '.tn');
+  assert.equal(pkg.name, 'taut-language');
+  assert.equal(pkg.contributes.languages[0].extensions[0], '.taut');
 
   const langCfg = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'language-configuration.json'), 'utf8'));
   assert.equal(langCfg.comments.lineComment, '//');
 
   const grammar = JSON.parse(
-    fs.readFileSync(path.join(EXT_DIR, 'syntaxes', 'tenon.tmLanguage.json'), 'utf8')
+    fs.readFileSync(path.join(EXT_DIR, 'syntaxes', 'taut.tmLanguage.json'), 'utf8')
   );
-  assert.equal(grammar.scopeName, 'source.tenon');
+  assert.equal(grammar.scopeName, 'source.taut');
   assert.ok(grammar.repository.keywords);
   assert.ok(grammar.repository.types);
   const kwRaw = JSON.stringify(grammar.repository.keywords);
@@ -98,37 +98,37 @@ test('manifest, language configuration, and TextMate grammar are valid JSON', ()
   for (const ty of ['Float16', 'BFloat16', 'Future', 'Weak']) {
     assert.ok(tyRaw.includes(ty), `expected type ${ty} in TextMate grammar`);
   }
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'lldb_tenon.py')), 'expected editors/lldb_tenon.py');
-  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'gdb_tenon.py')), 'expected editors/gdb_tenon.py');
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'lldb_taut.py')), 'expected editors/lldb_taut.py');
+  assert.ok(fs.existsSync(path.join(REPO_ROOT, 'editors', 'gdb_taut.py')), 'expected editors/gdb_taut.py');
 });
 
-test('real `tenon lsp` process handles initialize, diagnostics, hover, definition, completion, symbols, formatting', async () => {
-  const tenonBin = findTenonBin();
-  const rpc = createRpcClient(tenonBin);
+test('real `taut lsp` process handles initialize, diagnostics, hover, definition, completion, symbols, formatting', async () => {
+  const tautBin = findTautBin();
+  const rpc = createRpcClient(tautBin);
 
   try {
     const initP = rpc.waitFor((m) => m.id === 1);
     rpc.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { processId: process.pid, rootUri: null, capabilities: {} } });
     const initResp = await initP;
-    assert.equal(initResp.result.serverInfo.name, 'tenon-lsp');
+    assert.equal(initResp.result.serverInfo.name, 'taut-lsp');
     assert.equal(initResp.result.capabilities.hoverProvider, true);
     assert.equal(initResp.result.capabilities.definitionProvider, true);
 
     rpc.send({ jsonrpc: '2.0', method: 'initialized', params: {} });
 
-    const uri = 'file://' + path.join(REPO_ROOT, 'examples', 'web_app', 'main.tn');
-    const text = fs.readFileSync(path.join(REPO_ROOT, 'examples', 'web_app', 'main.tn'), 'utf8');
+    const uri = 'file://' + path.join(REPO_ROOT, 'examples', 'web_app', 'main.taut');
+    const text = fs.readFileSync(path.join(REPO_ROOT, 'examples', 'web_app', 'main.taut'), 'utf8');
 
     const diagP = rpc.waitFor((m) => m.method === 'textDocument/publishDiagnostics' && m.params.uri === uri);
     rpc.send({
       jsonrpc: '2.0',
       method: 'textDocument/didOpen',
-      params: { textDocument: { uri, languageId: 'tenon', version: 1, text } },
+      params: { textDocument: { uri, languageId: 'taut', version: 1, text } },
     });
     const diagMsg = await diagP;
-    assert.equal(diagMsg.params.diagnostics.length, 0, `expected 0 diagnostics for web_app/main.tn, got: ${JSON.stringify(diagMsg.params.diagnostics)}`);
+    assert.equal(diagMsg.params.diagnostics.length, 0, `expected 0 diagnostics for web_app/main.taut, got: ${JSON.stringify(diagMsg.params.diagnostics)}`);
 
-    // Document symbols on web_app/main.tn
+    // Document symbols on web_app/main.taut
     const symP = rpc.waitFor((m) => m.id === 2);
     rpc.send({ jsonrpc: '2.0', id: 2, method: 'textDocument/documentSymbol', params: { textDocument: { uri } } });
     const symResp = await symP;
@@ -159,7 +159,7 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
     const attrHoverResp = await attrHoverP;
     assert.ok(attrHoverResp.result.contents.value.includes('pub attr get(path Text)'), `unexpected @get hover: ${attrHoverResp.result.contents.value}`);
 
-    // Go to definition on `@get` MUST jump to `pub attr get(path Text)` in std/web/app.tn!
+    // Go to definition on `@get` MUST jump to `pub attr get(path Text)` in std/web/app.taut!
     const attrDefP = rpc.waitFor((m) => m.id === 31);
     rpc.send({
       jsonrpc: '2.0',
@@ -168,9 +168,9 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
       params: { textDocument: { uri }, position: { line: getAttrLine, character: 2 } },
     });
     const attrDefResp = await attrDefP;
-    assert.ok(attrDefResp.result && attrDefResp.result.uri.endsWith('/std/web/app.tn'), `expected @get -> std/web/app.tn, got ${JSON.stringify(attrDefResp.result)}`);
+    assert.ok(attrDefResp.result && attrDefResp.result.uri.endsWith('/std/web/app.taut'), `expected @get -> std/web/app.taut, got ${JSON.stringify(attrDefResp.result)}`);
 
-    // Go to definition on `mount_annotated_routes!()` MUST jump to `pub comptime fn mount_annotated_routes` in std/web/app.tn!
+    // Go to definition on `mount_annotated_routes!()` MUST jump to `pub comptime fn mount_annotated_routes` in std/web/app.taut!
     const mountLine = text.split('\n').findIndex((l) => l.trim().startsWith('mount_annotated_routes!()'));
     const mountDefP = rpc.waitFor((m) => m.id === 33);
     rpc.send({
@@ -180,9 +180,9 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
       params: { textDocument: { uri }, position: { line: mountLine, character: 4 } },
     });
     const mountDefResp = await mountDefP;
-    assert.ok(mountDefResp.result && mountDefResp.result.uri.endsWith('/std/web/app.tn'), `expected mount_annotated_routes -> std/web/app.tn, got ${JSON.stringify(mountDefResp.result)}`);
+    assert.ok(mountDefResp.result && mountDefResp.result.uri.endsWith('/std/web/app.taut'), `expected mount_annotated_routes -> std/web/app.taut, got ${JSON.stringify(mountDefResp.result)}`);
 
-    // Go to definition on `conn.get("/health")` MUST jump to HttpConn.get in std/net/http.tn!
+    // Go to definition on `conn.get("/health")` MUST jump to HttpConn.get in std/net/http.taut!
     const connGetLine = text.split('\n').findIndex((l) => l.includes('conn.get("/health")'));
     const connGetCol = text.split('\n')[connGetLine].indexOf('conn.get') + 6;
     const connDefP = rpc.waitFor((m) => m.id === 32);
@@ -193,7 +193,7 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
       params: { textDocument: { uri }, position: { line: connGetLine, character: connGetCol } },
     });
     const connDefResp = await connDefP;
-    assert.ok(connDefResp.result && connDefResp.result.uri.endsWith('/std/net/http.tn'), `expected std/net/http.tn, got ${JSON.stringify(connDefResp.result)}`);
+    assert.ok(connDefResp.result && connDefResp.result.uri.endsWith('/std/net/http.taut'), `expected std/net/http.taut, got ${JSON.stringify(connDefResp.result)}`);
 
     // Completion
     const compP = rpc.waitFor((m) => m.id === 4);
@@ -207,7 +207,7 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
     assert.ok(compResp.result.some((c) => c.label === 'build_app'));
 
     // LSP 1.5: GPU `@kernel` + `@gpu_graph` CodeLens & Z3 Counterexample Quick Fix!
-    const gpuUri = 'file:///tmp/vscode_smoke_gpu.tn';
+    const gpuUri = 'file:///tmp/vscode_smoke_gpu.taut';
     const gpuText = [
       '@kernel("elementwise")',
       'pub pure fn add_b(x List[Float32], b List[Float32], inout out List[Float32], n UInt32) {',
@@ -232,7 +232,7 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
     rpc.send({
       jsonrpc: '2.0',
       method: 'textDocument/didOpen',
-      params: { textDocument: { uri: gpuUri, languageId: 'tenon', version: 1, text: gpuText } },
+      params: { textDocument: { uri: gpuUri, languageId: 'taut', version: 1, text: gpuText } },
     });
     await gpuDiagP;
     const lensP = rpc.waitFor((m) => m.id === 40);
@@ -243,13 +243,13 @@ test('real `tenon lsp` process handles initialize, diagnostics, hover, definitio
       `expected @gpu_graph fusion CodeLens, got: ${JSON.stringify(lensResp.result)}`
     );
 
-    const badUri = 'file:///tmp/vscode_smoke_bad.tn';
+    const badUri = 'file:///tmp/vscode_smoke_bad.taut';
     const badText = 'pub type Pos = Int where self > 0\npub pure fn bad(x Int where self >= 0) Pos { x }\n';
     const badDiagP = rpc.waitFor((m) => m.method === 'textDocument/publishDiagnostics' && m.params.uri === badUri);
     rpc.send({
       jsonrpc: '2.0',
       method: 'textDocument/didOpen',
-      params: { textDocument: { uri: badUri, languageId: 'tenon', version: 1, text: badText } },
+      params: { textDocument: { uri: badUri, languageId: 'taut', version: 1, text: badText } },
     });
     await badDiagP;
     const actP = rpc.waitFor((m) => m.id === 41);

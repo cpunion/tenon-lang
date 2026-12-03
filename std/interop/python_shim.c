@@ -1,11 +1,11 @@
-// std/interop/python_shim.c — Mojo-Grade Dynamic CPython 3 Bridge + Native Tenon Subclass Extension!
+// std/interop/python_shim.c — Mojo-Grade Dynamic CPython 3 Bridge + Native Taut Subclass Extension!
 //
 // Zero build-flag friction: dynamically `dlopen`s `libpython3` / `Python.framework` at runtime with
 // `RTLD_GLOBAL` so CPython C extensions (math, json, numpy, torch, pandas) load cleanly!
 // Supports:
 //   1. Seamless Python module import, dynamic attribute/method dispatch, eval/exec
-//   2. Zero-copy `PyMemoryView_FromMemory` sharing of raw Tenon buffers/tensors with Python/NumPy/PyTorch
-//   3. Extending & subclassing ANY Python class with native LLVM-compiled Tenon functions (`PyCFunction`!)
+//   2. Zero-copy `PyMemoryView_FromMemory` sharing of raw Taut buffers/tensors with Python/NumPy/PyTorch
+//   3. Extending & subclassing ANY Python class with native LLVM-compiled Taut functions (`PyCFunction`!)
 
 #include <dlfcn.h>
 #include <stdint.h>
@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern int64_t tenon_text_new(int64_t data_ptr, int64_t byte_len);
+extern int64_t taut_text_new(int64_t data_ptr, int64_t byte_len);
 
 /* Opaque CPython ABI declarations (stable across Python 3.9 - 3.14+!) */
 typedef void PyObject;
@@ -118,12 +118,12 @@ typedef struct {
     fn_PyErr_Clear PyErr_Clear;
     fn_PyErr_Print PyErr_Print;
     PyObject* py_none;
-} TenonPyApi;
+} TautPyApi;
 
-static TenonPyApi g_py = {0};
+static TautPyApi g_py = {0};
 
 static void* tn_try_dlopen_python(void) {
-    const char* env_lib = getenv("TENON_PYTHON_LIB");
+    const char* env_lib = getenv("TAUT_PYTHON_LIB");
     if (env_lib && env_lib[0]) {
         void* h = dlopen(env_lib, RTLD_LAZY | RTLD_GLOBAL);
         if (h) return h;
@@ -168,7 +168,7 @@ int64_t tn_py_init(void) {
     g_py.lib = lib;
     #define LOAD_SYM(name) do { \
         g_py.name = (fn_##name)dlsym(lib, #name); \
-        if (!g_py.name) { fprintf(stderr, "[tenon-python] missing symbol %s\n", #name); return 0; } \
+        if (!g_py.name) { fprintf(stderr, "[taut-python] missing symbol %s\n", #name); return 0; } \
     } while (0)
     LOAD_SYM(Py_InitializeEx);
     LOAD_SYM(Py_IsInitialized);
@@ -285,12 +285,12 @@ double tn_py_to_float(int64_t h) {
     return v;
 }
 int64_t tn_py_to_text(int64_t h) {
-    if (!g_py.ready || !h) return tenon_text_new(0, 0);
+    if (!g_py.ready || !h) return taut_text_new(0, 0);
     PyObject* so = g_py.PyObject_Str((PyObject*)(uintptr_t)h);
-    if (!so) { if (g_py.PyErr_Occurred()) g_py.PyErr_Clear(); return tenon_text_new(0, 0); }
+    if (!so) { if (g_py.PyErr_Occurred()) g_py.PyErr_Clear(); return taut_text_new(0, 0); }
     Py_ssize_t sz = 0;
     const char* s = g_py.PyUnicode_AsUTF8AndSize(so, &sz);
-    int64_t tn = s ? tenon_text_new((int64_t)(uintptr_t)s, (int64_t)sz) : tenon_text_new(0, 0);
+    int64_t tn = s ? taut_text_new((int64_t)(uintptr_t)s, (int64_t)sz) : taut_text_new(0, 0);
     g_py.Py_DecRef(so);
     return tn;
 }
@@ -351,7 +351,7 @@ int64_t tn_py_call1(int64_t fn, int64_t a0) { return tn_py_call_n(fn, 1, a0, 0, 
 int64_t tn_py_call2(int64_t fn, int64_t a0, int64_t a1) { return tn_py_call_n(fn, 2, a0, a1, 0); }
 int64_t tn_py_call3(int64_t fn, int64_t a0, int64_t a1, int64_t a2) { return tn_py_call_n(fn, 3, a0, a1, a2); }
 
-/* Zero-copy memoryview sharing raw Tenon memory directly with Python / NumPy / PyTorch! */
+/* Zero-copy memoryview sharing raw Taut memory directly with Python / NumPy / PyTorch! */
 int64_t tn_py_memoryview_from_ptr(int64_t ptr, int64_t nbytes, int64_t writable) {
     if (!tn_py_init() || ptr == 0 || nbytes <= 0) return 0;
     PyObject* mv = g_py.PyMemoryView_FromMemory((char*)(uintptr_t)ptr, (Py_ssize_t)nbytes, writable ? PyBUF_WRITE : PyBUF_READ);
@@ -359,13 +359,13 @@ int64_t tn_py_memoryview_from_ptr(int64_t ptr, int64_t nbytes, int64_t writable)
     return (int64_t)(uintptr_t)mv;
 }
 
-/* ===== BEYOND MOJO: Extending & Subclassing ANY Python Class with Native LLVM-Compiled Tenon Methods! ===== */
+/* ===== BEYOND MOJO: Extending & Subclassing ANY Python Class with Native LLVM-Compiled Taut Methods! ===== */
 typedef struct {
     int64_t closure_or_fn;
     int arity;
-    int is_method; /* 1 = first Python arg is `self` PyObject*, passed as int64_t handle to Tenon! */
+    int is_method; /* 1 = first Python arg is `self` PyObject*, passed as int64_t handle to Taut! */
     int ret_kind;  /* 0 = int64, 1 = double */
-} TenonPyCallback;
+} TautPyCallback;
 
 typedef int64_t (*tn_cb1)(int64_t);
 typedef int64_t (*tn_cb2)(int64_t, int64_t);
@@ -375,7 +375,7 @@ typedef double (*tn_fcb2)(int64_t, double);
 typedef double (*tn_fcb3)(int64_t, double, double);
 
 static PyObject* tn_py_trampoline(PyObject* self_cap, PyObject* args) {
-    TenonPyCallback* cb = (TenonPyCallback*)g_py.PyCapsule_GetPointer(self_cap, "tenon.cb");
+    TautPyCallback* cb = (TautPyCallback*)g_py.PyCapsule_GetPointer(self_cap, "taut.cb");
     if (!cb) return NULL;
     Py_ssize_t nargs = g_py.PyTuple_Size(args);
     if (cb->ret_kind == 1) {
@@ -416,7 +416,7 @@ static PyObject* tn_py_trampoline(PyObject* self_cap, PyObject* args) {
 }
 
 static PyObject* tn_py_build_callable(const char* name, int64_t fn_addr, int arity, int is_method, int ret_kind) {
-    TenonPyCallback* cb = (TenonPyCallback*)calloc(1, sizeof(TenonPyCallback));
+    TautPyCallback* cb = (TautPyCallback*)calloc(1, sizeof(TautPyCallback));
     cb->closure_or_fn = fn_addr;
     cb->arity = arity;
     cb->is_method = is_method;
@@ -425,14 +425,14 @@ static PyObject* tn_py_build_callable(const char* name, int64_t fn_addr, int ari
     def->ml_name = strdup(name);
     def->ml_meth = tn_py_trampoline;
     def->ml_flags = METH_VARARGS;
-    def->ml_doc = "Native LLVM-compiled Tenon function/method";
-    PyObject* cap = g_py.PyCapsule_New(cb, "tenon.cb", NULL);
+    def->ml_doc = "Native LLVM-compiled Taut function/method";
+    PyObject* cap = g_py.PyCapsule_New(cb, "taut.cb", NULL);
     PyObject* cfn = g_py.PyCFunction_NewEx(def, cap, NULL);
     g_py.Py_DecRef(cap);
     return cfn;
 }
 
-/// Creates a new Python subclass `type(class_name, (base_cls,), {})` dynamically from Tenon!
+/// Creates a new Python subclass `type(class_name, (base_cls,), {})` dynamically from Taut!
 int64_t tn_py_subclass_new(int64_t base_cls, int64_t class_name_cstr) {
     if (!tn_py_init() || !base_cls || !class_name_cstr) return 0;
     PyObject* builtins = g_py.PyEval_GetBuiltins();
@@ -461,26 +461,26 @@ static int64_t tn_py_attach_impl(int64_t py_cls, const char* mname, int64_t fn_a
     /* Capture `cfn` via immediate closure binding so attaching multiple methods never collides! */
     PyObject* main_mod = g_py.PyImport_AddModule("__main__");
     PyObject* main_dict = g_py.PyModule_GetDict(main_mod);
-    g_py.PyDict_SetItemString(main_dict, "__tenon_tmp_cfn", cfn);
+    g_py.PyDict_SetItemString(main_dict, "__taut_tmp_cfn", cfn);
     g_py.Py_DecRef(cfn);
-    PyObject* bound_fn = g_py.PyRun_String("(lambda _f=__tenon_tmp_cfn: (lambda *a: _f(*a)))()", 258, main_dict, main_dict);
+    PyObject* bound_fn = g_py.PyRun_String("(lambda _f=__taut_tmp_cfn: (lambda *a: _f(*a)))()", 258, main_dict, main_dict);
     if (!bound_fn) { if (g_py.PyErr_Occurred()) { g_py.PyErr_Print(); g_py.PyErr_Clear(); } return 0; }
     int ok = g_py.PyObject_SetAttrString((PyObject*)(uintptr_t)py_cls, mname, bound_fn);
     g_py.Py_DecRef(bound_fn);
     return ok == 0 ? 1 : 0;
 }
 
-/// Attaches a native LLVM-compiled Tenon function directly onto ANY Python class as a real bound method!
+/// Attaches a native LLVM-compiled Taut function directly onto ANY Python class as a real bound method!
 int64_t tn_py_attach_native_method(int64_t py_cls, int64_t method_name_cstr, int64_t fn_addr, int64_t arity) {
     return tn_py_attach_impl(py_cls, (const char*)(uintptr_t)method_name_cstr, fn_addr, (int)arity, 0);
 }
 
-/// Resolves an `@export` Tenon function by symbol name via `dlsym(RTLD_DEFAULT, ...)` and attaches it as a Python method!
+/// Resolves an `@export` Taut function by symbol name via `dlsym(RTLD_DEFAULT, ...)` and attaches it as a Python method!
 int64_t tn_py_attach_exported_method(int64_t py_cls, int64_t method_name_cstr, int64_t c_sym_cstr, int64_t arity) {
     if (!c_sym_cstr) return 0;
     void* sym = dlsym(RTLD_DEFAULT, (const char*)(uintptr_t)c_sym_cstr);
     if (!sym) {
-        fprintf(stderr, "[tenon-python] dlsym could not resolve @export symbol `%s`\n", (const char*)(uintptr_t)c_sym_cstr);
+        fprintf(stderr, "[taut-python] dlsym could not resolve @export symbol `%s`\n", (const char*)(uintptr_t)c_sym_cstr);
         return 0;
     }
     return tn_py_attach_impl(py_cls, (const char*)(uintptr_t)method_name_cstr, (int64_t)(uintptr_t)sym, (int)arity, 0);
@@ -490,7 +490,7 @@ int64_t tn_py_attach_exported_float_method(int64_t py_cls, int64_t method_name_c
     if (!c_sym_cstr) return 0;
     void* sym = dlsym(RTLD_DEFAULT, (const char*)(uintptr_t)c_sym_cstr);
     if (!sym) {
-        fprintf(stderr, "[tenon-python] dlsym could not resolve @export symbol `%s`\n", (const char*)(uintptr_t)c_sym_cstr);
+        fprintf(stderr, "[taut-python] dlsym could not resolve @export symbol `%s`\n", (const char*)(uintptr_t)c_sym_cstr);
         return 0;
     }
     return tn_py_attach_impl(py_cls, (const char*)(uintptr_t)method_name_cstr, (int64_t)(uintptr_t)sym, (int)arity, 1);

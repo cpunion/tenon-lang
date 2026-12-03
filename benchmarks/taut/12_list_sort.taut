@@ -1,0 +1,31 @@
+// Benchmark 12 (Taut): 200,000-element `List[Int]` Introsort + 100,000 `lower_bound` (`std/collections/algo.taut`)
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+import "std/collections/algo.taut"
+import "std/random/rng.taut"
+
+pub fn main() Int {
+    let n = 200000
+    var rng = Rng.from_seed(987654321)
+    var xs = list_filled(n, 0)
+    var i = 0
+    while i < n {
+        xs[i] = rng.next_int() & 1073741823
+        i += 1
+    }
+    sort(xs)
+    var checksum = xs[0] + xs[n / 2] + xs[n - 1]
+    var q = 0
+    while q < 100000 {
+        let target = if (q & 1) == 0 {
+            xs[(q * 7) % n]
+        } else {
+            rng.next_int() & 1073741823
+        }
+        checksum += lower_bound(xs, target)
+        q += 1
+    }
+    let _ = print_int(checksum)
+    0
+}

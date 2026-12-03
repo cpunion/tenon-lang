@@ -90,14 +90,14 @@ def check_hlo(mlir, name, c, directory):
 
 
 def execute(directory, args):
-    compiler = args.tenon.resolve()
-    fixture = HERE / "bfloat_layout.tn"
+    compiler = args.taut.resolve()
+    fixture = HERE / "bfloat_layout.taut"
     subprocess.run([compiler, "build", fixture, "-o", directory/"host", "--emit-msl", directory/"bf16.metal"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     for opt, path in [("--emit-wgsl", "bf16.wgsl"), ("--emit-webgpu", "bf16.mjs")]:
         rejected = subprocess.run([compiler, "build", fixture, "-o", directory/"host", opt, directory/path], cwd=ROOT, capture_output=True, text=True)
         if rejected.returncode == 0 or "2-byte BFloat16" not in rejected.stderr or (directory/path).exists():
             raise AssertionError(f"BF16 export unexpectedly succeeded or lacked a layout diagnostic: {opt}")
-    graph = HERE/"binary64_graph.tn"
+    graph = HERE/"binary64_graph.taut"
     for cmd in [[compiler, "run", graph], [compiler, "build", graph, "-o", directory/"wide"], [directory/"wide"]]:
         result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
         result.check_returncode()
@@ -111,10 +111,10 @@ def execute(directory, args):
     for name, c in [('rotated', attention(True)), ('plain', attention(False)), ('gated', gated()), ('rotary', standalone())]:
         params = ', '.join(f'{p} Matrix[{r},{cols}]' for p, r, cols, _ in c['params'])
         rows, cols = c['shape']
-        src = directory / (name + '.tn')
-        src.write_text(f'import "std/gpu/tensor.tn"\n@gpu_graph\npub fn {name}({params}) Matrix[{rows},{cols}] {{ {c["body"]} }}\npub fn main() Int {{ 0 }}\n')
+        src = directory / (name + '.taut')
+        src.write_text(f'import "std/gpu/tensor.taut"\n@gpu_graph\npub fn {name}({params}) Matrix[{rows},{cols}] {{ {c["body"]} }}\npub fn main() Int {{ 0 }}\n')
         mlir = src.with_suffix('.mlir')
-        subprocess.run([args.tenon.resolve(), 'build', src, '-o', directory/'host', '--emit-msl', src.with_suffix('.metal'),
+        subprocess.run([args.taut.resolve(), 'build', src, '-o', directory/'host', '--emit-msl', src.with_suffix('.metal'),
                         '--emit-cuda', src.with_suffix('.cu'), '--emit-stablehlo', mlir], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         if args.iree:
             check_hlo(mlir, name, c, directory)
@@ -124,7 +124,7 @@ def execute(directory, args):
         tile = "tile_" + name
         exports = [("msl", "metal"), ("cuda", "cu"), ("plan", "plan"), ("stablehlo", "mlir")]
         writes = [f'let _ = sys_write_file({json.dumps(str(directory/(tile+"."+ext)))}, gpu_embedded_{backend}_opt("none,+general_fusion"))' for backend, ext in exports]
-        embedded = directory / ("embed_" + name + ".tn")
+        embedded = directory / ("embed_" + name + ".taut")
         embedded.write_text(src.read_text().replace("pub fn main() Int { 0 }", "pub fn main() Int {\n" + "\n".join(writes) + "\n0\n}"))
         subprocess.run([compiler, "run", embedded], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         dispatch, = (line.split("|") for line in (directory/(tile+".plan")).read_text().splitlines() if line.startswith("DISPATCH|"))
@@ -145,7 +145,7 @@ def execute(directory, args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--tenon', type=Path, default=os.environ.get('TENON', ROOT/'target/release/tenon'))
+    parser.add_argument('--taut', type=Path, default=os.environ.get('TAUT', ROOT/'target/release/taut'))
     parser.add_argument('--output-dir', type=Path)
     parser.add_argument('--iree', action='store_true')
     parser.add_argument('--metal', action='store_true')

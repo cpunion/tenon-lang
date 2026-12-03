@@ -1,7 +1,7 @@
-// examples/bootstrap/stage3/stage3_rt.c — Minimal Zero-Rust C Runtime for Tenon Stage-3 Self-Hosted Compiler
+// examples/bootstrap/stage3/stage3_rt.c — Minimal Zero-Rust C Runtime for Taut Stage-3 Self-Hosted Compiler
 //
 // Provides uniform 64-bit value representation (`i64` for Int/Bool, heap pointer as `i64` for Text & List)
-// so `tenon_selfhost.tn` can compile ITSELF -> Stage-3 -> Stage-4 with bit-exact SHA-256 fixed point!
+// so `taut_selfhost.taut` can compile ITSELF -> Stage-3 -> Stage-4 with bit-exact SHA-256 fixed point!
 
 #include <stdint.h>
 #include <stdio.h>

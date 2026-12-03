@@ -1,30 +1,30 @@
-# Tenon SHA-256 verified installer for Windows (x86_64 MSVC).
+# Taut SHA-256 verified installer for Windows (x86_64 MSVC).
 # Usage:
-#   irm https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 # Optional env vars:
-#   $env:TENON_VERSION = "v0.1.0-alpha.1"
-#   $env:TENON_REPO = "cpunion/tenon-lang"
-#   $env:TENON_INSTALL_DIR = "$HOME\.tenon"
+#   $env:TAUT_VERSION = "v0.1.0-alpha.1"
+#   $env:TAUT_REPO = "taut-lang/taut"
+#   $env:TAUT_INSTALL_DIR = "$HOME\.taut"
 
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:TENON_REPO) { $env:TENON_REPO } else { "cpunion/tenon-lang" }
-$InstallDir = if ($env:TENON_INSTALL_DIR) { $env:TENON_INSTALL_DIR } else { Join-Path $HOME ".tenon" }
-$Version = $env:TENON_VERSION
+$Repo = if ($env:TAUT_REPO) { $env:TAUT_REPO } else { "taut-lang/taut" }
+$InstallDir = if ($env:TAUT_INSTALL_DIR) { $env:TAUT_INSTALL_DIR } else { Join-Path $HOME ".taut" }
+$Version = $env:TAUT_VERSION
 $Target = "x86_64-pc-windows-msvc"
 
 if (-not $Version) {
-    Write-Host "Resolving latest Tenon release from $Repo..."
+    Write-Host "Resolving latest Taut release from $Repo..."
     $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=1"
     if (-not $Releases -or $Releases.Count -lt 1) {
-        throw "Could not resolve release tag from $Repo; set `$env:TENON_VERSION."
+        throw "Could not resolve release tag from $Repo; set `$env:TAUT_VERSION."
     }
     $Version = $Releases[0].tag_name
 }
 
-$Archive = "tenon-$Version-$Target.zip"
+$Archive = "taut-$Version-$Target.zip"
 $BaseUrl = "https://github.com/$Repo/releases/download/$Version"
-$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("tenon-install-" + [System.Guid]::NewGuid().ToString("N"))
+$TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("taut-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
@@ -62,8 +62,8 @@ try {
         Write-Host "Added $BinDir to User PATH."
     }
 
-    & (Join-Path $BinDir "tenon.exe") --version
-    Write-Host "Installed Tenon to $InstallDir. Restart your shell if needed."
+    & (Join-Path $BinDir "taut.exe") --version
+    Write-Host "Installed Taut to $InstallDir. Restart your shell if needed."
 }
 finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir

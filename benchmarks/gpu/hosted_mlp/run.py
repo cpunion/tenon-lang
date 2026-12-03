@@ -15,7 +15,7 @@ ROOT = HERE.parents[2]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tenon", type=Path, default=ROOT / "target/release/tenon")
+    parser.add_argument("--taut", type=Path, default=ROOT / "target/release/taut")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
@@ -26,9 +26,9 @@ def main():
         binary = Path(tmp) / "model"
         subprocess.run(
             [
-                args.tenon.resolve(),
+                args.taut.resolve(),
                 "build",
-                HERE / "model.tn",
+                HERE / "model.taut",
                 "--opt",
                 "O3",
                 "-o",
@@ -42,10 +42,10 @@ def main():
                     for backend in ["cpu", "gpu"] if r % 2 == 0 else ["gpu", "cpu"]:
                         env = dict(
                             os.environ,
-                            TENON_MLP_SIZE=str(n),
-                            TENON_MLP_LAYERS=str(layers),
-                            TENON_MLP_DEVICE=backend,
-                            TENON_PRINT_STATS="1",
+                            TAUT_MLP_SIZE=str(n),
+                            TAUT_MLP_LAYERS=str(layers),
+                            TAUT_MLP_DEVICE=backend,
+                            TAUT_PRINT_STATS="1",
                         )
                         out = subprocess.check_output([binary], text=True, env=env)
                         ns = [

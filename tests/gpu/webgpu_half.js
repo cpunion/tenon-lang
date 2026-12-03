@@ -1,5 +1,5 @@
 // Exercise both feature negotiation paths and an odd-length, packed FP16 buffer.
-const {createTenonWebGpu} = await import(Deno.args[0]);
+const {createTautWebGpu} = await import(Deno.args[0]);
 const adapter = await navigator.gpu.requestAdapter();
 if (!adapter) throw Error("Missing WebGPU adapter");
 const supportsHalf = adapter.features.has("shader-f16");
@@ -11,13 +11,13 @@ async function requiresHalf(request) {
     }
     throw Error("Expected shader-f16 capability error");
 }
-await requiresHalf(() => createTenonWebGpu(minimal));
+await requiresHalf(() => createTautWebGpu(minimal));
 minimal.destroy();
 if (!supportsHalf) {
-    await requiresHalf(() => createTenonWebGpu());
+    await requiresHalf(() => createTautWebGpu());
     console.log("WebGPU rejected unsupported Float16");
 } else {
-    const host = await createTenonWebGpu();
+    const host = await createTautWebGpu();
     const words = new Uint16Array([0x3c00, 0xc100, 0x3c01, 0x8000, 0, 0x3800, 0x4000, 0xbc00, 0x4400]);
     const expected = [1, -2.5, 1+1/1024, -0, 0, 0.5, 2, -1, 4];
     const input = host.makeBuffer(words, GPUBufferUsage.STORAGE);

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Tenon vs C / Rust / Go Reproducible Benchmark & Compile-Regression Harness.
+"""Taut vs C / Rust / Go Reproducible Benchmark & Compile-Regression Harness.
 
 Measures BOTH per-process CPU time (`os.wait4` ru_utime + ru_stime, immune to OS scheduler
 preemption under host load) AND wall-clock time, with round-by-round interleaving across
-C, Rust, Go, and Tenon to eliminate thermal/load drift bias.
+C, Rust, Go, and Taut to eliminate thermal/load drift bias.
 
 Usage:
   python3 benchmarks/run.py                 # Build all, verify checksums, run timed benchmarks
@@ -46,7 +46,7 @@ BENCHMARKS = [
     ("16_pod_record_vec", "500k Flat POD Record List push+5x scan"),
 ]
 
-LANGS = ["c", "rust", "go", "tenon"]
+LANGS = ["c", "rust", "go", "taut"]
 
 
 def run_cmd(cmd: list[str], cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
@@ -67,12 +67,12 @@ def get_version(cmd: list[str]) -> str:
         return "unknown"
 
 
-def find_tenon_bin() -> Path:
-    for p in [ROOT / "target/release/tenon", ROOT / "target/debug/tenon"]:
+def find_taut_bin() -> Path:
+    for p in [ROOT / "target/release/taut", ROOT / "target/debug/taut"]:
         if p.exists():
             return p
-    run_cmd(["cargo", "build", "--bin", "tenon"])
-    return ROOT / "target/debug/tenon"
+    run_cmd(["cargo", "build", "--bin", "taut"])
+    return ROOT / "target/debug/taut"
 
 
 def extract_checksum(stdout: str) -> str:
@@ -102,7 +102,7 @@ def run_measured(path: Path) -> tuple[str, float, float]:
     return extract_checksum(stdout_bytes.decode(errors="replace")), cpu_ms, wall_ms
 
 
-def build_all(selected: list[tuple[str, str]], tenon_bin: Path) -> dict[str, dict[str, Path]]:
+def build_all(selected: list[tuple[str, str]], taut_bin: Path) -> dict[str, dict[str, Path]]:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     bins: dict[str, dict[str, Path]] = {}
 
@@ -127,18 +127,18 @@ def build_all(selected: list[tuple[str, str]], tenon_bin: Path) -> dict[str, dic
         run_cmd(["go", "build", "-o", str(go_out), str(go_src)])
         bins[name]["go"] = go_out
 
-        # 4. Tenon (formal L0/L1 check + LLVM 22 -O3 ThinLTO AOT)
-        tn_src = BENCH_DIR / "tenon" / f"{name}.tn"
-        tn_out = BIN_DIR / f"{name}_tenon"
-        run_cmd([str(tenon_bin), "check", str(tn_src)])
-        run_cmd([str(tenon_bin), "build", str(tn_src), "-o", str(tn_out), "--opt", "O3"])
-        bins[name]["tenon"] = tn_out
+        # 4. Taut (formal L0/L1 check + LLVM 22 -O3 ThinLTO AOT)
+        tn_src = BENCH_DIR / "taut" / f"{name}.taut"
+        tn_out = BIN_DIR / f"{name}_taut"
+        run_cmd([str(taut_bin), "check", str(tn_src)])
+        run_cmd([str(taut_bin), "build", str(tn_src), "-o", str(tn_out), "--opt", "O3"])
+        bins[name]["taut"] = tn_out
 
     return bins
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Tenon vs C/Rust/Go benchmark & regression suite")
+    parser = argparse.ArgumentParser(description="Taut vs C/Rust/Go benchmark & regression suite")
     parser.add_argument("--check-only", action="store_true", help="Build & verify checksums only (fast CI gate)")
     parser.add_argument("--warmup", type=int, default=1, help="Warmup rounds per benchmark (default: 1)")
     parser.add_argument("--reps", type=int, default=7, help="Interleaved timed rounds per benchmark (default: 7)")
@@ -154,10 +154,10 @@ def main() -> int:
             print(f"No matching benchmarks for {args.only}", file=sys.stderr)
             return 2
 
-    tenon_bin = find_tenon_bin()
-    print(f"Building {len(selected)} benchmarks across C, Rust, Go, and Tenon (LLVM 22 -O3 AOT)...")
-    bins = build_all(selected, tenon_bin)
-    print("All binaries compiled & statically verified (Tenon L0/L1 proofs passed)!\n")
+    taut_bin = find_taut_bin()
+    print(f"Building {len(selected)} benchmarks across C, Rust, Go, and Taut (LLVM 22 -O3 AOT)...")
+    bins = build_all(selected, taut_bin)
+    print("All binaries compiled & statically verified (Taut L0/L1 proofs passed)!\n")
 
     if args.check_only:
         for name, desc in selected:
@@ -167,7 +167,7 @@ def main() -> int:
                 outputs[lang] = out
             if len(set(outputs.values())) != 1:
                 raise RuntimeError(f"Checksum mismatch on {name}: {outputs}")
-            print(f"[PASS] {name:18s} ({desc}) -> checksum={outputs['tenon']}")
+            print(f"[PASS] {name:18s} ({desc}) -> checksum={outputs['taut']}")
         print("\nALL COMPILE & CHECKSUM REGRESSION CHECKS PASSED!")
         return 0
 
@@ -177,7 +177,7 @@ def main() -> int:
         "c": get_version(["clang", "--version"]),
         "rust": get_version(["rustc", "--version"]),
         "go": get_version(["go", "version"]),
-        "tenon": f"Tenon LLVM 22 -O3 ThinLTO AOT ({tenon_bin.name})",
+        "taut": f"Taut LLVM 22 -O3 ThinLTO AOT ({taut_bin.name})",
         "warmup": args.warmup,
         "reps": args.reps,
         "metric": "process CPU time (os.wait4 ru_utime + ru_stime, ms), interleaved rounds",
@@ -208,7 +208,7 @@ def main() -> int:
         if len(set(checksums.values())) != 1:
             raise RuntimeError(f"Checksum mismatch on {name}: {checksums}")
 
-        rec = {"name": name, "desc": desc, "checksum": checksums["tenon"], "results": {}}
+        rec = {"name": name, "desc": desc, "checksum": checksums["taut"], "results": {}}
         for lang in LANGS:
             rec["results"][lang] = {
                 "cpu_median_ms": round(statistics.median(cpu_samples[lang]), 2),
@@ -219,11 +219,11 @@ def main() -> int:
             }
         rows.append(rec)
 
-    print(f"Toolchain: {meta['c']} | {meta['rust']} | {meta['go']} | {meta['tenon']}")
+    print(f"Toolchain: {meta['c']} | {meta['rust']} | {meta['go']} | {meta['taut']}")
     print(f"Metric:    {meta['metric']} (warmup={args.warmup}, reps={args.reps}, exact checksum + zero-leak verified)\n")
     header = (
         f"| {'Benchmark':<16} | {'C (-O3)':>9} | {'Rust (-O3)':>10} | {'Go':>9} | "
-        f"{'Tenon (-O3)':>11} | {'Tenon/C':>8} | {'Tenon/Go':>8} | {'Tenon KB':>8} | {'Checksum':>19} |"
+        f"{'Taut (-O3)':>11} | {'Taut/C':>8} | {'Taut/Go':>8} | {'Taut KB':>8} | {'Checksum':>19} |"
     )
     sep = f"|{'-'*18}|{'-'*11}|{'-'*12}|{'-'*11}|{'-'*13}|{'-'*10}|{'-'*10}|{'-'*10}|{'-'*21}|"
     print(header)
@@ -232,8 +232,8 @@ def main() -> int:
         c_ms = r["results"]["c"]["cpu_median_ms"]
         rs_ms = r["results"]["rust"]["cpu_median_ms"]
         go_ms = r["results"]["go"]["cpu_median_ms"]
-        tn_ms = r["results"]["tenon"]["cpu_median_ms"]
-        tn_kb = r["results"]["tenon"]["size_kb"]
+        tn_ms = r["results"]["taut"]["cpu_median_ms"]
+        tn_kb = r["results"]["taut"]["size_kb"]
         vs_c = f"{tn_ms / c_ms:.2f}x" if c_ms > 0 else "n/a"
         vs_go = f"{tn_ms / go_ms:.2f}x" if go_ms > 0 else "n/a"
         print(

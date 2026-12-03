@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Tenon OpenUI + Wasm32 Surgical VDOM &amp; AI Generative UI Studio</title>
+  <title>Taut OpenUI + Wasm32 Surgical VDOM &amp; AI Generative UI Studio</title>
   <style>
     :root {
       --bg: #0b1120;
@@ -148,7 +148,7 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>Tenon OpenUI + Surgical Wasm32 VDOM Studio</span>
+      <span>Taut OpenUI + Surgical Wasm32 VDOM Studio</span>
       <span class="pill blue" id="wasm-size">65 KB Wasm32</span>
     </div>
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
@@ -194,16 +194,16 @@
 
     <section class="pane">
       <h3>3. Live Rendered DOM (Surgical Patching — Focus &amp; Animations Preserved)</h3>
-      <div id="preview-stage">Loading Tenon Wasm32 kernel...</div>
+      <div id="preview-stage">Loading Taut Wasm32 kernel...</div>
       <div class="logbox" id="action-log">Drag $users to watch surgical DOM patching (0 innerHTML rebuilds), or click any @action button.</div>
     </section>
   </main>
 
   <script type="module">
-    import { loadTenonWasm } from "./openui.mjs";
+    import { loadTautWasm } from "./openui.mjs";
 
     const PRESET_SAAS = `root = Card([hdr, kpis, chart, btn])
-hdr = Header("Tenon OpenUI Dashboard", "Surgical Wasm32 VDOM Patching + Zero-Leak Perceus")
+hdr = Header("Taut OpenUI Dashboard", "Surgical Wasm32 VDOM Patching + Zero-Leak Perceus")
 kpis = Row([m1, m2, m3])
 m1 = Metric("Active Users", $users, "+19%")
 m2 = Metric("P99 Latency", "0.42ms", "-31%")
@@ -229,7 +229,7 @@ chart = BarChart(["MA5", "MA20", "Breakout", "Hedge"], [142, 188, 215, 164])
 btn = Button("Re-Run Strategy", @run_backtest)`;
 
     const PRESET_K8S = `root = Card([hdr, kpis, chart, btn])
-hdr = Header("Kubernetes Reconciler Control Plane", "Tenon L2 Model-Checked State Machine")
+hdr = Header("Kubernetes Reconciler Control Plane", "Taut L2 Model-Checked State Machine")
 kpis = Row([m1, m2, m3])
 m1 = Metric("Healthy Pods", $users, "100% Ready")
 m2 = Metric("Reconcile P99", "1.1ms", "Zero Drift")
@@ -240,7 +240,7 @@ btn = Button("Trigger Rollout", @rollout)`;
     const resp = await fetch("./openui.wasm");
     const bytes = new Uint8Array(await resp.arrayBuffer());
     document.getElementById("wasm-size").textContent = `${(bytes.length / 1024).toFixed(1)} KB Wasm32`;
-    const api = await loadTenonWasm(bytes);
+    const api = await loadTautWasm(bytes);
 
     const inputEl = document.getElementById("openui-input");
     const sliderEl = document.getElementById("users-slider");
@@ -288,7 +288,7 @@ btn = Button("Trigger Rollout", @rollout)`;
       return cur;
     }
 
-    // True Surgical DOM Patcher consuming Tenon Wasm32 VDomPatch[] JSON directly!
+    // True Surgical DOM Patcher consuming Taut Wasm32 VDomPatch[] JSON directly!
     function applySurgicalPatches(stageRoot, patches) {
       const treeRoot = stageRoot.firstElementChild;
       if (!treeRoot || patches.length === 0) return false;

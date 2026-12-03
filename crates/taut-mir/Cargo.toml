@@ -1,0 +1,9 @@
+[package]
+name = "taut-mir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+taut-syntax.workspace = true

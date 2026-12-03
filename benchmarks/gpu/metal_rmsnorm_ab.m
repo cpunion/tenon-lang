@@ -2,7 +2,7 @@
 // Single-Operator GPU A/B Experiment on Apple Silicon Metal:
 //   Handwritten Metal Shim RMSNorm (`moe_rmsnorm` from `std/gpu/metal/moe_stream_shim.m`)
 //   vs
-//   Tile-IR Compiler-Generated Metal RMSNorm (`tenon_tile_rmsnorm` from `std/gpu/metal/tile_rmsnorm_generated.h`, zero hand edits)
+//   Tile-IR Compiler-Generated Metal RMSNorm (`taut_tile_rmsnorm` from `std/gpu/metal/tile_rmsnorm_generated.h`, zero hand edits)
 //
 // Scientific controls:
 //   - Strict `MTLCommandBufferStatusCompleted` + `cb.error == nil` verification before reading ANY result or timestamp
@@ -192,13 +192,13 @@ int main(void) {
             fprintf(stderr, "ERROR compiling handwritten MSL: %s\n", [[err localizedDescription] UTF8String]);
             return 1;
         }
-        id<MTLLibrary> lib_tile = [dev newLibraryWithSource:kTenonTileRmsNormMsl options:opts error:&err];
+        id<MTLLibrary> lib_tile = [dev newLibraryWithSource:kTautTileRmsNormMsl options:opts error:&err];
         if (!lib_tile) {
             fprintf(stderr, "ERROR compiling Tile-IR MSL: %s\n", [[err localizedDescription] UTF8String]);
             return 1;
         }
         id<MTLComputePipelineState> pso_hw = [dev newComputePipelineStateWithFunction:[lib_hw newFunctionWithName:@"moe_rmsnorm"] error:&err];
-        id<MTLComputePipelineState> pso_tile = [dev newComputePipelineStateWithFunction:[lib_tile newFunctionWithName:@"tenon_tile_rmsnorm"] error:&err];
+        id<MTLComputePipelineState> pso_tile = [dev newComputePipelineStateWithFunction:[lib_tile newFunctionWithName:@"taut_tile_rmsnorm"] error:&err];
         if (!pso_hw || !pso_tile) {
             fprintf(stderr, "ERROR creating PSOs\n");
             return 1;

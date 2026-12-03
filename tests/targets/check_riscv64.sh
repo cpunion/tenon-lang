@@ -3,13 +3,13 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-"${TENON:-./target/release/tenon}" build tests/gpu/wasm_precision.tn --target linux-riscv64 \
+"${TAUT:-./target/release/taut}" build tests/gpu/wasm_precision.taut --target linux-riscv64 \
     --lib obj --opt O0 -o "$tmp/precision.o"
 cat > "$tmp/start.S" <<'ASM'
 .text
 .global _start
 _start:
-    call tenon_fn_main
+    call taut_fn_main
     li a7, 93
     ecall
 ASM

@@ -2,7 +2,7 @@
 // Single-Operator GPU A/B Experiment on Apple Silicon Metal:
 //   Handwritten Metal Shim Q4_0 GEMV (`moe_gemv_q4` from `std/gpu/metal/moe_stream_shim.m`)
 //   vs
-//   Tile-IR Compiler-Generated Metal Q4_0 GEMV (`tenon_tile_gemv_q4_0` from `std/gpu/metal/tile_q4_0_gemv_generated.h`, zero hand edits)
+//   Tile-IR Compiler-Generated Metal Q4_0 GEMV (`taut_tile_gemv_q4_0` from `std/gpu/metal/tile_q4_0_gemv_generated.h`, zero hand edits)
 //
 // Scientific controls:
 //   - Strict `MTLCommandBufferStatusCompleted` + `cb.error == nil` verification before reading ANY result or timestamp
@@ -168,7 +168,7 @@ static int bench_paired_alternating(
 ) {
     for (int w = 0; w < warmup_pairs; w++) {
         if (!run_single_batch_us(q, pso_hw, bw, bx, by_hw, args, 8u, 64u, dispatches_per_batch, NULL)) return 0;
-        if (!run_single_batch_us(q, pso_tile, bw, bx, by_tile, args, kTenonTileQ4GemvRowsPerTg, kTenonTileQ4GemvThreadsPerTg, dispatches_per_batch, NULL)) return 0;
+        if (!run_single_batch_us(q, pso_tile, bw, bx, by_tile, args, kTautTileQ4GemvRowsPerTg, kTautTileQ4GemvThreadsPerTg, dispatches_per_batch, NULL)) return 0;
     }
     double* hw_s = (double*)malloc((size_t)timed_pairs * sizeof(double));
     double* tl_s = (double*)malloc((size_t)timed_pairs * sizeof(double));
@@ -177,9 +177,9 @@ static int bench_paired_alternating(
         double h_us = 0.0, t_us = 0.0;
         if ((t & 1) == 0) {
             if (!run_single_batch_us(q, pso_hw, bw, bx, by_hw, args, 8u, 64u, dispatches_per_batch, &h_us)) return 0;
-            if (!run_single_batch_us(q, pso_tile, bw, bx, by_tile, args, kTenonTileQ4GemvRowsPerTg, kTenonTileQ4GemvThreadsPerTg, dispatches_per_batch, &t_us)) return 0;
+            if (!run_single_batch_us(q, pso_tile, bw, bx, by_tile, args, kTautTileQ4GemvRowsPerTg, kTautTileQ4GemvThreadsPerTg, dispatches_per_batch, &t_us)) return 0;
         } else {
-            if (!run_single_batch_us(q, pso_tile, bw, bx, by_tile, args, kTenonTileQ4GemvRowsPerTg, kTenonTileQ4GemvThreadsPerTg, dispatches_per_batch, &t_us)) return 0;
+            if (!run_single_batch_us(q, pso_tile, bw, bx, by_tile, args, kTautTileQ4GemvRowsPerTg, kTautTileQ4GemvThreadsPerTg, dispatches_per_batch, &t_us)) return 0;
             if (!run_single_batch_us(q, pso_hw, bw, bx, by_hw, args, 8u, 64u, dispatches_per_batch, &h_us)) return 0;
         }
         hw_s[t] = h_us;
@@ -254,13 +254,13 @@ int main(void) {
             fprintf(stderr, "ERROR compiling handwritten Q4_0 MSL: %s\n", [[err localizedDescription] UTF8String]);
             return 1;
         }
-        id<MTLLibrary> lib_tile = [dev newLibraryWithSource:kTenonTileQ4GemvMsl options:opts error:&err];
+        id<MTLLibrary> lib_tile = [dev newLibraryWithSource:kTautTileQ4GemvMsl options:opts error:&err];
         if (!lib_tile) {
             fprintf(stderr, "ERROR compiling Tile-IR Q4_0 MSL: %s\n", [[err localizedDescription] UTF8String]);
             return 1;
         }
         id<MTLComputePipelineState> pso_hw = [dev newComputePipelineStateWithFunction:[lib_hw newFunctionWithName:@"moe_gemv_q4"] error:&err];
-        id<MTLComputePipelineState> pso_tile = [dev newComputePipelineStateWithFunction:[lib_tile newFunctionWithName:@"tenon_tile_gemv_q4_0"] error:&err];
+        id<MTLComputePipelineState> pso_tile = [dev newComputePipelineStateWithFunction:[lib_tile newFunctionWithName:@"taut_tile_gemv_q4_0"] error:&err];
         if (!pso_hw || !pso_tile) {
             fprintf(stderr, "ERROR creating PSOs\n");
             return 1;
@@ -337,7 +337,7 @@ int main(void) {
             // 1. Correctness check (add_res = 0) against CPU FP64 reference
             GemvArgs args0 = { M, K, 0u };
             if (!run_single_batch_us(q, pso_hw, bw, bx, by_hw, args0, 8u, 64u, 1, NULL) ||
-                !run_single_batch_us(q, pso_tile, bw, bx, by_tile, args0, kTenonTileQ4GemvRowsPerTg, kTenonTileQ4GemvThreadsPerTg, 1, NULL)) {
+                !run_single_batch_us(q, pso_tile, bw, bx, by_tile, args0, kTautTileQ4GemvRowsPerTg, kTautTileQ4GemvThreadsPerTg, 1, NULL)) {
                 return 1;
             }
 
@@ -403,7 +403,7 @@ int main(void) {
                 memcpy(by_tile.contents, res_init, (size_t)M * sizeof(float));
                 GemvArgs args1 = { M, K, 1u };
                 if (!run_single_batch_us(q, pso_hw, bw, bx, by_hw, args1, 8u, 64u, 1, NULL) ||
-                    !run_single_batch_us(q, pso_tile, bw, bx, by_tile, args1, kTenonTileQ4GemvRowsPerTg, kTenonTileQ4GemvThreadsPerTg, 1, NULL)) {
+                    !run_single_batch_us(q, pso_tile, bw, bx, by_tile, args1, kTautTileQ4GemvRowsPerTg, kTautTileQ4GemvThreadsPerTg, 1, NULL)) {
                     return 1;
                 }
                 cpu_q4_0_gemv_ref(hw_ptr, hx_ptr, y_ref, M, K, res_init);

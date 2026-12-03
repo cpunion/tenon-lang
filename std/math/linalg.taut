@@ -1,0 +1,288 @@
+// Taut Standard Library — Layer 1: std/math/linalg.taut
+// Dense Linear Algebra Reference Subset (docs/numerics-and-ml-portability.md Stage 2):
+//   - Dense LU factorization with partial pivoting + iterative refinement (`lu_solve`)
+//   - Dense Symmetric Positive-Definite Cholesky factorization (`cholesky_solve`)
+//   - Independent LAPACK-style scaled backward residual `||Ax - b||_inf / (||A||_inf * ||x||_inf + ||b||_inf)`
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/math/sqrt.taut"
+
+pub record SolveResult {
+    x                List[Float]
+    scaled_residual  Float
+    max_abs_residual Float
+    min_pivot        Float
+}
+
+pure fn abs_f(x Float) Float {
+    if x < 0.0 { 0.0 - x } else { x }
+}
+
+pub pure fn vec_norm_inf(v List[Float]) Float {
+    var m = 0.0
+    var i = 0
+    while i < len(v) {
+        let a = abs_f(v[i])
+        if a > m { m = a }
+        i += 1
+    }
+    m
+}
+
+pub pure fn mat_norm_inf(a List[Float], rows NonNegative, cols NonNegative) Float {
+    var best = 0.0
+    var r = 0
+    while r < rows {
+        var row_sum = 0.0
+        var c = 0
+        while c < cols {
+            row_sum = row_sum + abs_f(a[r * cols + c])
+            c += 1
+        }
+        if row_sum > best { best = row_sum }
+        r += 1
+    }
+    best
+}
+
+pub pure fn matvec_f64(a List[Float], x List[Float], rows NonNegative, cols NonNegative) List[Float] {
+    var out List[Float] = list_filled(rows, 0.0)
+    var r = 0
+    while r < rows {
+        var acc = 0.0
+        var c = 0
+        while c < cols {
+            acc = acc + a[r * cols + c] * x[c]
+            c += 1
+        }
+        out[r] = acc
+        r += 1
+    }
+    out
+}
+
+/// Computes independent LAPACK scaled residual `||Ax - b||_inf / (||A||_inf * ||x||_inf + ||b||_inf)`.
+pub pure fn solve_scaled_residual(a List[Float], x List[Float], b List[Float], n Positive) (Float, Float) {
+    let ax = matvec_f64(a, x, n, n)
+    var max_r = 0.0
+    var i = 0
+    while i < n {
+        let r = abs_f(ax[i] - b[i])
+        if r > max_r { max_r = r }
+        i += 1
+    }
+    let denom = mat_norm_inf(a, n, n) * vec_norm_inf(x) + vec_norm_inf(b)
+    if denom == 0.0 {
+        return (max_r, max_r)
+    }
+    (max_r / denom, max_r)
+}
+
+/// Solves dense linear system `A x = b` (`n x n`) via Gaussian elimination with partial pivoting
+/// plus one step of iterative refinement. Fails closed on singular/rank-deficient matrices.
+pub pure fn lu_solve(a List[Float], b List[Float], n Positive) Result[SolveResult, Text] {
+    if len(a) != n * n {
+        return Err("lu_solve: matrix A length must equal n * n")
+    }
+    if len(b) != n {
+        return Err("lu_solve: vector b length must equal n")
+    }
+    // Copy A into working LU buffer and build permutation vector
+    var lu = a
+    var perm List[Int] = []
+    var i = 0
+    while i < n {
+        perm = push(perm, i)
+        i += 1
+    }
+    var min_piv = 1000000000000.0
+    var col = 0
+    while col < n {
+        // Partial pivoting: select row with maximum |lu[r, col]|
+        var piv_row = col
+        var piv_abs = abs_f(lu[col * n + col])
+        var r = col + 1
+        while r < n {
+            let v = abs_f(lu[r * n + col])
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+            r += 1
+        }
+        if !is_finite(piv_abs) || piv_abs < 0.00000000000001 {
+            return Err("lu_solve: singular or nearly singular matrix at column " ++ int_to_text(col))
+        }
+        if piv_abs < min_piv {
+            min_piv = piv_abs
+        }
+        if piv_row != col {
+            let tmp_p = perm[col]
+            perm[col] = perm[piv_row]
+            perm[piv_row] = tmp_p
+            var c = 0
+            while c < n {
+                let t = lu[col * n + c]
+                lu[col * n + c] = lu[piv_row * n + c]
+                lu[piv_row * n + c] = t
+                c += 1
+            }
+        }
+        let diag = lu[col * n + col]
+        var rr = col + 1
+        while rr < n {
+            let factor = lu[rr * n + col] / diag
+            lu[rr * n + col] = factor
+            var cc = col + 1
+            while cc < n {
+                lu[rr * n + cc] = lu[rr * n + cc] - factor * lu[col * n + cc]
+                cc += 1
+            }
+            rr += 1
+        }
+        col += 1
+    }
+
+    // Helper closure-free forward/backward substitution for `P b`
+    var y List[Float] = list_filled(n, 0.0)
+    var r1 = 0
+    while r1 < n {
+        var s = b[perm[r1]]
+        var c1 = 0
+        while c1 < r1 {
+            s = s - lu[r1 * n + c1] * y[c1]
+            c1 += 1
+        }
+        y[r1] = s
+        r1 += 1
+    }
+    var x List[Float] = list_filled(n, 0.0)
+    var r2 Int = n - 1
+    while r2 >= 0 {
+        var s = y[r2]
+        var c2 = r2 + 1
+        while c2 < n {
+            s = s - lu[r2 * n + c2] * x[c2]
+            c2 += 1
+        }
+        x[r2] = s / lu[r2 * n + r2]
+        r2 -= 1
+    }
+
+    // One step of iterative refinement: solve A * dx = b - A * x
+    let ax0 = matvec_f64(a, x, n, n)
+    var res List[Float] = list_filled(n, 0.0)
+    var ri = 0
+    while ri < n {
+        res[ri] = b[ri] - ax0[ri]
+        ri += 1
+    }
+    var dy List[Float] = list_filled(n, 0.0)
+    var r3 = 0
+    while r3 < n {
+        var s = res[perm[r3]]
+        var c3 = 0
+        while c3 < r3 {
+            s = s - lu[r3 * n + c3] * dy[c3]
+            c3 += 1
+        }
+        dy[r3] = s
+        r3 += 1
+    }
+    var dx List[Float] = list_filled(n, 0.0)
+    var r4 Int = n - 1
+    while r4 >= 0 {
+        var s = dy[r4]
+        var c4 = r4 + 1
+        while c4 < n {
+            s = s - lu[r4 * n + c4] * dx[c4]
+            c4 += 1
+        }
+        dx[r4] = s / lu[r4 * n + r4]
+        r4 -= 1
+    }
+    var xi = 0
+    while xi < n {
+        x[xi] = x[xi] + dx[xi]
+        xi += 1
+    }
+
+    let (scaled, max_abs) = solve_scaled_residual(a, x, b, n)
+    Ok(SolveResult {
+        x = x,
+        scaled_residual = scaled,
+        max_abs_residual = max_abs,
+        min_pivot = min_piv,
+    })
+}
+
+/// Solves symmetric positive-definite system `A x = b` via Cholesky `A = L L^T`.
+/// Rejects non-positive-definite or asymmetric matrices with explicit row diagnostics.
+pub pure fn cholesky_solve(a List[Float], b List[Float], n Positive) Result[SolveResult, Text] {
+    if len(a) != n * n || len(b) != n {
+        return Err("cholesky_solve: invalid matrix/vector dimensions")
+    }
+    var l List[Float] = list_filled(n * n, 0.0)
+    var min_piv = 1000000000000.0
+    var i = 0
+    while i < n {
+        var j = 0
+        while j <= i {
+            var sum = a[i * n + j]
+            if i != j && abs_f(a[i * n + j] - a[j * n + i]) > 0.0000000001 {
+                return Err("cholesky_solve: matrix is not symmetric at (" ++ int_to_text(i) ++ "," ++ int_to_text(j) ++ ")")
+            }
+            var k = 0
+            while k < j {
+                sum = sum - l[i * n + k] * l[j * n + k]
+                k += 1
+            }
+            if i == j {
+                if !is_finite(sum) || sum <= 0.00000000000001 {
+                    return Err("cholesky_solve: matrix is not positive definite at row " ++ int_to_text(i))
+                }
+                let diag = sqrt_nonnegative_float(sum)
+                if diag < min_piv { min_piv = diag }
+                l[i * n + j] = diag
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+            j += 1
+        }
+        i += 1
+    }
+    // Solve L y = b
+    var y List[Float] = list_filled(n, 0.0)
+    var r1 = 0
+    while r1 < n {
+        var s = b[r1]
+        var c1 = 0
+        while c1 < r1 {
+            s = s - l[r1 * n + c1] * y[c1]
+            c1 += 1
+        }
+        y[r1] = s / l[r1 * n + r1]
+        r1 += 1
+    }
+    // Solve L^T x = y
+    var x List[Float] = list_filled(n, 0.0)
+    var r2 Int = n - 1
+    while r2 >= 0 {
+        var s = y[r2]
+        var c2 = r2 + 1
+        while c2 < n {
+            s = s - l[c2 * n + r2] * x[c2]
+            c2 += 1
+        }
+        x[r2] = s / l[r2 * n + r2]
+        r2 -= 1
+    }
+    let (scaled, max_abs) = solve_scaled_residual(a, x, b, n)
+    Ok(SolveResult {
+        x = x,
+        scaled_residual = scaled,
+        max_abs_residual = max_abs,
+        min_pivot = min_piv,
+    })
+}

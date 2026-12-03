@@ -10,12 +10,12 @@ import numpy as np
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tenon", default="target/release/tenon", type=Path)
+    parser.add_argument("--taut", default="target/release/taut", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         source = Path(temp) / "qkv.cu"
-        fixture = Path(__file__).with_name("metal_qkv.tn")
-        subprocess.run([args.tenon.resolve(), "build", fixture, "--emit-cuda", source,
+        fixture = Path(__file__).with_name("metal_qkv.taut")
+        subprocess.run([args.taut.resolve(), "build", fixture, "--emit-cuda", source,
                         "-o", Path(temp) / "qkv"], check=True)
         module = cp.RawModule(code=source.read_text())
         project = module.get_function("project_qkv_stage0_fused_norm_qkv")

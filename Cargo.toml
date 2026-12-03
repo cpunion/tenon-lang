@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tenon-syntax",
-    "crates/tenon-verify",
-    "crates/tenon-mir",
-    "crates/tenon-rt",
-    "crates/tenon-codegen",
-    "crates/tenon-dist",
-    "crates/tenon-llm",
-    "crates/tenon-cli",
-    "crates/tenon-wasm-playground",
+    "crates/taut-syntax",
+    "crates/taut-verify",
+    "crates/taut-mir",
+    "crates/taut-rt",
+    "crates/taut-codegen",
+    "crates/taut-dist",
+    "crates/taut-llm",
+    "crates/taut-cli",
+    "crates/taut-wasm-playground",
 ]
 
 [profile.wasm-release]
@@ -38,8 +38,8 @@ cranelift-frontend = "0.125"
 cranelift-jit = "0.125"
 cranelift-module = "0.125"
 cranelift-native = "0.125"
-tenon-syntax = { path = "crates/tenon-syntax" }
-tenon-verify = { path = "crates/tenon-verify" }
-tenon-mir = { path = "crates/tenon-mir" }
-tenon-rt = { path = "crates/tenon-rt" }
-tenon-codegen = { path = "crates/tenon-codegen" }
+taut-syntax = { path = "crates/taut-syntax" }
+taut-verify = { path = "crates/taut-verify" }
+taut-mir = { path = "crates/taut-mir" }
+taut-rt = { path = "crates/taut-rt" }
+taut-codegen = { path = "crates/taut-codegen" }

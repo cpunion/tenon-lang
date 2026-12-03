@@ -5,7 +5,7 @@
     "c": "Homebrew clang version 22.1.8",
     "rust": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
     "go": "go version go1.27.3 darwin/arm64",
-    "tenon": "Tenon LLVM 22 -O3 ThinLTO AOT (tenon)",
+    "taut": "Taut LLVM 22 -O3 ThinLTO AOT (taut)",
     "warmup": 1,
     "reps": 5,
     "metric": "process CPU time (os.wait4 ru_utime + ru_stime, ms), interleaved rounds"
@@ -55,7 +55,7 @@
             239.24
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 178.22,
           "cpu_min_ms": 175.09,
           "wall_median_ms": 179.8,
@@ -114,7 +114,7 @@
             92.57
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 66.68,
           "cpu_min_ms": 65.27,
           "wall_median_ms": 68.3,
@@ -173,7 +173,7 @@
             13.86
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 9.05,
           "cpu_min_ms": 8.71,
           "wall_median_ms": 10.61,
@@ -232,7 +232,7 @@
             16.25
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 15.75,
           "cpu_min_ms": 15.54,
           "wall_median_ms": 17.46,
@@ -291,7 +291,7 @@
             15.78
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 6.31,
           "cpu_min_ms": 6.07,
           "wall_median_ms": 7.91,
@@ -350,7 +350,7 @@
             7.78
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 5.51,
           "cpu_min_ms": 5.46,
           "wall_median_ms": 6.91,
@@ -409,7 +409,7 @@
             39.13
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 78.11,
           "cpu_min_ms": 74.46,
           "wall_median_ms": 79.93,
@@ -468,7 +468,7 @@
             28.65
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 38.13,
           "cpu_min_ms": 37.77,
           "wall_median_ms": 39.7,
@@ -527,7 +527,7 @@
             94.9
           ]
         },
-        "tenon": {
+        "taut": {
           "cpu_median_ms": 66.08,
           "cpu_min_ms": 65.85,
           "wall_median_ms": 19.63,

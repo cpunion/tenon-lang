@@ -2,9 +2,9 @@
 set -eu
 
 repo=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd)
-compiler="$repo/target/release/tenon"
-source_file="$repo/examples/stdlib_test.tn"
-unset TENON_NO_CACHE TENON_NO_DISK_CACHE
+compiler="$repo/target/release/taut"
+source_file="$repo/examples/stdlib_test.taut"
+unset TAUT_NO_CACHE TAUT_NO_DISK_CACHE
 
 case "${1:-}" in
     cold)

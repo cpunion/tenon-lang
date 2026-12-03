@@ -8,7 +8,7 @@
   "freestanding": false,
   "binary-format": "pe-coff",
   "cflags": [
-    "-DTENON_TARGET_ROCM=1"
+    "-DTAUT_TARGET_ROCM=1"
   ],
   "build-tags": [
     "windows",

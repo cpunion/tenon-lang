@@ -1,8 +1,8 @@
-/* Tenon Pure-WASM Browser Playground Controller */
+/* Taut Pure-WASM Browser Playground Controller */
 (function () {
   "use strict";
 
-  const presets = window.TENON_PRESETS || [];
+  const presets = window.TAUT_PRESETS || [];
   const editor = document.getElementById("pg-editor");
   const highlightEl = document.getElementById("pg-highlight");
   const gutter = document.getElementById("pg-gutter");
@@ -28,8 +28,8 @@
     if (!highlightEl) return;
     // Append trailing space when ending with newline so final empty line matches textarea height
     const raw = editor.value.endsWith("\n") ? editor.value + " " : editor.value;
-    if (window.TenonHighlight) {
-      highlightEl.innerHTML = window.TenonHighlight.highlight(raw, "tenon");
+    if (window.TautHighlight) {
+      highlightEl.innerHTML = window.TautHighlight.highlight(raw, "taut");
     } else {
       highlightEl.textContent = raw;
     }
@@ -242,7 +242,7 @@
       updateGutter();
       updateCursor();
       outputEl.innerHTML = `<div class="pg-banner" data-verdict="ok">
-        <strong>Formatted with canonical Tenon formatter</strong>
+        <strong>Formatted with canonical Taut formatter</strong>
         <span class="meta">${esc(elapsed)}</span>
       </div>`;
       return;
@@ -261,7 +261,7 @@
         </div>`;
         return;
       }
-      const hlTla = (s) => (window.TenonHighlight ? window.TenonHighlight.highlight(s, "tla") : esc(s));
+      const hlTla = (s) => (window.TautHighlight ? window.TautHighlight.highlight(s, "tla") : esc(s));
       const blocks = specs.map((s) => `<div class="pg-card">
         <div class="pg-card-head"><span>${esc(s.name)}.tla</span><span class="badge badge-info">TLA+ Spec</span></div>
         <pre class="pg-code-out">${hlTla(s.tla)}</pre>
@@ -285,7 +285,7 @@
         ${renderGhostRecords(summary.ghost_records)}
         ${res.mir_text ? `<div class="pg-card">
           <div class="pg-card-head"><span>Unified Shared-MIR (SSA CFG)</span><span class="badge badge-ok">verify_mir_program: PASS</span></div>
-          <pre class="pg-code-out">${window.TenonHighlight ? window.TenonHighlight.highlight(res.mir_text, "mir") : esc(res.mir_text)}</pre>
+          <pre class="pg-code-out">${window.TautHighlight ? window.TautHighlight.highlight(res.mir_text, "mir") : esc(res.mir_text)}</pre>
         </div>` : ""}`;
       return;
     }
@@ -357,7 +357,7 @@
     if (outputTitle) outputTitle.textContent = labelMap[action] || action;
     outputEl.innerHTML = `<div class="pg-banner"><strong>Running ${esc(action)}...</strong></div>`;
     try {
-      const res = await window.TenonWasm.exec(action, editor.value);
+      const res = await window.TautWasm.exec(action, editor.value);
       renderResponse(res);
     } catch (err) {
       outputEl.innerHTML = `<div class="pg-banner" data-verdict="err">
@@ -408,7 +408,7 @@
       const blob = new Blob([editor.value], { type: "text/plain;charset=utf-8" });
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
-      a.download = `${presetSelect.value || "tenon_playground"}.tn`;
+      a.download = `${presetSelect.value || "taut_playground"}.taut`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
@@ -472,8 +472,8 @@
     initialAction = params.get("action") || (p ? p.defaultAction : "check");
   }
 
-  // Boot the in-browser Tenon compiler
-  window.TenonWasm.info("./tenon_playground.wasm")
+  // Boot the in-browser Taut compiler
+  window.TautWasm.info("./taut_playground.wasm")
     .then((info) => {
       if (statusEl) statusEl.dataset.state = "ready";
       if (statusText) {

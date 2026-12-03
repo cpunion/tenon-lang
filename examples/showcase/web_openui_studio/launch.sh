@@ -2,21 +2,21 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 DIR="$(cd "$(dirname "$0")" && pwd)"
-TENON="${ROOT}/target/release/tenon"
-if [ ! -x "$TENON" ]; then
-  echo "Building release tenon compiler..."
-  (cd "$ROOT" && cargo build --release --bin tenon)
+TAUT="${ROOT}/target/release/taut"
+if [ ! -x "$TAUT" ]; then
+  echo "Building release taut compiler..."
+  (cd "$ROOT" && cargo build --release --bin taut)
 fi
 echo "Compiling OpenUI + VDOM kernel to Wasm32 + ESM auto-bridge..."
-"$TENON" build --target wasm32 \
+"$TAUT" build --target wasm32 \
   --emit-mjs "$DIR/openui.mjs" \
   -o "$DIR/openui.wasm" \
-  "$ROOT/examples/dogfood/openui_wasm_kernel.tn"
+  "$ROOT/examples/dogfood/openui_wasm_kernel.taut"
 
 PORT="${1:-8788}"
 echo ""
 echo "================================================================"
-echo "  Tenon OpenUI + Wasm32 VDOM Studio is live at:"
+echo "  Taut OpenUI + Wasm32 VDOM Studio is live at:"
 echo "  -> http://127.0.0.1:${PORT}/"
 echo "  Press Ctrl+C to stop."
 echo "================================================================"

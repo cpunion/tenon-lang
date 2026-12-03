@@ -1,0 +1,13 @@
+import "std/gpu/tensor.taut"
+
+@gpu_graph
+pub fn project_qkv(x Matrix[3, 67], nw Matrix[1, 67], wq Matrix[67, 2],
+                   wk Matrix[67, 1], wv Matrix[67, 1]) Matrix[3, 2] {
+    let h = tg_rmsnorm(x, nw)
+    let q = tg_matmul(h, wq)
+    let k = tg_matmul(h, wk)
+    let v = tg_matmul(h, wv)
+    tg_gqa_attention(q, k, v)
+}
+
+pub fn main() Int { 0 }

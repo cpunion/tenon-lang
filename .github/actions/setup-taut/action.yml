@@ -1,0 +1,223 @@
+name: 'Setup Taut'
+description: 'Install a SHA-256 verified Taut compiler toolchain (taut, taut-llm, taut-dist, std/) on Linux, macOS, or Windows, with optional Z3 & LLVM.'
+author: 'Taut Language'
+
+branding:
+  icon: 'check-circle'
+  color: 'orange'
+
+inputs:
+  version:
+    description: 'Release tag to install (e.g. v0.1.0-alpha.1) or "latest" to fetch the newest release/pre-release.'
+    required: false
+    default: 'latest'
+  repo:
+    description: 'GitHub repository hosting Taut release archives (defaults to taut-lang/taut).'
+    required: false
+    default: 'taut-lang/taut'
+  install-z3:
+    description: 'Install Z3 SMT solver for L1 contract verification ("true" or "false").'
+    required: false
+    default: 'true'
+  install-llvm:
+    description: 'Install LLVM/Clang for native AOT builds (`taut build`) ("true" or "false").'
+    required: false
+    default: 'false'
+  token:
+    description: 'GitHub token for GitHub Releases API requests (avoids anonymous rate limits).'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: 'Resolved Taut release tag.'
+    value: ${{ steps.install-unix.outputs.version || steps.install-win.outputs.version }}
+  taut-path:
+    description: 'Path to the installed taut executable.'
+    value: ${{ steps.install-unix.outputs.taut-path || steps.install-win.outputs.taut-path }}
+  std-dir:
+    description: 'Path to the installed Taut standard library (TAUT_STD_DIR).'
+    value: ${{ steps.install-unix.outputs.std-dir || steps.install-win.outputs.std-dir }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install Taut (Linux / macOS)
+      id: install-unix
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPO: ${{ inputs.repo }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        set -euo pipefail
+
+        case "${RUNNER_OS}" in
+          macOS) OS_PART="apple-darwin" ;;
+          Linux) OS_PART="unknown-linux-gnu" ;;
+          *) echo "::error::Unsupported OS ${RUNNER_OS}"; exit 1 ;;
+        esac
+
+        case "${RUNNER_ARCH}" in
+          ARM64) ARCH_PART="aarch64" ;;
+          X64)   ARCH_PART="x86_64" ;;
+          *) echo "::error::Unsupported architecture ${RUNNER_ARCH}"; exit 1 ;;
+        esac
+
+        TARGET="${ARCH_PART}-${OS_PART}"
+        AUTH_HEADER=()
+        if [ -n "${GH_TOKEN}" ]; then
+          AUTH_HEADER=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        TAG="${INPUT_VERSION}"
+        if [ "${TAG}" = "latest" ] || [ -z "${TAG}" ]; then
+          API_URL="https://api.github.com/repos/${INPUT_REPO}/releases?per_page=1"
+          TAG="$(curl -fsSL "${AUTH_HEADER[@]}" "${API_URL}" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          if [ -z "${TAG}" ]; then
+            echo "::error::Failed to resolve latest Taut release from ${INPUT_REPO}"
+            exit 1
+          fi
+        fi
+
+        ARCHIVE="taut-${TAG}-${TARGET}.tar.gz"
+        BASE_URL="https://github.com/${INPUT_REPO}/releases/download/${TAG}"
+        INSTALL_ROOT="${RUNNER_TOOL_CACHE}/taut/${TAG}/${TARGET}"
+        TMP_DIR="$(mktemp -d)"
+        trap 'rm -rf "${TMP_DIR}"' EXIT
+
+        if [ ! -x "${INSTALL_ROOT}/bin/taut" ]; then
+          echo "Downloading ${ARCHIVE} from ${INPUT_REPO}..."
+          curl -fsSL "${AUTH_HEADER[@]}" "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"
+          curl -fsSL "${AUTH_HEADER[@]}" "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+
+          EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+          if [ -z "${EXPECTED}" ]; then
+            echo "::error::${ARCHIVE} missing from SHA256SUMS.txt"
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+          else
+            ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{print $1}')"
+          fi
+          if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+            echo "::error::SHA-256 mismatch for ${ARCHIVE} (expected ${EXPECTED}, got ${ACTUAL})"
+            exit 1
+          fi
+          echo "Verified SHA-256: ${ACTUAL}"
+
+          mkdir -p "${INSTALL_ROOT}"
+          tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
+          cp -R "${TMP_DIR}/taut-${TAG}-${TARGET}/"* "${INSTALL_ROOT}/"
+          chmod +x "${INSTALL_ROOT}/bin/taut" "${INSTALL_ROOT}/bin/taut-llm" "${INSTALL_ROOT}/bin/taut-dist"
+        fi
+
+        echo "${INSTALL_ROOT}/bin" >> "${GITHUB_PATH}"
+        echo "TAUT_STD_DIR=${INSTALL_ROOT}/share/taut/std" >> "${GITHUB_ENV}"
+        echo "version=${TAG}" >> "${GITHUB_OUTPUT}"
+        echo "taut-path=${INSTALL_ROOT}/bin/taut" >> "${GITHUB_OUTPUT}"
+        echo "std-dir=${INSTALL_ROOT}/share/taut/std" >> "${GITHUB_OUTPUT}"
+        "${INSTALL_ROOT}/bin/taut" --version
+
+    - name: Install Taut (Windows)
+      id: install-win
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPO: ${{ inputs.repo }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $Target = "x86_64-pc-windows-msvc"
+        $Headers = @{}
+        if ($env:GH_TOKEN) { $Headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+
+        $Tag = $env:INPUT_VERSION
+        if (-not $Tag -or $Tag -eq "latest") {
+            $Releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$($env:INPUT_REPO)/releases?per_page=1" -Headers $Headers
+            if (-not $Releases -or $Releases.Count -lt 1) {
+                throw "Failed to resolve latest Taut release from $($env:INPUT_REPO)"
+            }
+            $Tag = $Releases[0].tag_name
+        }
+
+        $Archive = "taut-$Tag-$Target.zip"
+        $BaseUrl = "https://github.com/$($env:INPUT_REPO)/releases/download/$Tag"
+        $InstallRoot = Join-Path $env:RUNNER_TOOL_CACHE "taut\$Tag\$Target"
+        $TmpDir = Join-Path $env:RUNNER_TEMP ("taut-" + [System.Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+
+        try {
+            if (-not (Test-Path (Join-Path $InstallRoot "bin\taut.exe"))) {
+                $ArchivePath = Join-Path $TmpDir $Archive
+                $SumsPath = Join-Path $TmpDir "SHA256SUMS.txt"
+                Invoke-WebRequest -Uri "$BaseUrl/$Archive" -Headers $Headers -OutFile $ArchivePath
+                Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -Headers $Headers -OutFile $SumsPath
+
+                $Expected = $null
+                foreach ($line in Get-Content $SumsPath) {
+                    if ($line -match "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($Archive))$") {
+                        $Expected = $Matches[1].ToLowerInvariant()
+                        break
+                    }
+                }
+                if (-not $Expected) { throw "$Archive missing from SHA256SUMS.txt" }
+                $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($Expected -ne $Actual) { throw "SHA-256 mismatch for $Archive" }
+                Write-Host "Verified SHA-256: $Actual"
+
+                New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+                Expand-Archive -Path $ArchivePath -DestinationPath $InstallRoot -Force
+            }
+        }
+        finally {
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
+        }
+
+        $BinDir = Join-Path $InstallRoot "bin"
+        $StdDir = Join-Path $InstallRoot "share\taut\std"
+        Add-Content -Path $env:GITHUB_PATH -Value $BinDir
+        Add-Content -Path $env:GITHUB_ENV -Value "TAUT_STD_DIR=$StdDir"
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$Tag"
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "taut-path=$(Join-Path $BinDir 'taut.exe')"
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "std-dir=$StdDir"
+        & (Join-Path $BinDir "taut.exe") --version
+
+    - name: Install optional Z3 / LLVM (Linux)
+      if: runner.os == 'Linux' && (inputs.install-z3 == 'true' || inputs.install-llvm == 'true')
+      shell: bash
+      run: |
+        PKGS=()
+        if [ "${{ inputs.install-z3 }}" = "true" ] && ! command -v z3 >/dev/null 2>&1; then
+          PKGS+=(z3)
+        fi
+        if [ "${{ inputs.install-llvm }}" = "true" ] && ! command -v clang >/dev/null 2>&1; then
+          PKGS+=(llvm clang)
+        fi
+        if [ "${#PKGS[@]}" -gt 0 ]; then
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "${PKGS[@]}"
+        fi
+
+    - name: Install optional Z3 / LLVM (macOS)
+      if: runner.os == 'macOS' && (inputs.install-z3 == 'true' || inputs.install-llvm == 'true')
+      shell: bash
+      run: |
+        if [ "${{ inputs.install-z3 }}" = "true" ] && ! command -v z3 >/dev/null 2>&1; then
+          brew install z3
+        fi
+        if [ "${{ inputs.install-llvm }}" = "true" ] && ! command -v opt >/dev/null 2>&1; then
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "${GITHUB_PATH}"
+        fi
+
+    - name: Install optional Z3 (Windows)
+      if: runner.os == 'Windows' && inputs.install-z3 == 'true'
+      shell: pwsh
+      run: |
+        if (-not (Get-Command z3 -ErrorAction SilentlyContinue)) {
+          choco install -y z3 --no-progress
+        }

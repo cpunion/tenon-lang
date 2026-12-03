@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tenon Playground: run the Tenon compiler, L0 verifier, ghost non-interference checker, and Shared-MIR model checker right in your browser.">
+  <meta name="description" content="Taut Playground: run the Taut compiler, L0 verifier, ghost non-interference checker, and Shared-MIR model checker right in your browser.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Playground — Tenon</title>
+  <title>Playground — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <link rel="stylesheet" href="./playground.css">
@@ -18,7 +18,7 @@
   <a class="skip-link" href="#main">Skip to playground</a>
   <header class="site-header">
     <nav class="container-wide topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="../guide/">Guide</a></li>
@@ -26,8 +26,9 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="../stdlib/">Stdlib</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="./" aria-current="page">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -39,8 +40,9 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="../stdlib/">Standard Library</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="./" aria-current="page">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -50,7 +52,7 @@
       <div class="container-wide pg-toolbar-inner">
         <div class="pg-group">
           <label for="pg-preset" style="font-size:.84rem;font-weight:700;color:var(--muted);">Preset</label>
-          <select id="pg-preset" class="pg-select" aria-label="Select Tenon example preset"></select>
+          <select id="pg-preset" class="pg-select" aria-label="Select Taut example preset"></select>
           <span id="pg-status" class="pg-status" data-state="loading">
             <span class="pg-status-dot" aria-hidden="true"></span>
             <span id="pg-status-text">Loading compiler...</span>
@@ -64,29 +66,29 @@
           <button type="button" class="button button-ghost button-sm" data-pg-action="mir">MIR</button>
           <button type="button" class="button button-ghost button-sm" data-pg-action="format" title="Format source (Ctrl/Cmd+Shift+F)">Format</button>
           <button type="button" class="button button-ghost button-sm" id="pg-share">Share URL</button>
-          <button type="button" class="button button-ghost button-sm" id="pg-download">.tn</button>
+          <button type="button" class="button button-ghost button-sm" id="pg-download">.taut</button>
         </div>
       </div>
     </section>
 
     <div class="pg-preset-strip">
       <div class="container-wide pg-preset-desc">
-        <div id="pg-preset-desc">Interactive Tenon compiler &amp; verifier running locally in your browser with zero server calls.</div>
+        <div id="pg-preset-desc">Interactive Taut compiler &amp; verifier running locally in your browser with zero server calls.</div>
         <div style="font-family:var(--mono);font-size:.78rem;">Shortcuts: <code>⌘/Ctrl+Enter</code> Run · <code>⌘/Ctrl+⇧+Enter</code> Model Check · <code>⌘/Ctrl+⇧+F</code> Format</div>
       </div>
     </div>
 
-    <section class="pg-workspace" aria-label="Tenon code editor and verification output">
+    <section class="pg-workspace" aria-label="Taut code editor and verification output">
       <div class="pg-pane pg-editor-pane">
         <div class="pg-pane-head">
-          <span class="file-name"><span class="file-mark" aria-hidden="true"></span>playground.tn</span>
+          <span class="file-name"><span class="file-mark" aria-hidden="true"></span>playground.taut</span>
           <span id="pg-cursor" style="font-family:var(--mono);opacity:.8;">Ln 1, Col 1</span>
         </div>
         <div class="pg-editor-wrap">
           <div id="pg-gutter" class="pg-gutter" aria-hidden="true">1</div>
           <div class="pg-code-stack">
             <pre id="pg-highlight" class="pg-highlight" aria-hidden="true"></pre>
-            <textarea id="pg-editor" class="pg-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Tenon source code editor"></textarea>
+            <textarea id="pg-editor" class="pg-textarea" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Taut source code editor"></textarea>
           </div>
         </div>
       </div>
@@ -97,7 +99,7 @@
           <span style="font-family:var(--mono);font-size:.77rem;color:var(--muted);">In-browser: L0 + Ghost + Shared-MIR Model Check + MIR Eval · Local CLI adds Z3/cvc5 &amp; LLVM AOT</span>
         </div>
         <div id="pg-output" class="pg-output-body" aria-live="polite">
-          <div class="pg-banner"><strong>Initializing Tenon compiler...</strong></div>
+          <div class="pg-banner"><strong>Initializing Taut compiler...</strong></div>
         </div>
       </div>
     </section>
@@ -105,14 +107,14 @@
 
   <footer class="site-footer">
     <div class="container-wide footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../guide/">Guide</a>
         <a href="../spec/">Spec</a>
         <a href="../cookbook/">Cookbook</a>
         <a href="../stdlib/">Stdlib</a>
         <a href="../references/">References</a>
-        <a href="https://github.com/cpunion/tenon-lang">GitHub</a>
+        <a href="https://github.com/taut-lang/taut">GitHub</a>
       </div>
       <span>Open source under the MIT License.</span>
     </div>

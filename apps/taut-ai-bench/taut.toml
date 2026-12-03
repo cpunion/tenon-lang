@@ -1,0 +1,6 @@
+[package]
+name = "taut_ai_bench"
+version = "1.0.0"
+
+[config]
+env = "production"

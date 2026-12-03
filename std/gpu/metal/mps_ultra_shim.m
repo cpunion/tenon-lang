@@ -4317,14 +4317,14 @@ int64_t tn_ultra_init(void) {
         NSString* src = [NSString stringWithUTF8String:kUltraMetalKernelsMSL];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (lib == nil) {
-            fprintf(stderr, "[tenon-ultra] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-ultra] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return 0;
         }
         #define MK_PSO(var, nm) do { \
             id<MTLFunction> fn = [lib newFunctionWithName:@nm]; \
-            if (fn == nil) { fprintf(stderr, "[tenon-ultra] missing kernel %s\n", nm); return 0; } \
+            if (fn == nil) { fprintf(stderr, "[taut-ultra] missing kernel %s\n", nm); return 0; } \
             var = [dev newComputePipelineStateWithFunction:fn error:&err]; \
-            if (var == nil) { fprintf(stderr, "[tenon-ultra] pso error %s: %s\n", nm, [[err localizedDescription] UTF8String]); return 0; } \
+            if (var == nil) { fprintf(stderr, "[taut-ultra] pso error %s: %s\n", nm, [[err localizedDescription] UTF8String]); return 0; } \
         } while (0)
         MK_PSO(g_ultra_embed, "ultra_embed_f16");
         MK_PSO(g_ultra_rmsnorm, "ultra_rmsnorm_f16");
@@ -5576,8 +5576,8 @@ int64_t tn_ultra_write_gguf_v3(
     gguf_w_u64(f, 11ULL);       /* kv_count */
 
     /* 2. Standard GGUF v3 KV metadata */
-    gguf_w_kv_u32(f, "tenon.arch", (uint32_t)arch);
-    gguf_w_kv_u32(f, "tenon.quant_mode", (uint32_t)qm);
+    gguf_w_kv_u32(f, "taut.arch", (uint32_t)arch);
+    gguf_w_kv_u32(f, "taut.quant_mode", (uint32_t)qm);
     gguf_w_kv_u32(f, "llama.vocab_size", (uint32_t)vocab);
     gguf_w_kv_u32(f, "llama.embedding_length", (uint32_t)d_model);
     gguf_w_kv_u32(f, "llama.block_count", (uint32_t)n_layers);
@@ -5661,8 +5661,8 @@ int64_t tn_ultra_mmap_gguf_file(int64_t path_cstr, int64_t meta_out_ptr) {
         off += (size_t)klen;
         uint32_t vty = rd_u32(p, &off);
         uint32_t v32 = (vty == 4u) ? rd_u32(p, &off) : 0;
-        if (klen == 10 && memcmp(kstr, "tenon.arch", 10) == 0) out[2] = v32;
-        else if (klen == 16 && memcmp(kstr, "tenon.quant_mode", 16) == 0) out[3] = v32;
+        if (klen == 10 && memcmp(kstr, "taut.arch", 10) == 0) out[2] = v32;
+        else if (klen == 16 && memcmp(kstr, "taut.quant_mode", 16) == 0) out[3] = v32;
         else if (klen == 16 && memcmp(kstr, "llama.vocab_size", 16) == 0) out[4] = v32;
         else if (klen == 22 && memcmp(kstr, "llama.embedding_length", 22) == 0) out[5] = v32;
         else if (klen == 17 && memcmp(kstr, "llama.block_count", 17) == 0) out[6] = v32;

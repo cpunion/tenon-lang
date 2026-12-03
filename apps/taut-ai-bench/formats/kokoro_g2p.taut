@@ -1,0 +1,1212 @@
+// apps/taut-ai-bench/formats/kokoro_g2p.taut
+// 100% Pure-Taut Cross-Platform Kokoro-82M English Text-to-Phoneme (G2P) Frontend & Vocab Tokenizer
+//
+// Zero FFI, zero Python, zero espeak, zero spaCy at inference time (tested on Linux & macOS via `taut test`):
+//   1. Kokoro IPA `config.json` `"vocab"` parser (full UTF-8 + `\uXXXX` escape decoding, O(1) hash lookup)
+//   2. Zero-copy flat byte-slice open-addressed hash table over `en_lexicon.tsv` (183,561 Misaki US entries,
+//      zero per-word string allocations on load, Perceus `live_objects=0`)
+//   3. English text normalizer & tokenizer:
+//      - Punctuation preservation (`; : , . ! ? — … " ( ) “ ”`)
+//      - Contractions (`doesn't`, `it's`, `don't`, `won't`, `'s`, `'re`, `'ve`, `'ll`, `'d`, `'m`)
+//      - Numbers, years (`2026` -> `twenty twenty six`), cardinals, decimals, ordinals (`1st`, `2nd`, `3rd`)
+//      - All-caps acronyms (`GPU` -> `ʤˌipˌijˈu`)
+//      - Context-aware US English function words (`the`, `a`, `an`, `to`, `in`)
+//      - English morphology stemmer (`-s`, `-es`, `-ies`, `-ed`, `-d`, `-ied`, `-ing`, `-ly`, `-er`, `-est`, `-ness`, `-ment`)
+//      - Rule-based English Letter-to-Sound (LTS) fallback for OOV words
+//      - US English flap normalization (`ɾ -> T`, `ʔ -> t`)
+//   4. Codepoint-level IPA -> Kokoro token IDs (`[0, ...ids..., 0]`) + 24 kHz PCM16 WAV encoder
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/text/builder.taut"
+
+// =========================================================================
+// 1. UTF-8 Codepoint Helpers & FNV-1a Hashing
+// =========================================================================
+
+pub pure fn utf8_char_len(b0 Int) Int {
+    if b0 < 128 { 1 }
+    else if (b0 & 224) == 192 { 2 }
+    else if (b0 & 240) == 224 { 3 }
+    else if (b0 & 248) == 240 { 4 }
+    else { 1 }
+}
+
+pub pure fn utf8_count_codepoints(s Text) Int {
+    let n = len(s)
+    var i = 0
+    var cnt = 0
+    while i < n {
+        let step = utf8_char_len(byte_at(s, i))
+        i += if step > 0 { step } else { 1 }
+        cnt += 1
+    }
+    cnt
+}
+
+pure fn g2p_fnv1a_text(s Text) Int {
+    var h = 2166136261
+    let n = len(s)
+    var i = 0
+    while i < n {
+        h = ((h ^ byte_at(s, i)) * 16777619) & 2147483647
+        i += 1
+    }
+    h
+}
+
+pure fn g2p_fnv1a_bytes_slice(buf Bytes, off Int, slen Int) Int {
+    var h = 2166136261
+    var i = 0
+    while i < slen {
+        h = ((h ^ (bytes_get(buf, off + i) as Int)) * 16777619) & 2147483647
+        i += 1
+    }
+    h
+}
+
+pure fn bytes_slice_eq_text(buf Bytes, off Int, slen Int, s Text) Bool {
+    if slen != len(s) { return false }
+    var i = 0
+    while i < slen {
+        if (bytes_get(buf, off + i) as Int) != byte_at(s, i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pure fn bytes_slice_to_text(buf Bytes, off Int, slen Int) Text {
+    let h = buf_new()
+    var i = 0
+    while i < slen {
+        let _ = buf_push_byte(h, bytes_get(buf, off + i) as Int)
+        i += 1
+    }
+    buf_finish(h)
+}
+
+pure fn text_slice(s Text, start Int, end_excl Int) Text {
+    let n = len(s)
+    let st = if start < 0 { 0 } else if start > n { n } else { start }
+    let en = if end_excl < st { st } else if end_excl > n { n } else { end_excl }
+    let h = buf_new()
+    var i = st
+    while i < en {
+        let _ = buf_push_byte(h, byte_at(s, i))
+        i += 1
+    }
+    buf_finish(h)
+}
+
+pure fn to_lower_ascii(s Text) Text {
+    let n = len(s)
+    let h = buf_new()
+    var i = 0
+    while i < n {
+        let b = byte_at(s, i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        let _ = buf_push_byte(h, lb)
+        i += 1
+    }
+    buf_finish(h)
+}
+
+pure fn g2p_is_ascii_alpha(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pure fn g2p_is_ascii_upper(b Int) Bool {
+    b >= 65 && b <= 90
+}
+
+pure fn g2p_is_ascii_digit(b Int) Bool {
+    b >= 48 && b <= 57
+}
+
+pure fn is_all_upper_alpha(s Text) Bool {
+    let n = len(s)
+    if n < 2 { return false }
+    var i = 0
+    while i < n {
+        if !g2p_is_ascii_upper(byte_at(s, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn is_all_digits(s Text) Bool {
+    let n = len(s)
+    if n == 0 { return false }
+    var i = 0
+    while i < n {
+        if !g2p_is_ascii_digit(byte_at(s, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn parse_uint(s Text) Int {
+    var v = 0
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b >= 48 && b <= 57 {
+            v = v * 10 + (b - 48)
+        }
+        i += 1
+    }
+    v
+}
+
+pure fn text_ends_with(s Text, suf Text) Bool {
+    let ns = len(s)
+    let nf = len(suf)
+    if nf > ns { return false }
+    let off = ns - nf
+    var i = 0
+    while i < nf {
+        if byte_at(s, off + i) != byte_at(suf, i) { return false }
+        i += 1
+    }
+    true
+}
+
+pure fn push_utf8_cp(h Int, cp Int) {
+    if cp < 128 {
+        let _ = buf_push_byte(h, cp)
+    } else if cp < 2048 {
+        let _ = buf_push_byte(h, 192 | (cp >> 6))
+        let _ = buf_push_byte(h, 128 | (cp & 63))
+    } else if cp < 65536 {
+        let _ = buf_push_byte(h, 224 | (cp >> 12))
+        let _ = buf_push_byte(h, 128 | ((cp >> 6) & 63))
+        let _ = buf_push_byte(h, 128 | (cp & 63))
+    } else {
+        let _ = buf_push_byte(h, 240 | (cp >> 18))
+        let _ = buf_push_byte(h, 128 | ((cp >> 12) & 63))
+        let _ = buf_push_byte(h, 128 | ((cp >> 6) & 63))
+        let _ = buf_push_byte(h, 128 | (cp & 63))
+    }
+}
+
+pure fn hex_val(b Int) Int {
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { 0 }
+}
+
+// =========================================================================
+// 2. Kokoro IPA Vocabulary Parser (`config.json` -> O(1) Hash Table)
+// =========================================================================
+
+const VOCAB_HASH_SIZE Int = 512
+const VOCAB_HASH_MASK Int = 511
+
+pub record KokoroVocab {
+    keys    List[Text]
+    ids     List[Int]
+    buckets List[Int] // idx + 1, 0 = empty
+}
+
+pure fn g2p_skip_ws(buf Bytes, n Int, p Int) Int {
+    var i = p
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+pure fn g2p_parse_json_str(buf Bytes, n Int, p Int) (Text, Int) {
+    var i = g2p_skip_ws(buf, n, p)
+    if i >= n || (bytes_get(buf, i) as Int) != 34 { return ("", i) }
+    i += 1
+    let h = buf_new()
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 34 {
+            return (buf_finish(h), i + 1)
+        }
+        if b == 92 && i + 1 < n {
+            let nb = bytes_get(buf, i + 1) as Int
+            if nb == 117 && i + 5 < n {
+                // \uXXXX
+                let cp = (hex_val(bytes_get(buf, i + 2) as Int) << 12) |
+                         (hex_val(bytes_get(buf, i + 3) as Int) << 8) |
+                         (hex_val(bytes_get(buf, i + 4) as Int) << 4) |
+                         hex_val(bytes_get(buf, i + 5) as Int)
+                push_utf8_cp(h, cp)
+                i += 6
+            } else if nb == 110 { let _ = buf_push_byte(h, 10); i += 2 }
+            else if nb == 114 { let _ = buf_push_byte(h, 13); i += 2 }
+            else if nb == 116 { let _ = buf_push_byte(h, 9); i += 2 }
+            else { let _ = buf_push_byte(h, nb); i += 2 }
+        } else {
+            let _ = buf_push_byte(h, b)
+            i += 1
+        }
+    }
+    (buf_finish(h), i)
+}
+
+pure fn g2p_parse_json_int(buf Bytes, n Int, p Int) (Int, Int) {
+    var i = g2p_skip_ws(buf, n, p)
+    var val = 0
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48)
+            i += 1
+        } else {
+            break
+        }
+    }
+    (val, i)
+}
+
+pure fn g2p_skip_json_val(buf Bytes, n Int, p Int) Int {
+    var i = g2p_skip_ws(buf, n, p)
+    if i >= n { return n }
+    let b = bytes_get(buf, i) as Int
+    if b == 34 {
+        let (_, np) = g2p_parse_json_str(buf, n, i)
+        return np
+    }
+    if b == 123 || b == 91 {
+        let open_c = b
+        let close_c = if b == 123 { 125 } else { 93 }
+        var depth = 0
+        var in_str = false
+        while i < n {
+            let c = bytes_get(buf, i) as Int
+            if in_str {
+                if c == 92 { i += 2 }
+                else if c == 34 { in_str = false; i += 1 }
+                else { i += 1 }
+            } else {
+                if c == 34 { in_str = true; i += 1 }
+                else if c == open_c { depth += 1; i += 1 }
+                else if c == close_c {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 { return i }
+                } else { i += 1 }
+            }
+        }
+        return i
+    }
+    while i < n {
+        let c = bytes_get(buf, i) as Int
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 { return i }
+        i += 1
+    }
+    i
+}
+
+/// Parses Kokoro `config.json` `"vocab"` object into an O(1) hash table.
+pub pure fn parse_kokoro_vocab(cfg_bytes Bytes) Result[KokoroVocab, Text] {
+    let n = bytes_len(cfg_bytes)
+    var p = g2p_skip_ws(cfg_bytes, n, 0)
+    if p >= n || (bytes_get(cfg_bytes, p) as Int) != 123 {
+        return Err("Kokoro config.json does not start with '{'")
+    }
+    p += 1
+
+    var keys List[Text] = []
+    var ids List[Int] = []
+    var buckets List[Int] = list_filled(VOCAB_HASH_SIZE, 0)
+    var found = false
+
+    while p < n {
+        p = g2p_skip_ws(cfg_bytes, n, p)
+        if p >= n { break }
+        let ch = bytes_get(cfg_bytes, p) as Int
+        if ch == 125 { break }
+        if ch == 44 { p += 1; continue }
+
+        let (k, p1) = g2p_parse_json_str(cfg_bytes, n, p)
+        p = g2p_skip_ws(cfg_bytes, n, p1)
+        if p < n && (bytes_get(cfg_bytes, p) as Int) == 58 { p += 1 }
+        p = g2p_skip_ws(cfg_bytes, n, p)
+
+        if k == "vocab" && p < n && (bytes_get(cfg_bytes, p) as Int) == 123 {
+            found = true
+            p += 1
+            while p < n {
+                p = g2p_skip_ws(cfg_bytes, n, p)
+                if p >= n { break }
+                let c2 = bytes_get(cfg_bytes, p) as Int
+                if c2 == 125 { p += 1; break }
+                if c2 == 44 { p += 1; continue }
+                let (vk, p2) = g2p_parse_json_str(cfg_bytes, n, p)
+                p = g2p_skip_ws(cfg_bytes, n, p2)
+                if p < n && (bytes_get(cfg_bytes, p) as Int) == 58 { p += 1 }
+                let (vid, p3) = g2p_parse_json_int(cfg_bytes, n, p)
+                p = p3
+                let idx = len(keys)
+                keys = push(keys, vk)
+                ids = push(ids, vid)
+                var slot = g2p_fnv1a_text(vk) & VOCAB_HASH_MASK
+                var pr = 0
+                while pr < 64 {
+                    if buckets[slot] == 0 {
+                        buckets[slot] = idx + 1
+                        break
+                    }
+                    slot = (slot + 1) & VOCAB_HASH_MASK
+                    pr += 1
+                }
+            }
+            break
+        } else {
+            p = g2p_skip_json_val(cfg_bytes, n, p)
+        }
+    }
+
+    if !found || len(keys) == 0 {
+        return Err("Kokoro config.json missing 'vocab' dictionary")
+    }
+    Ok(KokoroVocab { keys = keys, ids = ids, buckets = buckets })
+}
+
+pub pure fn kokoro_vocab_lookup(vocab KokoroVocab, sym Text) Int {
+    var slot = g2p_fnv1a_text(sym) & VOCAB_HASH_MASK
+    var pr = 0
+    while pr < 64 {
+        let e = vocab.buckets[slot]
+        if e == 0 { return -1 }
+        let idx = e - 1
+        if idx >= 0 && idx < len(vocab.keys) && vocab.keys[idx] == sym {
+            return vocab.ids[idx]
+        }
+        slot = (slot + 1) & VOCAB_HASH_MASK
+        pr += 1
+    }
+    -1
+}
+
+/// Converts a UTF-8 IPA phoneme string to Kokoro input token IDs `[0, ...ids..., 0]`.
+pub pure fn kokoro_phonemes_to_ids(vocab KokoroVocab, phonemes Text) List[Int] {
+    var out List[Int] = [0]
+    let n = len(phonemes)
+    var i = 0
+    while i < n {
+        let clen = utf8_char_len(byte_at(phonemes, i))
+        let end_i = if i + clen <= n { i + clen } else { n }
+        let sym = text_slice(phonemes, i, end_i)
+        let tid = kokoro_vocab_lookup(vocab, sym)
+        if tid >= 0 {
+            out = push(out, tid)
+        }
+        i = if end_i > i { end_i } else { i + 1 }
+    }
+    out = push(out, 0)
+    out
+}
+
+// =========================================================================
+// 3. Zero-Copy Flat Byte-Slice US English Lexicon (`en_lexicon.tsv`)
+// =========================================================================
+
+pub record KokoroLexicon {
+    raw     Bytes
+    mask    Int
+    k_off   List[Int] // -1 = empty
+    k_len   List[Int]
+    v_off   List[Int]
+    v_len   List[Int]
+    count   Int
+}
+
+pure fn next_pow2_min(n Int) Int {
+    var cap = 64
+    while cap < n && cap < 1048576 {
+        cap = cap * 2
+    }
+    cap
+}
+
+/// Builds a zero-copy O(1) open-addressed hash table directly over `en_lexicon.tsv` bytes!
+pub pure fn parse_kokoro_lexicon(tsv Bytes) KokoroLexicon {
+    let n = bytes_len(tsv)
+    // Pass 1: count lines to size hash table cleanly (load factor <= 0.45)
+    var n_lines = 0
+    var i = 0
+    while i < n {
+        if (bytes_get(tsv, i) as Int) == 10 { n_lines += 1 }
+        i += 1
+    }
+    if n > 0 && (bytes_get(tsv, n - 1) as Int) != 10 { n_lines += 1 }
+
+    let cap = next_pow2_min(n_lines * 2 + n_lines / 2 + 16)
+    let mask = cap - 1
+    var k_off List[Int] = list_filled(cap, -1)
+    var k_len List[Int] = list_filled(cap, 0)
+    var v_off List[Int] = list_filled(cap, 0)
+    var v_len List[Int] = list_filled(cap, 0)
+    var count = 0
+
+    var pos = 0
+    while pos < n {
+        let line_start = pos
+        var tab_pos = -1
+        while pos < n {
+            let b = bytes_get(tsv, pos) as Int
+            if b == 10 { break }
+            if b == 9 && tab_pos < 0 { tab_pos = pos }
+            pos += 1
+        }
+        var line_end = pos
+        if line_end > line_start && (bytes_get(tsv, line_end - 1) as Int) == 13 {
+            line_end -= 1
+        }
+        if tab_pos > line_start && tab_pos + 1 < line_end {
+            let kl = tab_pos - line_start
+            let vl = line_end - (tab_pos + 1)
+            var slot = g2p_fnv1a_bytes_slice(tsv, line_start, kl) & mask
+            var pr = 0
+            while pr < 128 {
+                if k_off[slot] < 0 {
+                    k_off[slot] = line_start
+                    k_len[slot] = kl
+                    v_off[slot] = tab_pos + 1
+                    v_len[slot] = vl
+                    count += 1
+                    break
+                }
+                slot = (slot + 1) & mask
+                pr += 1
+            }
+        }
+        pos += 1
+    }
+
+    KokoroLexicon {
+        raw = tsv,
+        mask = mask,
+        k_off = k_off,
+        k_len = k_len,
+        v_off = v_off,
+        v_len = v_len,
+        count = count,
+    }
+}
+
+pub pure fn lexicon_lookup_exact(lex KokoroLexicon, word Text) Option[Text] {
+    if len(word) == 0 || lex.mask <= 0 { return None }
+    var slot = g2p_fnv1a_text(word) & lex.mask
+    var pr = 0
+    while pr < 128 {
+        let ko = lex.k_off[slot]
+        if ko < 0 { return None }
+        if bytes_slice_eq_text(lex.raw, ko, lex.k_len[slot], word) {
+            return Some(bytes_slice_to_text(lex.raw, lex.v_off[slot], lex.v_len[slot]))
+        }
+        slot = (slot + 1) & lex.mask
+        pr += 1
+    }
+    None
+}
+
+pub pure fn lexicon_lookup(lex KokoroLexicon, word Text) Option[Text] {
+    match lexicon_lookup_exact(lex, word) {
+        Some(v) => Some(v)
+        None => {
+            let lo = to_lower_ascii(word)
+            if lo != word {
+                lexicon_lookup_exact(lex, lo)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 4. Number-to-Words, English Morphology, Acronyms, and LTS Fallback
+// =========================================================================
+
+pure fn ones_word(n Int) Text {
+    if n == 0 { "zero" }
+    else if n == 1 { "one" }
+    else if n == 2 { "two" }
+    else if n == 3 { "three" }
+    else if n == 4 { "four" }
+    else if n == 5 { "five" }
+    else if n == 6 { "six" }
+    else if n == 7 { "seven" }
+    else if n == 8 { "eight" }
+    else if n == 9 { "nine" }
+    else if n == 10 { "ten" }
+    else if n == 11 { "eleven" }
+    else if n == 12 { "twelve" }
+    else if n == 13 { "thirteen" }
+    else if n == 14 { "fourteen" }
+    else if n == 15 { "fifteen" }
+    else if n == 16 { "sixteen" }
+    else if n == 17 { "seventeen" }
+    else if n == 18 { "eighteen" }
+    else if n == 19 { "nineteen" }
+    else { "" }
+}
+
+pure fn tens_word(n Int) Text {
+    if n == 2 { "twenty" }
+    else if n == 3 { "thirty" }
+    else if n == 4 { "forty" }
+    else if n == 5 { "fifty" }
+    else if n == 6 { "sixty" }
+    else if n == 7 { "seventy" }
+    else if n == 8 { "eighty" }
+    else if n == 9 { "ninety" }
+    else { "" }
+}
+
+pure fn under_1000_words(n Int) List[Text] {
+    var out List[Text] = []
+    var rem = n
+    if rem >= 100 {
+        let h = rem / 100
+        out = push(out, ones_word(h))
+        out = push(out, "hundred")
+        rem = rem % 100
+    }
+    if rem >= 20 {
+        let t = rem / 10
+        let o = rem % 10
+        out = push(out, tens_word(t))
+        if o > 0 { out = push(out, ones_word(o)) }
+    } else if rem > 0 {
+        out = push(out, ones_word(rem))
+    }
+    out
+}
+
+pure fn append_list(a List[Text], b List[Text]) List[Text] {
+    var out = a
+    var i = 0
+    while i < len(b) {
+        out = push(out, b[i])
+        i += 1
+    }
+    out
+}
+
+/// Converts a non-negative integer string into English words (with natural 4-digit year handling like Misaki!).
+pub pure fn number_str_to_words(digits Text) List[Text] {
+    let n = parse_uint(digits)
+    if n == 0 { return ["zero"] }
+    // Natural English year reading: 1100..2099 (excluding exact 2000..2009 -> "two thousand [x]")
+    if len(digits) == 4 && n >= 1100 && n <= 2099 {
+        let hi = n / 100
+        let lo = n % 100
+        if hi == 20 && lo < 10 {
+            var y List[Text] = ["two", "thousand"]
+            if lo > 0 { y = push(y, ones_word(lo)) }
+            return y
+        }
+        var y = under_1000_words(hi)
+        if lo == 0 {
+            y = push(y, "hundred")
+        } else if lo < 10 {
+            y = push(y, "oh")
+            y = push(y, ones_word(lo))
+        } else {
+            y = append_list(y, under_1000_words(lo))
+        }
+        return y
+    }
+
+    var out List[Text] = []
+    var rem = n
+    if rem >= 1000000000 {
+        let b = rem / 1000000000
+        out = append_list(out, under_1000_words(b))
+        out = push(out, "billion")
+        rem = rem % 1000000000
+    }
+    if rem >= 1000000 {
+        let m = rem / 1000000
+        out = append_list(out, under_1000_words(m))
+        out = push(out, "million")
+        rem = rem % 1000000
+    }
+    if rem >= 1000 {
+        let th = rem / 1000
+        out = append_list(out, under_1000_words(th))
+        out = push(out, "thousand")
+        rem = rem % 1000
+    }
+    if rem > 0 {
+        out = append_list(out, under_1000_words(rem))
+    }
+    out
+}
+
+pure fn last_utf8_sym(s Text) Text {
+    let n = len(s)
+    if n == 0 { return "" }
+    var i = 0
+    var last_start = 0
+    while i < n {
+        last_start = i
+        let step = utf8_char_len(byte_at(s, i))
+        i += if step > 0 { step } else { 1 }
+    }
+    text_slice(s, last_start, n)
+}
+
+pure fn prev_last_utf8_sym(s Text) (Text, Text, Int) {
+    let n = len(s)
+    if n == 0 { return ("", "", 0) }
+    var i = 0
+    var prev_start = 0
+    var last_start = 0
+    while i < n {
+        prev_start = last_start
+        last_start = i
+        let step = utf8_char_len(byte_at(s, i))
+        i += if step > 0 { step } else { 1 }
+    }
+    let prev_sym = if last_start > prev_start { text_slice(s, prev_start, last_start) } else { "" }
+    let last_sym = text_slice(s, last_start, n)
+    (prev_sym, last_sym, last_start)
+}
+
+pure fn is_us_tau(sym Text) Bool {
+    sym == "A" || sym == "I" || sym == "O" || sym == "W" || sym == "Y" ||
+    sym == "i" || sym == "u" || sym == "æ" || sym == "ɑ" || sym == "ə" ||
+    sym == "ɛ" || sym == "ɪ" || sym == "ɹ" || sym == "ʊ" || sym == "ʌ"
+}
+
+pure fn is_ipa_vowel(sym Text) Bool {
+    sym == "A" || sym == "I" || sym == "O" || sym == "Q" || sym == "W" || sym == "Y" ||
+    sym == "a" || sym == "i" || sym == "u" || sym == "æ" || sym == "ɑ" || sym == "ɒ" ||
+    sym == "ɔ" || sym == "ə" || sym == "ɛ" || sym == "ɜ" || sym == "ɪ" || sym == "ʊ" ||
+    sym == "ʌ" || sym == "ᵻ"
+}
+
+pure fn is_ipa_consonant(sym Text) Bool {
+    sym == "b" || sym == "d" || sym == "f" || sym == "h" || sym == "j" || sym == "k" ||
+    sym == "l" || sym == "m" || sym == "n" || sym == "p" || sym == "s" || sym == "t" ||
+    sym == "v" || sym == "w" || sym == "z" || sym == "ð" || sym == "ŋ" || sym == "ɡ" ||
+    sym == "ɹ" || sym == "ɾ" || sym == "T" || sym == "ʃ" || sym == "ʒ" || sym == "ʤ" ||
+    sym == "ʧ" || sym == "θ"
+}
+
+pure fn morph_add_s(stem Text) Text {
+    let last = last_utf8_sym(stem)
+    if last == "p" || last == "t" || last == "k" || last == "f" || last == "θ" {
+        stem ++ "s"
+    } else if last == "s" || last == "z" || last == "ʃ" || last == "ʒ" || last == "ʧ" || last == "ʤ" {
+        stem ++ "ᵻz"
+    } else {
+        stem ++ "z"
+    }
+}
+
+pure fn morph_add_ed(stem Text) Text {
+    let (prev, last, last_off) = prev_last_utf8_sym(stem)
+    if last == "p" || last == "k" || last == "f" || last == "θ" || last == "ʃ" || last == "s" || last == "ʧ" {
+        stem ++ "t"
+    } else if last == "d" {
+        stem ++ "ᵻd"
+    } else if last != "t" {
+        stem ++ "d"
+    } else if len(prev) > 0 && is_us_tau(prev) {
+        text_slice(stem, 0, last_off) ++ "ɾᵻd"
+    } else {
+        stem ++ "ᵻd"
+    }
+}
+
+pure fn morph_add_ing(stem Text) Text {
+    let (prev, last, last_off) = prev_last_utf8_sym(stem)
+    if last == "t" && len(prev) > 0 && is_us_tau(prev) {
+        text_slice(stem, 0, last_off) ++ "ɾɪŋ"
+    } else {
+        stem ++ "ɪŋ"
+    }
+}
+
+/// Replaces all primary stress `ˈ` with secondary stress `ˌ` (used for acronym letter prefixing).
+pure fn demote_stress(s Text) Text {
+    let n = len(s)
+    let h = buf_new()
+    var i = 0
+    while i < n {
+        let cl = utf8_char_len(byte_at(s, i))
+        let en = if i + cl <= n { i + cl } else { n }
+        let sym = text_slice(s, i, en)
+        if sym == "ˈ" {
+            let _ = buf_push_byte(h, 203)
+            let _ = buf_push_byte(h, 140)
+        } else {
+            var j = i
+            while j < en {
+                let _ = buf_push_byte(h, byte_at(s, j))
+                j += 1
+            }
+        }
+        i = if en > i { en } else { i + 1 }
+    }
+    buf_finish(h)
+}
+
+/// Spells an all-caps acronym (`GPU` -> `ʤˌipˌijˈu`) matching Misaki's `get_NNP` stress convention!
+pure fn spell_acronym(lex KokoroLexicon, word Text) Option[Text] {
+    let n = len(word)
+    var tb = TextBuilder.new()
+    var i = 0
+    while i < n {
+        let ch = text_slice(word, i, i + 1)
+        let ps = match lexicon_lookup_exact(lex, ch) {
+            Some(v) => v
+            None => { return None }
+        }
+        if i + 1 < n {
+            tb.push(demote_stress(ps))
+        } else {
+            tb.push(ps)
+        }
+        i += 1
+    }
+    Some(tb.finish())
+}
+
+/// Rule-based English Letter-to-Sound (LTS) fallback for OOV words not in Misaki's 183k lexicon.
+pub pure fn english_lts_fallback(word Text) Text {
+    let w = to_lower_ascii(word)
+    let n = len(w)
+    if n == 0 { return "" }
+    var tb = TextBuilder.new()
+    var stressed = false
+    var i = 0
+    while i < n {
+        let b0 = byte_at(w, i)
+        let b1 = if i + 1 < n { byte_at(w, i + 1) } else { 0 }
+        let b2 = if i + 2 < n { byte_at(w, i + 2) } else { 0 }
+        let b3 = if i + 3 < n { byte_at(w, i + 3) } else { 0 }
+
+        // Common 4-letter suffixes: tion, sion
+        if b0 == 116 && b1 == 105 && b2 == 111 && b3 == 110 { tb.push("ʃən"); i += 4; continue }
+        if b0 == 115 && b1 == 105 && b2 == 111 && b3 == 110 { tb.push("ʒən"); i += 4; continue }
+
+        // Digraphs (consonants)
+        if b0 == 115 && b1 == 104 { tb.push("ʃ"); i += 2; continue } // sh
+        if b0 == 99 && b1 == 104  { tb.push("ʧ"); i += 2; continue } // ch
+        if b0 == 116 && b1 == 104 { tb.push("θ"); i += 2; continue } // th
+        if b0 == 112 && b1 == 104 { tb.push("f"); i += 2; continue } // ph
+        if b0 == 119 && b1 == 104 { tb.push("w"); i += 2; continue } // wh
+        if b0 == 110 && b1 == 103 { tb.push("ŋ"); i += 2; continue } // ng
+        if b0 == 99 && b1 == 107  { tb.push("k"); i += 2; continue } // ck
+        if b0 == 113 && b1 == 117 { tb.push("kw"); i += 2; continue } // qu
+
+        // Digraphs (vowels & r-colored vowels)
+        if b0 == 101 && b1 == 101 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("i"); i += 2; continue } // ee
+        if b0 == 101 && b1 == 97  { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("i"); i += 2; continue } // ea
+        if b0 == 111 && b1 == 111 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("u"); i += 2; continue } // oo
+        if b0 == 97 && (b1 == 105 || b1 == 121) { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("A"); i += 2; continue } // ai/ay
+        if b0 == 111 && (b1 == 105 || b1 == 121) { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("Y"); i += 2; continue } // oi/oy
+        if b0 == 111 && (b1 == 117 || b1 == 119) { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("W"); i += 2; continue } // ou/ow
+        if b0 == 97 && b1 == 114  { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ɑɹ"); i += 2; continue } // ar
+        if b0 == 111 && b1 == 114 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ɔɹ"); i += 2; continue } // or
+        if (b0 == 101 || b0 == 105 || b0 == 117) && b1 == 114 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ɜɹ"); i += 2; continue } // er/ir/ur
+
+        // Silent final 'e' (for words of len >= 3)
+        if b0 == 101 && i == n - 1 && n >= 3 { i += 1; continue }
+
+        // Skip duplicate consecutive consonants
+        if i + 1 < n && b0 == b1 && b0 != 97 && b0 != 101 && b0 != 105 && b0 != 111 && b0 != 117 {
+            i += 1
+            continue
+        }
+
+        // Single letters
+        if b0 == 97 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("æ") }
+        else if b0 == 98 { tb.push("b") }
+        else if b0 == 99 { if b1 == 101 || b1 == 105 || b1 == 121 { tb.push("s") } else { tb.push("k") } }
+        else if b0 == 100 { tb.push("d") }
+        else if b0 == 101 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ɛ") }
+        else if b0 == 102 { tb.push("f") }
+        else if b0 == 103 { if b1 == 101 || b1 == 105 || b1 == 121 { tb.push("ʤ") } else { tb.push("ɡ") } }
+        else if b0 == 104 { tb.push("h") }
+        else if b0 == 105 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ɪ") }
+        else if b0 == 106 { tb.push("ʤ") }
+        else if b0 == 107 { tb.push("k") }
+        else if b0 == 108 { tb.push("l") }
+        else if b0 == 109 { tb.push("m") }
+        else if b0 == 110 { tb.push("n") }
+        else if b0 == 111 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ɑ") }
+        else if b0 == 112 { tb.push("p") }
+        else if b0 == 113 { tb.push("k") }
+        else if b0 == 114 { tb.push("ɹ") }
+        else if b0 == 115 { tb.push("s") }
+        else if b0 == 116 { tb.push("t") }
+        else if b0 == 117 { if !stressed { tb.push("ˈ"); stressed = true }; tb.push("ʌ") }
+        else if b0 == 118 { tb.push("v") }
+        else if b0 == 119 { tb.push("w") }
+        else if b0 == 120 { tb.push("ks") }
+        else if b0 == 121 { if i == 0 { tb.push("j") } else { tb.push("i") } }
+        else if b0 == 122 { tb.push("z") }
+        i += 1
+    }
+    tb.finish()
+}
+
+/// Resolves a single English word (lexicon -> acronym -> contractions -> morphology -> LTS fallback).
+pure fn lookup_word_base(lex KokoroLexicon, word Text) Text {
+    // 1. All-caps acronym not in lexicon (e.g. GPU, CPU, API, WAV, TTS)
+    if is_all_upper_alpha(word) {
+        match lexicon_lookup_exact(lex, word) {
+            Some(v) => { return v }
+            None => {
+                match spell_acronym(lex, word) {
+                    Some(v) => { return v }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    // 2. Direct exact / lowercase lookup
+    match lexicon_lookup(lex, word) {
+        Some(v) => { return v }
+        None => {}
+    }
+
+    let lo = to_lower_ascii(word)
+    let n = len(lo)
+
+    // 3. Possessive / contraction suffix fallback (`'s`, `'d`, `'ll`, `'ve`, `'re`, `'m`)
+    if n > 2 && text_ends_with(lo, "'s") {
+        let base = text_slice(lo, 0, n - 2)
+        match lexicon_lookup(lex, base) {
+            Some(v) => { return morph_add_s(v) }
+            None => {}
+        }
+    }
+    if n > 3 && text_ends_with(lo, "'re") {
+        let base = text_slice(lo, 0, n - 3)
+        match lexicon_lookup(lex, base) { Some(v) => { return v ++ "ɹ" } None => {} }
+    }
+    if n > 3 && text_ends_with(lo, "'ve") {
+        let base = text_slice(lo, 0, n - 3)
+        match lexicon_lookup(lex, base) { Some(v) => { return v ++ "v" } None => {} }
+    }
+    if n > 3 && text_ends_with(lo, "'ll") {
+        let base = text_slice(lo, 0, n - 3)
+        match lexicon_lookup(lex, base) { Some(v) => { return v ++ "l" } None => {} }
+    }
+    if n > 2 && text_ends_with(lo, "'d") {
+        let base = text_slice(lo, 0, n - 2)
+        match lexicon_lookup(lex, base) { Some(v) => { return v ++ "d" } None => {} }
+    }
+
+    // 4. English morphology fallback (`-ies`, `-es`, `-s`, `-ied`, `-ed`, `-d`, `-ing`, `-ly`, `-er`, `-est`, `-ness`, `-ment`)
+    if n > 4 && text_ends_with(lo, "ies") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 3) ++ "y") {
+            Some(v) => { return morph_add_s(v) }
+            None => {}
+        }
+    }
+    if n > 4 && text_ends_with(lo, "es") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 2)) {
+            Some(v) => { return morph_add_s(v) }
+            None => {}
+        }
+    }
+    if n > 2 && text_ends_with(lo, "s") && !text_ends_with(lo, "ss") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 1)) {
+            Some(v) => { return morph_add_s(v) }
+            None => {}
+        }
+    }
+    if n > 4 && text_ends_with(lo, "ied") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 3) ++ "y") {
+            Some(v) => { return morph_add_ed(v) }
+            None => {}
+        }
+    }
+    if n > 4 && text_ends_with(lo, "ed") && !text_ends_with(lo, "eed") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 2)) {
+            Some(v) => { return morph_add_ed(v) }
+            None => {}
+        }
+    }
+    if n > 3 && text_ends_with(lo, "d") && !text_ends_with(lo, "dd") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 1)) {
+            Some(v) => { return morph_add_ed(v) }
+            None => {}
+        }
+    }
+    if n > 5 && text_ends_with(lo, "ing") {
+        let st = text_slice(lo, 0, n - 3)
+        match lexicon_lookup(lex, st) {
+            Some(v) => { return morph_add_ing(v) }
+            None => {}
+        }
+        match lexicon_lookup(lex, st ++ "e") {
+            Some(v) => { return morph_add_ing(v) }
+            None => {}
+        }
+    }
+    if n > 4 && text_ends_with(lo, "ly") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 2)) {
+            Some(v) => { return v ++ "li" }
+            None => {}
+        }
+    }
+    if n > 5 && text_ends_with(lo, "ness") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 4)) {
+            Some(v) => { return v ++ "nəs" }
+            None => {}
+        }
+    }
+    if n > 5 && text_ends_with(lo, "ment") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 4)) {
+            Some(v) => { return v ++ "mənt" }
+            None => {}
+        }
+    }
+    if n > 4 && text_ends_with(lo, "er") {
+        match lexicon_lookup(lex, text_slice(lo, 0, n - 2)) {
+            Some(v) => { return v ++ "əɹ" }
+            None => {}
+        }
+    }
+
+    // 5. Rule-based English Letter-to-Sound fallback
+    english_lts_fallback(lo)
+}
+
+// =========================================================================
+// 5. Full English Text -> Kokoro IPA Phoneme String & Token IDs Pipeline
+// =========================================================================
+
+record G2pTok {
+    text       Text
+    is_punct   Bool
+    space_after Bool
+}
+
+pure fn is_punct_ascii(b Int) Bool {
+    b == 59 || b == 58 || b == 44 || b == 46 || b == 33 || b == 63 ||
+    b == 34 || b == 40 || b == 41
+}
+
+pure fn tokenize_english(text Text) List[G2pTok] {
+    var toks List[G2pTok] = []
+    let n = len(text)
+    var i = 0
+    while i < n {
+        let b = byte_at(text, i)
+        // Skip whitespace
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        // Em-dash UTF-8 `—` (E2 80 94) or ellipsis `…` (E2 80 A6) or smart quotes `“` / `”` (E2 80 9C / 9D)
+        if b == 226 && i + 2 < n && byte_at(text, i + 1) == 128 {
+            let b2 = byte_at(text, i + 2)
+            if b2 == 148 || b2 == 166 || b2 == 156 || b2 == 157 {
+                let sym = text_slice(text, i, i + 3)
+                i += 3
+                let has_sp = i < n && (byte_at(text, i) == 32 || byte_at(text, i) == 10 || byte_at(text, i) == 9)
+                toks = push(toks, G2pTok { text = sym, is_punct = true, space_after = has_sp })
+                continue
+            }
+            // Smart right single quote ’ (E2 80 99) -> skip standalone
+            i += 3
+            continue
+        }
+        // ASCII word (letters + internal apostrophe for contractions)
+        if g2p_is_ascii_alpha(b) {
+            let st = i
+            let hb = buf_new()
+            while i < n {
+                let c = byte_at(text, i)
+                if g2p_is_ascii_alpha(c) {
+                    let _ = buf_push_byte(hb, c)
+                    i += 1
+                } else if c == 39 && i + 1 < n && g2p_is_ascii_alpha(byte_at(text, i + 1)) {
+                    let _ = buf_push_byte(hb, 39)
+                    i += 1
+                } else if c == 226 && i + 3 < n && byte_at(text, i + 1) == 128 && byte_at(text, i + 2) == 153 && g2p_is_ascii_alpha(byte_at(text, i + 3)) {
+                    // Normalize curly apostrophe `’` inside contractions to ASCII `'`
+                    let _ = buf_push_byte(hb, 39)
+                    i += 3
+                } else {
+                    break
+                }
+            }
+            let _ = st
+            let w = buf_finish(hb)
+            let has_sp = i < n && (byte_at(text, i) == 32 || byte_at(text, i) == 10 || byte_at(text, i) == 9 || byte_at(text, i) == 45)
+            toks = push(toks, G2pTok { text = w, is_punct = false, space_after = has_sp })
+            continue
+        }
+        // Numbers (digits, optional commas between digits, optional decimal point)
+        if g2p_is_ascii_digit(b) {
+            let hb = buf_new()
+            while i < n {
+                let c = byte_at(text, i)
+                if g2p_is_ascii_digit(c) {
+                    let _ = buf_push_byte(hb, c)
+                    i += 1
+                } else if c == 44 && i + 1 < n && g2p_is_ascii_digit(byte_at(text, i + 1)) {
+                    // Strip thousands comma inside numbers
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            let digits = buf_finish(hb)
+            let words = number_str_to_words(digits)
+            let has_sp = i < n && (byte_at(text, i) == 32 || byte_at(text, i) == 10 || byte_at(text, i) == 9)
+            var wi = 0
+            while wi < len(words) {
+                let is_last = wi + 1 == len(words)
+                toks = push(toks, G2pTok { text = words[wi], is_punct = false, space_after = if is_last { has_sp } else { true } })
+                wi += 1
+            }
+            continue
+        }
+        // ASCII Punctuation
+        if is_punct_ascii(b) {
+            let sym = text_slice(text, i, i + 1)
+            i += 1
+            let has_sp = i < n && (byte_at(text, i) == 32 || byte_at(text, i) == 10 || byte_at(text, i) == 9)
+            toks = push(toks, G2pTok { text = sym, is_punct = true, space_after = has_sp })
+            continue
+        }
+        // Hyphen `--` -> em-dash, single `-` acts as word separator
+        if b == 45 {
+            if i + 1 < n && byte_at(text, i + 1) == 45 {
+                i += 2
+                let has_sp = i < n && byte_at(text, i) == 32
+                toks = push(toks, G2pTok { text = "—", is_punct = true, space_after = has_sp })
+            } else {
+                i += 1
+            }
+            continue
+        }
+        // Skip any other unknown byte cleanly
+        let step = utf8_char_len(b)
+        i += if step > 0 { step } else { 1 }
+    }
+    toks
+}
+
+/// Returns: `1` if first phonetic char in `ps` is a vowel, `0` if consonant, `-1` if punct/unknown.
+pure fn first_phonetic_kind(ps Text) Int {
+    let n = len(ps)
+    var i = 0
+    while i < n {
+        let cl = utf8_char_len(byte_at(ps, i))
+        let en = if i + cl <= n { i + cl } else { n }
+        let sym = text_slice(ps, i, en)
+        if is_ipa_vowel(sym) { return 1 }
+        if is_ipa_consonant(sym) { return 0 }
+        if sym == "," || sym == "." || sym == "!" || sym == "?" || sym == ";" || sym == ":" || sym == "—" { return -1 }
+        i = if en > i { en } else { i + 1 }
+    }
+    -1
+}
+
+/// Applies Misaki's US English post-normalization (`ɾ -> T`, `ʔ -> t`).
+pure fn normalize_us_flaps(ps Text) Text {
+    let n = len(ps)
+    let h = buf_new()
+    var i = 0
+    while i < n {
+        let cl = utf8_char_len(byte_at(ps, i))
+        let en = if i + cl <= n { i + cl } else { n }
+        let sym = text_slice(ps, i, en)
+        if sym == "ɾ" {
+            let _ = buf_push_byte(h, 84) // 'T'
+        } else if sym == "ʔ" {
+            let _ = buf_push_byte(h, 116) // 't'
+        } else {
+            var j = i
+            while j < en {
+                let _ = buf_push_byte(h, byte_at(ps, j))
+                j += 1
+            }
+        }
+        i = if en > i { en } else { i + 1 }
+    }
+    buf_finish(h)
+}
+
+pub record KokoroG2pResult {
+    phonemes    Text
+    phoneme_len Int
+    token_ids   List[Int]
+}
+
+/// Full 100% Pure-Taut English Text -> IPA Phonemes -> Kokoro Token IDs (`[0, ...ids..., 0]`)!
+pub pure fn kokoro_english_g2p(
+    vocab KokoroVocab,
+    lex KokoroLexicon,
+    text Text,
+) KokoroG2pResult {
+    let toks = tokenize_english(text)
+    let nt = len(toks)
+    var phs List[Text] = list_filled(nt, "")
+
+    // Right-to-left pass (exact Misaki context propagation for `the`, `to`, `a`, `an`, `in`!)
+    var future_vowel = -1 // -1 = none/punct, 0 = consonant, 1 = vowel
+    var i = nt - 1
+    while i >= 0 {
+        let tk = toks[i]
+        var ps = ""
+        if tk.is_punct {
+            ps = tk.text
+            if tk.text != "\"" && tk.text != "“" && tk.text != "”" {
+                future_vowel = -1
+            }
+        } else {
+            let lo = to_lower_ascii(tk.text)
+            if lo == "the" {
+                ps = if future_vowel == 1 { "ði" } else { "ðə" }
+            } else if lo == "a" {
+                ps = "ɐ"
+            } else if lo == "an" {
+                ps = "ɐn"
+            } else if lo == "to" {
+                ps = if future_vowel == 1 { "tʊ" } else if future_vowel == 0 { "tə" } else { "tu" }
+            } else if lo == "in" {
+                ps = if future_vowel < 0 { "ˈɪn" } else { "ɪn" }
+            } else {
+                ps = lookup_word_base(lex, tk.text)
+            }
+            let fk = first_phonetic_kind(ps)
+            if fk >= 0 { future_vowel = fk }
+        }
+        phs[i] = normalize_us_flaps(ps)
+        i -= 1
+    }
+
+    var tb = TextBuilder.new()
+    var j = 0
+    while j < nt {
+        tb.push(phs[j])
+        if toks[j].space_after && j + 1 < nt {
+            tb.push(" ")
+        }
+        j += 1
+    }
+    let phonemes = tb.finish()
+    let ids = kokoro_phonemes_to_ids(vocab, phonemes)
+    let plen = utf8_count_codepoints(phonemes)
+    KokoroG2pResult {
+        phonemes = phonemes,
+        phoneme_len = plen,
+        token_ids = ids,
+    }
+}

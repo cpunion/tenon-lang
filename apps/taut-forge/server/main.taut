@@ -1,0 +1,265 @@
+// apps/taut-forge/server/main.taut
+// Production Multi-Worker `kqueue`/`epoll` Server Binary for Taut Forge
+//
+// Build & run live interactive server:
+//   ./target/release/taut build --opt O3 -o /tmp/taut_forge apps/taut-forge/server/main.taut
+//   FORGE_ADDR=127.0.0.1:8090 /tmp/taut_forge
+//   Open http://127.0.0.1:8090/
+//
+// Run built-in multi-client high-concurrency benchmark (4 clients x 500 Keep-Alive reqs = 2000 reqs):
+//   FORGE_SELF_BENCH=1 /tmp/taut_forge
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/os/io.taut"
+import "std/sync/sync.taut"
+import "std/encoding/json.taut"
+import "std/net/http.taut"
+import "std/web/router.taut"
+import "std/web/middleware.taut"
+import "std/web/app.taut"
+import "../forge.taut"
+
+pub const FORGE_JWT_SECRET Text = "taut-forge-hs256-prod-secret-2026"
+
+// =========================================================================
+// Declarative Compile-Time Annotated Routes (`@get`, `@post`, `@sse`, `@ws`)
+// =========================================================================
+
+@get("/")
+pub fn dashboard_handler(ctx Context) HttpResponse {
+    http_response(200, "text/html; charset=utf-8", forge_dashboard_html())
+}
+
+@get("/docs")
+pub fn docs_handler(ctx Context) HttpResponse {
+    http_response(200, "text/html; charset=utf-8", forge_docs_html())
+}
+
+@get("/health")
+pub fn health_handler(ctx Context) HttpResponse {
+    ctx.json_raw(200, "{\"status\":\"ok\",\"framework\":\"taut-forge\",\"engine\":\"kqueue/epoll\",\"sqlite\":\"enabled\",\"verified\":true}")
+}
+
+@get("/api/h2-probe")
+pub fn h2_probe_handler(ctx Context) HttpResponse {
+    ctx.json_raw(200, forge_h2_probe_json())
+}
+
+@sse("/api/events")
+pub fn events_sse_handler(ctx Context) HttpResponse {
+    forge_sse_response("telemetry", [
+        "{\"type\":\"boot\",\"framework\":\"taut-forge\",\"status\":\"ready\"}",
+        "{\"type\":\"security\",\"jwt\":\"HS256\",\"rbac\":\"enabled\",\"rate_limit\":\"token-bucket\"}",
+        "{\"type\":\"storage\",\"engine\":\"sqlite3\",\"check_constraints\":true}"
+    ])
+}
+
+@ws("/ws")
+pub fn ws_handler(ctx Context) HttpResponse {
+    forge_ws_upgrade(ctx)
+}
+
+@post("/auth/login")
+pub fn login_handler(ctx Context) HttpResponse {
+    match ctx.json_body[LoginReq]() {
+        Ok(req) => {
+            if req.password != "forge2026" {
+                http_json(401, "{\"error\":\"invalid credentials\"}")
+            } else {
+                let role = if req.username == "admin" { "admin" } else { "user" }
+                let tok = forge_sign_jwt(req.username, role, FORGE_JWT_SECRET)
+                ctx.json(200, LoginResp {
+                    token = tok,
+                    username = req.username,
+                    role = role,
+                    role_lvl = role_level_from_name(role),
+                })
+            }
+        }
+        Err(e) => ctx.bad_request("invalid login payload: " ++ e.message)
+    }
+}
+
+// Compile-time metaprogramming generates zero-reflection `mount_routes(app)` & `generated_openapi_json()`!
+mount_annotated_routes!()
+
+pub fn build_forge_app(store ForgeStore, metrics ForgeMetrics, limiter RateLimiter) WebApp {
+    let base_spec = generated_openapi_json()
+    let extra_paths = ",\"GET /metrics\":{\"operationId\":\"metrics_handler\",\"x-return-type\":\"HttpResponse\"}," ++
+        "\"GET /api/orders\":{\"operationId\":\"list_orders_handler\",\"x-return-type\":\"HttpResponse\"}," ++
+        "\"POST /api/orders\":{\"operationId\":\"create_order_handler\",\"x-return-type\":\"HttpResponse\"}," ++
+        "\"GET /api/orders/:id\":{\"operationId\":\"get_order_handler\",\"x-return-type\":\"HttpResponse\"}," ++
+        "\"DELETE /api/orders/:id\":{\"operationId\":\"delete_order_handler\",\"x-return-type\":\"HttpResponse\"}}}"
+    let full_spec = if len(base_spec) > 2 {
+        str_slice(base_spec, 0, len(base_spec) - 2) ++ extra_paths
+    } else {
+        base_spec
+    }
+
+    mount_routes(web_app_new())
+        .with_openapi(full_spec)
+        .get("/metrics", |ctx| {
+            http_text(200, render_prometheus_metrics(metrics, limiter))
+        })
+        .get("/api/orders", |ctx| {
+            ctx.json_raw(200, store.list_orders_json())
+        })
+        .post("/api/orders", |ctx| {
+            let claims = match forge_require_role(ctx, FORGE_JWT_SECRET, 1) {
+                Ok(c) => c
+                Err(resp) => { return resp }
+            }
+            match ctx.json_body[CreateOrderReq]() {
+                Ok(req) => {
+                    match store.insert_order(req, claims.sub) {
+                        Ok(dto) => {
+                            let _ = metrics.orders_created.fetch_add(1, ORDER_RELAXED)
+                            ctx.json(201, dto)
+                        }
+                        Err(e) => ctx.bad_request("db rejected order: " ++ e)
+                    }
+                }
+                Err(e) => ctx.bad_request("refinement validation failed: " ++ e.message)
+            }
+        })
+        .get("/api/orders/:id", |ctx| {
+            match ctx.param_int("id") {
+                Some(raw_id) => {
+                    if raw_id <= 0 {
+                        ctx.bad_request("order id must be positive")
+                    } else {
+                        let oid OrderId = raw_id
+                        match store.get_order_json(oid) {
+                            Ok(j) => ctx.json_raw(200, j)
+                            Err(_) => ctx.not_found("order not found")
+                        }
+                    }
+                }
+                None => ctx.bad_request("invalid order id")
+            }
+        })
+        .delete("/api/orders/:id", |ctx| {
+            let _ = match forge_require_role(ctx, FORGE_JWT_SECRET, 3) {
+                Ok(c) => c
+                Err(resp) => { return resp }
+            }
+            match ctx.param_int("id") {
+                Some(raw_id) => {
+                    if raw_id <= 0 {
+                        ctx.bad_request("order id must be positive")
+                    } else {
+                        let oid OrderId = raw_id
+                        match store.delete_order(oid) {
+                            Ok(changes) => {
+                                if changes > 0 {
+                                    let _ = metrics.orders_deleted.fetch_add(1, ORDER_RELAXED)
+                                    ctx.json_raw(200, "{\"deleted\":true,\"id\":" ++ int_to_text(oid) ++ "}")
+                                } else {
+                                    ctx.not_found("order not found")
+                                }
+                            }
+                            Err(e) => http_json(500, "{\"error\":\"" ++ e ++ "\"}")
+                        }
+                    }
+                }
+                None => ctx.bad_request("invalid order id")
+            }
+        })
+        .use_mw(cors_middleware("*"))
+        .use_mw(security_headers_middleware())
+        .use_mw(request_id_middleware())
+        .use_mw(timing_middleware())
+        .use_mw(metrics_middleware(metrics))
+        .use_mw(rate_limit_middleware(limiter))
+}
+
+fn run_self_benchmark(app WebApp) Int {
+    let port_box = atomic_new(0)
+    let stop_flag = atomic_new(0)
+    let srv = thread_start(|| app.serve("127.0.0.1:0", 4, port_box, stop_flag))
+    var port = 0
+    while port == 0 {
+        port = port_box.load(ORDER_SEQ_CST)
+        if port == 0 { sleep_ms(2) }
+    }
+    let host = "127.0.0.1:" ++ int_to_text(port)
+    let ok_cnt = atomic_new(0)
+    let t0 = time_now_ns()
+
+    // 4 concurrent Keep-Alive clients x 500 requests = 2,000 real loopback HTTP/1.1 requests!
+    var workers List[Thread] = []
+    var wi = 0
+    while wi < 4 {
+        let h_copy = host
+        let cnt_copy = ok_cnt
+        workers = push(workers, thread_start(|| {
+            var conn = match http_connect(h_copy) {
+                Ok(c) => c
+                Err(_) => { return 0 }
+            }
+            var i = 0
+            while i < 500 {
+                match conn.get("/health") {
+                    Ok(r) => {
+                        if r.status == 200 {
+                            let _ = cnt_copy.fetch_add(1, ORDER_RELAXED)
+                        }
+                    }
+                    Err(_) => { break }
+                }
+                i += 1
+            }
+            let _ = net_close(conn.fd)
+            1
+        }))
+        wi += 1
+    }
+    var ji = 0
+    while ji < len(workers) {
+        let _ = workers[ji].join()
+        ji += 1
+    }
+    let dt_ms = clamp_non_neg((time_now_ns() - t0) / 1000000)
+    let safe_ms Positive = if dt_ms > 0 { dt_ms } else { 1 }
+    let total = ok_cnt.load(ORDER_SEQ_CST)
+    let rps = (total * 1000) / safe_ms
+    println("[taut-forge bench] completed=" ++ int_to_text(total) ++ "/2000 reqs in " ++
+        int_to_text(dt_ms) ++ "ms (" ++ int_to_text(rps) ++ " req/sec, 4 workers, 4 clients)")
+    stop_flag.store(1, ORDER_SEQ_CST)
+    let _ = srv.join()
+    if total == 2000 { 0 } else { 1 }
+}
+
+pub fn main() Int {
+    let db_path_env = sys_env("FORGE_DB")
+    let db_path = if len(db_path_env) > 0 { db_path_env } else { ":memory:" }
+    let store = match forge_store_open(db_path) {
+        Ok(s) => s
+        Err(e) => {
+            println("Failed to open SQLite store: " ++ e)
+            return 1
+        }
+    }
+    let metrics = forge_metrics_new()
+    let bench = sys_env("FORGE_SELF_BENCH") == "1"
+    let cap RateCap = if bench { 50000 } else { 500 }
+    let limiter = rate_limiter_new(cap, 200)
+    let app = build_forge_app(store, metrics, limiter)
+
+    if bench {
+        return run_self_benchmark(app)
+    }
+
+    let addr_env = sys_env("FORGE_ADDR")
+    let addr = if len(addr_env) > 0 { addr_env } else { "127.0.0.1:8090" }
+    let port_box = atomic_new(0)
+    let stop_flag = atomic_new(0)
+    println("Taut Forge Industrial Web Server listening on http://" ++ addr ++ " (db=" ++ db_path ++ ")")
+    println("  Dashboard: http://" ++ addr ++ "/")
+    println("  API Docs:  http://" ++ addr ++ "/docs")
+    println("  OpenAPI:   http://" ++ addr ++ "/openapi.json")
+    println("  Metrics:   http://" ++ addr ++ "/metrics")
+    let _ = app.serve(addr, 4, port_box, stop_flag)
+    0
+}

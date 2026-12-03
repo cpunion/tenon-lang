@@ -1,0 +1,926 @@
+// std/net/http2.taut — Pure-Taut RFC 9113 HTTP/2 Binary Framing, RFC 7541 HPACK
+// Header Compression (Static + Bounded Dynamic Table), & Multiplexed Stream State Machine.
+
+import "std/core/types.taut"
+
+pub const H2_CLIENT_PREFACE Text = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+pub const H2_FRAME_DATA          Int = 0
+pub const H2_FRAME_HEADERS       Int = 1
+pub const H2_FRAME_PRIORITY      Int = 2
+pub const H2_FRAME_RST_STREAM    Int = 3
+pub const H2_FRAME_SETTINGS      Int = 4
+pub const H2_FRAME_PUSH_PROMISE  Int = 5
+pub const H2_FRAME_PING          Int = 6
+pub const H2_FRAME_GOAWAY        Int = 7
+pub const H2_FRAME_WINDOW_UPDATE Int = 8
+pub const H2_FRAME_CONTINUATION  Int = 9
+
+pub const H2_FLAG_ACK         Int = 1
+pub const H2_FLAG_END_STREAM  Int = 1
+pub const H2_FLAG_END_HEADERS Int = 4
+
+pub const H2_ERR_NO_ERROR            Int = 0
+pub const H2_ERR_PROTOCOL_ERROR      Int = 1
+pub const H2_ERR_FLOW_CONTROL_ERROR  Int = 3
+pub const H2_ERR_REFUSED_STREAM      Int = 7
+
+pub const H2_MAX_FRAME_PAYLOAD   Int = 16777215
+pub const H2_MAX_WINDOW_SIZE     Int = 2147483647
+pub const H2_DEFAULT_WINDOW_SIZE Int = 65535
+
+pub const H2_SETTING_HEADER_TABLE_SIZE      Int = 1
+pub const H2_SETTING_MAX_CONCURRENT_STREAMS Int = 3
+pub const H2_SETTING_INITIAL_WINDOW_SIZE    Int = 4
+pub const H2_SETTING_MAX_FRAME_SIZE         Int = 5
+
+pub record H2Frame {
+    frame_type Int where self >= 0 && self <= 255
+    flags      Int where self >= 0 && self <= 255
+    stream_id  NonNegative
+    payload    Bytes
+    consumed   NonNegative
+}
+
+/// Encodes an RFC 9113 HTTP/2 frame: 24-bit payload length + 8-bit type + 8-bit flags + 31-bit stream_id + payload.
+pub pure fn h2_encode_frame(
+    frame_type Int where self >= 0 && self <= 255,
+    flags Int where self >= 0 && self <= 255,
+    stream_id NonNegative,
+    payload Bytes,
+) Bytes {
+    let plen = bytes_len(payload)
+    var out = bytes_new(9 + plen)
+    out = bytes_push(out, (plen >> 16) & 255)
+    out = bytes_push(out, (plen >> 8) & 255)
+    out = bytes_push(out, plen & 255)
+    out = bytes_push(out, frame_type & 255)
+    out = bytes_push(out, flags & 255)
+    let sid = stream_id & 2147483647
+    out = bytes_push(out, (sid >> 24) & 127)
+    out = bytes_push(out, (sid >> 16) & 255)
+    out = bytes_push(out, (sid >> 8) & 255)
+    out = bytes_push(out, sid & 255)
+    var i = 0
+    while i < plen {
+        out = bytes_push(out, bytes_get(payload, i) as Int)
+        i += 1
+    }
+    out
+}
+
+/// Decodes one RFC 9113 HTTP/2 frame starting at `offset` in `buf`.
+pub pure fn h2_decode_frame(buf Bytes, offset NonNegative) Result[H2Frame, Text] {
+    let n = bytes_len(buf)
+    if offset + 9 > n {
+        return Err("http2: incomplete 9-byte frame header")
+    }
+    let b0 = bytes_get(buf, offset) as Int
+    let b1 = bytes_get(buf, offset + 1) as Int
+    let b2 = bytes_get(buf, offset + 2) as Int
+    let plen = (b0 << 16) | (b1 << 8) | b2
+    let ftype = (bytes_get(buf, offset + 3) as Int) & 255
+    let flags = (bytes_get(buf, offset + 4) as Int) & 255
+    let s0 = (bytes_get(buf, offset + 5) as Int) & 127
+    let s1 = bytes_get(buf, offset + 6) as Int
+    let s2 = bytes_get(buf, offset + 7) as Int
+    let s3 = bytes_get(buf, offset + 8) as Int
+    let sid = (s0 << 24) | (s1 << 16) | (s2 << 8) | s3
+    if offset + 9 + plen > n {
+        return Err("http2: truncated frame payload")
+    }
+    var payload = bytes_new(plen)
+    var i = 0
+    while i < plen {
+        payload = bytes_push(payload, bytes_get(buf, offset + 9 + i) as Int)
+        i += 1
+    }
+    Ok(H2Frame {
+        frame_type = ftype,
+        flags = flags,
+        stream_id = clamp_non_neg(sid),
+        payload = payload,
+        consumed = clamp_non_neg(9 + plen),
+    })
+}
+
+/// Encodes an empty HTTP/2 SETTINGS ACK frame (9 bytes).
+pub pure fn h2_encode_settings_ack() Bytes {
+    h2_encode_frame(H2_FRAME_SETTINGS, H2_FLAG_ACK, 0, bytes_new(0))
+}
+
+/// Encodes a single-entry HTTP/2 SETTINGS frame (15 bytes).
+pub pure fn h2_encode_setting(id NonNegative, value NonNegative) Bytes {
+    var p = bytes_new(6)
+    p = bytes_push(p, (id >> 8) & 255)
+    p = bytes_push(p, id & 255)
+    p = bytes_push(p, (value >> 24) & 255)
+    p = bytes_push(p, (value >> 16) & 255)
+    p = bytes_push(p, (value >> 8) & 255)
+    p = bytes_push(p, value & 255)
+    h2_encode_frame(H2_FRAME_SETTINGS, 0, 0, p)
+}
+
+/// Encodes an HTTP/2 PING (or PING ACK) frame with 8-byte opaque payload.
+pub pure fn h2_encode_ping(ack Bool, opaque8 Bytes) Bytes {
+    var p = bytes_new(8)
+    var i = 0
+    while i < 8 {
+        let b = if i < bytes_len(opaque8) { bytes_get(opaque8, i) as Int } else { 0 }
+        p = bytes_push(p, b)
+        i += 1
+    }
+    let fl = if ack { H2_FLAG_ACK } else { 0 }
+    h2_encode_frame(H2_FRAME_PING, fl, 0, p)
+}
+
+/// Encodes an HTTP/2 WINDOW_UPDATE frame (`stream_id`, 31-bit `increment > 0`, 13 bytes).
+pub pure fn h2_encode_window_update(stream_id NonNegative, increment Positive) Bytes {
+    var p = bytes_new(4)
+    let inc = increment & 2147483647
+    p = bytes_push(p, (inc >> 24) & 127)
+    p = bytes_push(p, (inc >> 16) & 255)
+    p = bytes_push(p, (inc >> 8) & 255)
+    p = bytes_push(p, inc & 255)
+    h2_encode_frame(H2_FRAME_WINDOW_UPDATE, 0, stream_id, p)
+}
+
+/// Encodes an HTTP/2 RST_STREAM frame (13 bytes).
+pub pure fn h2_encode_rst_stream(stream_id Positive, error_code NonNegative) Bytes {
+    var p = bytes_new(4)
+    p = bytes_push(p, (error_code >> 24) & 255)
+    p = bytes_push(p, (error_code >> 16) & 255)
+    p = bytes_push(p, (error_code >> 8) & 255)
+    p = bytes_push(p, error_code & 255)
+    h2_encode_frame(H2_FRAME_RST_STREAM, 0, stream_id, p)
+}
+
+/// Encodes an HTTP/2 GOAWAY frame (`last_stream_id`, `error_code`, 17 bytes) for graceful shutdown.
+pub pure fn h2_encode_goaway(last_stream_id NonNegative, error_code NonNegative) Bytes {
+    var p = bytes_new(8)
+    let sid = last_stream_id & 2147483647
+    p = bytes_push(p, (sid >> 24) & 127)
+    p = bytes_push(p, (sid >> 16) & 255)
+    p = bytes_push(p, (sid >> 8) & 255)
+    p = bytes_push(p, sid & 255)
+    p = bytes_push(p, (error_code >> 24) & 255)
+    p = bytes_push(p, (error_code >> 16) & 255)
+    p = bytes_push(p, (error_code >> 8) & 255)
+    p = bytes_push(p, error_code & 255)
+    h2_encode_frame(H2_FRAME_GOAWAY, 0, 0, p)
+}
+
+// =========================================================================
+// RFC 7541 HPACK Header Compression (Static Table + Bounded FIFO Dynamic Table)
+// =========================================================================
+
+pub record H2Header {
+    name  Text
+    value Text
+}
+
+/// RFC 7541 §4.1 entry overhead = 32 octets + name + value byte lengths.
+pub pure fn hpack_entry_size(h H2Header) Positive
+    ensures result >= 32
+{
+    len(h.name) + len(h.value) + 32
+}
+
+/// Bounded HPACK Dynamic Table maintaining `current_bytes <= max_bytes` on every insertion/resize.
+pub record HpackTable {
+    entries       List[H2Header]
+    current_bytes NonNegative
+    max_bytes     NonNegative
+    where current_bytes <= max_bytes
+}
+
+pub pure fn hpack_table_new(max_bytes NonNegative) HpackTable {
+    HpackTable { entries = [], current_bytes = 0, max_bytes = max_bytes }
+}
+
+/// Evicts oldest entries (tail) until `current_bytes <= new_max`, then inserts `h` at index 0 (if it fits).
+pub pure fn hpack_table_insert(tbl HpackTable, h H2Header) HpackTable {
+    let esz = hpack_entry_size(h)
+    if esz > tbl.max_bytes {
+        return HpackTable { entries = [], current_bytes = 0, max_bytes = tbl.max_bytes }
+    }
+    // Keep newest prefix whose total size + esz <= max_bytes
+    var kept List[H2Header] = [h]
+    var used = esz
+    var i = 0
+    while i < len(tbl.entries) invariant used <= tbl.max_bytes {
+        let cur = tbl.entries[i]
+        let csz = hpack_entry_size(cur)
+        if used + csz <= tbl.max_bytes {
+            kept = push(kept, cur)
+            used = used + csz
+        } else {
+            break
+        }
+        i += 1
+    }
+    HpackTable { entries = kept, current_bytes = clamp_non_neg(used), max_bytes = tbl.max_bytes }
+}
+
+/// RFC 7541 Appendix A Static Table (61 standard entries).
+pub pure fn hpack_static_lookup(idx Positive) Option[H2Header] {
+    match idx {
+        1 => Some(H2Header { name = ":authority", value = "" })
+        2 => Some(H2Header { name = ":method", value = "GET" })
+        3 => Some(H2Header { name = ":method", value = "POST" })
+        4 => Some(H2Header { name = ":path", value = "/" })
+        5 => Some(H2Header { name = ":path", value = "/index.html" })
+        6 => Some(H2Header { name = ":scheme", value = "http" })
+        7 => Some(H2Header { name = ":scheme", value = "https" })
+        8 => Some(H2Header { name = ":status", value = "200" })
+        9 => Some(H2Header { name = ":status", value = "204" })
+        10 => Some(H2Header { name = ":status", value = "206" })
+        11 => Some(H2Header { name = ":status", value = "304" })
+        12 => Some(H2Header { name = ":status", value = "400" })
+        13 => Some(H2Header { name = ":status", value = "404" })
+        14 => Some(H2Header { name = ":status", value = "500" })
+        15 => Some(H2Header { name = "accept-charset", value = "" })
+        16 => Some(H2Header { name = "accept-encoding", value = "gzip, deflate" })
+        17 => Some(H2Header { name = "accept-language", value = "" })
+        19 => Some(H2Header { name = "accept", value = "" })
+        23 => Some(H2Header { name = "authorization", value = "" })
+        24 => Some(H2Header { name = "cache-control", value = "" })
+        28 => Some(H2Header { name = "content-length", value = "" })
+        31 => Some(H2Header { name = "content-type", value = "" })
+        32 => Some(H2Header { name = "cookie", value = "" })
+        33 => Some(H2Header { name = "date", value = "" })
+        38 => Some(H2Header { name = "host", value = "" })
+        54 => Some(H2Header { name = "server", value = "" })
+        58 => Some(H2Header { name = "user-agent", value = "" })
+        _ => None
+    }
+}
+
+pub pure fn hpack_static_find_exact(name Text, value Text) Int {
+    if name == ":method" && value == "GET" { return 2 }
+    if name == ":method" && value == "POST" { return 3 }
+    if name == ":path" && value == "/" { return 4 }
+    if name == ":path" && value == "/index.html" { return 5 }
+    if name == ":scheme" && value == "http" { return 6 }
+    if name == ":scheme" && value == "https" { return 7 }
+    if name == ":status" && value == "200" { return 8 }
+    if name == ":status" && value == "204" { return 9 }
+    if name == ":status" && value == "400" { return 12 }
+    if name == ":status" && value == "404" { return 13 }
+    if name == ":status" && value == "500" { return 14 }
+    0
+}
+
+pub pure fn hpack_table_get(tbl HpackTable, index Positive) Option[H2Header] {
+    if index <= 61 {
+        hpack_static_lookup(index)
+    } else {
+        let didx = index - 62
+        if didx >= 0 && didx < len(tbl.entries) {
+            Some(tbl.entries[didx])
+        } else {
+            None
+        }
+    }
+}
+
+/// RFC 7541 §5.1 integer encoding with `prefix_bits` (4..8) and `mask_bits` top pattern.
+pub pure fn hpack_push_int(buf Bytes, val NonNegative, prefix_bits Int where self >= 4 && self <= 8, top_mask Int) Bytes {
+    let max_prefix = (1 << prefix_bits) - 1
+    var out = buf
+    if val < max_prefix {
+        out = bytes_push(out, top_mask | val)
+    } else {
+        out = bytes_push(out, top_mask | max_prefix)
+        var rem = val - max_prefix
+        while rem >= 128 {
+            out = bytes_push(out, (rem & 127) | 128)
+            rem = rem >> 7
+        }
+        out = bytes_push(out, rem & 127)
+    }
+    out
+}
+
+pub record HpackIntDecoded {
+    value NonNegative
+    next  NonNegative
+}
+
+pub pure fn hpack_read_int(buf Bytes, off NonNegative, prefix_bits Int where self >= 4 && self <= 8) Result[HpackIntDecoded, Text] {
+    let n = bytes_len(buf)
+    if off >= n {
+        return Err("hpack: unexpected EOF reading integer")
+    }
+    let max_prefix = (1 << prefix_bits) - 1
+    let first = (bytes_get(buf, off) as Int) & max_prefix
+    if first < max_prefix {
+        return Ok(HpackIntDecoded { value = clamp_non_neg(first), next = off + 1 })
+    }
+    var val = max_prefix
+    var shift = 0
+    var pos = off + 1
+    while pos < n && shift <= 28 {
+        let b = bytes_get(buf, pos) as Int
+        val = val + ((b & 127) << shift)
+        pos += 1
+        if (b & 128) == 0 {
+            return Ok(HpackIntDecoded { value = clamp_non_neg(val), next = clamp_non_neg(pos) })
+        }
+        shift += 7
+    }
+    Err("hpack: truncated or overflowed varint")
+}
+
+pub pure fn hpack_push_str(buf Bytes, s Text) Bytes {
+    let sb = text_to_bytes(s)
+    let slen = bytes_len(sb)
+    var out = hpack_push_int(buf, clamp_non_neg(slen), 7, 0)
+    var i = 0
+    while i < slen {
+        out = bytes_push(out, bytes_get(sb, i) as Int)
+        i += 1
+    }
+    out
+}
+
+pub record HpackStrDecoded {
+    text Text
+    next NonNegative
+}
+
+pub pure fn hpack_read_str(buf Bytes, off NonNegative) Result[HpackStrDecoded, Text] {
+    let n = bytes_len(buf)
+    if off >= n {
+        return Err("hpack: unexpected EOF reading string")
+    }
+    let hbit = (bytes_get(buf, off) as Int) & 128
+    if hbit != 0 {
+        return Err("hpack: Huffman-encoded strings not enabled in literal decoder")
+    }
+    match hpack_read_int(buf, off, 7) {
+        Err(e) => Err(e)
+        Ok(ld) => {
+            let start = ld.next
+            let slen = ld.value
+            if start + slen > n {
+                return Err("hpack: truncated string payload")
+            }
+            var raw = bytes_new(slen)
+            var i = 0
+            while i < slen {
+                raw = bytes_push(raw, bytes_get(buf, start + i) as Int)
+                i += 1
+            }
+            Ok(HpackStrDecoded { text = bytes_to_text(raw), next = clamp_non_neg(start + slen) })
+        }
+    }
+}
+
+pub record HpackEncodeResult {
+    table HpackTable
+    block Bytes
+}
+
+/// Encodes headers using RFC 7541 indexed static/dynamic lookups + literal incremental indexing.
+pub pure fn hpack_encode_headers(tbl HpackTable, headers List[H2Header]) HpackEncodeResult {
+    var cur_tbl = tbl
+    var out = bytes_new(64)
+    var i = 0
+    while i < len(headers) {
+        let h = headers[i]
+        let s_idx = hpack_static_find_exact(h.name, h.value)
+        if s_idx > 0 {
+            out = hpack_push_int(out, clamp_non_neg(s_idx), 7, 128)
+        } else {
+            // Check dynamic table for exact match
+            var d_match = 0
+            var d = 0
+            while d < len(cur_tbl.entries) {
+                let ent = cur_tbl.entries[d]
+                if ent.name == h.name && ent.value == h.value {
+                    d_match = 62 + d
+                    break
+                }
+                d += 1
+            }
+            if d_match > 0 {
+                out = hpack_push_int(out, clamp_non_neg(d_match), 7, 128)
+            } else {
+                // Literal Header Field with Incremental Indexing — New Name (0x40)
+                out = bytes_push(out, 64)
+                out = hpack_push_str(out, h.name)
+                out = hpack_push_str(out, h.value)
+                cur_tbl = hpack_table_insert(cur_tbl, h)
+            }
+        }
+        i += 1
+    }
+    HpackEncodeResult { table = cur_tbl, block = out }
+}
+
+pub record HpackDecodeResult {
+    table   HpackTable
+    headers List[H2Header]
+}
+
+/// Decodes an RFC 7541 HPACK header block, updating the receiver dynamic table in lockstep.
+pub pure fn hpack_decode_headers(tbl HpackTable, block Bytes) Result[HpackDecodeResult, Text] {
+    var cur_tbl = tbl
+    var headers List[H2Header] = []
+    let n = bytes_len(block)
+    var pos NonNegative = 0
+    while pos < n {
+        let b = bytes_get(block, pos) as Int
+        if (b & 128) != 0 {
+            // Indexed Header Field (RFC 7541 §6.1)
+            match hpack_read_int(block, pos, 7) {
+                Err(e) => { return Err(e) }
+                Ok(id) => {
+                    if id.value == 0 {
+                        return Err("hpack: index 0 is illegal")
+                    }
+                    match hpack_table_get(cur_tbl, id.value) {
+                        Some(h) => {
+                            headers = push(headers, h)
+                            pos = id.next
+                        }
+                        None => { return Err("hpack: index out of range") }
+                    }
+                }
+            }
+        } else if (b & 64) != 0 {
+            // Literal Header Field with Incremental Indexing (RFC 7541 §6.2.1)
+            match hpack_read_int(block, pos, 6) {
+                Err(e) => { return Err(e) }
+                Ok(id) => {
+                    var name = ""
+                    var vpos = id.next
+                    if id.value == 0 {
+                        match hpack_read_str(block, vpos) {
+                            Err(e) => { return Err(e) }
+                            Ok(ns) => {
+                                name = ns.text
+                                vpos = ns.next
+                            }
+                        }
+                    } else {
+                        match hpack_table_get(cur_tbl, id.value) {
+                            Some(sh) => { name = sh.name }
+                            None => { return Err("hpack: name index out of range") }
+                        }
+                    }
+                    match hpack_read_str(block, vpos) {
+                        Err(e) => { return Err(e) }
+                        Ok(vs) => {
+                            let hdr = H2Header { name = name, value = vs.text }
+                            cur_tbl = hpack_table_insert(cur_tbl, hdr)
+                            headers = push(headers, hdr)
+                            pos = vs.next
+                        }
+                    }
+                }
+            }
+        } else {
+            // Literal without indexing (RFC 7541 §6.2.2)
+            match hpack_read_int(block, pos, 4) {
+                Err(e) => { return Err(e) }
+                Ok(id) => {
+                    var name = ""
+                    var vpos = id.next
+                    if id.value == 0 {
+                        match hpack_read_str(block, vpos) {
+                            Err(e) => { return Err(e) }
+                            Ok(ns) => {
+                                name = ns.text
+                                vpos = ns.next
+                            }
+                        }
+                    } else {
+                        match hpack_table_get(cur_tbl, id.value) {
+                            Some(sh) => { name = sh.name }
+                            None => { return Err("hpack: literal name index out of range") }
+                        }
+                    }
+                    match hpack_read_str(block, vpos) {
+                        Err(e) => { return Err(e) }
+                        Ok(vs) => {
+                            headers = push(headers, H2Header { name = name, value = vs.text })
+                            pos = vs.next
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(HpackDecodeResult { table = cur_tbl, headers = headers })
+}
+
+// =========================================================================
+// RFC 9113 Multiplexed HTTP/2 Connection & Stream State Machine
+// =========================================================================
+
+pub enum H2StreamState {
+    StreamIdle
+    StreamOpen
+    StreamHalfClosedRemote
+    StreamHalfClosedLocal
+    StreamClosed
+}
+
+pub record H2Stream {
+    id          Positive
+    state       H2StreamState
+    send_window Int
+    recv_window Int
+    headers     List[H2Header]
+    body        Bytes
+}
+
+pub record H2Connection {
+    conn_send_window       Int
+    conn_recv_window       Int
+    initial_window_size    Positive
+    max_concurrent_streams Positive
+    last_stream_id         NonNegative
+    goaway_received        Bool
+    hpack_enc              HpackTable
+    hpack_dec              HpackTable
+    streams                List[H2Stream]
+}
+
+pub pure fn h2_conn_new() H2Connection {
+    H2Connection {
+        conn_send_window = H2_DEFAULT_WINDOW_SIZE,
+        conn_recv_window = H2_DEFAULT_WINDOW_SIZE,
+        initial_window_size = H2_DEFAULT_WINDOW_SIZE,
+        max_concurrent_streams = 128,
+        last_stream_id = 0,
+        goaway_received = false,
+        hpack_enc = hpack_table_new(4096),
+        hpack_dec = hpack_table_new(4096),
+        streams = [],
+    }
+}
+
+pub pure fn h2_count_active_streams(streams List[H2Stream]) NonNegative {
+    var active NonNegative = 0
+    var i = 0
+    while i < len(streams) {
+        let is_open = match streams[i].state {
+            StreamOpen => true
+            StreamHalfClosedRemote => true
+            StreamHalfClosedLocal => true
+            _ => false
+        }
+        if is_open {
+            active += 1
+        }
+        i += 1
+    }
+    active
+}
+
+pub pure fn h2_bytes_concat(a Bytes, b Bytes) Bytes {
+    let na = bytes_len(a)
+    let nb = bytes_len(b)
+    var out = bytes_new(na + nb)
+    var i = 0
+    while i < na {
+        out = bytes_push(out, bytes_get(a, i) as Int)
+        i += 1
+    }
+    var j = 0
+    while j < nb {
+        out = bytes_push(out, bytes_get(b, j) as Int)
+        j += 1
+    }
+    out
+}
+
+pub record H2StepResult {
+    conn            H2Connection
+    outbound_frames Bytes
+    completed_sid   NonNegative
+}
+
+/// Processes a single incoming RFC 9113 HTTP/2 frame on `conn`, enforcing stream states,
+/// HPACK dynamic table updates, flow-control windows, SETTINGS ACK, PING ACK, and GOAWAY.
+pub pure fn h2_conn_process_frame(conn H2Connection, frame H2Frame) Result[H2StepResult, Text] {
+    if frame.frame_type == H2_FRAME_SETTINGS {
+        if frame.stream_id != 0 {
+            return Err("http2: SETTINGS frame must use stream 0")
+        }
+        if (frame.flags & H2_FLAG_ACK) != 0 {
+            return Ok(H2StepResult { conn = conn, outbound_frames = bytes_new(0), completed_sid = 0 })
+        }
+        let plen = bytes_len(frame.payload)
+        if plen % 6 != 0 {
+            return Err("http2: SETTINGS payload must be a multiple of 6 bytes")
+        }
+        var next_init_win = conn.initial_window_size
+        var next_max_conc = conn.max_concurrent_streams
+        var off = 0
+        while off + 6 <= plen {
+            let sid = ((bytes_get(frame.payload, off) as Int) << 8) | (bytes_get(frame.payload, off + 1) as Int)
+            let v0 = bytes_get(frame.payload, off + 2) as Int
+            let v1 = bytes_get(frame.payload, off + 3) as Int
+            let v2 = bytes_get(frame.payload, off + 4) as Int
+            let v3 = bytes_get(frame.payload, off + 5) as Int
+            let val = (v0 << 24) | (v1 << 16) | (v2 << 8) | v3
+            if sid == H2_SETTING_INITIAL_WINDOW_SIZE && val > 0 && val <= H2_MAX_WINDOW_SIZE {
+                next_init_win = val
+            } else if sid == H2_SETTING_MAX_CONCURRENT_STREAMS && val > 0 {
+                next_max_conc = val
+            }
+            off += 6
+        }
+        let next_conn = H2Connection {
+            conn_send_window = conn.conn_send_window,
+            conn_recv_window = conn.conn_recv_window,
+            initial_window_size = next_init_win,
+            max_concurrent_streams = next_max_conc,
+            last_stream_id = conn.last_stream_id,
+            goaway_received = conn.goaway_received,
+            hpack_enc = conn.hpack_enc,
+            hpack_dec = conn.hpack_dec,
+            streams = conn.streams,
+        }
+        return Ok(H2StepResult { conn = next_conn, outbound_frames = h2_encode_settings_ack(), completed_sid = 0 })
+    }
+
+    if frame.frame_type == H2_FRAME_PING {
+        if frame.stream_id != 0 || bytes_len(frame.payload) != 8 {
+            return Err("http2: invalid PING frame")
+        }
+        let out = if (frame.flags & H2_FLAG_ACK) != 0 {
+            bytes_new(0)
+        } else {
+            h2_encode_ping(true, frame.payload)
+        }
+        return Ok(H2StepResult { conn = conn, outbound_frames = out, completed_sid = 0 })
+    }
+
+    if frame.frame_type == H2_FRAME_GOAWAY {
+        let next_conn = H2Connection {
+            conn_send_window = conn.conn_send_window,
+            conn_recv_window = conn.conn_recv_window,
+            initial_window_size = conn.initial_window_size,
+            max_concurrent_streams = conn.max_concurrent_streams,
+            last_stream_id = conn.last_stream_id,
+            goaway_received = true,
+            hpack_enc = conn.hpack_enc,
+            hpack_dec = conn.hpack_dec,
+            streams = conn.streams,
+        }
+        return Ok(H2StepResult { conn = next_conn, outbound_frames = bytes_new(0), completed_sid = 0 })
+    }
+
+    if frame.frame_type == H2_FRAME_WINDOW_UPDATE {
+        if bytes_len(frame.payload) != 4 {
+            return Err("http2: WINDOW_UPDATE must be 4 bytes")
+        }
+        let w0 = (bytes_get(frame.payload, 0) as Int) & 127
+        let w1 = bytes_get(frame.payload, 1) as Int
+        let w2 = bytes_get(frame.payload, 2) as Int
+        let w3 = bytes_get(frame.payload, 3) as Int
+        let inc = (w0 << 24) | (w1 << 16) | (w2 << 8) | w3
+        if inc <= 0 {
+            return Err("http2: WINDOW_UPDATE increment must be > 0")
+        }
+        if frame.stream_id == 0 {
+            if conn.conn_send_window + inc > H2_MAX_WINDOW_SIZE {
+                return Err("http2: connection flow-control window overflow")
+            }
+            let next_conn = H2Connection {
+                conn_send_window = conn.conn_send_window + inc,
+                conn_recv_window = conn.conn_recv_window,
+                initial_window_size = conn.initial_window_size,
+                max_concurrent_streams = conn.max_concurrent_streams,
+                last_stream_id = conn.last_stream_id,
+                goaway_received = conn.goaway_received,
+                hpack_enc = conn.hpack_enc,
+                hpack_dec = conn.hpack_dec,
+                streams = conn.streams,
+            }
+            return Ok(H2StepResult { conn = next_conn, outbound_frames = bytes_new(0), completed_sid = 0 })
+        }
+        var updated List[H2Stream] = []
+        var i = 0
+        while i < len(conn.streams) {
+            let st = conn.streams[i]
+            if st.id == frame.stream_id {
+                if st.send_window + inc > H2_MAX_WINDOW_SIZE {
+                    return Err("http2: stream flow-control window overflow")
+                }
+                updated = push(updated, H2Stream {
+                    id = st.id,
+                    state = st.state,
+                    send_window = st.send_window + inc,
+                    recv_window = st.recv_window,
+                    headers = st.headers,
+                    body = st.body,
+                })
+            } else {
+                updated = push(updated, st)
+            }
+            i += 1
+        }
+        let next_conn = H2Connection {
+            conn_send_window = conn.conn_send_window,
+            conn_recv_window = conn.conn_recv_window,
+            initial_window_size = conn.initial_window_size,
+            max_concurrent_streams = conn.max_concurrent_streams,
+            last_stream_id = conn.last_stream_id,
+            goaway_received = conn.goaway_received,
+            hpack_enc = conn.hpack_enc,
+            hpack_dec = conn.hpack_dec,
+            streams = updated,
+        }
+        return Ok(H2StepResult { conn = next_conn, outbound_frames = bytes_new(0), completed_sid = 0 })
+    }
+
+    if frame.frame_type == H2_FRAME_HEADERS {
+        if frame.stream_id == 0 {
+            return Err("http2: HEADERS must use non-zero stream_id")
+        }
+        if h2_count_active_streams(conn.streams) >= conn.max_concurrent_streams {
+            return Err("http2: MAX_CONCURRENT_STREAMS exceeded")
+        }
+        match hpack_decode_headers(conn.hpack_dec, frame.payload) {
+            Err(e) => { return Err(e) }
+            Ok(dec) => {
+                let end_stream = (frame.flags & H2_FLAG_END_STREAM) != 0
+                let st_state = if end_stream { StreamHalfClosedRemote } else { StreamOpen }
+                let st = H2Stream {
+                    id = frame.stream_id,
+                    state = st_state,
+                    send_window = conn.initial_window_size,
+                    recv_window = conn.initial_window_size,
+                    headers = dec.headers,
+                    body = bytes_new(0),
+                }
+                let next_last = if frame.stream_id > conn.last_stream_id { frame.stream_id } else { conn.last_stream_id }
+                let next_conn = H2Connection {
+                    conn_send_window = conn.conn_send_window,
+                    conn_recv_window = conn.conn_recv_window,
+                    initial_window_size = conn.initial_window_size,
+                    max_concurrent_streams = conn.max_concurrent_streams,
+                    last_stream_id = next_last,
+                    goaway_received = conn.goaway_received,
+                    hpack_enc = conn.hpack_enc,
+                    hpack_dec = dec.table,
+                    streams = push(conn.streams, st),
+                }
+                let done_sid NonNegative = if end_stream { frame.stream_id } else { 0 }
+                return Ok(H2StepResult { conn = next_conn, outbound_frames = bytes_new(0), completed_sid = done_sid })
+            }
+        }
+    }
+
+    if frame.frame_type == H2_FRAME_DATA {
+        if frame.stream_id == 0 {
+            return Err("http2: DATA must use non-zero stream_id")
+        }
+        let plen = bytes_len(frame.payload)
+        if plen > conn.conn_recv_window {
+            return Err("http2: connection recv flow-control window exceeded")
+        }
+        let end_stream = (frame.flags & H2_FLAG_END_STREAM) != 0
+        var found = false
+        var updated List[H2Stream] = []
+        var i = 0
+        while i < len(conn.streams) {
+            let st = conn.streams[i]
+            if st.id == frame.stream_id {
+                found = true
+                if plen > st.recv_window {
+                    return Err("http2: stream recv flow-control window exceeded")
+                }
+                let next_state = if end_stream { StreamHalfClosedRemote } else { st.state }
+                updated = push(updated, H2Stream {
+                    id = st.id,
+                    state = next_state,
+                    send_window = st.send_window,
+                    recv_window = st.recv_window - plen,
+                    headers = st.headers,
+                    body = h2_bytes_concat(st.body, frame.payload),
+                })
+            } else {
+                updated = push(updated, st)
+            }
+            i += 1
+        }
+        if !found {
+            return Err("http2: DATA received for unknown stream")
+        }
+        let win_upd = if plen > 0 {
+            h2_bytes_concat(
+                h2_encode_window_update(0, plen),
+                h2_encode_window_update(frame.stream_id, plen)
+            )
+        } else {
+            bytes_new(0)
+        }
+        let next_conn = H2Connection {
+            conn_send_window = conn.conn_send_window,
+            conn_recv_window = conn.conn_recv_window,
+            initial_window_size = conn.initial_window_size,
+            max_concurrent_streams = conn.max_concurrent_streams,
+            last_stream_id = conn.last_stream_id,
+            goaway_received = conn.goaway_received,
+            hpack_enc = conn.hpack_enc,
+            hpack_dec = conn.hpack_dec,
+            streams = updated,
+        }
+        let done_sid NonNegative = if end_stream { frame.stream_id } else { 0 }
+        return Ok(H2StepResult { conn = next_conn, outbound_frames = win_upd, completed_sid = done_sid })
+    }
+
+    if frame.frame_type == H2_FRAME_RST_STREAM {
+        var updated List[H2Stream] = []
+        var i = 0
+        while i < len(conn.streams) {
+            let st = conn.streams[i]
+            if st.id == frame.stream_id {
+                updated = push(updated, H2Stream {
+                    id = st.id,
+                    state = StreamClosed,
+                    send_window = st.send_window,
+                    recv_window = st.recv_window,
+                    headers = st.headers,
+                    body = st.body,
+                })
+            } else {
+                updated = push(updated, st)
+            }
+            i += 1
+        }
+        let next_conn = H2Connection {
+            conn_send_window = conn.conn_send_window,
+            conn_recv_window = conn.conn_recv_window,
+            initial_window_size = conn.initial_window_size,
+            max_concurrent_streams = conn.max_concurrent_streams,
+            last_stream_id = conn.last_stream_id,
+            goaway_received = conn.goaway_received,
+            hpack_enc = conn.hpack_enc,
+            hpack_dec = conn.hpack_dec,
+            streams = updated,
+        }
+        return Ok(H2StepResult { conn = next_conn, outbound_frames = bytes_new(0), completed_sid = 0 })
+    }
+
+    Ok(H2StepResult { conn = conn, outbound_frames = bytes_new(0), completed_sid = 0 })
+}
+
+/// Encodes an HTTP/2 response (HPACK HEADERS + DATA) on `stream_id`, enforcing send flow-control windows
+/// and transitioning `stream_id` to `StreamClosed`.
+pub pure fn h2_conn_encode_response(
+    conn H2Connection,
+    stream_id Positive,
+    headers List[H2Header],
+    body Bytes,
+) Result[H2StepResult, Text] {
+    let blen = bytes_len(body)
+    if blen > conn.conn_send_window {
+        return Err("http2: response exceeds connection send window")
+    }
+    let enc_res = hpack_encode_headers(conn.hpack_enc, headers)
+    let hdr_flags = if blen == 0 { H2_FLAG_END_HEADERS + H2_FLAG_END_STREAM } else { H2_FLAG_END_HEADERS }
+    let hdr_frame = h2_encode_frame(H2_FRAME_HEADERS, hdr_flags, stream_id, enc_res.block)
+    let wire = if blen > 0 {
+        h2_bytes_concat(hdr_frame, h2_encode_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, stream_id, body))
+    } else {
+        hdr_frame
+    }
+    var updated List[H2Stream] = []
+    var i = 0
+    while i < len(conn.streams) {
+        let st = conn.streams[i]
+        if st.id == stream_id {
+            updated = push(updated, H2Stream {
+                id = st.id,
+                state = StreamClosed,
+                send_window = st.send_window - blen,
+                recv_window = st.recv_window,
+                headers = st.headers,
+                body = st.body,
+            })
+        } else {
+            updated = push(updated, st)
+        }
+        i += 1
+    }
+    let next_conn = H2Connection {
+        conn_send_window = conn.conn_send_window - blen,
+        conn_recv_window = conn.conn_recv_window,
+        initial_window_size = conn.initial_window_size,
+        max_concurrent_streams = conn.max_concurrent_streams,
+        last_stream_id = conn.last_stream_id,
+        goaway_received = conn.goaway_received,
+        hpack_enc = enc_res.table,
+        hpack_dec = conn.hpack_dec,
+        streams = updated,
+    }
+    Ok(H2StepResult { conn = next_conn, outbound_frames = wire, completed_sid = stream_id })
+}

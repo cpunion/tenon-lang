@@ -1,5 +1,5 @@
 // std/interop/objc_shim.m — Dynamic Apple Objective-C / Swift `@objc` Object Interop (macOS / iOS!)
-// Enables Tenon to seamlessly instantiate, message, and inspect native Foundation / CoreML / Swift `@objc` objects.
+// Enables Taut to seamlessly instantiate, message, and inspect native Foundation / CoreML / Swift `@objc` objects.
 
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-extern int64_t tenon_text_new(int64_t data_ptr, int64_t byte_len);
+extern int64_t taut_text_new(int64_t data_ptr, int64_t byte_len);
 
 int64_t tn_objc_class(int64_t name_cstr) {
     if (!name_cstr) return 0;
@@ -27,12 +27,12 @@ int64_t tn_objc_nsstring(int64_t cstr, int64_t len) {
 }
 
 int64_t tn_objc_to_text(int64_t obj_h) {
-    if (!obj_h) return tenon_text_new(0, 0);
+    if (!obj_h) return taut_text_new(0, 0);
     @autoreleasepool {
         id obj = (__bridge id)(void*)(uintptr_t)obj_h;
         NSString* desc = [obj description];
         const char* utf8 = [desc UTF8String];
-        return utf8 ? tenon_text_new((int64_t)(uintptr_t)utf8, (int64_t)strlen(utf8)) : tenon_text_new(0, 0);
+        return utf8 ? taut_text_new((int64_t)(uintptr_t)utf8, (int64_t)strlen(utf8)) : taut_text_new(0, 0);
     }
 }
 
@@ -80,7 +80,7 @@ int64_t tn_objc_send1_int(int64_t target_h, int64_t sel_cstr, int64_t arg) {
 }
 
 /* Dynamically subclass ANY Objective-C / Swift `@objc` class at runtime and bind a native
- * LLVM-compiled `@export` Tenon function `(self_h: Int, arg: Int) -> Int` as a real ObjC method! */
+ * LLVM-compiled `@export` Taut function `(self_h: Int, arg: Int) -> Int` as a real ObjC method! */
 typedef int64_t (*tn_objc_export_fn2)(int64_t, int64_t);
 
 int64_t tn_objc_subclass_with_method(int64_t base_name_cstr, int64_t new_name_cstr, int64_t sel_cstr, int64_t c_sym_cstr) {
@@ -90,7 +90,7 @@ int64_t tn_objc_subclass_with_method(int64_t base_name_cstr, int64_t new_name_cs
     const char* new_name = (const char*)(uintptr_t)new_name_cstr;
     void* raw_sym = dlsym(RTLD_DEFAULT, (const char*)(uintptr_t)c_sym_cstr);
     if (!raw_sym) {
-        fprintf(stderr, "[tenon-objc] dlsym could not resolve @export symbol `%s`\n", (const char*)(uintptr_t)c_sym_cstr);
+        fprintf(stderr, "[taut-objc] dlsym could not resolve @export symbol `%s`\n", (const char*)(uintptr_t)c_sym_cstr);
         return 0;
     }
     tn_objc_export_fn2 target_fn = (tn_objc_export_fn2)raw_sym;

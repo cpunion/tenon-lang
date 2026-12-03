@@ -13,7 +13,7 @@ type OutMsg struct {
 }
 
 func main() {
-	sample := []byte(`{"type":"response.output_item.done","ok":true,"seq":42,"nums":[10,20,30,40,50],"item":{"id":"fc_123","name":"write_file","arguments":"{\"path\":\"src/main.tn\",\"content\":\"line1\\nline2 \\u4f60\\u597d\"}"}}`)
+	sample := []byte(`{"type":"response.output_item.done","ok":true,"seq":42,"nums":[10,20,30,40,50],"item":{"id":"fc_123","name":"write_file","arguments":"{\"path\":\"src/main.taut\",\"content\":\"line1\\nline2 \\u4f60\\u597d\"}"}}`)
 	var checksum int64 = 0
 	for i := int64(0); i < 5000; i++ {
 		var ev map[string]any

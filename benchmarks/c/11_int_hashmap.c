@@ -1,4 +1,4 @@
-// Benchmark 11 (C): 200,000-key Integer HashMap (compact open-addressing, same FNV/SplitMix hash as Tenon)
+// Benchmark 11 (C): 200,000-key Integer HashMap (compact open-addressing, same FNV/SplitMix hash as Taut)
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

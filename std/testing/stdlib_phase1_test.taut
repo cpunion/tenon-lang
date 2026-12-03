@@ -1,0 +1,321 @@
+// std/testing/stdlib_phase1_test.taut — Phase 1+2 Stdlib & Security Hardening Comprehensive Test Suite
+// Verifies across Cranelift JIT & LLVM AOT (`live_objects == 0`):
+//   1. `std/collections/bitvec.taut` (`BitVec` popcnt/ctz/tail-masking/bitwise bulk ops)
+//   2. `std/collections/ordered_set.taut` (`OrderedSet[T Ord]` range/floor/ceil/algebra)
+//   3. `std/text/unicode.taut` (RFC 3629 UTF-8 validation, surrogates/overlong rejection, chars, slicing)
+//   4. `std/encoding/base64.taut` (RFC 4648 std + URL-safe encode/decode + strict canonical checks)
+//   5. `std/encoding/toml.taut` (tables, dotted keys, inline tables, arrays, escapes, typed getters)
+//   6. `std/testing/assert.taut` (structured assertions)
+//   7. `std/os/args.taut` (flags, `--k=v`, `--k v`, `-abc`, `--`, positionals)
+//   8. `std/log/log.taut` (text & JSON structured formatting + level filtering)
+//   9. HashDoS keyed `Map` / `Set` (`with_seed`, `with_random_seed`, bit-exact SipHash-1-3 vectors)
+//  10. Dense generational `Store[T]` (O(1) swap-remove, ABA safety, values, clear)
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+import "std/collections/bitvec.taut"
+import "std/collections/ordered_set.taut"
+import "std/collections/map.taut"
+import "std/collections/set.taut"
+import "std/collections/store.taut"
+import "std/text/unicode.taut"
+import "std/encoding/base64.taut"
+import "std/encoding/toml.taut"
+import "std/testing/assert.taut"
+import "std/os/args.taut"
+import "std/log/log.taut"
+
+fn test_bitvec() Int {
+    var bv = BitVec.with_bits(130)
+    assert_eq_int(bv.len(), 130, "bitvec len")
+    assert_false(bv.any(), "empty bitvec any")
+    assert_none(bv.first_set(), "empty first_set")
+
+    bv.set(0)
+    bv.set(63)
+    bv.set(64)
+    bv.set(129)
+    assert_true(bv.get(0) && bv.get(63) && bv.get(64) && bv.get(129), "bitvec set/get")
+    assert_false(bv.get(1) || bv.get(130), "bitvec clear/oob")
+    assert_eq_int(bv.count_ones(), 4, "bitvec popcnt")
+    assert_eq_int(bv.count_zeros(), 126, "bitvec zeros")
+    assert_some_eq(bv.first_set(), 0, "bitvec first_set 0")
+
+    bv.clear_bit(0)
+    assert_some_eq(bv.first_set(), 63, "bitvec first_set 63")
+    bv.toggle(63)
+    assert_some_eq(bv.first_set(), 64, "bitvec first_set 64")
+    assert_list_eq(bv.to_indices(), [64, 129], "bitvec to_indices")
+
+    // Tail-bit masking on non-multiple-of-64 width (130 % 64 == 2)
+    var inv = BitVec.filled(130, true)
+    assert_eq_int(inv.count_ones(), 130, "filled true tail masked")
+    assert_true(inv.all(), "filled true all")
+    inv.xor_with(bv)
+    assert_eq_int(inv.count_ones(), 128, "xor count")
+    inv.not_in_place()
+    assert_eq_int(inv.count_ones(), 2, "not_in_place tail masked")
+    assert_list_eq(inv.to_indices(), [64, 129], "double invert roundtrip")
+
+    var dyn_bv = BitVec.new()
+    var i = 0
+    while i < 70 {
+        dyn_bv.push_bit((i % 7) == 0)
+        i += 1
+    }
+    assert_eq_int(dyn_bv.len(), 70, "push_bit len")
+    assert_eq_int(dyn_bv.count_ones(), 10, "push_bit count")
+    1
+}
+
+fn test_ordered_set() Int {
+    var a = OrderedSet[Int].from_list([50, 10, 30, 20, 40, 30, 10])
+    assert_eq_int(a.len(), 5, "ordered_set dedup len")
+    assert_list_eq(a.to_list(), [10, 20, 30, 40, 50], "ordered_set sorted")
+    assert_some_eq(a.min_item(), 10, "min")
+    assert_some_eq(a.max_item(), 50, "max")
+    assert_some_eq(a.floor(35), 30, "floor 35")
+    assert_some_eq(a.ceil(35), 40, "ceil 35")
+    assert_list_eq(a.range(15, 45), [20, 30, 40], "range")
+
+    let b = OrderedSet[Int].from_list([30, 40, 60, 70])
+    assert_list_eq(a.union_with(b).to_list(), [10, 20, 30, 40, 50, 60, 70], "union")
+    assert_list_eq(a.intersection(b).to_list(), [30, 40], "intersection")
+    assert_list_eq(a.difference(b).to_list(), [10, 20, 50], "difference")
+
+    assert_true(a.remove(30), "remove 30")
+    assert_false(a.remove(30), "remove missing 30")
+    assert_list_eq(a.to_list(), [10, 20, 40, 50], "after remove")
+    a.clear()
+    assert_true(a.is_empty(), "after clear")
+    1
+}
+
+fn test_unicode_utf8() Int {
+    // ASCII + 2-byte (é U+00E9) + 3-byte (中 U+4E2D, 文 U+6587) + 4-byte (🚀 U+1F680)
+    let cps List[Int] = [65, 233, 20013, 25991, 128640]
+    let encoded = match utf8_from_chars(cps) {
+        Ok(t) => t
+        Err(_) => { assert false; "" }
+    }
+    assert_true(is_valid_utf8(encoded), "valid utf8")
+    assert_eq_int(len(encoded), 1 + 2 + 3 + 3 + 4, "utf8 byte len 13")
+    assert_some_eq(utf8_char_count(encoded), 5, "utf8 char count 5")
+    assert_true(utf8_is_char_boundary(encoded, 0), "boundary 0")
+    assert_true(utf8_is_char_boundary(encoded, 1), "boundary 1")
+    assert_false(utf8_is_char_boundary(encoded, 2), "mid 2-byte not boundary")
+    assert_true(utf8_is_char_boundary(encoded, 3), "boundary 3")
+    assert_true(utf8_is_char_boundary(encoded, 13), "boundary end")
+
+    match utf8_chars(encoded) {
+        Ok(dec) => { assert_list_eq(dec, cps, "utf8 decode roundtrip") }
+        Err(_) => { assert false }
+    }
+
+    let mid = utf8_slice_chars(encoded, 1, 4)
+    assert_some_eq(utf8_char_count(mid), 3, "slice char count")
+    match utf8_chars(mid) {
+        Ok(mc) => { assert_list_eq(mc, [233, 20013, 25991], "slice codepoints") }
+        Err(_) => { assert false }
+    }
+
+    // Strict RFC 3629 rejections:
+    // 1. Surrogate codepoint U+D800 (55296)
+    assert_err(utf8_encode_char(55296), "reject surrogate encode")
+    assert_err(utf8_encode_char(1114112), "reject > U+10FFFF")
+    // 2. Overlong 2-byte NUL: 0xC0 0x80
+    var bad_overlong = bytes_new(2)
+    bad_overlong = bytes_push(bad_overlong, 192 as UInt8)
+    bad_overlong = bytes_push(bad_overlong, 128 as UInt8)
+    assert_false(is_valid_utf8_bytes(bad_overlong), "reject overlong 0xC0 0x80")
+    // 3. UTF-16 surrogate bytes: 0xED 0xA0 0x80 (U+D800)
+    var bad_surr = bytes_new(3)
+    bad_surr = bytes_push(bad_surr, 237 as UInt8)
+    bad_surr = bytes_push(bad_surr, 160 as UInt8)
+    bad_surr = bytes_push(bad_surr, 128 as UInt8)
+    assert_false(is_valid_utf8_bytes(bad_surr), "reject UTF-16 surrogate bytes")
+    // 4. Truncated 3-byte sequence: 0xE4 0xB8
+    var bad_trunc = bytes_new(2)
+    bad_trunc = bytes_push(bad_trunc, 228 as UInt8)
+    bad_trunc = bytes_push(bad_trunc, 184 as UInt8)
+    assert_false(is_valid_utf8_bytes(bad_trunc), "reject truncated sequence")
+    1
+}
+
+fn test_base64() Int {
+    // Official RFC 4648 Section 10 test vectors
+    assert_eq_text(base64_encode_text(""), "", "rfc4648 empty")
+    assert_eq_text(base64_encode_text("f"), "Zg==", "rfc4648 f")
+    assert_eq_text(base64_encode_text("fo"), "Zm8=", "rfc4648 fo")
+    assert_eq_text(base64_encode_text("foo"), "Zm9v", "rfc4648 foo")
+    assert_eq_text(base64_encode_text("foob"), "Zm9vYg==", "rfc4648 foob")
+    assert_eq_text(base64_encode_text("fooba"), "Zm9vYmE=", "rfc4648 fooba")
+    assert_eq_text(base64_encode_text("foobar"), "Zm9vYmFy", "rfc4648 foobar")
+
+    assert_ok_eq(base64_decode_text(""), "", "dec empty")
+    assert_ok_eq(base64_decode_text("Zg=="), "f", "dec f")
+    assert_ok_eq(base64_decode_text("Zm8="), "fo", "dec fo")
+    assert_ok_eq(base64_decode_text("Zm9vYmFy"), "foobar", "dec foobar")
+
+    // URL-safe bytes with 0xFB, 0xFF producing `-` and `_` instead of `+` and `/`
+    var raw = bytes_new(3)
+    raw = bytes_push(raw, 251 as UInt8)
+    raw = bytes_push(raw, 255 as UInt8)
+    raw = bytes_push(raw, 191 as UInt8)
+    let std_enc = base64_encode(raw)
+    let url_enc = base64_url_encode_no_pad(raw)
+    assert_eq_text(std_enc, "+/+/", "std alphabet")
+    assert_eq_text(url_enc, "-_-_", "url alphabet")
+    match base64_url_decode(url_enc) {
+        Ok(dec) => {
+            assert_eq_int(bytes_len(dec), 3, "url dec len")
+            assert_eq_int(bytes_get(dec, 0) as Int, 251, "url dec b0")
+            assert_eq_int(bytes_get(dec, 2) as Int, 191, "url dec b2")
+        }
+        Err(_) => { assert false }
+    }
+
+    // Strict rejection checks
+    assert_err(base64_decode("Zm9"), "reject unpadded std")
+    assert_err(base64_decode("Z==="), "reject mod4==1")
+    assert_err(base64_decode("Zh=="), "reject non-canonical trailing bits")
+    assert_err(base64_decode("Zm9!"), "reject invalid char")
+    1
+}
+
+fn test_toml() Int {
+    let cfg = "# Taut project manifest\nname = \"taut-app\"\nversion = '0.9.1'\nworkers = 1_024\nenabled = true\nratio = 0.75\n\n[build]\nopt = \"O3\" # trailing comment\ntargets = [\"arm64\", \"x86_64\"]\nports = [8080, 8443]\n\n[db.pool]\nmeta = { host = \"127.0.0.1\", max_conn = 64 }\nmultiline_esc = \"a\\nb\\t\\\"q\\\"\"\n"
+    let doc = match parse_toml(cfg) {
+        Ok(d) => d
+        Err(_) => { assert false; TomlDoc { entries = Map[Text, Text].new() } }
+    }
+    assert_ok_eq(doc.get_str("name"), "taut-app", "toml name")
+    assert_ok_eq(doc.get_str("version"), "0.9.1", "toml literal str")
+    assert_ok_eq(doc.get_int("workers"), 1024, "toml int with underscore")
+    assert_ok_eq(doc.get_bool("enabled"), true, "toml bool")
+    match doc.get_float("ratio") {
+        Ok(v) => { assert_approx_eq(v, 0.75, 0.0001, "toml float") }
+        Err(_) => { assert false }
+    }
+    assert_ok_eq(doc.get_str("build.opt"), "O3", "toml section str + comment")
+    match doc.get_str_array("build.targets") {
+        Ok(xs) => { assert_list_eq(xs, ["arm64", "x86_64"], "toml str array") }
+        Err(_) => { assert false }
+    }
+    match doc.get_int_array("build.ports") {
+        Ok(ps) => { assert_list_eq(ps, [8080, 8443], "toml int array") }
+        Err(_) => { assert false }
+    }
+    assert_ok_eq(doc.get_str("db.pool.meta.host"), "127.0.0.1", "toml inline table str")
+    assert_ok_eq(doc.get_int("db.pool.meta.max_conn"), 64, "toml inline table int")
+    assert_ok_eq(doc.get_str("db.pool.multiline_esc"), "a\nb\t\"q\"", "toml escapes")
+    assert_eq_int(len(doc.section_keys("build")), 3, "section_keys count")
+    assert_err(parse_toml("[unterminated"), "reject bad header")
+    1
+}
+
+fn test_args_and_log() Int {
+    let argv List[Text] = [
+        "--verbose",
+        "--port=8080",
+        "--host", "0.0.0.0",
+        "-o", "out.bin",
+        "-xy",
+        "input1.taut",
+        "--",
+        "--not-a-flag"
+    ]
+    let parsed = parse_args(argv, ["host", "o"])
+    assert_true(parsed.has_flag("verbose"), "long flag")
+    assert_true(parsed.has_flag("x") && parsed.has_flag("y"), "combined short flags")
+    assert_some_eq(parsed.get_opt("port"), "8080", "long --k=v")
+    assert_some_eq(parsed.get_opt("host"), "0.0.0.0", "long --k v")
+    assert_some_eq(parsed.get_opt("o"), "out.bin", "short -o v")
+    assert_ok_eq(parsed.get_int_opt("port", 80), 8080, "int opt")
+    assert_ok_eq(parsed.get_int_opt("missing", 80), 80, "int opt default")
+    assert_list_eq(parsed.positionals(), ["input1.taut", "--not-a-flag"], "positionals after --")
+
+    let txt_log = Logger.new("gateway").with_level(LOG_WARN)
+    assert_false(txt_log.should_log(LOG_INFO), "level filter info")
+    assert_true(txt_log.should_log(LOG_WARN), "level filter warn")
+    let line_txt = txt_log.format_record(1709210096, LOG_WARN, "high latency", [("ms", "42")])
+    assert_eq_text(line_txt, "2024-02-29T12:34:56Z [WARN] gateway: high latency ms=42", "text log format")
+
+    let json_log = Logger.json("api")
+    let line_json = json_log.format_record(0, LOG_ERROR, "bad \"quote\"\nline", [("req", "r1")])
+    assert_eq_text(
+        line_json,
+        "{\"ts\":\"1970-01-01T00:00:00Z\",\"level\":\"ERROR\",\"service\":\"api\",\"msg\":\"bad \\\"quote\\\"\\nline\",\"req\":\"r1\"}",
+        "json log format"
+    )
+    1
+}
+
+fn test_hashdos_and_dense_store() Int {
+    // 1. Official SipHash-1-3 test vectors (key = 00 01 .. 0f)
+    let k0 = 506097522914230528
+    let k1 = 1084818905618843912
+    assert_eq_int(siphash13_bytes_raw(text_to_bytes(""), k0, k1), -6076480319675972388, "siphash13 empty")
+    assert_eq_int(siphash13_bytes_raw(text_to_bytes("abc"), k0, k1), 8056417365207893739, "siphash13 abc")
+    assert_eq_int(siphash13_bytes_raw(text_to_bytes("hello world"), k0, k1), -6104300184447529605, "siphash13 hello world")
+    var v15 = bytes_new(15)
+    var b = 0
+    while b < 15 {
+        v15 = bytes_push(v15, b as UInt8)
+        b += 1
+    }
+    assert_eq_int(siphash13_bytes_raw(v15, k0, k1), -3233346569078990506, "siphash13 15-byte official vector")
+    assert_eq_int(siphash13_text("hello world", k0, k1), 3119071852407246203, "siphash13_text nonneg")
+
+    // 2. Keyed Map & Set (`with_seed` & `with_random_seed`)
+    var km = Map[Text, Int].with_seed(987654321)
+    var rm = Map[Int, Int].with_random_seed()
+    var ks = Set[Text].with_random_seed()
+    var i = 0
+    while i < 64 {
+        let k = "k_" ++ int_to_text(i)
+        km.set(k, i * 10)
+        rm.set(i, i * i)
+        let _ = ks.insert(k)
+        i += 1
+    }
+    assert_eq_int(km.len(), 64, "keyed map len")
+    assert_eq_int(km.get_or("k_42", -1), 420, "keyed map get_or")
+    assert_eq_int(rm.get_or(12, -1), 144, "random map get_or")
+    assert_true(ks.contains("k_42") && !ks.contains("k_99"), "keyed set contains")
+    assert_some_eq(km.remove("k_42"), 420, "keyed map remove")
+    assert_false(km.has("k_42"), "keyed map after remove")
+
+    // 3. Dense Generational Store[Text]: swap-remove + ABA safety + values + clear
+    var st = Store[Text].new()
+    let h0 = st.insert("alpha")
+    let h1 = st.insert("beta")
+    let h2 = st.insert("gamma")
+    assert_eq_int(st.len(), 3, "store len 3")
+    assert_true(st.remove(h0), "store remove h0 (swap-remove with gamma)")
+    assert_false(st.is_valid(h0), "h0 invalid after remove")
+    assert_some_eq(st.get(h1), "beta", "h1 intact")
+    assert_some_eq(st.get(h2), "gamma", "h2 remapped cleanly after swap-remove")
+    let h3 = st.insert("delta")
+    assert_false(st.is_valid(h0), "h0 still invalid after slot reuse")
+    assert_some_eq(st.get(h3), "delta", "h3 valid")
+    assert_eq_int(len(st.values()), 3, "dense values len 3")
+    st.clear()
+    assert_eq_int(st.len(), 0, "store cleared")
+    let h4 = st.insert("after_clear")
+    assert_false(st.is_valid(h1) || st.is_valid(h2) || st.is_valid(h3), "all pre-clear handles invalid")
+    assert_some_eq(st.get(h4), "after_clear", "post-clear handle valid")
+    1
+}
+
+pub fn main() Int {
+    let total = test_bitvec() +
+        test_ordered_set() +
+        test_unicode_utf8() +
+        test_base64() +
+        test_toml() +
+        test_args_and_log() +
+        test_hashdos_and_dense_store()
+    let _ = print_int(total)
+    if total == 7 { 0 } else { 1 }
+}

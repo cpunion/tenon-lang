@@ -1,0 +1,150 @@
+// packages/taut-game/render_gltf_audio.taut — PBR UBOs, Render Graph Validator, glTF 2.0 & Audio/Input
+// Combines compile-time GPU std140 UBO layout proofs (`comptime_assert`), acyclic Render Graph
+// validation, glTF 2.0 scene JSON loading, and `@no_heap_alloc` stereo audio sample mixing.
+
+import "std/core/types.taut"
+import "std/encoding/json.taut"
+
+/// `@repr(C)` std140 PBR Metallic-Roughness Material Uniform Block (exact 32 bytes).
+@repr(C)
+pub record PbrMaterialUbo {
+    albedo_r  Float32
+    albedo_g  Float32
+    albedo_b  Float32
+    albedo_a  Float32
+    metallic  Float32
+    roughness Float32
+    ao        Float32
+    emissive  Float32
+}
+
+/// `@repr(C)` std140 Directional Sun Light Uniform Block (exact 32 bytes).
+@repr(C)
+pub record DirLightUbo {
+    dir_x     Float32
+    dir_y     Float32
+    dir_z     Float32
+    intensity Float32
+    color_r   Float32
+    color_g   Float32
+    color_b   Float32
+    shadow_id Int32
+}
+
+comptime {
+    comptime_assert(size_of[PbrMaterialUbo]() == 32, "PbrMaterialUbo must be 32 bytes (2 x float4 std140)")
+    comptime_assert(size_of[DirLightUbo]() == 32, "DirLightUbo must be 32 bytes (2 x float4 std140)")
+    ""
+}
+
+pub record RenderGraphNode {
+    name     Text
+    reads    List[Text]
+    writes   List[Text]
+}
+
+/// Validates that a declarative GPU Render Graph has no read-before-write undefined resource
+/// dependencies and no duplicate pass outputs (fail-closed static pass order check).
+pub pure fn validate_render_graph(passes List[RenderGraphNode]) Result[Int, Text] {
+    var produced List[Text] = []
+    var i = 0
+    while i < len(passes) {
+        let p = passes[i]
+        // Check every read resource was written by an earlier pass
+        var r = 0
+        while r < len(p.reads) {
+            let need = p.reads[r]
+            var found = false
+            var k = 0
+            while k < len(produced) {
+                if produced[k] == need { found = true }
+                k += 1
+            }
+            if !found {
+                return Err("render graph pass `" ++ p.name ++ "` reads unproduced resource `" ++ need ++ "`")
+            }
+            r += 1
+        }
+        // Record produced outputs (reject duplicate write aliases)
+        var w = 0
+        while w < len(p.writes) {
+            let out_res = p.writes[w]
+            var dup = false
+            var k2 = 0
+            while k2 < len(produced) {
+                if produced[k2] == out_res { dup = true }
+                k2 += 1
+            }
+            if dup {
+                return Err("render graph duplicate write target `" ++ out_res ++ "` in pass `" ++ p.name ++ "`")
+            }
+            produced = push(produced, out_res)
+            w += 1
+        }
+        i += 1
+    }
+    Ok(len(produced))
+}
+
+pub record GltfSummary {
+    version        Text
+    mesh_count     NonNegative
+    node_count     NonNegative
+    accessor_count NonNegative
+}
+
+/// Parses a glTF 2.0 JSON asset header & structural scene inventory.
+pub pure fn parse_gltf_summary(src Text) Result[GltfSummary, Text] {
+    let root = match JsonValue.parse(src) {
+        Ok(v) => v
+        Err(e) => { return Err("gltf JSON parse error: " ++ e.message) }
+    }
+    let version = match json_get(root, "asset") {
+        Some(asset_obj) => match json_get_str(asset_obj, "version") {
+            Some(v) => v
+            None => { return Err("gltf missing asset.version") }
+        }
+        None => { return Err("gltf missing asset object") }
+    }
+    let meshes = match json_get(root, "meshes") {
+        Some(JArr(xs)) => clamp_non_neg(len(xs))
+        _ => 0
+    }
+    let nodes = match json_get(root, "nodes") {
+        Some(JArr(xs)) => clamp_non_neg(len(xs))
+        _ => 0
+    }
+    let accessors = match json_get(root, "accessors") {
+        Some(JArr(xs)) => clamp_non_neg(len(xs))
+        _ => 0
+    }
+    Ok(GltfSummary {
+        version = version,
+        mesh_count = meshes,
+        node_count = nodes,
+        accessor_count = accessors,
+    })
+}
+
+/// `@no_heap_alloc` stereo audio sample mixer with soft clipping to `[-1.0, 1.0]`.
+@no_heap_alloc
+pub pure fn mix_audio_sample(a Float, gain_a Float, b Float, gain_b Float) Float {
+    let s = a * gain_a + b * gain_b
+    if s > 1.0 { 1.0 } else if s < -1.0 { -1.0 } else { s }
+}
+
+/// Zero-allocation per-frame keyboard/gamepad input snapshot (`@repr(C)` FFI-safe).
+@repr(C)
+pub record InputFrame {
+    move_x     Float32
+    move_y     Float32
+    look_x     Float32
+    look_y     Float32
+    buttons    UInt32
+    frame_seq  UInt32
+}
+
+@no_heap_alloc
+pub pure fn input_button_down(inp InputFrame, bit Int where self >= 0 && self < 32) Bool {
+    (((inp.buttons as Int) >> bit) & 1) != 0
+}

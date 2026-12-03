@@ -205,7 +205,7 @@ static void jobj_set(JVal* o, const char* k, JVal* val) {
 }
 
 int main(void) {
-    const char* sample = "{\"type\":\"response.output_item.done\",\"ok\":true,\"seq\":42,\"nums\":[10,20,30,40,50],\"item\":{\"id\":\"fc_123\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"src/main.tn\\\",\\\"content\\\":\\\"line1\\\\nline2 \\\\u4f60\\\\u597d\\\"}\"}}";
+    const char* sample = "{\"type\":\"response.output_item.done\",\"ok\":true,\"seq\":42,\"nums\":[10,20,30,40,50],\"item\":{\"id\":\"fc_123\",\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"src/main.taut\\\",\\\"content\\\":\\\"line1\\\\nline2 \\\\u4f60\\\\u597d\\\"}\"}}";
     size_t slen = strlen(sample);
     int64_t checksum = 0;
     for (int i = 0; i < 5000; i++) {

@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-label="Pure-Tenon Metal multimodal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 520" width="980" height="520" role="img" aria-label="Pure-Taut Metal multimodal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM">
 <rect x="0.5" y="0.5" width="979" height="519" rx="12" fill="#f8f7f3" stroke="#d9dbd1"/>
-<text x="26" y="34" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="750" fill="#20241d">100% Pure-Tenon Metal AI Benchmarks (Apple M4 Max)</text>
+<text x="26" y="34" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="750" fill="#20241d">100% Pure-Taut Metal AI Benchmarks (Apple M4 Max)</text>
 <text x="26" y="54" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#50574a">Single 1.16 MiB unified native binary · 116 verified @kernel shaders · zero Python/PyTorch/ONNX · Perceus live_objects = 0</text>
 <rect x="24" y="72" width="456" height="206" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
 <text x="40" y="96" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="730" fill="#20241d">LLM Serving — Llama-3.2-1B (B=16 HTTP SSE)</text>
 <text x="40" y="113" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Aggregate throughput (tok/s · higher is faster)</text>
-<text x="162" y="147" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Tenon vLLM</text>
+<text x="162" y="147" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Taut vLLM</text>
 <rect x="172" y="136" width="224" height="16" rx="3.5" fill="#e8e9e1"/>
 <rect x="172" y="136" width="211.2" height="16" rx="3.5" fill="#a9441d"/>
 <text x="390.2" y="148" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700" fill="#a9441d">612.9 tok/s</text>
@@ -28,7 +28,7 @@
 <rect x="500" y="72" width="456" height="206" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
 <text x="516" y="96" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="730" fill="#20241d">Speech Recognition — Whisper-Tiny (jfk.wav)</text>
 <text x="516" y="113" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Real-time speedup (×RT · higher is faster · 28/28 exact tokens)</text>
-<text x="638" y="147" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Tenon Metal</text>
+<text x="638" y="147" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Taut Metal</text>
 <rect x="648" y="136" width="224" height="16" rx="3.5" fill="#e8e9e1"/>
 <rect x="648" y="136" width="204.8" height="16" rx="3.5" fill="#a9441d"/>
 <text x="859.8" y="148" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700" fill="#a9441d">102.4× RT</text>
@@ -46,8 +46,8 @@
 <text x="690.2" y="245.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700" fill="#20241d">17.6× RT</text>
 <rect x="24" y="294" width="456" height="206" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
 <text x="40" y="318" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="730" fill="#20241d">Speech Synthesis — Kokoro-82M TTS (24 kHz)</text>
-<text x="40" y="335" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Real-time speedup (×RT · higher is faster · Pure-Tenon G2P)</text>
-<text x="162" y="369" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Tenon Metal</text>
+<text x="40" y="335" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Real-time speedup (×RT · higher is faster · Pure-Taut G2P)</text>
+<text x="162" y="369" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Taut Metal</text>
 <rect x="172" y="358" width="224" height="16" rx="3.5" fill="#e8e9e1"/>
 <rect x="172" y="358" width="204.4" height="16" rx="3.5" fill="#a9441d"/>
 <text x="383.4" y="370" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700" fill="#a9441d">87.6× RT</text>
@@ -62,7 +62,7 @@
 <rect x="500" y="294" width="456" height="206" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
 <text x="516" y="318" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="730" fill="#20241d">Multimodal VLM — SmolVLM2-500M Peak RSS</text>
 <text x="516" y="335" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Peak resident memory (MiB · lower is better · 64/64 exact tokens)</text>
-<text x="638" y="369" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Tenon Metal</text>
+<text x="638" y="369" text-anchor="end" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="750" fill="#20241d">Pure-Taut Metal</text>
 <rect x="648" y="358" width="224" height="16" rx="3.5" fill="#e8e9e1"/>
 <rect x="648" y="358" width="6.4" height="16" rx="3.5" fill="#a9441d"/>
 <text x="661.4" y="370" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700" fill="#a9441d">103 MiB</text>

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # benchmarks/gpu/runpod_moe_showdown.sh
 # All-in-One RunPod NVIDIA CUDA (1x RTX 4090 24GB VRAM + 64-128GB RAM) Oversized MoE & Dense Showdown:
-#   1. Tenon Native CUDA Streaming Engine (VRAM-LRU + Pinned Dual-Stream PCIe 4.0 DMA Overlap)
+#   1. Taut Native CUDA Streaming Engine (VRAM-LRU + Pinned Dual-Stream PCIe 4.0 DMA Overlap)
 #   2. kvcache-ai/ktransformers (★19.7k, AVX-512/AMX kt-kernels + CUDA)
 #   3. ikawrakow/ik_llama.cpp (★3.4k, CUDA + AVX-512)
 #   4. ggml-org/llama.cpp (★136k, CUDA + AVX-512)
@@ -12,7 +12,7 @@ set -euo pipefail
 WORKDIR="${WORKDIR:-/workspace}"
 MODELS="$WORKDIR/models"
 COMP="$WORKDIR/competitors"
-REPO="${REPO:-$WORKDIR/tenon-lang}"
+REPO="${REPO:-$WORKDIR/taut-lang}"
 PROMPT="Explain how Mixture of Experts (MoE) saves compute in two sentences."
 
 mkdir -p "$MODELS/glm45-air" "$MODELS/llama33-70b" "$COMP"
@@ -47,13 +47,13 @@ hf_hub_download('bartowski/Llama-3.3-70B-Instruct-GGUF', filename='Llama-3.3-70B
 "
 fi
 
-echo "=== [2] Build & Run Tenon Native CUDA Streaming MoE + Dense ==="
+echo "=== [2] Build & Run Taut Native CUDA Streaming MoE + Dense ==="
 cd "$REPO"
-if [ ! -x target/release/tenon ]; then
-    cargo build --release --bin tenon
+if [ ! -x target/release/taut ]; then
+    cargo build --release --bin taut
 fi
-./target/release/tenon build examples/showcase/tenon_cuda_moe_stream_bench.tn -o /tmp/tenon_cuda_moe_bench
-TENON_GLM_PATH="$GLM1" TENON_LLAMA_PATH="$L70" /tmp/tenon_cuda_moe_bench
+./target/release/taut build examples/showcase/taut_cuda_moe_stream_bench.taut -o /tmp/taut_cuda_moe_bench
+TAUT_GLM_PATH="$GLM1" TAUT_LLAMA_PATH="$L70" /tmp/taut_cuda_moe_bench
 
 echo "=== [3] Competitor 1: BigMoeOnEdge v0.50.1 (Prebuilt Linux x86_64 + CUDA pack) ==="
 mkdir -p "$COMP/bmoe"

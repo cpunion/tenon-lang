@@ -1,6 +1,6 @@
 // apps/prism-tempo/desktop/metal_3d_engine.m
 // Native Apple Silicon Metal 3D Depth-Buffered Gallery Renderer + Fresnel Glass + CoreText R8 GPU HUD
-// Zero-Rust C/ObjC bridge compiled directly by `tenon build` via `@c_src("metal_3d_engine.m")`.
+// Zero-Rust C/ObjC bridge compiled directly by `taut build` via `@c_src("metal_3d_engine.m")`.
 
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
@@ -656,7 +656,7 @@ static void encode_frame(
 }
 
 // =========================================================================
-// Public C ABI for Tenon `desktop_main.tn`
+// Public C ABI for Taut `desktop_main.taut`
 // =========================================================================
 
 int64_t p3d_open(int64_t title_cstr, int64_t width, int64_t height, int64_t headless) {

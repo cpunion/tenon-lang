@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Complete Tenon Standard Library Reference: searchable index of all 21 std/ namespaces including core, collections, math, simd, gpu, nn, net, web, db, ui, encoding, crypto, sync, os, interop, and testing.">
+  <meta name="description" content="Complete Taut Standard Library Reference: searchable index of all 21 std/ namespaces including core, collections, math, simd, gpu, nn, net, web, db, ui, encoding, crypto, sync, os, interop, and testing.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Standard Library — Tenon</title>
+  <title>Standard Library — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <script src="../site.js" defer></script>
@@ -14,7 +14,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="../guide/">Guide</a></li>
@@ -22,8 +22,9 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="./" aria-current="page">Stdlib</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -35,8 +36,9 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="./" aria-current="page">Standard Library</a></li>
         <li><a href="../references/">References</a></li>
+        <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -45,8 +47,8 @@
     <section class="page-hero">
       <div class="container">
         <p class="eyebrow">Standard Library · 21 Namespaces</p>
-        <h1>Pure-Tenon Standard Library</h1>
-        <p class="lead">Zero-GC modules written in Tenon and verified with Perceus <code>live_objects = 0</code>. Import any module via <code>import "std/&lt;namespace&gt;/&lt;module&gt;.tn"</code> — click any module chip below to open its source.</p>
+        <h1>Pure-Taut Standard Library</h1>
+        <p class="lead">Zero-GC modules written in Taut and verified with Perceus <code>live_objects = 0</code>. Import any module via <code>import "std/&lt;namespace&gt;/&lt;module&gt;.taut"</code> — click any module chip below to open its source.</p>
       </div>
     </section>
 
@@ -68,314 +70,314 @@
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/core types ops iter freestanding Option Result Eq Ord Hash StateMachine">
             <div class="stdlib-head">
               <span class="language-token">std/core</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/core">4 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/core">4 modules &rarr;</a>
             </div>
             <h3>Core Primitives &amp; Interfaces</h3>
             <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, iterators, and freestanding hooks.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/core/types.tn">types</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/core/ops.tn">ops</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/core/iter.tn">iter</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/core/freestanding.tn">freestanding</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/types.taut">types</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/ops.taut">ops</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/iter.taut">iter</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/freestanding.taut">freestanding</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/collections map set ordered_map ordered_set deque heap lru bitvec bytes store algo">
             <div class="stdlib-head">
               <span class="language-token">std/collections</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/collections">11 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/collections">11 modules &rarr;</a>
             </div>
             <h3>Value-Semantic Collections</h3>
             <p class="stdlib-summary">Zero-GC maps, sets, queues, heaps, LRU caches, bitsets, and byte buffers with in-place reuse.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/map.tn">map</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/set.tn">set</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/ordered_map.tn">ordered_map</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/ordered_set.tn">ordered_set</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/deque.tn">deque</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/heap.tn">heap</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/lru.tn">lru</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/bitvec.tn">bitvec</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/bytes.tn">bytes</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/store.tn">store</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/collections/algo.tn">algo</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/map.taut">map</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/set.taut">set</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/ordered_map.taut">ordered_map</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/ordered_set.taut">ordered_set</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/deque.taut">deque</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/heap.taut">heap</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/lru.taut">lru</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/bitvec.taut">bitvec</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/bytes.taut">bytes</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/store.taut">store</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/collections/algo.taut">algo</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/text builder unicode string utf8">
             <div class="stdlib-head">
               <span class="language-token">std/text</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/text">3 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/text">3 modules &rarr;</a>
             </div>
             <h3>Text, Builder &amp; Unicode</h3>
             <p class="stdlib-summary">Linear-time string builder, UTF-8 rune utilities, splitting, trimming, and formatting.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/text/text.tn">text</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/text/builder.tn">builder</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/text/unicode.tn">unicode</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/text.taut">text</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/builder.taut">builder</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/text/unicode.taut">unicode</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core ai" data-search="std/math decimal fft linalg math numerics sqrt">
             <div class="stdlib-head">
               <span class="language-token">std/math</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/math">6 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/math">6 modules &rarr;</a>
             </div>
             <h3>Numerics, FFT, LinAlg &amp; Decimal</h3>
             <p class="stdlib-summary">IEEE-754 math, radix-2 FFT, dense linear algebra, and exact decimal arithmetic.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/math/math.tn">math</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/math/sqrt.tn">sqrt</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/math/numerics.tn">numerics</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/math/fft.tn">fft</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/math/linalg.tn">linalg</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/math/decimal.tn">decimal</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/math.taut">math</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/sqrt.taut">sqrt</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/numerics.taut">numerics</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/fft.taut">fft</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/linalg.taut">linalg</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/decimal.taut">decimal</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/nn tensor module optim train safetensors gguf dlpack interop autograd">
             <div class="stdlib-head">
               <span class="language-token">std/nn</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/nn">8 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/nn">8 modules &rarr;</a>
             </div>
             <h3>Deep Learning &amp; Weight Formats</h3>
             <p class="stdlib-summary">Shape-verified tensors, autograd, optimizers, DLPack, and native SafeTensors / GGUF loaders.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/tensor.tn">tensor</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/module.tn">module</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/optim.tn">optim</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/train.tn">train</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/safetensors.tn">safetensors</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/gguf.tn">gguf</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/dlpack.tn">dlpack</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/nn/interop.tn">interop</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/tensor.taut">tensor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/module.taut">module</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/optim.taut">optim</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut">train</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/safetensors.taut">safetensors</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gguf.taut">gguf</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/dlpack.taut">dlpack</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/interop.taut">interop</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/gpu runtime tensor Metal CUDA Vulkan ROCm WebGPU">
             <div class="stdlib-head">
               <span class="language-token">std/gpu</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/gpu">2 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/gpu">2 modules &rarr;</a>
             </div>
             <h3>Multi-Backend GPU Runtime</h3>
             <p class="stdlib-summary">Unified device buffers, command encoders, and GPU tensors across Metal, CUDA, Vulkan, WGSL, and ROCm.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/gpu/runtime.tn">runtime</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/gpu/tensor.tn">tensor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/runtime.taut">runtime</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/gpu/tensor.taut">tensor</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/simd simd SimdVec vector neon avx2">
             <div class="stdlib-head">
               <span class="language-token">std/simd</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/simd">1 module &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/simd">1 module &rarr;</a>
             </div>
             <h3>Portable Hardware SIMD</h3>
             <p class="stdlib-summary">Portable <code>SimdVec[T, N]</code> operations lowering to ARM64 NEON, x86-64 AVX2, and Wasm SIMD128.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/simd/simd.tn">simd</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/simd/simd.taut">simd</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/os args env fs http io net path process">
             <div class="stdlib-head">
               <span class="language-token">std/os</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/os">8 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/os">8 modules &rarr;</a>
             </div>
             <h3>OS, Filesystem &amp; Processes</h3>
             <p class="stdlib-summary">Portable file I/O, paths, environment variables, CLI arguments, and subprocess management.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/io.tn">io</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/fs.tn">fs</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/path.tn">path</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/env.tn">env</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/args.tn">args</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/process.tn">process</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/net.tn">net</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/os/http.tn">http</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/io.taut">io</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/fs.taut">fs</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/path.taut">path</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/env.taut">env</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/args.taut">args</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/process.taut">process</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/net.taut">net</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/http.taut">http</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/net http http2 ws sse tls reactor async_net">
             <div class="stdlib-head">
               <span class="language-token">std/net</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/net">7 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/net">7 modules &rarr;</a>
             </div>
             <h3>Networking &amp; Wire Protocols</h3>
             <p class="stdlib-summary">Non-blocking event reactor plus HTTP/1.1, HTTP/2, WebSockets, SSE, and TLS transport.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/http.tn">http</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/http2.tn">http2</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/ws.tn">ws</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/sse.tn">sse</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/tls.tn">tls</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/reactor.tn">reactor</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/net/async_net.tn">async_net</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/http.taut">http</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/http2.taut">http2</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/ws.taut">ws</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/sse.taut">sse</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/tls.taut">tls</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/reactor.taut">reactor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/net/async_net.taut">async_net</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="app" data-search="std/web app router middleware static server">
             <div class="stdlib-head">
               <span class="language-token">std/web</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/web">4 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/web">4 modules &rarr;</a>
             </div>
             <h3>Web Server &amp; Routing</h3>
             <p class="stdlib-summary">Typed HTTP router, composable middleware pipelines, and static file serving.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/web/app.tn">app</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/web/router.tn">router</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/web/middleware.tn">middleware</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/web/static.tn">static</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/app.taut">app</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/router.taut">router</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/middleware.taut">middleware</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/web/static.taut">static</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/db sqlite postgres ddl pool sql">
             <div class="stdlib-head">
               <span class="language-token">std/db</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/db">4 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/db">4 modules &rarr;</a>
             </div>
             <h3>SQLite, PostgreSQL &amp; Pooling</h3>
             <p class="stdlib-summary">Native SQL drivers, connection pooling, and DDL helpers paired with schema evolution.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/db/sqlite.tn">sqlite</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/db/postgres.tn">postgres</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/db/pool.tn">pool</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/db/ddl.tn">ddl</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/sqlite.taut">sqlite</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/postgres.taut">postgres</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/pool.taut">pool</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/db/ddl.taut">ddl</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/encoding json toml csv base64 url dotenv compress gzip">
             <div class="stdlib-head">
               <span class="language-token">std/encoding</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/encoding">7 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/encoding">7 modules &rarr;</a>
             </div>
             <h3>Data Formats &amp; Compression</h3>
-            <p class="stdlib-summary">Pure-Tenon codecs for JSON, TOML, CSV, Base64, URLs, <code>.env</code>, and compression.</p>
+            <p class="stdlib-summary">Pure-Taut codecs for JSON, TOML, CSV, Base64, URLs, <code>.env</code>, and compression.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/json.tn">json</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/toml.tn">toml</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/csv.tn">csv</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/base64.tn">base64</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/url.tn">url</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/dotenv.tn">dotenv</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/encoding/compress.tn">compress</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/json.taut">json</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/toml.taut">toml</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/csv.taut">csv</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/base64.taut">base64</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/url.taut">url</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/dotenv.taut">dotenv</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/encoding/compress.taut">compress</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="app" data-search="std/ui gpui_app layout scene vdom tui openui font_raster">
             <div class="stdlib-head">
               <span class="language-token">std/ui</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/ui">7 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/ui">7 modules &rarr;</a>
             </div>
             <h3>GPU Desktop UI, VDOM &amp; TUI</h3>
             <p class="stdlib-summary">Hardware-accelerated scene graph, flexbox layout, glyph rasterizer, VDOM, and terminal UI.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/gpui_app.tn">gpui_app</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/scene.tn">scene</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/layout.tn">layout</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/font_raster.tn">font_raster</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/vdom.tn">vdom</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/openui.tn">openui</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/ui/tui.tn">tui</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/gpui_app.taut">gpui_app</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/scene.taut">scene</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/layout.taut">layout</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/font_raster.taut">font_raster</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/vdom.taut">vdom</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/openui.taut">openui</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/ui/tui.taut">tui</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/sync sync sched async channel mutex future">
             <div class="stdlib-head">
               <span class="language-token">std/sync</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/sync">2 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/sync">2 modules &rarr;</a>
             </div>
             <h3>Concurrency &amp; Async Scheduler</h3>
             <p class="stdlib-summary">Channels, mutexes, deterministic task scheduling, and async future combinators.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/sync/sync.tn">sync</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/sync/sched.tn">sched</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/sync.taut">sync</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/sync/sched.taut">sched</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="app ai" data-search="std/interop python objc ffi dlpack c-abi">
             <div class="stdlib-head">
               <span class="language-token">std/interop</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/interop">2 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/interop">2 modules &rarr;</a>
             </div>
             <h3>Python &amp; Objective-C Interop</h3>
             <p class="stdlib-summary">Direct Python C-API / DLPack bridge and macOS Objective-C runtime bindings.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/interop/python.tn">python</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/interop/objc.tn">objc</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/interop/python.taut">python</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/interop/objc.taut">objc</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/crypto sha256 hmac ed25519 aes hash">
             <div class="stdlib-head">
               <span class="language-token">std/crypto</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/crypto">1 module &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/crypto">1 module &rarr;</a>
             </div>
             <h3>Cryptography</h3>
             <p class="stdlib-summary">Constant-time cryptographic hashing, MACs, and secure byte primitives.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/crypto/crypto.tn">crypto</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/crypto/crypto.taut">crypto</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/regex regex pattern match">
             <div class="stdlib-head">
               <span class="language-token">std/regex</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/regex">1 module &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/regex">1 module &rarr;</a>
             </div>
             <h3>Regular Expressions</h3>
             <p class="stdlib-summary">Linear-time NFA regex matching without catastrophic backtracking.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/regex/regex.tn">regex</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/regex/regex.taut">regex</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/time time clock duration instant">
             <div class="stdlib-head">
               <span class="language-token">std/time</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/time">1 module &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/time">1 module &rarr;</a>
             </div>
             <h3>Time &amp; Clocks</h3>
             <p class="stdlib-summary">Monotonic high-resolution timers, wall-clock timestamps, and durations.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/time/time.tn">time</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/time/time.taut">time</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/random rng prng pcg xoshiro">
             <div class="stdlib-head">
               <span class="language-token">std/random</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/random">1 module &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/random">1 module &rarr;</a>
             </div>
             <h3>Deterministic Randomness</h3>
             <p class="stdlib-summary">Seedable PRNGs for reproducible simulations, sampling, and property testing.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/random/rng.tn">rng</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/random/rng.taut">rng</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/log log structured tracing">
             <div class="stdlib-head">
               <span class="language-token">std/log</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/log">1 module &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/log">1 module &rarr;</a>
             </div>
             <h3>Structured Logging</h3>
             <p class="stdlib-summary">Leveled diagnostics and structured JSON log formatting.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/log/log.tn">log</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/log/log.taut">log</a>
             </div>
           </article>
 
           <article class="stdlib-card" data-filter-item data-category="core" data-search="std/testing assert test stdlib_phase1_test">
             <div class="stdlib-head">
               <span class="language-token">std/testing</span>
-              <a href="https://github.com/cpunion/tenon-lang/tree/main/std/testing">2 modules &rarr;</a>
+              <a href="https://github.com/taut-lang/taut/tree/main/std/testing">2 modules &rarr;</a>
             </div>
             <h3>Assertions &amp; Test Suites</h3>
-            <p class="stdlib-summary">Assertion helpers and leak-checked suites executed via <code>tenon test</code>.</p>
+            <p class="stdlib-summary">Assertion helpers and leak-checked suites executed via <code>taut test</code>.</p>
             <div class="mod-pills">
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/testing/assert.tn">assert</a>
-              <a class="mod-pill" href="https://github.com/cpunion/tenon-lang/blob/main/std/testing/stdlib_phase1_test.tn">stdlib_phase1_test</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/testing/assert.taut">assert</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/testing/stdlib_phase1_test.taut">stdlib_phase1_test</a>
             </div>
           </article>
         </div>
@@ -385,7 +387,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../guide/">Guide</a>

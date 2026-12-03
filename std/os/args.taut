@@ -1,0 +1,147 @@
+// Taut Standard Library — Layer 2: std/os/args.taut
+// Declarative CLI argument parser supporting:
+//   - Long flags `--verbose`, long options `--port=8080` and `--port 8080`
+//   - Short flags `-v`, short options `-p=8080` and `-p 8080`
+//   - End-of-options sentinel `--` (all remaining arguments become positionals)
+//   - Typed getters: `has_flag`, `get_opt`, `get_opt_or`, `get_int_opt`, `positionals`.
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+import "std/collections/map.taut"
+import "std/collections/set.taut"
+import "std/text/text.taut"
+
+pub record CliArgs {
+    flags       Set[Text]
+    options     Map[Text, Text]
+    positionals List[Text]
+}
+
+pure fn args_wants_value(name Text, value_flags List[Text]) Bool {
+    let n = len(value_flags)
+    var i = 0
+    while i < n {
+        if value_flags[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses `argv` (excluding program name, or pass full args with `skip_first = true`).
+/// `value_flags` lists option names (without leading `-`/`--`, e.g. `["port", "o", "config"]`)
+/// that consume the next argument when not given via `--key=val`.
+pub pure fn parse_args(argv List[Text], value_flags List[Text]) CliArgs {
+    var flags = Set[Text].new()
+    var options = Map[Text, Text].new()
+    var positionals List[Text] = []
+    let n = len(argv)
+    var i = 0
+    var only_pos = false
+    while i < n {
+        let tok = argv[i]
+        if only_pos {
+            positionals = push(positionals, tok)
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            only_pos = true
+            i += 1
+            continue
+        }
+        if tok.starts_with("--") && len(tok) > 2 {
+            let body = str_slice(tok, 2, len(tok))
+            match body.find("=") {
+                Some(eq) => {
+                    let k = str_slice(body, 0, eq)
+                    let v = str_slice(body, eq + 1, len(body))
+                    options.set(k, v)
+                    let _ = flags.insert(k)
+                }
+                None => {
+                    let _ = flags.insert(body)
+                    if args_wants_value(body, value_flags) && i + 1 < n {
+                        options.set(body, argv[i + 1])
+                        i += 2
+                        continue
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        if tok.starts_with("-") && len(tok) > 1 {
+            let body = str_slice(tok, 1, len(tok))
+            match body.find("=") {
+                Some(eq) => {
+                    let k = str_slice(body, 0, eq)
+                    let v = str_slice(body, eq + 1, len(body))
+                    options.set(k, v)
+                    let _ = flags.insert(k)
+                }
+                None => {
+                    if len(body) == 1 {
+                        let _ = flags.insert(body)
+                        if args_wants_value(body, value_flags) && i + 1 < n {
+                            options.set(body, argv[i + 1])
+                            i += 2
+                            continue
+                        }
+                    } else {
+                        // Combined short flags like `-abc`
+                        var ci = 0
+                        while ci < len(body) {
+                            let ch = str_slice(body, ci, ci + 1)
+                            let _ = flags.insert(ch)
+                            ci += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        positionals = push(positionals, tok)
+        i += 1
+    }
+    CliArgs {
+        flags = flags,
+        options = options,
+        positionals = positionals
+    }
+}
+
+impl CliArgs {
+    pub pure fn has_flag(self, name Text) Bool {
+        self.flags.contains(name)
+    }
+
+    pub pure fn get_opt(self, name Text) Option[Text] {
+        self.options.get(name)
+    }
+
+    pub pure fn get_opt_or(self, name Text, default Text) Text {
+        self.options.get_or(name, default)
+    }
+
+    pub pure fn get_int_opt(self, name Text, default Int) Result[Int, Text] {
+        match self.options.get(name) {
+            None => Ok(default)
+            Some(v) => v.parse_int()
+        }
+    }
+
+    pub pure fn positionals(self) List[Text] {
+        self.positionals
+    }
+
+    pub pure fn positional_count(self) NonNegative {
+        clamp_non_neg(len(self.positionals))
+    }
+
+    pub pure fn flag_count(self) NonNegative {
+        self.flags.len()
+    }
+}

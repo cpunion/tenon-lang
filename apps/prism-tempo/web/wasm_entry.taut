@@ -1,0 +1,460 @@
+// apps/prism-tempo/web/wasm_entry.taut
+// Standalone `wasm32-unknown-unknown` (zero-sysroot!) entry point for Prism Tempo (棱镜节拍)
+// Compiles to `dist/prism_tempo.wasm` + `dist/prism_tempo.mjs` via:
+//   ./target/release/taut build --target wasm32 --emit-mjs apps/prism-tempo/dist/prism_tempo.mjs -o apps/prism-tempo/dist/prism_tempo.wasm apps/prism-tempo/web/wasm_entry.taut
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/text/builder.taut"
+import "../core.taut"
+
+// =========================================================================
+// Fast Lossless Milli-Fixed Integer State Codec (Zero Float Parser, Zero Leaks!)
+// =========================================================================
+
+pure fn f2m(v Float) Int {
+    if v >= 0.0 { float_to_int(v * 1000.0 + 0.5) }
+    else { -float_to_int(-v * 1000.0 + 0.5) }
+}
+
+pure fn m2f(m Int) Float {
+    int_to_float(m) / 1000.0
+}
+
+pure fn clamp_arena(a Int) ArenaId {
+    if a < 1 { 1 } else if a > 5 { 5 } else { a }
+}
+
+pure fn clamp_hp(v Int) HealthPts {
+    if v < 0 { 0 } else if v > 10 { 10 } else { v }
+}
+
+pure fn clamp_ammo(v Int) AmmoPts {
+    if v < 0 { 0 } else if v > 8 { 8 } else { v }
+}
+
+pure fn clamp_nn(v Int) NonNegative {
+    if v < 0 { 0 } else { v }
+}
+
+pure fn push_i(tb TextBuilder, v Int) {
+    tb.push(int_to_text(v))
+    tb.push(",")
+}
+
+pure fn push_f(tb TextBuilder, v Float) {
+    tb.push(int_to_text(f2m(v)))
+    tb.push(",")
+}
+
+pure fn prism_encode_state(w PrismWorld) Text {
+    let tb = TextBuilder.new()
+    // World header
+    push_i(tb, w.seed)
+    push_i(tb, w.phase)
+    push_i(tb, w.arena)
+    push_f(tb, w.time_scale)
+    push_f(tb, w.hitstop)
+    push_i(tb, w.relics)
+    push_i(tb, w.next_id)
+    push_i(tb, w.sfx_mask)
+    push_f(tb, w.sim_time)
+    push_f(tb, w.real_time)
+    push_f(tb, w.flash_t)
+    // Player (26 fields)
+    let p = w.player
+    push_f(tb, p.x)
+    push_f(tb, p.y)
+    push_f(tb, p.z)
+    push_f(tb, p.yaw)
+    push_f(tb, p.pitch)
+    push_i(tb, p.hp)
+    push_i(tb, p.max_hp)
+    push_i(tb, p.shield)
+    push_i(tb, p.weapon)
+    push_i(tb, p.ammo)
+    push_f(tb, p.attack_cd)
+    push_f(tb, p.throw_cd)
+    push_f(tb, p.dash_cd)
+    push_f(tb, p.dash_t)
+    push_f(tb, p.dash_dx)
+    push_f(tb, p.dash_dz)
+    push_f(tb, p.invuln)
+    push_f(tb, p.recoil)
+    push_f(tb, p.flash)
+    push_i(tb, p.combo)
+    push_f(tb, p.combo_t)
+    push_i(tb, p.score)
+    push_i(tb, p.kills)
+    push_i(tb, p.catches)
+    push_i(tb, p.shattered)
+    push_i(tb, p.sliced)
+    // Glass intact bitmask
+    var gmask = 0
+    var gi = 0
+    while gi < len(w.glass_walls) && gi < 30 {
+        if w.glass_walls[gi].intact { gmask = gmask | (1 << gi) }
+        gi += 1
+    }
+    push_i(tb, gmask)
+    // Enemies
+    push_i(tb, len(w.enemies))
+    var ei = 0
+    while ei < len(w.enemies) {
+        let e = w.enemies[ei]
+        push_i(tb, e.id)
+        push_i(tb, e.kind)
+        push_i(tb, e.weapon)
+        push_f(tb, e.x)
+        push_f(tb, e.y)
+        push_f(tb, e.z)
+        push_f(tb, e.vx)
+        push_f(tb, e.vz)
+        push_f(tb, e.yaw)
+        push_i(tb, e.hp)
+        push_i(tb, e.max_hp)
+        push_f(tb, e.radius)
+        push_f(tb, e.fire_cd)
+        push_f(tb, e.telegraph)
+        push_f(tb, e.stunned)
+        push_f(tb, e.strafe)
+        push_i(tb, if e.alive { 1 } else { 0 })
+        push_i(tb, if e.disarmed { 1 } else { 0 })
+        ei += 1
+    }
+    // Weapons
+    push_i(tb, len(w.weapons))
+    var wi = 0
+    while wi < len(w.weapons) {
+        let it = w.weapons[wi]
+        push_i(tb, it.id)
+        push_i(tb, it.kind)
+        push_i(tb, it.ammo)
+        push_f(tb, it.x)
+        push_f(tb, it.y)
+        push_f(tb, it.z)
+        push_f(tb, it.vx)
+        push_f(tb, it.vy)
+        push_f(tb, it.vz)
+        push_f(tb, it.yaw)
+        push_i(tb, it.mode)
+        push_f(tb, it.age)
+        push_i(tb, if it.alive { 1 } else { 0 })
+        wi += 1
+    }
+    // Bullets
+    push_i(tb, len(w.bullets))
+    var bi = 0
+    while bi < len(w.bullets) {
+        let b = w.bullets[bi]
+        push_i(tb, b.id)
+        push_i(tb, b.owner)
+        push_f(tb, b.x)
+        push_f(tb, b.y)
+        push_f(tb, b.z)
+        push_f(tb, b.px)
+        push_f(tb, b.py)
+        push_f(tb, b.pz)
+        push_f(tb, b.vx)
+        push_f(tb, b.vy)
+        push_f(tb, b.vz)
+        push_f(tb, b.age)
+        push_i(tb, if b.alive { 1 } else { 0 })
+        bi += 1
+    }
+    // Shards
+    push_i(tb, len(w.shards))
+    var si = 0
+    while si < len(w.shards) {
+        let sh = w.shards[si]
+        push_f(tb, sh.x)
+        push_f(tb, sh.y)
+        push_f(tb, sh.z)
+        push_f(tb, sh.vx)
+        push_f(tb, sh.vy)
+        push_f(tb, sh.vz)
+        push_f(tb, sh.yaw)
+        push_f(tb, sh.scale)
+        push_i(tb, sh.mat)
+        push_f(tb, sh.age)
+        push_i(tb, if sh.alive { 1 } else { 0 })
+        si += 1
+    }
+    tb.finish()
+}
+
+pure fn parse_csv_ints(s Text) List[Int] {
+    var out List[Int] = []
+    let n = len(s)
+    var i = 0
+    while i < n {
+        var neg = false
+        if byte_at(s, i) == 45 {
+            neg = true
+            i += 1
+        }
+        var acc = 0
+        var has_digit = false
+        while i < n {
+            let c = byte_at(s, i)
+            if c >= 48 && c <= 57 {
+                acc = acc * 10 + (c - 48)
+                has_digit = true
+                i += 1
+            } else {
+                break
+            }
+        }
+        if has_digit {
+            out = push(out, if neg { -acc } else { acc })
+        }
+        if i < n && byte_at(s, i) == 44 { i += 1 }
+        else if !has_digit { i += 1 }
+    }
+    out
+}
+
+pure fn get_num(nums List[Int], idx Int) Int {
+    if idx >= 0 && idx < len(nums) { nums[idx] } else { 0 }
+}
+
+pure fn prism_decode_state(s Text) PrismWorld {
+    let nums = parse_csv_ints(s)
+    if len(nums) < 38 {
+        return prism_new_world(202604, 1)
+    }
+    let seed = get_num(nums, 0)
+    let phase = get_num(nums, 1)
+    let arena = clamp_arena(get_num(nums, 2))
+    let ts = m2f(get_num(nums, 3))
+    let hitstop = m2f(get_num(nums, 4))
+    let relics = get_num(nums, 5)
+    let next_id = get_num(nums, 6)
+    let sfx_mask = get_num(nums, 7)
+    let sim_time = m2f(get_num(nums, 8))
+    let real_time = m2f(get_num(nums, 9))
+    let flash_t = m2f(get_num(nums, 10))
+
+    // Rebuild static architectural arena geometry (obstacles + room bounds + glass coordinates)
+    let base = build_arena_world(seed, arena, 0, 0, 0, 0, 0, relics)
+
+    let p = PlayerState {
+        x = m2f(get_num(nums, 11)),
+        y = m2f(get_num(nums, 12)),
+        z = m2f(get_num(nums, 13)),
+        yaw = m2f(get_num(nums, 14)),
+        pitch = m2f(get_num(nums, 15)),
+        hp = clamp_hp(get_num(nums, 16)),
+        max_hp = clamp_hp(get_num(nums, 17)),
+        shield = get_num(nums, 18),
+        weapon = get_num(nums, 19),
+        ammo = clamp_ammo(get_num(nums, 20)),
+        attack_cd = m2f(get_num(nums, 21)),
+        throw_cd = m2f(get_num(nums, 22)),
+        dash_cd = m2f(get_num(nums, 23)),
+        dash_t = m2f(get_num(nums, 24)),
+        dash_dx = m2f(get_num(nums, 25)),
+        dash_dz = m2f(get_num(nums, 26)),
+        invuln = m2f(get_num(nums, 27)),
+        recoil = m2f(get_num(nums, 28)),
+        flash = m2f(get_num(nums, 29)),
+        combo = clamp_nn(get_num(nums, 30)),
+        combo_t = m2f(get_num(nums, 31)),
+        score = clamp_nn(get_num(nums, 32)),
+        kills = clamp_nn(get_num(nums, 33)),
+        catches = clamp_nn(get_num(nums, 34)),
+        shattered = clamp_nn(get_num(nums, 35)),
+        sliced = clamp_nn(get_num(nums, 36)),
+    }
+
+    let gmask = get_num(nums, 37)
+    var glass List[GlassPane] = []
+    var gi = 0
+    while gi < len(base.glass_walls) {
+        let gp = base.glass_walls[gi]
+        let ok = if gi < 30 { ((gmask >> gi) & 1) != 0 } else { gp.intact }
+        glass = push(glass, GlassPane { cx = gp.cx, cy = gp.cy, cz = gp.cz, sx = gp.sx, sy = gp.sy, sz = gp.sz, intact = ok })
+        gi += 1
+    }
+
+    var cur = 38
+    let ne = get_num(nums, cur)
+    cur += 1
+    var enemies List[EnemyUnit] = []
+    var ei = 0
+    while ei < ne && cur + 18 <= len(nums) {
+        enemies = push(enemies, EnemyUnit {
+            id = get_num(nums, cur),
+            kind = get_num(nums, cur + 1),
+            weapon = get_num(nums, cur + 2),
+            x = m2f(get_num(nums, cur + 3)),
+            y = m2f(get_num(nums, cur + 4)),
+            z = m2f(get_num(nums, cur + 5)),
+            vx = m2f(get_num(nums, cur + 6)),
+            vz = m2f(get_num(nums, cur + 7)),
+            yaw = m2f(get_num(nums, cur + 8)),
+            hp = get_num(nums, cur + 9),
+            max_hp = get_num(nums, cur + 10),
+            radius = m2f(get_num(nums, cur + 11)),
+            fire_cd = m2f(get_num(nums, cur + 12)),
+            telegraph = m2f(get_num(nums, cur + 13)),
+            stunned = m2f(get_num(nums, cur + 14)),
+            strafe = m2f(get_num(nums, cur + 15)),
+            alive = get_num(nums, cur + 16) != 0,
+            disarmed = get_num(nums, cur + 17) != 0,
+        })
+        cur += 18
+        ei += 1
+    }
+
+    let nw = get_num(nums, cur)
+    cur += 1
+    var weapons List[WorldWeapon] = []
+    var wi = 0
+    while wi < nw && cur + 13 <= len(nums) {
+        weapons = push(weapons, WorldWeapon {
+            id = get_num(nums, cur),
+            kind = get_num(nums, cur + 1),
+            ammo = clamp_ammo(get_num(nums, cur + 2)),
+            x = m2f(get_num(nums, cur + 3)),
+            y = m2f(get_num(nums, cur + 4)),
+            z = m2f(get_num(nums, cur + 5)),
+            vx = m2f(get_num(nums, cur + 6)),
+            vy = m2f(get_num(nums, cur + 7)),
+            vz = m2f(get_num(nums, cur + 8)),
+            yaw = m2f(get_num(nums, cur + 9)),
+            mode = get_num(nums, cur + 10),
+            age = m2f(get_num(nums, cur + 11)),
+            alive = get_num(nums, cur + 12) != 0,
+        })
+        cur += 13
+        wi += 1
+    }
+
+    let nb = get_num(nums, cur)
+    cur += 1
+    var bullets List[Bullet] = []
+    var bi = 0
+    while bi < nb && cur + 13 <= len(nums) {
+        bullets = push(bullets, Bullet {
+            id = get_num(nums, cur),
+            owner = get_num(nums, cur + 1),
+            x = m2f(get_num(nums, cur + 2)),
+            y = m2f(get_num(nums, cur + 3)),
+            z = m2f(get_num(nums, cur + 4)),
+            px = m2f(get_num(nums, cur + 5)),
+            py = m2f(get_num(nums, cur + 6)),
+            pz = m2f(get_num(nums, cur + 7)),
+            vx = m2f(get_num(nums, cur + 8)),
+            vy = m2f(get_num(nums, cur + 9)),
+            vz = m2f(get_num(nums, cur + 10)),
+            age = m2f(get_num(nums, cur + 11)),
+            alive = get_num(nums, cur + 12) != 0,
+        })
+        cur += 13
+        bi += 1
+    }
+
+    let ns = get_num(nums, cur)
+    cur += 1
+    var shards List[Shard] = []
+    var si = 0
+    while si < ns && cur + 11 <= len(nums) {
+        shards = push(shards, Shard {
+            x = m2f(get_num(nums, cur)),
+            y = m2f(get_num(nums, cur + 1)),
+            z = m2f(get_num(nums, cur + 2)),
+            vx = m2f(get_num(nums, cur + 3)),
+            vy = m2f(get_num(nums, cur + 4)),
+            vz = m2f(get_num(nums, cur + 5)),
+            yaw = m2f(get_num(nums, cur + 6)),
+            scale = m2f(get_num(nums, cur + 7)),
+            mat = get_num(nums, cur + 8),
+            age = m2f(get_num(nums, cur + 9)),
+            alive = get_num(nums, cur + 10) != 0,
+        })
+        cur += 11
+        si += 1
+    }
+
+    PrismWorld {
+        seed = seed,
+        phase = phase,
+        arena = arena,
+        half_w = base.half_w,
+        half_d = base.half_d,
+        time_scale = ts,
+        hitstop = hitstop,
+        sim_time = sim_time,
+        real_time = real_time,
+        relics = relics,
+        next_id = next_id,
+        sfx_mask = sfx_mask,
+        flash_msg = if flash_t > 0.0 { base.flash_msg } else { "" },
+        flash_t = flash_t,
+        player = p,
+        obstacles = base.obstacles,
+        glass_walls = glass,
+        enemies = enemies,
+        weapons = weapons,
+        bullets = bullets,
+        shards = shards,
+    }
+}
+
+pure fn pack_response(w PrismWorld) Text {
+    prism_encode_state(w) ++ "\n" ++ prism_render_json(w)
+}
+
+// =========================================================================
+// Public Wasm32 Exports (`--emit-mjs` JS String Marshaling)
+// =========================================================================
+
+pub fn wasm_init(seed Int, arena Int) Text {
+    let w = prism_new_world(seed, clamp_arena(arena))
+    pack_response(w)
+}
+
+pub fn wasm_step(
+    state_str Text,
+    dt_ms Int,
+    mx_pct Int,
+    mz_pct Int,
+    dyaw_mrad Int,
+    dpitch_mrad Int,
+    btns Int,
+    bot_mode Int,
+) Text {
+    let w0 = prism_decode_state(state_str)
+    let dt = pt_clamp(int_to_float(dt_ms) / 1000.0, 0.004, 0.05)
+    let w1 = if w0.phase == PHASE_RELIC && bot_mode != 0 {
+        prism_pick_relic(w0, 1)
+    } else if w0.phase == PHASE_PLAYING {
+        let fi = if bot_mode != 0 {
+            prism_bot_input(w0, dt)
+        } else {
+            FrameInput {
+                dt = dt,
+                move_x = int_to_float(mx_pct) / 100.0,
+                move_z = int_to_float(mz_pct) / 100.0,
+                dyaw = int_to_float(dyaw_mrad) / 1000.0,
+                dpitch = int_to_float(dpitch_mrad) / 1000.0,
+                buttons = btns,
+            }
+        }
+        prism_step(w0, fi)
+    } else {
+        w0
+    }
+    pack_response(w1)
+}
+
+pub fn wasm_pick_relic(state_str Text, choice Int) Text {
+    let w0 = prism_decode_state(state_str)
+    let w1 = prism_pick_relic(w0, choice)
+    pack_response(w1)
+}
+
+pub fn main() Int {
+    0
+}

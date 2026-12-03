@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${ROOT_DIR}/site/playground"
-OUT_WASM="${OUT_DIR}/tenon_playground.wasm"
+OUT_WASM="${OUT_DIR}/taut_playground.wasm"
 
 cd "${ROOT_DIR}"
 
@@ -12,10 +12,10 @@ if ! rustup target list --installed | grep -qx "wasm32-unknown-unknown"; then
   rustup target add wasm32-unknown-unknown
 fi
 
-echo "Building tenon-wasm-playground (wasm32-unknown-unknown, profile=wasm-release)..."
-cargo build -p tenon-wasm-playground --target wasm32-unknown-unknown --profile wasm-release
+echo "Building taut-wasm-playground (wasm32-unknown-unknown, profile=wasm-release)..."
+cargo build -p taut-wasm-playground --target wasm32-unknown-unknown --profile wasm-release
 
-SRC_WASM="${ROOT_DIR}/target/wasm32-unknown-unknown/wasm-release/tenon_wasm_playground.wasm"
+SRC_WASM="${ROOT_DIR}/target/wasm32-unknown-unknown/wasm-release/taut_wasm_playground.wasm"
 mkdir -p "${OUT_DIR}"
 cp "${SRC_WASM}" "${OUT_WASM}"
 

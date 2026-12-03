@@ -1,4 +1,4 @@
-// std/gpu/cuda/cuda_ultra_shim.c — Tenon Ultra-Fused Quantized (Q4_0_SB8 / Q8_0_SB8 / FP16) NVIDIA CUDA LLM Engine
+// std/gpu/cuda/cuda_ultra_shim.c — Taut Ultra-Fused Quantized (Q4_0_SB8 / Q8_0_SB8 / FP16) NVIDIA CUDA LLM Engine
 //
 // Features:
 //   - Compiler-Automatic 128-bit Aligned Superblock Layout (`Q4_0_SB8` = 144B/8blk, `Q8_0_SB8` = 272B/8blk):
@@ -167,7 +167,7 @@ int64_t tn_cuda_quantize_q8_0_buf(int64_t f16_ptr, int64_t n_elems) {
     return h;
 }
 
-static const char* TENON_CUDA_ULTRA_SRC =
+static const char* TAUT_CUDA_ULTRA_SRC =
 "#include <cuda_fp16.h>\n"
 "#if !defined(__CUDACC_RTC__)\n"
 "#include <stdint.h>\n"
@@ -2682,7 +2682,7 @@ static CUfunction k_rope_flash, k_argmax, k_silu_mul, k_mm_f16, k_mm_q4;
 int64_t tn_cuda_ultra_init(void) {
     if (g_cu_ultra_ready) return 1;
     if (!tn_cuda_init()) return 0;
-    g_cu_ultra_mod = tn_cuda_compile_module(TENON_CUDA_ULTRA_SRC, 1);
+    g_cu_ultra_mod = tn_cuda_compile_module(TAUT_CUDA_ULTRA_SRC, 1);
     if (!g_cu_ultra_mod) return 0;
     int ok = 1;
     ok &= tn_cuda_mod_get_fn(g_cu_ultra_mod, "cuda_embed_f16", &k_embed);

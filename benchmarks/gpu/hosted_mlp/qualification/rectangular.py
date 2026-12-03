@@ -31,7 +31,7 @@ def main():
     def matrix(rows, cols):
         return [[rng.randrange(-8, 9) / 4 for _ in range(cols)] for _ in range(rows)]
 
-    model = (ROOT / "examples/gpu/two_layer_mlp.tn").read_text().split("pub fn main()")[0]
+    model = (ROOT / "examples/gpu/two_layer_mlp.taut").read_text().split("pub fn main()")[0]
     cases = []
     for i, (m, k, h, n) in enumerate(SHAPES):
         a, w = matrix(m, k), matrix(k, h)

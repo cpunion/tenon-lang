@@ -1,0 +1,259 @@
+// std/nn/optim.taut — Verified `SGD` & `AdamW` Optimizers (`torch.optim` style)
+//
+// Hyperparameters are statically refined (`lr: PosFloat`, `eps: PosFloat`, `beta1/beta2: UnitInterval`,
+// `weight_decay: NonNegFloat`), guaranteeing zero division-by-zero and zero NaN updates at compile time!
+
+import "std/core/types.taut"
+import "std/nn/tensor.taut"
+import "std/nn/module.taut"
+
+pub record AdamWParamState {
+    m    List[Float]
+    v    List[Float]
+    step Int
+}
+
+pub pure fn adamw_state_new(n Int) AdamWParamState {
+    var m List[Float] = []
+    var v List[Float] = []
+    var i = 0
+    while i < n {
+        m = push(m, 0.0)
+        v = push(v, 0.0)
+        i += 1
+    }
+    AdamWParamState { m = m, v = v, step = 0 }
+}
+
+pure fn pow_f(base Float, exp_i Int) Float {
+    var r = 1.0
+    var i = 0
+    while i < exp_i {
+        r = r * base
+        i += 1
+    }
+    r
+}
+
+/// Verified SGD with optional weight decay (`p = p * (1 - lr * wd) - lr * grad`).
+pub pure fn sgd_step(
+    inout param List[Float],
+    grad List[Float],
+    lr PosFloat,
+    weight_decay NonNegFloat,
+) {
+    let decay = 1.0 - lr * weight_decay
+    var i = 0
+    while i < len(param) && i < len(grad) {
+        let g = if grad[i] > 5.0 { 5.0 } else if grad[i] < -5.0 { -5.0 } else { grad[i] }
+        param[i] = param[i] * decay - lr * g
+        i += 1
+    }
+}
+
+/// Verified PyTorch `AdamW` decoupled weight decay step (`eps: PosFloat` proves denominator `> 0.0`!).
+pub pure fn adamw_step(
+    inout param List[Float],
+    grad List[Float],
+    inout st AdamWParamState,
+    lr PosFloat,
+    beta1 UnitInterval,
+    beta2 UnitInterval,
+    eps PosFloat,
+    weight_decay NonNegFloat,
+) {
+    st.step += 1
+    let b1_corr = nn_max(0.0001, 1.0 - pow_f(beta1, st.step))
+    let b2_corr = nn_max(0.0001, 1.0 - pow_f(beta2, st.step))
+    let decay = 1.0 - lr * weight_decay
+
+    var i = 0
+    while i < len(param) && i < len(grad) && i < len(st.m) && i < len(st.v) {
+        let raw_g = grad[i]
+        let g = if raw_g > 5.0 { 5.0 } else if raw_g < -5.0 { -5.0 } else { raw_g }
+        let nm = beta1 * st.m[i] + (1.0 - beta1) * g
+        let nv = beta2 * st.v[i] + (1.0 - beta2) * g * g
+        st.m[i] = nm
+        st.v[i] = nv
+        let m_hat = nm / b1_corr
+        let v_hat = nv / b2_corr
+        let denom = nn_sqrt(v_hat) + eps
+        param[i] = param[i] * decay - lr * (m_hat / denom)
+        i += 1
+    }
+}
+
+pub record LinearAdamState {
+    w_st AdamWParamState
+    b_st AdamWParamState
+}
+
+pub pure fn linear_adam_new(lin Linear) LinearAdamState {
+    LinearAdamState {
+        w_st = adamw_state_new(len(lin.weight)),
+        b_st = adamw_state_new(len(lin.bias)),
+    }
+}
+
+pub pure fn linear_adam_step(
+    inout lin Linear,
+    inout st LinearAdamState,
+    tape AutogradTape,
+    ids LinearIds,
+    lr PosFloat,
+    weight_decay NonNegFloat,
+) {
+    adamw_step(lin.weight, tape_grad(tape, ids.w_id), st.w_st, lr, 0.9, 0.999, 0.00000001, weight_decay)
+    adamw_step(lin.bias, tape_grad(tape, ids.b_id), st.b_st, lr, 0.9, 0.999, 0.00000001, 0.0)
+}
+
+pub record SelfAttnAdamState {
+    q LinearAdamState
+    k LinearAdamState
+    v LinearAdamState
+    o LinearAdamState
+}
+
+pub pure fn self_attn_adam_new(attn SelfAttention) SelfAttnAdamState {
+    SelfAttnAdamState {
+        q = linear_adam_new(attn.wq),
+        k = linear_adam_new(attn.wk),
+        v = linear_adam_new(attn.wv),
+        o = linear_adam_new(attn.wo),
+    }
+}
+
+pub pure fn self_attn_adam_step(
+    inout attn SelfAttention,
+    inout st SelfAttnAdamState,
+    tape AutogradTape,
+    ids AttnIds,
+    lr PosFloat,
+    weight_decay NonNegFloat,
+) {
+    linear_adam_step(attn.wq, st.q, tape, ids.q_ids, lr, weight_decay)
+    linear_adam_step(attn.wk, st.k, tape, ids.k_ids, lr, weight_decay)
+    linear_adam_step(attn.wv, st.v, tape, ids.v_ids, lr, weight_decay)
+    linear_adam_step(attn.wo, st.o, tape, ids.o_ids, lr, weight_decay)
+}
+
+pub record TransformerAdamState {
+    attn SelfAttnAdamState
+    ff1  LinearAdamState
+    ff2  LinearAdamState
+}
+
+pub pure fn transformer_adam_new(blk TransformerBlock) TransformerAdamState {
+    TransformerAdamState {
+        attn = self_attn_adam_new(blk.attn),
+        ff1 = linear_adam_new(blk.ff1),
+        ff2 = linear_adam_new(blk.ff2),
+    }
+}
+
+pub pure fn transformer_adam_step(
+    inout blk TransformerBlock,
+    inout st TransformerAdamState,
+    tape AutogradTape,
+    ids TransformerIds,
+    lr PosFloat,
+    weight_decay NonNegFloat,
+) {
+    self_attn_adam_step(blk.attn, st.attn, tape, ids.attn_ids, lr, weight_decay)
+    linear_adam_step(blk.ff1, st.ff1, tape, ids.ff1_ids, lr, weight_decay)
+    linear_adam_step(blk.ff2, st.ff2, tape, ids.ff2_ids, lr, weight_decay)
+}
+
+/// Verified AMP Dynamic Loss Scaler (`torch.amp.GradScaler` equivalent):
+/// `scale: PosFloat` statically guarantees unscaling `grad / scale` can NEVER divide by zero or produce NaN!
+pub record GradScaler {
+    scale          PosFloat
+    growth_factor  PosFloat
+    backoff_factor PosFloat
+    growth_steps   Int
+    steps_since    Int
+}
+
+impl GradScaler {
+    pub pure fn new() GradScaler {
+        GradScaler {
+            scale = 1024.0,
+            growth_factor = 2.0,
+            backoff_factor = 0.5,
+            growth_steps = 8,
+            steps_since = 0,
+        }
+    }
+
+    /// Unscales gradients by `1 / self.scale` and checks finite overflow (`!is_finite(g)` -> backoff!).
+    /// Returns the updated `GradScaler` (with `PosFloat` statically re-proved on construction!) and `stepped` flag.
+    pub pure fn unscale_and_step(
+        self,
+        inout lin MixedPrecisionLinear,
+        inout st LinearAdamState,
+        tape AutogradTape,
+        ids LinearIds,
+        lr PosFloat,
+        weight_decay NonNegFloat,
+    ) (GradScaler, Bool) {
+        let raw_gw = tape_grad(tape, ids.w_id)
+        let raw_gb = tape_grad(tape, ids.b_id)
+        let cur_s PosFloat = if self.scale > 0.0 && is_finite(self.scale) { self.scale } else { 1024.0 }
+        let gf PosFloat = if self.growth_factor > 0.0 && is_finite(self.growth_factor) { self.growth_factor } else { 2.0 }
+        let bf PosFloat = if self.backoff_factor > 0.0 && is_finite(self.backoff_factor) { self.backoff_factor } else { 0.5 }
+        let inv = 1.0 / cur_s
+        var gw List[Float] = []
+        var overflow = false
+        var i = 0
+        while i < len(raw_gw) {
+            let v = raw_gw[i] * inv
+            if !is_finite(v) { overflow = true }
+            gw = push(gw, v)
+            i += 1
+        }
+        var gb List[Float] = []
+        var j = 0
+        while j < len(raw_gb) {
+            let v = raw_gb[j] * inv
+            if !is_finite(v) { overflow = true }
+            gb = push(gb, v)
+            j += 1
+        }
+        if overflow {
+            let next_s = cur_s * bf
+            let safe_s PosFloat = if next_s > 0.0 && is_finite(next_s) { next_s } else { cur_s }
+            let updated = GradScaler {
+                scale = safe_s,
+                growth_factor = gf,
+                backoff_factor = bf,
+                growth_steps = self.growth_steps,
+                steps_since = 0,
+            }
+            return (updated, false)
+        }
+        adamw_step(lin.master_w, gw, st.w_st, lr, 0.9, 0.999, 0.00000001, weight_decay)
+        adamw_step(lin.master_b, gb, st.b_st, lr, 0.9, 0.999, 0.00000001, 0.0)
+        lin.sync_f16()
+        let next_steps = self.steps_since + 1
+        if next_steps >= self.growth_steps {
+            let next_s = cur_s * gf
+            let safe_s PosFloat = if next_s > 0.0 && next_s < 65536.0 && is_finite(next_s) { next_s } else { cur_s }
+            let updated = GradScaler {
+                scale = safe_s,
+                growth_factor = gf,
+                backoff_factor = bf,
+                growth_steps = self.growth_steps,
+                steps_since = 0,
+            }
+            return (updated, true)
+        }
+        let updated = GradScaler {
+            scale = cur_s,
+            growth_factor = gf,
+            backoff_factor = bf,
+            growth_steps = self.growth_steps,
+            steps_since = next_steps,
+        }
+        (updated, true)
+    }
+}

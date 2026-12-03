@@ -12,7 +12,7 @@
 - **显式 `impl Type { ... }`**：为任意类型（`record` / `enum` / 内置类型）提供固有方法（支持 `x.method(args)` 流畅调用）。
 - **显式 `impl Interface for Type { ... }`**：显式声明实现并作为 L0/L1 契约证明（Liskov 行为子类型检查）的编译期锚点。
 
-```tenon
+```taut
 pub interface Tool {
     pure fn name(self) Text
     pure fn schema(self) JsonValue
@@ -38,7 +38,7 @@ impl Tool for ShellTool {
   - 语法：显式存在类型 `dyn Tool`、`List[dyn Tool]`、`dyn LlmProvider`、`dyn FileSystem`
   - 语义：底层表示为 **Perceus 2-field 胖对象 `(data_handle, vtable_ptr)`**（`rc_mask` 追踪 `data_handle` 是否为 RC 对象），完全遵循 MVS 值语义与 Perceus 自动零泄漏回收；静态静态检查对象安全性（`E0506`），并在 `@no_heap_alloc` 中禁止隐式装箱（`E0701`）。
 
-### 1.3 编译期静态校验规则（`tenon-verify`）
+### 1.3 编译期静态校验规则（`taut-verify`）
 - `E0501`：缺少 `interface` 必需方法
 - `E0502`：`impl` 方法签名（参数个数、`inout`、返回类型）与 `interface` 不一致
 - `E0503`：`impl` 违背 `interface` 的效应要求（如接口要求 `pure` 或 `@no_heap_alloc`）
@@ -63,18 +63,18 @@ impl Tool for ShellTool {
 
 - **以版本对 `(v1, v2)` 为演化依据**，记录定义本身保持 100% 纯净可读，无需在每个字段上写 `@field(N)`；
 - `@evolve` 参数可选，缺省即以记录名作为实体 ID；
-- 同名字段默认按字段名对齐，`tenon evolve check` 同时检查 **字段类型变更**（如 `Text -> Int64`、`Int64 -> Option[Int64]`）、**精化范围收窄/放宽**、**新增/删除字段**；
+- 同名字段默认按字段名对齐，`taut evolve check` 同时检查 **字段类型变更**（如 `Text -> Int64`、`Int64 -> Option[Int64]`）、**精化范围收窄/放宽**、**新增/删除字段**；
 - `@from("old")` 与 `@field(N)` 可辅助识别改名或具有稳定编号的字段。需要转换数据时，采用下述入口。
 
 <a id="migration-functions"></a>
 
 ### 迁移用普通纯函数，显式登记版本与承诺
 
-**2026-12-02 已定稿实现（详见 [ADR-0006](0006-syntax-convergence.md)）。** 作者用普通 `pure fn` 实现转换，并在升级函数上使用 `@migration(entity = "Order", from = "v1", to = "v2", down = downgrade, reup = reupgrade, retain = ["note"], allow_loss = [...])` 显式登记实体、起止版本、降级/再升级函数与字段保留策略，零新增关键字。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容；两个入口在 `tenon evolve check` 中共用同一套前端静态审计与 Z3 双向透镜验证规则。
+**2026-12-02 已定稿实现（详见 [ADR-0006](0006-syntax-convergence.md)）。** 作者用普通 `pure fn` 实现转换，并在升级函数上使用 `@migration(entity = "Order", from = "v1", to = "v2", down = downgrade, reup = reupgrade, retain = ["note"], allow_loss = [...])` 显式登记实体、起止版本、降级/再升级函数与字段保留策略，零新增关键字。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容；两个入口在 `taut evolve check` 中共用同一套前端静态审计与 Z3 双向透镜验证规则。
 
 例如，旧版订单允许金额为 0，新版要求金额大于 0。下面是可运行的普通函数片段，`OrderV1` 和 `OrderV2` 各有一个满足相应约束的 `amount` 字段。两个旧订单的金额 0 和 1 升级后都是 1，归档枚举保留回滚所需的区别。
 
-```tenon
+```taut
 enum Archive { WasZero, Unchanged }
 
 pure fn upgrade(old OrderV1) (OrderV2, Archive) {
@@ -98,14 +98,14 @@ pure fn downgrade(cur OrderV2, mark Archive) OrderV1 {
 **在线回滚对新数据的默认承诺（已确认：方案 A · 字段级正交保留 + 再升级合并）。** 针对真实读写场景「v2 写入 `note = Some("vip")` → 回滚到 v1 → v1 将 `amount` 改为 `5` → 再次升级到 v2」：
 - **默认承诺**：再升级后 v2 **同时保留原 `note = Some("vip")` 与 v1 新改的 `amount = 5`**（归档仅在 `amount` 仍为升级填充值 `1` 时恢复旧 `0`，v1 改写为 `5` 后以新值为准）。
 - **对归档格式与存储适配器的约束**：v2 新增的保留字段（`retained_v2_fields`）与 v1 窄化残差归档（`downgrade_archive`）在物理上正交存储（独立列/旁表），v1 写操作仅更新 v1 拥有字段、不擦除已保留的 v2 列。
-- **跨字段耦合与验证器义务**：若新增字段与旧字段存在耦合不变量，须在 `reup(current_v1, retained_v2..., prev_arch)` 中显式修复或声明 `allow_loss(field)`。验证器静态证明 `reup` 产出合法 `V2`、保留所有未声明丢失的 `retain` 字段、保留已满足 `V2` 的 v1 写入，且再次回滚仍满足 `down(reup(current)) == current`。[现有版本对示例](../../examples/evolution/order_v2.tn)
+- **跨字段耦合与验证器义务**：若新增字段与旧字段存在耦合不变量，须在 `reup(current_v1, retained_v2..., prev_arch)` 中显式修复或声明 `allow_loss(field)`。验证器静态证明 `reup` 产出合法 `V2`、保留所有未声明丢失的 `retain` 字段、保留已满足 `V2` 的 v1 写入，且再次回滚仍满足 `down(reup(current)) == current`。[现有版本对示例](../../examples/evolution/order_v2.taut)
 
-**验证器修复与验收。** 迁移验证器已重写为读取实际 AST 返回值的符号求值与 Z3 证明引擎（[evolve.rs](../../crates/tenon-verify/src/evolve.rs)），统一覆盖 `evolution` 块与普通 `pure fn` 入口（`verify_pure_migration_fns`）：
+**验证器修复与验收。** 迁移验证器已重写为读取实际 AST 返回值的符号求值与 Z3 证明引擎（[evolve.rs](../../crates/taut-verify/src/evolve.rs)），统一覆盖 `evolution` 块与普通 `pure fn` 入口（`verify_pure_migration_fns`）：
 - 按真实返回的归档载荷与 `down()` 的实际 `match` 模式/守卫/形参名求值，不再硬编码 `amount` 或把升级条件冒充归档存在性；
 - 省略恢复旧金额 `0` 的归档时，返回 `roundtrip_proved=false`、`safe_to_release=false` 并输出 Z3 反例 `amount = 0`；
 - 全字段检查 `Totality`（Law 1）、`Round-Trip`（Law 2）、新增字段 `retain`/`allow_loss` 覆盖（Law 3a）与 `reup` 合并保留（Law 3b），对不可编码谓词/表达式严格 fail-closed，且不允许 `WideningBackwardSafe` 绕过失败的显式透镜。允许字段丢失时，降级结果仍须满足完整 V1 约束。整数转换按目标位宽和符号求值；可建模的纯函数按调用路径检查前置条件和函数体。
 
-SQLite 订单回归使用导出的扩表 DDL 及示例中的 `up`、`down`、`reup` 函数体。每个版本重新打开同一个磁盘数据库，最后读回金额 5、备注 `vip`，并确认旧的零金额归档已清除。该记录覆盖单行、顺序写入的 SQLite 适配场景。[存储回归](../../crates/tenon-cli/tests/evolution_storage.rs)
+SQLite 订单回归使用导出的扩表 DDL 及示例中的 `up`、`down`、`reup` 函数体。每个版本重新打开同一个磁盘数据库，最后读回金额 5、备注 `vip`，并确认旧的零金额归档已清除。该记录覆盖单行、顺序写入的 SQLite 适配场景。[存储回归](../../crates/taut-cli/tests/evolution_storage.rs)
 
 ---
 
@@ -121,4 +121,4 @@ std/
 ```
 
 - 业务/AI SDK（`LlmProvider`/`OpenAIProvider`、`Tool`/`ShellTool`/文件工具）从 `std/` 移出，放入 `examples/agent/lib/`，保持语言标准库纯净通用。
-- `tenon-rt` 将 `sys_http_sse_open(url, api_key, body)` 通用化为 `sys_http_open(method, url, headers, body)`，彻底移除运行时中任何特定厂商协议细节。
+- `taut-rt` 将 `sys_http_sse_open(url, api_key, body)` 通用化为 `sys_http_open(method, url, headers, body)`，彻底移除运行时中任何特定厂商协议细节。

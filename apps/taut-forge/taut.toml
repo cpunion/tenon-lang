@@ -1,0 +1,8 @@
+[package]
+name = "taut_forge"
+version = "1.0.0"
+
+[config]
+env = "production"
+service = "taut-forge"
+jwt_secret = "taut-forge-hs256-prod-secret-2026"

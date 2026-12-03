@@ -15,7 +15,7 @@ N = 32768
 
 
 def trial(binary, mode):
-    env = dict(os.environ, TENON_SNAPSHOT_MODE=mode, TENON_PRINT_STATS="1")
+    env = dict(os.environ, TAUT_SNAPSHOT_MODE=mode, TAUT_PRINT_STATS="1")
     output = subprocess.check_output([binary], env=env, text=True)
     values = [int(s) for s in output.splitlines() if s.isdecimal()]
     assert len(values) == N + 1 and values[0] == 262144, output[-300:]
@@ -27,7 +27,7 @@ def trial(binary, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tenon", default=str(ROOT / "target/release/tenon"))
+    parser.add_argument("--taut", default=str(ROOT / "target/release/taut"))
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--output", type=Path)
     opts = parser.parse_args()
@@ -37,7 +37,7 @@ def main():
               "updates_per_trial": N, "checksum": 262144, "opt": "O3", "trials": []}
     with tempfile.TemporaryDirectory() as directory:
         binary = Path(directory) / "snapshot"
-        subprocess.run([opts.tenon, "build", str(Path(__file__).with_name("update.tn")), "--opt", "O3",
+        subprocess.run([opts.taut, "build", str(Path(__file__).with_name("update.taut")), "--opt", "O3",
                         "-o", binary], cwd=ROOT, check=True)
         for r in range(opts.rounds):
             for mode in MODES[r % 3:] + MODES[:r % 3]:

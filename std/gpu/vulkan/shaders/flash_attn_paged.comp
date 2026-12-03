@@ -1,5 +1,5 @@
 #version 450
-// Tenon v19 Portable Vulkan 1.1+ Paged FlashAttention-2 (Causal + GQA + Sliding Window)
+// Taut v19 Portable Vulkan 1.1+ Paged FlashAttention-2 (Causal + GQA + Sliding Window)
 // Supports arbitrary head dimension `pc.hd` (64, 128, 256, 512, 1024, ...) via 256-dim tiling!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 

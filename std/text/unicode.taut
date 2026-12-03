@@ -1,0 +1,609 @@
+// Taut Standard Library — Layer 1: std/text/unicode.taut
+// Strict RFC 3629 UTF-8 validation, codepoint decoding/encoding, boundary checks, and safe slicing.
+// Strictly rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF,
+// truncated multi-byte sequences, and stray continuation bytes.
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+
+@inline
+pure fn is_utf8_cont(b Int) Bool {
+    (b & 192) == 128
+}
+
+/// Decodes one UTF-8 scalar value starting at `byte_idx`.
+/// Returns `Some((codepoint, next_byte_idx))` if valid, or `None` on EOF / invalid UTF-8.
+pub pure fn utf8_next_char(s Text, byte_idx Int) Option[(Int, Int)] {
+    let n = len(s)
+    if byte_idx < 0 || byte_idx >= n {
+        return None
+    }
+    let b0 = byte_at(s, byte_idx)
+    if b0 < 0 {
+        return None
+    }
+    // 1-byte ASCII: 0x00..0x7F
+    if b0 < 128 {
+        return Some((b0, byte_idx + 1))
+    }
+    // 2-byte sequence: 0xC2..0xDF (0xC0..0xC1 are overlong!)
+    if b0 >= 194 && b0 <= 223 {
+        if byte_idx + 1 >= n {
+            return None
+        }
+        let b1 = byte_at(s, byte_idx + 1)
+        if !is_utf8_cont(b1) {
+            return None
+        }
+        let cp = ((b0 & 31) << 6) | (b1 & 63)
+        return Some((cp, byte_idx + 2))
+    }
+    // 3-byte sequence: 0xE0..0xEF
+    if b0 >= 224 && b0 <= 239 {
+        if byte_idx + 2 >= n {
+            return None
+        }
+        let b1 = byte_at(s, byte_idx + 1)
+        let b2 = byte_at(s, byte_idx + 2)
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) {
+            return None
+        }
+        // Overlong 3-byte check for 0xE0: b1 must be >= 0xA0 (160)
+        if b0 == 224 && b1 < 160 {
+            return None
+        }
+        // Reject UTF-16 surrogates U+D800..U+DFFF (0xED with b1 >= 0xA0)
+        if b0 == 237 && b1 >= 160 {
+            return None
+        }
+        let cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+        return Some((cp, byte_idx + 3))
+    }
+    // 4-byte sequence: 0xF0..0xF4
+    if b0 >= 240 && b0 <= 244 {
+        if byte_idx + 3 >= n {
+            return None
+        }
+        let b1 = byte_at(s, byte_idx + 1)
+        let b2 = byte_at(s, byte_idx + 2)
+        let b3 = byte_at(s, byte_idx + 3)
+        if !is_utf8_cont(b1) || !is_utf8_cont(b2) || !is_utf8_cont(b3) {
+            return None
+        }
+        // Overlong 4-byte check for 0xF0: b1 must be >= 0x90 (144)
+        if b0 == 240 && b1 < 144 {
+            return None
+        }
+        // Max Unicode scalar U+10FFFF check for 0xF4: b1 must be <= 0x8F (143)
+        if b0 == 244 && b1 > 143 {
+            return None
+        }
+        let cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+        return Some((cp, byte_idx + 4))
+    }
+    None
+}
+
+/// Validates that `s` is strictly valid RFC 3629 UTF-8.
+pub pure fn is_valid_utf8(s Text) Bool {
+    let n = len(s)
+    var i = 0
+    while i < n {
+        match utf8_next_char(s, i) {
+            Some((_, nxt)) => { i = nxt }
+            None => { return false }
+        }
+    }
+    true
+}
+
+/// Validates raw `Bytes` as RFC 3629 UTF-8.
+pub pure fn is_valid_utf8_bytes(data Bytes) Bool {
+    is_valid_utf8(bytes_to_text(data))
+}
+
+/// Returns `true` iff `idx` lies on a valid UTF-8 codepoint boundary (including `0` and `len(s)`).
+pub pure fn utf8_is_char_boundary(s Text, idx Int) Bool {
+    let n = len(s)
+    if idx < 0 || idx > n {
+        return false
+    }
+    if idx == 0 || idx == n {
+        return true
+    }
+    !is_utf8_cont(byte_at(s, idx))
+}
+
+/// Counts Unicode scalar values in `s`, returning `None` if `s` contains invalid UTF-8.
+pub pure fn utf8_char_count(s Text) Option[NonNegative] {
+    let n = len(s)
+    var i = 0
+    var count = 0
+    while i < n {
+        match utf8_next_char(s, i) {
+            Some((_, nxt)) => {
+                i = nxt
+                count += 1
+            }
+            None => { return None }
+        }
+    }
+    Some(clamp_non_neg(count))
+}
+
+/// Decodes `s` into all Unicode scalar values (`Int` codepoints), or returns `Err` on invalid UTF-8.
+pub pure fn utf8_chars(s Text) Result[List[Int], Text] {
+    let n = len(s)
+    var out List[Int] = []
+    var i = 0
+    while i < n {
+        match utf8_next_char(s, i) {
+            Some((cp, nxt)) => {
+                out = push(out, cp)
+                i = nxt
+            }
+            None => { return Err("invalid UTF-8 sequence") }
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes a single Unicode scalar value (`0..=0x10FFFF`, excluding surrogates) into UTF-8 `Text`.
+pub pure fn utf8_encode_char(cp Int) Result[Text, Text] {
+    if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+        return Err("invalid Unicode scalar value")
+    }
+    let b = buf_new()
+    if cp <= 127 {
+        let _ = buf_push_byte(b, cp)
+    } else if cp <= 2047 {
+        let _ = buf_push_byte(b, 192 | (cp >> 6))
+        let _ = buf_push_byte(b, 128 | (cp & 63))
+    } else if cp <= 65535 {
+        let _ = buf_push_byte(b, 224 | (cp >> 12))
+        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        let _ = buf_push_byte(b, 128 | (cp & 63))
+    } else {
+        let _ = buf_push_byte(b, 240 | (cp >> 18))
+        let _ = buf_push_byte(b, 128 | ((cp >> 12) & 63))
+        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        let _ = buf_push_byte(b, 128 | (cp & 63))
+    }
+    Ok(buf_finish(b))
+}
+
+/// Encodes a `List[Int]` of Unicode scalar values into a UTF-8 `Text`.
+pub pure fn utf8_from_chars(cps List[Int]) Result[Text, Text] {
+    let n = len(cps)
+    let b = buf_new()
+    var i = 0
+    while i < n {
+        let cp = cps[i]
+        if cp < 0 || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            let _ = buf_finish(b)
+            return Err("invalid Unicode scalar value in list")
+        }
+        if cp <= 127 {
+            let _ = buf_push_byte(b, cp)
+        } else if cp <= 2047 {
+            let _ = buf_push_byte(b, 192 | (cp >> 6))
+            let _ = buf_push_byte(b, 128 | (cp & 63))
+        } else if cp <= 65535 {
+            let _ = buf_push_byte(b, 224 | (cp >> 12))
+            let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
+            let _ = buf_push_byte(b, 128 | (cp & 63))
+        } else {
+            let _ = buf_push_byte(b, 240 | (cp >> 18))
+            let _ = buf_push_byte(b, 128 | ((cp >> 12) & 63))
+            let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
+            let _ = buf_push_byte(b, 128 | (cp & 63))
+        }
+        i += 1
+    }
+    Ok(buf_finish(b))
+}
+
+/// Slices `s` by Unicode codepoint indices `[start_cp, end_cp)`, never splitting a multi-byte character.
+pub pure fn utf8_slice_chars(s Text, start_cp NonNegative, end_cp NonNegative) Text {
+    if start_cp >= end_cp {
+        return ""
+    }
+    let n = len(s)
+    var i = 0
+    var cp_idx = 0
+    var start_byte = n
+    var end_byte = n
+    while i < n {
+        if cp_idx == start_cp {
+            start_byte = i
+        }
+        if cp_idx == end_cp {
+            end_byte = i
+            break
+        }
+        match utf8_next_char(s, i) {
+            Some((_, nxt)) => {
+                i = nxt
+                cp_idx += 1
+            }
+            None => { break }
+        }
+    }
+    if start_byte >= end_byte {
+        return ""
+    }
+    str_slice(s, start_byte, end_byte)
+}
+
+// =========================================================================
+// Unicode Full Case Folding (SpecialCasing) & Uppercase Mapping
+// =========================================================================
+
+pure fn buf_push_utf8_cp(b Int, cp Int) {
+    if cp <= 127 {
+        let _ = buf_push_byte(b, cp)
+    } else if cp <= 2047 {
+        let _ = buf_push_byte(b, 192 | (cp >> 6))
+        let _ = buf_push_byte(b, 128 | (cp & 63))
+    } else if cp <= 65535 {
+        let _ = buf_push_byte(b, 224 | (cp >> 12))
+        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        let _ = buf_push_byte(b, 128 | (cp & 63))
+    } else {
+        let _ = buf_push_byte(b, 240 | (cp >> 18))
+        let _ = buf_push_byte(b, 128 | ((cp >> 12) & 63))
+        let _ = buf_push_byte(b, 128 | ((cp >> 6) & 63))
+        let _ = buf_push_byte(b, 128 | (cp & 63))
+    }
+}
+
+/// Maps a Unicode scalar value to its full CaseFolding sequence (Unicode SpecialCasing + C/F rules).
+pub pure fn unicode_case_fold_char(cp Int) List[Int] {
+    // ASCII A..Z -> a..z
+    if cp >= 65 && cp <= 90 {
+        return [cp + 32]
+    }
+    // SpecialCasing multi-character expansions (Full Case Folding)
+    // U+00DF 'ß' and U+1E9E 'ẞ' -> "ss"
+    if cp == 223 || cp == 7838 {
+        return [115, 115]
+    }
+    // U+0130 'İ' (Turkish dotted capital I) -> 'i' + U+0307 COMBINING DOT ABOVE
+    if cp == 304 {
+        return [105, 775]
+    }
+    // U+0149 'ŉ' -> U+02BC + 'n'
+    if cp == 329 {
+        return [700, 110]
+    }
+    // U+01F0 'ǰ' -> 'j' + U+030C
+    if cp == 496 {
+        return [106, 780]
+    }
+    // Typographic ligatures U+FB00..U+FB06
+    if cp == 64256 { return [102, 102] }           // ﬀ -> ff
+    if cp == 64257 { return [102, 105] }           // ﬁ -> fi
+    if cp == 64258 { return [102, 108] }           // ﬂ -> fl
+    if cp == 64259 { return [102, 102, 105] }      // ﬃ -> ffi
+    if cp == 64260 { return [102, 102, 108] }      // ﬄ -> ffl
+    if cp == 64261 || cp == 64262 { return [115, 116] } // ﬅ, ﬆ -> st
+    // Latin-1 Supplement uppercase: U+00C0..U+00D6, U+00D8..U+00DE
+    if (cp >= 192 && cp <= 214) || (cp >= 216 && cp <= 222) {
+        return [cp + 32]
+    }
+    // U+00B5 MICRO SIGN 'µ' -> U+03BC GREEK SMALL LETTER MU 'μ'
+    if cp == 181 {
+        return [956]
+    }
+    // U+017F LATIN SMALL LETTER LONG S 'ſ' -> 's'
+    if cp == 383 {
+        return [115]
+    }
+    // U+0178 'Ÿ' -> U+00FF 'ÿ'
+    if cp == 376 {
+        return [255]
+    }
+    // Latin Extended-A alternating upper/lower pairs (U+0100..U+012E, U+0132..U+0136, U+014A..U+0176)
+    if (cp >= 256 && cp <= 302 && (cp & 1) == 0) ||
+        (cp >= 306 && cp <= 310 && (cp & 1) == 0) ||
+        (cp >= 330 && cp <= 374 && (cp & 1) == 0)
+    {
+        return [cp + 1]
+    }
+    if (cp >= 313 && cp <= 327 && (cp & 1) == 1) ||
+        (cp >= 377 && cp <= 381 && (cp & 1) == 1)
+    {
+        return [cp + 1]
+    }
+    // Greek & Coptic: U+0391..U+03A1 (Α..Ρ) and U+03A3..U+03AB (Σ..Ϋ)
+    if (cp >= 913 && cp <= 929) || (cp >= 931 && cp <= 939) {
+        return [cp + 32]
+    }
+    // Greek final sigma U+03C2 'ς' -> U+03C3 'σ'
+    if cp == 962 {
+        return [963]
+    }
+    // Greek accented capitals U+0386..U+038F
+    if cp == 902 { return [940] } // Ά -> ά
+    if cp == 904 { return [941] } // Έ -> έ
+    if cp == 905 { return [942] } // Ή -> ή
+    if cp == 906 { return [943] } // Ί -> ί
+    if cp == 908 { return [972] } // Ό -> ό
+    if cp == 910 { return [973] } // Ύ -> ύ
+    if cp == 911 { return [974] } // Ώ -> ώ
+    // Cyrillic: U+0410..U+042F (А..Я) -> U+0430..U+044F, U+0400..U+040F -> +80
+    if cp >= 1040 && cp <= 1071 {
+        return [cp + 32]
+    }
+    if cp >= 1024 && cp <= 1039 {
+        return [cp + 80]
+    }
+    // Fullwidth Latin A..Z (U+FF21..U+FF3A)
+    if cp >= 65313 && cp <= 65338 {
+        return [cp + 32]
+    }
+    [cp]
+}
+
+/// Returns the Unicode full case-folded form of `s` (handles SpecialCasing like `ß` -> `ss`, `ﬁ` -> `fi`, Greek `ς` -> `σ`).
+pub pure fn utf8_case_fold(s Text) Result[Text, Text] {
+    let n = len(s)
+    let b = buf_new()
+    var i = 0
+    while i < n {
+        match utf8_next_char(s, i) {
+            Some((cp, nxt)) => {
+                let folded = unicode_case_fold_char(cp)
+                var k = 0
+                while k < len(folded) {
+                    buf_push_utf8_cp(b, folded[k])
+                    k += 1
+                }
+                i = nxt
+            }
+            None => {
+                let _ = buf_finish(b)
+                return Err("invalid UTF-8 in utf8_case_fold")
+            }
+        }
+    }
+    Ok(buf_finish(b))
+}
+
+/// Unicode case-insensitive equality using full case folding (`"Straße"` == `"STRASSE"`, `"ΌΣΟΣ"` == `"όσος"`).
+pub pure fn utf8_eq_ignore_case(a Text, b Text) Bool {
+    match utf8_case_fold(a) {
+        Ok(fa) => {
+            match utf8_case_fold(b) {
+                Ok(fb) => fa == fb
+                Err(_) => false
+            }
+        }
+        Err(_) => false
+    }
+}
+
+/// Converts UTF-8 `s` to Unicode uppercase including SpecialCasing (`ß` -> `"SS"`, `ﬁ` -> `"FI"`, Latin-1, Greek, Cyrillic).
+pub pure fn utf8_to_upper(s Text) Result[Text, Text] {
+    let n = len(s)
+    let b = buf_new()
+    var i = 0
+    while i < n {
+        match utf8_next_char(s, i) {
+            Some((cp, nxt)) => {
+                if cp >= 97 && cp <= 122 {
+                    buf_push_utf8_cp(b, cp - 32)
+                } else if cp == 223 {
+                    // SpecialCasing: ß -> "SS"
+                    buf_push_utf8_cp(b, 83)
+                    buf_push_utf8_cp(b, 83)
+                } else if cp == 64257 {
+                    buf_push_utf8_cp(b, 70)
+                    buf_push_utf8_cp(b, 73)
+                } else if (cp >= 224 && cp <= 246) || (cp >= 248 && cp <= 254) {
+                    buf_push_utf8_cp(b, cp - 32)
+                } else if cp == 255 {
+                    buf_push_utf8_cp(b, 376)
+                } else if (cp >= 945 && cp <= 961) || (cp >= 963 && cp <= 971) {
+                    buf_push_utf8_cp(b, cp - 32)
+                } else if cp == 962 {
+                    buf_push_utf8_cp(b, 931)
+                } else if cp >= 1072 && cp <= 1103 {
+                    buf_push_utf8_cp(b, cp - 32)
+                } else if cp >= 1104 && cp <= 1119 {
+                    buf_push_utf8_cp(b, cp - 80)
+                } else {
+                    buf_push_utf8_cp(b, cp)
+                }
+                i = nxt
+            }
+            None => {
+                let _ = buf_finish(b)
+                return Err("invalid UTF-8 in utf8_to_upper")
+            }
+        }
+    }
+    Ok(buf_finish(b))
+}
+
+// =========================================================================
+// UAX #29 Extended Grapheme Cluster Segmentation
+// =========================================================================
+
+// Grapheme_Cluster_Break classes:
+// 0=Other, 1=CR, 2=LF, 3=Control, 4=Extend, 5=ZWJ, 6=Regional_Indicator,
+// 7=Prepend, 8=SpacingMark, 9=L, 10=V, 11=T, 12=LV, 13=LVT, 14=ExtPict
+@no_heap_alloc
+pure fn uax29_class(cp Int) Int {
+    if cp == 13 { return 1 }   // CR
+    if cp == 10 { return 2 }   // LF
+    if cp == 8205 { return 5 } // U+200D ZWJ
+    // Regional Indicator Symbols U+1F1E6..U+1F1FF
+    if cp >= 127462 && cp <= 127487 { return 6 }
+    // Control characters (excluding CR/LF/ZWJ/ZWNJ)
+    if (cp >= 0 && cp <= 31) || (cp >= 127 && cp <= 159) || cp == 173 ||
+        cp == 8232 || cp == 8233 || cp == 65279
+    {
+        return 3
+    }
+    // Extend: Combining Diacritical Marks, Variation Selectors, Emoji Modifiers, ZWNJ, Tag chars
+    if (cp >= 768 && cp <= 879) ||          // Combining Diacritical Marks U+0300..U+036F
+        (cp >= 1155 && cp <= 1161) ||       // Cyrillic combining
+        (cp >= 1425 && cp <= 1469) ||       // Hebrew combining
+        (cp >= 1611 && cp <= 1631) ||       // Arabic combining
+        (cp >= 6832 && cp <= 6911) ||       // Combining Diacritical Marks Extended
+        (cp >= 7616 && cp <= 7679) ||       // Combining Diacritical Marks Supplement
+        (cp >= 8400 && cp <= 8447) ||       // Combining Marks for Symbols (e.g. U+20E3 keycap)
+        (cp >= 65024 && cp <= 65039) ||     // Variation Selectors U+FE00..U+FE0F
+        (cp >= 65056 && cp <= 65071) ||     // Combining Half Marks
+        (cp >= 127995 && cp <= 127999) ||   // Emoji Fitzpatrick Skin Tone Modifiers U+1F3FB..U+1F3FF
+        (cp >= 917536 && cp <= 917631) ||   // Tag characters U+E0020..U+E007F
+        cp == 8204                          // U+200C ZWNJ
+    {
+        return 4
+    }
+    // Hangul Jamo L / V / T / Syllables LV / LVT
+    if (cp >= 4352 && cp <= 4447) || (cp >= 43360 && cp <= 43388) { return 9 }
+    if (cp >= 4448 && cp <= 4519) || (cp >= 55216 && cp <= 55238) { return 10 }
+    if (cp >= 4520 && cp <= 4607) || (cp >= 55243 && cp <= 55291) { return 11 }
+    if cp >= 44032 && cp <= 55203 {
+        if ((cp - 44032) % 28) == 0 {
+            return 12 // LV
+        }
+        return 13     // LVT
+    }
+    // Common Devanagari / Indic SpacingMarks
+    if cp == 2307 || (cp >= 2366 && cp <= 2368) || (cp >= 2377 && cp <= 2380) {
+        return 8
+    }
+    // Extended_Pictographic (Emoji blocks U+2600..U+27BF, U+1F000..U+1FAFF)
+    if (cp >= 9728 && cp <= 10175) ||
+        (cp >= 126976 && cp <= 129791) ||
+        cp == 8252 || cp == 8265 || cp == 8482 || cp == 8505 ||
+        (cp >= 8596 && cp <= 8601) ||
+        (cp >= 8986 && cp <= 8987) ||
+        (cp >= 9193 && cp <= 9210)
+    {
+        return 14
+    }
+    0
+}
+
+/// Decodes the next UAX #29 extended grapheme cluster starting at `byte_idx`.
+/// Returns `Some((cluster_text, next_byte_idx))`, or `None` at EOF / invalid UTF-8.
+pub pure fn utf8_next_grapheme(s Text, byte_idx Int) Option[(Text, Int)] {
+    let n = len(s)
+    if byte_idx < 0 || byte_idx >= n {
+        return None
+    }
+    let first = match utf8_next_char(s, byte_idx) {
+        Some(pair) => pair
+        None => { return None }
+    }
+    let (cp0, next0) = first
+    var end_idx = next0
+    var prev_cls = uax29_class(cp0)
+    var ri_odd = prev_cls == 6
+    var in_ext_pict = prev_cls == 14
+    var ext_pict_zwj = false
+
+    while end_idx < n {
+        let nxt_res = match utf8_next_char(s, end_idx) {
+            Some(pair) => pair
+            None => { break }
+        }
+        let (cp, after) = nxt_res
+        let cls = uax29_class(cp)
+
+        // GB3: CR x LF
+        if prev_cls == 1 && cls == 2 {
+            end_idx = after
+            prev_cls = cls
+            break
+        }
+        // GB4 / GB5: (Control | CR | LF) ÷ and ÷ (Control | CR | LF)
+        if prev_cls == 1 || prev_cls == 2 || prev_cls == 3 ||
+            cls == 1 || cls == 2 || cls == 3
+        {
+            break
+        }
+        // GB6..GB8: Hangul syllable sequences
+        let hangul_join = (prev_cls == 9 && (cls == 9 || cls == 10 || cls == 12 || cls == 13)) ||
+            ((prev_cls == 12 || prev_cls == 10) && (cls == 10 || cls == 11)) ||
+            ((prev_cls == 13 || prev_cls == 11) && cls == 11)
+        // GB9 / GB9a: x (Extend | ZWJ | SpacingMark)
+        let extend_join = cls == 4 || cls == 5 || cls == 8
+        // GB9b: Prepend x
+        let prepend_join = prev_cls == 7
+        // GB11: \p{Extended_Pictographic} Extend* ZWJ x \p{Extended_Pictographic}
+        let emoji_zwj_join = ext_pict_zwj && cls == 14
+        // GB12 / GB13: odd number of RI x RI
+        let ri_join = ri_odd && cls == 6
+
+        if !(hangul_join || extend_join || prepend_join || emoji_zwj_join || ri_join) {
+            break
+        }
+
+        end_idx = after
+        if cls == 6 {
+            ri_odd = !ri_odd
+        } else {
+            ri_odd = false
+        }
+        if emoji_zwj_join {
+            in_ext_pict = true
+            ext_pict_zwj = false
+        } else if in_ext_pict && cls == 4 {
+            // Stay in ExtPict Extend*
+            ext_pict_zwj = false
+        } else if in_ext_pict && cls == 5 {
+            ext_pict_zwj = true
+        } else {
+            in_ext_pict = cls == 14
+            ext_pict_zwj = false
+        }
+        prev_cls = cls
+    }
+    Some((str_slice(s, byte_idx, end_idx), end_idx))
+}
+
+/// Splits valid UTF-8 `s` into UAX #29 extended grapheme clusters (combining marks, CRLF,
+/// Hangul jamo, regional indicator flags, and ZWJ emoji sequences).
+pub pure fn utf8_graphemes(s Text) Result[List[Text], Text] {
+    if !is_valid_utf8(s) {
+        return Err("invalid UTF-8 in utf8_graphemes")
+    }
+    let n = len(s)
+    var out List[Text] = []
+    var i = 0
+    while i < n {
+        match utf8_next_grapheme(s, i) {
+            Some((g, nxt)) => {
+                out = push(out, g)
+                i = nxt
+            }
+            None => { return Err("invalid UTF-8 in utf8_graphemes") }
+        }
+    }
+    Ok(out)
+}
+
+/// Counts UAX #29 extended grapheme clusters in `s`, returning `None` on invalid UTF-8.
+pub pure fn utf8_grapheme_count(s Text) Option[NonNegative] {
+    if !is_valid_utf8(s) {
+        return None
+    }
+    let n = len(s)
+    var i = 0
+    var count = 0
+    while i < n {
+        match utf8_next_grapheme(s, i) {
+            Some((_, nxt)) => {
+                i = nxt
+                count += 1
+            }
+            None => { return None }
+        }
+    }
+    Some(clamp_non_neg(count))
+}

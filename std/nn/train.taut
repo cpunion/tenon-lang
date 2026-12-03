@@ -1,0 +1,409 @@
+// Taut Standard Library — Layer 4: std/nn/train.taut
+// Single-Device Training Closure, Custom RMSNorm Forward + Analytical Reverse VJP,
+// Explicit Stateless RNG Step Keys, Mixed-Precision Overflow-Skip + Activation Recomputation,
+// Versioned Checkpoint Save/Restore, and Two-Rank Weighted Data-Parallel AllReduce + Recovery
+// (docs/numerics-and-ml-portability.md Stages 3 & 4).
+
+import "std/core/types.taut"
+import "std/nn/tensor.taut"
+import "std/nn/optim.taut"
+
+// =========================================================================
+// 1. Custom Operator Descriptor & RMSNorm Forward + Analytical Reverse VJP
+// =========================================================================
+
+pub record OpRegistration {
+    name         Text
+    version      Positive
+    has_vjp      Bool
+    supports_f32 Bool
+    supports_f64 Bool
+}
+
+pub pure fn rmsnorm_op_spec() OpRegistration {
+    OpRegistration {
+        name = "rmsnorm",
+        version = 1,
+        has_vjp = true,
+        supports_f32 = true,
+        supports_f64 = true,
+    }
+}
+
+/// Validates that every operator in a training graph supplies a VJP rule; fails closed at first missing op.
+pub pure fn validate_training_ops(ops List[OpRegistration]) Result[Int, Text] {
+    var i = 0
+    while i < len(ops) {
+        let op = ops[i]
+        if !op.has_vjp {
+            return Err("training graph node " ++ int_to_text(i) ++ " (" ++ op.name ++ "): missing backward VJP rule")
+        }
+        i += 1
+    }
+    Ok(len(ops))
+}
+
+/// Forward RMSNorm over `[rows, k]` row-major tensor:
+///   `y[r, j] = x[r, j] * rsqrt(mean_j(x[r, j]^2) + eps) * weight[j]`
+/// Supports arbitrary positive `k` (including odd `k` and tiny amplitudes).
+pub pure fn rmsnorm_forward(
+    x List[Float],
+    weight List[Float],
+    rows Positive,
+    k Positive,
+    eps PosFloat,
+) Result[List[Float], Text] {
+    if len(x) != rows * k {
+        return Err("rmsnorm_forward: x length mismatch")
+    }
+    if len(weight) != k {
+        return Err("rmsnorm_forward: weight length mismatch")
+    }
+    let kf = int_to_float(k)
+    var out List[Float] = list_filled(rows * k, 0.0)
+    var r = 0
+    while r < rows {
+        let base = r * k
+        var sq_sum = 0.0
+        var j = 0
+        while j < k {
+            let v = x[base + j]
+            sq_sum = sq_sum + v * v
+            j += 1
+        }
+        let inv_rms = 1.0 / nn_sqrt(sq_sum / kf + eps)
+        var j2 = 0
+        while j2 < k {
+            out[base + j2] = x[base + j2] * inv_rms * weight[j2]
+            j2 += 1
+        }
+        r += 1
+    }
+    Ok(out)
+}
+
+pub record RmsNormGrad {
+    dx List[Float]
+    dw List[Float]
+}
+
+/// Exact analytical reverse-mode VJP for `rmsnorm_forward`:
+///   `u_j = dy_j * w_j`, `c = (1/K) * sum_j(u_j * x_j)`
+///   `dw_j = sum_r(dy[r,j] * x[r,j] * inv_rms_r)`
+///   `dx[r,j] = inv_rms_r * (u_j - inv_rms_r^2 * c * x[r,j])`
+pub pure fn rmsnorm_vjp(
+    x List[Float],
+    weight List[Float],
+    dy List[Float],
+    rows Positive,
+    k Positive,
+    eps PosFloat,
+) Result[RmsNormGrad, Text] {
+    if len(x) != rows * k || len(dy) != rows * k || len(weight) != k {
+        return Err("rmsnorm_vjp: input dimension mismatch")
+    }
+    let kf = int_to_float(k)
+    var dx List[Float] = list_filled(rows * k, 0.0)
+    var dw List[Float] = list_filled(k, 0.0)
+    var r = 0
+    while r < rows {
+        let base = r * k
+        var sq_sum = 0.0
+        var j = 0
+        while j < k {
+            let v = x[base + j]
+            sq_sum = sq_sum + v * v
+            j += 1
+        }
+        let inv_rms = 1.0 / nn_sqrt(sq_sum / kf + eps)
+        let inv_rms2 = inv_rms * inv_rms
+        var dot_ux = 0.0
+        var j1 = 0
+        while j1 < k {
+            let xj = x[base + j1]
+            let dyj = dy[base + j1]
+            dw[j1] = dw[j1] + dyj * xj * inv_rms
+            dot_ux = dot_ux + (dyj * weight[j1]) * xj
+            j1 += 1
+        }
+        let coeff = inv_rms2 * (dot_ux / kf)
+        var j2 = 0
+        while j2 < k {
+            let u = dy[base + j2] * weight[j2]
+            dx[base + j2] = inv_rms * (u - coeff * x[base + j2])
+            j2 += 1
+        }
+        r += 1
+    }
+    Ok(RmsNormGrad { dx = dx, dw = dw })
+}
+
+// =========================================================================
+// 2. Explicit Stateless SplitMix64 Step Keys (JAX-Style Reproducible RNG)
+// =========================================================================
+
+pub record RngKey {
+    state Int
+}
+
+@no_heap_alloc
+pure fn mix64(x Int) Int {
+    var z = wrapping_add(x, -7046029254386353131)
+    z = wrapping_mul(z ^ ((z >> 30) & 17179869183), -4658895280553007687)
+    z = wrapping_mul(z ^ ((z >> 27) & 137438953471), -7723592293110705685)
+    z ^ ((z >> 31) & 8589934591)
+}
+
+pub pure fn rng_key_new(seed Int) RngKey {
+    RngKey { state = mix64(seed) }
+}
+
+/// Deterministically derives a child RNG key for `(global_step, rank, op_id)` without mutating global state.
+/// Identical `(root, step, rank, op_id)` produces bit-identical masks during checkpoint recomputation!
+pub pure fn split_step_key(root RngKey, global_step Int, rank Int, op_id Int) RngKey {
+    let h1 = mix64(root.state ^ wrapping_mul(global_step, -7046029254386353131))
+    let h2 = mix64(h1 ^ wrapping_mul(rank + 1, -4658895280553007687))
+    RngKey { state = mix64(h2 ^ wrapping_mul(op_id + 1, -7723592293110705685)) }
+}
+
+/// Generates a deterministic `[0.0, 1.0)` float at global element coordinate `elem_idx`.
+pub pure fn key_uniform01(key RngKey, elem_idx Int) Float {
+    let h = mix64(key.state ^ wrapping_mul(elem_idx + 1, -7046029254386353131))
+    let bits = (h >> 11) & 9007199254740991
+    int_to_float(bits) / 9007199254740992.0
+}
+
+/// Deterministic inverted dropout mask generated solely from `(key, elem_idx)` — identical under recomputation!
+pub pure fn apply_stateless_dropout(xs List[Float], key RngKey, keep_prob UnitInterval) List[Float] {
+    var out List[Float] = list_filled(len(xs), 0.0)
+    if keep_prob <= 0.0 {
+        return out
+    }
+    let inv_keep = 1.0 / keep_prob
+    var i = 0
+    while i < len(xs) {
+        if key_uniform01(key, i) < keep_prob {
+            out[i] = xs[i] * inv_keep
+        } else {
+            out[i] = 0.0
+        }
+        i += 1
+    }
+    out
+}
+
+// =========================================================================
+// 3. Mixed-Precision Step with Overflow-Skip, Activation Recomputation & Checkpoints
+// =========================================================================
+
+pub record TrainStepReceipt {
+    consumed_batches NonNegative
+    committed_steps  NonNegative
+    skipped_overflow Bool
+    scale            Float
+    loss             Float
+}
+
+pub record TrainCheckpoint {
+    schema_version   Positive
+    committed_steps  NonNegative
+    consumed_batches NonNegative
+    scale            Float
+    rng_seed         Int
+    weights          List[Float]
+    adam_m           List[Float]
+    adam_v           List[Float]
+    adam_step        NonNegative
+}
+
+pub pure fn grads_all_finite(gs List[Float]) Bool {
+    var i = 0
+    while i < len(gs) {
+        if !is_finite(gs[i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Executes one single-device mixed-precision RMSNorm+MSE training step with:
+///   - Explicit stateless RNG dropout key (`split_step_key`)
+///   - Activation recomputation (recomputes forward dropout + RMSNorm identically in backward)
+///   - Scaled gradient unscaling, finite check, overflow skip (leaves weights & AdamW untouched and halves scale)
+pub pure fn rmsnorm_amp_train_step(
+    x List[Float],
+    target List[Float],
+    rows Positive,
+    k Positive,
+    eps PosFloat,
+    inout weight List[Float],
+    inout adam_st AdamWParamState,
+    inout scale Float,
+    inout consumed_batches NonNegative,
+    inout committed_steps NonNegative,
+    root_key RngKey,
+    keep_prob UnitInterval,
+    lr PosFloat,
+    inject_grad_overflow Bool,
+) Result[TrainStepReceipt, Text] {
+    let step_key = split_step_key(root_key, consumed_batches, 0, 101)
+    let x_drop = apply_stateless_dropout(x, step_key, keep_prob)
+    let y = rmsnorm_forward(x_drop, weight, rows, k, eps)?
+
+    // Forward scalar MSE loss: mean((y - target)^2)
+    let n = len(y)
+    let nf = int_to_float(n)
+    var loss = 0.0
+    var i = 0
+    while i < n {
+        let d = y[i] - target[i]
+        loss = loss + d * d
+        i += 1
+    }
+    loss = loss / nf
+
+    // Activation recomputation: re-derive `x_drop` from the exact same `step_key`!
+    let x_recomputed = apply_stateless_dropout(x, step_key, keep_prob)
+    var dy List[Float] = list_filled(n, 0.0)
+    var j = 0
+    while j < n {
+        dy[j] = (2.0 * (y[j] - target[j]) / nf) * scale
+        j += 1
+    }
+    let g = rmsnorm_vjp(x_recomputed, weight, dy, rows, k, eps)?
+    var unscaled_dw List[Float] = list_filled(k, 0.0)
+    var wi = 0
+    while wi < k {
+        let raw_g = if inject_grad_overflow && wi == 0 {
+            1.0 / 0.0
+        } else {
+            g.dw[wi] / scale
+        }
+        unscaled_dw[wi] = raw_g
+        wi += 1
+    }
+
+    consumed_batches = clamp_non_neg(consumed_batches + 1)
+    if !grads_all_finite(unscaled_dw) {
+        scale = nn_max(1.0, scale * 0.5)
+        return Ok(TrainStepReceipt {
+            consumed_batches = consumed_batches,
+            committed_steps = committed_steps,
+            skipped_overflow = true,
+            scale = scale,
+            loss = loss,
+        })
+    }
+    adamw_step(weight, unscaled_dw, adam_st, lr, 0.9, 0.999, 0.00000001, 0.0)
+    committed_steps = clamp_non_neg(committed_steps + 1)
+    Ok(TrainStepReceipt {
+        consumed_batches = consumed_batches,
+        committed_steps = committed_steps,
+        skipped_overflow = false,
+        scale = scale,
+        loss = loss,
+    })
+}
+
+pub pure fn checkpoint_save(
+    committed_steps NonNegative,
+    consumed_batches NonNegative,
+    scale Float,
+    rng_seed Int,
+    weights List[Float],
+    adam_st AdamWParamState,
+) TrainCheckpoint {
+    TrainCheckpoint {
+        schema_version = 1,
+        committed_steps = committed_steps,
+        consumed_batches = consumed_batches,
+        scale = scale,
+        rng_seed = rng_seed,
+        weights = weights,
+        adam_m = adam_st.m,
+        adam_v = adam_st.v,
+        adam_step = clamp_non_neg(adam_st.step),
+    }
+}
+
+pub pure fn checkpoint_validate_restore(ckpt TrainCheckpoint, expected_params Positive) Result[TrainCheckpoint, Text] {
+    if ckpt.schema_version != 1 {
+        return Err("unsupported checkpoint schema_version: " ++ int_to_text(ckpt.schema_version))
+    }
+    if len(ckpt.weights) != expected_params || len(ckpt.adam_m) != expected_params || len(ckpt.adam_v) != expected_params {
+        return Err("checkpoint parameter/optimizer length mismatch")
+    }
+    if !is_finite(ckpt.scale) || ckpt.scale <= 0.0 || !grads_all_finite(ckpt.weights) {
+        return Err("checkpoint contains non-finite scale or weights")
+    }
+    Ok(ckpt)
+}
+
+// =========================================================================
+// 4. Two-Rank Simulated Data-Parallel Weighted AllReduce & Failure Recovery (Stage 4)
+// =========================================================================
+
+pub record RankGrad {
+    rank          NonNegative
+    valid_samples NonNegative
+    grads         List[Float]
+    has_overflow  Bool
+    device_lost   Bool
+}
+
+pub enum AllReduceOutcome {
+    Synced(List[Float], Int),
+    AllRanksSkipOverflow,
+    GroupAbortRecover(Int, Text),
+}
+
+/// Coordinates data-parallel weighted gradient AllReduce across ranks:
+///   1. If ANY rank loses its device -> `GroupAbortRecover(rank, reason)` (no healthy rank may diverge)
+///   2. If ANY rank sees non-finite/overflow gradients -> `AllRanksSkipOverflow` (all ranks agree to skip)
+///   3. Otherwise returns sample-weighted global average gradient `sum_r(n_r * g_r) / sum_r(n_r)`.
+pub pure fn dp_allreduce_weighted(ranks List[RankGrad]) AllReduceOutcome {
+    let nr = len(ranks)
+    if nr == 0 {
+        return GroupAbortRecover(-1, "empty collective participant group")
+    }
+    let plen = len(ranks[0].grads)
+    var total_samples = 0
+    var any_overflow = false
+    var r = 0
+    while r < nr {
+        let rg = ranks[r]
+        if rg.device_lost {
+            return GroupAbortRecover(rg.rank, "rank device lost during collective; abort group and restore shared checkpoint")
+        }
+        if len(rg.grads) != plen {
+            return GroupAbortRecover(rg.rank, "collective gradient shape mismatch across ranks")
+        }
+        if rg.has_overflow || !grads_all_finite(rg.grads) {
+            any_overflow = true
+        }
+        total_samples = total_samples + rg.valid_samples
+        r += 1
+    }
+    if any_overflow {
+        return AllRanksSkipOverflow
+    }
+    if total_samples <= 0 {
+        return GroupAbortRecover(-1, "collective total valid_samples is zero")
+    }
+    let denom = int_to_float(total_samples)
+    var out List[Float] = list_filled(plen, 0.0)
+    var i = 0
+    while i < plen {
+        var acc = 0.0
+        var r2 = 0
+        while r2 < nr {
+            let rg = ranks[r2]
+            acc = acc + int_to_float(rg.valid_samples) * rg.grads[i]
+            r2 += 1
+        }
+        out[i] = acc / denom
+        i += 1
+    }
+    Synced(out, total_samples)
+}

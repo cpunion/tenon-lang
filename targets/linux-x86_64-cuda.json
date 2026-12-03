@@ -8,7 +8,7 @@
   "freestanding": false,
   "binary-format": "elf",
   "cflags": [
-    "-DTENON_TARGET_CUDA=1"
+    "-DTAUT_TARGET_CUDA=1"
   ],
   "build-tags": [
     "linux",
