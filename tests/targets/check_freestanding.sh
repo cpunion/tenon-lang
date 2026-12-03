@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Execute freestanding Tenon objects on a Cortex-M4 and RV32 machine in QEMU.
+# Execute freestanding Taut objects on a Cortex-M4 and RV32 machine in QEMU.
 set -euo pipefail
-tenon=${TENON:-./target/release/tenon}
+taut=${TAUT:-./target/release/taut}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 for cpu in cortex-m4 riscv32; do
-    "$tenon" build tests/targets/wide_branches.tn --lib obj --opt O0 --target "$cpu" -o "$tmp/$cpu.o"
+    "$taut" build tests/targets/wide_branches.taut --lib obj --opt O0 --target "$cpu" -o "$tmp/$cpu.o"
 done
 # Cortex-M semihosting SYS_EXIT_EXTENDED carries the return value to the host.
 cat > "$tmp/arm.s" <<'ASM'
@@ -19,7 +19,7 @@ cat > "$tmp/arm.s" <<'ASM'
 .thumb_func
 .global reset
 reset:
-    bl tenon_fn_main
+    bl taut_fn_main
     push {r0}
     ldr r2, =0x20026
     push {r2}
@@ -44,7 +44,7 @@ cat > "$tmp/rv.s" <<'ASM'
 .global _start
 _start:
    li sp, 0x80040000
-   call tenon_fn_main
+   call taut_fn_main
    li t0, 0x100000
    beqz a0, success
    slli a0, a0, 16

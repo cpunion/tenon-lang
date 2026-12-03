@@ -2,11 +2,11 @@
 # Uploads built Linux .deb and .rpm packages to Gemfury (fury.io).
 # Required env:
 #   FURY_TOKEN   - Gemfury push token (configured as GitHub Actions secret)
-#   FURY_ACCOUNT - Gemfury account/namespace (defaults to "tenon-lang")
+#   FURY_ACCOUNT - Gemfury account/namespace (defaults to "taut-lang")
 set -euo pipefail
 
 DIST_DIR="${1:-dist}"
-ACCOUNT="${FURY_ACCOUNT:-tenon-lang}"
+ACCOUNT="${FURY_ACCOUNT:-taut-lang}"
 
 if [ -z "${FURY_TOKEN:-}" ]; then
   echo "error: FURY_TOKEN is not set" >&2

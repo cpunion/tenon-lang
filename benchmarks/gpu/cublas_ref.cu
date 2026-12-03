@@ -1,5 +1,5 @@
 // benchmarks/gpu/cublas_ref.cu — Raw C-CUDA Reference Baseline (nvcc -O3 + cuBLAS + CUDA Graph)
-// Measures identical workloads to Tenon Native CUDA on the exact same NVIDIA GPU:
+// Measures identical workloads to Taut Native CUDA on the exact same NVIDIA GPU:
 //   1. FP16 Tensor Core GEMM (4096x4096x4096 via cublasGemmEx CUBLAS_COMPUTE_32F)
 //   2. FP16 GEMV Bandwidth Roofline (8192x8192 via cuBLAS Gemv/GemmEx AND custom float4 kernel)
 //   3. Llama-3.2-1B FP16 Prefill (S=512, 16 layers, cuBLAS Tensor Core + fused SiLU*Up + RMSNorm)

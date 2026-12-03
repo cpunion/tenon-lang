@@ -1,4 +1,4 @@
-"""Run identical Tenon sources in JIT and AOT. Use --expect cuda for NVIDIA acceptance."""
+"""Run identical Taut sources in JIT and AOT. Use --expect cuda for NVIDIA acceptance."""
 
 import argparse
 import os
@@ -14,15 +14,15 @@ def main():
     parser.add_argument(
         "--expect", choices=["cpu", "metal", "cuda", "auto"], required=True
     )
-    parser.add_argument("--tenon", type=Path, default=ROOT / "target/release/tenon")
+    parser.add_argument("--taut", type=Path, default=ROOT / "target/release/taut")
     args = parser.parse_args()
-    cli = args.tenon.resolve()
+    cli = args.taut.resolve()
     env = dict(
-        os.environ, TENON_PRINT_STATS="1", TENON_NO_CACHE="1", TENON_NO_DISK_CACHE="1"
+        os.environ, TAUT_PRINT_STATS="1", TAUT_NO_CACHE="1", TAUT_NO_DISK_CACHE="1"
     )
     with tempfile.TemporaryDirectory() as tmp:
         for name in ["linear_relu", "two_layer_mlp"]:
-            src = ROOT / "examples/gpu" / (name + ".tn")
+            src = ROOT / "examples/gpu" / (name + ".taut")
             binary = Path(tmp) / name
             jit = subprocess.check_output(
                 [cli, "run", src], cwd=ROOT, text=True, env=env

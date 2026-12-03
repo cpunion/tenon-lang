@@ -1,0 +1,20 @@
+[package]
+name = "taut-dist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "taut-dist"
+path = "src/bin/taut-dist.rs"
+
+[dependencies]
+taut-syntax.workspace = true
+taut-verify.workspace = true
+taut-codegen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true

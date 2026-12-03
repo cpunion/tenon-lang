@@ -1,0 +1,6 @@
+# Taut First-Party Ecosystem Workspace (ADR-0008)
+# Each package under `packages/` is a self-contained `taut.toml` module that can be
+# versioned, published to public/private registries, or split into an independent Git repo.
+
+[workspace]
+members = ["packages/taut-ai", "packages/taut-web", "packages/taut-desktop", "packages/taut-game"]

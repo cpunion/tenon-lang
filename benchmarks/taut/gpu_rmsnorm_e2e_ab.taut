@@ -1,0 +1,105 @@
+// benchmarks/taut/gpu_rmsnorm_e2e_ab.taut
+// Whole-model end-to-end A/B validation harness for Tile-IR Metal RMSNorm (`TAUT_TILE_RMSNORM=1`)
+// vs handwritten Metal shim RMSNorm (`TAUT_TILE_RMSNORM=0`) on real local GGUF models.
+// Emits EVERY individual timed sample (never hides variance behind min-of-N) so external paired
+// A/B harnesses can compute exact paired deltas, medians, and IQRs.
+
+import "std/core/types.taut"
+import "std/os/io.taut"
+import "std/text/text.taut"
+import "std/gpu/metal/gpu.taut"
+import "std/gpu/metal/moe_stream.taut"
+
+pub fn main() Int {
+    let model_path_raw = sys_env("TAUT_MODEL")
+    let model_path = if len(model_path_raw) > 0 {
+        model_path_raw
+    } else {
+        "/tmp/models/v6/Llama-3.2-1B-Instruct-Q4_0.gguf"
+    }
+    let tile_rms = sys_env("TAUT_TILE_RMSNORM") == "1"
+    let tile_q4 = sys_env("TAUT_TILE_Q4_GEMV") == "1"
+    let mode_tag = if tile_rms && tile_q4 {
+        "tile_ir_rmsnorm+q4_gemv"
+    } else if tile_q4 {
+        "tile_ir_q4_gemv"
+    } else if tile_rms {
+        "tile_ir_rmsnorm"
+    } else {
+        "handwritten_baseline"
+    }
+
+    var plan List[Int] = list_filled(9, 0)
+    let plan_ok = unsafe { tn_moe_auto_plan(text_cstr_ptr(model_path), 0.0, 4096, -1, list_data_ptr(plan)) }
+    assert(plan_ok != 0)
+    let slots = plan[0]
+    let nocache = plan[1] != 0
+
+    var model = StreamingMoeModel.open_gguf(model_path, slots, nocache, true)
+    assert(model.is_valid())
+
+    // Build deterministic 512-token prompt using valid token IDs
+    let bos = model.bos_id()
+    let seed_toks = model.tokenize("Explain how formal verification prevents bugs in limit order books and financial engines.", 64)
+    let n_seed = len(seed_toks)
+    var prompt512 List[Int] = list_filled(512, if bos > 0 { bos } else { 1 })
+    var i = 0
+    while i < 512 {
+        if n_seed > 0 {
+            prompt512[i] = seed_toks[i % n_seed]
+        }
+        i += 1
+    }
+
+    // Warmup prefill + 8 decode tokens
+    model.reset()
+    var wtok = model.prefill(prompt512, 0)
+    var wi = 0
+    while wi < 8 {
+        wtok = model.step(wtok, 512 + wi)
+        wi += 1
+    }
+
+    // Single timed run per invocation (paired externally via alternating HW/TileIR process runs)
+    // plus optional multi-trial output when `TAUT_E2E_TRIALS` > 1 (default 1 = exact paired trial).
+    let trials_env = sys_env("TAUT_E2E_TRIALS")
+    let trials = if trials_env == "3" { 3 } else if trials_env == "5" { 5 } else { 1 }
+    var tok_list_str = ""
+    var r = 0
+    while r < trials {
+        model.reset()
+        let t0 = moe_now_ms()
+        var tok = model.prefill(prompt512, 0)
+        let pp_ms = moe_now_ms() - t0
+
+        let t1 = moe_now_ms()
+        var ids_s = int_to_text(tok)
+        var s = 1
+        while s < 32 {
+            tok = model.step(tok, 512 + s - 1)
+            ids_s = ids_s ++ "," ++ int_to_text(tok)
+            s += 1
+        }
+        let tg_ms = moe_now_ms() - t1
+        let pp_tps = if pp_ms > 0.0 { 512000.0 / pp_ms } else { 0.0 }
+        let tg_tps = if tg_ms > 0.0 { 31000.0 / tg_ms } else { 0.0 }
+        let _ = sys_write_stdout(
+            "E2E_SAMPLE trial=" ++ int_to_text(r)
+            ++ " mode=" ++ mode_tag
+            ++ " model=" ++ model_path
+            ++ " layers=" ++ int_to_text(model.n_layers())
+            ++ " d_model=" ++ int_to_text(model.d_model())
+            ++ " pp512_ms=" ++ float_to_text(pp_ms)
+            ++ " pp512_tps=" ++ float_to_text(pp_tps)
+            ++ " tg32_ms=" ++ float_to_text(tg_ms)
+            ++ " tg32_tps=" ++ float_to_text(tg_tps)
+            ++ "\n"
+        )
+        if r == 0 { tok_list_str = ids_s }
+        r += 1
+    }
+
+    let _ = sys_write_stdout("TOKENS=" ++ tok_list_str ++ "\n")
+    model.destroy()
+    0
+}

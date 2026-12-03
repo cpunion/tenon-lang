@@ -1,25 +1,27 @@
-# Tenon
+# Taut
 
 **Write ordinary systems code. Prove the invariants that matter — before runtime.**
 
-[![CI](https://github.com/cpunion/tenon-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/cpunion/tenon-lang/actions/workflows/ci.yml)
-[![Pre-Release](https://img.shields.io/github/v/release/cpunion/tenon-lang?include_prereleases&label=release&color=a9441d)](https://github.com/cpunion/tenon-lang/releases/tag/v0.1.0-alpha.1)
-[![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://cpunion.github.io/tenon-lang/playground/)
+[![CI](https://github.com/taut-lang/taut/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/taut/actions/workflows/ci.yml)
+[![Pre-Release](https://img.shields.io/github/v/release/taut-lang/taut?include_prereleases&label=release&color=a9441d)](https://github.com/taut-lang/taut/releases/tag/v0.1.0-alpha.1)
+[![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://taut-lang.github.io/taut/playground/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-50574a)](LICENSE)
 
-Tenon is a compiled, zero-GC systems, GPU, and AI programming language. Everyday code looks clean and familiar with **no garbage collector, no lifetime annotations, and no proof ceremony**. When correctness matters, you add refinement types, executable state-machine model checking, erased `ghost` fields, or verified GPU kernels directly in the same file — checked and compiled from one shared IR.
+Taut is a compiled, zero-GC systems, GPU, and AI programming language. Everyday code looks clean and familiar with **no garbage collector, no lifetime annotations, and no proof ceremony**. When correctness matters, you add refinement types, executable state-machine model checking, erased `ghost` fields, or verified GPU kernels directly in the same file — checked and compiled from one shared IR.
 
-**[Try Playground](https://cpunion.github.io/tenon-lang/playground/)** · **[Live AI Demo](https://cpunion.github.io/tenon-lang/ai-demo/)** · **[Guide](https://cpunion.github.io/tenon-lang/guide/)** · **[Spec](https://cpunion.github.io/tenon-lang/spec/)** · **[Cookbook](https://cpunion.github.io/tenon-lang/cookbook/)** · **[Stdlib](https://cpunion.github.io/tenon-lang/stdlib/)** · **[References](https://cpunion.github.io/tenon-lang/references/)**
+> **Why *Taut*?** **Taut** means *tight, with zero slack* (zero GC, 33 KB binaries, C-class speed) — and echoes **tautology** (invariants proved true in every reachable state).
+
+**[Try Playground](https://taut-lang.github.io/taut/playground/)** · **[Live AI Demo](https://taut-lang.github.io/taut/ai-demo/)** · **[Guide](https://taut-lang.github.io/taut/guide/)** · **[Spec](https://taut-lang.github.io/taut/spec/)** · **[Cookbook](https://taut-lang.github.io/taut/cookbook/)** · **[Stdlib](https://taut-lang.github.io/taut/stdlib/)** · **[References](https://taut-lang.github.io/taut/references/)**
 
 ---
 
-## Tenon by Example
+## Taut by Example
 
 ### 1. Everyday code: clean, value-semantic, zero boilerplate
 
 You don't write proof annotations or borrow-checker lifetimes to get memory safety. Records and enums use value semantics backed by deterministic Perceus reference counting with automatic in-place reuse (`mutate`), and `match` is statically exhaustive.
 
-```tenon
+```taut
 pub enum CartEvent {
     AddItem(Int)
     ApplyCoupon(Int)
@@ -62,7 +64,7 @@ pub fn main() Int {
 }
 ```
 
-[Run this in the browser Playground →](https://cpunion.github.io/tenon-lang/playground/#preset=ordinary-tenon)
+[Run this in the browser Playground →](https://taut-lang.github.io/taut/playground/#preset=ordinary-taut)
 
 ---
 
@@ -70,7 +72,7 @@ pub fn main() Int {
 
 Attach invariants directly to types and fields. Simple algebraic proofs finish in milliseconds in **L0** (no solver spawn); harder obligations escalate automatically to **Z3/cvc5** and eliminate runtime bounds checks in native code.
 
-```tenon
+```taut
 pub type Percent = Int where 0 <= self && self <= 100
 
 pub pure fn remaining(used Percent) Percent {
@@ -84,17 +86,17 @@ pub fn main() Int {
 }
 ```
 
-Change `42` to `120`, and `tenon check` refuses to compile:
+Change `42` to `120`, and `taut check` refuses to compile:
 
 ```text
 error[E0410]: argument `used` of `remaining` violates refinement type `Percent`
-  --> percent.tn:8:26
+  --> percent.taut:8:26
    | 120 <= 100 is false
 ```
 
 Fields can even depend on other fields in the same record:
 
-```tenon
+```taut
 pub record Date {
     year  Int where 1 <= self && self <= 9999
     month Int where 1 <= self && self <= 12
@@ -105,16 +107,16 @@ pub record Date {
 // Date { year = 2023, month = 2, day = 29 }  -> REJECTED at compile time
 ```
 
-[Try `Percent` in Playground →](https://cpunion.github.io/tenon-lang/playground/#preset=refinements) · [Try `Date` in Playground →](https://cpunion.github.io/tenon-lang/playground/#preset=date-record)
+[Try `Percent` in Playground →](https://taut-lang.github.io/taut/playground/#preset=refinements) · [Try `Date` in Playground →](https://taut-lang.github.io/taut/playground/#preset=date-record)
 
 ---
 
 ### 3. Code-as-Verification: model-check real code, erase `ghost` history
 
-External TLA+ models easily drift from production code. In Tenon, `@model_check` exhaustively explores the **exact `impl StateMachine` MIR** that compiles to Cranelift and LLVM. History variables needed only for invariants are marked `ghost`: the compiler forbids production branches from reading them (`E0703`) and **erases them to 0 bytes** in native binaries.
+External TLA+ models easily drift from production code. In Taut, `@model_check` exhaustively explores the **exact `impl StateMachine` MIR** that compiles to Cranelift and LLVM. History variables needed only for invariants are marked `ghost`: the compiler forbids production branches from reading them (`E0703`) and **erases them to 0 bytes** in native binaries.
 
-```tenon
-import "std/core/ops.tn"
+```taut
+import std.core.ops
 
 pub enum LeaseEvent { Acquire, Revoke }
 pub enum LeaseReject { Disabled }
@@ -163,9 +165,9 @@ pub pure fn revoked_never_reacquires(s Lease) Bool { !(s.ever_revoked && s.owner
 pub pure fn verify_lease() Bool { true }
 ```
 
-If production code ever branches on `s.ever_revoked` (e.g. `if s.ever_revoked { ... }`), `tenon check` rejects it with **`E0703`**. You can also verify temporal liveness (`leads_to` under Weak / Strong Fairness via Tarjan SCC) and attach paired negative controls (`baseline = ...`, `expect_violation = ...`) to prove invariants catch real faults.
+If production code ever branches on `s.ever_revoked` (e.g. `if s.ever_revoked { ... }`), `taut check` rejects it with **`E0703`**. You can also verify temporal liveness (`leads_to` under Weak / Strong Fairness via Tarjan SCC) and attach paired negative controls (`baseline = ...`, `expect_violation = ...`) to prove invariants catch real faults.
 
-[Model-check in browser Playground →](https://cpunion.github.io/tenon-lang/playground/#preset=state-machine) · [Trigger `E0703` →](https://cpunion.github.io/tenon-lang/playground/#preset=ghost-leak) · [WF vs SF Liveness →](https://cpunion.github.io/tenon-lang/playground/#preset=liveness-fairness)
+[Model-check in browser Playground →](https://taut-lang.github.io/taut/playground/#preset=state-machine) · [Trigger `E0703` →](https://taut-lang.github.io/taut/playground/#preset=ghost-leak) · [WF vs SF Liveness →](https://taut-lang.github.io/taut/playground/#preset=liveness-fairness)
 
 ---
 
@@ -173,7 +175,7 @@ If production code ever branches on `s.ever_revoked` (e.g. `if s.ever_revoked { 
 
 Write a GPU kernel once with static bounds and cross-thread write-disjointness checks, and emit **Metal, CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP** from the same source:
 
-```tenon
+```taut
 @kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn saxpy(x List[Float32], y List[Float32], inout out List[Float32], alpha Float32) {
     let i = gpu_global_id_x()
@@ -183,7 +185,7 @@ pub fn saxpy(x List[Float32], y List[Float32], inout out List[Float32], alpha Fl
 
 For low-level CPU systems code, combine deterministic C-ABI structs with statically verified zero-allocation functions:
 
-```tenon
+```taut
 @repr(C)
 pub record PacketHeader { magic Int, length Int, checksum Int }
 
@@ -196,7 +198,7 @@ pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
 }
 ```
 
-[Run Zero-GC example in Playground →](https://cpunion.github.io/tenon-lang/playground/#preset=zero-gc-systems)
+[Run Zero-GC example in Playground →](https://taut-lang.github.io/taut/playground/#preset=zero-gc-systems)
 
 ---
 
@@ -204,7 +206,7 @@ pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
 
 If you know PyTorch, `std/nn` feels immediately familiar — except tensor shape mismatches are caught **at compile time** instead of crashing hours into a training run:
 
-| PyTorch (Runtime) | Tenon `std/nn` (Static + Value-Semantic) |
+| PyTorch (Runtime) | Taut `std/nn` (Static + Value-Semantic) |
 |---|---|
 | `nn.Linear(4, 2)` | `Linear.new(4, 2, seed)` / `MixedPrecisionLinear.new(...)` |
 | `nn.TransformerEncoderLayer(...)` | `TransformerBlock.new(d_model, d_ff, seed)` |
@@ -212,12 +214,12 @@ If you know PyTorch, `std/nn` feels immediately familiar — except tensor shape
 | `optimizer.step()` | `transformer_adam_step(...)` / `linear_adam_step(...)` |
 | `x @ w` → runtime `RuntimeError` | `nn_matmul_verified(x, w)` → **compile-time `E0440`** |
 
-```tenon
-import "std/core/types.tn"
-import "std/gpu/tensor.tn"
-import "std/nn/tensor.tn"
-import "std/nn/module.tn"
-import "std/nn/optim.tn"
+```taut
+import std.core.types
+import std.gpu.tensor
+import std.nn.tensor
+import std.nn.module
+import std.nn.optim
 
 // 1. Compile-time shape verification: Matrix[4, 8] @ Matrix[8, 2]
 //    Changing Matrix[8, 2] -> Matrix[6, 2] is rejected statically before runtime (E0440)!
@@ -256,25 +258,25 @@ pub pure fn train_transformer() Float {
 }
 ```
 
-Pass a mismatched `Matrix[6, 2]` ([`examples/showcase/bad_nn_shape.tn`](examples/showcase/bad_nn_shape.tn)) and `tenon check` fails immediately in L0:
+Pass a mismatched `Matrix[6, 2]` ([`examples/showcase/bad_nn_shape.taut`](examples/showcase/bad_nn_shape.taut)) and `taut check` fails immediately in L0:
 
 ```text
 error[E0440]: precondition `requires` of `nn_matmul_verified` violated
-  --> examples/showcase/bad_nn_shape.tn:15:5
+  --> examples/showcase/bad_nn_shape.taut:15:5
    = verdict: refuted (static contradiction proved by L0)
    = note: disjoint intervals `[8..=8] == [6..=6]`
 ```
 
-Full finite-difference gradient checks, XOR MLP convergence, Transformer training, and FP16 AMP (`MixedPrecisionLinear` + `GradScaler`) live in [`std/nn/nn_test.tn`](std/nn/nn_test.tn).
+Full finite-difference gradient checks, XOR MLP convergence, Transformer training, and FP16 AMP (`MixedPrecisionLinear` + `GradScaler`) live in [`std/nn/nn_test.taut`](std/nn/nn_test.taut).
 
 ---
 
-### 6. LLM: Pure-Tenon Llama-3 inference, LoRA & training (`gpu_nn`, `std/nn/train`)
+### 6. LLM: Pure-Taut Llama-3 inference, LoRA & training (`gpu_nn`, `std/nn/train`)
 
-Tenon's GPU neural stack composes PyTorch/Candle-style modules (`GpuModule`, `Sequential`, `VarBuilder`, `RMSNorm`, `PagedGQAAttn`, `SwiGLUMLP`, `LoRALinear`, `LlamaModel`) directly over zero-copy mmap'd GGUF weights — delivering **612.9 tok/s (`B=16`)** on `Llama-3.2-1B-Q8` in a **520 KiB** native binary ([`apps/tenon-ai-bench/pure_tenon/gpu_nn.tn`](apps/tenon-ai-bench/pure_tenon/gpu_nn.tn), [`pure_vllm.tn`](apps/tenon-ai-bench/pure_tenon/pure_vllm.tn)):
+Taut's GPU neural stack composes PyTorch/Candle-style modules (`GpuModule`, `Sequential`, `VarBuilder`, `RMSNorm`, `PagedGQAAttn`, `SwiGLUMLP`, `LoRALinear`, `LlamaModel`) directly over zero-copy mmap'd GGUF weights — delivering **612.9 tok/s (`B=16`)** on `Llama-3.2-1B-Q8` in a **520 KiB** native binary ([`apps/taut-ai-bench/pure_taut/gpu_nn.taut`](apps/taut-ai-bench/pure_taut/gpu_nn.taut), [`pure_vllm.taut`](apps/taut-ai-bench/pure_taut/pure_vllm.taut)):
 
-```tenon
-// Excerpt from apps/tenon-ai-bench/pure_tenon/gpu_nn.tn & pure_vllm.tn
+```taut
+// Excerpt from apps/taut-ai-bench/pure_taut/gpu_nn.taut & pure_vllm.taut
 pub record LlamaBlock {
     attn_norm RMSNorm
     attn      PagedGQAAttn
@@ -301,14 +303,14 @@ impl GpuModule for LlamaBlock {
 //   model.forward_argmax(ctx, x_in, logits_dst, true)
 ```
 
-For LLM **training & fine-tuning**, Tenon pairs declarative `@gpu_graph` optimizer/cross-entropy graphs (master-weight-free FP16 AdamW with Philox stochastic rounding & auto-padded vocab) with verified analytical reverse-mode VJP, stateless RNG activation recomputation, overflow-skip, and multi-rank AllReduce in [`std/nn/train.tn`](std/nn/train.tn) and [`examples/showcase/tenon_stage5_llmc_bench.tn`](examples/showcase/tenon_stage5_llmc_bench.tn):
+For LLM **training & fine-tuning**, Taut pairs declarative `@gpu_graph` optimizer/cross-entropy graphs (master-weight-free FP16 AdamW with Philox stochastic rounding & auto-padded vocab) with verified analytical reverse-mode VJP, stateless RNG activation recomputation, overflow-skip, and multi-rank AllReduce in [`std/nn/train.taut`](std/nn/train.taut) and [`examples/showcase/taut_stage5_llmc_bench.taut`](examples/showcase/taut_stage5_llmc_bench.taut):
 
-```tenon
-import "std/core/types.tn"
-import "std/gpu/tensor.tn"
-import "std/nn/tensor.tn"
-import "std/nn/optim.tn"
-import "std/nn/train.tn"
+```taut
+import std.core.types
+import std.gpu.tensor
+import std.nn.tensor
+import std.nn.optim
+import std.nn.train
 
 // Declarative GPU training op: master-weight-free FP16 AdamW (zero hand-written GPU kernels)
 @gpu_graph("tensor_dataflow")
@@ -338,23 +340,23 @@ pub pure fn run_rmsnorm_train_step() Result[TrainStepReceipt, Text] {
 }
 ```
 
-Want to try a real multilingual quantized small LLM right in your browser? Open the **[Live AI Demo →](https://cpunion.github.io/tenon-lang/ai-demo/)**.
+Want to try a real multilingual quantized small LLM right in your browser? Open the **[Live AI Demo →](https://taut-lang.github.io/taut/ai-demo/)**.
 
 ---
 
-### 7. Calling Python, NumPy & PyTorch from Tenon — zero-copy & zero link flags (`std/interop/python`)
+### 7. Calling Python, NumPy & PyTorch from Taut — zero-copy & zero link flags (`std/interop/python`)
 
-Reuse the entire Python ML/data ecosystem from native Tenon binaries without extra linker flags (`libpython3` is loaded dynamically at runtime). Share `List[Float32]` buffers **zero-copy** via Python `memoryview`, and even subclass Python classes with native LLVM-compiled `@export` Tenon methods ([`examples/showcase/python_and_objc_interop.tn`](examples/showcase/python_and_objc_interop.tn)):
+Reuse the entire Python ML/data ecosystem from native Taut binaries without extra linker flags (`libpython3` is loaded dynamically at runtime). Share `List[Float32]` buffers **zero-copy** via Python `memoryview`, and even subclass Python classes with native LLVM-compiled `@export` Taut methods ([`examples/showcase/python_and_objc_interop.taut`](examples/showcase/python_and_objc_interop.taut)):
 
-```tenon
-import "std/core/types.tn"
-import "std/os/io.tn"
-import "std/text/text.tn"
-import "std/interop/python.tn"
+```taut
+import std.core.types
+import std.os.io
+import std.text.text
+import std.interop.python
 
-// Inject a native LLVM-compiled Tenon method directly onto a Python subclass!
+// Inject a native LLVM-compiled Taut method directly onto a Python subclass!
 @export
-pub fn tenon_fast_score(py_self Int, x Int, y Int) Int {
+pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
     let self_obj = PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
     let mult = mult_obj.to_int()
@@ -374,41 +376,41 @@ pub fn main() Int {
     arg.drop()
     math_mod.drop()
 
-    // 2. Zero-copy memoryview: share Tenon Float32 buffer directly with Python / NumPy
+    // 2. Zero-copy memoryview: share Taut Float32 buffer directly with Python / NumPy
     var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
     let mv = py_memoryview_from_f32_list(buf, true)
-    let _ = py_set_global("tenon_mv", mv)
-    // Python (or np.frombuffer(tenon_mv, dtype=np.float32)) mutates Tenon memory in-place!
-    let _ = py_exec("import struct; struct.pack_into('f', tenon_mv, 8, 99.25)")
-    println("Tenon sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
+    let _ = py_set_global("taut_mv", mv)
+    // Python (or np.frombuffer(taut_mv, dtype=np.float32)) mutates Taut memory in-place!
+    let _ = py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
+    println("Taut sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
     mv.drop()
     0
 }
 ```
 
-[See all PyTorch, Llama & Python interop recipes in the Cookbook →](https://cpunion.github.io/tenon-lang/cookbook/#pytorch-nn)
+[See all PyTorch, Llama & Python interop recipes in the Cookbook →](https://taut-lang.github.io/taut/cookbook/#pytorch-nn)
 
 ---
 
 ## Capabilities
 
 ### Progressive Formal Verification (Pay Only for What You Prove)
-- **Tier L0 + L1 Contracts**: Instant algebraic proofs (`L0Fast`) + Fail-Closed **Z3 / cvc5** SMT solving (`L1Smt`) with standalone `.smt2` proof certificate export & independent replay (`tenon verify-proofs`) and counterexample-to-test synthesis (`--emit-repro-test`).
-- **Executable Model Checking**: Exhaustive Shared-MIR BFS safety, **Tarjan-SCC temporal liveness** (`leads_to`, `weak_fair`, `strong_fair`), non-vacuous negative controls (`fault_traversed = true`), contextual `ghost` fields (`E0703` non-interference + 0-byte runtime erasure), and unified `protocol state_machine` desugaring + TLA+ export. Verified 1:1 against TLC 2.19 on the 1,846-state industrial [`EffectBudgetProtocol`](examples/protocols/effect_budget_protocol.tn).
+- **Tier L0 + L1 Contracts**: Instant algebraic proofs (`L0Fast`) + Fail-Closed **Z3 / cvc5** SMT solving (`L1Smt`) with standalone `.smt2` proof certificate export & independent replay (`taut verify-proofs`) and counterexample-to-test synthesis (`--emit-repro-test`).
+- **Executable Model Checking**: Exhaustive Shared-MIR BFS safety, **Tarjan-SCC temporal liveness** (`leads_to`, `weak_fair`, `strong_fair`), non-vacuous negative controls (`fault_traversed = true`), contextual `ghost` fields (`E0703` non-interference + 0-byte runtime erasure), and unified `protocol state_machine` desugaring + TLA+ export. Verified 1:1 against TLC 2.19 on the 1,846-state industrial [`EffectBudgetProtocol`](examples/protocols/effect_budget_protocol.taut).
 - **Concurrency & Schema Safety**: Static deadlock freedom via `lock_lattice` + `@acquires`; SMT-verified lossless bidirectional schema migrations (`evolution` lenses + expand/contract SQL).
 
 ### Zero-GC Systems, Compilers & Self-Hosting
 - **Memory & Layout**: Deterministic Perceus RC with compile-time Functional-In-Place reuse (`@fip`), escape-analyzed stack promotion, `@no_heap_alloc`, `@arena`, `@repr(C)` / `@packed` / `bitfield` / `union`, and hardware `SimdVec[T, N]`.
-- **Multiple Backends**: Fast **Cranelift JIT** (`tenon run`), optimizing **LLVM AOT** (`tenon build --opt O3`), **WebAssembly** (`tenon build-wasm`), plus a **Stage-3 → Stage-4 bit-exact self-hosting compiler bootstrap (0% Rust)**.
+- **Multiple Backends**: Fast **Cranelift JIT** (`taut run`), optimizing **LLVM AOT** (`taut build --opt O3`), **WebAssembly** (`taut build-wasm`), plus a **Stage-3 → Stage-4 bit-exact self-hosting compiler bootstrap (0% Rust)**.
 - **C-Class Performance (`benchmarks/README.md`)**: Geometric mean **1.00× C (`clang -O3`)** across 9 CPU/stdlib/concurrency workloads on Apple M4 Max with **33–51 KB** native binaries (9–14× smaller than Rust, 50–100× smaller than Go) and `live_objects = 0`.
 
-![Tenon vs C, Rust, and Go CPU benchmark runtime and binary size comparison](site/charts/bench_cpu_languages.svg)
+![Taut vs C, Rust, and Go CPU benchmark runtime and binary size comparison](site/charts/bench_cpu_languages.svg)
 
-### Verified GPU & Pure-Tenon Multimodal AI
+### Verified GPU & Pure-Taut Multimodal AI
 - **5 GPU Backends**: Single-source `@kernel` + `@gpu_struct` + `@gpu_graph` targeting Metal (MSL), CUDA, Vulkan SPIR-V, WebGPU (WGSL), and AMD ROCm (HIPRTC).
-- **Real-World Proof Point (`apps/tenon-ai-bench/`)**: One **1.16 MiB** Pure-Tenon Metal native binary (`Perceus live_objects = 0`, zero Python/PyTorch/ONNX runtime) running LLM serving, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM on Apple M4 Max:
+- **Real-World Proof Point (`apps/taut-ai-bench/`)**: One **1.16 MiB** Pure-Taut Metal native binary (`Perceus live_objects = 0`, zero Python/PyTorch/ONNX runtime) running LLM serving, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM on Apple M4 Max:
 
-![Pure-Tenon Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM](site/charts/bench_ai_multimodal.svg)
+![Pure-Taut Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM](site/charts/bench_ai_multimodal.svg)
 
 | Workload | Model | Parity vs Reference | Cold Start | Warm Speed | Peak RSS |
 |---|---|---|---:|---:|---:|
@@ -418,59 +420,59 @@ pub fn main() Int {
 | **Speech Recognition (ASR)** | `Whisper-Tiny` | **28/28 & 91/91 exact tokens (0% WER)** | 275 ms | **102.4× RT** *(3.2× faster than whisper.cpp)* | 147.6 MiB |
 
 ### Standard Library, Tooling & Polyglot Interop
-- **21 Pure-Tenon `std/` Namespaces**: `core`, `collections`, `text`, `math`, `simd`, `gpu`, `nn` (SafeTensors / GGUF / DLPack / autograd), `os`, `net` (HTTP/1.1, HTTP/2, WS, SSE, TLS), `web`, `db` (SQLite / PostgreSQL), `encoding` (JSON / TOML / CSV), `crypto`, `sync`, `ui` (GPU desktop UI & TUI), `regex`, `time`, `random`, `log`, `interop`, `testing`.
-- **Polyglot Bindings & Tooling**: Export C headers, ABI JSON, zero-copy Python N-D DLPack, C++17, and Safe Rust (`tenon bindgen`); built-in LSP server (`tenon lsp`), canonical formatter (`tenon fmt`), and VS Code extension (`editors/vscode/`).
+- **21 Pure-Taut `std/` Namespaces**: `core`, `collections`, `text`, `math`, `simd`, `gpu`, `nn` (SafeTensors / GGUF / DLPack / autograd), `os`, `net` (HTTP/1.1, HTTP/2, WS, SSE, TLS), `web`, `db` (SQLite / PostgreSQL), `encoding` (JSON / TOML / CSV), `crypto`, `sync`, `ui` (GPU desktop UI & TUI), `regex`, `time`, `random`, `log`, `interop`, `testing`.
+- **Polyglot Bindings & Tooling**: Export C headers, ABI JSON, zero-copy Python N-D DLPack, C++17, and Safe Rust (`taut bindgen`); built-in LSP server (`taut lsp`), canonical formatter (`taut fmt`), and VS Code extension (`editors/vscode/`).
 
 ---
 
 ## Install & Use
 
 ### Option 1: Try Instantly in Your Browser (Zero Install)
-Open the **[Tenon Playground](https://cpunion.github.io/tenon-lang/playground/)** — checks, executes, and model-checks Tenon code right in your browser with no setup required.
+Open the **[Taut Playground](https://taut-lang.github.io/taut/playground/)** — checks, executes, and model-checks Taut code right in your browser with no setup required.
 
 ### Option 2: Install Pre-Built Release (`v0.1.0-alpha.1`)
 
 Pre-built binaries with `std/` included are published for **macOS (Apple Silicon & Intel)**, **Linux (x86_64 & ARM64, plus `.deb`/`.rpm`)**, and **Windows (x86_64 MSVC)**:
 
 ```bash
-# macOS & Linux (SHA-256 verified -> ~/.tenon/bin)
-curl -fsSL https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.sh | sh
+# macOS & Linux (SHA-256 verified -> ~/.taut/bin)
+curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell (x86_64 MSVC, SHA-256 verified)
-irm https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.ps1 | iex
+irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 ```
 
 Optional system tools for full L1 SMT solving and LLVM AOT builds:
 - **macOS**: `brew install z3 llvm`
 - **Ubuntu / Debian**: `sudo apt-get install -y z3 clang llvm`
-- **Package managers**: `.deb` / `.rpm` packages, Homebrew `tenon.rb`, and WinGet manifests are attached to every [GitHub Release](https://github.com/cpunion/tenon-lang/releases/tag/v0.1.0-alpha.1) (setup details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
+- **Package managers**: `.deb` / `.rpm` packages, Homebrew `taut.rb`, and WinGet manifests are attached to every [GitHub Release](https://github.com/taut-lang/taut/releases/tag/v0.1.0-alpha.1) (setup details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
 
 ### First Commands
 
 ```bash
-tenon --version                                             # Verify installation
-tenon check examples/refinements/percent.tn                 # Static L0/L1 verification
-tenon run examples/refinements/percent.tn                   # Cranelift JIT execution
-tenon build --opt O3 -o percent examples/refinements/percent.tn  # Native LLVM AOT binary
-tenon modelcheck examples/protocols/effect_budget_protocol.tn    # Shared-MIR BFS + liveness
-tenon test std/testing/stdlib_phase1_test.tn                # Run tests with Perceus leak check
-tenon fmt src/main.tn                                       # Format source
-tenon lsp                                                   # Start Language Server over stdio
+taut --version                                             # Verify installation
+taut check examples/refinements/percent.taut                 # Static L0/L1 verification
+taut run examples/refinements/percent.taut                   # Cranelift JIT execution
+taut build --opt O3 -o percent examples/refinements/percent.taut  # Native LLVM AOT binary
+taut modelcheck examples/protocols/effect_budget_protocol.taut    # Shared-MIR BFS + liveness
+taut test std/testing/stdlib_phase1_test.taut                # Run tests with Perceus leak check
+taut fmt src/main.taut                                       # Format source
+taut lsp                                                   # Start Language Server over stdio
 ```
 
-### GitHub Actions (`setup-tenon`)
+### GitHub Actions (`setup-taut`)
 
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: cpunion/tenon-lang/.github/actions/setup-tenon@main
+  - uses: taut-lang/taut/.github/actions/setup-taut@main
     with:
       version: v0.1.0-alpha.1
       install-z3: "true"
-  - run: tenon check src/main.tn
-  - run: tenon test .
+  - run: taut check src/main.taut
+  - run: taut test .
 ```
 
 ### Build from Source
@@ -478,17 +480,17 @@ steps:
 Requires Rust 1.85+ (Edition 2024), `z3`, and LLVM/Clang:
 
 ```bash
-git clone https://github.com/cpunion/tenon-lang.git
-cd tenon-lang
-cargo build --release --bin tenon
-./target/release/tenon check examples/refinements/percent.tn
+git clone https://github.com/taut-lang/taut.git
+cd taut-lang
+cargo build --release --bin taut
+./target/release/taut check examples/refinements/percent.taut
 ```
 
 ---
 
 ## Documentation & Links
 
-- **Website**: [Overview](https://cpunion.github.io/tenon-lang/) · [Getting Started Guide](https://cpunion.github.io/tenon-lang/guide/) · [Language Specification](https://cpunion.github.io/tenon-lang/spec/) · [Cookbook](https://cpunion.github.io/tenon-lang/cookbook/) · [Stdlib Reference](https://cpunion.github.io/tenon-lang/stdlib/) · [References (CLI / Errors / Attributes / ADRs)](https://cpunion.github.io/tenon-lang/references/)
+- **Website**: [Overview](https://taut-lang.github.io/taut/) · [Getting Started Guide](https://taut-lang.github.io/taut/guide/) · [Language Specification](https://taut-lang.github.io/taut/spec/) · [Cookbook](https://taut-lang.github.io/taut/cookbook/) · [Stdlib Reference](https://taut-lang.github.io/taut/stdlib/) · [References (CLI / Errors / Attributes / ADRs)](https://taut-lang.github.io/taut/references/)
 - **Design & Architecture**: [`docs/`](docs/) & [`docs/adr/`](docs/adr/) (`ADR-0001`–`ADR-0008`)
 - **Releases & Org Migration**: [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md) · [`packaging/`](packaging/)
 

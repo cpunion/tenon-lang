@@ -1,11 +1,11 @@
 // std/gpu/metal/mps_shim.m — Zero-Rust Apple Metal Performance Shaders (MPS) Hardware Bridge
 //
-// Directly accelerates Tenon Transformer inference on Apple Silicon (M1/M2/M3/M4) using:
+// Directly accelerates Taut Transformer inference on Apple Silicon (M1/M2/M3/M4) using:
 //   - `MPSMatrixMultiplication` (FP16 `MPSDataTypeFloat16` & FP32 `MPSDataTypeFloat32`,
 //     strided leading dimensions, byte offsets, alpha/beta, kernel LRU cache)
 //   - `MPSMatrixSoftMax` (FP16 & FP32 hardware row-wise softmax)
 //   - Single-Command-Buffer batching (`tn_mps_batch_begin` / `tn_mps_batch_commit`) so an
-//     ENTIRE multi-layer Transformer forward pass (MPS GEMM + MPS SoftMax + custom Tenon
+//     ENTIRE multi-layer Transformer forward pass (MPS GEMM + MPS SoftMax + custom Taut
 //     `@kernel` RMSNorm/RoPE/SwiGLU/KV-Cache + Blit DMA) submits in ONE GPU command buffer
 //     with ZERO intermediate CPU waits!
 
@@ -408,7 +408,7 @@ int64_t tn_mps_softmax_ex(
     }
 }
 
-/// Dispatches any Tenon `@kernel` compute pipeline directly into the active MPS command buffer
+/// Dispatches any Taut `@kernel` compute pipeline directly into the active MPS command buffer
 /// with up to 6 `MTLBuffer` bindings and per-binding byte offsets (zero CPU sync!).
 int64_t tn_mps_dispatch_kernel6(
     int64_t pipe_handle,

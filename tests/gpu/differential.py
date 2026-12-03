@@ -46,40 +46,40 @@ def numeric(output):
     return [int(s) for s in output.splitlines() if re.fullmatch(r"-?\d+", s)]
 
 
-def precision_cases(tenon, directory):
+def precision_cases(taut, directory):
     # All four integers are exactly representable as binary64. In binary32
     # the spacing above 2**24 is two and the midpoints round to even.
     entries = []
     for ty, expected in [("Float64", [0, 1, 2, 3]), ("Float32", [0, 0, 2, 4])]:
         body = f"let x = (16777216 + lane) as {ty}; let base = 16777216 as {ty}; (x - base) as Int"
-        source = directory / f"precision_{ty}.tn"
+        source = directory / f"precision_{ty}.taut"
         host = f"pub fn scalar(lane Int) Int {{ {body} }}\npub fn main() Int {{ for i in 0..4 {{ let _ = print_int(scalar(i)) }}; 0 }}"
         source.write_text(host)
         binary = directory / f"host_{ty}"
-        run([tenon, "build", source, "-o", binary, "--opt", "O2"])
-        for cmd in ([tenon, "run", source], [binary]):
+        run([taut, "build", source, "-o", binary, "--opt", "O2"])
+        for cmd in ([taut, "run", source], [binary]):
             if numeric(run(cmd)) != expected:
                 raise AssertionError(f"{ty} host precision: {cmd}")
         source.write_text("@kernel\npub fn probe(inout out List[Float32]) { let lane = gpu_global_id_x(); "
                           + f"if lane < 4 {{ out[lane] = ({{ {body} }}) as Float32 }} }}\n" + host)
         targets = ["--emit-msl", source.with_suffix(".metal"), "--emit-wgsl", source.with_suffix(".wgsl")]
         if ty == "Float64":
-            rejected = subprocess.run([tenon, "build", source, "-o", binary, *targets], cwd=ROOT, capture_output=True, text=True)
+            rejected = subprocess.run([taut, "build", source, "-o", binary, *targets], cwd=ROOT, capture_output=True, text=True)
             if rejected.returncode == 0 or "E0844" not in rejected.stdout + rejected.stderr or any(p.exists() for p in targets[1::2]):
                 raise AssertionError("Float64 raw shader export must fail with E0844 before writing a shader")
         else:
-            run([tenon, "build", source, "-o", binary, *targets])
+            run([taut, "build", source, "-o", binary, *targets])
             entries.append(dict(key=source.stem, expected=expected))
     return entries
 
 
-def generate(tenon, directory, seed, only):
+def generate(taut, directory, seed, only):
     entries = []
     for name, body, expected in cases(seed):
         if only and name != only:
             continue
         key = f"{name}_{seed}"
-        source = directory / (key + ".tn")
+        source = directory / (key + ".taut")
         # Encode the memory result and a per-lane conditional barrier count together.
         first = expected[0]
         visits = f"var visits = 0; if hits == {first} {{ visits += 1 }}; hits * 2 + visits"
@@ -105,15 +105,15 @@ pub fn main() Int {{
             # A real barrier at this predicate must fail E0842 when the oracle visits differ.
             predicate = f"hits == {expected[0]}"
             if any(v != expected[0] for v in expected):
-                control = directory / (key + "_divergent.tn")
+                control = directory / (key + "_divergent.taut")
                 control.write_text(f"@kernel\npub fn control() {{ let lane = gpu_global_id_x(); {body}; if {predicate} {{ let _ = gpu_barrier() }} }}")
-                rejected = subprocess.run([tenon, "check", control], cwd=ROOT, capture_output=True, text=True)
+                rejected = subprocess.run([taut, "check", control], cwd=ROOT, capture_output=True, text=True)
                 if rejected.returncode == 0 or "E0842" not in rejected.stdout + rejected.stderr:
                     raise AssertionError(f"divergent barrier accepted or wrong diagnostic: {control.read_text()}")
             expected = [v * 2 + int(v == first) for v in expected]
-            jit = run([tenon, "run", source])
+            jit = run([taut, "run", source])
             binary = directory / key
-            run([tenon, "build", source, "-o", binary, "--opt", "O2", "--emit-msl",
+            run([taut, "build", source, "-o", binary, "--opt", "O2", "--emit-msl",
                  source.with_suffix(".metal"), "--emit-wgsl", source.with_suffix(".wgsl")])
             aot = run([binary])
             for backend, output in [("JIT", jit), ("AOT", aot)]:
@@ -127,7 +127,7 @@ pub fn main() Int {{
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--tenon", type=Path, default=ROOT / "target/release/tenon")
+    p.add_argument("--taut", type=Path, default=ROOT / "target/release/taut")
     p.add_argument("--seed", type=int, action="append")
     p.add_argument("--case", choices=[name for name, _, _ in cases(0)])
     p.add_argument("--output-dir", type=Path)
@@ -138,9 +138,9 @@ def main():
         directory = (opts.output_dir or Path(tmp)).resolve()
         directory.mkdir(parents=True, exist_ok=True)
         rows = [row for seed in opts.seed or [17, 53]
-                for row in generate(opts.tenon.resolve(), directory, seed, opts.case)]
+                for row in generate(opts.taut.resolve(), directory, seed, opts.case)]
         if not opts.case:
-            rows.extend(precision_cases(opts.tenon.resolve(), directory))
+            rows.extend(precision_cases(opts.taut.resolve(), directory))
         (directory / "cases.json").write_text(json.dumps(rows))
         if opts.webgpu:
             print(run(["deno", "run", "--unstable-webgpu", "--allow-read", HERE / "readout.js", directory]), end="")

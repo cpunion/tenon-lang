@@ -1,4 +1,4 @@
-// swift benchmarks/gpu/metal_rope_attention.swift /path/to/tenon
+// swift benchmarks/gpu/metal_rope_attention.swift /path/to/taut
 import Foundation
 import Metal
 
@@ -12,10 +12,10 @@ defer { try? FileManager.default.removeItem(at: dir) }
 
 func pipeline(name: String, arguments: String, rows: Int, cols: Int, body: String,
               stage: String) throws -> MTLComputePipelineState {
-    let src = dir.appendingPathComponent("\(name).tn")
+    let src = dir.appendingPathComponent("\(name).taut")
     let shader = dir.appendingPathComponent("\(name).metal")
     let program = """
-    import "std/gpu/tensor.tn"
+    import "std/gpu/tensor.taut"
     @gpu_graph
     pub fn \(name)(\(arguments)) Matrix[\(rows),\(cols)] { \(body) }
     pub fn main() Int { 0 }

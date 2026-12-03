@@ -1,0 +1,168 @@
+// apps/taut-ai-bench/formats/whisper_audio_test.taut
+// Cross-platform Pure-Taut Unit Tests for Whisper WAV parsing, Slaney Mel Filterbank,
+// 400-pt Mixed-Radix FFT Log-Mel Spectrogram, GPT-2 BPE Decoder, and F32->F16 Safetensors Rescaler.
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/math/math.taut"
+import "std/math/fft.taut"
+import "pure_safetensors.taut"
+import "tensor_nn.taut"
+import "whisper_audio.taut"
+
+pure fn w_push_u16_le(inout b Bytes, v Int) {
+    b = bytes_push(b, v & 255)
+    b = bytes_push(b, (v >> 8) & 255)
+}
+
+pure fn w_push_u32_le(inout b Bytes, v Int) {
+    b = bytes_push(b, v & 255)
+    b = bytes_push(b, (v >> 8) & 255)
+    b = bytes_push(b, (v >> 16) & 255)
+    b = bytes_push(b, (v >> 24) & 255)
+}
+
+pure fn w_push_str(inout b Bytes, s Text) {
+    var i = 0
+    while i < len(s) {
+        b = bytes_push(b, byte_at(s, i))
+        i += 1
+    }
+}
+
+test fn test_whisper_transcendentals_accuracy() {
+    assert(approx_eq(ln_f64(1.0), 0.0, 1.0e-12))
+    assert(approx_eq(ln_f64(E), 1.0, 1.0e-12))
+    assert(approx_eq(ln_f64(6.4), 1.8562979903656263, 1.0e-12))
+    assert(approx_eq(log10_f64(1000.0), 3.0, 1.0e-12))
+    assert(approx_eq(log10_f64(1.0e-10), -10.0, 1.0e-11))
+    assert(approx_eq(exp_f64(0.0), 1.0, 1.0e-12))
+    assert(approx_eq(exp_f64(1.0), E, 1.0e-12))
+    assert(approx_eq(exp_f64(ln_f64(8.0)), 8.0, 1.0e-11))
+}
+
+test fn test_wav_pcm16_parser_with_extra_chunk() {
+    var b = bytes_new(0)
+    w_push_str(b, "RIFF")
+    w_push_u32_le(b, 60)
+    w_push_str(b, "WAVE")
+    // fmt chunk (16 bytes: PCM=1, mono=1, 16000 Hz, 16-bit)
+    w_push_str(b, "fmt ")
+    w_push_u32_le(b, 16)
+    w_push_u16_le(b, 1)     // PCM
+    w_push_u16_le(b, 1)     // mono
+    w_push_u32_le(b, 16000) // sample rate
+    w_push_u32_le(b, 32000) // byte rate
+    w_push_u16_le(b, 2)     // block align
+    w_push_u16_le(b, 16)    // bits per sample
+    // Extra odd-sized FLLR chunk (3 bytes + 1 pad byte) to test chunk walker!
+    w_push_str(b, "FLLR")
+    w_push_u32_le(b, 3)
+    b = bytes_push(b, 1)
+    b = bytes_push(b, 2)
+    b = bytes_push(b, 3)
+    b = bytes_push(b, 0) // word-alignment pad
+    // data chunk: 4 samples = [0, 16384 (+0.5), -16384 (-0.5), -32768 (-1.0)]
+    w_push_str(b, "data")
+    w_push_u32_le(b, 8)
+    w_push_u16_le(b, 0)
+    w_push_u16_le(b, 16384)
+    w_push_u16_le(b, 49152) // -16384 in two's complement
+    w_push_u16_le(b, 32768) // -32768 in two's complement
+
+    let wav = match parse_wav_pcm16_mono(b) {
+        Ok(w) => w
+        Err(_) => { assert(false); return }
+    }
+    assert(wav.sample_rate == 16000)
+    assert(wav.num_samples == 4)
+    assert(approx_eq(wav.samples[0] as Float, 0.0, 1.0e-6))
+    assert(approx_eq(wav.samples[1] as Float, 0.5, 1.0e-6))
+    assert(approx_eq(wav.samples[2] as Float, -0.5, 1.0e-6))
+    assert(approx_eq(wav.samples[3] as Float, -1.0, 1.0e-6))
+}
+
+test fn test_slaney_mel_filterbank_matches_hf_reference() {
+    let fb = build_whisper_mel_filters()
+    assert(len(fb) == WHISPER_N_MELS * WHISPER_N_FREQS)
+    // HF WhisperFeatureExtractor mel_filters[1, 0] == 0.02486259490251541
+    assert(approx_eq(fb[0 * WHISPER_N_FREQS + 0] as Float, 0.0, 1.0e-7))
+    assert(approx_eq(fb[0 * WHISPER_N_FREQS + 1] as Float, 0.0248625949, 1.0e-6))
+    // Every filter weight is non-negative and at least one non-zero bin exists per mel band
+    var m = 0
+    while m < WHISPER_N_MELS {
+        var s = 0.0
+        var k = 0
+        while k < WHISPER_N_FREQS {
+            let v = fb[m * WHISPER_N_FREQS + k] as Float
+            assert(v >= 0.0)
+            s += v
+            k += 1
+        }
+        assert(s > 0.0)
+        m += 1
+    }
+}
+
+test fn test_whisper_bpe_vocab_decode_and_utf8() {
+    // Token 100 = "And", 200 = "\u0120so" (" so"), 300 = "\u00c3" (0xC3), 301 = "\u00a9" (0xA9 -> "é")
+    let vocab_json = "{\"And\":100,\"\\u0120so\":200,\"\\u00c3\":300,\"\\u00a9\":301,\".\":13}"
+    var vb = bytes_new(0)
+    w_push_str(vb, vocab_json)
+    let vocab = match parse_whisper_vocab(vb) {
+        Ok(v) => v
+        Err(_) => { assert(false); return }
+    }
+    // Special tokens (50258, 50259, 50359, 50363, 50257) must be skipped cleanly!
+    let toks List[Int] = [WHISPER_SOT_ID, WHISPER_LANG_EN_ID, WHISPER_TRANSCRIBE_ID, WHISPER_NO_TIMESTAMPS_ID, 100, 200, 13, WHISPER_EOT_ID]
+    assert(whisper_decode_tokens(vocab, toks) == "And so.")
+
+    // Multi-byte UTF-8 sequence spanning two tokens: 0xC3 + 0xA9 == "é" (2 UTF-8 bytes)
+    let u_toks List[Int] = [300, 301]
+    let decoded_utf8 = whisper_decode_tokens(vocab, u_toks)
+    assert(len(decoded_utf8) == 2)
+    assert(byte_at(decoded_utf8, 0) == 195)
+    assert(byte_at(decoded_utf8, 1) == 169)
+}
+
+test fn test_safetensors_f32_to_f16_rescaler_with_varbuilder() {
+    let hdr_json = "{\"model.encoder.conv1.weight\":{\"dtype\":\"F32\",\"shape\":[384,80,3],\"data_offsets\":[0,368640]},\"model.encoder.conv1.bias\":{\"dtype\":\"F32\",\"shape\":[384],\"data_offsets\":[368640,370176]}}"
+    var b = bytes_new(0)
+    w_push_u32_le(b, len(hdr_json))
+    w_push_u32_le(b, 0)
+    w_push_str(b, hdr_json)
+
+    let st_f32 = match parse_safetensors_header(b) {
+        Ok(s) => s
+        Err(_) => { assert(false); return }
+    }
+    let st_f16 = st_rescale_f32_to_f16(st_f32)
+    let vb = VarBuilder.from_safetensors(99, st_f16)
+    let c1 = vb.pp("model").pp("encoder").pp("conv1")
+    match c1.tensor_1d("bias", DTYPE_F16, 384) {
+        Ok(bt) => {
+            assert(bt.buf == 99)
+            assert(bt.off == 184320) // 368640 / 2
+            assert(bt.nbytes() == 768)
+        }
+        Err(_) => { assert(false) }
+    }
+}
+
+test fn test_whisper_pad_reflect_and_hann_window() {
+    let samples List[Float32] = [0.1 as Float32, 0.2 as Float32, 0.3 as Float32, 0.4 as Float32]
+    let ref_sig = whisper_pad_and_reflect(samples)
+    assert(len(ref_sig) == WHISPER_N_SAMPLES + 400)
+    // Center starts at index 200; left reflect mirrors samples[1]=0.2 at 199, samples[2]=0.3 at 198
+    assert(approx_eq(ref_sig[200] as Float, 0.1, 1.0e-6))
+    assert(approx_eq(ref_sig[199] as Float, 0.2, 1.0e-6))
+    assert(approx_eq(ref_sig[198] as Float, 0.3, 1.0e-6))
+    assert(approx_eq(ref_sig[204] as Float, 0.0, 1.0e-6))
+
+    let win = build_whisper_hann_window()
+    assert(len(win) == WHISPER_N_FFT)
+    assert(approx_eq(win[0] as Float, 0.0, 1.0e-6))
+    assert(approx_eq(win[200] as Float, 1.0, 1.0e-6))
+    // Periodic Hann symmetry: win[k] == win[400 - k]
+    assert(approx_eq(win[50] as Float, win[350] as Float, 1.0e-6))
+}

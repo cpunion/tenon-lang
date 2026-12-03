@@ -1,7 +1,7 @@
 // std/gpu/tpu/pjrt_tpu_shim.c — Zero-Python, Zero-Link-Flag Native Google Cloud TPU PJRT C-API Runtime
 //
 // Directly `dlopen`s Google's official `libtpu.so` (or any OpenXLA PJRT plugin) via `GetPjrtApi()`,
-// compiles Tenon's StableHLO MLIR modules via `PJRT_Client_Compile` straight through XLA's TPU
+// compiles Taut's StableHLO MLIR modules via `PJRT_Client_Compile` straight through XLA's TPU
 // compiler into native TPU TensorCore MXU machine code, and executes asynchronously on TPU HBM!
 
 #include <stdint.h>
@@ -47,9 +47,9 @@ static int tn_pjrt_check(PJRT_Error* err, const char* ctx) {
         size_t n = ma.message_size < sizeof(g_last_err) - 1 ? ma.message_size : sizeof(g_last_err) - 1;
         memcpy(g_last_err, ma.message, n);
         g_last_err[n] = '\0';
-        fprintf(stderr, "[tenon-tpu] %s failed: %s\n", ctx, g_last_err);
+        fprintf(stderr, "[taut-tpu] %s failed: %s\n", ctx, g_last_err);
     } else {
-        fprintf(stderr, "[tenon-tpu] %s failed (unknown PJRT error)\n", ctx);
+        fprintf(stderr, "[taut-tpu] %s failed (unknown PJRT error)\n", ctx);
     }
     if (g_api && g_api->PJRT_Error_Destroy) {
         PJRT_Error_Destroy_Args da;

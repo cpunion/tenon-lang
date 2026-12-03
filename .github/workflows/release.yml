@@ -97,7 +97,7 @@ jobs:
       - name: Build release binaries (${{ matrix.target }})
         shell: bash
         run: |
-          cargo build --release --target "${{ matrix.target }}" --bin tenon --bin tenon-llm --bin tenon-dist
+          cargo build --release --target "${{ matrix.target }}" --bin taut --bin taut-llm --bin taut-dist
 
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
@@ -106,19 +106,19 @@ jobs:
           set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
           TARGET="${{ matrix.target }}"
-          PKG_DIR="tenon-${TAG}-${TARGET}"
-          mkdir -p "dist" "${PKG_DIR}/bin" "${PKG_DIR}/share/tenon"
+          PKG_DIR="taut-${TAG}-${TARGET}"
+          mkdir -p "dist" "${PKG_DIR}/bin" "${PKG_DIR}/share/taut"
 
-          cp "target/${TARGET}/release/tenon" "${PKG_DIR}/bin/"
-          cp "target/${TARGET}/release/tenon-llm" "${PKG_DIR}/bin/"
-          cp "target/${TARGET}/release/tenon-dist" "${PKG_DIR}/bin/"
-          chmod +x "${PKG_DIR}/bin/tenon" "${PKG_DIR}/bin/tenon-llm" "${PKG_DIR}/bin/tenon-dist"
-          cp -R std "${PKG_DIR}/share/tenon/std"
+          cp "target/${TARGET}/release/taut" "${PKG_DIR}/bin/"
+          cp "target/${TARGET}/release/taut-llm" "${PKG_DIR}/bin/"
+          cp "target/${TARGET}/release/taut-dist" "${PKG_DIR}/bin/"
+          chmod +x "${PKG_DIR}/bin/taut" "${PKG_DIR}/bin/taut-llm" "${PKG_DIR}/bin/taut-dist"
+          cp -R std "${PKG_DIR}/share/taut/std"
           cp LICENSE README.md "${PKG_DIR}/"
 
           if [ "${{ matrix.cross }}" = "false" ]; then
-            "${PKG_DIR}/bin/tenon" --version
-            "${PKG_DIR}/bin/tenon" check examples/refinements/percent.tn
+            "${PKG_DIR}/bin/taut" --version
+            "${PKG_DIR}/bin/taut" check examples/refinements/percent.taut
           fi
 
           tar -czf "dist/${PKG_DIR}.tar.gz" "${PKG_DIR}"
@@ -131,17 +131,17 @@ jobs:
           $ErrorActionPreference = "Stop"
           $Tag = "${{ steps.meta.outputs.tag }}"
           $Target = "${{ matrix.target }}"
-          $PkgDir = "tenon-$Tag-$Target"
-          New-Item -ItemType Directory -Force -Path "dist", "$PkgDir\bin", "$PkgDir\share\tenon" | Out-Null
+          $PkgDir = "taut-$Tag-$Target"
+          New-Item -ItemType Directory -Force -Path "dist", "$PkgDir\bin", "$PkgDir\share\taut" | Out-Null
 
-          Copy-Item "target\$Target\release\tenon.exe" "$PkgDir\bin\"
-          Copy-Item "target\$Target\release\tenon-llm.exe" "$PkgDir\bin\"
-          Copy-Item "target\$Target\release\tenon-dist.exe" "$PkgDir\bin\"
-          Copy-Item -Recurse "std" "$PkgDir\share\tenon\std"
+          Copy-Item "target\$Target\release\taut.exe" "$PkgDir\bin\"
+          Copy-Item "target\$Target\release\taut-llm.exe" "$PkgDir\bin\"
+          Copy-Item "target\$Target\release\taut-dist.exe" "$PkgDir\bin\"
+          Copy-Item -Recurse "std" "$PkgDir\share\taut\std"
           Copy-Item "LICENSE", "README.md" "$PkgDir\"
 
-          & "$PkgDir\bin\tenon.exe" --version
-          & "$PkgDir\bin\tenon.exe" check examples/refinements/percent.tn
+          & "$PkgDir\bin\taut.exe" --version
+          & "$PkgDir\bin\taut.exe" check examples/refinements/percent.taut
 
           Compress-Archive -Path "$PkgDir\*" -DestinationPath "dist\$PkgDir.zip" -Force
           Get-Item "dist\$PkgDir.zip"
@@ -205,7 +205,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd dist && shopt -s nullglob && sha256sum tenon-*.tar.gz tenon-*.zip tenon_*.deb tenon-*.rpm > SHA256SUMS.txt)
+          (cd dist && shopt -s nullglob && sha256sum taut-*.tar.gz taut-*.zip taut_*.deb taut-*.rpm > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
           chmod +x packaging/scripts/update-homebrew.sh packaging/scripts/generate-winget.sh
@@ -213,14 +213,14 @@ jobs:
             "${{ steps.meta.outputs.tag }}" \
             "dist/SHA256SUMS.txt" \
             "${{ github.repository }}" \
-            "dist/tenon.rb"
+            "dist/taut.rb"
 
           packaging/scripts/generate-winget.sh \
             "${{ steps.meta.outputs.tag }}" \
             "dist/SHA256SUMS.txt" \
             "${{ github.repository }}" \
             "dist/winget"
-          (cd dist && tar -czf "tenon-${{ steps.meta.outputs.tag }}-winget-manifests.tar.gz" winget && rm -rf winget)
+          (cd dist && tar -czf "taut-${{ steps.meta.outputs.tag }}-winget-manifests.tar.gz" winget && rm -rf winget)
 
       - name: Publish GitHub Release
         env:
@@ -236,24 +236,24 @@ jobs:
           fi
 
           cat > release_notes.md <<EOF
-          ## Tenon ${TAG}
+          ## Taut ${TAG}
 
-          Multi-platform release of the **Tenon** compiler toolchain (\`tenon\`, \`tenon-llm\`, \`tenon-dist\`, and full 21-namespace \`std/\` library).
+          Multi-platform release of the **Taut** compiler toolchain (\`taut\`, \`taut-llm\`, \`taut-dist\`, and full 21-namespace \`std/\` library).
 
           ### Quick Install
           **macOS & Linux (SHA-256 verified):**
           \`\`\`bash
-          TENON_VERSION=${TAG} TENON_REPO=${REPO} curl -fsSL https://raw.githubusercontent.com/${REPO}/main/packaging/install.sh | sh
+          TAUT_VERSION=${TAG} TAUT_REPO=${REPO} curl -fsSL https://raw.githubusercontent.com/${REPO}/main/packaging/install.sh | sh
           \`\`\`
 
           **Windows PowerShell (x86_64 MSVC):**
           \`\`\`powershell
-          \$env:TENON_VERSION="${TAG}"; \$env:TENON_REPO="${REPO}"; irm https://raw.githubusercontent.com/${REPO}/main/packaging/install.ps1 | iex
+          \$env:TAUT_VERSION="${TAG}"; \$env:TAUT_REPO="${REPO}"; irm https://raw.githubusercontent.com/${REPO}/main/packaging/install.ps1 | iex
           \`\`\`
 
-          **GitHub Actions (\`setup-tenon\`):**
+          **GitHub Actions (\`setup-taut\`):**
           \`\`\`yaml
-          - uses: ${REPO}/.github/actions/setup-tenon@main
+          - uses: ${REPO}/.github/actions/setup-taut@main
             with:
               version: ${TAG}
               repo: ${REPO}
@@ -264,9 +264,9 @@ jobs:
           - macOS Apple Silicon (\`aarch64-apple-darwin\`) & Intel (\`x86_64-apple-darwin\`) — \`.tar.gz\`
           - Linux x86_64 (\`x86_64-unknown-linux-gnu\`) & ARM64 (\`aarch64-unknown-linux-gnu\`) — \`.tar.gz\`, \`.deb\`, \`.rpm\`
           - Windows x86_64 (\`x86_64-pc-windows-msvc\`) — \`.zip\`
-          - Generated Homebrew formula (\`tenon.rb\`), WinGet manifests bundle, and \`SHA256SUMS.txt\`
+          - Generated Homebrew formula (\`taut.rb\`), WinGet manifests bundle, and \`SHA256SUMS.txt\`
 
-          Try Tenon instantly in the **[Tenon Playground](https://cpunion.github.io/tenon-lang/playground/)**.
+          Try Taut instantly in the **[Taut Playground](https://taut-lang.github.io/taut/playground/)**.
           EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -274,7 +274,7 @@ jobs:
             gh release edit "${TAG}" --notes-file release_notes.md ${PRE_FLAG}
           else
             gh release create "${TAG}" dist/* \
-              --title "Tenon ${TAG}" \
+              --title "Taut ${TAG}" \
               --notes-file release_notes.md \
               ${PRE_FLAG}
           fi

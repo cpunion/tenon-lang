@@ -4,14 +4,14 @@
 
 Declare the global invocation count along each axis. For example, this grid contains two rows of eight invocations.
 
-```tenon
+```taut
 @kernel(grid_x = 8, grid_y = 2, grid_z = 1)
 pub fn clear(inout out List[Float32]) {
     out[gpu_global_id_y() * 8 + gpu_global_id_x()] = 0.0 as Float32
 }
 ```
 
-For each output binding, E0843 checks every pair of write sites, including a site paired with itself. Z3 checks whether two distinct invocations can reach the sites with the same index. A collision reports both coordinates, the write index and the source lines. For the example above, using only the x coordinate for the index causes an overlap between rows. Successful proofs appear in `tenon check` and CodeLens. `tenon check --emit-proofs DIR FILE` exports the SMT obligations.
+For each output binding, E0843 checks every pair of write sites, including a site paired with itself. Z3 checks whether two distinct invocations can reach the sites with the same index. A collision reports both coordinates, the write index and the source lines. For the example above, using only the x coordinate for the index causes an overlap between rows. Successful proofs appear in `taut check` and CodeLens. `taut check --emit-proofs DIR FILE` exports the SMT obligations.
 
 The scope is the declared grid, entry contracts and one output binding at a time. When using local or group IDs, also specify the actual `group_x`, `group_y`, and `group_z`. Managed launches enforce the declared geometry and validate buffer bindings as described below. The write-pair proof does not cover reads racing with writes inside the same buffer. Overlapping writes separated by a barrier are conservatively reported. E0842 handles participation in workgroup barriers independently.
 
@@ -23,13 +23,13 @@ The generated WebGPU host's `dispatch` takes **workgroup counts**. Each count ti
 
 The standard Metal bridge reads the same manifest from the emitted MSL. `tn_metal_dispatch_compute4` takes global thread counts. `tn_metal_dispatch_threadgroups4` takes group counts and threads per group. Both check whole-buffer lengths, exclusive bindings and geometry before encoding a command. Scalar entry predicates, unsupported layouts, or a fused entry without a matching bounded proof prevent managed bounded dispatch. Raw driver calls made directly by the application are outside this contract.
 
-Export certificates with `tenon check --emit-proofs DIR FILE` and replay them with `tenon verify-proofs DIR --solver z3`. The v2 manifest hashes the exact bytes supplied to the solver. The auditor also supports v1 query hashes. When cvc5 reports an unsupported Z3 resource or seed option, the auditor replays the obligations again with only those tuning lines removed and requires a clean result. If default Z3 returns `unknown`, the auditor can retry its final check using equality elimination on the same assertions. A digest mismatch or failure to obtain a single successful `unsat` fails the audit. The manifest must come from a trusted build.
+Export certificates with `taut check --emit-proofs DIR FILE` and replay them with `taut verify-proofs DIR --solver z3`. The v2 manifest hashes the exact bytes supplied to the solver. The auditor also supports v1 query hashes. When cvc5 reports an unsupported Z3 resource or seed option, the auditor replays the obligations again with only those tuning lines removed and requires a clean result. If default Z3 returns `unknown`, the auditor can retry its final check using equality elimination on the same assertions. A digest mismatch or failure to obtain a single successful `unsat` fails the audit. The manifest must come from a trusted build.
 
 ## Automatic hosted Float32 execution
 
-Import `std/gpu/runtime.tn`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu_graph` function can run through both Cranelift JIT and LLVM AOT. For example:
+Import `std/gpu/runtime.taut`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu_graph` function can run through both Cranelift JIT and LLVM AOT. For example:
 
-```tenon
+```taut
 let h = tg_relu(tg_add(tensor2d_matmul(a, w), bias))
 tensor2d_add_relu(tensor2d_matmul(h, w2), bias2)
 ```
@@ -70,7 +70,7 @@ For both depths, 64 was the first sampled width with faster warm CUDA execution 
 
 ## NVIDIA RTX PRO 6000 Blackwell Server Edition timing
 
-On a second Colab VM, the same Tenon revision ran with an AMD EPYC 9B45 host and an RTX PRO 6000 Blackwell Server Edition (compute capability 12.0, driver 580.82.07). The VM ran the prebuilt Linux AOT benchmark binary. The runner used the same sizes, process rotation, timing boundaries and output checks as the T4 run.
+On a second Colab VM, the same Taut revision ran with an AMD EPYC 9B45 host and an RTX PRO 6000 Blackwell Server Edition (compute capability 12.0, driver 580.82.07). The VM ran the prebuilt Linux AOT benchmark binary. The runner used the same sizes, process rotation, timing boundaries and output checks as the T4 run.
 
 | Layers | Square size | Cold CPU / CUDA (ms) | Warm CPU / CUDA (ms) |
 | ---: | ---: | ---: | ---: |
@@ -100,20 +100,20 @@ For both depths, 64 was the first sampled width where warm CUDA was faster on th
 
 ## Differential checks
 
-`python3 tests/gpu/differential.py --webgpu --require-metal` runs fourteen seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/tenon-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
+`python3 tests/gpu/differential.py --webgpu --require-metal` runs fourteen seeded cases on JIT, AOT, emitted WGSL and emitted MSL on a Metal-capable host. Each case carries an independent scalar oracle and encodes hypothetical barrier visit counts in its output. Divergent barriers are submitted only to the verifier. Reproduce an individual case with `--seed 17 --case guard --output-dir /tmp/taut-guard`. Linux CI executes WGSL using Mesa's software Vulkan driver.
 
-Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. Both programs passed on physical M4 Max, Tesla T4, L4 and RTX PRO 6000 Blackwell Server Edition. On T4, the standard suite rebuilt the AOT examples on the VM with Clang 20.1.2. Eight additional seeded shapes checked both bias layouts against independent expected values, and a precision fixture exercised FP32 cancellation and subnormal inputs. Both JIT and AOT passed those fixtures with CUDA selected and zero live Tenon objects. L4 and Blackwell each ran all four fixtures through the JIT and the prebuilt Linux AOT binaries. All eight executions on each GPU reported CUDA and zero live objects. The receipts include raw outputs and fixture digests. [T4 receipt](../benchmarks/gpu/hosted_mlp/qualification/tesla_t4.json) · [L4 receipt](../benchmarks/gpu/hosted_mlp/qualification/l4.json) · [Blackwell receipt](../benchmarks/gpu/hosted_mlp/qualification/blackwell.json)
+Run `python3 tests/gpu/check_mlp.py --expect metal` on an Apple GPU, `--expect cuda` on Linux with a physical NVIDIA GPU, or `--expect cpu` on a CPU-only host. It executes the identical one- and two-layer programs through JIT and AOT and checks the backend, numerical results, strict policy and live object counts. Both programs passed on physical M4 Max, Tesla T4, L4 and RTX PRO 6000 Blackwell Server Edition. On T4, the standard suite rebuilt the AOT examples on the VM with Clang 20.1.2. Eight additional seeded shapes checked both bias layouts against independent expected values, and a precision fixture exercised FP32 cancellation and subnormal inputs. Both JIT and AOT passed those fixtures with CUDA selected and zero live Taut objects. L4 and Blackwell each ran all four fixtures through the JIT and the prebuilt Linux AOT binaries. All eight executions on each GPU reported CUDA and zero live objects. The receipts include raw outputs and fixture digests. [T4 receipt](../benchmarks/gpu/hosted_mlp/qualification/tesla_t4.json) · [L4 receipt](../benchmarks/gpu/hosted_mlp/qualification/l4.json) · [Blackwell receipt](../benchmarks/gpu/hosted_mlp/qualification/blackwell.json)
 
 To reproduce the additional cases from the repository root on a CUDA host, use a release CLI on `PATH` and compare both JIT and AOT outputs with the receipt:
 
 ```sh
 work=$(mktemp -d)
-python3 benchmarks/gpu/hosted_mlp/qualification/rectangular.py > "$work/eight_shapes.tn"
-cp benchmarks/gpu/hosted_mlp/qualification/precision.tn "$work/precision.tn"
-export TENON_PRINT_STATS=1 TENON_NO_CACHE=1 TENON_NO_DISK_CACHE=1
+python3 benchmarks/gpu/hosted_mlp/qualification/rectangular.py > "$work/eight_shapes.taut"
+cp benchmarks/gpu/hosted_mlp/qualification/precision.taut "$work/precision.taut"
+export TAUT_PRINT_STATS=1 TAUT_NO_CACHE=1 TAUT_NO_DISK_CACHE=1
 for case in eight_shapes precision; do
-    tenon run "$work/$case.tn"
-    tenon build "$work/$case.tn" --opt O2 -o "$work/$case"
+    taut run "$work/$case.taut"
+    taut build "$work/$case.taut" --opt O2 -o "$work/$case"
     "$work/$case"
 done
 ```

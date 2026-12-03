@@ -1,0 +1,16 @@
+[package]
+name = "taut-wasm-playground"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-WASM browser compiler, verifier, and model checker for Taut"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+taut-syntax.workspace = true
+taut-mir.workspace = true
+taut-verify.workspace = true

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>PRISM TEMPO · 棱镜节拍 — Tenon Wasm32 + WebGL2</title>
+<title>PRISM TEMPO · 棱镜节拍 — Taut Wasm32 + WebGL2</title>
 <style>
   :root {
     --glass: rgba(12, 18, 30, 0.76);
@@ -90,7 +90,7 @@
 <div id="top-left" class="hud-card">
   <h1 id="title-lbl">PRISM TEMPO · 棱镜节拍</h1>
   <div id="stats-lbl" class="stats">SCORE 0 · COMBO x0 · HOSTILES 3 · TIME 4%</div>
-  <div id="sub-lbl" class="sub">Tenon Wasm32 (zero-sysroot, live=0) · WebGL2 Fresnel PBR</div>
+  <div id="sub-lbl" class="sub">Taut Wasm32 (zero-sysroot, live=0) · WebGL2 Fresnel PBR</div>
 </div>
 
 <div id="time-bar"><div id="time-fill"></div></div>
@@ -119,7 +119,7 @@
     <h2>PRISM TEMPO · 棱镜节拍</h2>
     <p>
       <b>时间随行动而流动</b> — Time Moves Only When You Move.<br/>
-      Single-source formally verified <b>Tenon</b> 3D engine (259 proofs, 0 Perceus leaks) running live on <b>Wasm32 + WebGL2</b>.<br/>
+      Single-source formally verified <b>Taut</b> 3D engine (259 proofs, 0 Perceus leaks) running live on <b>Wasm32 + WebGL2</b>.<br/>
       Shatter Fresnel glass walls, slice enemy bullets with a katana, disarm &amp; catch mid-air weapons across 5 architectural arenas.
     </p>
     <div class="actions">
@@ -139,7 +139,7 @@
 </div>
 
 <script type="module">
-import { loadTenonWasm } from './prism_tempo.mjs';
+import { loadTautWasm } from './prism_tempo.mjs';
 
 // =========================================================================
 // 1. WebGL2 Hardware Depth-Buffered 3D PBR + Fresnel Glass Renderer
@@ -313,10 +313,10 @@ function playSfx(mask, ts) {
 }
 
 // =========================================================================
-// 3. Boot Tenon Wasm32 Core & Live 60 FPS Render Loop
+// 3. Boot Taut Wasm32 Core & Live 60 FPS Render Loop
 // =========================================================================
 const wasmBytes = await (await fetch('./prism_tempo.wasm')).arrayBuffer();
-const api = await loadTenonWasm(wasmBytes);
+const api = await loadTautWasm(wasmBytes);
 
 let state = '';
 let snap = null;
@@ -354,7 +354,7 @@ function updateHud() {
   $title.textContent = `PRISM TEMPO · 棱镜节拍  [${snap.arenaName}]`;
   $stats.textContent = `SCORE ${snap.score} · COMBO x${snap.combo} · HOSTILES ${snap.aliveEnemies} · TIME ${Math.round(snap.ts * 100)}%`;
   const live = typeof api.liveObjects === 'function' ? api.liveObjects() : 0;
-  $sub.textContent = `Tenon Wasm32 (Perceus live=${live}) · WebGL2 Fresnel PBR · ${botMode ? 'AUTO-DEMO' : 'MANUAL FPS'}`;
+  $sub.textContent = `Taut Wasm32 (Perceus live=${live}) · WebGL2 Fresnel PBR · ${botMode ? 'AUTO-DEMO' : 'MANUAL FPS'}`;
   $tfill.style.width = `${Math.max(4, Math.min(100, snap.ts * 100))}%`;
   $tfill.style.background = snap.ts < 0.25 ? '#5ce6ff' : '#f43f5e';
   if (snap.msg) { $banner.textContent = snap.msg; $banner.style.display = 'block'; }

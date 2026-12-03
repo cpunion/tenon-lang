@@ -3,10 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 APP="$ROOT/apps/prism-tempo"
-TENON="${TENON_BIN:-$ROOT/target/release/tenon}"
+TAUT="${TAUT_BIN:-$ROOT/target/release/taut}"
 
 mkdir -p "$APP/dist"
-"$TENON" build --target wasm32 --emit-mjs "$APP/dist/prism_tempo.mjs" -o "$APP/dist/prism_tempo.wasm" "$APP/web/wasm_entry.tn"
+"$TAUT" build --target wasm32 --emit-mjs "$APP/dist/prism_tempo.mjs" -o "$APP/dist/prism_tempo.wasm" "$APP/web/wasm_entry.taut"
 
 echo "[prism-tempo] Built Wasm32 bundle:"
 ls -lh "$APP/dist/prism_tempo.wasm" "$APP/dist/prism_tempo.mjs"
@@ -14,9 +14,9 @@ ls -lh "$APP/dist/prism_tempo.wasm" "$APP/dist/prism_tempo.mjs"
 if command -v node >/dev/null 2>&1; then
   node --input-type=module -e "
     import fs from 'node:fs';
-    import { loadTenonWasm } from 'file://$APP/dist/prism_tempo.mjs';
+    import { loadTautWasm } from 'file://$APP/dist/prism_tempo.mjs';
     const wasmBytes = fs.readFileSync('$APP/dist/prism_tempo.wasm');
-    const api = await loadTenonWasm(wasmBytes);
+    const api = await loadTautWasm(wasmBytes);
     let raw = api.wasm_init(202604, 1);
     let nl = raw.indexOf('\n');
     let state = raw.slice(0, nl);

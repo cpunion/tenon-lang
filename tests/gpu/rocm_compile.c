@@ -1,4 +1,4 @@
-// Compile Tenon's embedded kernel suite for one AMD architecture without a GPU.
+// Compile Taut's embedded kernel suite for one AMD architecture without a GPU.
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,7 +6,7 @@
 #define __HIP_PLATFORM_AMD__ 1
 #include <hip/hiprtc.h>
 
-const char *tenon_test_rocm_kernel_source(void);
+const char *taut_test_rocm_kernel_source(void);
 
 int main(int argc, char **argv) {
     if (argc != 2) {
@@ -46,8 +46,8 @@ int main(int argc, char **argv) {
     if (length < 0 || (size_t)length >= sizeof target) return 2;
     const char *options[] = {"-O3", "-ffast-math", target};
     hiprtcProgram program;
-    hiprtcResult status = hiprtcCreateProgram(&program, tenon_test_rocm_kernel_source(),
-                                              "tenon_rocm_v19.hip", 0, NULL, NULL);
+    hiprtcResult status = hiprtcCreateProgram(&program, taut_test_rocm_kernel_source(),
+                                              "taut_rocm_v19.hip", 0, NULL, NULL);
     if (status != HIPRTC_SUCCESS) {
         fprintf(stderr, "hiprtcCreateProgram: %s\n", hiprtcGetErrorString(status));
         return 1;

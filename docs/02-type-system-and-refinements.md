@@ -1,6 +1,6 @@
 # 02 — 强约束精化类型系统设计（Refinement & Dependent-Lite Types）
 
-> 本章定义 Tenon 的核心类型约束能力（严格采用 [ADR-0001 (D05 & D12)](adr/0001-architecture-decisions.md) 定稿的 **`loom/Go` 简洁语法** 与 **checked 固定宽度整数 + Fail-Closed 语义**）：如何以极低的心智负担表达正数金额、奇偶数、格式化验证值、跨字段依赖记录不变量（如合法公历 `Date`）、集合与状态机不变量，并在编译期安全消除冗余检查、在外部边界自动派生校验器与存储约束。
+> 本章定义 Taut 的核心类型约束能力（严格采用 [ADR-0001 (D05 & D12)](adr/0001-architecture-decisions.md) 定稿的 **`loom/Go` 简洁语法** 与 **checked 固定宽度整数 + Fail-Closed 语义**）：如何以极低的心智负担表达正数金额、奇偶数、格式化验证值、跨字段依赖记录不变量（如合法公历 `Date`）、集合与状态机不变量，并在编译期安全消除冗余检查、在外部边界自动派生校验器与存储约束。
 
 ---
 
@@ -10,7 +10,7 @@
 2. **Parse, Don't Validate（边界构造，内部信任）**：
    - 未验证的原始值（`Int`、`Text`、JSON 字节、SQL 行）**不能**隐式进入精化类型，必须经过**静态证明**或**显式边界解析（返回 `Result[T, ValidationError]`）**。
    - 一旦构造成功，值在内部流转期间**自动携带其谓词事实**，下游函数无需重复写防御性 `if` 判断。
-3. **无别名污染（MVS 护航）**：由于 Tenon 默认采用可变值语义（[ADR-0001 D03](adr/0001-architecture-decisions.md)），精化值不存在隐蔽的外部可变别名，彻底告别草案发布（draft publication）与别名干扰分析。
+3. **无别名污染（MVS 护航）**：由于 Taut 默认采用可变值语义（[ADR-0001 D03](adr/0001-architecture-decisions.md)），精化值不存在隐蔽的外部可变别名，彻底告别草案发布（draft publication）与别名干扰分析。
 4. **固定宽度 `checked` 算术 + 确定性纯谓词**：所有出现在类型谓词中的表达式与辅助函数必须是 **`pure` 且有界/终止**的；算术默认执行溢出检查并在 L0/L1 证明安全时零开销消除，确保类型含义在编译期、运行时、数据库 `CHECK` 与跨版本推导中完全一致。
 
 ---
@@ -21,7 +21,7 @@
 
 最常见的业务不变量，直接交由 **L0 区间求解器**在 <1ms 内静态处理：
 
-```tenon
+```taut
 pub type PositiveInt = Int64 where self > 0
 pub type NonNegInt   = Int64 where self >= 0
 pub type AmountCents = Int64 where self > 0 && self <= 10_000_000_000  // 金额（分）
@@ -42,9 +42,9 @@ pub pure fn merge_amounts(a AmountCents, b AmountCents) PositiveInt {
 
 ### 2.2 数论同余与步长约束（Congruence & Modular Refinements）
 
-Tenon 的 L0 求解器原生内置**同余域（Congruence Domain: $x \equiv r \pmod m$）**：
+Taut 的 L0 求解器原生内置**同余域（Congruence Domain: $x \equiv r \pmod m$）**：
 
-```tenon
+```taut
 pub type Even = Int64 where self % 2 == 0
 pub type Odd  = Int64 where self % 2 != 0
 pub type Aligned[comptime N USize where self > 0 && (self & (self - 1)) == 0] =
@@ -77,7 +77,7 @@ pub fn read_page(offset Aligned[4096]) Page { ... }
 
 支持**纯校验函数精化（Predicate-Backed Refinements）**与**自定义语义错误**：
 
-```tenon
+```taut
 // 1. 内置可判定正则/字符串谓词（字面量在编译期 CTFE 校验，运行时编译为 DFA）
 pub type Email = Text where self.matches(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
                          && self.byte_len <= 254
@@ -106,7 +106,7 @@ let user_mail Result[Email, ValidationError] = Email.parse(req.body.email)
 
 以合法公历日期 `Date` 与账务凭证为例：
 
-```tenon
+```taut
 pub pure fn is_leap_year(year Int) Bool {
     (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
@@ -150,7 +150,7 @@ pub record JournalEntry {
 2. **非法常量**：`Date { year = 2023, month = 2, day = 29 }` → L0 算出 `days_in_month(2023, 2) = 28`，直接给出编译期反例：
    ```text
    error[E0412]: refinement constraint not satisfied for field `day` of `Date`
-     --> app.tn:12:41
+     --> app.taut:12:41
       |
    12 | let d = Date { year = 2023, month = 2, day = 29 }
       |                                              ^^ expected `1 <= day && day <= days_in_month(year, month)`
@@ -159,7 +159,7 @@ pub record JournalEntry {
       = note: `29 <= 28` is false
    ```
 3. **流敏感动态构造**：
-   ```tenon
+   ```taut
    if 1 <= y && y <= 9999 && 1 <= m && m <= 12 && 1 <= d && d <= 28 {
        // 利用 days_in_month 的 ensures (result >= 28)，L0 自动证明 d <= 28 <= days_in_month(y, m)！
        let valid = Date { year = y, month = m, day = d } // 静态通过，零重复检查！
@@ -169,7 +169,7 @@ pub record JournalEntry {
 
 ### 2.5 原子多字段变更：`mutate` 块
 
-```tenon
+```taut
 pub fn shift_range(inout r DateRange, delta_days Int) {
     // 禁止单独改 r.start 造成中间非法态
     mutate r {
@@ -184,7 +184,7 @@ pub fn shift_range(inout r DateRange, delta_days Int) {
 
 ### 2.6 容器与状态机精化
 
-```tenon
+```taut
 pub type NonEmpty[T]                   = List[T] where self.len > 0
 pub type BoundedText[comptime MAX USize] = Text  where self.byte_len <= MAX
 pub type ValidMatrix[comptime R USize, comptime C USize] =
@@ -222,7 +222,7 @@ $$T_1 <: T_2 \iff \forall v : B.\; P_1(v) \implies P_2(v)$$
 
 ```mermaid
 flowchart LR
-    T["Tenon 精化类型定义\n(Order, Date, Amount)"] --> PNF["Predicate Normal Form\n(规范化纯逻辑 IR)"]
+    T["Taut 精化类型定义\n(Order, Date, Amount)"] --> PNF["Predicate Normal Form\n(规范化纯逻辑 IR)"]
     PNF --> V["1. 原生边界解析器\nOrder.parse / JSON / Binary Codec"]
     PNF --> S["2. 存储层 DDL / CHECK\nSQLite / Postgres CHECK 约束"]
     PNF --> O["3. 外部契约描述\nJSON Schema / OpenAPI / Protobuf"]

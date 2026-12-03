@@ -1,9 +1,9 @@
-// std/gpu/window/glfw_vulkan_window.c — Portable Zero-Rust Cross-Platform Window & Headless SDF Rasterizer (`tenon-gpui`)
+// std/gpu/window/glfw_vulkan_window.c — Portable Zero-Rust Cross-Platform Window & Headless SDF Rasterizer (`taut-gpui`)
 //
 // Implements the exact same `tn_win_*` C-ABI as `std/gpu/window/metal_window.m` for Linux & Windows hosts!
 //   - Default portable mode: zero external dependencies, deterministic CPU SDF rounded-quad rasterizer + PPM/PNG output
-//     so CI, Linux servers, and cross-platform builds compile & smoke-test `tenon-gpui` apps without macOS Cocoa/Metal.
-//   - Live desktop mode (`-DTENON_USE_GLFW_VULKAN -lglfw -lvulkan`): opens a native GLFW window backed by Vulkan surface.
+//     so CI, Linux servers, and cross-platform builds compile & smoke-test `taut-gpui` apps without macOS Cocoa/Metal.
+//   - Live desktop mode (`-DTAUT_USE_GLFW_VULKAN -lglfw -lvulkan`): opens a native GLFW window backed by Vulkan surface.
 
 #include <math.h>
 #include <stdint.h>
@@ -24,7 +24,7 @@ static int64_t g_last_ev_a = 0;
 static int64_t g_last_ev_b = 0;
 static int g_scissor_on = 0;
 static int g_sc_x = 0, g_sc_y = 0, g_sc_w = 0, g_sc_h = 0;
-static const char* g_dev_name = "Tenon Portable Vulkan/Software GPUI";
+static const char* g_dev_name = "Taut Portable Vulkan/Software GPUI";
 
 int64_t tn_win_open(int64_t title_cstr, int64_t width, int64_t height, int64_t headless) {
     (void)title_cstr;

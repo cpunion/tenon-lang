@@ -1,6 +1,6 @@
 // Exercise the generated host, including validation before any queue submission.
-const { createTenonWebGpu } = await import(Deno.args[0]);
-const host = await createTenonWebGpu();
+const { createTautWebGpu } = await import(Deno.args[0]);
+const host = await createTautWebGpu();
 const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
 const a = host.makeBuffer(
   Float32Array.from({ length: 16 }, (_, i) => i),

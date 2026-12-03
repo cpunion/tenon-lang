@@ -1,13 +1,13 @@
 {
-  "name": "tenon-language",
-  "displayName": "Tenon",
-  "description": "Tenon language support: syntax highlighting, L0/L1 formal verification diagnostics, @repr(C) byte layout hover, go-to-definition, completion, outline, and formatting via `tenon lsp`.",
+  "name": "taut-language",
+  "displayName": "Taut",
+  "description": "Taut language support: syntax highlighting, L0/L1 formal verification diagnostics, @repr(C) byte layout hover, go-to-definition, completion, outline, and formatting via `taut lsp`.",
   "version": "0.1.0",
   "publisher": "cpunion",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/cpunion/tenon-lang",
+    "url": "https://github.com/taut-lang/taut",
     "directory": "editors/vscode"
   },
   "engines": {
@@ -23,64 +23,64 @@
   ],
   "main": "./client.js",
   "activationEvents": [
-    "onLanguage:tenon"
+    "onLanguage:taut"
   ],
   "contributes": {
     "commands": [
       {
-        "command": "tenon.restartServer",
-        "title": "Tenon: Restart Language Server"
+        "command": "taut.restartServer",
+        "title": "Taut: Restart Language Server"
       },
       {
-        "command": "tenon.debugFile",
-        "title": "Tenon: Build & Debug Active File (DWARF -g)"
+        "command": "taut.debugFile",
+        "title": "Taut: Build & Debug Active File (DWARF -g)"
       },
       {
-        "command": "tenon.runTest",
-        "title": "Tenon: Run Test"
+        "command": "taut.runTest",
+        "title": "Taut: Run Test"
       },
       {
-        "command": "tenon.expandMacro",
-        "title": "Tenon: Expand @derive / Macro at Cursor"
+        "command": "taut.expandMacro",
+        "title": "Taut: Expand @derive / Macro at Cursor"
       }
     ],
     "keybindings": [
       {
-        "command": "tenon.debugFile",
+        "command": "taut.debugFile",
         "key": "f5",
-        "when": "editorLangId == tenon && !inDebugMode"
+        "when": "editorLangId == taut && !inDebugMode"
       }
     ],
     "languages": [
       {
-        "id": "tenon",
+        "id": "taut",
         "aliases": [
-          "Tenon",
-          "tenon"
+          "Taut",
+          "taut"
         ],
         "extensions": [
-          ".tn"
+          ".taut"
         ],
         "configuration": "./language-configuration.json"
       }
     ],
     "grammars": [
       {
-        "language": "tenon",
-        "scopeName": "source.tenon",
-        "path": "./syntaxes/tenon.tmLanguage.json"
+        "language": "taut",
+        "scopeName": "source.taut",
+        "path": "./syntaxes/taut.tmLanguage.json"
       }
     ],
     "configuration": {
-      "title": "Tenon",
+      "title": "Taut",
       "properties": {
-        "tenon.executable": {
+        "taut.executable": {
           "type": "string",
-          "default": "tenon",
+          "default": "taut",
           "scope": "resource",
-          "description": "Path to the `tenon` compiler executable (runs `tenon lsp`)."
+          "description": "Path to the `taut` compiler executable (runs `taut lsp`)."
         },
-        "tenon.trace.server": {
+        "taut.trace.server": {
           "type": "string",
           "enum": [
             "off",
@@ -88,7 +88,7 @@
             "verbose"
           ],
           "default": "off",
-          "description": "Traces communication between VS Code and `tenon lsp`."
+          "description": "Traces communication between VS Code and `taut lsp`."
         }
       }
     }

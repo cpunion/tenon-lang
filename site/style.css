@@ -236,6 +236,17 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 }
 .hero-copy h1 em, .page-hero h1 em { color: var(--accent); font-style: normal; }
 .hero-summary { font-size: clamp(1.02rem, 1.35vw, 1.15rem); max-width: 35rem; color: var(--muted); margin-top: 1.25rem; }
+.hero-etymology {
+  margin-top: .85rem;
+  padding: .55rem .85rem;
+  border-inline-start: 3px solid var(--accent);
+  background: var(--soft-accent);
+  border-radius: 0 .4rem .4rem 0;
+  font-size: .92rem;
+  color: var(--ink);
+  max-width: 35rem;
+}
+.hero-etymology strong { color: var(--accent-dark); }
 .hero-actions { display: flex; gap: .72rem; flex-wrap: wrap; margin-top: 1.65rem; }
 .button {
   display: inline-flex;
@@ -681,8 +692,8 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 }
 .bar-meta strong { font-weight: 740; color: var(--ink); }
 .bar-meta span.val { font-family: var(--mono); font-size: .82rem; font-weight: 700; color: var(--muted); }
-.bar-row.is-tenon .bar-meta strong,
-.bar-row.is-tenon .bar-meta span.val { color: var(--accent-dark); }
+.bar-row.is-taut .bar-meta strong,
+.bar-row.is-taut .bar-meta span.val { color: var(--accent-dark); }
 .bar-track {
   height: .72rem;
   background: #e8e9e1;
@@ -695,7 +706,7 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
   background: #768471;
   width: var(--pct, 50%);
 }
-.bar-row.is-tenon .bar-fill { background: var(--accent); }
+.bar-row.is-taut .bar-fill { background: var(--accent); }
 .bar-row.is-c .bar-fill { background: #3d4a3a; }
 .bar-row.is-go .bar-fill { background: #aeb7a4; }
 
@@ -827,7 +838,7 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 .platform-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .9rem; }
 .platform-grid pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* Side-by-side code comparison (PyTorch vs Tenon, Llama Inference vs Training) */
+/* Side-by-side code comparison (PyTorch vs Taut, Llama Inference vs Training) */
 .compare-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

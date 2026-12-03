@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tenon is a zero-GC systems, GPU, and AI programming language with progressive formal verification: refinement types, executable StateMachine model checking, ghost non-interference, and a single verified compiler from Cranelift JIT to LLVM AOT and Metal/CUDA/Vulkan/ROCm.">
+  <meta name="description" content="Taut is a zero-GC systems, GPU, and AI programming language with progressive formal verification: refinement types, executable StateMachine model checking, ghost non-interference, and a single verified compiler from Cranelift JIT to LLVM AOT and Metal/CUDA/Vulkan/ROCm.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Tenon — Code-as-Verification Systems, GPU &amp; AI Language</title>
+  <title>Taut — Code-as-Verification Systems, GPU &amp; AI Language</title>
   <link rel="icon" href="./mark.png" type="image/png">
   <link rel="stylesheet" href="./style.css">
   <script src="./site.js" defer></script>
@@ -16,7 +16,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="./" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="./" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="./" aria-current="page">Overview</a></li>
         <li><a href="./guide/">Guide</a></li>
@@ -26,7 +26,7 @@
         <li><a href="./references/">References</a></li>
         <li><a href="./ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="./playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -40,7 +40,7 @@
         <li><a href="./references/">References</a></li>
         <li><a href="./ai-demo/">Live AI Demo</a></li>
         <li><a href="./playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -51,7 +51,8 @@
         <div class="hero-copy">
           <p class="eyebrow">Code-as-Verification Systems Language</p>
           <h1>Ordinary code.<br>Machine-checked<br><em>before runtime.</em></h1>
-          <p class="hero-summary">Tenon unifies zero-GC systems performance, single-source GPU kernels, and progressive formal verification in one compiler. Write clean everyday code with zero extra ceremony — then opt into refinement types, executable <code>StateMachine</code> model checking, and erased <code>ghost</code> proofs on the exact same MIR that compiles to native machine code.</p>
+          <p class="hero-summary">Taut unifies zero-GC systems performance, single-source GPU kernels, and progressive formal verification in one compiler. Write clean everyday code with zero extra ceremony — then opt into refinement types, executable <code>StateMachine</code> model checking, and erased <code>ghost</code> proofs on the exact same MIR that compiles to native machine code.</p>
+          <p class="hero-etymology"><strong>Why <em>Taut</em>?</strong> <em>Tight, zero-slack execution</em> (no GC, C-class speed) &mdash; and short for <em>tautology</em> (invariants proved true in every reachable state).</p>
           <div class="hero-actions">
             <a class="button button-primary" href="./playground/">Try Playground</a>
             <a class="button button-secondary" href="./guide/">Get Started</a>
@@ -70,25 +71,25 @@
             <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="state-machine">StateMachine + ghost</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ghost-leak">E0703 Non-Interference</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="liveness-fairness">WF vs SF Liveness</button>
-            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ordinary-tenon">Zero-Boilerplate</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ordinary-taut">Zero-Boilerplate</button>
           </div>
           <div class="demo-header">
-            <span class="file-name"><span class="file-mark" aria-hidden="true"></span><span id="hero-filename">refinements.tn</span></span>
+            <span class="file-name"><span class="file-mark" aria-hidden="true"></span><span id="hero-filename">refinements.taut</span></span>
             <div style="display:flex;gap:.45rem;flex-wrap:wrap;">
               <button class="term-btn" type="button" id="hero-run-wasm">Verify live</button>
               <a class="term-btn" id="hero-open-pg" href="./playground/#preset=refinements">Open in Playground &rarr;</a>
             </div>
           </div>
-          <div class="demo-source" role="region" aria-label="Interactive Tenon code sample">
+          <div class="demo-source" role="region" aria-label="Interactive Taut code sample">
             <pre><code id="hero-code"></code></pre>
           </div>
           <div class="demo-result">
             <div class="demo-result-bar">
-              <code id="hero-cmd"><span class="prompt" aria-hidden="true">$</span> tenon check refinements.tn</code>
+              <code id="hero-cmd"><span class="prompt" aria-hidden="true">$</span> taut check refinements.taut</code>
               <span class="badge badge-info" id="hero-wasm-pill" style="font-size:.74rem;">Compiler loading...</span>
             </div>
             <div class="result-output" id="hero-output" aria-live="polite">
-              <p><strong>PASS</strong> <span>Click <em>Verify live</em> to run the real Tenon verifier right in your browser.</span></p>
+              <p><strong>PASS</strong> <span>Click <em>Verify live</em> to run the real Taut verifier right in your browser.</span></p>
             </div>
           </div>
         </div>
@@ -154,7 +155,7 @@
             <ul class="pillar-points">
               <li>Static bounds &amp; cross-thread write-disjointness proofs</li>
               <li>Emits Metal, CUDA, Vulkan SPIR-V, WGSL &amp; ROCm HIP</li>
-              <li>1.16 MiB Pure-Tenon binary runs LLM, ASR, TTS &amp; VLM</li>
+              <li>1.16 MiB Pure-Taut binary runs LLM, ASR, TTS &amp; VLM</li>
             </ul>
             <div class="card-foot">
               <a href="#benchmarks">Benchmarks</a>
@@ -178,10 +179,10 @@
           </article>
         </div>
 
-        <div class="stats-strip" aria-label="Tenon key engineering metrics">
+        <div class="stats-strip" aria-label="Taut key engineering metrics">
           <div class="stat-box"><strong>1,846 states</strong><span>Industrial EffectBudgetProtocol 1:1 with TLC 2.19 (7 invariants + SF liveness)</span></div>
           <div class="stat-box"><strong>0 bytes</strong><span>Runtime cost of erased <code>ghost</code> fields across Cranelift JIT &amp; LLVM AOT</span></div>
-          <div class="stat-box"><strong>1.16 MiB</strong><span>Unified Pure-Tenon binary for LLM + Whisper + Kokoro TTS + SmolVLM2</span></div>
+          <div class="stat-box"><strong>1.16 MiB</strong><span>Unified Pure-Taut binary for LLM + Whisper + Kokoro TTS + SmolVLM2</span></div>
           <div class="stat-box"><strong>0% Rust</strong><span>Stage-3 &rarr; Stage-4 bit-exact self-hosting compiler bootstrap fixed-point</span></div>
         </div>
       </div>
@@ -191,14 +192,14 @@
       <div class="container">
         <div class="section-intro">
           <h2>Familiar for PyTorch, LLM &amp; Python developers</h2>
-          <p>Write PyTorch-style Transformers with <strong>compile-time shape proofs</strong>, compose Pure-Tenon Llama-3 engines, or call Python / NumPy / PyTorch zero-copy from native binaries.</p>
+          <p>Write PyTorch-style Transformers with <strong>compile-time shape proofs</strong>, compose Pure-Taut Llama-3 engines, or call Python / NumPy / PyTorch zero-copy from native binaries.</p>
         </div>
 
         <div class="tabs-shell" data-tabs>
           <div class="tab-bar" role="tablist" aria-label="AI, LLM, and Python interop examples">
             <button type="button" role="tab" aria-selected="true" aria-controls="ex-pytorch">PyTorch &rarr; std/nn Transformer</button>
             <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ex-llama">Llama-3 Inference &amp; Training</button>
-            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ex-python">Tenon Calling Python &amp; NumPy</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="ex-python">Taut Calling Python &amp; NumPy</button>
           </div>
 
           <div id="ex-pytorch" class="tab-panel" role="tabpanel">
@@ -230,12 +231,12 @@ for _ in range(25):
 
               <div class="command-card">
                 <div class="command-header">
-                  <span>Tenon <code>std/nn</code> &mdash; static shape proofs + value-semantic autograd</span>
+                  <span>Taut <code>std/nn</code> &mdash; static shape proofs + value-semantic autograd</span>
                   <span class="badge badge-ok">Verified L0/L1</span>
                 </div>
-                <pre><code data-lang="tenon">import "std/nn/tensor.tn"
-import "std/nn/module.tn"
-import "std/nn/optim.tn"
+                <pre><code data-lang="taut">import std.nn.tensor
+import std.nn.module
+import std.nn.optim
 
 // Changing Matrix[8, 2] -&gt; Matrix[6, 2] fails AT COMPILE TIME (E0440)!
 pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Tensor2D {
@@ -270,10 +271,10 @@ while ep &lt; 25 {
             <div class="compare-grid">
               <div class="command-card">
                 <div class="command-header">
-                  <span>Llama-3 Inference &amp; LoRA (<code>gpu_nn.tn</code>)</span>
+                  <span>Llama-3 Inference &amp; LoRA (<code>gpu_nn.taut</code>)</span>
                   <span class="badge badge-info">612.9 tok/s (B=16)</span>
                 </div>
-                <pre><code data-lang="tenon">// Composable PyTorch/Candle-style GpuModule blocks on Metal
+                <pre><code data-lang="taut">// Composable PyTorch/Candle-style GpuModule blocks on Metal
 pub record LlamaBlock {
     attn_norm RMSNorm
     attn      PagedGQAAttn
@@ -303,9 +304,9 @@ model.forward_argmax(ctx, x_in, logits_dst, true)</code></pre>
               <div class="command-card">
                 <div class="command-header">
                   <span>LLM Training: <code>@gpu_graph</code> FP16 AdamW &amp; Verified VJP</span>
-                  <span class="badge badge-ok">std/nn/train.tn</span>
+                  <span class="badge badge-ok">std/nn/train.taut</span>
                 </div>
-                <pre><code data-lang="tenon">import "std/nn/train.tn"
+                <pre><code data-lang="taut">import std.nn.train
 
 // Declarative GPU training graph (Philox SR FP16 AdamW, -50% VRAM)
 @gpu_graph("tensor_dataflow")
@@ -340,9 +341,9 @@ rmsnorm_amp_train_step(
               <div class="command-card">
                 <div class="command-header">
                   <span>Call Python &amp; Zero-Copy <code>memoryview</code> (Zero Link Flags)</span>
-                  <span class="badge badge-ok">std/interop/python.tn</span>
+                  <span class="badge badge-ok">std/interop/python.taut</span>
                 </div>
-                <pre><code data-lang="tenon">import "std/interop/python.tn"
+                <pre><code data-lang="taut">import std.interop.python
 
 pub fn main() Int {
     assert py_init()
@@ -356,9 +357,9 @@ pub fn main() Int {
     // 2. Zero-copy buffer sharing with Python / NumPy
     var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
     let mv = py_memoryview_from_f32_list(buf, true)
-    let _ = py_set_global("tenon_mv", mv)
-    // Python mutates Tenon memory in-place (zero bytes copied!)
-    let _ = py_exec("import struct; struct.pack_into('f', tenon_mv, 8, 99.25)")
+    let _ = py_set_global("taut_mv", mv)
+    // Python mutates Taut memory in-place (zero bytes copied!)
+    let _ = py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
     assert (buf[2] as Float) &gt; 99.2
     0
 }</code></pre>
@@ -366,12 +367,12 @@ pub fn main() Int {
 
               <div class="command-card">
                 <div class="command-header">
-                  <span>Subclass Python Classes with Native LLVM Tenon Methods</span>
+                  <span>Subclass Python Classes with Native LLVM Taut Methods</span>
                   <span class="badge badge-info">Native @export</span>
                 </div>
-                <pre><code data-lang="tenon">// Compiled by LLVM to native machine code, attached to a Python class!
+                <pre><code data-lang="taut">// Compiled by LLVM to native machine code, attached to a Python class!
 @export
-pub fn tenon_fast_score(py_self Int, x Int, y Int) Int {
+pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
     let self_obj = PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
     let mult = mult_obj.to_int()
@@ -379,15 +380,15 @@ pub fn tenon_fast_score(py_self Int, x Int, y Int) Int {
     mult * (x * x + y * y)
 }
 
-// Create a live Python subclass &amp; bind native Tenon method:
+// Create a live Python subclass &amp; bind native Taut method:
 let base_cls = py_eval("BaseStrategy")
-let sub_cls  = py_subclass(base_cls, "TenonAccelStrategy")
-let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
-// Python callers run `TenonAccelStrategy('BTC', 3).fast_score(5, 12)` -&gt; 507</code></pre>
+let sub_cls  = py_subclass(base_cls, "TautAccelStrategy")
+let _ = sub_cls.attach_exported_method("fast_score", "taut_fast_score", 3)
+// Python callers run `TautAccelStrategy('BTC', 3).fast_score(5, 12)` -&gt; 507</code></pre>
               </div>
             </div>
             <div class="compare-foot">
-              <span>Works alongside zero-copy Python N-D DLPack exports (<code>tenon bindgen</code>) and Apple Objective-C interop.</span>
+              <span>Works alongside zero-copy Python N-D DLPack exports (<code>taut bindgen</code>) and Apple Objective-C interop.</span>
               <a href="./cookbook/#python-interop">Full Python interop recipe &rarr;</a>
             </div>
           </div>
@@ -399,7 +400,7 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
       <div class="container">
         <div class="section-intro">
           <h2>Systems &amp; AI Performance Benchmarks</h2>
-          <p>Measured on Apple M4 Max: <strong>1.00&times; C (<code>clang -O3</code>)</strong> geometric mean across 9 CPU/stdlib workloads with 33&ndash;51 KB binaries, and one <strong>1.16 MiB</strong> Pure-Tenon Metal binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with <code>Perceus live_objects = 0</code>.</p>
+          <p>Measured on Apple M4 Max: <strong>1.00&times; C (<code>clang -O3</code>)</strong> geometric mean across 9 CPU/stdlib workloads with 33&ndash;51 KB binaries, and one <strong>1.16 MiB</strong> Pure-Taut Metal binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with <code>Perceus live_objects = 0</code>.</p>
         </div>
 
         <div class="tabs-shell" data-tabs>
@@ -411,14 +412,14 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
 
           <div id="bench-cpu" class="tab-panel" role="tabpanel">
             <div class="chart-figure">
-              <img src="./charts/bench_cpu_languages.svg" alt="Tenon vs C, Rust, and Go CPU execution time relative to C and native binary sizes on Apple M4 Max" width="980" height="455" loading="lazy">
+              <img src="./charts/bench_cpu_languages.svg" alt="Taut vs C, Rust, and Go CPU execution time relative to C and native binary sizes on Apple M4 Max" width="980" height="455" loading="lazy">
             </div>
             <div class="chart-grid">
               <div class="chart-card">
                 <h3>JSON Parse + Mutate + Serialize (<code>05_json</code>)</h3>
                 <p class="chart-sub">5,000 nested objects · ms (lower is faster)</p>
                 <div class="bar-list">
-                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Tenon (-O3 ThinLTO)</strong><span class="val">6.31 ms (0.98&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:40%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">6.31 ms (0.98&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:40%;"></div></div></div>
                   <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">6.47 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41%;"></div></div></div>
                   <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">6.49 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41.1%;"></div></div></div>
                   <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">15.78 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
@@ -428,7 +429,7 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
                 <h3>4-Thread MPMC Channel (<code>09_mpmc_threads</code>)</h3>
                 <p class="chart-sub">100M SplitMix64 iterations · ms (lower is faster)</p>
                 <div class="bar-list">
-                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Tenon (-O3 ThinLTO)</strong><span class="val">66.08 ms (1.00&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.5%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Taut (-O3 ThinLTO)</strong><span class="val">66.08 ms (1.00&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.5%;"></div></div></div>
                   <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">66.25 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.7%;"></div></div></div>
                   <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">66.41 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.9%;"></div></div></div>
                   <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">93.70 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
@@ -439,14 +440,14 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
 
           <div id="bench-ai" class="tab-panel" role="tabpanel" hidden>
             <div class="chart-figure">
-              <img src="./charts/bench_ai_multimodal.svg" alt="100% Pure-Tenon Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM on Apple M4 Max" width="980" height="520" loading="lazy">
+              <img src="./charts/bench_ai_multimodal.svg" alt="100% Pure-Taut Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM on Apple M4 Max" width="980" height="520" loading="lazy">
             </div>
             <div class="chart-grid">
               <div class="chart-card">
                 <h3>LLM Serving Cold Ready Time (<code>Llama-3.2-1B</code>)</h3>
                 <p class="chart-sub">Seconds from process launch to ready HTTP/SSE server (lower is faster)</p>
                 <div class="bar-list">
-                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Pure-Tenon vLLM (520 KiB)</strong><span class="val">0.57 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:2.5%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Pure-Taut vLLM (520 KiB)</strong><span class="val">0.57 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:2.5%;"></div></div></div>
                   <div class="bar-row is-c"><div class="bar-meta"><span>llama.cpp Metal (41 MiB)</span><span class="val">6.44 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:12.2%;"></div></div></div>
                   <div class="bar-row"><div class="bar-meta"><span>mistral.rs 0.9 (155 MiB)</span><span class="val">29.79 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:56.2%;"></div></div></div>
                   <div class="bar-row is-go"><div class="bar-meta"><span>vllm-mlx 0.5 (1.5 GiB)</span><span class="val">52.96 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
@@ -456,7 +457,7 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
                 <h3>SmolVLM2-500M Decode Speed (<code>scene_bee</code>)</h3>
                 <p class="chart-sub">Warm decode tokens/sec (higher is faster · 64/64 exact tokens)</p>
                 <div class="bar-list">
-                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Pure-Tenon Metal (103 MiB RSS)</strong><span class="val">244.7 tok/s (260 quiet)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                  <div class="bar-row is-taut"><div class="bar-meta"><strong>Pure-Taut Metal (103 MiB RSS)</strong><span class="val">244.7 tok/s (260 quiet)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
                   <div class="bar-row is-c"><div class="bar-meta"><span>Apple MLX mlx_vlm (1,464 MiB)</span><span class="val">135.6 tok/s (383 quiet)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:55.4%;"></div></div></div>
                   <div class="bar-row"><div class="bar-meta"><span>PyTorch MPS FP16 (3,323 MiB)</span><span class="val">47.7 tok/s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:19.5%;"></div></div></div>
                   <div class="bar-row is-go"><div class="bar-meta"><span>PyTorch CPU FP32 (2,261 MiB)</span><span class="val">17.6 tok/s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:7.2%;"></div></div></div>
@@ -514,7 +515,7 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
                     <td data-label="Cold Start" class="num-col">286.5 ms</td>
                     <td data-label="Warm Speed" class="num-col">87.6&times; RT (70.8 ms)</td>
                     <td data-label="Peak RSS" class="num-col">485.9 MiB</td>
-                    <td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS; Pure-Tenon G2P (0.04 ms)</td>
+                    <td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS; Pure-Taut G2P (0.04 ms)</td>
                   </tr>
                   <tr>
                     <td data-label="Workload"><strong>Speech Recognition (ASR)</strong></td>
@@ -555,7 +556,7 @@ let _ = sub_cls.attach_exported_method("fast_score", "tenon_fast_score", 3)
               <h3>Zero Extra Syntax</h3>
               <p>Ordinary records, enums, exhaustive <code>match</code>, and <code>mutate</code> — with automatic zero-GC Perceus memory safety.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="tenon">var next = cart
+            <pre class="ladder-snippet"><code data-lang="taut">var next = cart
 mutate next { next.total = total }</code></pre>
           </article>
 
@@ -565,7 +566,7 @@ mutate next { next.total = total }</code></pre>
               <h3>Types That Enforce Invariants</h3>
               <p>Add <code>where</code>, <code>requires</code>, and <code>ensures</code> to prove bounds and ranges in L0 / Z3 before runtime.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="tenon">type Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100
+            <pre class="ladder-snippet"><code data-lang="taut">type Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100
 pure fn remaining(used Percent) Percent { 100 - used }</code></pre>
           </article>
 
@@ -575,7 +576,7 @@ pure fn remaining(used Percent) Percent { 100 - used }</code></pre>
               <h3>Executable Model Checking</h3>
               <p>Exhaustively verify concurrency, crashes, <code>WF</code>/<code>SF</code> liveness, and erased <code>ghost</code> history on production MIR.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="tenon">ghost ever_settled Bool  // 0 B runtime, checked by E0703
+            <pre class="ladder-snippet"><code data-lang="taut">ghost ever_settled Bool  // 0 B runtime, checked by E0703
 @model_check(init = init_safe, invariants = [safe_inv])</code></pre>
           </article>
 
@@ -585,7 +586,7 @@ pure fn remaining(used Percent) Percent { 100 - used }</code></pre>
               <h3>Verified Kernels &amp; Proof Certificates</h3>
               <p>Prove GPU write-disjointness, constant-space <code>@fip</code> reuse, and independently replay <code>.smt2</code> proofs.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="tenon">@kernel(grid_x = 8, group_x = 4)
+            <pre class="ladder-snippet"><code data-lang="taut">@kernel(grid_x = 8, group_x = 4)
 pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
           </article>
         </div>
@@ -608,7 +609,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
             <span class="link-kind">WebGPU / CPU</span>
           </a>
           <a href="./guide/">
-            <span><strong>Getting Started &amp; Installation Guide</strong><span>Pre-release binaries, Homebrew, WinGet, Gemfury, GitHub Action <code>setup-tenon</code>, and building from source.</span></span>
+            <span><strong>Getting Started &amp; Installation Guide</strong><span>Pre-release binaries, Homebrew, WinGet, Gemfury, GitHub Action <code>setup-taut</code>, and building from source.</span></span>
             <span class="link-kind">Guide</span>
           </a>
           <a href="./spec/">
@@ -634,7 +635,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
     <section class="section section-warm">
       <div class="container start-inner">
         <div>
-          <h2>Verify your first Tenon program in 10 seconds</h2>
+          <h2>Verify your first Taut program in 10 seconds</h2>
           <p>Launch the Playground directly in your browser or install a pre-built release binary for macOS, Linux, or Windows.</p>
         </div>
         <div style="display:flex;gap:.75rem;flex-wrap:wrap;">
@@ -647,7 +648,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="./guide/">Guide</a>
         <a href="./spec/">Spec</a>
@@ -655,7 +656,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
         <a href="./stdlib/">Stdlib</a>
         <a href="./references/">References</a>
         <a href="./playground/">Playground</a>
-        <a href="https://github.com/cpunion/tenon-lang">GitHub</a>
+        <a href="https://github.com/taut-lang/taut">GitHub</a>
       </div>
       <span>Open source under the MIT License.</span>
     </div>
@@ -664,7 +665,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
   <script>
     document.addEventListener("DOMContentLoaded", () => {
       const root = document.getElementById("hero-demo");
-      if (!root || !window.TENON_PRESETS) return;
+      if (!root || !window.TAUT_PRESETS) return;
 
       const tabs = Array.from(root.querySelectorAll("[data-hero-tab]"));
       const codeEl = document.getElementById("hero-code");
@@ -689,11 +690,11 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
       }
 
       async function verifyCurrentInWasm() {
-        if (!currentPreset || !window.TenonWasm) return;
-        outEl.innerHTML = `<p><strong>RUN</strong> <span>Checking <code>${esc(currentPreset.id)}.tn</code>...</span></p>`;
+        if (!currentPreset || !window.TautWasm) return;
+        outEl.innerHTML = `<p><strong>RUN</strong> <span>Checking <code>${esc(currentPreset.id)}.taut</code>...</span></p>`;
         try {
           const action = currentPreset.defaultAction || "check";
-          const res = await window.TenonWasm.exec(action, currentPreset.source, null, "./playground/tenon_playground.wasm");
+          const res = await window.TautWasm.exec(action, currentPreset.source, null, "./playground/taut_playground.wasm");
           const ms = res._elapsed_ms != null ? ` (${res._elapsed_ms} ms)` : "";
           root.classList.toggle("demo-invalid", !res.ok);
           if (res.ok) {
@@ -720,7 +721,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
       }
 
       function selectTab(id, autoRun) {
-        const preset = window.TENON_PRESETS.find((p) => p.id === id) || window.TENON_PRESETS[0];
+        const preset = window.TAUT_PRESETS.find((p) => p.id === id) || window.TAUT_PRESETS[0];
         if (!preset) return;
         currentPreset = preset;
         tabs.forEach((t) => {
@@ -728,15 +729,15 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
           t.setAttribute("aria-selected", String(active));
           t.tabIndex = active ? 0 : -1;
         });
-        fileEl.textContent = `${preset.id}.tn`;
+        fileEl.textContent = `${preset.id}.taut`;
         const snippet = previewSnippet(preset.source);
-        if (window.TenonHighlight) {
-          codeEl.innerHTML = window.TenonHighlight.highlight(snippet, "tenon");
+        if (window.TautHighlight) {
+          codeEl.innerHTML = window.TautHighlight.highlight(snippet, "taut");
         } else {
           codeEl.textContent = snippet;
         }
         const cmdWord = preset.defaultAction === "run" ? "run" : (preset.defaultAction === "modelcheck" ? "modelcheck" : "check");
-        cmdEl.innerHTML = `<span class="prompt" aria-hidden="true">$</span> tenon ${cmdWord} ${esc(preset.id)}.tn`;
+        cmdEl.innerHTML = `<span class="prompt" aria-hidden="true">$</span> taut ${cmdWord} ${esc(preset.id)}.taut`;
         openPg.href = `./playground/#preset=${encodeURIComponent(preset.id)}`;
         root.classList.toggle("demo-invalid", preset.id === "ghost-leak");
         if (autoRun && wasmReady) {
@@ -763,12 +764,12 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
       runBtn.addEventListener("click", verifyCurrentInWasm);
       selectTab("refinements", false);
 
-      if (window.TenonWasm) {
-        window.TenonWasm.info("./playground/tenon_playground.wasm")
+      if (window.TautWasm) {
+        window.TautWasm.info("./playground/taut_playground.wasm")
           .then((info) => {
             wasmReady = true;
             pillEl.className = "badge badge-ok";
-            pillEl.textContent = `Tenon v${info.version} live`;
+            pillEl.textContent = `Taut v${info.version} live`;
             verifyCurrentInWasm();
           })
           .catch(() => {

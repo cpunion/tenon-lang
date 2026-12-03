@@ -119,7 +119,7 @@ typedef struct stat cm_stat_t;
 #  define cm_stat(p, st)        stat((p), (st))
 #  define cm_fstat(fd, st)      fstat((fd), (st))
 #endif
-#include "../common/tenon_io_hal.h"
+#include "../common/taut_io_hal.h"
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
 #include <immintrin.h>
 #endif
@@ -505,8 +505,8 @@ typedef struct {
     int moe_mmq_disable;// 1=bypass v17 MoE INT8 TC/DP4A for A/B benchmarking
     int gdn_chunk_disable; // 1=force sequential GDN for A/B benchmarking
     int is_blackwell;   // 1 if cc_major >= 10 (NVIDIA Blackwell sm_100+)
-    int use_fp8_mmq;    // Tenon v19 P1: 1=Full-rate FP8 (e4m3 x e4m3) MMQ (auto-enabled on Blackwell sm_100/sm_120!)
-    int use_bw_fp4;     // Tenon v19 P1: 1=Native Blackwell sm_120a kind::mxf4 hardware FP4 MMA (opt-in TENON_BW_FP4=1)
+    int use_fp8_mmq;    // Taut v19 P1: 1=Full-rate FP8 (e4m3 x e4m3) MMQ (auto-enabled on Blackwell sm_100/sm_120!)
+    int use_bw_fp4;     // Taut v19 P1: 1=Native Blackwell sm_120a kind::mxf4 hardware FP4 MMA (opt-in TAUT_BW_FP4=1)
 } CmCuda;
 
 static CmCuda g_cu = {0};
@@ -1146,7 +1146,7 @@ static const char* kCuMoeSrc =
 "    for (uint32_t i = lid; i < dim; i += 256u) x[base + i] = x[base + i] * inv * w[i];\n"
 "}\n"
 "\n"
-"// Tenon v12: High-Bandwidth FP16 Activation Cast & Weight Dequant Kernels for cuBLAS Tensor Core Prefill!\n"
+"// Taut v12: High-Bandwidth FP16 Activation Cast & Weight Dequant Kernels for cuBLAS Tensor Core Prefill!\n"
 "extern \"C\" __global__ void cm_f32_to_f16(const float* __restrict__ src, half* __restrict__ dst, uint32_t n) {\n"
 "    uint32_t i2 = (blockIdx.x * blockDim.x + threadIdx.x) << 1;\n"
 "    if (i2 + 1u < n) {\n"
@@ -1157,7 +1157,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v12 Round 2: Vectorized 64-bit half2/uint2 Coalesced Dequant-to-FP16 Kernels (saturates 960 GB/s GDDR6!)\n"
+"// Taut v12 Round 2: Vectorized 64-bit half2/uint2 Coalesced Dequant-to-FP16 Kernels (saturates 960 GB/s GDDR6!)\n"
 "extern \"C\" __global__ void cm_deq_q4_0_f16(const uint8_t* __restrict__ w, half* __restrict__ dst, uint32_t row0, uint32_t n_rows, uint32_t in_dim) {\n"
 "    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;\n"
 "    uint32_t nb = in_dim >> 5;\n"
@@ -1322,7 +1322,7 @@ static const char* kCuMoeSrc =
 "    *(uint2*)(dst + ob + 32u) = make_uint2(*(uint32_t*)&hi0, *(uint32_t*)&hi1);\n"
 "}\n"
 "\n"
-"// Tenon v15 P1: Overflow-Free BF16 (CUDA_R_16BF=14) PTX Converters + L2-Resident Vectorized Dequant Kernels!\n"
+"// Taut v15 P1: Overflow-Free BF16 (CUDA_R_16BF=14) PTX Converters + L2-Resident Vectorized Dequant Kernels!\n"
 "__device__ __forceinline__ uint32_t cm_pack_bf16x2(float lo, float hi) {\n"
 "#if __CUDA_ARCH__ >= 800\n"
 "    uint32_t res;\n"
@@ -2009,7 +2009,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Opt-In `TENON_CUDA_FAST_DP4A=1` 128-bit `int4` Q8_1 + `__dp4a` Kernels (930+ GB/s GDDR6X!)\n"
+"// Opt-In `TAUT_CUDA_FAST_DP4A=1` 128-bit `int4` Q8_1 + `__dp4a` Kernels (930+ GB/s GDDR6X!)\n"
 "// =========================================================================\n"
 "struct __align__(16) CmQ8_1 { int4 q0; int4 q1; float d; float s; float _p0; float _p1; };\n"
 "\n"
@@ -2035,7 +2035,7 @@ static const char* kCuMoeSrc =
 "    if (lane == 0u) { y[blk].d = d; y[blk].s = xs; }\n"
 "}\n"
 "\n"
-"// Tenon v13/v16: L1-Cached Zero-Spill Fused RMSNorm + Q8_1 Quantization (eliminates intermediate FP32 GDDR6 round-trip!)\n"
+"// Taut v13/v16: L1-Cached Zero-Spill Fused RMSNorm + Q8_1 Quantization (eliminates intermediate FP32 GDDR6 round-trip!)\n"
 "extern \"C\" __global__ void cm_rmsnorm_q8_1(const float* __restrict__ x, const float* __restrict__ w,\n"
 "                                           float* __restrict__ out_f32, CmQ8_1* __restrict__ out_q8,\n"
 "                                           uint32_t dim, float eps) {\n"
@@ -2073,7 +2073,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v14 P3/P4: Fused Gemma-3 post_attn_norm + residual add + ffn_norm + Q8_1 quantization (1 launch!)\n"
+"// Taut v14 P3/P4: Fused Gemma-3 post_attn_norm + residual add + ffn_norm + Q8_1 quantization (1 launch!)\n"
 "extern \"C\" __global__ void cm_rmsnorm_add_norm_q8_1(const float* __restrict__ x, const float* __restrict__ w1,\n"
 "                                                    float* __restrict__ y, const float* __restrict__ w2,\n"
 "                                                    CmQ8_1* __restrict__ out_q8, uint32_t dim, float eps) {\n"
@@ -2306,7 +2306,7 @@ static const char* kCuMoeSrc =
 "    if (lane == 0u) { y[row0] = add_res ? (y[row0] + a0) : a0; if (row1 < out_dim) y[row1] = add_res ? (y[row1] + a1) : a1; }\n"
 "}\n"
 "\n"
-"// Tenon v16 P2: High-Occupancy 1-Row/Warp (4 rows/CTA) Q4_1 DP4A GEMV for out_dim<=4096 (2x CTAs on 1B ffn_down!)\n"
+"// Taut v16 P2: High-Occupancy 1-Row/Warp (4 rows/CTA) Q4_1 DP4A GEMV for out_dim<=4096 (2x CTAs on 1B ffn_down!)\n"
 "extern \"C\" __global__ void cm_gemv_q4_1_dp4a_4r(const uint8_t* w, const CmQ8_1* xq8, float* y, uint32_t out_dim, uint32_t in_dim, uint32_t add_res) {\n"
 "    uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n"
 "    uint32_t row = blockIdx.x * 4u + wid;\n"
@@ -2345,7 +2345,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v15 P2: Low-Register 8-Lane/Row (32 rows/CTA, 4x fewer regs!) Fused Gate+Up+Act -> Direct Q8_1 Quantization!\n"
+"// Taut v15 P2: Low-Register 8-Lane/Row (32 rows/CTA, 4x fewer regs!) Fused Gate+Up+Act -> Direct Q8_1 Quantization!\n"
 "extern \"C\" __global__ void cm_dense_gate_up_q4_dp4a_q8(const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu,\n"
 "                                                       const CmQ8_1* __restrict__ xq8, CmQ8_1* __restrict__ out_q8,\n"
 "                                                       uint32_t out_dim, uint32_t in_dim, uint32_t act_mode) {\n"
@@ -2404,7 +2404,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v12 Round 2: Batched Q8_1 Quant + DP4A Q6_K GEMV + DP4A Small-B (B=2..16) Q4_0/Q4_1/Q6_K GEMMs!\n"
+"// Taut v12 Round 2: Batched Q8_1 Quant + DP4A Q6_K GEMV + DP4A Small-B (B=2..16) Q4_0/Q4_1/Q6_K GEMMs!\n"
 "extern \"C\" __global__ void cm_quantize_q8_1_b(const float* __restrict__ x, CmQ8_1* __restrict__ y, uint32_t in_dim, uint32_t batch_b) {\n"
 "    uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n"
 "    uint32_t nb = in_dim >> 5, blk = blockIdx.x * 4u + wid, b = blockIdx.y;\n"
@@ -2439,7 +2439,7 @@ static const char* kCuMoeSrc =
 "    return cm_q6k_pack_w4(lv, hv, sh, hi);\n"
 "}\n"
 "\n"
-"// Tenon v15 P2: Branchless Zero-Divergence Q6_K DP4A (eliminates 50% odd/even 210B block warp serialization!)\n"
+"// Taut v15 P2: Branchless Zero-Divergence Q6_K DP4A (eliminates 50% odd/even 210B block warp serialization!)\n"
 "__device__ __forceinline__ float dot_q6_k_dp4a_1s8(const uint8_t* __restrict__ blk, uint32_t s8, int4 q0, int4 q1, float xd, int32_t sx0, int32_t sx1) {\n"
 "    float d = load_f16_le(blk + 208u);\n"
 "    uint32_t h128 = s8 >> 2, grp = s8 & 3u;\n"
@@ -2517,7 +2517,7 @@ static const char* kCuMoeSrc =
 "    if (lane == 0u) y[row] = add_res ? (y[row] + acc) : acc;\n"
 "}\n"
 "\n"
-"// Tenon v16 P2: Sub-Warp 8-Lane/Row Q6_K DP4A GEMV (16 rows/CTA, 3 shuffles, 1/4 regs -> 100% occupancy on 128K x 2048 LM Head!)\n"
+"// Taut v16 P2: Sub-Warp 8-Lane/Row Q6_K DP4A GEMV (16 rows/CTA, 3 shuffles, 1/4 regs -> 100% occupancy on 128K x 2048 LM Head!)\n"
 "extern \"C\" __global__ void cm_gemv_q6k_dp4a_8r(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y, uint32_t out_dim, uint32_t in_dim, uint32_t add_res) {\n"
 "    uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n"
 "    uint32_t row = blockIdx.x * 16u + wid * 4u + (lane >> 3);\n"
@@ -2538,7 +2538,7 @@ static const char* kCuMoeSrc =
 "    if (s8 == 0u) y[row] = add_res ? (y[row] + acc) : acc;\n"
 "}\n"
 "\n"
-"// Tenon v12 Round 3: Shared-Memory xq8 (10 KB SMEM, 256 thr = 8 rows/CTA, 1 row/warp -> 8x less xq8 traffic, 2x occupancy!)\n"
+"// Taut v12 Round 3: Shared-Memory xq8 (10 KB SMEM, 256 thr = 8 rows/CTA, 1 row/warp -> 8x less xq8 traffic, 2x occupancy!)\n"
 "extern \"C\" __global__ void cm_gemm_q4_dp4a_sb(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y,\n"
 "                                              uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res) {\n"
 "    uint32_t rbase = blockIdx.x * 8u, b0 = blockIdx.y * 8u;\n"
@@ -2673,7 +2673,7 @@ static const char* kCuMoeSrc =
 "    #undef Q41DSB_ST\n"
 "}\n"
 "\n"
-"// Tenon v13 P0a: Roofline 64M x 128N x 64K INT8 Tensor Core MMQ (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`)\n"
+"// Taut v13 P0a: Roofline 64M x 128N x 64K INT8 Tensor Core MMQ (`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`)\n"
 "// 256 thr = 8 warps (32M x 32N/warp = 16 MMAs/iter), aligned 36B Q4_0 pair loads, 128-bit int4 X loads, zero-borrow signed s8!\n"
 "extern \"C\" __global__ void cm_gemm_q4_mmq(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y,\n"
 "                                          uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res) {\n"
@@ -2949,7 +2949,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v16 P1: 2-Stage cp.async.ca + Direct 4B Packed sW_raw + Deterministic Split-K INT8 TC MMQ (64M x 64N x 64K & 128M x 64N x 64K)!\n"
+"// Taut v16 P1: 2-Stage cp.async.ca + Direct 4B Packed sW_raw + Deterministic Split-K INT8 TC MMQ (64M x 64N x 64K & 128M x 64N x 64K)!\n"
 "#if __CUDA_ARCH__ >= 800\n"
 "__device__ __forceinline__ void cm_cp_async_16(void* smem_dst, const void* gmem_src) {\n"
 "    uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));\n"
@@ -3117,7 +3117,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v17 P2: Bank-Conflict-Free 16B XOR-Swizzled `ldmatrix.x4` Helpers + `128M x 64N` (13.5 KB) & `128M x 128N` (18 KB) INT8 TC Q4_0 MMQ!\n"
+"// Taut v17 P2: Bank-Conflict-Free 16B XOR-Swizzled `ldmatrix.x4` Helpers + `128M x 64N` (13.5 KB) & `128M x 128N` (18 KB) INT8 TC Q4_0 MMQ!\n"
 "#if __CUDA_ARCH__ >= 800\n"
 "__device__ __forceinline__ void cm_ldmatrix_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {\n"
 "    uint32_t addr = cm_smem_u32(p);\n"
@@ -3151,7 +3151,7 @@ static const char* kCuMoeSrc =
 "    uint64_t rb = (uint64_t)nb * 18ull;\n"
 "    const uint8_t* wrow = w + (uint64_t)(gr < out_dim ? gr : (out_dim - 1u)) * rb;\n"
 "    const CmQ8_1*  xrow = xq8 + (uint64_t)(gb < batch_b ? gb : (batch_b - 1u)) * nb;\n"
-"    // Tenon v18 P2: 27 KiB Ping-Pong Double-Buffered SMEM -> 1 __syncthreads() per 64K pair!\n"
+"    // Taut v18 P2: 27 KiB Ping-Pong Double-Buffered SMEM -> 1 __syncthreads() per 64K pair!\n"
 "    __shared__ __align__(16) uint8_t sX[2][2][128][32];\n"
 "    __shared__ __align__(16) uint8_t sW[2][2][64][32];\n"
 "    __shared__ float sXd[2][2][128];\n"
@@ -3281,7 +3281,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v17 P2: Roofline 128M x 128N x 64K (32M x 64N/warp = 2x FLOP/byte, 18 KB XOR-Swizzled SMEM, ldmatrix.x4 + Split-K!)\n"
+"// Taut v17 P2: Roofline 128M x 128N x 64K (32M x 64N/warp = 2x FLOP/byte, 18 KB XOR-Swizzled SMEM, ldmatrix.x4 + Split-K!)\n"
 "extern \"C\" __global__ void cm_gemm_q4_mmq_m128_128(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y,\n"
 "                                                   uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res, uint32_t split_k) {\n"
 "#if __CUDA_ARCH__ >= 800\n"
@@ -3641,7 +3641,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v14 P1: Universal Quant DP4A GEMV, Fused QKV, Fused Gate||Up->Q8_1,\n"
+"// Taut v14 P1: Universal Quant DP4A GEMV, Fused QKV, Fused Gate||Up->Q8_1,\n"
 "// DP4A Small-Batch (B=2..16), & Native INT8 Tensor Core MMQ (Q8_0, Q4_K)!\n"
 "// =========================================================================\n"
 "__device__ __forceinline__ float dot_q8_0_dp4a_1b(const uint8_t* __restrict__ blk, int4 q0, int4 q1, float xd) {\n"
@@ -3680,7 +3680,7 @@ static const char* kCuMoeSrc =
 "    return d * fmaf((float)s, xd, -16.0f * xs);\n"
 "}\n"
 "\n"
-"// Tenon v15 P2: Pair-Aligned 44B (11 x uint32_t) Q5_0 DP4A (2x fewer global loads on Gemma-3 QKV & Gate/Up!)\n"
+"// Taut v15 P2: Pair-Aligned 44B (11 x uint32_t) Q5_0 DP4A (2x fewer global loads on Gemma-3 QKV & Gate/Up!)\n"
 "__device__ __forceinline__ float dot_q5_0_dp4a_2b(const uint8_t* __restrict__ blk2,\n"
 "                                                  int4 q0a, int4 q1a, float xda, float xsa,\n"
 "                                                  int4 q0b, int4 q1b, float xdb, float xsb) {\n"
@@ -3851,7 +3851,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "\n"
-"// Tenon v14/v17: Sub-Warp Q8_0 LM-Head GEMV (generalized to ANY in_dim % 32 == 0 incl. odd nb!)\n"
+"// Taut v14/v17: Sub-Warp Q8_0 LM-Head GEMV (generalized to ANY in_dim % 32 == 0 incl. odd nb!)\n"
 "extern \"C\" __global__ void cm_gemv_q8_dp4a_lm(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y, uint32_t out_dim, uint32_t in_dim, uint32_t add_res) {\n"
 "    uint32_t wid = threadIdx.x >> 5, lane = threadIdx.x & 31u;\n"
 "    uint32_t row = blockIdx.x * 64u + wid * 16u + (lane >> 1);\n"
@@ -4519,7 +4519,7 @@ static const char* kCuMoeSrc =
 "    #undef Q5KDSB_ST\n"
 "}\n"
 "\n"
-"// Tenon v14 P1+P4: Native 64M x 128N x 64K INT8 Tensor Core MMQ for Q8_0 (cp.async double-buffered sX, ZERO nibble unpack!)\n"
+"// Taut v14 P1+P4: Native 64M x 128N x 64K INT8 Tensor Core MMQ for Q8_0 (cp.async double-buffered sX, ZERO nibble unpack!)\n"
 "extern \"C\" __global__ void cm_gemm_q8_mmq(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y,\n"
 "                                          uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res) {\n"
 "#if __CUDA_ARCH__ >= 800\n"
@@ -4692,7 +4692,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v14 P1+P4: Native 64M x 64N x 64K INT8 Tensor Core MMQ for Q4_K (cp.async double-buffered sX, ZERO FP16 dequant DRAM!)\n"
+"// Taut v14 P1+P4: Native 64M x 64N x 64K INT8 Tensor Core MMQ for Q4_K (cp.async double-buffered sX, ZERO FP16 dequant DRAM!)\n"
 "extern \"C\" __global__ void cm_gemm_q4k_mmq(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y,\n"
 "                                           uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res) {\n"
 "#if __CUDA_ARCH__ >= 800\n"
@@ -4829,7 +4829,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v17 P1: Native 64M x 64N x 64K INT8 Tensor Core MMQ for Q5_K (cp.async double-buffered sX, ZERO FP16 dequant!)\n"
+"// Taut v17 P1: Native 64M x 64N x 64K INT8 Tensor Core MMQ for Q5_K (cp.async double-buffered sX, ZERO FP16 dequant!)\n"
 "extern \"C\" __global__ void cm_gemm_q5k_mmq(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xq8, float* __restrict__ y,\n"
 "                                           uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res) {\n"
 "#if __CUDA_ARCH__ >= 800\n"
@@ -5318,7 +5318,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v6 Marlin-Style W4A16 Tensor Core Prefill (`BM=32 x BN=64 x BK=32`, 8 warps = 256 thr):\n"
+"// Taut v6 Marlin-Style W4A16 Tensor Core Prefill (`BM=32 x BN=64 x BK=32`, 8 warps = 256 thr):\n"
 "//   - 2-Stage `cp.async.ca.shared.global` Hardware Async Double-Buffering of FP32 Activations\n"
 "//   - IEEE-754 FP16x2 Magic-Bit (`0x64006400`) In-Register INT4 -> FP16x2 Dequant (ZERO int->float!)\n"
 "//   - `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` Tensor Core Mainloop (2x BN reuse!)\n"
@@ -5947,7 +5947,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v6: PagedAttention 16-Token Block-Table Kernels + Tree-Attention + ViT\n"
+"// Taut v6: PagedAttention 16-Token Block-Table Kernels + Tree-Attention + ViT\n"
 "// =========================================================================\n"
 "extern \"C\" __global__ void cm_rope_kv_paged(float* q, float* k, const float* v, half* k_cache, half* v_cache, const float* rope_freqs,\n"
 "                                            const uint32_t* pos_arr, const uint32_t* slot_arr, const int32_t* block_table,\n"
@@ -6028,7 +6028,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v15 P2+P3: Zero-Spill Vectorized float4/half4 Paged FlashDecode (d_head<=256) + Optional Learnable attn_sinks!\n"
+"// Taut v15 P2+P3: Zero-Spill Vectorized float4/half4 Paged FlashDecode (d_head<=256) + Optional Learnable attn_sinks!\n"
 "extern \"C\" __global__ void cm_flash_decode_paged(const float* q, const half* k_cache, const half* v_cache, float* ctx,\n"
 "                                                 const uint32_t* pos_arr, const uint32_t* slot_arr, const int32_t* block_table,\n"
 "                                                 uint32_t n_heads, uint32_t n_kv, uint32_t d_head, uint32_t batch_b, float scale, uint32_t max_blks, uint32_t swa_window, uint32_t attn_sink, const float* learn_sinks) {\n"
@@ -6117,7 +6117,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v15 P2: Fused Per-Head Q/K RMSNorm + RoPE + FP16 PagedKV Store (cuts 52 launches/tok on Gemma-3!)\n"
+"// Taut v15 P2: Fused Per-Head Q/K RMSNorm + RoPE + FP16 PagedKV Store (cuts 52 launches/tok on Gemma-3!)\n"
 "extern \"C\" __global__ void cm_qknorm_rope_kv_paged(float* q, float* k, const float* v, const float* q_norm, const float* k_norm,\n"
 "                                                   half* k_cache, half* v_cache, const float* rope_freqs,\n"
 "                                                   const uint32_t* pos_arr, const uint32_t* slot_arr, const int32_t* block_table,\n"
@@ -6457,7 +6457,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v7: High-Occupancy Small-Batch Shared-X Kernels (B=2..8, Q4_0/Q4_1/Q4_K/Q6_K),\n"
+"// Taut v7: High-Occupancy Small-Batch Shared-X Kernels (B=2..8, Q4_0/Q4_1/Q4_K/Q6_K),\n"
 "// Native FP8_E4M3 & OCP MXFP4, GPU Router Top-K, Batched Argmax, Zero-Copy LoRA, 2D/3D MRoPE!\n"
 "// =========================================================================\n"
 "extern \"C\" __global__ void cm_gemm_q4_small_b(const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,\n"
@@ -6719,7 +6719,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v10: FP8_E4M3 (mode=2) & Q4_0 (mode=3, 3.56x smaller!) PagedKV + SWA/Sink Kernels\n"
+"// Taut v10: FP8_E4M3 (mode=2) & Q4_0 (mode=3, 3.56x smaller!) PagedKV + SWA/Sink Kernels\n"
 "extern \"C\" __global__ void cm_rope_kv_fp8_paged(float* q, float* k, const float* v, uint8_t* k_cache, uint8_t* v_cache, const float* rope_freqs,\n"
 "                                                const uint32_t* pos_arr, const uint32_t* slot_arr, const int32_t* block_table,\n"
 "                                                uint32_t n_heads, uint32_t n_kv, uint32_t d_head, uint32_t rope_dim,\n"
@@ -6919,7 +6919,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v12: Zero-Spill 1-Warp-per-Q-Head Cooperative GQA FlashDecoding Split-KV\n"
+"// Taut v12: Zero-Spill 1-Warp-per-Q-Head Cooperative GQA FlashDecoding Split-KV\n"
 "//   + 4-Head-Grouped half4 Latent MLA FlashDecoding + 16-Tok-Block Causal Paged FlashAttn-2 Prefill!\n"
 "// =========================================================================\n"
 "extern \"C\" __global__ void cm_flash_decode_split_paged(\n"
@@ -6967,7 +6967,7 @@ static const char* kCuMoeSrc =
 "            struct { half sK[16][132]; half sV[16][132]; } f16;\n"
 "            struct { uint32_t sKq[16][32]; uint32_t sVq[16][32]; float sKd[16][4]; float sVd[16][4]; } q8;\n"
 "        } sm;\n"
-"        // Tenon v13 P2b: Native __dp4a Q8_0 KV FlashDecoding (ZERO int8->float->half2 dequant, 2x smaller SMEM, 2-tok/iter on dh=64!)\n"
+"        // Taut v13 P2b: Native __dp4a Q8_0 KV FlashDecoding (ZERO int8->float->half2 dequant, 2x smaller SMEM, 2-tok/iter on dh=64!)\n"
 "        if (kv_mode == 1u) {\n"
 "            float m_run = -1e30f, l_run = 0.0f;\n"
 "            float4 oa = make_float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
@@ -7246,7 +7246,7 @@ static const char* kCuMoeSrc =
 "    uint32_t n_heads, uint32_t kv_r, uint32_t rope_d, float scale, uint32_t batch_b,\n"
 "    uint32_t max_blks, uint32_t swa_window, uint32_t attn_sink, uint32_t n_splits\n"
 ") {\n"
-"    // Tenon v12: 4-Head-Grouped half4-Vectorized Zero-Spill Latent MLA FlashDecoding (4x less latent DRAM, ZERO cross-warp reduce!)\n"
+"    // Taut v12: 4-Head-Grouped half4-Vectorized Zero-Spill Latent MLA FlashDecoding (4x less latent DRAM, ZERO cross-warp reduce!)\n"
 "    uint32_t h0 = blockIdx.x * 4u, b = blockIdx.y, sp = blockIdx.z;\n"
 "    if (h0 >= n_heads || b >= batch_b || sp >= n_splits) return;\n"
 "    uint32_t lid = threadIdx.x, wid = lid >> 5, lane = lid & 31u;\n"
@@ -7389,7 +7389,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v12 Round 2: Zero-Spill BQ=8, BK=16 Causal Paged FlashAttention-2 Prefill (NO register spill!)\n"
+"// Taut v12 Round 2: Zero-Spill BQ=8, BK=16 Causal Paged FlashAttention-2 Prefill (NO register spill!)\n"
 "extern \"C\" __global__ void cm_flash_prefill_paged_fp16(\n"
 "    const float* q, const half* k_cache, const half* v_cache, float* ctx,\n"
 "    const uint32_t* pos_arr, const uint32_t* slot_arr, const int32_t* block_table,\n"
@@ -7652,7 +7652,7 @@ static const char* kCuMoeSrc =
 "        if (c2 < d_head) ctx[cb + c2] = o12 * inv; if (c3 < d_head) ctx[cb + c3] = o13 * inv; }\n"
 "}\n"
 "\n"
-"// Tenon v13 P0b: True FP16 Tensor Core Paged FlashAttention-2 Prefill (`mma.sync.aligned.m16n8k16.f32.f16.f16.f32`)\n"
+"// Taut v13 P0b: True FP16 Tensor Core Paged FlashAttention-2 Prefill (`mma.sync.aligned.m16n8k16.f32.f16.f16.f32`)\n"
 "// Compile-time DH template (ZERO register spill!), BQ=64, BK=32, 128 thr = 4 warps (16Q/warp), 4-lane quad online softmax!\n"
 "#if __CUDA_ARCH__ >= 800\n"
 "template <uint32_t DH>\n"
@@ -7960,7 +7960,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v8: Hardware FP16 Tensor Core 2-Stage cp.async Marlin Kernels\n"
+"// Taut v8: Hardware FP16 Tensor Core 2-Stage cp.async Marlin Kernels\n"
 "//   (Q4_K, Q6_K, FP8_E4M3, MXFP4) + Batched Paged Latent MLA + Grouped MoE!\n"
 "// =========================================================================\n"
 "extern \"C\" __global__ void cm_gemm_q4k_marlin(const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,\n"
@@ -8216,7 +8216,7 @@ static const char* kCuMoeSrc =
 "    uint32_t tr = lid >> 2, g = lid & 3u, c0 = g * 8u, gr = r0 + tr;\n"
 "    const uint8_t* wrow = w + (uint64_t)(gr < out_dim ? gr : (out_dim - 1u)) * rb;\n"
 "#if __CUDA_ARCH__ >= 890\n"
-"    // Tenon v9: Native Ada/Hopper FP8 (e4m3 x e4m3) mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (2x Tensor Core throughput!)\n"
+"    // Taut v9: Native Ada/Hopper FP8 (e4m3 x e4m3) mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 (2x Tensor Core throughput!)\n"
 "    __shared__ float sXf[2][32][32];\n"
 "    __shared__ uint8_t sX[32][36];\n"
 "    __shared__ uint8_t sW[32][36];\n"
@@ -8708,7 +8708,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v9: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernel (EP=1 & 2D TPxEP!)\n"
+"// Taut v9: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernel (EP=1 & 2D TPxEP!)\n"
 "extern \"C\" __global__ void cm_moe_route_count_sort_b(\n"
 "    const float* rlogits, const float* exp_bias,\n"
 "    uint32_t* active_e, uint32_t* grp_off, uint32_t* grp_cnt,\n"
@@ -9063,7 +9063,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v11: Vectorized half2 Packing + Native sm_89 FP8 (e4m3 x e4m3) m16n8k32 Grouped MoE Mega-Kernel v3!\n"
+"// Taut v11: Vectorized half2 Packing + Native sm_89 FP8 (e4m3 x e4m3) m16n8k32 Grouped MoE Mega-Kernel v3!\n"
 "__device__ __forceinline__ void cm_mega_dequant8_f16(\n"
 "    const uint8_t* __restrict__ w, uint32_t row, uint32_t bk, uint32_t in_dim, uint32_t gtype, uint32_t c0, uint16_t* dst8\n"
 ") {\n"
@@ -9375,7 +9375,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v11: Native Ada/Hopper sm_89+ FP8 (e4m3 x e4m3) mma.sync.aligned.m16n8k32 Grouped MoE Mega-Kernel v3!\n"
+"// Taut v11: Native Ada/Hopper sm_89+ FP8 (e4m3 x e4m3) mma.sync.aligned.m16n8k32 Grouped MoE Mega-Kernel v3!\n"
 "extern \"C\" __global__ void cm_moe_grouped_gu_swiglu_mega_fp8_tc(\n"
 "    const uint8_t* cache_base, const float* x, float* h_grp,\n"
 "    const uint32_t* active_e, const uint32_t* grp_off, const uint32_t* grp_cnt,\n"
@@ -9620,7 +9620,7 @@ static const char* kCuMoeSrc =
 "    dst_x[(uint64_t)b * dm + d] += sum;\n"
 "}\n"
 "\n"
-"// Tenon v9: Mixed-Batch Heterogeneous Multi-Tenant LoRA BGMV (S-LoRA / Punica single-launch!)\n"
+"// Taut v9: Mixed-Batch Heterogeneous Multi-Tenant LoRA BGMV (S-LoRA / Punica single-launch!)\n"
 "struct CmLoraBgmvTable {\n"
 "    uint64_t a_ptrs[8];\n"
 "    uint64_t b_ptrs[8];\n"
@@ -9661,7 +9661,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// =========================================================================\n"
-"// Tenon v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA Kernels\n"
+"// Taut v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA Kernels\n"
 "// =========================================================================\n"
 "extern \"C\" __global__ void cm_q_gate_split(const float* q_raw, float* q_out, float* gate_out, uint32_t n_heads, uint32_t d_head, uint32_t batch_b) {\n"
 "    uint32_t qdim = n_heads * d_head;\n"
@@ -9720,7 +9720,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v17 P1: Pre-normalize Q/K (in-place in qkv_conv) + Precompute GDN decay g & beta once per head (eliminates 32x redundant compute & 1 CTA barrier/tok!)\n"
+"// Taut v17 P1: Pre-normalize Q/K (in-place in qkv_conv) + Precompute GDN decay g & beta once per head (eliminates 32x redundant compute & 1 CTA barrier/tok!)\n"
 "extern \"C\" __global__ void cm_gdn_prep_qkgb(float* __restrict__ qkv_conv, float* __restrict__ alpha_buf, float* __restrict__ beta_buf,\n"
 "                                            const float* __restrict__ ssm_a, const float* __restrict__ dt_bias,\n"
 "                                            uint32_t n_k_heads, uint32_t n_v_heads, uint32_t d_k, uint32_t qkv_dim, uint32_t batch_b) {\n"
@@ -9754,7 +9754,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v17 P1: 8-Cols/CTA (2x Q/K reuse, 2 barriers/tok instead of 3!) Gated DeltaNet Recurrence Kernel\n"
+"// Taut v17 P1: 8-Cols/CTA (2x Q/K reuse, 2 barriers/tok instead of 3!) Gated DeltaNet Recurrence Kernel\n"
 "extern \"C\" __global__ void cm_gdn_step_batch(const float* __restrict__ qkv_conv, const float* __restrict__ g_buf,\n"
 "                                             const float* __restrict__ beta_buf, const float* __restrict__ ssm_a,\n"
 "                                             const float* __restrict__ dt_bias, float4* __restrict__ ssm_state,\n"
@@ -9833,7 +9833,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v18 P1A: Chunkwise Parallel WY-Representation Gated DeltaNet Prefill (C=32 tokens/chunk, 16x fewer barriers!)\n"
+"// Taut v18 P1A: Chunkwise Parallel WY-Representation Gated DeltaNet Prefill (C=32 tokens/chunk, 16x fewer barriers!)\n"
 "// Stage 1: Per-(chunk, head) precompute T = (I + M)^{-1} diag(beta) [32x32], causal P = (Q K^T) * exp(L_i - L_j) [32x32], L [32].\n"
 "extern \"C\" __global__ void cm_gdn_wy_prep(const float* __restrict__ qkv_conv, const float* __restrict__ g_buf,\n"
 "                                          const float* __restrict__ beta_buf, float* __restrict__ wy_buf,\n"
@@ -10052,7 +10052,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v15 P2: 2-Stage Parallel 64-CTA Argmax for Large Vocabs (262K Gemma-3, 248K Qwen3.5, 128K Llama-3!)\n"
+"// Taut v15 P2: 2-Stage Parallel 64-CTA Argmax for Large Vocabs (262K Gemma-3, 248K Qwen3.5, 128K Llama-3!)\n"
 "extern \"C\" __global__ void cm_argmax_stage1_f32(const float* __restrict__ logits, float* __restrict__ p_val, uint32_t* __restrict__ p_idx, uint32_t vocab) {\n"
 "    uint32_t lid = threadIdx.x, wid = lid >> 5, lane = lid & 31u, stride = 64u * 256u;\n"
 "    float bv = -1e30f; uint32_t bi = 0u;\n"
@@ -10088,7 +10088,7 @@ static const char* kCuMoeSrc =
 "    if (lid == 0u) out_idx[0] = (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) ? si[1] : si[0];\n"
 "}\n"
 "\n"
-"// Tenon v15 P3: Qwen3.5-MoE / Qwen3-Next Shared-Expert Sigmoid Gate (`x += sigmoid(dot(w, xn)) * sh_out`)\n"
+"// Taut v15 P3: Qwen3.5-MoE / Qwen3-Next Shared-Expert Sigmoid Gate (`x += sigmoid(dot(w, xn)) * sh_out`)\n"
 "extern \"C\" __global__ void cm_shexp_gate_add(const uint8_t* w_gate, const float* xn, const float* sh_out, float* x_res,\n"
 "                                             uint32_t dm, uint32_t gtype, uint32_t batch_b) {\n"
 "    uint32_t b = blockIdx.x; if (b >= batch_b) return;\n"
@@ -10108,7 +10108,7 @@ static const char* kCuMoeSrc =
 "    for (uint32_t i = lid; i < dm; i += 256u) x_res[base + i] = fmaf(g, sh_out[base + i], x_res[base + i]);\n"
 "}\n"
 "\n"
-"// Tenon v16 P3: High-Occupancy 1-Row/Warp Vectorized B<4 + 32M x 32N Single-Barrier FP16 Tensor Core OpenAI gpt-oss Grouped MoE Mega-Kernels!\n"
+"// Taut v16 P3: High-Occupancy 1-Row/Warp Vectorized B<4 + 32M x 32N Single-Barrier FP16 Tensor Core OpenAI gpt-oss Grouped MoE Mega-Kernels!\n"
 "extern \"C\" __global__ void cm_moe_grouped_gu_oai_b1(\n"
 "    const uint8_t* cache_base, const float* x, float* h_grp,\n"
 "    const uint32_t* active_e, const uint32_t* grp_off, const uint32_t* grp_cnt,\n"
@@ -10391,7 +10391,7 @@ static const char* kCuMoeSrc =
 "}\n"
 "\n"
 "// ============================================================================\n"
-"// Tenon v17 P1: Native Q8_1 + DP4A (B<8) & 32M x 64N x 32K INT8 TC MMQ (B>=8)\n"
+"// Taut v17 P1: Native Q8_1 + DP4A (B<8) & 32M x 64N x 32K INT8 TC MMQ (B>=8)\n"
 "// Grouped MoE Mega-Kernels for MXFP4 (exact 2x E2M1 prmt), Q4_K, Q5_K, Q4_0,\n"
 "// Q4_1, Q5_0, Q8_0, Q6_K + Blackwell sm_100 Hook + DeepSeek-V3.2 DSA!\n"
 "// ============================================================================\n"
@@ -10744,7 +10744,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v18 P1B: 64M x 64N x 32K (256 thr = 8 Warps, 1-Barrier Ping-Pong SMEM, Parallel Gate||Up Unpack!) Grouped MoE MMQ Mega-Kernels!\n"
+"// Taut v18 P1B: 64M x 64N x 32K (256 thr = 8 Warps, 1-Barrier Ping-Pong SMEM, Parallel Gate||Up Unpack!) Grouped MoE MMQ Mega-Kernels!\n"
 "extern \"C\" __global__ void cm_moe_grouped_gu_swiglu_mmq(\n"
 "    const uint8_t* __restrict__ cache_base, const CmQ8_1* __restrict__ xq8, float* __restrict__ h_grp,\n"
 "    const uint32_t* __restrict__ active_e, const uint32_t* __restrict__ grp_off, const uint32_t* __restrict__ grp_cnt,\n"
@@ -11030,7 +11030,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v18 P1B: 64M x 64N x 32K (256 thr, 1-Barrier Ping-Pong, Parallel Gate||Up Unpack!) OpenAI gpt-oss MXFP4 Grouped MoE\n"
+"// Taut v18 P1B: 64M x 64N x 32K (256 thr, 1-Barrier Ping-Pong, Parallel Gate||Up Unpack!) OpenAI gpt-oss MXFP4 Grouped MoE\n"
 "extern \"C\" __global__ void cm_moe_grouped_gu_oai_mmq(\n"
 "    const uint8_t* __restrict__ cache_base, const CmQ8_1* __restrict__ xq8, float* __restrict__ h_grp,\n"
 "    const uint32_t* __restrict__ active_e, const uint32_t* __restrict__ grp_off, const uint32_t* __restrict__ grp_cnt,\n"
@@ -11333,7 +11333,7 @@ static const char* kCuMoeSrc =
 "    (void)dw; (void)hq8; (void)y_grp; (void)down_bias; (void)has_db;\n"
 "#endif\n"
 "}\n"
-// Tenon v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer Top-K + Sparse Latent MLA!
+// Taut v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer Top-K + Sparse Latent MLA!
 "\n"
 "extern \"C\" __global__ void cm_dsa_indexer_topk(\n"
 "    const float* __restrict__ q_idx, const half* __restrict__ k_idx, const float* __restrict__ w_idx,\n"
@@ -11413,7 +11413,7 @@ static const char* kCuMoeSrc =
 "    for (uint32_t i = lid; i < kv_r && idx < 8u; i += 128u, idx++) oh[i] = acc[idx] * inv_l;\n"
 "}\n"
 "\n"
-"// Tenon v19 P1: Full-Rate Blackwell (sm_120/sm_100) + Ada/Hopper (sm_89+) FP8 (e4m3 x e4m3) 1-Barrier Tensor Core Suite!\n"
+"// Taut v19 P1: Full-Rate Blackwell (sm_120/sm_100) + Ada/Hopper (sm_89+) FP8 (e4m3 x e4m3) 1-Barrier Tensor Core Suite!\n"
 "// On Blackwell sm_120, INT8 MMA runs at half-rate while FP8 e4m3 x e4m3 runs at FULL 2x rate with ZERO I2F cast overhead,\n"
 "// and ALL Q4_0 / Q4_1 / Q4_K / Q5_K (centered q-16) / MXFP4 (e2m1) / FP8_E4M3 weights are 100% EXACT in e4m3!\n"
 "extern \"C\" __global__ void cm_quant_fp8_1_b(const float* __restrict__ x, CmQ8_1* __restrict__ out, uint32_t in_dim, uint32_t batch_b) {\n"
@@ -11579,7 +11579,7 @@ static const char* kCuMoeSrc =
 "    }\n"
 "}\n"
 "\n"
-"// Tenon v19 P1: Full-Rate Blackwell/Ada 128M x 64N x 64K 1-Barrier Ping-Pong Dense Q4_0 FP8 (e4m3 x e4m3) Tensor Core GEMM!\n"
+"// Taut v19 P1: Full-Rate Blackwell/Ada 128M x 64N x 64K 1-Barrier Ping-Pong Dense Q4_0 FP8 (e4m3 x e4m3) Tensor Core GEMM!\n"
 "extern \"C\" __global__ void cm_gemm_q4_fp8_m128(const uint8_t* __restrict__ w, const CmQ8_1* __restrict__ xfp8, float* __restrict__ y,\n"
 "                                               uint32_t out_dim, uint32_t in_dim, uint32_t batch_b, uint32_t add_res, uint32_t split_k) {\n"
 "#if __CUDA_ARCH__ >= 890\n"
@@ -11718,7 +11718,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v19 P1: Full-Rate Blackwell/Ada 64M x 64N x 32K 1-Barrier Ping-Pong FP8 (e4m3 x e4m3) Grouped MoE Mega-Kernels!\n"
+"// Taut v19 P1: Full-Rate Blackwell/Ada 64M x 64N x 32K 1-Barrier Ping-Pong FP8 (e4m3 x e4m3) Grouped MoE Mega-Kernels!\n"
 "extern \"C\" __global__ void cm_moe_grouped_gu_swiglu_fp8_mmq(\n"
 "    const uint8_t* __restrict__ cache_base, const CmQ8_1* __restrict__ xfp8, float* __restrict__ h_grp,\n"
 "    const uint32_t* __restrict__ active_e, const uint32_t* __restrict__ grp_off, const uint32_t* __restrict__ grp_cnt,\n"
@@ -12211,7 +12211,7 @@ static const char* kCuMoeSrc =
 "#endif\n"
 "}\n"
 "\n"
-"// Tenon v19 P1: Native NVIDIA Blackwell sm_120a / sm_100a Hardware MXFP4 (kind::mxf4.block_scale.scale_vec::2X m16n8k64)!\n"
+"// Taut v19 P1: Native NVIDIA Blackwell sm_120a / sm_100a Hardware MXFP4 (kind::mxf4.block_scale.scale_vec::2X m16n8k64)!\n"
 "#if (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL) || defined(__CUDA_ARCH_SPECIFIC__)) && (__CUDA_ARCH__ >= 1000) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))\n"
 "#  define CM_HAVE_BW_MXFP4_HW 1\n"
 "#else\n"
@@ -12252,7 +12252,7 @@ static const char* kCuMoeSrc =
 "    out_d[lane * 4u + 2u] = d2; out_d[lane * 4u + 3u] = d3;\n"
 "}\n"
 "\n"
-"// Tenon v19 P1: Native Blackwell sm_120a Hardware MXFP4 (e2m1 x e2m1 + ue8m0, m16n8k64) Dense GEMM Kernel!\n"
+"// Taut v19 P1: Native Blackwell sm_120a Hardware MXFP4 (e2m1 x e2m1 + ue8m0, m16n8k64) Dense GEMM Kernel!\n"
 "// Zero weight dequantization: directly feeds raw GGUF MXFP4 nibbles + ue8m0 block scales into Blackwell FP4 Tensor Cores!\n"
 "__device__ __forceinline__ uint8_t cm_f32_to_e2m1_nib(float v) {\n"
 "    uint32_t s = (v < 0.0f) ? 8u : 0u;\n"
@@ -12376,7 +12376,7 @@ static char* cm_compile_ptx(const char* src) {
     strcpy(tmp_dir, "/tmp/");
 #endif
     char cache_path[384], cu_path[384], bin_path[384], err_path[384], cmd[1024];
-    snprintf(cache_path, sizeof(cache_path), "%stenon_cumoe_cache_%016llx_sm%d%d%s.cubin",
+    snprintf(cache_path, sizeof(cache_path), "%staut_cumoe_cache_%016llx_sm%d%d%s.cubin",
              tmp_dir, (unsigned long long)src_h, g_cu.cc_major, g_cu.cc_minor, arch_sfx);
     if (cm_access_r(cache_path) == 0) {
         FILE* cf = fopen(cache_path, "rb");
@@ -12396,9 +12396,9 @@ static char* cm_compile_ptx(const char* src) {
             fclose(cf);
         }
     }
-    snprintf(cu_path, sizeof(cu_path), "%stenon_cumoe_%d.cu", tmp_dir, cm_getpid());
-    snprintf(bin_path, sizeof(bin_path), "%stenon_cumoe_%d.cubin", tmp_dir, cm_getpid());
-    snprintf(err_path, sizeof(err_path), "%stenon_cumoe_nvcc.err", tmp_dir);
+    snprintf(cu_path, sizeof(cu_path), "%staut_cumoe_%d.cu", tmp_dir, cm_getpid());
+    snprintf(bin_path, sizeof(bin_path), "%staut_cumoe_%d.cubin", tmp_dir, cm_getpid());
+    snprintf(err_path, sizeof(err_path), "%staut_cumoe_nvcc.err", tmp_dir);
     FILE* f = fopen(cu_path, "wb");
     if (f) {
         fwrite(src, 1, src_len, f);
@@ -12446,7 +12446,7 @@ static char* cm_compile_ptx(const char* src) {
     }
     if (!g_cu.nvrtcCreateProgram) return NULL;
     nvrtcProgram prog = NULL;
-    if (g_cu.nvrtcCreateProgram(&prog, src, "tenon_cumoe.cu", 0, NULL, NULL) != NVRTC_SUCCESS) return NULL;
+    if (g_cu.nvrtcCreateProgram(&prog, src, "taut_cumoe.cu", 0, NULL, NULL) != NVRTC_SUCCESS) return NULL;
     char arch_opt[32];
     snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", g_cu.cc_major, g_cu.cc_minor);
     const char* opts[3] = {
@@ -12462,7 +12462,7 @@ static char* cm_compile_ptx(const char* src) {
         g_cu.nvrtcGetProgramLogSize(prog, &lsz);
         if (lsz > 1) {
             char* log = (char*)malloc(lsz);
-            if (log) { g_cu.nvrtcGetProgramLog(prog, log); fprintf(stderr, "[tenon-cuda-stream] NVRTC err:\n%s\n", log); free(log); }
+            if (log) { g_cu.nvrtcGetProgramLog(prog, log); fprintf(stderr, "[taut-cuda-stream] NVRTC err:\n%s\n", log); free(log); }
         }
         g_cu.nvrtcDestroyProgram(&prog);
         return NULL;
@@ -12477,7 +12477,7 @@ static char* cm_compile_ptx(const char* src) {
 
 static int cm_load_dev_kernels(CmDevCtx* dc, const void* bin) {
     if (g_cu.cuModuleLoadData(&dc->mod, bin) != CUDA_SUCCESS) return 0;
-    #define LK(dst, nm) if (g_cu.cuModuleGetFunction(&dc->dst, dc->mod, nm) != CUDA_SUCCESS) { fprintf(stderr, "[tenon-cuda-stream] missing %s\n", nm); return 0; }
+    #define LK(dst, nm) if (g_cu.cuModuleGetFunction(&dc->dst, dc->mod, nm) != CUDA_SUCCESS) { fprintf(stderr, "[taut-cuda-stream] missing %s\n", nm); return 0; }
     LK(k_embed, "cm_embed_lookup");
     LK(k_embed_ind, "cm_embed_lookup_ind");
     LK(k_rmsnorm, "cm_rmsnorm");
@@ -12720,11 +12720,11 @@ int64_t tn_cumoe_init(void) {
     if (g_cu.ready) return 1;
 #if defined(_WIN32)
     g_cu.libcuda = CM_DLOPEN("nvcuda.dll");
-    if (!g_cu.libcuda) { fprintf(stderr, "[tenon-cuda-stream] nvcuda.dll not found\n"); return 0; }
+    if (!g_cu.libcuda) { fprintf(stderr, "[taut-cuda-stream] nvcuda.dll not found\n"); return 0; }
 #else
     g_cu.libcuda = CM_DLOPEN("libcuda.so.1");
     if (!g_cu.libcuda) g_cu.libcuda = CM_DLOPEN("libcuda.so");
-    if (!g_cu.libcuda) { fprintf(stderr, "[tenon-cuda-stream] libcuda.so.1 not found\n"); return 0; }
+    if (!g_cu.libcuda) { fprintf(stderr, "[taut-cuda-stream] libcuda.so.1 not found\n"); return 0; }
 #endif
 
     g_cu.cuInit               = (fn_cuInit)cm_sym(g_cu.libcuda, "cuInit", NULL);
@@ -12814,12 +12814,12 @@ int64_t tn_cumoe_init(void) {
     }
 
     char* ptx = cm_compile_ptx(kCuMoeSrc);
-    if (!ptx) { fprintf(stderr, "[tenon-cuda-stream] failed to compile CUDA kernels\n"); return 0; }
+    if (!ptx) { fprintf(stderr, "[taut-cuda-stream] failed to compile CUDA kernels\n"); return 0; }
     g_cu.compiled_bin = ptx;
 
     g_cu.gpus[0].dev = g_cu.dev; g_cu.gpus[0].ctx = g_cu.ctx; g_cu.gpus[0].vram_bytes = g_cu.vram_bytes;
     snprintf(g_cu.gpus[0].dev_name, sizeof(g_cu.gpus[0].dev_name), "%s", g_cu.dev_name);
-    if (!cm_load_dev_kernels(&g_cu.gpus[0], ptx)) { fprintf(stderr, "[tenon-cuda-stream] GPU 0 kernel load failed\n"); return 0; }
+    if (!cm_load_dev_kernels(&g_cu.gpus[0], ptx)) { fprintf(stderr, "[taut-cuda-stream] GPU 0 kernel load failed\n"); return 0; }
     g_cu.mod = g_cu.gpus[0].mod;
     g_cu.d_xq8 = g_cu.gpus[0].d_xq8;
 
@@ -12885,8 +12885,8 @@ int64_t tn_cumoe_init(void) {
     COPY_K(k_argmax);
     #undef COPY_K
 
-    // Tenon v12/v19: Zero-Link Dynamic cuBLAS Tensor Core Auto-Discovery (Linux libcublas.so.12 / Windows cublas64_12.dll)!
-    const char* cub_env = getenv("TENON_CUDA_CUBLAS");
+    // Taut v12/v19: Zero-Link Dynamic cuBLAS Tensor Core Auto-Discovery (Linux libcublas.so.12 / Windows cublas64_12.dll)!
+    const char* cub_env = getenv("TAUT_CUDA_CUBLAS");
     if (!(cub_env && atoi(cub_env) == 0)) {
         const char* cub_paths[] = {
 #if defined(_WIN32)
@@ -12917,7 +12917,7 @@ int64_t tn_cumoe_init(void) {
 
     // Zero-Link Dynamic NCCL Auto-Discovery (`dlopen("libnccl.so.2")`) for Multi-GPU TP & EP (Linux)!
 #if !defined(_WIN32)
-    const char* nccl_env = getenv("TENON_NCCL");
+    const char* nccl_env = getenv("TAUT_NCCL");
     if (!(nccl_env && atoi(nccl_env) == 0)) {
         const char* nccl_paths[] = {
             "libnccl.so.2", "libnccl.so",
@@ -12960,7 +12960,7 @@ int64_t tn_cumoe_init(void) {
         }
     }
     if (g_cu.cuDeviceCanAccessPeer && g_cu.cuCtxEnablePeerAccess) {
-        const char* p2p_env = getenv("TENON_TP_P2P");
+        const char* p2p_env = getenv("TAUT_TP_P2P");
         int force_p2p = p2p_env ? atoi(p2p_env) : -1;
         for (int a = 0; a < g_cu.n_gpus; a++) {
             if (!g_cu.gpus[a].ready) continue;
@@ -13016,25 +13016,25 @@ int64_t tn_cumoe_init(void) {
         if (!g_cu.p2p_matrix[0][1]) cm_setenv("NCCL_P2P_DISABLE", "1");
     }
 
-    const char* fdp = getenv("TENON_CUDA_FAST_DP4A");
+    const char* fdp = getenv("TAUT_CUDA_FAST_DP4A");
     g_cu.fast_dp4a = (fdp && atoi(fdp) == 0) ? 0 : 1;
-    const char* bf16_e = getenv("TENON_CUDA_BF16_GEMM");
+    const char* bf16_e = getenv("TAUT_CUDA_BF16_GEMM");
     g_cu.bf16_gemm_mode = bf16_e ? atoi(bf16_e) : 0;
-    const char* ar16_e = getenv("TENON_TP_BF16_AR");
+    const char* ar16_e = getenv("TAUT_TP_BF16_AR");
     g_cu.tp_bf16_ar = (ar16_e && atoi(ar16_e) == 0) ? 0 : 1;
-    const char* q8lm_e = getenv("TENON_CUDA_Q8_LM_MODE");
+    const char* q8lm_e = getenv("TAUT_CUDA_Q8_LM_MODE");
     g_cu.q8_lm_mode = q8lm_e ? atoi(q8lm_e) : 0;
-    const char* q4m_e = getenv("TENON_Q4_MMQ_MODE");
+    const char* q4m_e = getenv("TAUT_Q4_MMQ_MODE");
     g_cu.q4_mmq_mode = q4m_e ? atoi(q4m_e) : 0;
-    const char* mdis_e = getenv("TENON_CUDA_MOE_MMQ");
+    const char* mdis_e = getenv("TAUT_CUDA_MOE_MMQ");
     g_cu.moe_mmq_disable = (mdis_e && atoi(mdis_e) == 0) ? 1 : 0;
-    const char* gchk_e = getenv("TENON_GDN_CHUNK");
+    const char* gchk_e = getenv("TAUT_GDN_CHUNK");
     g_cu.gdn_chunk_disable = (gchk_e && atoi(gchk_e) == 0) ? 1 : 0;
     g_cu.is_blackwell = (g_cu.cc_major >= 10) ? 1 : 0;
-    const char* f8m_e = getenv("TENON_CUDA_FP8_MMQ");
+    const char* f8m_e = getenv("TAUT_CUDA_FP8_MMQ");
     int sm_num = g_cu.cc_major * 10 + g_cu.cc_minor;
     g_cu.use_fp8_mmq = (sm_num >= 89) ? (f8m_e ? (atoi(f8m_e) != 0 ? 1 : 0) : g_cu.is_blackwell) : 0;
-    const char* bw4_e = getenv("TENON_BW_FP4");
+    const char* bw4_e = getenv("TAUT_BW_FP4");
     g_cu.use_bw_fp4 = (g_cu.is_blackwell && bw4_e && atoi(bw4_e) != 0) ? 1 : 0;
     g_cu.ready = 1;
     return 1;
@@ -13073,7 +13073,7 @@ typedef struct {
     int is_mla;
     CmWeightRef wq_a, q_a_norm, wq_b, wkv_a, kv_a_norm, wkv_b, wk_b, wv_b;
     CUdeviceptr mla_wuk_f16, mla_wuv_f16;
-    CmWeightRef dsa_wq, dsa_wk, dsa_w; // Tenon v17: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer weights
+    CmWeightRef dsa_wq, dsa_wk, dsa_w; // Taut v17: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer weights
     int has_dsa;
     CmWeightRef bq, bk, bv, bo; int has_qkv_bias, has_wo_bias;
     CmWeightRef attn_sinks; int has_attn_sinks; // OpenAI gpt-oss learnable per-head attention sinks
@@ -13081,7 +13081,7 @@ typedef struct {
     CmWeightRef ffn_norm;
     CmWeightRef post_attn_norm; // Gemma-2 / Gemma-3 post-attention RMSNorm
     CmWeightRef post_ffn_norm;  // Gemma-2 / Gemma-3 post-FFN RMSNorm
-    // Tenon v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA
+    // Taut v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA
     int is_gdn;
     int is_gated_attn;
     CmWeightRef gdn_qkv, gdn_gate, gdn_conv1d, gdn_alpha, gdn_beta, gdn_a, gdn_dt_bias, gdn_norm, gdn_out;
@@ -13119,7 +13119,7 @@ typedef struct {
     int is_mla;
     CmWeightRef wq_a, q_a_norm, wq_b, wkv_a, kv_a_norm, wkv_b, wk_b, wv_b;
     CUdeviceptr mla_wuk_f16, mla_wuv_f16;
-    CmWeightRef dsa_wq, dsa_wk, dsa_w; // Tenon v17: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer weights
+    CmWeightRef dsa_wq, dsa_wk, dsa_w; // Taut v17: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer weights
     int has_dsa;
     CUdeviceptr k_cache, v_cache, k_cache_base, v_cache_base;
     size_t kv_slot_bytes;
@@ -13183,8 +13183,8 @@ typedef struct {
     int n_expert_groups, n_group_used;
     int kv_lora_rank, q_lora_rank, v_head_dim;
     int max_ctx, kv_quant_q8, fast_dp4a;
-    int sliding_window, attn_sink; // Tenon v10: SWA + Attention Sink
-    // Tenon v14/v15 P3: Gemma-2 / Gemma-3, Qwen3.5 Hybrid GDN+MoE, OpenAI gpt-oss (MXFP4) & Multi-GPU TP!
+    int sliding_window, attn_sink; // Taut v10: SWA + Attention Sink
+    // Taut v14/v15 P3: Gemma-2 / Gemma-3, Qwen3.5 Hybrid GDN+MoE, OpenAI gpt-oss (MXFP4) & Multi-GPU TP!
     int is_gemma3, use_geglu, sliding_window_pattern, is_gpt_oss, tp_kv_repl, cur_skip_attn_norm;
     float embed_scale, rope_theta_swa, query_pre_attn_scalar, attn_logit_softcap, final_logit_softcap;
     float swiglu_oai_alpha, swiglu_oai_limit;
@@ -13231,7 +13231,7 @@ typedef struct {
     CmEpRank* ep;
     int hybrid_2d_mode; // 1 = True 2D Hybrid TP x EP on MoE (Attention sharded across TP + Experts sharded across EP!)
 
-    // Tenon v16 P1: Multi-GPU Pipeline Parallelism (`TENON_PP_SIZE=2..8`, 1 BF16 transfer/boundary + Causal Micro-Batch Wavefront!)
+    // Taut v16 P1: Multi-GPU Pipeline Parallelism (`TAUT_PP_SIZE=2..8`, 1 BF16 transfer/boundary + Causal Micro-Batch Wavefront!)
     int pp_size;
     int pp_start[CM_MAX_TP];
     int pp_end[CM_MAX_TP];
@@ -13243,7 +13243,7 @@ typedef struct {
     size_t pp_bf16_cap;
     int pp_logits_cap;
 
-    // Tenon v7: 2D/3D MRoPE spatial position + Zero-Copy Runtime Multi-Adapter GGUF LoRA + Batched Argmax
+    // Taut v7: 2D/3D MRoPE spatial position + Zero-Copy Runtime Multi-Adapter GGUF LoRA + Batched Argmax
     int has_mrope;
     int mrope_sections[3];
     int mrope_pos[3];
@@ -13267,7 +13267,7 @@ typedef struct {
     CUdeviceptr d_argmax_batch;
     uint32_t* h_argmax_batch;
 
-    // Tenon v6: Native MTP Full-Block Predictor + PagedAttention 16-Token Block-Table + Tree-Verify
+    // Taut v6: Native MTP Full-Block Predictor + PagedAttention 16-Token Block-Table + Tree-Verify
     CmLayer* mtp_layer;
     int has_mtp_layer;
     CUdeviceptr d_last_hidden;
@@ -13287,7 +13287,7 @@ typedef struct {
     CUdeviceptr d_pa_bt, d_cb_tok, d_cb_pos, d_cb_slot, d_batch_logits;
     int batch_logits_cap;
     CUdeviceptr d_tree_depth, d_tree_mask;
-    // Tenon v10/v11: Single-GPU & Multi-GPU TP=2..8 CUDA Graphs Cache + FlashDecoding Split-KV + CUDA IPC PD
+    // Taut v10/v11: Single-GPU & Multi-GPU TP=2..8 CUDA Graphs Cache + FlashDecoding Split-KV + CUDA IPC PD
     int cb_graph_enabled;
     int64_t cb_graph_replays;
     int64_t cb_graph_captured;
@@ -13421,7 +13421,7 @@ typedef struct {
     float* h_pxn;
     float* h_pcpu_accum;
 
-    // Tenon v18: Unified Multi-Platform Async Storage-to-GPU IO HAL (GDS / raw Linux io_uring / IOCP / F_RDADVISE)
+    // Taut v18: Unified Multi-Platform Async Storage-to-GPU IO HAL (GDS / raw Linux io_uring / IOCP / F_RDADVISE)
     TnIoEngine io_eng;
 
     // Persistent host staging worker pool (zero pthread_create/join overhead per layer!)
@@ -15496,7 +15496,7 @@ static void cm_cpu_pool_start(CmModel* m) {
     int nt = 32;
     int cg = cm_detect_cgroup_vcpus();
     if (cg > 0 && cg < nt) nt = cg;
-    const char* env_t = getenv("TENON_CPU_THREADS");
+    const char* env_t = getenv("TAUT_CPU_THREADS");
     if (env_t && atoi(env_t) > 0) nt = atoi(env_t);
 #if defined(_WIN32)
     SYSTEM_INFO si;
@@ -15824,7 +15824,7 @@ static void cm_tp_load_row_shard(CmModel* m, CmWeightRef* dst_w, int r, const Cm
     m->core_vram_bytes += (int64_t)sb;
 }
 
-// Tenon v15 P3: Exact 3-slice [Q_r | K_r | V_r] head-sharding for Qwen3.5 GDN `attn_qkv.weight` & `ssm_conv1d.weight`!
+// Taut v15 P3: Exact 3-slice [Q_r | K_r | V_r] head-sharding for Qwen3.5 GDN `attn_qkv.weight` & `ssm_conv1d.weight`!
 static void cm_tp_load_gdn_3slice(CmModel* m, CmWeightRef* dst_w, int r, const CmTensorInfo* ti) {
     int P = m->tp_size;
     CmDevCtx* dc = &g_cu.gpus[m->tp[r].dev_idx];
@@ -16162,7 +16162,7 @@ static void cm_tp_launch_gemv_dc(CmDevCtx* dc, CUstream st, CUdeviceptr w, uint3
     cm_tp_launch_gemv_dc_ex(dc, st, w, gtype, x, y, out_dim, in_dim, add_res, 0);
 }
 
-// Tenon v12/v15 P1: Overflow-Free L2-Resident (24 MiB Slab) Dynamic cuBLAS BF16/FP16 Tensor Core GEMM!
+// Taut v12/v15 P1: Overflow-Free L2-Resident (24 MiB Slab) Dynamic cuBLAS BF16/FP16 Tensor Core GEMM!
 static int cm_launch_cublas_qgemm_dc(CmDevCtx* dc, CUstream st, CUdeviceptr w, uint32_t gtype,
                                      CUdeviceptr x, CUdeviceptr y, uint32_t out_dim, uint32_t in_dim,
                                      uint32_t B, uint32_t add_res) {
@@ -16257,7 +16257,7 @@ static int cm_launch_cublas_qgemm_dc(CmDevCtx* dc, CUstream st, CUdeviceptr w, u
     return 1;
 }
 
-// Tenon v17/v19: Deterministic Split-K Roofline Launcher for Bank-Conflict-Free ldmatrix.x4 Q4_0 MMQ (INT8 on Ada, Full-Rate FP8 e4m3 on Blackwell!)
+// Taut v17/v19: Deterministic Split-K Roofline Launcher for Bank-Conflict-Free ldmatrix.x4 Q4_0 MMQ (INT8 on Ada, Full-Rate FP8 e4m3 on Blackwell!)
 static void cm_launch_q4_mmq_splitk_dc(CmDevCtx* dc, CUstream st, CUdeviceptr w, CUdeviceptr y,
                                        uint32_t out_dim, uint32_t in_dim, uint32_t B, uint32_t add_res, int use_fp8_tc) {
     int use_m128_128 = (!use_fp8_tc && B >= 65u && dc->k_gemm_q4_mmq_m128_128 != NULL && g_cu.q4_mmq_mode == 128) ? 1 : 0;
@@ -16311,14 +16311,14 @@ static void cm_tp_launch_gemm_dc_ex(CmDevCtx* dc, CUstream st, CUdeviceptr w, ui
                                     uint32_t out_dim, uint32_t in_dim, uint32_t B, uint32_t add_res, int xq8_ready) {
     if (B == 1u) { cm_tp_launch_gemv_dc_ex(dc, st, w, gtype, x, y, out_dim, in_dim, add_res, xq8_ready ? dc->d_xq8 : 0); return; }
     if (g_cu.bf16_gemm_mode == 1 && B >= 32u && cm_launch_cublas_qgemm_dc(dc, st, w, gtype, x, y, out_dim, in_dim, B, add_res)) return;
-    // Tenon v19 P1: Opt-in Native Blackwell sm_120a Hardware MXFP4 (kind::mxf4 m16n8k64) Dense GEMM
+    // Taut v19 P1: Opt-in Native Blackwell sm_120a Hardware MXFP4 (kind::mxf4 m16n8k64) Dense GEMM
     if (g_cu.use_bw_fp4 && gtype == CM_GGML_MXFP4 && B >= 16u && (in_dim & 63u) == 0u && dc->k_bw_mxfp4_gemm) {
         void* bwa[] = { &w, &x, &y, &out_dim, &in_dim, &B, &add_res };
         g_cu.cuLaunchKernel(dc->k_bw_mxfp4_gemm, (out_dim + 15u) / 16u, (B + 15u) / 16u, 1, 32, 1, 1, 0, st, bwa, NULL);
         return;
     }
     size_t xq8_need = (size_t)B * (size_t)(in_dim >> 5) * 48u;
-    // Tenon v19 P1: Full-Rate Blackwell/Ada FP8 (e4m3 x e4m3) 128M x 64N Dense Q4_0 GEMM!
+    // Taut v19 P1: Full-Rate Blackwell/Ada FP8 (e4m3 x e4m3) 128M x 64N Dense Q4_0 GEMM!
     if (g_cu.use_fp8_mmq && gtype == CM_GGML_Q4_0 && B >= 65u && (in_dim & 63u) == 0u &&
         dc->k_quant_fp8_1_b && dc->k_gemm_q4_fp8_m128 && xq8_need <= dc->xq8_cap) {
         uint32_t nb = in_dim >> 5;
@@ -16437,7 +16437,7 @@ static void cm_tp_launch_gemm_dc(CmDevCtx* dc, CUstream st, CUdeviceptr w, uint3
 
 static int cm_use_nccl_for_payload(int nccl_ok, int p2p_ok, uint32_t n_elems) {
     if (!nccl_ok) return 0;
-    const char* f = getenv("TENON_FORCE_NCCL");
+    const char* f = getenv("TAUT_FORCE_NCCL");
     if (f && atoi(f) > 0) return 1;
     // Use NCCL automatically on NVLink/P2P fabrics OR large batched payloads (>64KB);
     // on non-P2P dual-socket SYS PCIe, small <=64KB decode vectors avoid NCCL SHM spin latency via Pinned-Host!
@@ -16815,7 +16815,7 @@ static int64_t cm_tp_forward_batch(CmModel* m, const int64_t* ids, uint32_t B, u
 }
 
 // ============================================================================
-// Tenon v7: True 2D Hybrid Parallelism (`TP Attention x EP Experts` on Multi-GPU MoE!)
+// Taut v7: True 2D Hybrid Parallelism (`TP Attention x EP Experts` on Multi-GPU MoE!)
 // Shards BOTH Attention heads/MLA/KV across TP AND MoE Experts across EP — ZERO weight duplication!
 // ============================================================================
 static int64_t cm_hybrid_2d_step(CmModel* m, int64_t tok_id, uint32_t pos) {
@@ -17024,7 +17024,7 @@ static int64_t cm_hybrid_2d_step(CmModel* m, int64_t tok_id, uint32_t pos) {
 }
 
 // ============================================================================
-// Public Exported C ABI for Tenon (`std/gpu/cuda/moe_stream_cuda.tn`)
+// Public Exported C ABI for Taut (`std/gpu/cuda/moe_stream_cuda.taut`)
 // ============================================================================
 static int cm_model_release_resources(CmModel* m, int64_t handle);
 
@@ -17103,22 +17103,22 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
     }
     m->dense_model = (m->n_experts <= 0) ? 1 : 0;
     {
-        const char* fdp = getenv("TENON_CUDA_FAST_DP4A");
+        const char* fdp = getenv("TAUT_CUDA_FAST_DP4A");
         g_cu.fast_dp4a = (fdp && atoi(fdp) == 0) ? 0 : 1;
         m->fast_dp4a = g_cu.fast_dp4a;
-        const char* ctx_e = getenv("TENON_MAX_CTX");
+        const char* ctx_e = getenv("TAUT_MAX_CTX");
         int ctx = (ctx_e && atoi(ctx_e) > 0) ? atoi(ctx_e) : CM_DEFAULT_SEQ;
         if (ctx > CM_MAX_SEQ) ctx = CM_MAX_SEQ;
         if (ctx < 128) ctx = 128;
         m->max_ctx = ctx;
-        const char* kvq_e = getenv("TENON_KV_QUANT");
+        const char* kvq_e = getenv("TAUT_KV_QUANT");
         if (kvq_e && (strcmp(kvq_e, "q4") == 0 || strcmp(kvq_e, "q4_0") == 0 || strcmp(kvq_e, "3") == 0)) m->kv_quant_q8 = 3;
         else if (kvq_e && (strcmp(kvq_e, "fp8") == 0 || strcmp(kvq_e, "fp8_e4m3") == 0 || strcmp(kvq_e, "2") == 0)) m->kv_quant_q8 = 2;
         else if (kvq_e && (strcmp(kvq_e, "q8") == 0 || strcmp(kvq_e, "q8_0") == 0 || strcmp(kvq_e, "1") == 0)) m->kv_quant_q8 = 1;
         else if (kvq_e && (strcmp(kvq_e, "fp16") == 0 || strcmp(kvq_e, "0") == 0)) m->kv_quant_q8 = 0;
         else m->kv_quant_q8 = (m->max_ctx > 2048 && !m->is_gpt_oss) ? 1 : 0;
-        // Tenon v18 P3: VRAM-aware PagedAttention KV pool auto-sizing (512 blocks = 8,192 tok pool on >=16GB GPUs, keeping FP16 KV!)
-        const char* kvb_e = getenv("TENON_KV_BLOCKS");
+        // Taut v18 P3: VRAM-aware PagedAttention KV pool auto-sizing (512 blocks = 8,192 tok pool on >=16GB GPUs, keeping FP16 KV!)
+        const char* kvb_e = getenv("TAUT_KV_BLOCKS");
         if (kvb_e && atoi(kvb_e) > 0) {
             int req_ctx = atoi(kvb_e) * CM_PA_BLOCK_SIZE;
             if (req_ctx > CM_MAX_SEQ) req_ctx = CM_MAX_SEQ;
@@ -17126,19 +17126,19 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
         } else if (!ctx_e && g_cu.vram_bytes >= (16ull << 30) && m->n_layers <= 48 && !m->is_qwen35 && m->max_ctx < 8192) {
             m->max_ctx = 8192;
         }
-        const char* swa_e = getenv("TENON_SLIDING_WINDOW");
+        const char* swa_e = getenv("TAUT_SLIDING_WINDOW");
         if (swa_e && atoi(swa_e) >= 0) m->sliding_window = atoi(swa_e);
-        const char* sink_e = getenv("TENON_ATTN_SINK");
+        const char* sink_e = getenv("TAUT_ATTN_SINK");
         m->attn_sink = (sink_e && atoi(sink_e) > 0) ? atoi(sink_e) : 0;
-        const char* cg_e = getenv("TENON_CUDA_GRAPH");
+        const char* cg_e = getenv("TAUT_CUDA_GRAPH");
         m->cb_graph_enabled = (cg_e && atoi(cg_e) == 0) ? 0 : 1;
-        const char* tpg_e = getenv("TENON_TP_GRAPH");
+        const char* tpg_e = getenv("TAUT_TP_GRAPH");
         m->tp_graph_enabled = (tpg_e && atoi(tpg_e) == 0) ? 0 : m->cb_graph_enabled;
-        const char* fd_e = getenv("TENON_FLASH_DECODE");
+        const char* fd_e = getenv("TAUT_FLASH_DECODE");
         m->fd_enabled = (fd_e && atoi(fd_e) == 0) ? 0 : 1;
-        const char* fdm_e = getenv("TENON_FLASH_DECODE_MIN_LEN");
+        const char* fdm_e = getenv("TAUT_FLASH_DECODE_MIN_LEN");
         m->fd_min_len = (fdm_e && atoi(fdm_e) > 0) ? atoi(fdm_e) : 512;
-        const char* fds_e = getenv("TENON_FLASH_DECODE_SPLITS");
+        const char* fds_e = getenv("TAUT_FLASH_DECODE_SPLITS");
         if (fds_e && atoi(fds_e) >= 2 && atoi(fds_e) <= CM_FD_MAX_SPLITS) {
             m->fd_splits = atoi(fds_e);
             m->fd_splits_forced = 1;
@@ -17146,20 +17146,20 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
             m->fd_splits = 8;
             m->fd_splits_forced = 0;
         }
-        const char* mla_e = getenv("TENON_MLA_LATENT_KV");
+        const char* mla_e = getenv("TAUT_MLA_LATENT_KV");
         m->mla_latent_kv = (mla_e && atoi(mla_e) == 0) ? 0 : 1;
-        const char* kvs_e = getenv("TENON_KV_SLOTS");
+        const char* kvs_e = getenv("TAUT_KV_SLOTS");
         m->n_kv_slots = (kvs_e && atoi(kvs_e) > 1) ? atoi(kvs_e) : 1;
         if (m->n_kv_slots > 16) m->n_kv_slots = 16;
         m->cur_kv_slot = 0;
         m->slot_ctx = m->max_ctx / m->n_kv_slots;
         if (m->slot_ctx < 64) { m->n_kv_slots = 1; m->slot_ctx = m->max_ctx; }
         int req_tp = 1;
-        const char* tp_e = getenv("TENON_TP_SIZE");
+        const char* tp_e = getenv("TAUT_TP_SIZE");
         if (tp_e && atoi(tp_e) > 1) req_tp = atoi(tp_e);
         if (req_tp > g_cu.n_gpus) req_tp = g_cu.n_gpus;
         int req_ep = 1;
-        const char* ep_e = getenv("TENON_EP_SIZE");
+        const char* ep_e = getenv("TAUT_EP_SIZE");
         if (ep_e && atoi(ep_e) > 1) req_ep = atoi(ep_e);
         if (req_ep > g_cu.n_gpus) req_ep = g_cu.n_gpus;
         int all_rdy_tp = 1;
@@ -17181,7 +17181,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
                    m->n_experts > 0 && (m->n_experts % req_ep == 0) &&
                    (m->n_heads % req_tp == 0) && (m->n_kv % req_tp == 0) &&
                    (m->d_ff_dense <= 0 || m->d_ff_dense % req_tp == 0)) {
-            // Tenon v7: True Co-Located 2D Hybrid Parallelism (TP Attention x EP Experts!)
+            // Taut v7: True Co-Located 2D Hybrid Parallelism (TP Attention x EP Experts!)
             m->tp_size = req_tp;
             m->ep_size = req_ep;
             m->ep_exp_per_rank = m->n_experts / req_ep;
@@ -17196,7 +17196,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
             m->ep_exp_per_rank = m->n_experts;
         }
         int req_pp = 1;
-        const char* pp_e = getenv("TENON_PP_SIZE");
+        const char* pp_e = getenv("TAUT_PP_SIZE");
         if (pp_e && atoi(pp_e) > 1) req_pp = atoi(pp_e);
         if (req_pp > g_cu.n_gpus) req_pp = g_cu.n_gpus;
         int all_rdy_pp = 1;
@@ -17835,7 +17835,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
                     g_cu.cuCtxSetCurrent(g_cu.gpus[r].ctx);
                     if (g_cu.cuMemAlloc(&m->ep[r].cache_dptr[L], cbytes_r) != CUDA_SUCCESS) {
                         free(tmp_exp); g_cu.cuCtxSetCurrent(g_cu.ctx);
-                        fprintf(stderr, "[tenon-cuda-stream] EP GPU %d OOM allocating layer %d (%zu MiB)\n", r, L, cbytes_r >> 20);
+                        fprintf(stderr, "[taut-cuda-stream] EP GPU %d OOM allocating layer %d (%zu MiB)\n", r, L, cbytes_r >> 20);
                         goto load_fail;
                     }
                     if (tmp_exp) {
@@ -17853,11 +17853,11 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
             } else {
                 size_t cbytes = (size_t)m->cache_slots_per_layer * (size_t)ly->slot_stride_bytes;
                 if (g_cu.cuMemAlloc(&ly->cache_dptr, cbytes) != CUDA_SUCCESS) {
-                    fprintf(stderr, "[tenon-cuda-stream] VRAM OOM allocating layer %d cache (%zu MiB)\n", L, cbytes >> 20);
+                    fprintf(stderr, "[taut-cuda-stream] VRAM OOM allocating layer %d cache (%zu MiB)\n", L, cbytes >> 20);
                     goto load_fail;
                 }
                 if (m->resident_mode) {
-                    // Tenon v7: Preload ALL resident experts directly into VRAM (`slot == eid`) -> ZERO-sync GPU fast-path!
+                    // Taut v7: Preload ALL resident experts directly into VRAM (`slot == eid`) -> ZERO-sync GPU fast-path!
                     uint8_t* tmp_exp = (uint8_t*)malloc((size_t)ly->slot_stride_bytes);
                     if (tmp_exp) {
                         for (int eid = 0; eid < m->n_experts; eid++) {
@@ -18059,7 +18059,7 @@ int64_t tn_cumoe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int
         }
     }
 
-    // Tenon v6: Initialize MTP hidden state + PagedAttention 16-Token Block-Table + Tree-Verify GPU buffers!
+    // Taut v6: Initialize MTP hidden state + PagedAttention 16-Token Block-Table + Tree-Verify GPU buffers!
     if (m->has_mtp || m->has_mtp_layer) {
         g_cu.cuMemAlloc(&m->d_last_hidden, (size_t)m->d_model * 4u);
         g_cu.cuMemAlloc(&m->d_mtp_cat,     (size_t)m->d_model * 8u);
@@ -18510,7 +18510,7 @@ int64_t tn_cumoe_step(int64_t handle, int64_t tok_id, int64_t pos) {
         // During prefill (before reset), populate empty VRAM slots; during decode, NEVER stall on PCIe!
         if (hybrid_ram && n_misses > 0 && (m->decode_phase || !has_empty_slot)) {
             // =================================================================
-            // TENON v3 HETEROGENEOUS ZERO-STALL HYBRID PATH:
+            // TAUT v3 HETEROGENEOUS ZERO-STALL HYBRID PATH:
             //   1. GPU (1,008 GB/s GDDR6X): SharedExp + ALL VRAM Hits
             //   2. CPU (32-Thread AVX2 INT8 vpmaddubsw, 180+ GB/s DDR4): ALL Misses IN PLACE!
             //   3. Merge 16 KB FP32 partial sum -> GPU + launch Attn(L+1)
@@ -19227,7 +19227,7 @@ static void launch_dense_ffn_batch(CmModel* m, CUstream st,
     if (B == 1u && gt == ut && !has_lora && g_cu.fast_dp4a &&
         (gt == CM_GGML_Q4_0 || gt == CM_GGML_Q8_0 || gt == CM_GGML_Q5_0 ||
          ((gt == CM_GGML_Q4_K || gt == CM_GGML_Q5_K) && (dm & 255u) == 0u))) {
-        // Tenon v13/v14: Universal Fused Gate+Up+(SwiGLU|GEGLU) -> Direct Q8_1 -> DP4A Down!
+        // Taut v13/v14: Universal Fused Gate+Up+(SwiGLU|GEGLU) -> Direct Q8_1 -> DP4A Down!
         if (!ffn_q8_ready) launch_quant_q8_1(st, m->d_pxn, dm);
         int dt_ok = (dt == CM_GGML_Q4_0 || dt == CM_GGML_Q4_1 || dt == CM_GGML_Q8_0 || dt == CM_GGML_Q5_0 ||
                      ((dt == CM_GGML_Q4_K || dt == CM_GGML_Q5_K || dt == CM_GGML_Q6_K) && (d_ff & 255u) == 0u));
@@ -19641,10 +19641,10 @@ int64_t tn_cumoe_auto_plan(int64_t path_cstr, double max_vram_gb, int64_t max_ct
     size_t free_v = 0, tot_v = g_cu.vram_bytes;
     if (g_cu.cuMemGetInfo) g_cu.cuMemGetInfo(&free_v, &tot_v);
     uint64_t hw_vram = (free_v > (1024ull * 1024 * 1024)) ? (uint64_t)free_v : (uint64_t)tot_v;
-    const char* tp_e = getenv("TENON_TP_SIZE");
+    const char* tp_e = getenv("TAUT_TP_SIZE");
     int tp_sz = (tp_e && atoi(tp_e) > 1 && dense) ? atoi(tp_e) : 1;
     if (tp_sz > g_cu.n_gpus) tp_sz = g_cu.n_gpus;
-    const char* ep_e = getenv("TENON_EP_SIZE");
+    const char* ep_e = getenv("TAUT_EP_SIZE");
     int ep_sz = (ep_e && atoi(ep_e) > 1 && !dense) ? atoi(ep_e) : 1;
     if (ep_sz > g_cu.n_gpus) ep_sz = g_cu.n_gpus;
     int mult_g = (tp_sz > ep_sz) ? tp_sz : ep_sz;
@@ -19654,7 +19654,7 @@ int64_t tn_cumoe_auto_plan(int64_t path_cstr, double max_vram_gb, int64_t max_ct
     int64_t ctx = (max_ctx > 0) ? max_ctx : CM_DEFAULT_SEQ;
     if (ctx > CM_MAX_SEQ) ctx = CM_MAX_SEQ;
     int kv_q8 = (kv_mode == 1) ? 1 : (kv_mode == 0 ? 0 : (ctx > 2048 ? 1 : 0));
-    const char* mla_e = getenv("TENON_MLA_LATENT_KV");
+    const char* mla_e = getenv("TAUT_MLA_LATENT_KV");
     int mla_lat = (probe.kv_lora_rank > 0 && !(mla_e && atoi(mla_e) == 0)) ? 1 : 0;
     uint64_t kv_b = mla_lat
         ? ((uint64_t)probe.n_layers * (uint64_t)ctx * (uint64_t)(probe.kv_lora_rank + (probe.rope_dim > 0 ? probe.rope_dim : 64)) * 2ull)
@@ -20067,9 +20067,9 @@ double tn_cumoe_last_timing_ms(int64_t handle, int64_t which) {
 
 
 // =========================================================================
-// Tenon v6: PagedAttention 16-Token Block-Table KV + Zero-Copy COW Fork + Continuous Batching (`step_batch`)
+// Taut v6: PagedAttention 16-Token Block-Table KV + Zero-Copy COW Fork + Continuous Batching (`step_batch`)
 // =========================================================================
-// Tenon v17 P3: Engine-Level Content-Hashed Radix PagedKV Prefix Cache (APC)
+// Taut v17 P3: Engine-Level Content-Hashed Radix PagedKV Prefix Cache (APC)
 // Survives slot eviction via LRU retention of refcnt==0 cached physical blocks!
 // =========================================================================
 static uint64_t cm_pa_hash_block(uint64_t parent_hash, const int64_t* toks) {
@@ -20514,7 +20514,7 @@ int64_t tn_cumoe_dsa_self_test(int64_t seq_len_i, int64_t top_k_i) {
     return (idx_ok && max_err < 1e-2f) ? 1 : 0;
 }
 
-// Tenon v18 P6: Native Blackwell sm_120a Hardware MXFP4/NVFP4 Tensor Core Verification (returns 1=HW MMA pass, 2=SW E2M1 pass, 0=fail)
+// Taut v18 P6: Native Blackwell sm_120a Hardware MXFP4/NVFP4 Tensor Core Verification (returns 1=HW MMA pass, 2=SW E2M1 pass, 0=fail)
 int64_t tn_cumoe_nvfp4_self_test(void) {
     if (!g_cu.ready && !tn_cumoe_init()) return 0;
     if (!g_cu.k_nvfp4_probe) return 0;
@@ -20581,7 +20581,7 @@ static void launch_layer_attn_paged_batch(CmModel* m, CUstream st, int L, uint32
     uint32_t sink = m->attn_sink > 0 ? (uint32_t)m->attn_sink : 0u;
     int has_qkv_lora = (m->active_lora > 0 || m->use_batch_lora);
 
-    // Tenon v14 P3: Native Qwen3.5 Hybrid Gated DeltaNet (GDN) Linear-Time Recurrence Layer!
+    // Taut v14 P3: Native Qwen3.5 Hybrid Gated DeltaNet (GDN) Linear-Time Recurrence Layer!
     if (ly->is_gdn && ly->gdn_qkv.dptr && ly->gdn_out.dptr) {
         uint32_t qkv_dim = (uint32_t)ly->gdn_qkv.ne1;
         uint32_t v_dim   = (uint32_t)ly->gdn_out.ne0;
@@ -20663,7 +20663,7 @@ static void launch_layer_attn_paged_batch(CmModel* m, CUstream st, int L, uint32
         }
     }
 
-    // Tenon v8: Native Batched PagedAttention Compressed Latent MLA (DeepSeek-V2/V3/R1)!
+    // Taut v8: Native Batched PagedAttention Compressed Latent MLA (DeepSeek-V2/V3/R1)!
     if (is_mla_active) {
         uint32_t nh = (uint32_t)m->n_heads, dh = (uint32_t)m->d_head, rd = (uint32_t)m->rope_dim;
         uint32_t vd = (uint32_t)m->v_head_dim, kv_r = (uint32_t)(m->kv_lora_rank > 0 ? m->kv_lora_rank : 512);
@@ -20906,7 +20906,7 @@ static inline int cm_moe_can_mmq(uint32_t gt, uint32_t in_dim) {
     return 0;
 }
 
-// Tenon v9/v17: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernel (Native Q8_1+DP4A B<8 & 32M x 64N INT8 TC MMQ B>=8!)
+// Taut v9/v17: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernel (Native Q8_1+DP4A B<8 & 32M x 64N INT8 TC MMQ B>=8!)
 static void cm_run_grouped_moe_ffn_layer(CmModel* m, CUstream st, int L, uint32_t B) {
     CmLayer* ly = &m->layers[L];
     uint32_t dm = (uint32_t)m->d_model, df = (uint32_t)m->d_ff_exp, ne = (uint32_t)m->n_experts, tk = (uint32_t)m->top_k;
@@ -21069,8 +21069,8 @@ static void cm_run_grouped_moe_ffn_layer(CmModel* m, CUstream st, int L, uint32_
     m->moe_mega_launches++;
 }
 
-// Tenon v8/v11: Multi-GPU TP=2..8 & 2D Hybrid TP x EP PagedAttention Continuous Batching
-//   + Multi-GPU Persistent CUDA Graphs (`TENON_TP_GRAPH=1`) + Split-KV FlashDecoding + Mega-Kernel v3!
+// Taut v8/v11: Multi-GPU TP=2..8 & 2D Hybrid TP x EP PagedAttention Continuous Batching
+//   + Multi-GPU Persistent CUDA Graphs (`TAUT_TP_GRAPH=1`) + Split-KV FlashDecoding + Mega-Kernel v3!
 static void cm_tp_paged_forward_body(CmModel* m, uint32_t B, int need_batch_argmax) {
     int P = m->tp_size;
     uint32_t dm = (uint32_t)m->d_model, nh_l = (uint32_t)(m->n_heads / P);
@@ -21107,7 +21107,7 @@ static void cm_tp_paged_forward_body(CmModel* m, uint32_t B, int need_batch_argm
             uint32_t shw = (B > 1u) ? 1u : 0u;
             CUdeviceptr anw = tl->attn_norm.dptr;
 
-            // Tenon v15 P3: Multi-GPU Head-Sharded Qwen3.5 GDN Layer!
+            // Taut v15 P3: Multi-GPU Head-Sharded Qwen3.5 GDN Layer!
             if (tl->is_gdn && tl->gdn_qkv.dptr && tl->gdn_out.dptr) {
                 uint32_t qkv_dim_l = (uint32_t)tl->gdn_qkv.ne1;
                 uint32_t v_dim_l   = (uint32_t)tl->gdn_out.ne0;
@@ -21789,7 +21789,7 @@ static int64_t cm_tp_paged_forward_batch(CmModel* m, const int64_t* ids, const u
             }
         }
         g_cu.cuCtxSetCurrent(g_cu.ctx);
-        fprintf(stderr, "[tenon-cuda] tp_graph capture fallback for B=%u use_fd=%d (nccl=%d p2p=%d)\n", B, use_fd, m->tp_nccl_ok, m->tp_p2p_ok);
+        fprintf(stderr, "[taut-cuda] tp_graph capture fallback for B=%u use_fd=%d (nccl=%d p2p=%d)\n", B, use_fd, m->tp_nccl_ok, m->tp_p2p_ok);
         m->tp_graph_enabled = 0;
     }
 
@@ -21811,7 +21811,7 @@ static int64_t cm_tp_paged_forward_batch(CmModel* m, const int64_t* ids, const u
 }
 
 // =========================================================================
-// Tenon v16 P1: Multi-GPU Pipeline Parallelism (`TENON_PP_SIZE=2..8`) with
+// Taut v16 P1: Multi-GPU Pipeline Parallelism (`TAUT_PP_SIZE=2..8`) with
 // Concurrent Causal Micro-Batch Wavefront Pipelining (Zero-NVLink PCIe Roofline!)
 // =========================================================================
 static void cm_free_dptr(CUdeviceptr* p);
@@ -22034,7 +22034,7 @@ static void cm_pp_run_stage(CmModel* m, int r, uint32_t B) {
 static int64_t cm_pp_paged_prefill(CmModel* m, int slot, const int64_t* ids, int64_t n_toks, int64_t start_pos) {
     int P = m->pp_size;
     int mb_sz = (n_toks >= 128) ? 64 : (int)n_toks;
-    const char* mb_e = getenv("TENON_PP_MB");
+    const char* mb_e = getenv("TAUT_PP_MB");
     if (mb_e && atoi(mb_e) >= 16) mb_sz = atoi(mb_e);
     if (mb_sz > CM_PREFILL_MAX_B) mb_sz = CM_PREFILL_MAX_B;
     if (mb_sz > (int)n_toks) mb_sz = (int)n_toks;
@@ -22336,7 +22336,7 @@ int64_t tn_cumoe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr
 
     uint32_t dm = (uint32_t)m->d_model, gt = m->tok_embd.ggml_type, v = (uint32_t)m->vocab_size;
 
-    // Tenon v10/v11: Device-Side Persistent Decode Graphs (`CUDA Graphs`, keyed by (B, lora_sig, use_fd)!)
+    // Taut v10/v11: Device-Side Persistent Decode Graphs (`CUDA Graphs`, keyed by (B, lora_sig, use_fd)!)
     int can_graph = (m->resident_mode && m->tok_embd.dptr && m->cb_graph_enabled && g_cu.k_embed_batch &&
                      g_cu.cuStreamBeginCapture && g_cu.cuStreamEndCapture && g_cu.cuGraphLaunch &&
                      (g_cu.cuGraphInstantiateWithFlags || g_cu.cuGraphInstantiate));
@@ -22484,7 +22484,7 @@ int64_t tn_cumoe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr
     return (int64_t)B;
 }
 
-// Tenon v8: Native Zero-Migration In-Slot Speculative Verification directly on PagedAttention `slot_id`
+// Taut v8: Native Zero-Migration In-Slot Speculative Verification directly on PagedAttention `slot_id`
 // (Works across 1x Dense, Multi-GPU TP=2..8, Latent MLA, EP=1 MoE, and 2D TP x EP with ZERO KV migration!)
 int64_t tn_cumoe_paged_verify_batch(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos, int64_t out_argmax_ptr) {
     if (!cm_handle_usable(handle) || !tok_ids_ptr || !out_argmax_ptr || n_toks <= 0) return 0;
@@ -22619,7 +22619,7 @@ int64_t tn_cumoe_paged_prefill(int64_t handle, int64_t slot_id, int64_t tok_ids_
 }
 
 // =========================================================================
-// Tenon v9: PagedKV Multimodal Embedding Prefill (`tn_cumoe_paged_step_embd`)
+// Taut v9: PagedKV Multimodal Embedding Prefill (`tn_cumoe_paged_step_embd`)
 // + Disaggregated Prefill-Decode (PD) PagedKV Block Serialization & Transfer!
 // =========================================================================
 int64_t tn_cumoe_step_embd(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos);
@@ -22692,7 +22692,7 @@ typedef struct {
     uint32_t reserved;
     uint64_t payload_bytes;
     uint64_t checksum;    // FNV-1a 64-bit over payload
-} TenonCuKvBlobHeader;
+} TautCuKvBlobHeader;
 
 static uint64_t cm_fnv1a64(const uint8_t* p, size_t n) {
     uint64_t h = 14695981039346656037ull;
@@ -22711,7 +22711,7 @@ int64_t tn_cumoe_kv_slot_bytes(int64_t handle, int64_t slot_id, int64_t seq_len)
     int P = (m->tp_size > 1 && m->tp) ? m->tp_size : 1;
     size_t blk_b = cm_pa_kv_block_bytes(m);
     size_t per_blk_all = blk_b * (is_mla_lat ? 1u : 2u) * (size_t)m->n_layers * (size_t)P;
-    return (int64_t)(sizeof(TenonCuKvBlobHeader) + (size_t)n_blks * per_blk_all);
+    return (int64_t)(sizeof(TautCuKvBlobHeader) + (size_t)n_blks * per_blk_all);
 }
 
 int64_t tn_cumoe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t out_ptr, int64_t cap_bytes) {
@@ -22727,7 +22727,7 @@ int64_t tn_cumoe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t seq_len
     int P = (m->tp_size > 1 && m->tp) ? m->tp_size : 1;
     size_t blk_b = cm_pa_kv_block_bytes(m);
     uint8_t* dst = (uint8_t*)(uintptr_t)out_ptr;
-    uint8_t* payload = dst + sizeof(TenonCuKvBlobHeader);
+    uint8_t* payload = dst + sizeof(TautCuKvBlobHeader);
     uint8_t* wp = payload;
     if (P > 1) {
         for (int r = 0; r < P; r++) {
@@ -22771,7 +22771,7 @@ int64_t tn_cumoe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t seq_len
         }
     }
     size_t pay_sz = (size_t)(wp - payload);
-    TenonCuKvBlobHeader hdr;
+    TautCuKvBlobHeader hdr;
     hdr.magic = 0x544E4B56u; hdr.version = 1u;
     hdr.n_layers = (uint32_t)m->n_layers; hdr.seq_len = (uint32_t)slen;
     hdr.n_blocks = (uint32_t)n_blks; hdr.block_size = (uint32_t)CM_PA_BLOCK_SIZE;
@@ -22786,11 +22786,11 @@ int64_t tn_cumoe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t seq_len
 
 int64_t tn_cumoe_kv_import_slot(int64_t handle, int64_t slot_id, int64_t in_ptr, int64_t n_bytes) {
     if (!cm_handle_usable(handle) || !in_ptr) return 0;
-    if (n_bytes < (int64_t)sizeof(TenonCuKvBlobHeader)) return 0;
+    if (n_bytes < (int64_t)sizeof(TautCuKvBlobHeader)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     const uint8_t* src = (const uint8_t*)(uintptr_t)in_ptr;
-    TenonCuKvBlobHeader hdr;
+    TautCuKvBlobHeader hdr;
     memcpy(&hdr, src, sizeof(hdr));
     if (hdr.magic != 0x544E4B56u || hdr.version != 1u) return 0;
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
@@ -22848,7 +22848,7 @@ int64_t tn_cumoe_kv_import_slot(int64_t handle, int64_t slot_id, int64_t in_ptr,
     return (int64_t)hdr.seq_len;
 }
 
-// Tenon v10/v19: Zero-Copy Shared-Memory (POSIX `shm_open`/`mmap` + Windows `CreateFileMappingA`) Disaggregated PD Transport
+// Taut v10/v19: Zero-Copy Shared-Memory (POSIX `shm_open`/`mmap` + Windows `CreateFileMappingA`) Disaggregated PD Transport
 int64_t tn_cumoe_kv_export_shm(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t shm_name_ptr) {
     if (!shm_name_ptr) return 0;
     const char* name = (const char*)(uintptr_t)shm_name_ptr;
@@ -22908,7 +22908,7 @@ int64_t tn_cumoe_kv_import_shm(int64_t handle, int64_t slot_id, int64_t shm_name
 #endif
 }
 
-// Tenon v10/v11: GPU-to-GPU Zero-Host-Bounce CUDA IPC (`cuIpcGetMemHandle`/`cuIpcOpenMemHandle`)
+// Taut v10/v11: GPU-to-GPU Zero-Host-Bounce CUDA IPC (`cuIpcGetMemHandle`/`cuIpcOpenMemHandle`)
 //   Supports BOTH 1x GPU (`version=1`) AND Multi-GPU `TP=2..8` Sharded IPC (`version=2`)!
 typedef struct {
     uint32_t magic;        // 0x544E4950u ("TNIP")
@@ -22924,11 +22924,11 @@ typedef struct {
     uint64_t payload_bytes;
     CUipcMemHandle ipc_handle;
     CUipcMemHandle tp_handles[CM_MAX_TP];
-} TenonCuKvIpcMeta;
+} TautCuKvIpcMeta;
 
 int64_t tn_cumoe_kv_export_ipc(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t out_meta_ptr, int64_t cap_bytes) {
     if (!cm_handle_usable(handle) || !out_meta_ptr) return 0;
-    if (!g_cu.cuIpcGetMemHandle || cap_bytes < (int64_t)sizeof(TenonCuKvIpcMeta)) return 0;
+    if (!g_cu.cuIpcGetMemHandle || cap_bytes < (int64_t)sizeof(TautCuKvIpcMeta)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     int slen = (seq_len > 0) ? (int)seq_len : m->pa_seq_len[s];
@@ -22939,7 +22939,7 @@ int64_t tn_cumoe_kv_export_ipc(int64_t handle, int64_t slot_id, int64_t seq_len,
     size_t blk_b = cm_pa_kv_block_bytes(m);
     size_t pay_sz = (size_t)n_blks * blk_b * (is_mla_lat ? 1u : 2u) * (size_t)m->n_layers;
     if (pay_sz == 0) return 0;
-    TenonCuKvIpcMeta meta;
+    TautCuKvIpcMeta meta;
     memset(&meta, 0, sizeof(meta));
     if (P > 1) {
         for (int r = 0; r < P; r++) {
@@ -23009,10 +23009,10 @@ int64_t tn_cumoe_kv_export_ipc(int64_t handle, int64_t slot_id, int64_t seq_len,
 
 int64_t tn_cumoe_kv_import_ipc(int64_t handle, int64_t slot_id, int64_t in_meta_ptr, int64_t n_bytes) {
     if (!cm_handle_usable(handle) || !in_meta_ptr) return 0;
-    if (!g_cu.cuIpcOpenMemHandle || !g_cu.cuIpcCloseMemHandle || n_bytes < (int64_t)sizeof(TenonCuKvIpcMeta)) return 0;
+    if (!g_cu.cuIpcOpenMemHandle || !g_cu.cuIpcCloseMemHandle || n_bytes < (int64_t)sizeof(TautCuKvIpcMeta)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
-    TenonCuKvIpcMeta meta;
+    TautCuKvIpcMeta meta;
     memcpy(&meta, (const void*)(uintptr_t)in_meta_ptr, sizeof(meta));
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     int P = (m->tp_size > 1 && m->tp) ? m->tp_size : 1;
@@ -23095,7 +23095,7 @@ int64_t tn_cumoe_kv_release_ipc(int64_t handle) {
     return 1;
 }
 
-// Tenon v11: Layer-Wise Streaming Pipelined Disaggregated PD (`TNKL` header, 1x GPU & TP=2..8!)
+// Taut v11: Layer-Wise Streaming Pipelined Disaggregated PD (`TNKL` header, 1x GPU & TP=2..8!)
 typedef struct {
     uint32_t magic;        // 0x544E4B4C ("TNKL")
     uint32_t version;      // 1
@@ -23109,7 +23109,7 @@ typedef struct {
     uint32_t blk_bytes;
     uint64_t payload_len;
     uint64_t fnv1a_hash;
-} TenonCuKvLayerHeader;
+} TautCuKvLayerHeader;
 
 int64_t tn_cumoe_kv_layer_bytes(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t layer_start, int64_t layer_count) {
     if (!cm_handle_usable(handle)) return 0;
@@ -23122,7 +23122,7 @@ int64_t tn_cumoe_kv_layer_bytes(int64_t handle, int64_t slot_id, int64_t seq_len
     int P = (m->tp_size > 1 && m->tp) ? m->tp_size : 1;
     size_t blk_b = cm_pa_kv_block_bytes(m);
     size_t pay = (size_t)P * (size_t)layer_count * (size_t)nb * blk_b * (is_mla_lat ? 1u : 2u);
-    return (int64_t)(sizeof(TenonCuKvLayerHeader) + pay);
+    return (int64_t)(sizeof(TautCuKvLayerHeader) + pay);
 }
 
 int64_t tn_cumoe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t seq_len, int64_t layer_start, int64_t layer_count, int64_t out_ptr, int64_t cap_bytes) {
@@ -23137,7 +23137,7 @@ int64_t tn_cumoe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t seq_le
     int P = (m->tp_size > 1 && m->tp) ? m->tp_size : 1;
     size_t blk_b = cm_pa_kv_block_bytes(m);
     uint8_t* dst = (uint8_t*)(uintptr_t)out_ptr;
-    uint8_t* pay = dst + sizeof(TenonCuKvLayerHeader);
+    uint8_t* pay = dst + sizeof(TautCuKvLayerHeader);
     uint8_t* wp = pay;
     if (P > 1) {
         for (int r = 0; r < P; r++) {
@@ -23181,7 +23181,7 @@ int64_t tn_cumoe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t seq_le
         }
     }
     size_t pay_sz = (size_t)(wp - pay);
-    TenonCuKvLayerHeader hdr;
+    TautCuKvLayerHeader hdr;
     hdr.magic = 0x544E4B4Cu; hdr.version = 1u;
     hdr.layer_start = (uint32_t)layer_start; hdr.layer_count = (uint32_t)layer_count;
     hdr.total_layers = (uint32_t)m->n_layers; hdr.n_tokens = (uint32_t)slen; hdr.n_blocks = (uint32_t)nb;
@@ -23194,11 +23194,11 @@ int64_t tn_cumoe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t seq_le
 
 int64_t tn_cumoe_kv_import_layer(int64_t handle, int64_t slot_id, int64_t in_ptr, int64_t n_bytes) {
     if (!cm_handle_usable(handle) || !in_ptr) return 0;
-    if ((size_t)n_bytes < sizeof(TenonCuKvLayerHeader)) return 0;
+    if ((size_t)n_bytes < sizeof(TautCuKvLayerHeader)) return 0;
     CmModel* m = &g_cm[handle];
     int s = (int)slot_id; if (s < 0 || s >= CM_PA_MAX_SEQS) return 0;
     const uint8_t* src = (const uint8_t*)(uintptr_t)in_ptr;
-    TenonCuKvLayerHeader hdr;
+    TautCuKvLayerHeader hdr;
     memcpy(&hdr, src, sizeof(hdr));
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     int P = (m->tp_size > 1 && m->tp) ? m->tp_size : 1;
@@ -23259,7 +23259,7 @@ int64_t tn_cumoe_kv_import_layer(int64_t handle, int64_t slot_id, int64_t in_ptr
     return (int64_t)hdr.n_tokens;
 }
 
-// Tenon v11: Standalone Native sm_89 FP8 (e4m3 x e4m3) m16n8k32 Grouped MoE Mega-Kernel v3 Self-Benchmark & Parity Check!
+// Taut v11: Standalone Native sm_89 FP8 (e4m3 x e4m3) m16n8k32 Grouped MoE Mega-Kernel v3 Self-Benchmark & Parity Check!
 // Compares Mega-v3 FP8 Tensor Core (`m16n8k32`) vs Mega-v2 FP16 Tensor Core (`m16n8k16`) & Scalar Mega-v1 on identical FP8_E4M3 MoE experts!
 int64_t tn_cumoe_bench_moe_fp8_tc(int64_t n_experts, int64_t batch_b, int64_t top_k, int64_t out_dim, int64_t in_dim, int64_t out_f64_ptr) {
     if (!g_cu.ready || !g_cu.k_moe_mega_gu_fp8_tc || !g_cu.k_moe_mega_down_fp8_tc || !out_f64_ptr) return 0;
@@ -23408,7 +23408,7 @@ int64_t tn_cumoe_bench_moe_fp8_tc(int64_t n_experts, int64_t batch_b, int64_t to
 }
 
 // =========================================================================
-// Tenon v6: Tree-Attention Speculative Verification (`verify_tree` + `commit_tree_path`)
+// Taut v6: Tree-Attention Speculative Verification (`verify_tree` + `commit_tree_path`)
 // =========================================================================
 static void launch_layer_attn_tree(CmModel* m, CUstream st, int L, uint32_t start_pos, uint32_t B, CUdeviceptr ring_base) {
     m->cur_exec_layer = L;
@@ -23609,7 +23609,7 @@ int64_t tn_cumoe_commit_tree_path(int64_t handle, int64_t path_nodes_ptr, int64_
 }
 
 // =========================================================================
-// Tenon v6: Native MTP (`nextn_layers`) Full-Block Forward Predictor (`tn_cumoe_mtp_predict`)
+// Taut v6: Native MTP (`nextn_layers`) Full-Block Forward Predictor (`tn_cumoe_mtp_predict`)
 // =========================================================================
 int64_t tn_cumoe_mtp_predict(int64_t handle, int64_t tok_id, int64_t pos) {
     if (!cm_handle_usable(handle)) return -1;
@@ -23664,7 +23664,7 @@ int64_t tn_cumoe_mtp_predict(int64_t handle, int64_t tok_id, int64_t pos) {
 }
 
 // =========================================================================
-// Tenon v6: Text Embeddings (`tn_cumoe_embed_text`) & Vision/Soft-Prompt Injection (`tn_cumoe_step_embd`)
+// Taut v6: Text Embeddings (`tn_cumoe_embed_text`) & Vision/Soft-Prompt Injection (`tn_cumoe_step_embd`)
 // =========================================================================
 int64_t tn_cumoe_embed_text(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks, int64_t out_f32_ptr, int64_t max_dim) {
     if (!cm_handle_usable(handle) || !tok_ids_ptr || !out_f32_ptr || n_toks <= 0) return 0;
@@ -23755,7 +23755,7 @@ int64_t tn_cumoe_step_embd(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs,
 }
 
 // =========================================================================
-// Tenon v6: Native Multimodal Vision Encoder (`mmproj` CLIP/SigLIP/SmolVLM GGUF on CUDA GPU!)
+// Taut v6: Native Multimodal Vision Encoder (`mmproj` CLIP/SigLIP/SmolVLM GGUF on CUDA GPU!)
 // =========================================================================
 #define CM_MMPROJ_MAX_MODELS 4
 #define CM_MMPROJ_MAX_LAYERS 48
@@ -24104,7 +24104,7 @@ int64_t tn_cumoe_mmproj_encode_rgb(int64_t mm_h, int64_t rgb_u8_ptr, int64_t wid
     }
     if (mm->post_ln_w.dptr) launch_vit_ln(st, mm->d_x, &mm->post_ln_w, &mm->post_ln_b, mm->d_x, dv, nt, mm->eps, mm->d_zero);
 
-    // Tenon v14 P2: 100% Single-Stream GPU Pixel-Shuffle + Projector (ZERO mid-pipeline sync/DtoH/HtoD!)
+    // Taut v14 P2: 100% Single-Stream GPU Pixel-Shuffle + Projector (ZERO mid-pipeline sync/DtoH/HtoD!)
     int out_dim = (mm->proj_dim > 0) ? mm->proj_dim : mm->d_vis;
     uint32_t grid_u = (uint32_t)grid, hcls_u = (uint32_t)(mm->has_cls ? 1u : 0u);
     if (mm->is_idefics3 && mm->mm_fc_w.dptr) {
@@ -24161,7 +24161,7 @@ int64_t tn_cumoe_mmproj_free(int64_t mm_h) {
 }
 
 // =========================================================================
-// Tenon v7: AnyRes High-Res Multi-Tile Vision + 2D/3D MRoPE + Zero-Copy GGUF LoRA Hot-Swapping
+// Taut v7: AnyRes High-Res Multi-Tile Vision + 2D/3D MRoPE + Zero-Copy GGUF LoRA Hot-Swapping
 // =========================================================================
 int64_t tn_cumoe_mmproj_encode_anyres(
     int64_t mm_h, int64_t rgb_u8_ptr, int64_t width, int64_t height,
@@ -24367,7 +24367,7 @@ int64_t tn_cumoe_lora_set(int64_t handle, int64_t lora_id, double scale) {
     return 1;
 }
 
-// Tenon v9: Per-Batch-Slot Heterogeneous Multi-Tenant LoRA Assignment (`S-LoRA / Punica BGMV`)!
+// Taut v9: Per-Batch-Slot Heterogeneous Multi-Tenant LoRA Assignment (`S-LoRA / Punica BGMV`)!
 int64_t tn_cumoe_lora_set_batch(int64_t handle, int64_t lora_ids_ptr, int64_t n_active) {
     if (!cm_handle_usable(handle)) return 0;
     CmModel* m = &g_cm[handle];
@@ -24428,7 +24428,7 @@ int64_t tn_cumoe_lora_info(int64_t handle, int64_t lora_id, int64_t field_id) {
 }
 
 // =========================================================================
-// Tenon v8: Auto 2D/3D MRoPE Grid (`tn_cumoe_step_embd_mrope`)
+// Taut v8: Auto 2D/3D MRoPE Grid (`tn_cumoe_step_embd_mrope`)
 // + Native Whisper 80-Bin Log-Mel Spectrogram & Audio Encoder (`tn_cumoe_audio_*`)!
 // =========================================================================
 int64_t tn_cumoe_step_embd_mrope(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos,
@@ -25032,7 +25032,7 @@ static int cm_model_release_resources(CmModel* m, int64_t handle) {
                 cm_free_dptr(&m->dense_ring_dptr[s]);
             } else {
                 gds_dereg_failed = 1;
-                fprintf(stderr, "[tenon-cuda-stream] error: cuFileBufDeregister failed for dense_ring_dptr[%d]; retaining VRAM ownership for retry\n", s);
+                fprintf(stderr, "[taut-cuda-stream] error: cuFileBufDeregister failed for dense_ring_dptr[%d]; retaining VRAM ownership for retry\n", s);
             }
         }
         if (m->dense_ring_host[s]) { g_cu.cuMemFreeHost(m->dense_ring_host[s]); m->dense_ring_host[s] = NULL; }

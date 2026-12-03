@@ -7,13 +7,13 @@
 
 ## 1. 从 `dast-os-kernel` 提取的真实系统第一性原理
 
-| `dast-os-kernel` 的架构铁律 | 原 Go + TLA+ 的实现代价 | Tenon 极简核心 + 标准库模板的破局点 |
+| `dast-os-kernel` 的架构铁律 | 原 Go + TLA+ 的实现代价 | Taut 极简核心 + 标准库模板的破局点 |
 | --- | --- | --- |
 | **正交三轴状态**（`Intent × Authority × Observed`） | 靠 `AGENTS.md` + `state-machines.json` 人工审阅 | 标准库 `ReconciledEntity` 模板 + 能力域字段写隔离，越权写编译期报错 |
 | **三窄写入接口**（`AuthorityTxn` / `EffectPort` / `ReceiptPort`） | 靠包边界单测与 DB 角色反复审计旁路 | 显式能力效应类型直接锁死写入入口 |
 | **六级全局物理锁序**（`LockClass`） | 靠 `LockOrder.tla` 抽样与手工核对 | 类型级锁序格 `AuthorityTxn[Held]`，反向取锁 L0 编译期拒绝 |
 | **防 ABA ACK（C05）与锁内授时（C07）** | 人工审查是否读前固定版本、是否错用锁前时钟 | 线性快照令牌 `ObservedDirty[E, R]` + `distinct type LockedMonotonicNow[Txn]` |
-| **Attempt 双围栏 + 未知恢复（R0–R5）** | 手写状态机 + 17 个 TLA+ 切片（仍可能与 Go 漂移） | `linear AdmittedAttempt` + 双引擎同源 `tenon modelcheck` 与实跑轨迹精化核验 |
+| **Attempt 双围栏 + 未知恢复（R0–R5）** | 手写状态机 + 17 个 TLA+ 切片（仍可能与 Go 漂移） | `linear AdmittedAttempt` + 双引擎同源 `taut modelcheck` 与实跑轨迹精化核验 |
 | **分布式同步分层**（`docs/11` & `docs/13`） | Go/React/Swift/Android 四端手抄同步协调器与背压/GC | 声明式视图+预算 → 约束求解绑定 **1 套通用参数化 `SyncKernel` + 4 种可扩展 `SyncArchetype`** + Wasm/Native 单源编译 |
 | **少版本化演进**（`docs/10`：`required ⊆ supported`） | 手工维护能力表、位图、领取/提交双重检查 | 与第 04 章融合，编译器自动推导能力子集并生成 Claim/Commit 双门禁 |
 
@@ -21,7 +21,7 @@
 
 ## 2. 标准库调和原语：三轴实体、锁序格、防 ABA 令牌与线性 Attempt
 
-```tenon
+```taut
 // 1. 声明全局物理锁序格（利用语言核心的序约束与精化，编译期强制全序）
 pub lock_lattice KernelLocks {
     L1_ConnectorSession < L2_Payer < L2_BudgetPermit
@@ -54,7 +54,7 @@ pub record EventSource {
 
 ### 编译期消除四类经典并发/分布式 Bug
 
-```tenon
+```taut
 // A. 静态锁序格：反向取锁直接 L0 编译报错
 pub fn lock[comptime Next LockLevel, E EntityAt[Next]](
     inout txn AuthorityTxn[Held],
@@ -89,7 +89,7 @@ match effect_port.execute(move attempt) {
 
 坚决避开两个陷阱：**绝不为 30 个业务模块推导生成 30 套私有协议**，也**绝不把高频 Token、持久列表、业务证据强塞进同一种范式**。
 
-Tenon 的架构是 **“1 套极简通用参数化同步微内核（`SyncKernel` + 单条 `MuxStream` + 单源 Wasm/Native `SyncCoordinator`）+ 4 种标准库可扩展已证明画像（`SyncArchetype`）+ 编译期约束求解器”**：
+Taut 的架构是 **“1 套极简通用参数化同步微内核（`SyncKernel` + 单条 `MuxStream` + 单源 Wasm/Native `SyncCoordinator`）+ 4 种标准库可扩展已证明画像（`SyncArchetype`）+ 编译期约束求解器”**：
 
 ```mermaid
 flowchart TD
@@ -100,7 +100,7 @@ flowchart TD
 
 ### 3.1 声明式视图与硬预算示例（`loom/Go` 语法）
 
-```tenon
+```taut
 // 1. 小型时间敏感投影 → 编译器自动推导绑定 SnapshotReplace (ETag + validUntil)
 @sync_view("device.surface")
 view DeviceSurfaceView from DeviceStateAuthority {
@@ -166,7 +166,7 @@ view ActiveTokenStream from EffectStreamProducer {
 
 同步画像不写死在编译器源码中，而是用标准库一等可验证协议模板定义：
 
-```tenon
+```taut
 pub protocol SyncArchetype FencedIncremental[V SyncViewSchema]
     // 1. 声明满足的约束空间（供编译器 Constraint Solver 匹配）
     satisfies {
@@ -181,7 +181,7 @@ pub protocol SyncArchetype FencedIncremental[V SyncViewSchema]
         type ItemDTO BoundedSize[V.max_item_bytes]
         pure fn fold_delta(diff V.SourceDiff) Batch[Upsert[ItemDTO] | Remove[Key] | Delete[Key]]
     }
-    // 3. 协议自身的形式化安全与活性公理（由 tenon modelcheck 一次性验证，全部适配模块自动继承！）
+    // 3. 协议自身的形式化安全与活性公理（由 taut modelcheck 一次性验证，全部适配模块自动继承！）
     laws {
         fault_model { crash, network_reorder, duplicate, drop_last_frame, journal_gc, epoch_switch }
 
@@ -208,17 +208,17 @@ pub protocol SyncArchetype FencedIncremental[V SyncViewSchema]
 
 1. **普通发布不升对象版本**：编译器从源码按 `read` / `execute` / `settle` / `write` 四个正交职责自动推导 `required(record, op)` 与 `supported(consumer, op)`（核心累计能力自动压缩为 `implementedThrough >= requiredLevel`，正交扩展自动投影为不可复用 bit 槽位）；
 2. **双门禁自动注入**：在 **Claim（路由）** 与 **Commit（锁内当前策略复验）** 两处自动生成 `required ⊆ supported` 检查；
-3. **新旧混跑乘积模型检验**：当通用 `SyncArchetype` 本身新增可选能力扩展时，`tenon modelcheck` 自动检验 `NewServer × OldClient` 与 `OldServer × NewClient` 乘积状态机是否仍保持原 `laws`，通过后才签发 `RollingCompatible` 构建回执。
+3. **新旧混跑乘积模型检验**：当通用 `SyncArchetype` 本身新增可选能力扩展时，`taut modelcheck` 自动检验 `NewServer × OldClient` 与 `OldServer × NewClient` 乘积状态机是否仍保持原 `laws`，通过后才签发 `RollingCompatible` 构建回执。
 
 ---
 
-## 6. 双引擎同源协议验证（`tenon modelcheck`，[ADR-0001 D10](adr/0001-architecture-decisions.md)）
+## 6. 双引擎同源协议验证（`taut modelcheck`，[ADR-0001 D10](adr/0001-architecture-decisions.md)）
 
 彻底终结“Go 业务代码 vs TLA+ 形式模型两张皮”：
 
 ```mermaid
 flowchart LR
-    SRC["唯一 Tenon 协议与状态机源码"] --> VIR["VIR (Verification & Protocol IR)"]
+    SRC["唯一 Taut 协议与状态机源码"] --> VIR["VIR (Verification & Protocol IR)"]
     VIR --> MC_FAST["1. 内置轻快 Rust 有界状态探索器\n(零 JVM 依赖, 秒级 IDE 反馈,\n违约轨迹直接映射回源码行号与变量值)"]
     VIR --> MC_TLA["2. 一等 TLA+ / Quint 导出与运行器\n(--backend tlc|apalache|quint,\n固化 .scope.json + 工具 SHA-256 深度与活性复核)"]
     VIR --> MC_MUT["3. 自动负控变异 + 实跑轨迹精化核验\n• 自动删围栏变异检验必打反例 (防空洞断言)\n• 将真实 DB/网络故障注入轨迹回放进模型核验 Refinement"]

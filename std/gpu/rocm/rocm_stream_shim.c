@@ -1,4 +1,4 @@
-// std/gpu/rocm/rocm_stream_shim.c — Tenon v19 Zero-SDK AMD ROCm/HIP Full LLM Compute & IO-Overlapped Runtime
+// std/gpu/rocm/rocm_stream_shim.c — Taut v19 Zero-SDK AMD ROCm/HIP Full LLM Compute & IO-Overlapped Runtime
 //
 // Zero compile-time ROCm SDK dependency (Linux + Windows):
 //   - Dynamically opens `libamdhip64.so` / `amdhip64.dll` + `libhiprtc.so` / `hiprtc.dll`
@@ -13,7 +13,7 @@
 //       * RMSNorm, Online Q8_1 Quantization, Q4_0/Q4_K/Q6_K/Q8_0/MXFP4 GEMV, MFMA Q4_0 & FP16 GEMM,
 //         Fused RoPE+Paged KV (FP16 & Q8_0), Paged FlashAttention-2 Decode & Prefill (GQA + SWA + softcap + learn_sinks),
 //         SwiGLU (Standard + OpenAI GPT-OSS), MoE Router Top-K + Grouped Q4_0, Chunkwise WY-GDN (C=32), Argmax
-//   - Unified multi-OS async storage-to-VRAM IO overlap via `tenon_io_hal.h`
+//   - Unified multi-OS async storage-to-VRAM IO overlap via `taut_io_hal.h`
 //     (Linux raw `io_uring` + `IORING_REGISTER_BUFFERS` / Windows 11 `IOCP` + `hipMemcpyHtoDAsync` copy stream)
 
 #include <stdint.h>
@@ -22,7 +22,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
-#include "../common/tenon_io_hal.h"
+#include "../common/taut_io_hal.h"
 
 #if defined(_WIN32)
 #  include <io.h>
@@ -109,7 +109,7 @@ typedef hiprtcResult (*pfn_hiprtcDestroyProgram)(hiprtcProgram*);
 // ============================================================================
 // Embedded Self-Contained HIPRTC Kernel Suite (Zero ROCm System Headers Needed)
 // ============================================================================
-static const char* kTenonRocmHipSrc =
+static const char* kTautRocmHipSrc =
 "typedef unsigned char      tn_u8;\n"
 "typedef signed char        tn_i8;\n"
 "typedef unsigned short     tn_u16;\n"
@@ -964,7 +964,7 @@ static int tn_rocm_compile_kernels(void) {
         return 0;
     }
     hiprtcProgram prog = NULL;
-    if (g_rocm.hiprtcCreateProgram(&prog, kTenonRocmHipSrc, "tenon_rocm_v19.hip", 0, NULL, NULL) != 0 || !prog) {
+    if (g_rocm.hiprtcCreateProgram(&prog, kTautRocmHipSrc, "taut_rocm_v19.hip", 0, NULL, NULL) != 0 || !prog) {
         return 0;
     }
     char arch_opt[96];
@@ -981,19 +981,19 @@ static int tn_rocm_compile_kernels(void) {
         // Retry without explicit --offload-arch if driver prefers implicit target
         g_rocm.hiprtcDestroyProgram(&prog);
         prog = NULL;
-        if (g_rocm.hiprtcCreateProgram(&prog, kTenonRocmHipSrc, "tenon_rocm_v19.hip", 0, NULL, NULL) == 0 && prog) {
+        if (g_rocm.hiprtcCreateProgram(&prog, kTautRocmHipSrc, "taut_rocm_v19.hip", 0, NULL, NULL) == 0 && prog) {
             rc = g_rocm.hiprtcCompileProgram(prog, 2, opts);
         }
     }
     if (rc != 0) {
-        const char* verb = getenv("TENON_ROCM_VERBOSE");
+        const char* verb = getenv("TAUT_ROCM_VERBOSE");
         if (verb && atoi(verb) > 0 && g_rocm.hiprtcGetProgramLogSize && g_rocm.hiprtcGetProgramLog) {
             size_t lsz = 0;
             if (g_rocm.hiprtcGetProgramLogSize(prog, &lsz) == 0 && lsz > 1) {
                 char* log = (char*)calloc(1, lsz + 1);
                 if (log) {
                     if (g_rocm.hiprtcGetProgramLog(prog, log) == 0) {
-                        fprintf(stderr, "[tenon-rocm] HIPRTC compile error:\n%s\n", log);
+                        fprintf(stderr, "[taut-rocm] HIPRTC compile error:\n%s\n", log);
                     }
                     free(log);
                 }

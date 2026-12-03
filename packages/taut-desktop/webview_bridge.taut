@@ -1,0 +1,230 @@
+// packages/taut-desktop/webview_bridge.taut — Verified Native GUI + WebView Hybrid IPC Bridge
+// Standalone ecosystem package (extractable to independent Git repo per ADR-0008).
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+import "std/encoding/json.taut"
+import "std/text/text.taut"
+
+/// Comptime IPC payload safety limit (1 MiB) enforced on every WebView <-> Native message.
+pub const MAX_IPC_PAYLOAD_BYTES Positive = comptime { 1048576 }
+
+/// GPU/OS-ready native window descriptor with statically verified positive dimensions.
+@repr(C)
+pub record NativeWindowRect {
+    x      Int32
+    y      Int32
+    width  Int32 where self > 0
+    height Int32 where self > 0
+}
+
+comptime {
+    comptime_assert(size_of[NativeWindowRect]() == 16, "NativeWindowRect must be 16 bytes for C ABI")
+    comptime_assert(offset_of(NativeWindowRect, "height") == 12, "height offset must be 12 bytes")
+    ""
+}
+
+pub attr ipc_cmd(name Text)
+
+/// Verified WebView shell configuration.
+pub record WebViewConfig {
+    title     Text
+    width     Positive
+    height    Positive
+    resizable Bool
+    devtools  Bool
+}
+
+/// Typed JSON-RPC request envelope sent from WebView JS -> Taut Native Backend.
+@derive(ToJson, FromJson, JsonSchema)
+pub record IpcRequest {
+    id      Positive
+    cmd     Text
+    payload Text
+}
+
+/// Typed JSON-RPC response envelope sent from Taut Native Backend -> WebView JS.
+@derive(ToJson, FromJson, JsonSchema)
+pub record IpcResponse {
+    id     Positive
+    ok     Bool
+    result Text
+    error  Text
+}
+
+/// Deterministic Hybrid Desktop App State (verified via `StateMachine` interface!).
+pub record DesktopState {
+    counter     Int
+    active_view Text
+    theme_dark  Bool
+}
+
+pub enum DesktopAction {
+    Increment(Int)
+    SwitchView(Text)
+    ToggleTheme
+    Reset
+}
+
+impl DesktopState {
+    pub pure fn initial() DesktopState {
+        DesktopState { counter = 0, active_view = "home", theme_dark = false }
+    }
+}
+
+impl StateMachine for DesktopState {
+    type Event = DesktopAction
+    type Rejection = Text
+
+    pure fn step(self, act DesktopAction) Result[DesktopState, Text] {
+        match act {
+            Increment(delta) => {
+                if delta < -1000 || delta > 1000 {
+                    Err("increment delta out of verified safe bounds [-1000..=1000]")
+                } else {
+                    Ok(DesktopState {
+                        counter = self.counter + delta,
+                        active_view = self.active_view,
+                        theme_dark = self.theme_dark,
+                    })
+                }
+            }
+            SwitchView(v) => {
+                if len(v) == 0 {
+                    Err("view name must be non-empty")
+                } else {
+                    Ok(DesktopState {
+                        counter = self.counter,
+                        active_view = v,
+                        theme_dark = self.theme_dark,
+                    })
+                }
+            }
+            ToggleTheme => Ok(DesktopState {
+                counter = self.counter,
+                active_view = self.active_view,
+                theme_dark = !self.theme_dark,
+            })
+            Reset => Ok(DesktopState.initial())
+        }
+    }
+}
+
+@ipc_cmd("increment")
+pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
+    let _ = payload
+    match state.step(Increment(1)) {
+        Ok(ns) => Ok((ns, int_to_text(ns.counter)))
+        Err(e) => Err(e)
+    }
+}
+
+@ipc_cmd("switch_view")
+pub pure fn ipc_handle_switch_view(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
+    match state.step(SwitchView(payload)) {
+        Ok(ns) => Ok((ns, ns.active_view))
+        Err(e) => Err(e)
+    }
+}
+
+@ipc_cmd("toggle_theme")
+pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
+    let _ = payload
+    match state.step(ToggleTheme) {
+        Ok(ns) => {
+            let mode = if ns.theme_dark { "dark" } else { "light" }
+            Ok((ns, mode))
+        }
+        Err(e) => Err(e)
+    }
+}
+
+@ipc_cmd("reset")
+pub pure fn ipc_handle_reset(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
+    let _ = payload
+    match state.step(Reset) {
+        Ok(ns) => Ok((ns, "reset"))
+        Err(e) => Err(e)
+    }
+}
+
+/// Pure-Taut compile-time IPC router generator scanning `@ipc_cmd(...)` via `fns_with_attr`!
+/// Zero runtime reflection, zero hand-maintained string dispatch tables.
+pub comptime fn generate_ipc_router() Text {
+    let cmds = fns_with_attr("ipc_cmd")
+    var dispatch = "pub pure fn dispatch_registered_ipc(state DesktopState, cmd Text, payload Text) Result[(DesktopState, Text), Text] {\n"
+    var names_lit = ""
+    var i = 0
+    while i < len(cmds) {
+        let c = cmds[i]
+        let kw = if i == 0 { "    if" } else { "    else if" }
+        dispatch = dispatch ++ kw ++ " cmd == \"" ++ c.arg ++ "\" { " ++ c.name ++ "(state, payload) }\n"
+        if i > 0 { names_lit = names_lit ++ ", " }
+        names_lit = names_lit ++ "\"" ++ c.arg ++ "\""
+        i += 1
+    }
+    dispatch = dispatch ++ "    else { Err(\"unknown IPC command: \" ++ cmd) }\n}\n\n"
+    let list_fn = "pub pure fn registered_ipc_commands() List[Text] { [" ++ names_lit ++ "] }\n"
+    dispatch ++ list_fn
+}
+
+generate_ipc_router!()
+
+/// Handles a raw JSON message from WebView JS with fail-closed bounds + schema validation,
+/// dispatches through the compile-time generated `@ipc_cmd` router, and returns `(next_state, json_response)`.
+pub pure fn dispatch_webview_ipc(state DesktopState, raw_json Text) (DesktopState, Text) {
+    if len(raw_json) > MAX_IPC_PAYLOAD_BYTES {
+        let resp = IpcResponse { id = 1, ok = false, result = "", error = "IPC payload exceeds 1 MiB limit" }
+        return (state, json_encode(resp))
+    }
+    match json_decode[IpcRequest](raw_json) {
+        Err(e) => {
+            let resp = IpcResponse { id = 1, ok = false, result = "", error = "invalid IPC envelope: " ++ e.message }
+            (state, json_encode(resp))
+        }
+        Ok(req) => {
+            match dispatch_registered_ipc(state, req.cmd, req.payload) {
+                Ok(pair) => {
+                    let (ns, out) = pair
+                    let resp = IpcResponse { id = req.id, ok = true, result = out, error = "" }
+                    (ns, json_encode(resp))
+                }
+                Err(e) => {
+                    let resp = IpcResponse { id = req.id, ok = false, result = "", error = e }
+                    (state, json_encode(resp))
+                }
+            }
+        }
+    }
+}
+
+/// Embedded in-memory `taut://` custom-scheme asset entry (serves bundled HTML/JS/CSS/WASM
+/// without opening a localhost HTTP port; enforces path-traversal rejection).
+pub record VirtualAsset {
+    path Text
+    mime Text
+    body Text
+}
+
+pub pure fn is_safe_asset_path(p Text) Bool {
+    len(p) > 0 && !p.contains("..") && !p.contains("\\") && byte_at(p, 0) == 47
+}
+
+pub pure fn resolve_virtual_asset(assets List[VirtualAsset], req_url Text) Result[VirtualAsset, Text] {
+    let path = if req_url.starts_with("taut://app") {
+        str_slice(req_url, 11, len(req_url))
+    } else {
+        req_url
+    }
+    if !is_safe_asset_path(path) {
+        return Err("rejected unsafe asset path: " ++ path)
+    }
+    var i = 0
+    while i < len(assets) {
+        if assets[i].path == path {
+            return Ok(assets[i])
+        }
+        i += 1
+    }
+    Err("asset not found: " ++ path)
+}

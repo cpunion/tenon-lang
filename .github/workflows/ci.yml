@@ -1,4 +1,4 @@
-name: Tenon CI (macOS ARM64 & Linux x86_64)
+name: Taut CI (macOS ARM64 & Linux x86_64)
 
 on:
   push:
@@ -9,8 +9,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  TENON_NO_DISK_CACHE: "1"
-  TENON_NO_CACHE: "1"
+  TAUT_NO_DISK_CACHE: "1"
+  TAUT_NO_CACHE: "1"
 
 jobs:
   verify-and-test:
@@ -41,10 +41,10 @@ jobs:
       - name: Run full Cargo workspace & doc tests (cold cache)
         run: |
           cargo test --workspace
-          cargo test --doc -p tenon-rt
+          cargo test --doc -p taut-rt
 
-      - name: Build release tenon binaries (tenon, tenon-llm, tenon-dist)
-        run: cargo build --release --bin tenon --bin tenon-llm --bin tenon-dist
+      - name: Build release taut binaries (taut, taut-llm, taut-dist)
+        run: cargo build --release --bin taut --bin taut-llm --bin taut-dist
 
       - name: Check the CodSpeed verification benchmarks
         if: runner.os == 'Linux'
@@ -64,9 +64,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           proofs="$RUNNER_TEMP/dispatch-proofs"
-          ./target/release/tenon check --emit-proofs "$proofs" tests/gpu/bounded_copy.tn
-          ./target/release/tenon verify-proofs "$proofs" --solver z3
-          ./target/release/tenon verify-proofs "$proofs" --solver cvc5
+          ./target/release/taut check --emit-proofs "$proofs" tests/gpu/bounded_copy.taut
+          ./target/release/taut verify-proofs "$proofs" --solver z3
+          ./target/release/taut verify-proofs "$proofs" --solver cvc5
 
       - name: Install Vulkan and Wasm tools for differential execution
         if: runner.os == 'Linux'
@@ -85,17 +85,17 @@ jobs:
             test -f "${drivers[0]}"
             export VK_DRIVER_FILES="${drivers[0]}" XDG_RUNTIME_DIR="$(mktemp -d)"
             python3 tests/gpu/differential.py --webgpu
-            ./target/release/tenon build tests/gpu/bounded_copy.tn -o "$RUNNER_TEMP/bounded" --emit-webgpu "$RUNNER_TEMP/bounded.mjs"
-            sed -e 's/BFloat16/Float16/g' -e 's/i < 4/i < 9/' tests/gpu/bfloat_layout.tn > "$RUNNER_TEMP/half.tn"
-            ./target/release/tenon build "$RUNNER_TEMP/half.tn" -o "$RUNNER_TEMP/half" --emit-webgpu "$RUNNER_TEMP/half.mjs"
+            ./target/release/taut build tests/gpu/bounded_copy.taut -o "$RUNNER_TEMP/bounded" --emit-webgpu "$RUNNER_TEMP/bounded.mjs"
+            sed -e 's/BFloat16/Float16/g' -e 's/i < 4/i < 9/' tests/gpu/bfloat_layout.taut > "$RUNNER_TEMP/half.taut"
+            ./target/release/taut build "$RUNNER_TEMP/half.taut" -o "$RUNNER_TEMP/half" --emit-webgpu "$RUNNER_TEMP/half.mjs"
             deno run --unstable-webgpu --allow-read tests/gpu/webgpu_half.js "file://$RUNNER_TEMP/half.mjs"
             deno run --unstable-webgpu --allow-read tests/gpu/managed_dispatch.js "file://$RUNNER_TEMP/bounded.mjs"
           else
             python3 tests/gpu/differential.py
-            ./target/release/tenon build tests/gpu/bounded_copy.tn -o "$RUNNER_TEMP/bounded" --emit-msl "$RUNNER_TEMP/bounded.metal"
+            ./target/release/taut build tests/gpu/bounded_copy.taut -o "$RUNNER_TEMP/bounded" --emit-msl "$RUNNER_TEMP/bounded.metal"
             clang -O2 -fobjc-arc tests/gpu/managed_metal.m std/gpu/metal/metal_shim.m -framework Metal -framework Foundation -o "$RUNNER_TEMP/managed"
             "$RUNNER_TEMP/managed" "$RUNNER_TEMP/bounded.metal" || test "$?" -eq 77
-            ./target/release/tenon build tests/gpu/metal_qkv.tn -o "$RUNNER_TEMP/qkv" --emit-msl "$RUNNER_TEMP/qkv.metal"
+            ./target/release/taut build tests/gpu/metal_qkv.taut -o "$RUNNER_TEMP/qkv" --emit-msl "$RUNNER_TEMP/qkv.metal"
             python3 tests/gpu/dense_stages.py --metal
             swift tests/gpu/metal_qkv.swift "$RUNNER_TEMP/qkv.metal" || test "$?" -eq 77
           fi
@@ -124,12 +124,12 @@ jobs:
 
       - name: Check tensor reference results in JIT and LLVM AOT
         env:
-          TENON_PRINT_STATS: "1"
+          TAUT_PRINT_STATS: "1"
         run: |
           for fixture in linear_precision host_elementwise host_rmsnorm scalar_math wasm_precision; do
-            source_file="tests/gpu/$fixture.tn"
-            ./target/release/tenon run "$source_file" | tee "$RUNNER_TEMP/$fixture-jit.log"
-            ./target/release/tenon build "$source_file" --opt O2 -o "$RUNNER_TEMP/$fixture"
+            source_file="tests/gpu/$fixture.taut"
+            ./target/release/taut run "$source_file" | tee "$RUNNER_TEMP/$fixture-jit.log"
+            ./target/release/taut build "$source_file" --opt O2 -o "$RUNNER_TEMP/$fixture"
             "$RUNNER_TEMP/$fixture" | tee "$RUNNER_TEMP/$fixture-aot.log"
             for mode in jit aot; do
               grep -Fxq 'main() => 0' "$RUNNER_TEMP/$fixture-$mode.log"
@@ -143,42 +143,42 @@ jobs:
       - name: Check unique and shared snapshot clone counts
         run: python3 benchmarks/snapshots/run.py --rounds 1
 
-      - name: Verify Tenon stdlib suites (collections, r3, nn, ui, gpu, sync, net, db, web_app)
+      - name: Verify Taut stdlib suites (collections, r3, nn, ui, gpu, sync, net, db, web_app)
         run: |
-          ./target/release/tenon test std/stdlib_r3_test.tn
-          ./target/release/tenon test std/db/db_test.tn
-          ./target/release/tenon test std/net/http_test.tn
-          ./target/release/tenon test std/nn/nn_test.tn
-          ./target/release/tenon test std/ui/gpui_app_test.tn
-          ./target/release/tenon test std/gpu/tensor_test.tn
-          ./target/release/tenon test std/sync
-          ./target/release/tenon test examples/web_app
+          ./target/release/taut test std/stdlib_r3_test.taut
+          ./target/release/taut test std/db/db_test.taut
+          ./target/release/taut test std/net/http_test.taut
+          ./target/release/taut test std/nn/nn_test.taut
+          ./target/release/taut test std/ui/gpui_app_test.taut
+          ./target/release/taut test std/gpu/tensor_test.taut
+          ./target/release/taut test std/sync
+          ./target/release/taut test examples/web_app
 
-      - name: Verify std/stdlib_collections_test.tn & std/testing/stdlib_phase1_test.tn (Cranelift JIT + LLVM AOT, zero leaks)
+      - name: Verify std/stdlib_collections_test.taut & std/testing/stdlib_phase1_test.taut (Cranelift JIT + LLVM AOT, zero leaks)
         run: |
           set -euo pipefail
-          jit_out=$(./target/release/tenon run std/stdlib_collections_test.tn)
+          jit_out=$(./target/release/taut run std/stdlib_collections_test.taut)
           echo "$jit_out"
           echo "$jit_out" | grep -q "main() => 6"
           echo "$jit_out" | grep -q "live_objects=0"
-          ./target/release/tenon build std/stdlib_collections_test.tn -o /tmp/tenon_stdlib_collections_test --opt O2
-          aot_out=$(/tmp/tenon_stdlib_collections_test)
+          ./target/release/taut build std/stdlib_collections_test.taut -o /tmp/taut_stdlib_collections_test --opt O2
+          aot_out=$(/tmp/taut_stdlib_collections_test)
           echo "$aot_out"
           echo "$aot_out" | grep -q "main() => 6"
           echo "$aot_out" | grep -q "live_objects=0"
-          rm -f /tmp/tenon_stdlib_collections_test
+          rm -f /tmp/taut_stdlib_collections_test
 
-          jit_p1=$(./target/release/tenon run std/testing/stdlib_phase1_test.tn)
+          jit_p1=$(./target/release/taut run std/testing/stdlib_phase1_test.taut)
           echo "$jit_p1"
           echo "$jit_p1" | head -n 2 | grep -qx "7" || echo "$jit_p1" | grep -qx "7"
           echo "$jit_p1" | grep -q "main() => 0"
           echo "$jit_p1" | grep -q "live_objects=0"
-          ./target/release/tenon build std/testing/stdlib_phase1_test.tn -o /tmp/tenon_stdlib_phase1_test --opt O2
-          aot_p1=$(TENON_PRINT_STATS=1 /tmp/tenon_stdlib_phase1_test)
+          ./target/release/taut build std/testing/stdlib_phase1_test.taut -o /tmp/taut_stdlib_phase1_test --opt O2
+          aot_p1=$(TAUT_PRINT_STATS=1 /tmp/taut_stdlib_phase1_test)
           echo "$aot_p1"
           echo "$aot_p1" | head -n 1 | grep -qx "7"
           echo "$aot_p1" | grep -q "live_objects=0"
-          rm -f /tmp/tenon_stdlib_phase1_test
+          rm -f /tmp/taut_stdlib_phase1_test
 
       - name: Verify container benchmarks (LLVM -O3 AOT, exact checksums, zero COW, zero leaks)
         run: |
@@ -186,9 +186,9 @@ jobs:
           check_bench() {
             local name="$1"
             local expected="$2"
-            local bin="/tmp/tenon_ci_${name}"
-            ./target/release/tenon check "benchmarks/tenon/${name}.tn"
-            ./target/release/tenon build "benchmarks/tenon/${name}.tn" -o "$bin" --opt O3
+            local bin="/tmp/taut_ci_${name}"
+            ./target/release/taut check "benchmarks/taut/${name}.taut"
+            ./target/release/taut build "benchmarks/taut/${name}.taut" -o "$bin" --opt O3
             local out
             out=$("$bin")
             rm -f "$bin"
@@ -209,71 +209,71 @@ jobs:
           check_bench 15_ordered_map 8596145345
           check_bench 16_pod_record_vec 42482301608634
 
-      - name: Verify compile-time shape bug rejection (Tenon-Torch negative control)
+      - name: Verify compile-time shape bug rejection (Taut-Torch negative control)
         run: |
-          if ./target/release/tenon check examples/showcase/bad_nn_shape.tn; then
-            echo "ERROR: expected bad_nn_shape.tn to be rejected at compile time!"
+          if ./target/release/taut check examples/showcase/bad_nn_shape.taut; then
+            echo "ERROR: expected bad_nn_shape.taut to be rejected at compile time!"
             exit 1
           fi
 
       - name: Verify Stage-3 -> Stage-4 Bit-Exact Fixed-Point Self-Hosting Bootstrap (0% Rust)
         run: ./examples/bootstrap/stage3/verify_fixed_point.sh
 
-      - name: Verify standalone ecosystem workspace packages (tenon-ai, tenon-web, tenon-desktop, tenon-game)
+      - name: Verify standalone ecosystem workspace packages (taut-ai, taut-web, taut-desktop, taut-game)
         run: |
-          ./target/release/tenon check --mir-verify --workspace
-          ./target/release/tenon test --workspace
-          ./target/release/tenon pkg audit --workspace
-          ./target/release/tenon pkg export-repo --workspace --out "$RUNNER_TEMP/split_repos"
-          ./target/release/tenon check examples/showcase/language_tour.tn
-          ./target/release/tenon run examples/showcase/language_tour.tn | grep -q "live_objects=0"
+          ./target/release/taut check --mir-verify --workspace
+          ./target/release/taut test --workspace
+          ./target/release/taut pkg audit --workspace
+          ./target/release/taut pkg export-repo --workspace --out "$RUNNER_TEMP/split_repos"
+          ./target/release/taut check examples/showcase/language_tour.taut
+          ./target/release/taut run examples/showcase/language_tour.taut | grep -q "live_objects=0"
 
-      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Tenon Forge, Tenon AI Studio & AI Bench)
+      - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Taut Forge, Taut AI Studio & AI Bench)
         shell: bash
         run: |
           set -euo pipefail
-          ./target/release/tenon check --mir-verify apps/prism-tempo
-          ./target/release/tenon test apps/prism-tempo
-          ./target/release/tenon check --mir-verify apps/tenon-forge
-          ./target/release/tenon test apps/tenon-forge
-          ./target/release/tenon build --opt O3 -o "$RUNNER_TEMP/tenon_forge_srv" apps/tenon-forge/server/main.tn
-          FORGE_SELF_BENCH=1 "$RUNNER_TEMP/tenon_forge_srv"
-          ./target/release/tenon check --mir-verify apps/tenon-ai-studio
-          ./target/release/tenon test apps/tenon-ai-studio
-          python3 -m py_compile apps/tenon-ai-studio/diffusion_worker.py
-          ./target/release/tenon check --mir-verify apps/tenon-ai-bench/kernels/ai_kernels.tn
-          ./target/release/tenon test apps/tenon-ai-bench/formats
-          ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/tenon_py_client" apps/tenon-ai-bench/python_interop/tenon_py_client.tn
-          python3 -m py_compile apps/tenon-ai-bench/python_interop/py_llm_worker.py apps/tenon-ai-bench/python_interop/py_sd_worker.py
+          ./target/release/taut check --mir-verify apps/prism-tempo
+          ./target/release/taut test apps/prism-tempo
+          ./target/release/taut check --mir-verify apps/taut-forge
+          ./target/release/taut test apps/taut-forge
+          ./target/release/taut build --opt O3 -o "$RUNNER_TEMP/taut_forge_srv" apps/taut-forge/server/main.taut
+          FORGE_SELF_BENCH=1 "$RUNNER_TEMP/taut_forge_srv"
+          ./target/release/taut check --mir-verify apps/taut-ai-studio
+          ./target/release/taut test apps/taut-ai-studio
+          python3 -m py_compile apps/taut-ai-studio/diffusion_worker.py
+          ./target/release/taut check --mir-verify apps/taut-ai-bench/kernels/ai_kernels.taut
+          ./target/release/taut test apps/taut-ai-bench/formats
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_py_client" apps/taut-ai-bench/python_interop/taut_py_client.taut
+          python3 -m py_compile apps/taut-ai-bench/python_interop/py_llm_worker.py apps/taut-ai-bench/python_interop/py_sd_worker.py
           if [ "${RUNNER_OS:-}" = "Linux" ] || command -v wasm-ld >/dev/null 2>&1; then
             bash apps/prism-tempo/build_web.sh
           fi
           if [ "${RUNNER_OS:-}" = "macOS" ]; then
             clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/prism-tempo/desktop/metal_3d_engine.m -o "$RUNNER_TEMP/metal_3d_engine.o"
-            ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/prism_tempo_desktop" apps/prism-tempo/desktop/desktop_main.tn
-            ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/tenon_ai_studio" apps/tenon-ai-studio/metal_server/main.tn
-            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/tenon-ai-bench/pure_tenon/metal_compute.m -o "$RUNNER_TEMP/metal_compute.o"
-            ./target/release/tenon build --opt O2 -o "$RUNNER_TEMP/pure_tenon_ai" apps/tenon-ai-bench/pure_tenon/main.tn
+            ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/prism_tempo_desktop" apps/prism-tempo/desktop/desktop_main.taut
+            ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_ai_studio" apps/taut-ai-studio/metal_server/main.taut
+            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/taut-ai-bench/pure_taut/metal_compute.m -o "$RUNNER_TEMP/metal_compute.o"
+            ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/pure_taut_ai" apps/taut-ai-bench/pure_taut/main.taut
           fi
 
       - name: Verify binary size report (--size --report-size) and LLDB/GDB pretty-printer self-tests
         run: |
-          ./target/release/tenon build examples/systems_test.tn --size --report-size -o "$RUNNER_TEMP/systems_size"
+          ./target/release/taut build examples/systems_test.taut --size --report-size -o "$RUNNER_TEMP/systems_size"
           "$RUNNER_TEMP/systems_size"
-          python3 editors/lldb_tenon.py
-          python3 editors/gdb_tenon.py
+          python3 editors/lldb_taut.py
+          python3 editors/gdb_taut.py
 
       - name: Verify Polyglot Python N-D DLPack, C++17, Safe Rust, @repr(C) structs & --emit-abi-json
         run: |
           set -euo pipefail
           python3 -c "import sysconfig; print(sysconfig.get_path('include'))"
-          ./target/release/tenon build packages/tenon-ai/kernels.tn --export python --export-dir "$RUNNER_TEMP/export_kernels" --emit-abi-json "$RUNNER_TEMP/ai_abi.json"
-          ./target/release/tenon build packages/tenon-ai/kernels.tn --export cpp --export-dir "$RUNNER_TEMP/export_cpp"
+          ./target/release/taut build packages/taut-ai/kernels.taut --export python --export-dir "$RUNNER_TEMP/export_kernels" --emit-abi-json "$RUNNER_TEMP/ai_abi.json"
+          ./target/release/taut build packages/taut-ai/kernels.taut --export cpp --export-dir "$RUNNER_TEMP/export_cpp"
           clang++ -std=c++17 -Wall -Wextra -fsyntax-only -I"$RUNNER_TEMP/export_cpp" -x c++ - <<'CPP'
           #include "kernels.hpp"
           int main() { return 0; }
           CPP
-          ./target/release/tenon build packages/tenon-ai/kernels.tn --export rust --export-dir "$RUNNER_TEMP/export_rust"
+          ./target/release/taut build packages/taut-ai/kernels.taut --export rust --export-dir "$RUNNER_TEMP/export_rust"
           rustc --edition 2024 --crate-type lib --emit=metadata -o "$RUNNER_TEMP/libkernels.rmeta" "$RUNNER_TEMP/export_rust/kernels.rs"
           python3 - "$RUNNER_TEMP" <<'PY'
           import json, os, sys
@@ -306,13 +306,13 @@ jobs:
         run: |
           clang -O2 -Wall -Wextra -c std/gpu/vulkan/vulkan_shim.c -o /tmp/vulkan_shim.o
           clang -O2 -Wall -Wextra -c std/gpu/window/glfw_vulkan_window.c -o /tmp/glfw_win.o
-          clang -O2 -Wall -Wextra -Werror -c packages/tenon-desktop/webview_linux.c -o /tmp/webview_linux.o
-          clang -O2 -Wall -Wextra -Werror -c packages/tenon-desktop/webview_windows.c -o /tmp/webview_windows.o
-          clang -O2 -Wall -Wextra -Werror -c packages/tenon-ai/nccl_shim.c -o /tmp/nccl_shim.o
+          clang -O2 -Wall -Wextra -Werror -c packages/taut-desktop/webview_linux.c -o /tmp/webview_linux.o
+          clang -O2 -Wall -Wextra -Werror -c packages/taut-desktop/webview_windows.c -o /tmp/webview_windows.o
+          clang -O2 -Wall -Wextra -Werror -c packages/taut-ai/nccl_shim.c -o /tmp/nccl_shim.o
           clang -O2 -Wall -Wextra -Werror tests/gpu/rocm_self_test.c -ldl -lm -o /tmp/rocm-self-test
           /tmp/rocm-self-test
           if [ "${RUNNER_OS:-}" = "macOS" ]; then
-            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c packages/tenon-desktop/webview_macos.m -o /tmp/webview_macos.o
+            clang -O2 -fobjc-arc -Wall -Wextra -Werror -c packages/taut-desktop/webview_macos.m -o /tmp/webview_macos.o
             rm -f /tmp/webview_macos.o
           fi
           rm -f /tmp/vulkan_shim.o /tmp/glfw_win.o /tmp/webview_linux.o /tmp/webview_windows.o /tmp/nccl_shim.o /tmp/rocm-self-test
@@ -328,7 +328,7 @@ jobs:
       - name: Compile CDNA and RDNA code objects
         run: |
           docker run --rm \
-            --volume "$GITHUB_WORKSPACE:/tenon:ro" --workdir /tenon \
+            --volume "$GITHUB_WORKSPACE:/taut:ro" --workdir /taut \
             --env CC=/opt/rocm/llvm/bin/clang \
             rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054 \
             bash tests/gpu/rocm_compile.sh

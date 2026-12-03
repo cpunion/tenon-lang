@@ -15,7 +15,7 @@
 
 | 移除项 | 原语法 | 移除原因与唯一规范替代 |
 | --- | --- | --- |
-| `move` 前缀运算符 | `move x` | 解析器直接丢弃该 token（纯空操作）；Tenon 由 MVS + MIR 自动 last-use move 分析决定零拷贝移动。 |
+| `move` 前缀运算符 | `move x` | 解析器直接丢弃该 token（纯空操作）；Taut 由 MVS + MIR 自动 last-use move 分析决定零拷贝移动。 |
 | `distinct` 修饰符 | `pub distinct type Id = Int` | 编译器各阶段均未消费 `is_distinct`；名义包装统一使用零开销单字段 `record`。 |
 | `satisfies` / `fault_model` 子句 | `protocol P satisfies { ... } laws { fault_model { ... } }` | 全仓零使用；协议模型统一使用 `fault Name when guard { ... }` 与 `invariant Name: expr`。 |
 | `T implements I` 中缀表达式 | `comptime if T implements Eq` | 与编译期泛型内建函数重复；统一使用 `implements[T, I]()`（同时移除 `ExprKind::TypeImplements`）。 |
@@ -29,7 +29,7 @@
 
 ## 3. 词法硬关键字瘦身：66 → 38（−42%）
 
-将上述 4 个已删死关键字与 24 个领域/契约局部词从 [lexer.rs](../../crates/tenon-syntax/src/lexer.rs) 彻底移出，同时删除 [parser.rs](../../crates/tenon-syntax/src/parser.rs) 中的 `contextual_ident_str` 恢复补丁：
+将上述 4 个已删死关键字与 24 个领域/契约局部词从 [lexer.rs](../../crates/taut-syntax/src/lexer.rs) 彻底移出，同时删除 [parser.rs](../../crates/taut-syntax/src/parser.rs) 中的 `contextual_ident_str` 恢复补丁：
 
 - **38 个核心硬关键字（纯通用语言核心）**：
   - 声明与模块：`import`, `as`, `pub`, `type`, `record`, `enum`, `interface`, `impl`, `fn`, `const`, `extern`, `bitfield`, `union`（13）
@@ -46,9 +46,9 @@
 
 ## 4. 纯函数演化登记定稿（补齐 ADR-0002 §3）
 
-无需引入任何新关键字或新 AST 节点，复用普通属性与普通 `pure fn` 即可向 `tenon evolve check` 登记跨版本迁移与保留策略：
+无需引入任何新关键字或新 AST 节点，复用普通属性与普通 `pure fn` 即可向 `taut evolve check` 登记跨版本迁移与保留策略：
 
-```tenon
+```taut
 @migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
 pub pure fn upgrade_order(old Order@v1) (Order@v2, OrderArchive) { ... }
 

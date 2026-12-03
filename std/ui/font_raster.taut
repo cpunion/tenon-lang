@@ -1,0 +1,217 @@
+// std/ui/font_raster.taut — Formally Verified Glyph Bitmap Rasterizer & GPU Pixel Atlas Blitter
+// Packs glyphs via `GlyphAtlasPacker`, rasterizes crisp 5x7 bitmaps into a verified linear
+// `[atlas_w * atlas_h]` coverage buffer, and emits UV-mapped `GlyphQuad` runs for GPU instancing.
+
+import "std/core/types.taut"
+import "std/ui/scene.taut"
+
+pub const GLYPH_CELL_W Positive = 5
+pub const GLYPH_CELL_H Positive = 7
+pub const GLYPH_PAD_X  Positive = 1
+
+/// Deterministic 5-bit row bitmask for crisp built-in 5x7 ASCII font (rows 0..6).
+pub pure fn bitmap_5x7_row(cp Int, row Int where self >= 0 && self < 7) Int {
+    if cp == 32 {
+        // Space
+        return 0
+    }
+    if cp == 65 || cp == 97 {
+        // 'A' / 'a'
+        match row {
+            0 => 14
+            1 => 17
+            2 => 17
+            3 => 31
+            4 => 17
+            5 => 17
+            _ => 17
+        }
+    } else if cp == 84 || cp == 116 {
+        // 'T' / 't'
+        if row == 0 { 31 } else { 4 }
+    } else if cp == 72 || cp == 104 {
+        // 'H' / 'h'
+        if row == 3 { 31 } else { 17 }
+    } else if cp == 73 || cp == 105 {
+        // 'I' / 'i'
+        if row == 0 || row == 6 { 14 } else { 4 }
+    } else if cp == 79 || cp == 111 || cp == 48 {
+        // 'O' / 'o' / '0'
+        if row == 0 || row == 6 { 14 } else { 17 }
+    } else {
+        // Crisp geometric fallback glyph for any other printable Unicode/ASCII codepoint
+        if row == 0 || row == 6 { 31 } else { 17 }
+    }
+}
+
+pub record GlyphAtlasBuffer {
+    atlas_w Positive
+    atlas_h Positive
+    packer  GlyphAtlasPacker
+    pixels  List[Int]
+}
+
+pub pure fn glyph_atlas_buffer_new(atlas_w Positive, atlas_h Positive) GlyphAtlasBuffer
+    ensures result.atlas_w == atlas_w && result.atlas_h == atlas_h && len(result.pixels) == atlas_w * atlas_h
+{
+    let px = list_filled(atlas_w * atlas_h, 0)
+    GlyphAtlasBuffer {
+        atlas_w = atlas_w,
+        atlas_h = atlas_h,
+        packer = GlyphAtlasPacker.new(atlas_w, atlas_h),
+        pixels = px,
+    }
+}
+
+pub record GlyphQuad {
+    codepoint Int
+    x         Float
+    y         Float
+    w         Float
+    h         Float
+    u0        Float
+    v0        Float
+    u1        Float
+    v1        Float
+}
+
+pub record TextRasterResult {
+    atlas GlyphAtlasBuffer
+    quads List[GlyphQuad]
+}
+
+/// Looks up an already-packed glyph rect in `packer.glyphs`.
+pub pure fn find_packed_glyph(glyphs List[GlyphAtlasRect], cp Int) Option[GlyphAtlasRect] {
+    var i = 0
+    while i < len(glyphs) {
+        if glyphs[i].codepoint == cp {
+            return Some(glyphs[i])
+        }
+        i += 1
+    }
+    None
+}
+
+/// Blits a single 5x7 glyph bitmap into `pixels` at `(gx, gy)` with compile-time bounds safety.
+pub pure fn blit_glyph_5x7(
+    pixels List[Int],
+    atlas_w Positive,
+    atlas_h Positive,
+    gx NonNegative,
+    gy NonNegative,
+    cp Int,
+) List[Int]
+    requires len(pixels) == atlas_w * atlas_h && gx + 5 <= atlas_w && gy + 7 <= atlas_h
+    ensures len(result) == atlas_w * atlas_h
+{
+    let total = atlas_w * atlas_h
+    var out = pixels
+    var r = 0
+    while r < 7 invariant len(out) == total {
+        let mask = bitmap_5x7_row(cp, r)
+        var c = 0
+        while c < 5 invariant len(out) == total {
+            let bit = (mask >> (4 - c)) & 1
+            let idx = (gy + r) * atlas_w + (gx + c)
+            if idx >= 0 && idx < len(out) {
+                out[idx] = if bit != 0 { 255 } else { 0 }
+            }
+            c += 1
+        }
+        r += 1
+    }
+    out
+}
+
+pub pure fn maybe_blit_glyph_5x7(
+    pixels List[Int],
+    atlas_w Positive,
+    atlas_h Positive,
+    gx NonNegative,
+    gy NonNegative,
+    cp Int,
+) List[Int]
+    requires len(pixels) == atlas_w * atlas_h
+    ensures len(result) == atlas_w * atlas_h
+{
+    if gx + 5 <= atlas_w && gy + 7 <= atlas_h {
+        return blit_glyph_5x7(pixels, atlas_w, atlas_h, gx, gy, cp)
+    }
+    return pixels
+}
+
+/// Rasterizes UTF-8 `text` into `atlas` (deduplicating repeated glyphs in the shelf packer)
+/// and produces UV-mapped `GlyphQuad`s positioned at `(origin_x, origin_y)` at `scale` px/cell.
+pub pure fn rasterize_text_run(
+    atlas GlyphAtlasBuffer,
+    text Text,
+    origin_x Float,
+    origin_y Float,
+    scale Float,
+) Result[TextRasterResult, Text]
+    requires len(atlas.pixels) == atlas.atlas_w * atlas.atlas_h && scale > 0.0
+{
+    let aw = atlas.atlas_w
+    let ah = atlas.atlas_h
+    let total = aw * ah
+    var cur_packer = atlas.packer
+    var cur_pixels = atlas.pixels
+    var quads List[GlyphQuad] = []
+    let raw = text_to_bytes(text)
+    let n = bytes_len(raw)
+    var pen_x = origin_x
+    let advance = int_to_float(GLYPH_CELL_W + GLYPH_PAD_X) * scale
+    let gw_f = int_to_float(GLYPH_CELL_W) * scale
+    let gh_f = int_to_float(GLYPH_CELL_H) * scale
+    let aw_f = int_to_float(aw)
+    let ah_f = int_to_float(ah)
+
+    var i = 0
+    while i < n {
+        let cp = bytes_get(raw, i) as Int
+        var maybe_rect = find_packed_glyph(cur_packer.glyphs, cp)
+        match maybe_rect {
+            Some(rect) => {
+                quads = push(quads, GlyphQuad {
+                    codepoint = cp,
+                    x = pen_x,
+                    y = origin_y,
+                    w = gw_f,
+                    h = gh_f,
+                    u0 = int_to_float(rect.x) / aw_f,
+                    v0 = int_to_float(rect.y) / ah_f,
+                    u1 = int_to_float(rect.x + rect.w) / aw_f,
+                    v1 = int_to_float(rect.y + rect.h) / ah_f,
+                })
+            }
+            None => {
+                match cur_packer.alloc_glyph(cp, GLYPH_CELL_W, GLYPH_CELL_H) {
+                    Err(e) => { return Err(e) }
+                    Ok((next_p, rect)) => {
+                        cur_packer = next_p
+                        if len(cur_pixels) == total {
+                            cur_pixels = maybe_blit_glyph_5x7(cur_pixels, aw, ah, rect.x, rect.y, cp)
+                        }
+                        quads = push(quads, GlyphQuad {
+                            codepoint = cp,
+                            x = pen_x,
+                            y = origin_y,
+                            w = gw_f,
+                            h = gh_f,
+                            u0 = int_to_float(rect.x) / aw_f,
+                            v0 = int_to_float(rect.y) / ah_f,
+                            u1 = int_to_float(rect.x + rect.w) / aw_f,
+                            v1 = int_to_float(rect.y + rect.h) / ah_f,
+                        })
+                    }
+                }
+            }
+        }
+        pen_x = pen_x + advance
+        i += 1
+    }
+    Ok(TextRasterResult {
+        atlas = GlyphAtlasBuffer { atlas_w = aw, atlas_h = ah, packer = cur_packer, pixels = cur_pixels },
+        quads = quads,
+    })
+}

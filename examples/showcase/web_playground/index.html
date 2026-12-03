@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Tenon Web Playground — Verified AI, Declarative GPU & Wasm32 OpenUI</title>
+  <title>Taut Web Playground — Verified AI, Declarative GPU & Wasm32 OpenUI</title>
   <style>
     :root { --bg:#090e1b; --card:#11192e; --border:#253456; --fg:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --err:#fb7185; }
     * { box-sizing:border-box; }
@@ -39,15 +39,15 @@
 <body>
   <header>
     <div>
-      <h1>Tenon Interactive Web Playground</h1>
-      <div class="sub">Zero-Install Browser Sandbox · Wasm32 OpenUI Surgical VDOM · Tenon-Torch AI · Declarative WGSL/MSL · Formal Verification</div>
+      <h1>Taut Interactive Web Playground</h1>
+      <div class="sub">Zero-Install Browser Sandbox · Wasm32 OpenUI Surgical VDOM · Taut-Torch AI · Declarative WGSL/MSL · Formal Verification</div>
     </div>
     <span id="wasm-badge" class="pill info">Loading Wasm32 Kernel...</span>
   </header>
 
   <div class="tabs">
     <button class="tab active" data-preset="openui">1. Live Wasm32 OpenUI Studio</button>
-    <button class="tab" data-preset="torch">2. Tenon-Torch (PyTorch-Style Verified AI)</button>
+    <button class="tab" data-preset="torch">2. Taut-Torch (PyTorch-Style Verified AI)</button>
     <button class="tab" data-preset="gpu">3. Declarative @gpu_graph (MSL + WGSL)</button>
     <button class="tab" data-preset="verify">4. L0/Z3 Formal Proofs & Counterexamples</button>
   </div>
@@ -55,7 +55,7 @@
   <div class="grid">
     <div class="panel">
       <h2>
-        <span id="editor-title">Tenon / OpenUI Source</span>
+        <span id="editor-title">Taut / OpenUI Source</span>
         <span id="status-pill" class="pill ok">Verified L0/L1</span>
       </h2>
       <textarea id="code"></textarea>
@@ -79,9 +79,9 @@
   <script type="module">
     const PRESETS = {
       openui: {
-        title: 'Live OpenUI Lang -> Tenon Wasm32 VDOM Kernel',
+        title: 'Live OpenUI Lang -> Taut Wasm32 VDOM Kernel',
         code: `root = Card([hdr, kpis, btn])
-hdr = Header("Tenon Web Playground", "Real Wasm32 Surgical VDOM · Zero innerHTML Rebuilds")
+hdr = Header("Taut Web Playground", "Real Wasm32 Surgical VDOM · Zero innerHTML Rebuilds")
 kpis = Row([m1, m2, m3])
 m1 = Metric("Active Users", $users, "+24%")
 m2 = Metric("Metal Parity", "400/400", "Bit-Exact")
@@ -90,10 +90,10 @@ btn = Button("Deploy Verified Build", @deploy)`,
         artifact: '// Click "Simulate State Signal (+10)" to compute minimal Wasm32 VDomPatch[] JSON!'
       },
       torch: {
-        title: 'Tenon-Torch (std/nn) — Compile-Time Matrix Shape Proofs + Autograd + AdamW',
-        code: `import "std/nn/tensor.tn"
-import "std/nn/module.tn"
-import "std/nn/optim.tn"
+        title: 'Taut-Torch (std/nn) — Compile-Time Matrix Shape Proofs + Autograd + AdamW',
+        code: `import "std/nn/tensor.taut"
+import "std/nn/module.taut"
+import "std/nn/optim.taut"
 
 // Compile-time dimension proof: Matrix[4, 8] @ Matrix[8, 2] -> Matrix[4, 2]
 // Changing Matrix[8, 2] to Matrix[6, 2] is REJECTED AT COMPILE TIME (E0440)!
@@ -111,7 +111,7 @@ pub pure fn train_step(inout blk TransformerBlock, inout st TransformerAdamState
     transformer_adam_step(blk, st, tape, tids, 0.05, 0.001) // lr: PosFloat proved > 0.0!
     tape_scalar(tape, loss)
 }`,
-        artifact: `PASS  std/nn/nn_test.tn  (270 proofs verified, 4/4 tests ok, live=0)\n  ✓ test_compile_time_verified_matrix_matmul (0.04ms, live=0)\n  ✓ test_autograd_finite_difference_gradient_check (0.16ms, live=0)\n  ✓ test_mlp_xor_convergence_with_adamw (1.87ms, live=0)\n  ✓ test_transformer_block_self_attention_autograd (2.42ms, live=0)\n\nNegative Control (` + '`examples/showcase/bad_nn_shape.tn`' + `):\n  error[E0440]: precondition requires of nn_matmul_verified violated\n    = note: disjoint intervals [8..=8] == [6..=6]`
+        artifact: `PASS  std/nn/nn_test.taut  (270 proofs verified, 4/4 tests ok, live=0)\n  ✓ test_compile_time_verified_matrix_matmul (0.04ms, live=0)\n  ✓ test_autograd_finite_difference_gradient_check (0.16ms, live=0)\n  ✓ test_mlp_xor_convergence_with_adamw (1.87ms, live=0)\n  ✓ test_transformer_block_self_attention_autograd (2.42ms, live=0)\n\nNegative Control (` + '`examples/showcase/bad_nn_shape.taut`' + `):\n  error[E0440]: precondition requires of nn_matmul_verified violated\n    = note: disjoint intervals [8..=8] == [6..=6]`
       },
       gpu: {
         title: 'Single-Source Declarative @kernel + @gpu_graph (Embedded MSL + WGSL + WebGPU)',
@@ -160,7 +160,7 @@ pub pure fn average_score(scores List[Pct]) Pct {
     }
     sum / len(scores)    // division by zero ELIMINATED!
 }`,
-        artifact: `PASS  examples/showcase/language_tour.tn  (220 proofs verified, 5.9ms cached)\n  [L0] clamp_pct inferred summary: [0..=100]\n  [L0] average_score: 0 manual invariants, bounds checks eliminated, div-by-zero eliminated\n  [L1] Date { year = 2024, month = 2, day = 29 } -> PROVED\n  [L1] Date { year = 2023, month = 2, day = 29 } -> REJECTED (Z3 counterexample: 29 <= 28 false)`
+        artifact: `PASS  examples/showcase/language_tour.taut  (220 proofs verified, 5.9ms cached)\n  [L0] clamp_pct inferred summary: [0..=100]\n  [L0] average_score: 0 manual invariants, bounds checks eliminated, div-by-zero eliminated\n  [L1] Date { year = 2024, month = 2, day = 29 } -> PROVED\n  [L1] Date { year = 2023, month = 2, day = 29 } -> REJECTED (Z3 counterexample: 29 <= 28 false)`
       }
     };
 
@@ -176,7 +176,7 @@ pub pure fn average_score(scores List[Pct]) Pct {
       try {
         const mod = await import('./dist/openui.mjs');
         const bytes = await (await fetch('./dist/openui.wasm')).arrayBuffer();
-        wasmApi = await mod.loadTenonWasm(bytes);
+        wasmApi = await mod.loadTautWasm(bytes);
         wasmBadge.textContent = 'Wasm32 Kernel Live (' + bytes.byteLength + ' B)';
         wasmBadge.className = 'pill ok';
       } catch (e) {
@@ -194,11 +194,11 @@ pub pure fn average_score(scores List[Pct]) Pct {
           const patch = wasmApi.diff_openui_json(codeEl.value, String(usersVal - 10), String(usersVal));
           artEl.textContent = 'Live Wasm32 VDomPatch[] JSON:\n' + patch;
         } else {
-          previewEl.innerHTML = '<div data-ui="Card"><div data-ui="Header"><h2>Tenon Web Playground</h2><p>Run <code>./examples/showcase/web_playground/launch.sh</code> to compile & mount the live 65 KB Wasm32 kernel.</p></div></div>';
+          previewEl.innerHTML = '<div data-ui="Card"><div data-ui="Header"><h2>Taut Web Playground</h2><p>Run <code>./examples/showcase/web_playground/launch.sh</code> to compile & mount the live 65 KB Wasm32 kernel.</p></div></div>';
           artEl.textContent = PRESETS.openui.artifact;
         }
       } else {
-        previewEl.innerHTML = `<div style="font-size:13px;color:#cbd5e1;line-height:1.7"><strong>${PRESETS[curPreset].title}</strong><br/>Run locally with zero flags:<br/><code>./target/release/tenon build examples/showcase/tenon_torch_studio.tn -o /tmp/tenon_torch_studio &amp;&amp; /tmp/tenon_torch_studio</code></div>`;
+        previewEl.innerHTML = `<div style="font-size:13px;color:#cbd5e1;line-height:1.7"><strong>${PRESETS[curPreset].title}</strong><br/>Run locally with zero flags:<br/><code>./target/release/taut build examples/showcase/taut_torch_studio.taut -o /tmp/taut_torch_studio &amp;&amp; /tmp/taut_torch_studio</code></div>`;
         artEl.textContent = PRESETS[curPreset].artifact;
       }
     }

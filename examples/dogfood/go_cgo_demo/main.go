@@ -1,4 +1,4 @@
-// examples/dogfood/go_cgo_demo/main.go — Real Go `cgo` integration calling a verified Tenon
+// examples/dogfood/go_cgo_demo/main.go — Real Go `cgo` integration calling a verified Taut
 // static library (`libquant.a` + `quant.h` + auto-generated `quant_cgo.go`).
 package main
 
@@ -15,7 +15,7 @@ func main() {
 	pnl := Quant_backtest_pnl(100000, 32)
 	decNotional := Quant_decimal_notional_scaled(6842575000000, 125000000) // 68425.75 * 1.25 = 85532.1875
 
-	fmt.Printf("Go<-Tenon C-ABI: riskOk=%d riskBlocked=%d ema=%d sig=%d pnl=%d decNotional=%d\n",
+	fmt.Printf("Go<-Taut C-ABI: riskOk=%d riskBlocked=%d ema=%d sig=%d pnl=%d decNotional=%d\n",
 		riskOk, riskBlocked, ema, sig, pnl, decNotional)
 	if riskOk != 1 || riskBlocked != 0 || ema != 10200 || sig != 10590 || decNotional != 8553218750000 {
 		os.Exit(1)

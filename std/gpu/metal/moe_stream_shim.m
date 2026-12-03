@@ -11,7 +11,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#include "../common/tenon_io_hal.h"
+#include "../common/taut_io_hal.h"
 #include "tile_rmsnorm_generated.h"
 #include "tile_q4_0_gemv_generated.h"
 #include <dispatch/dispatch.h>
@@ -104,14 +104,14 @@ typedef struct {
     // Unpacked FP16 MLA projection views for Matrix-Absorbed Compressed Latent KV-Cache!
     id<MTLBuffer> mla_wuk_f16; // [n_heads, kv_lora_rank, nope_d]
     id<MTLBuffer> mla_wuv_f16; // [n_heads, v_head_dim, kv_lora_rank]
-    // Tenon v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer weights & cache
+    // Taut v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer weights & cache
     int has_dsa;
     MoeWeightRef dsa_wq, dsa_wk, dsa_w;
     id<MTLBuffer> dsa_k_cache; // [max_ctx, dsa_head_dim] F16
     MoeWeightRef bq, bk, bv, bo; // Optional Q/K/V/O biases (GLM-4.5 / Qwen2 / gpt-oss)
     int has_qkv_bias;
     int has_o_bias;
-    MoeWeightRef attn_sinks;     // Tenon v15: Optional per-head learnable attention sinks [n_heads] (gpt-oss)
+    MoeWeightRef attn_sinks;     // Taut v15: Optional per-head learnable attention sinks [n_heads] (gpt-oss)
     int has_attn_sinks;
     MoeWeightRef q_norm, k_norm;
     int has_qk_norm;
@@ -122,7 +122,7 @@ typedef struct {
     MoeWeightRef post_ffn_norm;  // Gemma-2 / Gemma-3 post-FFN RMSNorm
     float* ffn_norm_host;
 
-    // Tenon v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA weights & per-slot SSM state
+    // Taut v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA weights & per-slot SSM state
     int is_gated_attn; // 1 = attn_q outputs interleaved [Q | Gate] (Qwen3.5 full GQA layers)
     int is_gdn;        // 1 = Gated DeltaNet linear-attention layer (Qwen3.5 non-full layers)
     MoeWeightRef gdn_qkv, gdn_gate, gdn_conv1d, gdn_alpha, gdn_beta, gdn_a, gdn_dt_bias, gdn_norm, gdn_out;
@@ -210,7 +210,7 @@ typedef struct {
     float yarn_orig_ctx;
     float yarn_log_m;
     float attn_mscale;
-    // Tenon v14 P3: Gemma-2 / Gemma-3 & Qwen3.5 Frontier Architecture Parameters
+    // Taut v14 P3: Gemma-2 / Gemma-3 & Qwen3.5 Frontier Architecture Parameters
     int is_gemma3;
     int use_geglu;
     float embed_scale;
@@ -226,12 +226,12 @@ typedef struct {
     int ssm_group_count;
     int ssm_time_step_rank;
     int ssm_inner_size;
-    // Tenon v15: OpenAI gpt-oss / Native MXFP4 & Fused Layer-Norm Carryover
+    // Taut v15: OpenAI gpt-oss / Native MXFP4 & Fused Layer-Norm Carryover
     int is_gpt_oss;
     float swiglu_limit;
     float swiglu_alpha;
     int cur_skip_attn_norm;
-    // Tenon v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer Config
+    // Taut v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer Config
     int has_dsa;
     int dsa_n_heads;
     int dsa_head_dim;
@@ -242,10 +242,10 @@ typedef struct {
     id<MTLBuffer> buf_dsa_topk;
     int max_ctx;         // Dynamic KV context limit (default 2048, up to 131072 / 128K!)
     int kv_quant_q8;     // 0=FP16 (2.0B), 1=Q8_0 (1.0625B), 2=FP8_E4M3 (1.0625B), 3=Q4_0 (0.5625B -> 3.56x!)
-    int sliding_window;  // Tenon v10: Sliding Window Attention size (0 = full causal)
-    int attn_sink;       // Tenon v10: Attention Sink token count kept at pos 0..attn_sink-1
+    int sliding_window;  // Taut v10: Sliding Window Attention size (0 = full causal)
+    int attn_sink;       // Taut v10: Attention Sink token count kept at pos 0..attn_sink-1
     int mla_latent_kv;   // 1 = Compressed Latent MLA KV-Cache (`c_kv || k_pe`, -8x to -85x KV VRAM!)
-    int n_kv_slots;      // Multi-slot Paged/Partitioned KV slots (default 1, env TENON_KV_SLOTS)
+    int n_kv_slots;      // Multi-slot Paged/Partitioned KV slots (default 1, env TAUT_KV_SLOTS)
     int cur_kv_slot;     // Active KV slot index (0..n_kv_slots-1)
     int slot_ctx;        // Per-slot max context (`max_ctx / n_kv_slots`)
     int cache_slots_per_layer; // For MoE: LRU slots/layer; For Dense: pinned prefix layers
@@ -289,24 +289,24 @@ typedef struct {
     int64_t pa_cow_forks;
     int64_t pa_cow_copies;
     id<MTLBuffer> buf_pa_bt;        // [PA_MAX_SEQS * PA_MAX_LOGICAL_BLKS] int32
-    id<MTLBuffer> buf_cb_tok;       // [MOE_PREFILL_MAX_B] uint32 (Tenon v10 ICB indirect tok_ids)
+    id<MTLBuffer> buf_cb_tok;       // [MOE_PREFILL_MAX_B] uint32 (Taut v10 ICB indirect tok_ids)
     id<MTLBuffer> buf_cb_pos;       // [MOE_PREFILL_MAX_B] uint32
     id<MTLBuffer> buf_cb_slot;      // [MOE_PREFILL_MAX_B] uint32
-    // Tenon v10/v11: Metal MTLIndirectCommandBuffer (ICB) Dual-Queue Async Persistent Decode Graph Cache
+    // Taut v10/v11: Metal MTLIndirectCommandBuffer (ICB) Dual-Queue Async Persistent Decode Graph Cache
     int icb_enabled;
     int64_t icb_replays;
     int64_t icb_captured;
     int64_t icb_pipe_overlaps;
     id<MTLSharedEvent> icb_event;
     uint64_t icb_ev_val;
-    // Tenon v11/v12: Hardware-Native GQA/MLA Head-Grouped FlashDecoding Split-KV + Metal 4 MTLResidencySet
+    // Taut v11/v12: Hardware-Native GQA/MLA Head-Grouped FlashDecoding Split-KV + Metal 4 MTLResidencySet
     int fd_enabled;
     int fd_min_len;
     int fd_splits;
     int fd_splits_forced;
     int cur_use_fd;
     int cur_fd_splits;
-    TnIoEngine io_eng; // Tenon v18: Multi-Platform Async Storage-to-GPU IO HAL (`F_RDADVISE` + `F_NOCACHE` Unified Mem)
+    TnIoEngine io_eng; // Taut v18: Multi-Platform Async Storage-to-GPU IO HAL (`F_RDADVISE` + `F_NOCACHE` Unified Mem)
     int cur_is_prefill;
     int batch_logits_dirty_row;
     id residency_set;
@@ -337,11 +337,11 @@ typedef struct {
     MoeWeightRef lm_head;
     MoeWeightRef rope_freqs;
     int has_rope_freqs;
-    // Tenon v7: 2D/3D MRoPE spatial position support (Qwen2.5-VL / Gemma-3)
+    // Taut v7: 2D/3D MRoPE spatial position support (Qwen2.5-VL / Gemma-3)
     int has_mrope;
     int mrope_sections[3];
     int mrope_pos[3];
-    // Tenon v7: Zero-Copy Runtime Multi-Adapter GGUF LoRA Hot-Swapping
+    // Taut v7: Zero-Copy Runtime Multi-Adapter GGUF LoRA Hot-Swapping
     struct {
         int active;
         int rank;
@@ -358,7 +358,7 @@ typedef struct {
     int use_batch_lora;
     int cur_exec_layer;
     id<MTLBuffer> buf_lora_tmp;       // [MOE_PREFILL_MAX_B * 256] F32
-    id<MTLBuffer> buf_batch_lora_ids; // [MOE_PREFILL_MAX_B] uint32 (Tenon v9 S-LoRA/Punica BGMV)
+    id<MTLBuffer> buf_batch_lora_ids; // [MOE_PREFILL_MAX_B] uint32 (Taut v9 S-LoRA/Punica BGMV)
     id<MTLBuffer> buf_lora_dummy;     // 64B dummy buffer for inactive BGMV slots
     MoeLayer layers[MOE_MAX_LAYERS];
 
@@ -406,18 +406,18 @@ typedef struct {
     id<MTLBuffer> pbuf_mla_kv;
     id<MTLBuffer> pbuf_mla_qabs; // [cap * n_heads * kv_lora_rank] F32
     id<MTLBuffer> pbuf_mla_olat; // [cap * n_heads * kv_lora_rank] F32
-    // Tenon v14 P3: Qwen3.5 Gated DeltaNet & Gated Full GQA working scratch buffers
+    // Taut v14 P3: Qwen3.5 Gated DeltaNet & Gated Full GQA working scratch buffers
     id<MTLBuffer> pbuf_gdn_qkv;   // [cap * max(qkv_dim, 2 * qdim)] F32
     id<MTLBuffer> pbuf_gdn_conv;  // [cap * qkv_dim] F32
     id<MTLBuffer> pbuf_gdn_z;     // [cap * max(v_dim, qdim)] F32
     id<MTLBuffer> pbuf_gdn_o;     // [cap * v_dim] F32
     id<MTLBuffer> pbuf_gdn_alpha; // [cap * n_v_heads] F32
     id<MTLBuffer> pbuf_gdn_beta;  // [cap * n_v_heads] F32
-    id<MTLBuffer> pbuf_gdn_wy;    // [ceil(cap/32) * n_v_heads * 2080] F32 (Tenon v19: Chunkwise WY-GDN scratch)
-    id<MTLBuffer> pbuf_rlogits;     // [cap * n_experts] F32 (Tenon v8/v9 MoE batched router)
+    id<MTLBuffer> pbuf_gdn_wy;    // [ceil(cap/32) * n_v_heads * 2080] F32 (Taut v19: Chunkwise WY-GDN scratch)
+    id<MTLBuffer> pbuf_rlogits;     // [cap * n_experts] F32 (Taut v8/v9 MoE batched router)
     id<MTLBuffer> pbuf_moe_x;       // [cap * d_model] F32
-    id<MTLBuffer> pbuf_moe_h;       // [cap * top_k * d_ff_exp] F32 (Tenon v9 Mega-Kernel hidden)
-    id<MTLBuffer> pbuf_moe_y;       // [cap * top_k * d_model] F32 (Tenon v9 Mega-Kernel output)
+    id<MTLBuffer> pbuf_moe_h;       // [cap * top_k * d_ff_exp] F32 (Taut v9 Mega-Kernel hidden)
+    id<MTLBuffer> pbuf_moe_y;       // [cap * top_k * d_model] F32 (Taut v9 Mega-Kernel output)
     id<MTLBuffer> buf_moe_idx;      // [cap * MOE_MAX_TOPK] uint32
     id<MTLBuffer> buf_moe_wt;       // [cap * MOE_MAX_TOPK] F32
     id<MTLBuffer> buf_moe_active_e; // [MOE_MAX_EXPERTS] uint32 (compact active expert IDs)
@@ -823,7 +823,7 @@ static inline float dot_q5_1_fast(const device uchar* blk, const device float* x
     return fma(d, s, m * sx);
 }
 
-// Tenon v12 Round 7: 448 GB/s half4 Noshift (0x0F/0xF0) GGML Q4_K quarter-block (4 lanes/sb, overflow-proof FP32 scale!)
+// Taut v12 Round 7: 448 GB/s half4 Noshift (0x0F/0xF0) GGML Q4_K quarter-block (4 lanes/sb, overflow-proof FP32 scale!)
 static inline float dot_q4_k_quarter(const device uchar* blk, const device float* x, uint qtr) {
     float d    = float(*(const device half*)(blk));
     float dmin = float(*(const device half*)(blk + 2u));
@@ -865,7 +865,7 @@ static inline float dot_q4_k_quarter(const device uchar* blk, const device float
     return sum;
 }
 
-// Tenon v13 T2.2b: Zero-Branch Hoisted-qh half4 GGML Q5_K quarter-block (4x fewer qh loads, NO select!)
+// Taut v13 T2.2b: Zero-Branch Hoisted-qh half4 GGML Q5_K quarter-block (4x fewer qh loads, NO select!)
 static inline float dot_q5_k_quarter(const device uchar* blk, const device float* x, uint qtr) {
     float d    = float(*(const device half*)(blk));
     float dmin = float(*(const device half*)(blk + 2u));
@@ -913,7 +913,7 @@ static inline float dot_q5_k_quarter(const device uchar* blk, const device float
     return sum;
 }
 
-// Tenon v12 Round 8: Aligned 32-bit packed_ushort2 Q6_K Quarter-Block (4x fewer LD ops, overflow-proof FP32!)
+// Taut v12 Round 8: Aligned 32-bit packed_ushort2 Q6_K Quarter-Block (4x fewer LD ops, overflow-proof FP32!)
 static inline float dot_q6_k_quarter(const device uchar* blk, const device float* x, uint qtr) {
     const device uchar* ql = blk;
     const device uchar* qh = blk + 128u;
@@ -1166,7 +1166,7 @@ static inline float dequant_any_elem(const device uchar* w, ulong row, uint col,
         uint qi = (rem < 16u) ? (bv & 0xFu) : (bv >> 4);
         return sc * kMx4[qi];
     }
-    if (gtype == 40u) { // Tenon OCP FP8_E4M3 (34B / 32 elems: half d + 32 x OCP E4M3FN)
+    if (gtype == 40u) { // Taut OCP FP8_E4M3 (34B / 32 elems: half d + 32 x OCP E4M3FN)
         ulong rb = (ulong)(in_dim >> 5) * 34ul;
         const device uchar* bp = w + row * rb + (ulong)(col >> 5) * 34ul;
         float d = float(*(const device half*)bp);
@@ -1205,7 +1205,7 @@ kernel void moe_embed_lookup_batch(
 
 struct MoeNormArgs { uint dim; uint n_groups; float eps; uint shared_w; };
 
-// Tenon v14 P3: Fused Residual + Post-Norm (Gemma-2 / Gemma-3: res += rmsnorm(x, w) in ONE dispatch!)
+// Taut v14 P3: Fused Residual + Post-Norm (Gemma-2 / Gemma-3: res += rmsnorm(x, w) in ONE dispatch!)
 kernel void moe_rmsnorm_add(
     const device float* x [[buffer(0)]],
     const device float* w [[buffer(1)]],
@@ -1236,7 +1236,7 @@ kernel void moe_rmsnorm_add(
     }
 }
 
-// Tenon v14 P3b: Fused Post-Norm + Residual Add + Next Pre-Norm (Gemma-2/Gemma-3: saves 26-52 barriers/token!)
+// Taut v14 P3b: Fused Post-Norm + Residual Add + Next Pre-Norm (Gemma-2/Gemma-3: saves 26-52 barriers/token!)
 kernel void moe_rmsnorm_add_norm(
     const device float* x [[buffer(0)]],
     const device float* w_post [[buffer(1)]],
@@ -1401,7 +1401,7 @@ kernel void moe_geglu_mul(
 struct MoeGemvArgs { uint out_dim; uint in_dim; uint add_res; };
 
 // 4-row-per-SG 64-bit vectorized Q4_0 GEMV (NSG=2 -> 8 rows/TG, 64 thr/TG for peak M4 Max occupancy!)
-// Tenon v12 Round 7: 465 GB/s (93% M4 Max DRAM Peak!) 4tpb half4 Noshift Q4_0 GEMV (4 rows/SG, 2 SGs/TG = 8 rows/TG)
+// Taut v12 Round 7: 465 GB/s (93% M4 Max DRAM Peak!) 4tpb half4 Noshift Q4_0 GEMV (4 rows/SG, 2 SGs/TG = 8 rows/TG)
 kernel void moe_gemv_q4(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -1447,7 +1447,7 @@ kernel void moe_gemv_q4(
     }
 }
 
-// Tenon v12 Round 7: 465 GB/s 4tpb half4 Noshift Q4_1 GEMV (4 rows/SG, 2 SGs/TG = 8 rows/TG)
+// Taut v12 Round 7: 465 GB/s 4tpb half4 Noshift Q4_1 GEMV (4 rows/SG, 2 SGs/TG = 8 rows/TG)
 kernel void moe_gemv_q4_1(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -1493,7 +1493,7 @@ kernel void moe_gemv_q4_1(
     }
 }
 
-// Tenon v14 P1: 4tpb half4 4-Row/SG Q5_0 GEMV (tptg=64, 8 rows/TG -> 2.5x faster for Gemma-3 Q4_K_M!)
+// Taut v14 P1: 4tpb half4 4-Row/SG Q5_0 GEMV (tptg=64, 8 rows/TG -> 2.5x faster for Gemma-3 Q4_K_M!)
 kernel void moe_gemv_q5_0(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemvArgs& p [[buffer(3)]],
@@ -1563,7 +1563,7 @@ kernel void moe_gemv_q5_1(
     }
 }
 
-// Tenon v15 P2: 459 GB/s FP32-Range-Safe 4tpb half4 Q8_0 GEMV (4 rows/SG, 2 SGs/TG = 8 rows/TG -> +42% on Gemma-3 nb=36 lm_head!)
+// Taut v15 P2: 459 GB/s FP32-Range-Safe 4tpb half4 Q8_0 GEMV (4 rows/SG, 2 SGs/TG = 8 rows/TG -> +42% on Gemma-3 nb=36 lm_head!)
 kernel void moe_gemv_q8(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -1606,7 +1606,7 @@ kernel void moe_gemv_q8(
     }
 }
 
-// Tenon v15 P2: Zero-Redundant-Load 8tpb half4 2-Row/SG Q4_K GEMV (tptg=64, 4 rows/TG -> 100% lane util on nb=4!)
+// Taut v15 P2: Zero-Redundant-Load 8tpb half4 2-Row/SG Q4_K GEMV (tptg=64, 4 rows/TG -> 100% lane util on nb=4!)
 static inline void unpack_q4k_sc_pair(const device uchar* sc, uint j, thread uchar& s0, thread uchar& m0, thread uchar& s1, thread uchar& m1) {
     const device ushort* su = (const device ushort*)sc;
     if (j < 2u) {
@@ -1671,7 +1671,7 @@ kernel void moe_gemv_q4k(
     }
 }
 
-// Tenon v15 P2: Roofline 4tpb Streaming 1-Row/SG Q4_K GEMV (tptg=64, 2 rows/TG -> 2.21x faster Gemma-3 & 1.85x faster 1B ffn_down!)
+// Taut v15 P2: Roofline 4tpb Streaming 1-Row/SG Q4_K GEMV (tptg=64, 2 rows/TG -> 2.21x faster Gemma-3 & 1.85x faster 1B ffn_down!)
 kernel void moe_gemv_q4k_4tpb(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -1718,7 +1718,7 @@ kernel void moe_gemv_q4k_4tpb(
     if (lane == 0u) y[row] = p.add_res ? (y[row] + acc) : acc;
 }
 
-// Tenon v15 P2: Zero-Redundant-Load Streaming 8tpb half4 2-Row/SG Q5_K GEMV (tptg=64, 4 rows/TG -> 1 iter for nb=4 Qwen3.5!)
+// Taut v15 P2: Zero-Redundant-Load Streaming 8tpb half4 2-Row/SG Q5_K GEMV (tptg=64, 4 rows/TG -> 1 iter for nb=4 Qwen3.5!)
 kernel void moe_gemv_q5k(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -1786,7 +1786,7 @@ kernel void moe_gemv_q5k(
     }
 }
 
-// Tenon v15 P2: Roofline 504 GB/s 8tpb half4 2-Row/SG Q6_K GEMV (tptg=64, 4 rows/TG, FP32-safe 0.25x prescale!)
+// Taut v15 P2: Roofline 504 GB/s 8tpb half4 2-Row/SG Q6_K GEMV (tptg=64, 4 rows/TG, FP32-safe 0.25x prescale!)
 kernel void moe_gemv_q6k(
     const device uchar* w [[buffer(0)]],
     const device float* x [[buffer(1)]],
@@ -1888,7 +1888,7 @@ kernel void moe_gemv_f32(
     if (lane == 0u) y[row] = p.add_res ? (y[row] + res) : res;
 }
 
-// Tenon v12 Round 7: 465 GB/s 4tpb half4 Noshift Fused Dense SwiGLU Gate || Up Q4_0 (NSG=2, 2 rows/SG = 4 rows/TG)
+// Taut v12 Round 7: 465 GB/s 4tpb half4 Noshift Fused Dense SwiGLU Gate || Up Q4_0 (NSG=2, 2 rows/SG = 4 rows/TG)
 kernel void moe_dense_gate_up_q4(
     const device uchar* wg [[buffer(0)]],
     const device uchar* wu [[buffer(1)]],
@@ -1935,7 +1935,7 @@ kernel void moe_dense_gate_up_q4(
     }
 }
 
-// Tenon v15 P2: Zero-Redundant-Load 8tpb uint4 1-Row/SG Fused Gate || Up + SiLU/GEGLU Q4_K (tptg=64, 2 rows/TG -> 343+ GB/s!)
+// Taut v15 P2: Zero-Redundant-Load 8tpb uint4 1-Row/SG Fused Gate || Up + SiLU/GEGLU Q4_K (tptg=64, 2 rows/TG -> 343+ GB/s!)
 kernel void moe_dense_gate_up_q4k(
     const device uchar* wg [[buffer(0)]],
     const device uchar* wu [[buffer(1)]],
@@ -1982,7 +1982,7 @@ kernel void moe_dense_gate_up_q4k(
     if (lane == 0u) h_out[row] = tn_act_gate(ag, p.add_res) * au;
 }
 
-// Tenon v15 P2: Zero-Spill Streaming 4tpb 1-Row/SG Fused Gate || Up + SiLU/GEGLU Q4_K (in_dim >= 2048 -> 1 iter on Llama-1B, 440+ GB/s!)
+// Taut v15 P2: Zero-Spill Streaming 4tpb 1-Row/SG Fused Gate || Up + SiLU/GEGLU Q4_K (in_dim >= 2048 -> 1 iter on Llama-1B, 440+ GB/s!)
 kernel void moe_dense_gate_up_q4k_4tpb(
     const device uchar* wg [[buffer(0)]],
     const device uchar* wu [[buffer(1)]],
@@ -2045,7 +2045,7 @@ kernel void moe_dense_gate_up_q4k_4tpb(
     if (lane == 0u) h_out[row] = tn_act_gate(ag, p.add_res) * au;
 }
 
-// Tenon v14 P1b: Zero-Branch 32tpb half4 2-Row/SG Fused Gate || Up + SiLU/GEGLU Q5_K (tptg=64, 4 rows/TG!)
+// Taut v14 P1b: Zero-Branch 32tpb half4 2-Row/SG Fused Gate || Up + SiLU/GEGLU Q5_K (tptg=64, 4 rows/TG!)
 kernel void moe_dense_gate_up_q5k(
     const device uchar* wg [[buffer(0)]],
     const device uchar* wu [[buffer(1)]],
@@ -2103,7 +2103,7 @@ kernel void moe_dense_gate_up_q5k(
     }
 }
 
-// Tenon v15 P2: 459 GB/s 4tpb half4 2-Row/SG Fused Dense Gate || Up + SiLU/GEGLU Q8_0 (tptg=64, 4 rows/TG!)
+// Taut v15 P2: 459 GB/s 4tpb half4 2-Row/SG Fused Dense Gate || Up + SiLU/GEGLU Q8_0 (tptg=64, 4 rows/TG!)
 kernel void moe_dense_gate_up_q8(
     const device uchar* wg [[buffer(0)]],
     const device uchar* wu [[buffer(1)]],
@@ -2147,7 +2147,7 @@ kernel void moe_dense_gate_up_q8(
     }
 }
 
-// Tenon v14 P1: 4tpb half4 2-Row/SG Fused Dense Gate || Up + SiLU/GEGLU Q5_0 (tptg=64, 4 rows/TG -> Gemma-3!)
+// Taut v14 P1: 4tpb half4 2-Row/SG Fused Dense Gate || Up + SiLU/GEGLU Q5_0 (tptg=64, 4 rows/TG -> Gemma-3!)
 kernel void moe_dense_gate_up_q5_0(
     const device uchar* wg [[buffer(0)]],
     const device uchar* wu [[buffer(1)]],
@@ -2200,7 +2200,7 @@ kernel void moe_dense_gate_up_q5_0(
 }
 
 struct MoeQkvArgs { uint q_dim; uint kv_dim; uint in_dim; uint has_bias; };
-// Tenon v13 Pass 2: 465 GB/s 4tpb half4 Noshift Fused Q || K || V + Optional QKV Bias Q4_0 GEMV!
+// Taut v13 Pass 2: 465 GB/s 4tpb half4 Noshift Fused Q || K || V + Optional QKV Bias Q4_0 GEMV!
 kernel void moe_gemv_qkv_q4(
     const device uchar* wq [[buffer(0)]],
     const device uchar* wk [[buffer(1)]],
@@ -2272,7 +2272,7 @@ kernel void moe_gemv_qkv_q4(
     }
 }
 
-// Tenon v15 P2: Zero-Spill 8tpb uint4 2-Row/SG Fused Q || K (|| V) Q4_K GEMV (tptg=64, 4 rows/TG, has_bias bit 1 = skip V!)
+// Taut v15 P2: Zero-Spill 8tpb uint4 2-Row/SG Fused Q || K (|| V) Q4_K GEMV (tptg=64, 4 rows/TG, has_bias bit 1 = skip V!)
 kernel void moe_gemv_qkv_q4k(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
     const device float* x [[buffer(3)]], device float* yq [[buffer(4)]], device float* yk [[buffer(5)]], device float* yv [[buffer(6)]],
@@ -2327,7 +2327,7 @@ kernel void moe_gemv_qkv_q4k(
     }
 }
 
-// Tenon v15 P2: Single-Dispatch Fused Q || K || V + Optional Bias Q8_0 4tpb half4 (459 GB/s!)
+// Taut v15 P2: Single-Dispatch Fused Q || K || V + Optional Bias Q8_0 4tpb half4 (459 GB/s!)
 kernel void moe_gemv_qkv_q8(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
     const device float* x [[buffer(3)]], device float* yq [[buffer(4)]], device float* yk [[buffer(5)]], device float* yv [[buffer(6)]],
@@ -2379,7 +2379,7 @@ kernel void moe_gemv_qkv_q8(
     }
 }
 
-// Tenon v15 P2: Zero-Spill 2-Row/SG Fused Q || K || V Q5_0 GEMV (tptg=64, 4 rows/TG, has_bias bit 1 = V is Q8_0 early-exit -> ZERO extra V barrier on Gemma-3!)
+// Taut v15 P2: Zero-Spill 2-Row/SG Fused Q || K || V Q5_0 GEMV (tptg=64, 4 rows/TG, has_bias bit 1 = V is Q8_0 early-exit -> ZERO extra V barrier on Gemma-3!)
 kernel void moe_gemv_qkv_q5_0(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
     const device float* x [[buffer(3)]], device float* yq [[buffer(4)]], device float* yk [[buffer(5)]], device float* yv [[buffer(6)]],
@@ -2616,7 +2616,7 @@ kernel void moe_flash_decode(
 
 struct MoeRouterArgs { uint n_experts; uint top_k; uint norm_weights; uint gating_func; uint has_bias; float w_scale; uint n_groups; uint n_group_used; };
 
-// Tenon v12 Round 7: 32-Lane Warp-Parallel MoE Router Top-K (supports Softmax, Sigmoid+Bias, DeepSeek Group Top-K!)
+// Taut v12 Round 7: 32-Lane Warp-Parallel MoE Router Top-K (supports Softmax, Sigmoid+Bias, DeepSeek Group Top-K!)
 kernel void moe_router_topk(
     const device float* logits [[buffer(0)]],
     const device float* exp_bias [[buffer(1)]],
@@ -2635,7 +2635,7 @@ kernel void moe_router_topk(
             s_scores[e] = p.has_bias ? (s + exp_bias[e]) : s;
         }
     } else if (p.gating_func == 3u) {
-        // Tenon v15: gpt-oss Softmax-Weight (select top-K raw logits first, then softmax ONLY over top-K!)
+        // Taut v15: gpt-oss Softmax-Weight (select top-K raw logits first, then softmax ONLY over top-K!)
         for (uint e = lane; e < ne; e += 32u) {
             float v = p.has_bias ? (logits[e] + exp_bias[e]) : logits[e];
             s_probs[e] = v;
@@ -2732,7 +2732,7 @@ struct MoeExpArgs {
     ulong slot_stride_bytes;
 };
 
-// Tenon v12 Round 7: 465 GB/s 4tpb half4 Noshift Top-K Gate || Up + SwiGLU Q4_0!
+// Taut v12 Round 7: 465 GB/s 4tpb half4 Noshift Top-K Gate || Up + SwiGLU Q4_0!
 kernel void moe_topk_gate_up_q4(
     const device uchar* gate_exps [[buffer(0)]],
     const device uchar* up_exps [[buffer(1)]],
@@ -2782,7 +2782,7 @@ kernel void moe_topk_gate_up_q4(
     }
 }
 
-// Tenon v12 Round 7: 465 GB/s Half-SG (16-lane) x 4tpb half4 Noshift Q4_0 Down-Accum (100% SIMD util on nb=44!)
+// Taut v12 Round 7: 465 GB/s Half-SG (16-lane) x 4tpb half4 Noshift Q4_0 Down-Accum (100% SIMD util on nb=44!)
 kernel void moe_topk_down_accum_q4(
     const device uchar* down_exps [[buffer(0)]],
     const device float* h_in [[buffer(1)]],
@@ -3090,7 +3090,7 @@ kernel void moe_argmax_f32(
     }
 }
 
-// Tenon v16 P2: Vectorized float4 Parallel Batched GPU Argmax (4x higher bandwidth for B=8/16 vocab=128K!)
+// Taut v16 P2: Vectorized float4 Parallel Batched GPU Argmax (4x higher bandwidth for B=8/16 vocab=128K!)
 kernel void moe_argmax_batch_f32(
     const device float* logits [[buffer(0)]],
     device uint* out_tok [[buffer(1)]],
@@ -3140,7 +3140,7 @@ kernel void moe_argmax_batch_f32(
 // =========================================================================
 // Q4_K MoE Resident & Streaming-Slot Kernels (Qwen3-MoE / DeepSeek-R1 Q4_K_M!)
 // =========================================================================
-// Tenon v16 P2: Zero-Spill 8tpb uint4 128-bit Coalesced 1-Row/SG Q4_K MoE TopK Gate+Up (tptg=64, 2 rows/TG, ZERO register spills!)
+// Taut v16 P2: Zero-Spill 8tpb uint4 128-bit Coalesced 1-Row/SG Q4_K MoE TopK Gate+Up (tptg=64, 2 rows/TG, ZERO register spills!)
 kernel void moe_topk_gate_up_q4k(
     const device uchar* gate_exps [[buffer(0)]], const device uchar* up_exps [[buffer(1)]],
     const device float* xn [[buffer(2)]], const device uint* eidx [[buffer(3)]],
@@ -3182,7 +3182,7 @@ kernel void moe_topk_gate_up_q4k(
     if (lane == 0u) h_out[k * p.d_ff + row] = (ag / (1.0f + exp(-ag))) * au;
 }
 
-// Tenon v16 P2: Zero-Spill 8tpb uint4 128-bit Coalesced 2-Row/SG Q4_K MoE TopK Down-Accum (tptg=64, 4 rows/TG!)
+// Taut v16 P2: Zero-Spill 8tpb uint4 128-bit Coalesced 2-Row/SG Q4_K MoE TopK Down-Accum (tptg=64, 4 rows/TG!)
 kernel void moe_topk_down_accum_q4k(
     const device uchar* down_exps [[buffer(0)]], const device float* h_in [[buffer(1)]],
     const device uint* eidx [[buffer(2)]], const device float* ewt [[buffer(3)]],
@@ -3273,7 +3273,7 @@ kernel void moe_slot_down_accum_q4k(
     if (lane == 0u) x_io[row] += acc;
 }
 
-// Tenon v12 Round 8: 2-Row/Half-SG (8 rows/TG, tptg=64, ILP=2, 2x h_in reuse) FP32-Safe Q5_0 Down-Accum!
+// Taut v12 Round 8: 2-Row/Half-SG (8 rows/TG, tptg=64, ILP=2, 2x h_in reuse) FP32-Safe Q5_0 Down-Accum!
 kernel void moe_topk_down_accum_q5_0(
     const device uchar* down_exps [[buffer(0)]], const device float* h_in [[buffer(1)]],
     const device uint* e_idx [[buffer(2)]], const device float* e_wt [[buffer(3)]],
@@ -3341,7 +3341,7 @@ kernel void moe_topk_down_accum_q5_1(
     if (lane == 0u) x_res[row] += acc;
 }
 
-// Tenon v12 Round 8: 2-Row/Half-SG (8 rows/TG, tptg=64, ILP=2, 497 GB/s) FP32-Safe Q8_0 Down-Accum!
+// Taut v12 Round 8: 2-Row/Half-SG (8 rows/TG, tptg=64, ILP=2, 497 GB/s) FP32-Safe Q8_0 Down-Accum!
 kernel void moe_topk_down_accum_q8(
     const device uchar* down_exps [[buffer(0)]], const device float* h_in [[buffer(1)]],
     const device uint* e_idx [[buffer(2)]], const device float* e_wt [[buffer(3)]],
@@ -3389,7 +3389,7 @@ kernel void moe_topk_down_accum_q8(
     }
 }
 
-// Tenon v16 P2: Zero-Spill 8tpb Vectorized 2-Row/SG Q6_K MoE TopK Down-Accum (tptg=64, 4 rows/TG!)
+// Taut v16 P2: Zero-Spill 8tpb Vectorized 2-Row/SG Q6_K MoE TopK Down-Accum (tptg=64, 4 rows/TG!)
 kernel void moe_topk_down_accum_q6k(
     const device uchar* down_exps [[buffer(0)]], const device float* h_in [[buffer(1)]],
     const device uint* e_idx [[buffer(2)]], const device float* e_wt [[buffer(3)]],
@@ -3732,7 +3732,7 @@ kernel void moe_add_bias_batch(
 
 // Ultra-fast Register-Direct Small-Batch Q4_0 GEMM (`B <= 8`: 1 packed_ushort4 DRAM read shared across B tokens -> 4x faster Speculative Verify!)
 // Coalesced Shared-X `half4` Small-Batch Q4_0 GEMM (`B <= 8`, 16 rows/TG, 128 thr/TG = 16 rows x 8 contiguous blocks!):
-// Tenon v12 Round 8: 465 GB/s 4tpb half4 Noshift Small-Batch Q4_0 GEMM (256 thr = 8 rows/TG, 4 KB sX, ~18 regs -> 4-6x faster 70B/1B CB!)
+// Taut v12 Round 8: 465 GB/s 4tpb half4 Noshift Small-Batch Q4_0 GEMM (256 thr = 8 rows/TG, 4 KB sX, ~18 regs -> 4-6x faster 70B/1B CB!)
 kernel void moe_gemm_q4_small_b(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -3808,7 +3808,7 @@ kernel void moe_gemm_q4_small_b(
     #undef Q4SB_STORE
 }
 
-// Tenon v16 P2: Roofline 32N x 8M x 64K C^T = W * X^T AMX8 Q4_0 GEMM (transpose=FALSE, 1 acc/SG, 2x TGs -> saturates all 40 M4 Max cores, half barriers!)
+// Taut v16 P2: Roofline 32N x 8M x 64K C^T = W * X^T AMX8 Q4_0 GEMM (transpose=FALSE, 1 acc/SG, 2x TGs -> saturates all 40 M4 Max cores, half barriers!)
 kernel void moe_gemm_q4_amx8(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -3887,7 +3887,7 @@ kernel void moe_gemm_q4_amx8(
     }
 }
 
-// Tenon v16 P2: Fused Q || K || V 32N x 8M x 64K C^T = W * X^T AMX8 Q4_0 for B=5..16 (eliminates low-grid K/V idle cores!)
+// Taut v16 P2: Fused Q || K || V 32N x 8M x 64K C^T = W * X^T AMX8 Q4_0 for B=5..16 (eliminates low-grid K/V idle cores!)
 kernel void moe_gemm_q4_qkv_amx8(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
     const device float* x [[buffer(3)]], device float* yq [[buffer(4)]], device float* yk [[buffer(5)]], device float* yv [[buffer(6)]],
@@ -3969,7 +3969,7 @@ kernel void moe_gemm_q4_qkv_amx8(
     }
 }
 
-// Tenon v16 P2: Fused Gate || Up + SwiGLU/GEGLU 32N x 8M x 64K C^T = W * X^T AMX8 Q4_0 for B=5..16!
+// Taut v16 P2: Fused Gate || Up + SwiGLU/GEGLU 32N x 8M x 64K C^T = W * X^T AMX8 Q4_0 for B=5..16!
 kernel void moe_gemm_q4_gu_swiglu_amx8(
     const device uchar* wg [[buffer(0)]], const device uchar* wu [[buffer(1)]],
     const device float* x [[buffer(2)]], device float* h_out [[buffer(3)]],
@@ -4058,7 +4058,7 @@ kernel void moe_gemm_q4_gu_swiglu_amx8(
     }
 }
 
-// Tenon v16 P2: Roofline 32N x 8M x 64K C^T = W * X^T AMX8 Q4_1 GEMM (transpose=FALSE, 1 acc/SG, 2x TGs, half barriers!)
+// Taut v16 P2: Roofline 32N x 8M x 64K C^T = W * X^T AMX8 Q4_1 GEMM (transpose=FALSE, 1 acc/SG, 2x TGs, half barriers!)
 kernel void moe_gemm_q4_1_amx8(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -4138,7 +4138,7 @@ kernel void moe_gemm_q4_1_amx8(
     }
 }
 
-// Tenon v12 Round 8b: Aligned Stride-32 32N x 16M x 32K 128-Thread 4N x 1M Noshift AMX Q4_0 GEMM (B=9..32!)
+// Taut v12 Round 8b: Aligned Stride-32 32N x 16M x 32K 128-Thread 4N x 1M Noshift AMX Q4_0 GEMM (B=9..32!)
 kernel void moe_gemm_q4_amx16(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -4216,7 +4216,7 @@ kernel void moe_gemm_q4_amx16(
     #undef STORE_A16_Q4
 }
 
-// Tenon v13 Pass 2: 92.1% M4 Max Silicon Peak 64N x 32M x 32K C^T = W * X^T AMX Q4_0 Prefill GEMM!
+// Taut v13 Pass 2: 92.1% M4 Max Silicon Peak 64N x 32M x 32K C^T = W * X^T AMX Q4_0 Prefill GEMM!
 //   - 4 SGs (2M x 2N), each owns 32N x 16M via ONLY 8 simdgroup_float8x8 accs (ZERO spill, 2x occupancy!)
 //   - BOTH W and X loaded with transpose=FALSE (6 KB SMEM total!) + direct simdgroup_store epilogue!
 kernel void moe_gemm_q4_batch(
@@ -4323,7 +4323,7 @@ kernel void moe_gemm_q4_batch(
     #undef STORE_TILE_Q4
 }
 
-// Tenon v13 Pass 2: Fused Q || K || V 64N x 32M C^T = W * X^T AMX Q4_0 Prefill GEMM (eliminates low-grid wk/wv penalty!)
+// Taut v13 Pass 2: Fused Q || K || V 64N x 32M C^T = W * X^T AMX Q4_0 Prefill GEMM (eliminates low-grid wk/wv penalty!)
 struct MoeQkvBatchArgs { uint q_dim; uint kv_dim; uint in_dim; uint batch_b; };
 kernel void moe_gemm_q4_qkv_batch(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
@@ -4423,7 +4423,7 @@ kernel void moe_gemm_q4_qkv_batch(
     #undef ST_QKVB
 }
 
-// Tenon v13 Pass 2: Fused Gate || Up + SwiGLU 32N x 32M C^T = W * X^T AMX Q4_0 Prefill GEMM!
+// Taut v13 Pass 2: Fused Gate || Up + SwiGLU 32N x 32M C^T = W * X^T AMX Q4_0 Prefill GEMM!
 //   - Shares sX[32][32] ONCE for both Gate & Up, ONLY 8 accs/SG (4 Gate + 4 Up, ZERO spill!), eliminates pbuf_u & swiglu!
 kernel void moe_gemm_q4_gu_swiglu_batch(
     const device uchar* wg [[buffer(0)]], const device uchar* wu [[buffer(1)]],
@@ -4517,7 +4517,7 @@ kernel void moe_gemm_q4_gu_swiglu_batch(
     #undef ST_GUB
 }
 
-// Tenon v13 Pass 2: 92% Peak 64N x 32M x 32K C^T = W * X^T AMX Q4_1 Prefill GEMM!
+// Taut v13 Pass 2: 92% Peak 64N x 32M x 32K C^T = W * X^T AMX Q4_1 Prefill GEMM!
 kernel void moe_gemm_q4_1_batch(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -4660,7 +4660,7 @@ kernel void moe_gemm_q5_1_batch(
     }
 }
 
-// Tenon v14 P1: Vectorized 2tpb FP32-Safe Q8_0 Small-Batch GEMM (B <= 8 -> 5x faster for SmolVLM lead & CB B<=8!)
+// Taut v14 P1: Vectorized 2tpb FP32-Safe Q8_0 Small-Batch GEMM (B <= 8 -> 5x faster for SmolVLM lead & CB B<=8!)
 kernel void moe_gemm_q8_batch(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -4692,7 +4692,7 @@ kernel void moe_gemm_q8_batch(
     }
 }
 
-// Tenon v14 P1: 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q5_0 Prefill GEMM (Gemma-3!)
+// Taut v14 P1: 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q5_0 Prefill GEMM (Gemma-3!)
 kernel void moe_gemm_q5_0_amx(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -4801,7 +4801,7 @@ kernel void moe_gemm_q5_0_amx(
     #undef ST_Q50
 }
 
-// Tenon v14 P1: Fused Gate || Up + SiLU/GEGLU 32N x 32M C^T = W * X^T AMX Q5_0 Prefill GEMM (Gemma-3!)
+// Taut v14 P1: Fused Gate || Up + SiLU/GEGLU 32N x 32M C^T = W * X^T AMX Q5_0 Prefill GEMM (Gemma-3!)
 kernel void moe_gemm_q5_0_gu_batch(
     const device uchar* wg [[buffer(0)]], const device uchar* wu [[buffer(1)]],
     const device float* x [[buffer(2)]], device float* h_out [[buffer(3)]],
@@ -4901,7 +4901,7 @@ kernel void moe_gemm_q5_0_gu_batch(
     #undef ST_GU50
 }
 
-// Tenon v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q4_K Prefill GEMM!
+// Taut v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q4_K Prefill GEMM!
 kernel void moe_gemm_q4k_batch(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -5022,7 +5022,7 @@ kernel void moe_gemm_q4k_batch(
     #undef STORE_TILE_Q4K
 }
 
-// Tenon v14 P1: Fused Q || K || V 64N x 32M C^T = W * X^T AMX Q4_K Prefill GEMM!
+// Taut v14 P1: Fused Q || K || V 64N x 32M C^T = W * X^T AMX Q4_K Prefill GEMM!
 kernel void moe_gemm_q4k_qkv_batch(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
     const device float* x [[buffer(3)]], device float* yq [[buffer(4)]], device float* yk [[buffer(5)]], device float* yv [[buffer(6)]],
@@ -5142,7 +5142,7 @@ kernel void moe_gemm_q4k_qkv_batch(
     #undef ST_Q4KQKV
 }
 
-// Tenon v14 P1: Fused Gate || Up + SwiGLU/GEGLU (p.add_res==1 -> GEGLU tanh) 32N x 32M C^T = W * X^T AMX Q4_K Prefill GEMM!
+// Taut v14 P1: Fused Gate || Up + SwiGLU/GEGLU (p.add_res==1 -> GEGLU tanh) 32N x 32M C^T = W * X^T AMX Q4_K Prefill GEMM!
 kernel void moe_gemm_q4k_gu_swiglu_batch(
     const device uchar* wg [[buffer(0)]], const device uchar* wu [[buffer(1)]],
     const device float* x [[buffer(2)]], device float* h_out [[buffer(3)]],
@@ -5263,7 +5263,7 @@ kernel void moe_gemm_q4k_gu_swiglu_batch(
     #undef ST_Q4KGU
 }
 
-// Tenon v12 Round 6: Aligned Stride-32 32x16x32 128-Thread 4N x 1M AMX Q4_K GEMM!
+// Taut v12 Round 6: Aligned Stride-32 32x16x32 128-Thread 4N x 1M AMX Q4_K GEMM!
 kernel void moe_gemm_q4k_amx16(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -5512,7 +5512,7 @@ kernel void moe_gemm_q6k_batch(
 }
 
 // =========================================================================
-// Tenon v7: Cross-Chip Small-Batch (`B<=8`) Shared-X Kernels (Q4_1 / Q4_K / Q6_K)
+// Taut v7: Cross-Chip Small-Batch (`B<=8`) Shared-X Kernels (Q4_1 / Q4_K / Q6_K)
 // + Native OCP FP8_E4M3 & MXFP4 (E2M1 + E8M0) + Zero-Copy Runtime LoRA Delta!
 // =========================================================================
 kernel void moe_gemm_q4_1_small_b(
@@ -5587,7 +5587,7 @@ kernel void moe_gemm_q4_1_small_b(
     #undef Q41SB_STORE
 }
 
-// Tenon v12 Round 5: Zero-Spill Explicit-Register (a0..a7) Q4_K Small-Batch GEMM (hoisted scale FMAs!)
+// Taut v12 Round 5: Zero-Spill Explicit-Register (a0..a7) Q4_K Small-Batch GEMM (hoisted scale FMAs!)
 kernel void moe_gemm_q4k_small_b(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -5662,7 +5662,7 @@ kernel void moe_gemm_q4k_small_b(
     #undef Q4KSB_ST
 }
 
-// Tenon v12 Round 5: Zero-Spill Explicit-Register (a0..a7) Q6_K Small-Batch GEMM!
+// Taut v12 Round 5: Zero-Spill Explicit-Register (a0..a7) Q6_K Small-Batch GEMM!
 kernel void moe_gemm_q6k_small_b(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -5807,7 +5807,7 @@ kernel void moe_gemm_fp8_e4m3_batch(
 constant float kMxfp4Lut[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
 constant half kMxfp4LutH[16] = { 0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h, -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h };
 
-// Tenon v15 P3: High-Bandwidth 4tpb half4 4-Row/SG Native OCP MXFP4 (GGML_TYPE_MXFP4=39) GEMV (tptg=64, 8 rows/TG!)
+// Taut v15 P3: High-Bandwidth 4tpb half4 4-Row/SG Native OCP MXFP4 (GGML_TYPE_MXFP4=39) GEMV (tptg=64, 8 rows/TG!)
 kernel void moe_gemv_mxfp4(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemvArgs& p [[buffer(3)]],
@@ -5876,7 +5876,7 @@ kernel void moe_gemm_mxfp4_batch(
     }
 }
 
-// Tenon v15 P3: Native Resident B=1 OCP MXFP4 Top-K MoE Gate+Up+(SwiGLU/SwiGLU-OAI) + Optional Per-Expert Biases (gpt-oss!)
+// Taut v15 P3: Native Resident B=1 OCP MXFP4 Top-K MoE Gate+Up+(SwiGLU/SwiGLU-OAI) + Optional Per-Expert Biases (gpt-oss!)
 struct MoeMxfp4ExpArgs {
     uint d_model; uint d_ff; uint n_active; uint act_mode;
     uint has_bias; float swiglu_alpha; float swiglu_limit; uint pad;
@@ -5986,10 +5986,10 @@ kernel void moe_topk_down_accum_mxfp4(
 }
 
 // =========================================================================
-// Tenon v8: Hardware Apple AMX 32x32 Kernels (Q6_K / FP8_E4M3 / MXFP4)
+// Taut v8: Hardware Apple AMX 32x32 Kernels (Q6_K / FP8_E4M3 / MXFP4)
 // + Batched Paged Latent MLA + Counting-Sort Grouped MoE Gather/Scatter!
 // =========================================================================
-// Tenon v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q6_K Prefill GEMM!
+// Taut v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q6_K Prefill GEMM!
 kernel void moe_gemm_q6k_amx(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -6101,7 +6101,7 @@ kernel void moe_gemm_q6k_amx(
     #undef STORE_TILE_Q6K
 }
 
-// Tenon v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q5_K Prefill GEMM!
+// Taut v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX Q5_K Prefill GEMM!
 kernel void moe_gemm_q5k_amx(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -6228,7 +6228,7 @@ kernel void moe_gemm_q5k_amx(
     #undef STORE_TILE_Q5K
 }
 
-// Tenon v16 P2: Roofline 32N x 8M x 64K C^T = W * X^T Vectorized packed_ushort4 Q6_K AMX8 (5.1 KB SMEM, 3x faster LM_head at B=5..16!)
+// Taut v16 P2: Roofline 32N x 8M x 64K C^T = W * X^T Vectorized packed_ushort4 Q6_K AMX8 (5.1 KB SMEM, 3x faster LM_head at B=5..16!)
 kernel void moe_gemm_q6k_amx8(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -6327,7 +6327,7 @@ kernel void moe_gemm_q6k_amx8(
     }
 }
 
-// Tenon v12 Round 6b: 16x16x256 1-Superblock-Per-Barrier Q6_K AMX GEMM (2.32x faster LM_head at B=5..32!)
+// Taut v12 Round 6b: 16x16x256 1-Superblock-Per-Barrier Q6_K AMX GEMM (2.32x faster LM_head at B=5..32!)
 kernel void moe_gemm_q6k_amx16(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -6548,7 +6548,7 @@ kernel void moe_gemm_mxfp4_amx(
     }
 }
 
-// Tenon v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose Vectorized AMX Q8_0 Prefill GEMM!
+// Taut v14 P1: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose Vectorized AMX Q8_0 Prefill GEMM!
 kernel void moe_gemm_q8_amx_f16(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -6648,7 +6648,7 @@ kernel void moe_gemm_q8_amx_f16(
     #undef STORE_TILE_Q8
 }
 
-// Tenon v14 P1: 64N x 64M x 32K 8-SG (256-thr, 10 KB SMEM) High-AI AMX Q8_0 Prefill GEMM (2x fewer DRAM weight reads!)
+// Taut v14 P1: 64N x 64M x 32K 8-SG (256-thr, 10 KB SMEM) High-AI AMX Q8_0 Prefill GEMM (2x fewer DRAM weight reads!)
 kernel void moe_gemm_q8_amx64(
     const device uchar* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -6744,7 +6744,7 @@ kernel void moe_gemm_q8_amx64(
     #undef ST_Q864
 }
 
-// Tenon v14 P1: Fused Q || K || V 64N x 64M x 32K 8-SG AMX Q8_0 Prefill GEMM!
+// Taut v14 P1: Fused Q || K || V 64N x 64M x 32K 8-SG AMX Q8_0 Prefill GEMM!
 kernel void moe_gemm_q8_qkv_batch(
     const device uchar* wq [[buffer(0)]], const device uchar* wk [[buffer(1)]], const device uchar* wv [[buffer(2)]],
     const device float* x [[buffer(3)]], device float* yq [[buffer(4)]], device float* yk [[buffer(5)]], device float* yv [[buffer(6)]],
@@ -6840,7 +6840,7 @@ kernel void moe_gemm_q8_qkv_batch(
     #undef ST_Q8QKV
 }
 
-// Tenon v14 P1: Fused Gate || Up + SiLU/GEGLU 32N x 64M x 32K 8-SG AMX Q8_0 Prefill GEMM!
+// Taut v14 P1: Fused Gate || Up + SiLU/GEGLU 32N x 64M x 32K 8-SG AMX Q8_0 Prefill GEMM!
 kernel void moe_gemm_q8_gu_swiglu_batch(
     const device uchar* wg [[buffer(0)]], const device uchar* wu [[buffer(1)]],
     const device float* x [[buffer(2)]], device float* h_out [[buffer(3)]],
@@ -6976,7 +6976,7 @@ kernel void moe_mla_rope_store_paged(
 }
 
 struct MlaAbsorbBatchArgs { uint n_heads; uint nope_d; uint kv_r; uint d_head; uint batch_b; };
-// Tenon v12 Round 6b: Batched AMX/Vectorized MLA Q-Absorption (16N x 16M x 32K -> 1000x fewer TGs, 16x less wuk DRAM!)
+// Taut v12 Round 6b: Batched AMX/Vectorized MLA Q-Absorption (16N x 16M x 32K -> 1000x fewer TGs, 16x less wuk DRAM!)
 kernel void moe_mla_absorb_q_batch(
     const device half* wuk_t [[buffer(0)]], const device float* q [[buffer(1)]], device float* q_abs [[buffer(2)]],
     constant MlaAbsorbBatchArgs& p [[buffer(3)]],
@@ -7047,7 +7047,7 @@ kernel void moe_mla_absorb_q_batch(
 }
 
 struct MlaFlashPagedArgs { uint n_heads; uint kv_r; uint nope_d; uint rope_d; uint d_head; uint batch_b; float scale; uint max_blks; uint swa_window; uint attn_sink; };
-// Tenon v12 Round 6b: Zero-Spill 4-Head-Grouped half4 Latent MLA FlashAttention (4x less KV DRAM + ZERO stack spill!)
+// Taut v12 Round 6b: Zero-Spill 4-Head-Grouped half4 Latent MLA FlashAttention (4x less KV DRAM + ZERO stack spill!)
 kernel void moe_flash_mla_latent_paged(
     const device float* q_abs [[buffer(0)]], const device float* q [[buffer(1)]],
     const device half* lat_cache [[buffer(2)]], device float* o_lat [[buffer(3)]],
@@ -7140,7 +7140,7 @@ kernel void moe_flash_mla_latent_paged(
 }
 
 struct MlaProjVBatchArgs { uint n_heads; uint v_d; uint kv_r; uint out_stride; uint batch_b; };
-// Tenon v12 Round 6b: Batched AMX/Vectorized MLA V-Projection (16N x 16M x 32K -> 256x fewer TGs, 16x less wuv DRAM!)
+// Taut v12 Round 6b: Batched AMX/Vectorized MLA V-Projection (16N x 16M x 32K -> 256x fewer TGs, 16x less wuv DRAM!)
 kernel void moe_mla_proj_v_batch(
     const device half* wuv [[buffer(0)]], const device float* o_lat [[buffer(1)]], device float* ctx [[buffer(2)]],
     constant MlaProjVBatchArgs& p [[buffer(3)]],
@@ -7235,7 +7235,7 @@ kernel void moe_scatter_add_rows(
 }
 
 // =========================================================================
-// Tenon v9: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernels (4 launches/layer!)
+// Taut v9: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernels (4 launches/layer!)
 // =========================================================================
 struct MoeRouteSortArgs {
     uint batch_b; uint n_exp; uint top_k; uint gating_func;
@@ -7363,7 +7363,7 @@ struct MoeMegaGemmArgs {
     ulong exp_bytes; ulong exp_bytes2;
 };
 
-// Tenon v12 Round 5: Ultra-Lean Zero-Spill `bt<=4` Mega-Dot + Fused Q4_K Gate+Up!
+// Taut v12 Round 5: Ultra-Lean Zero-Spill `bt<=4` Mega-Dot + Fused Q4_K Gate+Up!
 // Replaces 8-pointer spill-prone mega_dot8 with 4-reg `float4` accumulators (2x higher occupancy on DSV2!)
 static inline float4 mega_dot4_fast(
     const device uchar* w, uint row, uint in_dim, uint gtype,
@@ -7454,7 +7454,7 @@ static inline float4 mega_dot4_fast(
             }
         }
     } else if (gtype == 6u) {
-        // Tenon v12 Round 7: Vectorized packed_ushort4 Q5_0 (fixes 14/26 DSV2 down_exps layers from scalar fallback!)
+        // Taut v12 Round 7: Vectorized packed_ushort4 Q5_0 (fixes 14/26 DSV2 down_exps layers from scalar fallback!)
         uint nb = in_dim >> 5;
         const device uchar* wp = w + (ulong)row * (ulong)nb * 22ul;
         for (uint b = lane; b < nb; b += 32u) {
@@ -7716,7 +7716,7 @@ kernel void moe_grouped_down_mega(
     }
 }
 
-// Tenon v11: Register-Direct Vectorized half4 FP16-AMX Grouped MoE Mega-Kernel v3
+// Taut v11: Register-Direct Vectorized half4 FP16-AMX Grouped MoE Mega-Kernel v3
 // Eliminates scalar half8 temp arrays & writes aligned half4 vectors directly into threadgroup SMEM!
 static inline void mega_dequant_h4_direct(
     const device uchar* w, uint row, uint bk, uint in_dim, uint gtype, uint c0, threadgroup half* dst
@@ -7739,7 +7739,7 @@ static inline void mega_dequant_h4_direct(
         dst4[0] = fma(half4(hsc), q0, half4(hmn));
         dst4[1] = fma(half4(hsc), q1, half4(hmn));
     } else if (gtype == 6u) {
-        // Tenon v12 Round 7: Vectorized packed_ushort4 Q5_0 AMX staging (fixes 14/26 DSV2 down_exps layers!)
+        // Taut v12 Round 7: Vectorized packed_ushort4 Q5_0 AMX staging (fixes 14/26 DSV2 down_exps layers!)
         uint nb = in_dim >> 5;
         const device uchar* blk = w + ((ulong)row * nb + bk) * 22ul;
         half hd = *(const device half*)blk;
@@ -7821,7 +7821,7 @@ static inline void mega_dequant_h4_direct(
             dst4[0] = half4(kMxfp4LutH[q0.x&15u], kMxfp4LutH[q0.y&15u], kMxfp4LutH[q0.z&15u], kMxfp4LutH[q0.w&15u]) * hsc;
             dst4[1] = half4(kMxfp4LutH[q1.x&15u], kMxfp4LutH[q1.y&15u], kMxfp4LutH[q1.z&15u], kMxfp4LutH[q1.w&15u]) * hsc;
         }
-    } else if (gtype == 40u) { // Tenon OCP FP8_E4M3
+    } else if (gtype == 40u) { // Taut OCP FP8_E4M3
         uint nb = in_dim >> 5;
         const device uchar* blk = w + ((ulong)row * nb + bk) * 34ul;
         float d = float(*(const device half*)blk);
@@ -7840,8 +7840,8 @@ static inline void mega_dequant_h4_direct(
     }
 }
 
-// Tenon v13 Pass 2: Zero-Spill 32N x 32M x 32K Fused Grouped MoE Mega-Kernel (8 accs/SG ZERO spill, 2 barriers/K, 6 KB SMEM!)
-// Tenon v16 P2: Zero-Transpose C^T = W * X^T + Q4_K 64K Fast Path Grouped MoE Mega-AMX (half barriers + 2x Q4_K decode!)
+// Taut v13 Pass 2: Zero-Spill 32N x 32M x 32K Fused Grouped MoE Mega-Kernel (8 accs/SG ZERO spill, 2 barriers/K, 6 KB SMEM!)
+// Taut v16 P2: Zero-Transpose C^T = W * X^T + Q4_K 64K Fast Path Grouped MoE Mega-AMX (half barriers + 2x Q4_K decode!)
 kernel void moe_grouped_gu_swiglu_mega_amx(
     const device uchar* gate_exps [[buffer(0)]], const device uchar* up_exps [[buffer(1)]],
     const device float* x [[buffer(2)]], device float* h_grp [[buffer(3)]],
@@ -8065,7 +8065,7 @@ kernel void moe_grouped_gu_swiglu_mega_amx(
     }
 }
 
-// Tenon v17 P4: OpenAI gpt-oss Bank-Conflict-Free Zero-Spill 32N x 64M & 64N x 64M AMX Grouped MoE Mega-Kernels!
+// Taut v17 P4: OpenAI gpt-oss Bank-Conflict-Free Zero-Spill 32N x 64M & 64N x 64M AMX Grouped MoE Mega-Kernels!
 // 1-load-both-nibbles MXFP4 unpack (2x fewer loads!) + padded SMEM stride (+8 = 0 bank conflicts) + adaptive 32M(B<=64) / 64M(B>64)!
 struct MoeMegaOaiArgs { uint out_dim; uint in_dim; uint gtype; uint gtype2; uint has_b0; uint has_b1; float alpha; float lim; ulong exp_bytes; ulong exp_bytes2; };
 static inline void mega_dequant_mxfp4_pair(const device uchar* w, uint row, uint bk, uint in_dim, uint g4, threadgroup half* dst_row) {
@@ -8300,7 +8300,7 @@ kernel void moe_grouped_down_bias_mega(
     }
 }
 
-// Tenon v17 P4: Single-Dispatch Fused F32 Router GEMV + Optional Bias + Softmax/Sigmoid/Group-TopK (saves 26 dispatches/tok on DSV2 & 24 on gpt-oss!)
+// Taut v17 P4: Single-Dispatch Fused F32 Router GEMV + Optional Bias + Softmax/Sigmoid/Group-TopK (saves 26 dispatches/tok on DSV2 & 24 on gpt-oss!)
 struct MoeRouterFusedArgs {
     uint dm; uint n_exp; uint top_k; uint norm_wt; uint gating_func;
     uint has_rbias; uint has_ebias; float w_scale; uint n_groups; uint n_group_used;
@@ -8381,7 +8381,7 @@ kernel void moe_router_gemv_topk(
     }
 }
 
-// Tenon v17 P4: Single-Dispatch Fused MLA RoPE-PE + Latent KV Store for B=1 (`tn_moe_step`, cuts 27 dispatches on DSV2!)
+// Taut v17 P4: Single-Dispatch Fused MLA RoPE-PE + Latent KV Store for B=1 (`tn_moe_step`, cuts 27 dispatches on DSV2!)
 struct MlaRopeStoreB1Args { uint nh; uint nd; uint rd; uint dh; uint kvr; uint pos; float theta; uint rn; uint hf; };
 kernel void moe_mla_rope_store_b1(
     device float* q [[buffer(0)]], device float* mla_kv [[buffer(1)]],
@@ -8411,7 +8411,7 @@ kernel void moe_mla_rope_store_b1(
     for (uint i = lid; i < lat_d; i += 128u) dst[i] = half(mla_kv[i]);
 }
 
-// Tenon v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer + Causal Top-K Selector + O(K_sparse) Sparse MLA!
+// Taut v17 P4: DeepSeek-V3.2 Sparse Attention (DSA) Lightning Indexer + Causal Top-K Selector + O(K_sparse) Sparse MLA!
 struct DsaIndexerArgs { uint n_idx_heads; uint idx_dim; uint kv_len; uint top_k; uint batch_b; };
 kernel void moe_dsa_indexer_topk(
     const device float* q_idx [[buffer(0)]], const device half* k_idx_cache [[buffer(1)]],
@@ -8518,7 +8518,7 @@ kernel void moe_grouped_down_mega_amx(
     }
 
     if (lid == 0u && tgid.x == 0u) atomic_fetch_add_explicit(&meta[3], 1u, memory_order_relaxed);
-    // Tenon v18 P3: Fast Q4_K 64K 1-Load-Both-Nibbles + Bank-Conflict-Free (+8 padded) C^T = W * X^T Down-Proj AMX (15 KiB = 2 TGs/core!)
+    // Taut v18 P3: Fast Q4_K 64K 1-Load-Both-Nibbles + Bank-Conflict-Free (+8 padded) C^T = W * X^T Down-Proj AMX (15 KiB = 2 TGs/core!)
     if (p.gtype == 12u && (p.in_dim & 255u) == 0u) {
         threadgroup half sX[64][40];
         threadgroup half sW[64][72];
@@ -8619,7 +8619,7 @@ kernel void moe_grouped_down_mega_amx(
         }
         return;
     }
-    // Tenon v16/v18: Zero-Transpose C^T = W * X^T Bank-Conflict-Free (+8 padded) Grouped MoE Down-Proj AMX
+    // Taut v16/v18: Zero-Transpose C^T = W * X^T Bank-Conflict-Free (+8 padded) Grouped MoE Down-Proj AMX
     threadgroup half sX[32][40];
     threadgroup half sW[64][40];
     threadgroup float sO[4][64];
@@ -8746,7 +8746,7 @@ kernel void moe_lora_proj_b_add(
     y[(ulong)b * p.out_dim + o] += p.scale * acc;
 }
 
-// Tenon v9: Mixed-Batch Heterogeneous Multi-Tenant S-LoRA / Punica BGMV Fused Kernels (1 launch for ALL tenants!)
+// Taut v9: Mixed-Batch Heterogeneous Multi-Tenant S-LoRA / Punica BGMV Fused Kernels (1 launch for ALL tenants!)
 struct MoeBgmvArgs {
     uint out_dim; uint in_dim; uint batch_b; uint max_rank;
     uint ranks[8];
@@ -8822,7 +8822,7 @@ kernel void moe_gemm_f16_batch(
     }
 }
 
-// Tenon v14 P2: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX FP16 GEMM!
+// Taut v14 P2: 92% Peak 64N x 32M x 32K C^T = W * X^T Zero-Transpose AMX FP16 GEMM!
 kernel void moe_gemm_f16_amx(
     const device half* w [[buffer(0)]], const device float* x [[buffer(1)]], device float* y [[buffer(2)]],
     constant MoeGemmBatchArgs& p [[buffer(3)]],
@@ -8915,7 +8915,7 @@ kernel void moe_gemm_f16_amx(
     #undef STORE_TILE_F16
 }
 
-// Tenon v14 P2: Fused ViT F16 AMX GEMM + Bias + Optional Residual + Optional GELU/QuickGELU (eliminates bias & GELU dispatches!)
+// Taut v14 P2: Fused ViT F16 AMX GEMM + Bias + Optional Residual + Optional GELU/QuickGELU (eliminates bias & GELU dispatches!)
 struct VitGemmBaArgs { uint out_dim; uint in_dim; uint batch_b; uint add_res; uint has_bias; uint act_mode; };
 kernel void vit_gemm_f16_bias_act_amx(
     const device half* w [[buffer(0)]], const device float* x [[buffer(1)]],
@@ -9002,7 +9002,7 @@ kernel void vit_gemm_f16_bias_act_amx(
     #undef ST_VIT_BA
 }
 
-// Tenon v14 P2: Single-Dispatch Fused ViT Q || K || V + Bias 64N x 32M C^T = W * X^T AMX FP16 (6 dispatches -> 1!)
+// Taut v14 P2: Single-Dispatch Fused ViT Q || K || V + Bias 64N x 32M C^T = W * X^T AMX FP16 (6 dispatches -> 1!)
 struct VitQkvArgs { uint d_vis; uint batch_b; uint has_bias; };
 kernel void vit_qkv_bias_f16_amx(
     const device half* wq [[buffer(0)]], const device half* wk [[buffer(1)]], const device half* wv [[buffer(2)]],
@@ -9086,7 +9086,7 @@ kernel void vit_qkv_bias_f16_amx(
     #undef ST_VIT_QKV
 }
 
-// Tenon v14 P2: On-GPU CLS Prepend & Pixel-Shuffle / 2x2 Spatial Merger (Single-CommandBuffer ViT!)
+// Taut v14 P2: On-GPU CLS Prepend & Pixel-Shuffle / 2x2 Spatial Merger (Single-CommandBuffer ViT!)
 struct VitClsArgs { uint d_vis; uint n_patches; };
 kernel void vit_prepend_cls(
     const device float* cls_emb [[buffer(0)]], const device float* patches [[buffer(1)]],
@@ -9210,7 +9210,7 @@ kernel void moe_mla_unpack_wkv_b(
 }
 
 struct MlaAbsorbArgs { uint n_heads; uint nope_d; uint kv_r; uint d_head; };
-// Tenon v14 P1: 4-Rows/SG (16 rows/TG, 4x Q reuse in regs) Coalesced half4 MLA Q-Absorption!
+// Taut v14 P1: 4-Rows/SG (16 rows/TG, 4x Q reuse in regs) Coalesced half4 MLA Q-Absorption!
 kernel void moe_mla_absorb_q(
     const device half* wuk_t [[buffer(0)]], const device float* q [[buffer(1)]], device float* q_abs [[buffer(2)]],
     constant MlaAbsorbArgs& p [[buffer(3)]],
@@ -9258,7 +9258,7 @@ kernel void moe_mla_absorb_q(
 }
 
 struct MlaFlashArgs { uint n_heads; uint kv_r; uint nope_d; uint rope_d; uint d_head; uint kv_len; float scale; };
-// Tenon v12 Round 6b: Zero-Spill 4-Head-Grouped half4 Native MLA FlashDecode!
+// Taut v12 Round 6b: Zero-Spill 4-Head-Grouped half4 Native MLA FlashDecode!
 kernel void moe_flash_mla_latent(
     const device float* q_abs [[buffer(0)]], const device float* q [[buffer(1)]],
     const device half* lat_cache [[buffer(2)]], device float* o_lat [[buffer(3)]],
@@ -9332,7 +9332,7 @@ kernel void moe_flash_mla_latent(
 }
 
 struct MlaProjVArgs { uint n_heads; uint v_d; uint kv_r; uint out_stride; };
-// Tenon v14 P1: 4-Rows/SG (16 rows/TG, 4x o_lat reuse in regs) Coalesced half4 MLA V-Projection!
+// Taut v14 P1: 4-Rows/SG (16 rows/TG, 4x o_lat reuse in regs) Coalesced half4 MLA V-Projection!
 kernel void moe_mla_proj_v(
     const device half* wuv [[buffer(0)]], const device float* o_lat [[buffer(1)]], device float* ctx [[buffer(2)]],
     constant MlaProjVArgs& p [[buffer(3)]],
@@ -9382,7 +9382,7 @@ kernel void moe_mla_proj_v(
 }
 
 // =========================================================================
-// Tenon v6: PagedAttention 16-Token Block-Table Kernels (Continuous Batching!)
+// Taut v6: PagedAttention 16-Token Block-Table Kernels (Continuous Batching!)
 // =========================================================================
 struct MoePagedRopeArgs {
     uint n_heads; uint n_kv; uint d_head; uint rope_dim;
@@ -9480,7 +9480,7 @@ kernel void moe_rope_kv_q8_paged(
 
 struct MoePagedAttnArgs { uint n_heads; uint n_kv; uint d_head; uint batch_b; uint out_stride; float scale; uint max_blks; uint swa_window; uint attn_sink; };
 
-// Tenon v15 P2: Zero-Spill Vectorized half4/float4 Register-Resident FlashDecode PagedAttention (13x faster at d_head=256!)
+// Taut v15 P2: Zero-Spill Vectorized half4/float4 Register-Resident FlashDecode PagedAttention (13x faster at d_head=256!)
 kernel void moe_flash_decode_paged(
     const device float* q [[buffer(0)]], const device half* k_cache [[buffer(1)]], const device half* v_cache [[buffer(2)]],
     device float* ctx [[buffer(3)]], const device uint* pos_arr [[buffer(4)]], const device uint* slot_arr [[buffer(5)]],
@@ -9557,7 +9557,7 @@ kernel void moe_flash_decode_paged(
     }
 }
 
-// Tenon v15 P2: Single-Dispatch Fused Per-Head Q/K RMSNorm + RoPE + FP16 PagedKV Store (cuts 52 dispatches/tok on Gemma-3!)
+// Taut v15 P2: Single-Dispatch Fused Per-Head Q/K RMSNorm + RoPE + FP16 PagedKV Store (cuts 52 dispatches/tok on Gemma-3!)
 struct MoeQkNormRopeArgs { uint n_heads; uint n_kv; uint d_head; uint rope_dim; float theta; float eps; uint rope_neox; uint has_freqs; uint batch_b; uint max_blks; };
 kernel void moe_qknorm_rope_kv_paged(
     device float* q [[buffer(0)]], device float* k [[buffer(1)]], const device float* v [[buffer(2)]],
@@ -9701,7 +9701,7 @@ kernel void moe_flash_decode_q8_paged(
     }
 }
 
-// Tenon v10: FP8_E4M3 PagedKV Compression (mode=2, 34B/32 elems, +-448 dynamic range!) + SWA/Sink
+// Taut v10: FP8_E4M3 PagedKV Compression (mode=2, 34B/32 elems, +-448 dynamic range!) + SWA/Sink
 kernel void moe_rope_kv_fp8_paged(
     device float* q [[buffer(0)]], device float* k [[buffer(1)]], const device float* v [[buffer(2)]],
     device uchar* k_cache [[buffer(3)]], device uchar* v_cache [[buffer(4)]],
@@ -9821,7 +9821,7 @@ kernel void moe_flash_decode_fp8_paged(
     }
 }
 
-// Tenon v10: Q4_0 PagedKV Compression (mode=3, 18B/32 elems -> 3.56x smaller than FP16!) + SWA/Sink
+// Taut v10: Q4_0 PagedKV Compression (mode=3, 18B/32 elems -> 3.56x smaller than FP16!) + SWA/Sink
 kernel void moe_rope_kv_q4_paged(
     device float* q [[buffer(0)]], device float* k [[buffer(1)]], const device float* v [[buffer(2)]],
     device uchar* k_cache [[buffer(3)]], device uchar* v_cache [[buffer(4)]],
@@ -9943,7 +9943,7 @@ kernel void moe_flash_decode_q4_paged(
 }
 
 // =========================================================================
-// Tenon v11: Hardware-Native FlashDecoding Split-KV Parallel Long-Context Decode!
+// Taut v11: Hardware-Native FlashDecoding Split-KV Parallel Long-Context Decode!
 // Saturates all GPU cores on B=1..8 at 1K-128K context across 4 KV modes (FP16/Q8/FP8/Q4) + SWA/Sink + MLA!
 // =========================================================================
 struct MoeFlashDecodeSplitArgs {
@@ -9959,7 +9959,7 @@ kernel void moe_flash_decode_split_paged(
     uint3 tgid [[threadgroup_position_in_grid]], uint lid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {
-    // Tenon v12 Round 2: ZERO-SPILL 1-SG-per-Q-Head Cooperative GQA FlashDecoding Split-KV!
+    // Taut v12 Round 2: ZERO-SPILL 1-SG-per-Q-Head Cooperative GQA FlashDecoding Split-KV!
     //   - Each SG owns 1 Q head in pure hardware registers (float2/float4 -> ZERO DRAM stack spill, ZERO cross-SG reduce!)
     //   - All gstep SGs cooperatively stage & dequant TK=8 KV tokens ONCE into 4.2 KB sK/sV (4x-8x less DRAM & dequant!)
     uint grp = max(p.n_heads / p.n_kv, 1u);
@@ -9999,7 +9999,7 @@ kernel void moe_flash_decode_split_paged(
 
     float scale_log2 = p.scale * 1.4426950408889634f;
     if (p.d_head == 64u || p.d_head == 128u) {
-        // Tenon v12 Round 7: TK=16 + Zero-Div + 32-bit packed Q8/Q4 (1-read-8-elem Q4!) + Native exp2!
+        // Taut v12 Round 7: TK=16 + Zero-Div + 32-bit packed Q8/Q4 (1-read-8-elem Q4!) + Native exp2!
         threadgroup half sK[16][132];
         threadgroup half sV[16][132];
         float m_run = -1e30f, l_run = 0.0f;
@@ -10182,7 +10182,7 @@ struct MlaFlashSplitArgs {
     uint n_heads; uint kv_r; uint nope_d; uint rope_d; uint d_head; uint batch_b;
     float scale; uint max_blks; uint swa_window; uint attn_sink; uint n_splits;
 };
-// Tenon v13 T2.1b: Dedicated 16-Head Single-TG (512 thr) half4-Dot Latent MLA FlashDecoding (1x DRAM read across ALL 16 heads!)
+// Taut v13 T2.1b: Dedicated 16-Head Single-TG (512 thr) half4-Dot Latent MLA FlashDecoding (1x DRAM read across ALL 16 heads!)
 kernel void moe_flash_mla_split_paged_512(
     const device float* q_abs [[buffer(0)]], const device float* q [[buffer(1)]],
     const device half* lat_cache [[buffer(2)]],
@@ -10355,7 +10355,7 @@ kernel void moe_flash_mla_split_paged(
 }
 
 struct MoeFlashReduceArgs { uint n_heads; uint v_dim; uint out_stride; uint batch_b; uint n_splits; };
-// Tenon v12 Round 7: Shared-Weight s_ws[64] + Native exp2 + Coalesced float4 Reduce (ZERO redundant exp() per thread!)
+// Taut v12 Round 7: Shared-Weight s_ws[64] + Native exp2 + Coalesced float4 Reduce (ZERO redundant exp() per thread!)
 kernel void moe_flash_decode_reduce_paged(
     const device float* part_o [[buffer(0)]], const device float* part_m [[buffer(1)]], const device float* part_l [[buffer(2)]],
     device float* dst [[buffer(3)]], constant MoeFlashReduceArgs& p [[buffer(4)]],
@@ -10414,7 +10414,7 @@ kernel void moe_flash_decode_reduce_paged(
     }
 }
 
-// Tenon v12 Round 6: Zero-Spill BQ=8, BK=16 Causal Paged FlashAttention-2 Prefill
+// Taut v12 Round 6: Zero-Spill BQ=8, BK=16 Causal Paged FlashAttention-2 Prefill
 // Explicit scalar/vector registers (NO stack-spilled arrays!), half2/half4 conflict-free SMEM loads, native exp2!
 kernel void moe_flash_prefill_paged_fp16(
     const device float* q [[buffer(0)]], const device half* k_cache [[buffer(1)]], const device half* v_cache [[buffer(2)]],
@@ -10449,7 +10449,7 @@ kernel void moe_flash_prefill_paged_fp16(
     uint dh4 = dh >> 2;
 
     if (dh == 256u) {
-        // Tenon v14 P3: Fast zero-spill d_head == 256 paged prefill (Gemma-3, Qwen3.5!) -> 8 elems/lane via dual half4 SMEM loads!
+        // Taut v14 P3: Fast zero-spill d_head == 256 paged prefill (Gemma-3, Qwen3.5!) -> 8 elems/lane via dual half4 SMEM loads!
         ulong qb_0 = ((ulong)(v0 ? b0 : 0u) * p.n_heads + h) * 256u;
         ulong qb_1 = ((ulong)(v1 ? b1 : 0u) * p.n_heads + h) * 256u;
         uint d4 = lane * 4u;
@@ -10765,7 +10765,7 @@ kernel void moe_flash_prefill_paged_fp16(
     }
 }
 
-// Tenon v13/v19 P4: Universal FP16 / Q8_0 / FP8_E4M3 Hardware Apple AMX FlashAttention-2 Paged Prefill (dh=64: BQ=32, BK=32, 18 KB SMEM, simdgroup_half8x8!)
+// Taut v13/v19 P4: Universal FP16 / Q8_0 / FP8_E4M3 Hardware Apple AMX FlashAttention-2 Paged Prefill (dh=64: BQ=32, BK=32, 18 KB SMEM, simdgroup_half8x8!)
 kernel void moe_flash_prefill_amx64(
     const device float* q [[buffer(0)]], const device uchar* k_cache [[buffer(1)]], const device uchar* v_cache [[buffer(2)]],
     device float* ctx [[buffer(3)]], const device uint* pos_arr [[buffer(4)]], const device uint* slot_arr [[buffer(5)]],
@@ -10966,7 +10966,7 @@ kernel void moe_flash_prefill_amx64(
     }
 }
 
-// Tenon v13/v19 P4: Universal FP16 / Q8_0 / FP8_E4M3 Hardware Apple AMX FlashAttention-2 Paged Prefill (dh=128: BQ=32, BK=16, 21 KB SMEM, 1 PagedKV blk/tile!)
+// Taut v13/v19 P4: Universal FP16 / Q8_0 / FP8_E4M3 Hardware Apple AMX FlashAttention-2 Paged Prefill (dh=128: BQ=32, BK=16, 21 KB SMEM, 1 PagedKV blk/tile!)
 kernel void moe_flash_prefill_amx128(
     const device float* q [[buffer(0)]], const device uchar* k_cache [[buffer(1)]], const device uchar* v_cache [[buffer(2)]],
     device float* ctx [[buffer(3)]], const device uint* pos_arr [[buffer(4)]], const device uint* slot_arr [[buffer(5)]],
@@ -11154,7 +11154,7 @@ kernel void moe_flash_prefill_amx128(
 }
 
 // =========================================================================
-// Tenon v6: Tree-Attention Speculative Verification Kernels (Bitmask Tree!)
+// Taut v6: Tree-Attention Speculative Verification Kernels (Bitmask Tree!)
 // =========================================================================
 kernel void moe_rope_kv_tree(
     device float* q [[buffer(0)]], device float* k [[buffer(1)]], const device float* v [[buffer(2)]],
@@ -11348,7 +11348,7 @@ kernel void moe_flash_tree_verify_q8(
 }
 
 // =========================================================================
-// Tenon v6: Native Multimodal ViT (`mmproj` CLIP/SigLIP/SmolVLM) GPU Kernels
+// Taut v6: Native Multimodal ViT (`mmproj` CLIP/SigLIP/SmolVLM) GPU Kernels
 // =========================================================================
 struct VitLnArgs { uint dim; uint n_tok; float eps; uint has_bias; };
 kernel void vit_layernorm(
@@ -11399,7 +11399,7 @@ kernel void vit_add(device float* y [[buffer(0)]], const device float* x [[buffe
 }
 
 struct VitAttnArgs { uint n_tok; uint n_heads; uint d_head; float scale; };
-// Tenon v12 Round 7: Zero-Spill BQ=8, BK=16 Cooperative FlashAttention for ViT / SmolVLM (8x less K/V DRAM, native exp2!)
+// Taut v12 Round 7: Zero-Spill BQ=8, BK=16 Cooperative FlashAttention for ViT / SmolVLM (8x less K/V DRAM, native exp2!)
 kernel void vit_full_attn(
     const device float* q [[buffer(0)]], const device float* k [[buffer(1)]], const device float* v [[buffer(2)]],
     device float* out [[buffer(3)]], constant VitAttnArgs& p [[buffer(4)]],
@@ -11501,7 +11501,7 @@ kernel void vit_full_attn(
     if (v1) { float inv = 1.0f / max(l1, 1e-12f); for (uint c = 0; c < dpl && c < 4u; c++) { uint d = lane + c * 32u; if (d < dh) out[qb_1 + d] = o1a[c] * inv; } }
 }
 
-// Tenon v13 P1a: Hardware Apple AMX FlashAttention-2 for Multimodal ViT / SmolVLM (dh=64: BQ=32, BK=32, 18 KB SMEM!)
+// Taut v13 P1a: Hardware Apple AMX FlashAttention-2 for Multimodal ViT / SmolVLM (dh=64: BQ=32, BK=32, 18 KB SMEM!)
 kernel void vit_full_attn_amx(
     const device float* q [[buffer(0)]], const device float* k [[buffer(1)]], const device float* v [[buffer(2)]],
     device float* out [[buffer(3)]], constant VitAttnArgs& p [[buffer(4)]],
@@ -11648,7 +11648,7 @@ kernel void vit_full_attn_amx(
 }
 
 // =========================================================================
-// Tenon v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA Kernels
+// Taut v14 P3: Qwen3.5 Hybrid Gated DeltaNet (GDN) + Gated Full GQA Kernels
 // =========================================================================
 struct QGateSplitArgs { uint n_heads; uint d_head; uint batch_b; };
 kernel void moe_q_gate_split(
@@ -11810,7 +11810,7 @@ kernel void moe_gdn_step_batch(
     if (cur_slot >= 0 && i_ok) ssm_state[(ulong)cur_slot * state_slot_stride + state_hc_off] = s;
 }
 
-// Tenon v19 P4: Chunkwise Parallel WY-Representation Gated DeltaNet Prefill on Apple Silicon (C=32 tokens/chunk, 16x fewer barriers!)
+// Taut v19 P4: Chunkwise Parallel WY-Representation Gated DeltaNet Prefill on Apple Silicon (C=32 tokens/chunk, 16x fewer barriers!)
 struct GdnPrepArgs { uint n_k_heads; uint n_v_heads; uint d_k; uint qkv_dim; uint batch_b; };
 kernel void moe_gdn_prep_qkgb(
     device float* qkv_conv [[buffer(0)]],
@@ -12077,7 +12077,7 @@ kernel void moe_gdn_gated_rmsnorm(
     }
 }
 
-// Tenon v15 P2: Zero-Spill Streaming 8tpb 2-Row/SG Fused Qwen3.5 GDN `qkv || gate` (Q5_K) + Fused `alpha || beta` (Q8_0) + 2-Stage Parallel Argmax!
+// Taut v15 P2: Zero-Spill Streaming 8tpb 2-Row/SG Fused Qwen3.5 GDN `qkv || gate` (Q5_K) + Fused `alpha || beta` (Q8_0) + 2-Stage Parallel Argmax!
 struct GdnPairArgs { uint d0; uint d1; uint in_d; uint pad; };
 kernel void moe_gemv_gdn_qkvz_q5k(
     const device uchar* w0 [[buffer(0)]], const device uchar* w1 [[buffer(1)]],
@@ -12227,7 +12227,7 @@ kernel void moe_argmax_stage2_f32(
     if (lid == 0u) out_idx[0] = (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) ? si[1] : si[0];
 }
 
-// Tenon v15 P3: Qwen3.5-MoE / Qwen3-Next Shared-Expert Sigmoid Gate (`x += sigmoid(dot(w, xn)) * sh_out`)
+// Taut v15 P3: Qwen3.5-MoE / Qwen3-Next Shared-Expert Sigmoid Gate (`x += sigmoid(dot(w, xn)) * sh_out`)
 struct ShexpGateArgs { uint dm; uint gtype; uint batch_b; };
 kernel void moe_shexp_gate_add(
     const device uchar* w_gate [[buffer(0)]], const device float* xn [[buffer(1)]],
@@ -12272,13 +12272,13 @@ static int moe_init_metal(void) {
 #pragma clang diagnostic pop
     g_moe_lib = [g_moe_dev newLibraryWithSource:kMoeMslSource options:opts error:&err];
     if (!g_moe_lib) {
-        fprintf(stderr, "[tenon-stream] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+        fprintf(stderr, "[taut-stream] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
         return 0;
     }
     id<MTLComputePipelineState> (^mk)(NSString*) = ^id<MTLComputePipelineState>(NSString* nm) {
         NSError* pe = nil;
         id<MTLFunction> fn = [g_moe_lib newFunctionWithName:nm];
-        if (!fn) { fprintf(stderr, "[tenon-stream] missing kernel %s\n", [nm UTF8String]); return nil; }
+        if (!fn) { fprintf(stderr, "[taut-stream] missing kernel %s\n", [nm UTF8String]); return nil; }
         MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
         desc.computeFunction = fn;
         desc.supportIndirectCommandBuffers = YES;
@@ -12287,23 +12287,23 @@ static int moe_init_metal(void) {
             pe = nil;
             pso = [g_moe_dev newComputePipelineStateWithFunction:fn error:&pe];
         }
-        if (!pso) fprintf(stderr, "[tenon-stream] PSO error %s: %s\n", [nm UTF8String], [[pe localizedDescription] UTF8String]);
+        if (!pso) fprintf(stderr, "[taut-stream] PSO error %s: %s\n", [nm UTF8String], [[pe localizedDescription] UTF8String]);
         return pso;
     };
     g_pso_embed             = mk(@"moe_embed_lookup");
     g_pso_rmsnorm           = mk(@"moe_rmsnorm");
-    const char* tile_rms_env = getenv("TENON_TILE_RMSNORM");
+    const char* tile_rms_env = getenv("TAUT_TILE_RMSNORM");
     g_use_tile_rmsnorm = (tile_rms_env && atoi(tile_rms_env) != 0) ? 1 : 0;
     if (g_use_tile_rmsnorm) {
         NSError* terr = nil;
-        id<MTLLibrary> tlib = [g_moe_dev newLibraryWithSource:kTenonTileRmsNormMsl options:opts error:&terr];
+        id<MTLLibrary> tlib = [g_moe_dev newLibraryWithSource:kTautTileRmsNormMsl options:opts error:&terr];
         if (!tlib) {
-            fprintf(stderr, "[tenon-stream] Tile-IR RMSNorm MSL compile error: %s\n", [[terr localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-stream] Tile-IR RMSNorm MSL compile error: %s\n", [[terr localizedDescription] UTF8String]);
             return 0;
         }
-        id<MTLFunction> tfn = [tlib newFunctionWithName:@"tenon_tile_rmsnorm"];
+        id<MTLFunction> tfn = [tlib newFunctionWithName:@"taut_tile_rmsnorm"];
         if (!tfn) {
-            fprintf(stderr, "[tenon-stream] Tile-IR RMSNorm kernel `tenon_tile_rmsnorm` missing\n");
+            fprintf(stderr, "[taut-stream] Tile-IR RMSNorm kernel `taut_tile_rmsnorm` missing\n");
             return 0;
         }
         MTLComputePipelineDescriptor* tdesc = [[MTLComputePipelineDescriptor alloc] init];
@@ -12315,7 +12315,7 @@ static int moe_init_metal(void) {
             g_pso_tile_rmsnorm = [g_moe_dev newComputePipelineStateWithFunction:tfn error:&terr];
         }
         if (!g_pso_tile_rmsnorm) {
-            fprintf(stderr, "[tenon-stream] Tile-IR RMSNorm PSO error: %s\n", [[terr localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-stream] Tile-IR RMSNorm PSO error: %s\n", [[terr localizedDescription] UTF8String]);
             return 0;
         }
     }
@@ -12332,10 +12332,10 @@ static int moe_init_metal(void) {
     g_pso_gdn_wy_prep       = mk(@"moe_gdn_wy_prep");
     g_pso_gdn_prefill_chunk = mk(@"moe_gdn_prefill_chunk");
     g_pso_gdn_gated_norm    = mk(@"moe_gdn_gated_rmsnorm");
-    const char* gchk_e = getenv("TENON_GDN_CHUNK");
+    const char* gchk_e = getenv("TAUT_GDN_CHUNK");
     g_gdn_chunk_disable = (gchk_e && atoi(gchk_e) == 0) ? 1 : 0;
 
-    // Tenon v19 P4: Probe Native Metal 4.0 TensorOps (`mpp::tensor_ops::matmul2d` + `cooperative_tensor`) on macOS 26+!
+    // Taut v19 P4: Probe Native Metal 4.0 TensorOps (`mpp::tensor_ops::matmul2d` + `cooperative_tensor`) on macOS 26+!
     {
         static NSString* kMtl4ProbeSrc = @R"(
 #include <metal_stdlib>
@@ -12392,18 +12392,18 @@ kernel void moe_mtl4_matmul16_test(
     g_pso_swiglu_mul        = mk(@"moe_swiglu_mul");
     g_pso_geglu_mul         = mk(@"moe_geglu_mul");
     g_pso_gemv_q4           = mk(@"moe_gemv_q4");
-    const char* tile_q4_env = getenv("TENON_TILE_Q4_GEMV");
+    const char* tile_q4_env = getenv("TAUT_TILE_Q4_GEMV");
     g_use_tile_gemv_q4 = (tile_q4_env && atoi(tile_q4_env) != 0) ? 1 : 0;
     if (g_use_tile_gemv_q4) {
         NSError* qerr = nil;
-        id<MTLLibrary> qlib = [g_moe_dev newLibraryWithSource:kTenonTileQ4GemvMsl options:opts error:&qerr];
+        id<MTLLibrary> qlib = [g_moe_dev newLibraryWithSource:kTautTileQ4GemvMsl options:opts error:&qerr];
         if (!qlib) {
-            fprintf(stderr, "[tenon-stream] Tile-IR Q4_0 GEMV MSL compile error: %s\n", [[qerr localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-stream] Tile-IR Q4_0 GEMV MSL compile error: %s\n", [[qerr localizedDescription] UTF8String]);
             return 0;
         }
-        id<MTLFunction> qfn = [qlib newFunctionWithName:@"tenon_tile_gemv_q4_0"];
+        id<MTLFunction> qfn = [qlib newFunctionWithName:@"taut_tile_gemv_q4_0"];
         if (!qfn) {
-            fprintf(stderr, "[tenon-stream] Tile-IR Q4_0 GEMV kernel `tenon_tile_gemv_q4_0` missing\n");
+            fprintf(stderr, "[taut-stream] Tile-IR Q4_0 GEMV kernel `taut_tile_gemv_q4_0` missing\n");
             return 0;
         }
         MTLComputePipelineDescriptor* qdesc = [[MTLComputePipelineDescriptor alloc] init];
@@ -12415,7 +12415,7 @@ kernel void moe_mtl4_matmul16_test(
             g_pso_tile_gemv_q4 = [g_moe_dev newComputePipelineStateWithFunction:qfn error:&qerr];
         }
         if (!g_pso_tile_gemv_q4) {
-            fprintf(stderr, "[tenon-stream] Tile-IR Q4_0 GEMV PSO error: %s\n", [[qerr localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-stream] Tile-IR Q4_0 GEMV PSO error: %s\n", [[qerr localizedDescription] UTF8String]);
             return 0;
         }
     }
@@ -12651,7 +12651,7 @@ static void load_pinned_weight(MoeModel* m, MoeWeightRef* ref, const MoeTensorIn
     record_weight_meta(ref, ti);
     int s = ti->shard_idx;
     if (m->resident_mode && m->mmap_mtl_bufs[s] != nil) {
-        // Tenon v10: Apple Silicon Metal ICB `setKernelBuffer:offset:` has a 32-bit offset/range limit on >2 GiB buffers.
+        // Taut v10: Apple Silicon Metal ICB `setKernelBuffer:offset:` has a 32-bit offset/range limit on >2 GiB buffers.
         // Always create a zero-copy page-aligned `newBufferWithBytesNoCopy` view for shards >2 GiB (0 extra RAM, offset <16 KiB)!
         if (m->mmap_ptrs[s] != NULL && m->mmap_lens[s] > 0x80000000ULL) {
             size_t psz = (size_t)getpagesize();
@@ -12743,12 +12743,12 @@ static int parse_gguf_shard(
     MoeTensorInfo** tlist_io, uint64_t* tcount_io, int* split_count_out
 ) {
     FILE* fp = fopen(path, "rb");
-    if (!fp) { fprintf(stderr, "[tenon-stream] cannot open %s\n", path); return 0; }
+    if (!fp) { fprintf(stderr, "[taut-stream] cannot open %s\n", path); return 0; }
     GgufReader gr = { fp };
     uint32_t magic = gr_u32(&gr);
     uint32_t ver = gr_u32(&gr);
     if (magic != 0x46554747u || ver < 2 || ver > 3) {
-        fprintf(stderr, "[tenon-stream] invalid GGUF magic/ver in %s: 0x%x v%u\n", path, magic, ver);
+        fprintf(stderr, "[taut-stream] invalid GGUF magic/ver in %s: 0x%x v%u\n", path, magic, ver);
         fclose(fp);
         return 0;
     }
@@ -12960,7 +12960,7 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
         // Auto-discover remaining shards (`...-00001-of-0000N.gguf` -> `00002..0000N`)
         for (int s = 1; s < split_count; s++) {
             const char* marker = strstr(path0, "-00001-of-");
-            if (!marker) { fprintf(stderr, "[tenon-stream] split GGUF missing -00001-of- pattern\n"); free(tlist); return 0; }
+            if (!marker) { fprintf(stderr, "[taut-stream] split GGUF missing -00001-of- pattern\n"); free(tlist); return 0; }
             size_t pref = (size_t)(marker - path0);
             snprintf(shard_paths[s], sizeof(shard_paths[s]), "%.*s-%05d-of-%s",
                      (int)pref, path0, s + 1, marker + 10);
@@ -13001,16 +13001,16 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
         m->dense_model = (m->n_experts <= 0) ? 1 : 0;
         if (m->v_head_dim <= 0) m->v_head_dim = m->d_head;
 
-        // Dynamic Context Length (`TENON_MAX_CTX`, default 2048, up to 16384) & Q8_0 KV-Cache (`TENON_KV_QUANT=q8|fp16|auto`)!
+        // Dynamic Context Length (`TAUT_MAX_CTX`, default 2048, up to 16384) & Q8_0 KV-Cache (`TAUT_KV_QUANT=q8|fp16|auto`)!
         m->max_ctx = MOE_DEFAULT_SEQ;
-        const char* ctx_env = getenv("TENON_MAX_CTX");
+        const char* ctx_env = getenv("TAUT_MAX_CTX");
         if (ctx_env && atoi(ctx_env) > 0) {
             int cv = atoi(ctx_env);
             if (cv < 256) cv = 256;
             if (cv > MOE_MAX_SEQ) cv = MOE_MAX_SEQ;
             m->max_ctx = cv;
         }
-        const char* kvq_env = getenv("TENON_KV_QUANT");
+        const char* kvq_env = getenv("TAUT_KV_QUANT");
         if (kvq_env && (strcmp(kvq_env, "q4") == 0 || strcmp(kvq_env, "q4_0") == 0 || strcmp(kvq_env, "3") == 0)) {
             m->kv_quant_q8 = 3;
         } else if (kvq_env && (strcmp(kvq_env, "fp8") == 0 || strcmp(kvq_env, "fp8_e4m3") == 0 || strcmp(kvq_env, "2") == 0)) {
@@ -13023,8 +13023,8 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
             m->kv_quant_q8 = (m->max_ctx > 2048 && !m->is_gpt_oss) ? 1 : 0;
         }
         tn_io_init(&m->io_eng, m->use_nocache);
-        // Tenon v18 P3: VRAM-aware PagedKV block pool sizing (`TENON_KV_BLOCKS` override or generous >=256 blks on Apple Unified Mem!)
-        const char* kvb_env = getenv("TENON_KV_BLOCKS");
+        // Taut v18 P3: VRAM-aware PagedKV block pool sizing (`TAUT_KV_BLOCKS` override or generous >=256 blks on Apple Unified Mem!)
+        const char* kvb_env = getenv("TAUT_KV_BLOCKS");
         if (kvb_env && atoi(kvb_env) > 0) {
             int req_ctx = atoi(kvb_env) * PA_BLOCK_SIZE;
             if (req_ctx > m->max_ctx && req_ctx <= MOE_MAX_SEQ) m->max_ctx = req_ctx;
@@ -13032,19 +13032,19 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
             // Double default Radix APC block pool (128 -> 256 blks) while keeping FP16 KV (kv_quant_q8 already chosen above!)
             m->max_ctx = 4096;
         }
-        const char* swa_env = getenv("TENON_SLIDING_WINDOW");
+        const char* swa_env = getenv("TAUT_SLIDING_WINDOW");
         if (swa_env && atoi(swa_env) >= 0) m->sliding_window = atoi(swa_env);
-        const char* sink_env = getenv("TENON_ATTN_SINK");
+        const char* sink_env = getenv("TAUT_ATTN_SINK");
         m->attn_sink = (sink_env && atoi(sink_env) > 0) ? atoi(sink_env) : 0;
-        const char* icb_env = getenv("TENON_METAL_ICB");
+        const char* icb_env = getenv("TAUT_METAL_ICB");
         m->icb_enabled = (icb_env && atoi(icb_env) == 0) ? 0 : 1;
         m->icb_event = [g_moe_dev newSharedEvent];
         m->icb_ev_val = 0;
-        const char* fd_env = getenv("TENON_FLASH_DECODE");
+        const char* fd_env = getenv("TAUT_FLASH_DECODE");
         m->fd_enabled = (fd_env && atoi(fd_env) == 0) ? 0 : 1;
-        const char* fdm_env = getenv("TENON_FLASH_DECODE_MIN_LEN");
+        const char* fdm_env = getenv("TAUT_FLASH_DECODE_MIN_LEN");
         m->fd_min_len = (fdm_env && atoi(fdm_env) > 0) ? atoi(fdm_env) : 512;
-        const char* fds_env = getenv("TENON_FLASH_DECODE_SPLITS");
+        const char* fds_env = getenv("TAUT_FLASH_DECODE_SPLITS");
         if (fds_env && atoi(fds_env) >= 2 && atoi(fds_env) <= MOE_FD_MAX_SPLITS) {
             m->fd_splits = atoi(fds_env);
             m->fd_splits_forced = 1;
@@ -13054,9 +13054,9 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
         }
         m->cur_fd_splits = m->fd_splits;
         m->cur_is_prefill = 0;
-        const char* mla_env = getenv("TENON_MLA_LATENT_KV");
+        const char* mla_env = getenv("TAUT_MLA_LATENT_KV");
         m->mla_latent_kv = (mla_env && atoi(mla_env) == 0) ? 0 : 1;
-        const char* kvs_env = getenv("TENON_KV_SLOTS");
+        const char* kvs_env = getenv("TAUT_KV_SLOTS");
         m->n_kv_slots = (kvs_env && atoi(kvs_env) > 1) ? atoi(kvs_env) : 1;
         if (m->n_kv_slots > 16) m->n_kv_slots = 16;
         m->cur_kv_slot = 0;
@@ -13532,7 +13532,7 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
         if (m->has_dsa) {
             if (m->dsa_n_heads <= 0) m->dsa_n_heads = 32;
             if (m->dsa_head_dim <= 0) m->dsa_head_dim = 64;
-            const char* dtk_e = getenv("TENON_DSA_TOPK");
+            const char* dtk_e = getenv("TAUT_DSA_TOPK");
             if (dtk_e && atoi(dtk_e) > 0) m->dsa_top_k = atoi(dtk_e);
             if (m->dsa_top_k <= 0) m->dsa_top_k = 2048;
         }
@@ -13552,11 +13552,11 @@ int64_t tn_moe_load_gguf(int64_t path_cstr, int64_t cache_slots_per_layer, int64
         m->buf_tree_mask  = [g_moe_dev newBufferWithLength:(size_t)TREE_MAX_NODES * 8 options:MTLResourceStorageModeShared];
         m->prefetch_grp = dispatch_group_create();
         m->dense_io_grp = dispatch_group_create();
-        m->io_queue = dispatch_queue_create("tenon.stream.nvme", DISPATCH_QUEUE_CONCURRENT);
-        m->ring_prod_q = dispatch_queue_create("tenon.stream.ring_prod", DISPATCH_QUEUE_SERIAL);
-        // Tenon v12 Round 2: Safe Metal 4 / macOS 15+ MTLResidencySet (deduplicated; guards >24GB mmap against macOS wired-vnode stall!)
+        m->io_queue = dispatch_queue_create("taut.stream.nvme", DISPATCH_QUEUE_CONCURRENT);
+        m->ring_prod_q = dispatch_queue_create("taut.stream.ring_prod", DISPATCH_QUEUE_SERIAL);
+        // Taut v12 Round 2: Safe Metal 4 / macOS 15+ MTLResidencySet (deduplicated; guards >24GB mmap against macOS wired-vnode stall!)
         if (@available(macOS 15.0, *)) {
-            const char* res_env = getenv("TENON_METAL_RESIDENCY");
+            const char* res_env = getenv("TAUT_METAL_RESIDENCY");
             int res_en = (res_env && atoi(res_env) == 0) ? 0 : 1;
             if (res_en) {
                 MTLResidencySetDescriptor* rdesc = [[MTLResidencySetDescriptor alloc] init];
@@ -13606,8 +13606,8 @@ static void encode_gemv_raw(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> buf,
     switch (gtype) {
         case TN_GGML_Q4_0:
             pso = moe_active_gemv_q4_pso();
-            rows_per_tg = (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? kTenonTileQ4GemvRowsPerTg : 8u;
-            tptg = (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? kTenonTileQ4GemvThreadsPerTg : 64u;
+            rows_per_tg = (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? kTautTileQ4GemvRowsPerTg : 8u;
+            tptg = (g_use_tile_gemv_q4 && g_pso_tile_gemv_q4 != nil) ? kTautTileQ4GemvThreadsPerTg : 64u;
             break;
         case TN_GGML_Q4_1: pso = g_pso_gemv_q4_1; rows_per_tg = 8; tptg = 64; break;
         case TN_GGML_Q5_0: pso = g_pso_gemv_q5_0; rows_per_tg = 8; tptg = 64; break;
@@ -13763,7 +13763,7 @@ static void encode_lora_delta(
             [enc dispatchThreads:MTLSizeMake(out_dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return;
         }
-        // Tenon v9: Fused S-LoRA / Punica Heterogeneous BGMV across ALL active tenants in ONE single launch!
+        // Taut v9: Fused S-LoRA / Punica Heterogeneous BGMV across ALL active tenants in ONE single launch!
         struct { uint32_t out_dim, in_dim, batch_b, max_rank; uint32_t ranks[8]; float scales[8]; } bg;
         memset(&bg, 0, sizeof(bg));
         bg.out_dim = out_dim; bg.in_dim = in_dim; bg.batch_b = B;
@@ -13933,7 +13933,7 @@ static void encode_layer_attn_body_ptr(
             encode_gemv(enc, &ly->wkv_a, m->buf_xn, m->pbuf_mla_kv, kv_r + (uint32_t)m->rope_dim, dm, 0);
         } else if (g_pso_gemv_qkv_q4k != nil && ly->wq.ggml_type == TN_GGML_Q4_K && ly->wkv_a.ggml_type == TN_GGML_Q4_K &&
                    (qdim & 1u) == 0u && ((kv_r + (uint32_t)m->rope_dim) & 1u) == 0u) {
-            // Tenon v17 P4: Single-Dispatch Fused MLA Q || KV_a in tn_moe_step (reads buf_xn ONCE, cuts 27 dispatches on DSV2!)
+            // Taut v17 P4: Single-Dispatch Fused MLA Q || KV_a in tn_moe_step (reads buf_xn ONCE, cuts 27 dispatches on DSV2!)
             uint32_t lat_d = kv_r + (uint32_t)m->rope_dim;
             struct { uint32_t q_dim, kv_dim, in_dim, has_bias; } qa = { qdim, lat_d, dm, 2u };
             [enc setComputePipelineState:g_pso_gemv_qkv_q4k];
@@ -14020,7 +14020,7 @@ static void encode_layer_attn_body_ptr(
             encode_rmsnorm(enc, m->buf_x, &ly->ffn_norm, m->buf_xn, dm, 1, m->rms_eps, 0);
             return;
         }
-        // Uncompressed MLA path (`TENON_MLA_LATENT_KV=0`): rotate PE then expand wkv_b -> split K/V
+        // Uncompressed MLA path (`TAUT_MLA_LATENT_KV=0`): rotate PE then expand wkv_b -> split K/V
         struct { uint32_t nh, nd, rd, dh, pos; float theta; uint32_t rn, hf; } mr = {
             (uint32_t)m->n_heads, nope_d, (uint32_t)m->rope_dim, (uint32_t)m->d_head, pos,
             m->rope_theta, (uint32_t)m->rope_neox, (uint32_t)m->has_rope_freqs
@@ -14540,7 +14540,7 @@ int64_t tn_moe_step(int64_t handle, int64_t tok_id, int64_t pos) {
                 int n_layers_cap = m->n_layers;
                 dispatch_group_async(m->dense_io_grp, m->ring_prod_q, ^{
                     for (int pL = first_stream; pL < n_layers_cap; pL++) {
-                        // Tenon v18 P5: Issue non-blocking macOS `F_RDADVISE` NVMe lookahead for layer `pL + 1` BEFORE reading `pL`!
+                        // Taut v18 P5: Issue non-blocking macOS `F_RDADVISE` NVMe lookahead for layer `pL + 1` BEFORE reading `pL`!
                         if (pL + 1 < n_layers_cap && !m->use_nocache) {
                             MoeLayer* nly = &m->layers[pL + 1];
                             if (nly->ffn_gate.byte_size > 0) {
@@ -14781,7 +14781,7 @@ int64_t tn_moe_step(int64_t handle, int64_t tok_id, int64_t pos) {
                 [hcmd waitUntilCompleted];
                 L = next_L;
             } else {
-                // TENON SMART ASYNC STREAMER: (SharedExp + HIT Experts) GPU Compute || Parallel NVMe `pread()` for MISSES!
+                // TAUT SMART ASYNC STREAMER: (SharedExp + HIT Experts) GPU Compute || Parallel NVMe `pread()` for MISSES!
                 id<MTLCommandBuffer> hcmd = nil;
                 if (n_hits > 0 || ly->has_shared_exp) {
                     if (n_hits > 0) {
@@ -15125,7 +15125,7 @@ static void encode_layer_attn_batch(MoeModel* m, id<MTLComputeCommandEncoder> en
     int has_qkv_lora = (m->active_lora > 0 || m->use_batch_lora);
     int qkv_bias_fused = 0;
     if (ly->is_gated_attn && m->pbuf_gdn_qkv != nil && m->pbuf_gdn_z != nil) {
-        // Tenon v14 P3: Qwen3.5 Gated Full GQA (`attn_q` outputs interleaved [Q(d_head) | Gate(d_head)] per head!)
+        // Taut v14 P3: Qwen3.5 Gated Full GQA (`attn_q` outputs interleaved [Q(d_head) | Gate(d_head)] per head!)
         encode_gemm_batch_raw(enc, ly->wq.buf, ly->wq.offset, ly->wq.ggml_type, m->pbuf_xn, m->pbuf_gdn_qkv, 2u * qdim, dm, B, 0);
         struct { uint32_t nh, dh, bb; } qs = { (uint32_t)m->n_heads, (uint32_t)m->d_head, B };
         [enc setComputePipelineState:g_pso_q_gate_split];
@@ -15141,7 +15141,7 @@ static void encode_layer_attn_batch(MoeModel* m, id<MTLComputeCommandEncoder> en
          (g_pso_gemv_qkv_q4k != nil && ly->wq.ggml_type == TN_GGML_Q4_K && ly->wk.ggml_type == TN_GGML_Q4_K && (ly->wv.ggml_type == TN_GGML_Q4_K || ly->wv.ggml_type == TN_GGML_Q6_K)) ||
          (g_pso_gemv_qkv_q5_0 != nil && ly->wq.ggml_type == TN_GGML_Q5_0 && ly->wk.ggml_type == TN_GGML_Q5_0 && (ly->wv.ggml_type == TN_GGML_Q5_0 || ly->wv.ggml_type == TN_GGML_Q8_0)) ||
          (g_pso_gemv_qkv_q8 != nil && ly->wq.ggml_type == TN_GGML_Q8_0 && ly->wk.ggml_type == TN_GGML_Q8_0 && ly->wv.ggml_type == TN_GGML_Q8_0))) {
-        // Tenon v15 P2: Zero-Spill Single-dispatch fused Q||K(||V) + Optional QKV Bias for B=1 Decode!
+        // Taut v15 P2: Zero-Spill Single-dispatch fused Q||K(||V) + Optional QKV Bias for B=1 Decode!
         qkv_bias_fused = (ly->has_qkv_bias && ly->bq.buf != nil && ly->bk.buf != nil && ly->bv.buf != nil);
         int sep_v = (ly->wq.ggml_type == TN_GGML_Q4_K && ly->wv.ggml_type == TN_GGML_Q6_K) ? 1 : 0;
         int v_is_q8 = (ly->wq.ggml_type == TN_GGML_Q5_0 && ly->wv.ggml_type == TN_GGML_Q8_0) ? 1 : 0;
@@ -15288,7 +15288,7 @@ static void encode_dense_ffn_batch(MoeModel* m, id<MTLComputeCommandEncoder> enc
     int L = m->cur_exec_layer;
     int has_gu_lora = ((m->active_lora > 0 || m->use_batch_lora) && L >= 0);
     if (B == 1u && gt == TN_GGML_Q4_0 && ut == TN_GGML_Q4_0 && !has_gu_lora) {
-        // Tenon v12: Single-dispatch fused Gate+Up+SwiGLU/GEGLU for B=1 Paged Decode (saves 2 dispatches & pbuf_u write/read!)
+        // Taut v12: Single-dispatch fused Gate+Up+SwiGLU/GEGLU for B=1 Paged Decode (saves 2 dispatches & pbuf_u write/read!)
         struct { uint32_t out_dim, in_dim, add_res; } args = { d_ff, dm, act };
         [enc setComputePipelineState:g_pso_dense_gu_q4];
         [enc setBuffer:gb offset:(NSUInteger)go atIndex:0];
@@ -15385,7 +15385,7 @@ static void encode_dense_ffn_batch(MoeModel* m, id<MTLComputeCommandEncoder> enc
         encode_gemm_batch_raw(enc, db, doff, dt, m->pbuf_g, m->pbuf_xn, dm, d_ff, B, 0);
         if (has_gu_lora) encode_lora_delta(m, enc, L, 6, m->pbuf_g, m->pbuf_xn, dm, d_ff, B);
         if (g_pso_rmsnorm_add_norm != nil && (L + 1) < m->n_layers && m->layers[L + 1].attn_norm.buf != nil && m->layers[L].is_dense) {
-            // Tenon v15 P2: Fuse post_ffn_norm_add + next_layer.attn_norm (cuts 25 GPU dispatches/tok on Gemma-3!)
+            // Taut v15 P2: Fuse post_ffn_norm_add + next_layer.attn_norm (cuts 25 GPU dispatches/tok on Gemma-3!)
             struct { uint32_t dim, n_groups; float eps; uint32_t shared_w; } na = { dm, B, m->rms_eps, 1u };
             [enc setComputePipelineState:g_pso_rmsnorm_add_norm];
             [enc setBuffer:m->pbuf_xn offset:0 atIndex:0];
@@ -15704,7 +15704,7 @@ int64_t tn_moe_kv_slot_set(int64_t handle, int64_t slot_id) {
     return (int64_t)m->slot_ctx;
 }
 
-// Copy current vocab_size FP32 logits into caller buffer (enables JSON-Schema/Tools grammar masking in `tenon llm`!)
+// Copy current vocab_size FP32 logits into caller buffer (enables JSON-Schema/Tools grammar masking in `taut llm`!)
 int64_t tn_moe_copy_logits(int64_t handle, int64_t dst_f32_ptr) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active || !dst_f32_ptr) return 0;
     MoeModel* m = &g_moe[handle];
@@ -15818,7 +15818,7 @@ int64_t tn_moe_verify_batch(int64_t handle, int64_t draft_ids_ptr, int64_t n_dra
 }
 
 // =========================================================================
-// Tenon v6/v17: PagedAttention 16-Token Block-Table KV + Engine-Level Content-Hashed Radix Prefix Cache (APC)!
+// Taut v6/v17: PagedAttention 16-Token Block-Table KV + Engine-Level Content-Hashed Radix Prefix Cache (APC)!
 // =========================================================================
 static uint64_t pa_splitmix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ull;
@@ -15924,9 +15924,9 @@ static int pa_alloc_block(MoeModel* m) {
     return -1;
 }
 
-// Tenon v10: Zero-Duplication Metal MTLIndirectCommandBuffer (ICB) Persistent Decode Graph Recorder!
+// Taut v10: Zero-Duplication Metal MTLIndirectCommandBuffer (ICB) Persistent Decode Graph Recorder!
 // Implements the exact 5 compute-encoder methods so ALL existing encode_* functions capture straight into hardware ICB!
-@interface TenonIcbRecorder : NSObject {
+@interface TautIcbRecorder : NSObject {
 @public
     id<MTLIndirectCommandBuffer> icb;
     id<MTLBuffer> arg_buf;
@@ -15954,7 +15954,7 @@ static int pa_alloc_block(MoeModel* m) {
 - (void)endEncoding;
 @end
 
-@implementation TenonIcbRecorder
+@implementation TautIcbRecorder
 - (instancetype)initWithDevice:(id<MTLDevice>)dev maxCommands:(uint32_t)mc {
     self = [super init];
     if (!self) return nil;
@@ -16140,7 +16140,7 @@ int64_t tn_moe_paged_seq_free(int64_t handle, int64_t slot_id) {
     return (int64_t)freed;
 }
 
-// Tenon v17 P3: Engine-Level Content-Hashed Radix PagedKV Block Prefix Cache (APC) — Survives Slot Eviction!
+// Taut v17 P3: Engine-Level Content-Hashed Radix PagedKV Block Prefix Cache (APC) — Survives Slot Eviction!
 int64_t tn_moe_prefix_cache_register(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active || !tok_ids_ptr || n_toks < PA_BLOCK_SIZE) return 0;
     MoeModel* m = &g_moe[handle];
@@ -16206,7 +16206,7 @@ int64_t tn_moe_prefix_cache_attach(int64_t handle, int64_t dst_slot, int64_t tok
     return (int64_t)matched_toks;
 }
 
-// Tenon v17 P4: Direct Metal GPU DeepSeek-V3.2 DSA (Lightning Indexer + Sparse MLA) Self-Test vs CPU Reference!
+// Taut v17 P4: Direct Metal GPU DeepSeek-V3.2 DSA (Lightning Indexer + Sparse MLA) Self-Test vs CPU Reference!
 int64_t tn_moe_dsa_self_test(int64_t seq_len, int64_t top_k, int64_t idx_heads, int64_t idx_dim) {
     if (!moe_init_metal() || !g_pso_dsa_indexer_topk || !g_pso_flash_mla_dsa_sparse) return -1;
     if (seq_len < 16 || seq_len > 2048 || top_k < 1 || top_k > seq_len || idx_heads < 1 || idx_heads > 64 || idx_dim < 8 || idx_dim > 128) return -2;
@@ -16328,7 +16328,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
     }
     m->cur_skip_attn_norm = 0;
 
-    // Tenon v14/v15 P3: Native Qwen3.5 Hybrid Gated DeltaNet (GDN) Linear-Attention Layer!
+    // Taut v14/v15 P3: Native Qwen3.5 Hybrid Gated DeltaNet (GDN) Linear-Attention Layer!
     if (ly->is_gdn && ly->gdn_qkv.buf != nil && ly->gdn_out.buf != nil) {
         uint32_t d_conv = (uint32_t)(m->ssm_conv_kernel > 1 ? m->ssm_conv_kernel : 4);
         uint32_t d_k    = (uint32_t)(m->ssm_state_size > 0 ? m->ssm_state_size : 128);
@@ -16437,7 +16437,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
         return;
     }
 
-    // Tenon v8: Native Batched PagedAttention Compressed Latent MLA (DeepSeek-V2/V3/R1)!
+    // Taut v8: Native Batched PagedAttention Compressed Latent MLA (DeepSeek-V2/V3/R1)!
     if (ly->is_mla && m->mla_latent_kv && ly->mla_wuk_f16 != nil) {
         uint32_t kv_r = (uint32_t)(m->kv_lora_rank > 0 ? m->kv_lora_rank : 512);
         uint32_t nope_d = (uint32_t)(m->d_head - m->rope_dim);
@@ -16449,7 +16449,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
             encode_gemm_batch_raw(enc, ly->wq_b.buf, ly->wq_b.offset, ly->wq_b.ggml_type, m->pbuf_mla_q, m->pbuf_q, qdim, (uint32_t)m->q_lora_rank, B, 0);
             encode_gemm_batch_raw(enc, ly->wkv_a.buf, ly->wkv_a.offset, ly->wkv_a.ggml_type, m->pbuf_xn, m->pbuf_mla_kv, lat_d, dm, B, 0);
         } else if (B == 1u && g_pso_gemv_qkv_q4k != nil && ly->wq.ggml_type == TN_GGML_Q4_K && ly->wkv_a.ggml_type == TN_GGML_Q4_K && (qdim & 1u) == 0u && (lat_d & 1u) == 0u) {
-            // Tenon v16 P2: Single-Dispatch Fused MLA Q || KV_a (Q4_K, reads pbuf_xn ONCE, cuts 27 dispatches on DSV2!)
+            // Taut v16 P2: Single-Dispatch Fused MLA Q || KV_a (Q4_K, reads pbuf_xn ONCE, cuts 27 dispatches on DSV2!)
             struct { uint32_t q_dim, kv_dim, in_dim, has_bias; } qa = { qdim, lat_d, dm, 2u };
             [enc setComputePipelineState:g_pso_gemv_qkv_q4k];
             [enc setBuffer:ly->wq.buf offset:(NSUInteger)ly->wq.offset atIndex:0];
@@ -16599,7 +16599,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
     int has_qkv_lora = (m->active_lora > 0 || m->use_batch_lora);
     int qkv_bias_fused = 0;
     if (ly->is_gated_attn && m->pbuf_gdn_qkv != nil && m->pbuf_gdn_z != nil) {
-        // Tenon v14 P3: Qwen3.5 Gated Full GQA (`attn_q` outputs interleaved [Q(d_head) | Gate(d_head)] per head!)
+        // Taut v14 P3: Qwen3.5 Gated Full GQA (`attn_q` outputs interleaved [Q(d_head) | Gate(d_head)] per head!)
         encode_gemm_batch_raw(enc, ly->wq.buf, ly->wq.offset, ly->wq.ggml_type, m->pbuf_xn, m->pbuf_gdn_qkv, 2u * qdim, dm, B, 0);
         struct { uint32_t nh, dh, bb; } qs = { (uint32_t)m->n_heads, (uint32_t)m->d_head, B };
         [enc setComputePipelineState:g_pso_q_gate_split];
@@ -16615,7 +16615,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
          (g_pso_gemv_qkv_q4k != nil && ly->wq.ggml_type == TN_GGML_Q4_K && ly->wk.ggml_type == TN_GGML_Q4_K && (ly->wv.ggml_type == TN_GGML_Q4_K || ly->wv.ggml_type == TN_GGML_Q6_K)) ||
          (g_pso_gemv_qkv_q5_0 != nil && ly->wq.ggml_type == TN_GGML_Q5_0 && ly->wk.ggml_type == TN_GGML_Q5_0 && (ly->wv.ggml_type == TN_GGML_Q5_0 || ly->wv.ggml_type == TN_GGML_Q8_0)) ||
          (g_pso_gemv_qkv_q8 != nil && ly->wq.ggml_type == TN_GGML_Q8_0 && ly->wk.ggml_type == TN_GGML_Q8_0 && ly->wv.ggml_type == TN_GGML_Q8_0))) {
-        // Tenon v15 P2: Zero-Spill Single-dispatch fused Q||K(||V) + Optional QKV Bias for B=1 Decode!
+        // Taut v15 P2: Zero-Spill Single-dispatch fused Q||K(||V) + Optional QKV Bias for B=1 Decode!
         qkv_bias_fused = (ly->has_qkv_bias && ly->bq.buf != nil && ly->bk.buf != nil && ly->bv.buf != nil);
         int sep_v = (ly->wq.ggml_type == TN_GGML_Q4_K && ly->wv.ggml_type == TN_GGML_Q6_K) ? 1 : 0;
         int v_is_q8 = (ly->wq.ggml_type == TN_GGML_Q5_0 && ly->wv.ggml_type == TN_GGML_Q8_0) ? 1 : 0;
@@ -16760,7 +16760,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
             m->flash_decode_launches++;
         } else if (m->cur_is_prefill && B >= 32u && (m->kv_quant_q8 == 1 || m->kv_quant_q8 == 2) &&
                    ((m->d_head == 64 && g_pso_flash_prefill_amx64 != nil) || (m->d_head == 128 && g_pso_flash_prefill_amx128 != nil))) {
-            // Tenon v19 P4: Universal Q8_0 / FP8_E4M3 Hardware Apple AMX FlashAttention-2 Paged Prefill!
+            // Taut v19 P4: Universal Q8_0 / FP8_E4M3 Hardware Apple AMX FlashAttention-2 Paged Prefill!
             struct { uint32_t nh, nkv, dh, bb, os; float sc; uint32_t mb, swa, sink; } qamx;
             memcpy(&qamx, &aargs, sizeof(qamx));
             qamx.sink = (aargs.sink & 0x9FFFFFFFu) | (((uint32_t)m->kv_quant_q8 & 3u) << 29);
@@ -16896,7 +16896,7 @@ static void encode_layer_attn_paged_batch(MoeModel* m, id<MTLComputeCommandEncod
     }
 }
 
-// Tenon v9: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernel (ALL 27 layers in ONE SINGLE MTLCommandBuffer!)
+// Taut v9: Zero-Host-Sync GPU-Resident Grouped MoE Mega-Kernel (ALL 27 layers in ONE SINGLE MTLCommandBuffer!)
 // Replaces CPU waitUntilCompleted + ~180 launches/layer with 4 deterministic GPU dispatches/layer!
 static void encode_grouped_moe_ffn_layer(MoeModel* m, id<MTLCommandBuffer>* io_cmd, id<MTLComputeCommandEncoder>* io_enc, int L, uint32_t B) {
     (void)io_cmd;
@@ -16914,7 +16914,7 @@ static void encode_grouped_moe_ffn_layer(MoeModel* m, id<MTLCommandBuffer>* io_c
     if (ly->has_shared_exp) {
         uint32_t sh_ff = (ly->sh_gate.ne1 > 0) ? (uint32_t)ly->sh_gate.ne1 : df;
         if (ly->sh_gate_inp.buf != nil && g_pso_shexp_gate_add != nil) {
-            // Tenon v15 P3: Qwen3.5-MoE / Qwen3-Next Gated Shared Expert (`x += sigmoid(dot(sh_gate_inp, xn)) * sh_ffn(xn)`)
+            // Taut v15 P3: Qwen3.5-MoE / Qwen3-Next Gated Shared Expert (`x += sigmoid(dot(sh_gate_inp, xn)) * sh_ffn(xn)`)
             encode_gemm_batch_raw(enc, ly->sh_gate.buf, ly->sh_gate.offset, ly->sh_gate.ggml_type, m->pbuf_xn, m->pbuf_g, sh_ff, dm, B, 0);
             encode_gemm_batch_raw(enc, ly->sh_up.buf, ly->sh_up.offset, ly->sh_up.ggml_type, m->pbuf_xn, m->pbuf_u, sh_ff, dm, B, 0);
             uint32_t stot = B * sh_ff;
@@ -16936,7 +16936,7 @@ static void encode_grouped_moe_ffn_layer(MoeModel* m, id<MTLCommandBuffer>* io_c
                                    ly->sh_down.buf, ly->sh_down.offset, ly->sh_down.ggml_type, sh_ff, B);
         }
     }
-    // Tenon v12/v15/v17: Direct Fused-Router Resident B=1 MoE Fast Path (Q4_0 / Q4_K / Native MXFP4 + gpt-oss SwiGLU-OAI!)
+    // Taut v12/v15/v17: Direct Fused-Router Resident B=1 MoE Fast Path (Q4_0 / Q4_K / Native MXFP4 + gpt-oss SwiGLU-OAI!)
     if (B == 1u && m->resident_mode &&
         (ly->gate_exps.ggml_type == TN_GGML_Q4_0 || ly->gate_exps.ggml_type == TN_GGML_Q4_K ||
          (ly->gate_exps.ggml_type == TN_GGML_MXFP4 && g_pso_moe_gu_mxfp4 != nil && g_pso_moe_down_mxfp4 != nil))) {
@@ -17060,7 +17060,7 @@ static void encode_grouped_moe_ffn_layer(MoeModel* m, id<MTLCommandBuffer>* io_c
 
     uint32_t max_slots = B * tk;
     if (max_slots > ne) max_slots = ne;
-    // Tenon v16 P3: OpenAI gpt-oss Native MXFP4 B>1 Prefill/CB Grouped MoE (Expert Bias + Clamped SWIGLU_OAI!)
+    // Taut v16 P3: OpenAI gpt-oss Native MXFP4 B>1 Prefill/CB Grouped MoE (Expert Bias + Clamped SWIGLU_OAI!)
     int use_oai_mega = ((m->is_gpt_oss || ly->has_exp_ffn_bias) && g_pso_moe_mega_gu_oai != nil && g_pso_moe_mega_down_bias != nil) ? 1 : 0;
     if (use_oai_mega) {
         struct { uint32_t out_dim, in_dim, gtype, gtype2, has_b0, has_b1; float alpha, lim; uint64_t exp_bytes, exp_bytes2; } oa = {
@@ -17099,7 +17099,7 @@ static void encode_grouped_moe_ffn_layer(MoeModel* m, id<MTLCommandBuffer>* io_c
         [enc setBytes:&od length:sizeof(od) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake((dm + 63u) / 64u, max_slots, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
-    // Tenon v10: Adaptive Roofline Dispatch -> FP16-AMX Mega-Kernel v2 for B>=8 (hot experts cnt>=8 use simdgroup_half8x8 AMX,
+    // Taut v10: Adaptive Roofline Dispatch -> FP16-AMX Mega-Kernel v2 for B>=8 (hot experts cnt>=8 use simdgroup_half8x8 AMX,
     // cold experts cnt<8 stay on zero-waste warp-vectorized fast path!), warp-vectorized Mega-Kernel for B<8!
     int use_amx_mega = (B >= 8u && g_pso_moe_mega_gu_amx != nil && g_pso_moe_mega_down_amx != nil) ? 1 : 0;
     // 2. Single-Launch Fused Grouped Gate + Up + SwiGLU Mega-Kernel (reads each active expert's weights ONCE!)
@@ -17258,7 +17258,7 @@ int64_t tn_moe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr, 
         m->cur_is_prefill = 0;
 
         // 1. Fuse Embedding(B) + All Layers (Dense OR Resident MLA + GPU MoE Mega-Kernel!) + Out-Norm + LM-Head!
-        // Tenon v11: Dual-Queue Async MTLIndirectCommandBuffer (ICB) Persistent Decode Graph Capture & Zero-Retain Replay!
+        // Taut v11: Dual-Queue Async MTLIndirectCommandBuffer (ICB) Persistent Decode Graph Capture & Zero-Retain Replay!
         float* px = (float*)[m->pbuf_x contents];
         if (m->resident_mode) {
             uint32_t* t_arr = (uint32_t*)[m->buf_cb_tok contents];
@@ -17291,7 +17291,7 @@ int64_t tn_moe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr, 
                         m->icb_cache[free_i].icb = nil; m->icb_cache[free_i].arg_buf = nil; m->icb_cache[free_i].valid = 0;
                     }
                     uint32_t max_cmds = (uint32_t)m->n_layers * 40u + 128u;
-                    TenonIcbRecorder* rec = [[TenonIcbRecorder alloc] initWithDevice:g_moe_dev maxCommands:max_cmds];
+                    TautIcbRecorder* rec = [[TautIcbRecorder alloc] initWithDevice:g_moe_dev maxCommands:max_cmds];
                     if (rec) {
                         id<MTLComputeCommandEncoder> renc = (id<MTLComputeCommandEncoder>)rec;
                         id<MTLCommandBuffer> dummy_cmd = nil;
@@ -17433,7 +17433,7 @@ int64_t tn_moe_step_batch(int64_t handle, int64_t tok_ids_ptr, int64_t pos_ptr, 
     }
 }
 
-// Tenon v8: Native Zero-Migration In-Slot Speculative Verification directly on PagedAttention `slot_id`!
+// Taut v8: Native Zero-Migration In-Slot Speculative Verification directly on PagedAttention `slot_id`!
 // Because `moe_flash_decode_paged` & `moe_flash_mla_latent_paged` causally attend `0..pos[b]`,
 // setting `pos[b] = start_pos + b` and `slot[b] = slot_id` verifies K+1 draft tokens IN-PLACE with ZERO KV migration!
 int64_t tn_moe_paged_verify_batch(int64_t handle, int64_t slot_id, int64_t tok_ids_ptr, int64_t n_toks, int64_t start_pos, int64_t out_argmax_ptr) {
@@ -17561,7 +17561,7 @@ int64_t tn_moe_paged_prefill(int64_t handle, int64_t slot_id, int64_t tok_ids_pt
             }
             off += B;
         }
-        // Tenon v17 P3: Automatically register completed 16-token blocks into Engine-Level Radix Prefix Cache (APC)!
+        // Taut v17 P3: Automatically register completed 16-token blocks into Engine-Level Radix Prefix Cache (APC)!
         if (start_pos == 0 && n_toks >= PA_BLOCK_SIZE && !m->is_qwen35 && m->active_lora == 0 && !m->use_batch_lora) {
             tn_moe_prefix_cache_register(handle, slot_id, tok_ids_ptr, n_toks);
         } else if (start_pos > 0 && (start_pos % PA_BLOCK_SIZE) == 0 && n_toks >= PA_BLOCK_SIZE && !m->is_qwen35 && m->active_lora == 0 && !m->use_batch_lora) {
@@ -17584,7 +17584,7 @@ int64_t tn_moe_paged_prefill(int64_t handle, int64_t slot_id, int64_t tok_ids_pt
     }
 }
 
-// Tenon v9: PagedKV-Block-Level Multimodal Embedding Prefill (`tn_moe_paged_step_embd`)!
+// Taut v9: PagedKV-Block-Level Multimodal Embedding Prefill (`tn_moe_paged_step_embd`)!
 // Writes vision/audio embeddings directly into PagedAttention blocks of `slot_id` so repeated
 // multimodal prefixes share GPU KV blocks via ZERO-COPY `tn_moe_paged_seq_fork` (0.0ms ViT + 0.0ms LLM prefill!)
 int64_t tn_moe_step_embd(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos);
@@ -17647,7 +17647,7 @@ int64_t tn_moe_paged_step_embd(
 }
 
 // =========================================================================
-// Tenon v9: Disaggregated Prefill-Decode (PD) PagedKV Block Serialization & Transfer!
+// Taut v9: Disaggregated Prefill-Decode (PD) PagedKV Block Serialization & Transfer!
 // =========================================================================
 typedef struct {
     uint32_t magic;       // 0x544E4B56u ("TNKV")
@@ -17660,7 +17660,7 @@ typedef struct {
     uint32_t blk_bytes;
     uint64_t payload_len;
     uint64_t fnv1a_hash;
-} TenonKvBlobHeader;
+} TautKvBlobHeader;
 
 static uint64_t tn_kv_fnv1a64(const uint8_t* p, size_t n) {
     uint64_t h = 14695981039346656037ull;
@@ -17677,7 +17677,7 @@ int64_t tn_moe_kv_slot_bytes(int64_t handle, int64_t slot_id, int64_t n_tokens) 
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     size_t blk_b = pa_kv_block_bytes(m);
     uint64_t payload = (uint64_t)m->n_layers * (uint64_t)nb * (uint64_t)blk_b * (uint64_t)(is_mla_lat ? 1u : 2u);
-    return (int64_t)(sizeof(TenonKvBlobHeader) + payload);
+    return (int64_t)(sizeof(TautKvBlobHeader) + payload);
 }
 
 int64_t tn_moe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t n_tokens, int64_t dst_ptr, int64_t dst_cap) {
@@ -17691,7 +17691,7 @@ int64_t tn_moe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t n_tokens,
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     size_t blk_b = pa_kv_block_bytes(m);
     uint8_t* dst = (uint8_t*)(uintptr_t)dst_ptr;
-    uint8_t* pay = dst + sizeof(TenonKvBlobHeader);
+    uint8_t* pay = dst + sizeof(TautKvBlobHeader);
     size_t cur = 0;
     for (int L = 0; L < m->n_layers; L++) {
         MoeLayer* ly = &m->layers[L];
@@ -17707,7 +17707,7 @@ int64_t tn_moe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t n_tokens,
             }
         }
     }
-    TenonKvBlobHeader hdr;
+    TautKvBlobHeader hdr;
     hdr.magic = 0x544E4B56u;
     hdr.version = 1u;
     hdr.n_layers = (uint32_t)m->n_layers;
@@ -17724,10 +17724,10 @@ int64_t tn_moe_kv_export_slot(int64_t handle, int64_t slot_id, int64_t n_tokens,
 
 int64_t tn_moe_kv_import_slot(int64_t handle, int64_t slot_id, int64_t src_ptr, int64_t src_len) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active || !src_ptr || slot_id < 0 || slot_id >= PA_MAX_SEQS) return 0;
-    if ((size_t)src_len < sizeof(TenonKvBlobHeader)) return 0;
+    if ((size_t)src_len < sizeof(TautKvBlobHeader)) return 0;
     MoeModel* m = &g_moe[handle];
     const uint8_t* src = (const uint8_t*)(uintptr_t)src_ptr;
-    TenonKvBlobHeader hdr;
+    TautKvBlobHeader hdr;
     memcpy(&hdr, src, sizeof(hdr));
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     uint32_t exp_flags = (uint32_t)((m->kv_quant_q8 == 1 ? 1u : 0u) | (is_mla_lat ? 2u : 0u) | (((uint32_t)(m->kv_quant_q8 & 3)) << 3));
@@ -17763,7 +17763,7 @@ int64_t tn_moe_kv_import_slot(int64_t handle, int64_t slot_id, int64_t src_ptr, 
     return (int64_t)hdr.n_tokens;
 }
 
-// Tenon v10: Zero-Copy POSIX Shared-Memory (`shm_open` / `mmap`) Disaggregated PD Transport!
+// Taut v10: Zero-Copy POSIX Shared-Memory (`shm_open` / `mmap`) Disaggregated PD Transport!
 int64_t tn_moe_kv_export_shm(int64_t handle, int64_t slot_id, int64_t n_tokens, int64_t shm_name_ptr) {
     if (!shm_name_ptr) return 0;
     const char* name = (const char*)(uintptr_t)shm_name_ptr;
@@ -17798,7 +17798,7 @@ int64_t tn_moe_kv_import_shm(int64_t handle, int64_t slot_id, int64_t shm_name_p
     return nt;
 }
 
-// Tenon v11: Layer-Wise Streaming Pipelined Disaggregated PD (`TNKL` header + per-layer-group chunks!)
+// Taut v11: Layer-Wise Streaming Pipelined Disaggregated PD (`TNKL` header + per-layer-group chunks!)
 typedef struct {
     uint32_t magic;        // 0x544E4B4C ("TNKL")
     uint32_t version;      // 1
@@ -17812,7 +17812,7 @@ typedef struct {
     uint32_t blk_bytes;
     uint64_t payload_len;
     uint64_t fnv1a_hash;
-} TenonKvLayerHeader;
+} TautKvLayerHeader;
 
 int64_t tn_moe_kv_layer_bytes(int64_t handle, int64_t slot_id, int64_t n_tokens, int64_t layer_start, int64_t layer_count) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active || slot_id < 0 || slot_id >= PA_MAX_SEQS) return 0;
@@ -17823,7 +17823,7 @@ int64_t tn_moe_kv_layer_bytes(int64_t handle, int64_t slot_id, int64_t n_tokens,
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     size_t blk_b = pa_kv_block_bytes(m);
     size_t pay = (size_t)layer_count * (size_t)nb * blk_b * (is_mla_lat ? 1u : 2u);
-    return (int64_t)(sizeof(TenonKvLayerHeader) + pay);
+    return (int64_t)(sizeof(TautKvLayerHeader) + pay);
 }
 
 int64_t tn_moe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t n_tokens, int64_t layer_start, int64_t layer_count, int64_t dst_ptr, int64_t dst_cap) {
@@ -17836,7 +17836,7 @@ int64_t tn_moe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t n_tokens
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     size_t blk_b = pa_kv_block_bytes(m);
     uint8_t* dst = (uint8_t*)(uintptr_t)dst_ptr;
-    uint8_t* pay = dst + sizeof(TenonKvLayerHeader);
+    uint8_t* pay = dst + sizeof(TautKvLayerHeader);
     size_t cur = 0;
     for (int L = (int)layer_start; L < (int)(layer_start + layer_count); L++) {
         MoeLayer* ly = &m->layers[L];
@@ -17852,7 +17852,7 @@ int64_t tn_moe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t n_tokens
             }
         }
     }
-    TenonKvLayerHeader hdr;
+    TautKvLayerHeader hdr;
     hdr.magic = 0x544E4B4Cu; hdr.version = 1u;
     hdr.layer_start = (uint32_t)layer_start; hdr.layer_count = (uint32_t)layer_count;
     hdr.total_layers = (uint32_t)m->n_layers; hdr.n_tokens = (uint32_t)nt; hdr.n_blocks = (uint32_t)nb;
@@ -17865,10 +17865,10 @@ int64_t tn_moe_kv_export_layer(int64_t handle, int64_t slot_id, int64_t n_tokens
 
 int64_t tn_moe_kv_import_layer(int64_t handle, int64_t slot_id, int64_t src_ptr, int64_t src_len) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active || !src_ptr || slot_id < 0 || slot_id >= PA_MAX_SEQS) return 0;
-    if ((size_t)src_len < sizeof(TenonKvLayerHeader)) return 0;
+    if ((size_t)src_len < sizeof(TautKvLayerHeader)) return 0;
     MoeModel* m = &g_moe[handle];
     const uint8_t* src = (const uint8_t*)(uintptr_t)src_ptr;
-    TenonKvLayerHeader hdr;
+    TautKvLayerHeader hdr;
     memcpy(&hdr, src, sizeof(hdr));
     int is_mla_lat = (m->n_layers > 0 && m->layers[0].is_mla && m->mla_latent_kv) ? 1 : 0;
     uint32_t exp_flags = (uint32_t)((m->kv_quant_q8 == 1 ? 1u : 0u) | (is_mla_lat ? 2u : 0u) | (((uint32_t)(m->kv_quant_q8 & 3)) << 3));
@@ -17910,7 +17910,7 @@ int64_t tn_moe_kv_import_layer(int64_t handle, int64_t slot_id, int64_t src_ptr,
 }
 
 // =========================================================================
-// Tenon v6: Tree-Attention Speculative Verification (`verify_tree` + `commit_tree_path`)
+// Taut v6: Tree-Attention Speculative Verification (`verify_tree` + `commit_tree_path`)
 // =========================================================================
 static void encode_layer_attn_tree(MoeModel* m, id<MTLComputeCommandEncoder> enc, int L, uint32_t start_pos, uint32_t B, id<MTLBuffer> ping_buf) {
     m->cur_exec_layer = L;
@@ -17923,7 +17923,7 @@ static void encode_layer_attn_tree(MoeModel* m, id<MTLComputeCommandEncoder> enc
     int has_qkv_lora = (m->active_lora > 0 || m->use_batch_lora);
     int qkv_bias_fused = 0;
     if (ly->is_gated_attn && m->pbuf_gdn_qkv != nil && m->pbuf_gdn_z != nil) {
-        // Tenon v14 P3: Qwen3.5 Gated Full GQA (`attn_q` outputs interleaved [Q(d_head) | Gate(d_head)] per head!)
+        // Taut v14 P3: Qwen3.5 Gated Full GQA (`attn_q` outputs interleaved [Q(d_head) | Gate(d_head)] per head!)
         encode_gemm_batch_raw(enc, ly->wq.buf, ly->wq.offset, ly->wq.ggml_type, m->pbuf_xn, m->pbuf_gdn_qkv, 2u * qdim, dm, B, 0);
         struct { uint32_t nh, dh, bb; } qs = { (uint32_t)m->n_heads, (uint32_t)m->d_head, B };
         [enc setComputePipelineState:g_pso_q_gate_split];
@@ -17939,7 +17939,7 @@ static void encode_layer_attn_tree(MoeModel* m, id<MTLComputeCommandEncoder> enc
          (g_pso_gemv_qkv_q4k != nil && ly->wq.ggml_type == TN_GGML_Q4_K && ly->wk.ggml_type == TN_GGML_Q4_K && (ly->wv.ggml_type == TN_GGML_Q4_K || ly->wv.ggml_type == TN_GGML_Q6_K)) ||
          (g_pso_gemv_qkv_q5_0 != nil && ly->wq.ggml_type == TN_GGML_Q5_0 && ly->wk.ggml_type == TN_GGML_Q5_0 && (ly->wv.ggml_type == TN_GGML_Q5_0 || ly->wv.ggml_type == TN_GGML_Q8_0)) ||
          (g_pso_gemv_qkv_q8 != nil && ly->wq.ggml_type == TN_GGML_Q8_0 && ly->wk.ggml_type == TN_GGML_Q8_0 && ly->wv.ggml_type == TN_GGML_Q8_0))) {
-        // Tenon v15 P2: Zero-Spill Single-dispatch fused Q||K(||V) + Optional QKV Bias for B=1 Decode!
+        // Taut v15 P2: Zero-Spill Single-dispatch fused Q||K(||V) + Optional QKV Bias for B=1 Decode!
         qkv_bias_fused = (ly->has_qkv_bias && ly->bq.buf != nil && ly->bk.buf != nil && ly->bv.buf != nil);
         int sep_v = (ly->wq.ggml_type == TN_GGML_Q4_K && ly->wv.ggml_type == TN_GGML_Q6_K) ? 1 : 0;
         int v_is_q8 = (ly->wq.ggml_type == TN_GGML_Q5_0 && ly->wv.ggml_type == TN_GGML_Q8_0) ? 1 : 0;
@@ -18211,7 +18211,7 @@ int64_t tn_moe_commit_tree_path(int64_t handle, int64_t path_nodes_ptr, int64_t 
 }
 
 // =========================================================================
-// Tenon v6: Native MTP (`nextn_layers`) Forward Predictor (`tn_moe_mtp_predict`)
+// Taut v6: Native MTP (`nextn_layers`) Forward Predictor (`tn_moe_mtp_predict`)
 // =========================================================================
 int64_t tn_moe_mtp_predict(int64_t handle, int64_t tok_id, int64_t pos) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active) return -1;
@@ -18308,7 +18308,7 @@ int64_t tn_moe_mtp_predict(int64_t handle, int64_t tok_id, int64_t pos) {
 }
 
 // =========================================================================
-// Tenon v6: Text Embeddings (`tn_moe_embed_text`) & Soft-Prompt / Vision Embedding Injection (`tn_moe_step_embd`)
+// Taut v6: Text Embeddings (`tn_moe_embed_text`) & Soft-Prompt / Vision Embedding Injection (`tn_moe_step_embd`)
 // =========================================================================
 int64_t tn_moe_embed_text(int64_t handle, int64_t tok_ids_ptr, int64_t n_toks, int64_t out_f32_ptr, int64_t max_dim) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active || !tok_ids_ptr || !out_f32_ptr || n_toks <= 0) return 0;
@@ -18402,7 +18402,7 @@ int64_t tn_moe_step_embd(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, i
 }
 
 // =========================================================================
-// Tenon v6: Native Multimodal Vision Encoder (`mmproj` CLIP/SigLIP/SmolVLM GGUF on Metal GPU!)
+// Taut v6: Native Multimodal Vision Encoder (`mmproj` CLIP/SigLIP/SmolVLM GGUF on Metal GPU!)
 // =========================================================================
 #define MMPROJ_MAX_MODELS 4
 #define MMPROJ_MAX_LAYERS 48
@@ -18599,7 +18599,7 @@ int64_t tn_moe_mmproj_load(int64_t path_cstr) {
         mm->buf_ps   = [g_moe_dev newBufferWithLength:(size_t)n_out * (size_t)ps_dim * 4 options:MTLResourceStorageModeShared];
         mm->buf_out  = [g_moe_dev newBufferWithLength:(size_t)n_out * (size_t)pdim * 4 options:MTLResourceStorageModeShared];
         mm->buf_zero = [g_moe_dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
-        // Tenon v14 P2: One-time F32 -> F16 conversion of v.patch_embd.weight to unlock vit_gemm_f16_bias_act_amx!
+        // Taut v14 P2: One-time F32 -> F16 conversion of v.patch_embd.weight to unlock vit_gemm_f16_bias_act_amx!
         if (mm->patch_w.buf != nil && mm->patch_w.ggml_type == TN_GGML_F32 && mm->patch_w.byte_size > 0) {
             size_t n_el = (size_t)(mm->patch_w.byte_size / 4ull);
             mm->buf_patch_f16 = [g_moe_dev newBufferWithLength:(n_el * 2u > 64u ? n_el * 2u : 64u) options:MTLResourceStorageModeShared];
@@ -18705,7 +18705,7 @@ int64_t tn_moe_mmproj_encode_rgb(int64_t mm_h, int64_t rgb_u8_ptr, int64_t width
         }
         free(x0_lut); free(x1_lut); free(dx_lut);
 
-        // 2. Tenon v14 P2: Single-CommandBuffer End-to-End ViT + GPU CLS + Fused QKV/Bias/GELU AMX + GPU Pixel-Shuffle + Projector!
+        // 2. Taut v14 P2: Single-CommandBuffer End-to-End ViT + GPU CLS + Fused QKV/Bias/GELU AMX + GPU Pixel-Shuffle + Projector!
         id<MTLCommandBuffer> vcmd = [g_moe_q commandBuffer];
         id<MTLComputeCommandEncoder> venc = [vcmd computeCommandEncoder];
         id<MTLBuffer> patch_out = mm->has_cls ? mm->buf_xn : mm->buf_x;
@@ -18930,7 +18930,7 @@ int64_t tn_moe_mmproj_free(int64_t mm_h) {
 }
 
 // =========================================================================
-// Tenon v7: AnyRes High-Res Multi-Tile Vision Encoder + 2D/3D MRoPE + Zero-Copy GGUF LoRA Hot-Swapping
+// Taut v7: AnyRes High-Res Multi-Tile Vision Encoder + 2D/3D MRoPE + Zero-Copy GGUF LoRA Hot-Swapping
 // =========================================================================
 int64_t tn_moe_mmproj_encode_anyres(
     int64_t mm_h, int64_t rgb_u8_ptr, int64_t width, int64_t height,
@@ -19177,7 +19177,7 @@ int64_t tn_moe_lora_set(int64_t handle, int64_t lora_id, double scale) {
     return 1;
 }
 
-// Tenon v9: Per-Batch-Slot Heterogeneous Multi-Tenant LoRA Assignment (`S-LoRA / Punica BGMV`)!
+// Taut v9: Per-Batch-Slot Heterogeneous Multi-Tenant LoRA Assignment (`S-LoRA / Punica BGMV`)!
 int64_t tn_moe_lora_set_batch(int64_t handle, int64_t lora_ids_ptr, int64_t n_active) {
     if (handle <= 0 || handle >= MOE_MAX_MODELS || !g_moe[handle].active) return 0;
     MoeModel* m = &g_moe[handle];
@@ -19233,7 +19233,7 @@ int64_t tn_moe_lora_info(int64_t handle, int64_t lora_id, int64_t field_id) {
 }
 
 // =========================================================================
-// Tenon v8: Auto 2D/3D MRoPE Vision/Video Grid Injection (`tn_moe_step_embd_mrope`)
+// Taut v8: Auto 2D/3D MRoPE Vision/Video Grid Injection (`tn_moe_step_embd_mrope`)
 // + Native Whisper 80-Bin Log-Mel Spectrogram & Audio GGUF Encoder (`tn_moe_audio_*`)!
 // =========================================================================
 int64_t tn_moe_step_embd_mrope(int64_t handle, int64_t embd_f32_ptr, int64_t n_vecs, int64_t start_pos,
@@ -19588,7 +19588,7 @@ int64_t tn_moe_audio_encode_pcm16(int64_t audio_h, int64_t pcm16_ptr, int64_t n_
     float* out = (float*)(uintptr_t)out_embd_ptr;
 
     if (ae->has_gguf == 2 && ae->conv1_w && ae->conv2_w) {
-        // Tenon v9: FULL Real Whisper / Qwen2-Audio GGUF Transformer Encoder!
+        // Taut v9: FULL Real Whisper / Qwen2-Audio GGUF Transformer Encoder!
         // Conv1d(80->D, k=3, s=1) + GELU -> Conv1d(D->D, k=3, s=2) + GELU -> PosEmbd -> N-Layer MHA + FFN -> PostLN -> Projector!
         int D = ae->d_audio, T1 = n_frames, T2 = n_out, H = ae->n_heads > 0 ? ae->n_heads : 1, Dh = D / H;
         float* c1 = (float*)calloc((size_t)T1 * D, sizeof(float));
@@ -20154,7 +20154,7 @@ int64_t tn_moe_free(int64_t handle) {
     return 1;
 }
 
-// Tenon v19 P4: GPU Self-Test verifying Metal Chunkwise WY-GDN (C=32) vs Sequential GDN Recurrence (max_err < 1e-4)
+// Taut v19 P4: GPU Self-Test verifying Metal Chunkwise WY-GDN (C=32) vs Sequential GDN Recurrence (max_err < 1e-4)
 int64_t tn_moe_gdn_wy_self_test(void) {
     @autoreleasepool {
         if (!moe_init_metal() || g_pso_gdn_step_batch == nil || g_pso_gdn_prep_qkgb == nil ||
@@ -20236,7 +20236,7 @@ int64_t tn_moe_gdn_wy_self_test(void) {
     }
 }
 
-// Tenon v19 P4: Native Metal 4.0 MPP `matmul2d` + `cooperative_tensor` Hardware Verification (returns 1=HW MTL4 pass, 2=pre-MTL4 graceful, 0=mismatch)
+// Taut v19 P4: Native Metal 4.0 MPP `matmul2d` + `cooperative_tensor` Hardware Verification (returns 1=HW MTL4 pass, 2=pre-MTL4 graceful, 0=mismatch)
 int64_t tn_moe_mtl4_self_test(void) {
     @autoreleasepool {
         if (!moe_init_metal()) return 0;

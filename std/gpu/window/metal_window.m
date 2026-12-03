@@ -1,4 +1,4 @@
-// std/gpu/window/metal_window.m — Zero-Rust Native macOS Cocoa + Metal GPU Window with Dynamic R8 Glyph Atlas (`tenon-gpui`)
+// std/gpu/window/metal_window.m — Zero-Rust Native macOS Cocoa + Metal GPU Window with Dynamic R8 Glyph Atlas (`taut-gpui`)
 //
 // Zed/GPUI-grade zero-Rust rendering architecture:
 //   1. Hardware-accelerated `NSWindow` (resizable!) + VSync triple-buffered `CAMetalLayer`
@@ -84,10 +84,10 @@ static int g_sc_x = 0, g_sc_y = 0, g_sc_w = 0, g_sc_h = 0;
 static char g_win_dev_name[256] = "Apple Metal GPU";
 static char g_clip_buf[4096] = "";
 
-@interface TenonMetalView : NSView
+@interface TautMetalView : NSView
 @end
 
-@implementation TenonMetalView
+@implementation TautMetalView
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isFlipped { return YES; }
 
@@ -126,10 +126,10 @@ static char g_clip_buf[4096] = "";
 }
 @end
 
-@interface TenonWinDelegate : NSObject <NSWindowDelegate>
+@interface TautWinDelegate : NSObject <NSWindowDelegate>
 @end
 
-@implementation TenonWinDelegate
+@implementation TautWinDelegate
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     g_should_close = 1;
@@ -154,7 +154,7 @@ static char g_clip_buf[4096] = "";
 }
 @end
 
-static TenonWinDelegate* g_delegate = nil;
+static TautWinDelegate* g_delegate = nil;
 
 static const char* kWinShadersMSL =
 "#include <metal_stdlib>\n"
@@ -248,7 +248,7 @@ static int ensure_pipelines(MTLPixelFormat fmt) {
                                              options:nil
                                                error:&err];
     if (lib == nil) {
-        fprintf(stderr, "[tenon-gpui] shader error: %s\n", [[err localizedDescription] UTF8String]);
+        fprintf(stderr, "[taut-gpui] shader error: %s\n", [[err localizedDescription] UTF8String]);
         return 0;
     }
     MTLRenderPipelineDescriptor* qd = [[MTLRenderPipelineDescriptor alloc] init];
@@ -433,17 +433,17 @@ int64_t tn_win_open(int64_t title_cstr, int64_t width, int64_t height, int64_t h
             NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                     | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
             g_window = [[NSWindow alloc] initWithContentRect:rect styleMask:style backing:NSBackingStoreBuffered defer:NO];
-            NSString* t = title_cstr ? [NSString stringWithUTF8String:(const char*)(uintptr_t)title_cstr] : @"Tenon GPUI";
+            NSString* t = title_cstr ? [NSString stringWithUTF8String:(const char*)(uintptr_t)title_cstr] : @"Taut GPUI";
             [g_window setTitle:t];
             [g_window setBackgroundColor:[NSColor colorWithSRGBRed:11.0/255.0 green:17.0/255.0 blue:32.0/255.0 alpha:1.0]];
             [g_window setAcceptsMouseMovedEvents:YES];
             [g_window setMinSize:NSMakeSize(520, 360)];
             [g_window center];
 
-            g_delegate = [[TenonWinDelegate alloc] init];
+            g_delegate = [[TautWinDelegate alloc] init];
             [g_window setDelegate:g_delegate];
 
-            TenonMetalView* view = [[TenonMetalView alloc] initWithFrame:rect];
+            TautMetalView* view = [[TautMetalView alloc] initWithFrame:rect];
             [view setWantsLayer:YES];
             g_layer = [CAMetalLayer layer];
             g_layer.device = g_dev;

@@ -1,12 +1,12 @@
-/* Shared Tenon site interactions: syntax highlighting, copy buttons, ARIA tabs, filter search, scrollspy */
+/* Shared Taut site interactions: syntax highlighting, copy buttons, ARIA tabs, filter search, scrollspy */
 
 /* ============================================================================
-   Zero-Dependency Syntax Highlighter (Tenon, Shell, YAML, PowerShell, TLA+, MIR)
+   Zero-Dependency Syntax Highlighter (Taut, Shell, YAML, PowerShell, TLA+, MIR)
    ============================================================================ */
 (function (global) {
   "use strict";
 
-  const TENON_KEYWORDS = new Set([
+  const TAUT_KEYWORDS = new Set([
     "pub", "fn", "pure", "async", "await", "test", "let", "var", "const",
     "type", "record", "enum", "union", "bitfield", "interface", "impl",
     "for", "in", "if", "else", "match", "while", "loop", "return", "break",
@@ -17,7 +17,7 @@
     "self", "result", "true", "false", "stream", "view", "subscriber"
   ]);
 
-  const TENON_BUILTIN_TYPES = new Set([
+  const TAUT_BUILTIN_TYPES = new Set([
     "Int", "Int8", "Int16", "Int32", "Int64",
     "UInt8", "UInt16", "UInt32", "UInt64", "USize",
     "Float", "Float16", "Float32", "Float64", "BFloat16",
@@ -34,7 +34,7 @@
   ]);
 
   const SHELL_CMDS = new Set([
-    "tenon", "cargo", "git", "curl", "brew", "sudo", "apt-get", "dpkg",
+    "taut", "cargo", "git", "curl", "brew", "sudo", "apt-get", "dpkg",
     "winget", "cd", "export", "sh", "bash", "irm", "iex", "python3"
   ]);
 
@@ -56,7 +56,7 @@
     return `<span class="${cls}">${escHtml(text)}</span>`;
   }
 
-  function highlightTenon(code) {
+  function highlightTaut(code) {
     let out = "";
     let i = 0;
     const n = code.length;
@@ -141,10 +141,10 @@
         if (expectFnName) {
           out += span("hl-fn", word);
           expectFnName = false;
-        } else if (TENON_KEYWORDS.has(word)) {
+        } else if (TAUT_KEYWORDS.has(word)) {
           out += span("hl-kw", word);
           if (word === "fn" || word === "macro") expectFnName = true;
-        } else if (TENON_BUILTIN_TYPES.has(word) || /^[A-Z][A-Za-z0-9_]*$/.test(word)) {
+        } else if (TAUT_BUILTIN_TYPES.has(word) || /^[A-Z][A-Za-z0-9_]*$/.test(word)) {
           out += span("hl-ty", word);
         } else if (isCall) {
           out += span("hl-fn", word);
@@ -214,7 +214,7 @@
           } else if (tok.includes("=") && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
             const eq = tok.indexOf("=");
             out += span("hl-var", tok.slice(0, eq)) + "=" + span("hl-str", tok.slice(eq + 1));
-          } else if (isCmdStart && (SHELL_CMDS.has(tok) || tok.endsWith("/tenon"))) {
+          } else if (isCmdStart && (SHELL_CMDS.has(tok) || tok.endsWith("/taut"))) {
             out += span("hl-fn", tok);
             isCmdStart = false;
           } else {
@@ -358,12 +358,12 @@
     if (explicit) return explicit.toLowerCase();
     const t = code.trim();
     if (/^(steps:|name:|on:|jobs:)/m.test(t) && /^\s+-\s+uses:/m.test(t)) return "yaml";
-    if (/^(curl |irm |git |cargo |brew |sudo |tenon |\.\/target\/|\$env:|#\s*(macOS|Ubuntu|Homebrew|WinGet|Linux|Optional))/m.test(t)) return "shell";
-    return "tenon";
+    if (/^(curl |irm |git |cargo |brew |sudo |taut |\.\/target\/|\$env:|#\s*(macOS|Ubuntu|Homebrew|WinGet|Linux|Optional))/m.test(t)) return "shell";
+    return "taut";
   }
 
   function highlight(code, lang) {
-    switch ((lang || "tenon").toLowerCase()) {
+    switch ((lang || "taut").toLowerCase()) {
       case "shell":
       case "bash":
       case "sh":
@@ -384,11 +384,11 @@
       case "plain":
         return escHtml(code);
       default:
-        return highlightTenon(code);
+        return highlightTaut(code);
     }
   }
 
-  global.TenonHighlight = { highlight, detectLang, escHtml };
+  global.TautHighlight = { highlight, detectLang, escHtml };
 })(window);
 
 /* Auto-highlight all static <pre><code> blocks across the site */
@@ -397,8 +397,8 @@ document.querySelectorAll("pre > code").forEach((codeEl) => {
   if (codeEl.querySelector("span")) return;
   const raw = codeEl.textContent || "";
   if (!raw.trim()) return;
-  const lang = window.TenonHighlight.detectLang(raw, codeEl);
-  codeEl.innerHTML = window.TenonHighlight.highlight(raw, lang);
+  const lang = window.TautHighlight.detectLang(raw, codeEl);
+  codeEl.innerHTML = window.TautHighlight.highlight(raw, lang);
 });
 
 /* Copy buttons (code.textContent preserves exact plain source even when highlighted) */

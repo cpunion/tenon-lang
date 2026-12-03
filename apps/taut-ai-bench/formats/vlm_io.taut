@@ -1,0 +1,1030 @@
+// apps/taut-ai-bench/formats/vlm_io.taut
+// 100% Pure-Taut Multimodal VLM Front-End (`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`)
+//
+// Zero Python, zero PIL, zero libpng/libjpeg, zero HuggingFace `tokenizers`:
+//   1. Pure-Taut PPM (P6) + BMP (24/32-bit uncompressed) RGB image decoder
+//   2. Pure-Taut center-aligned bilinear image resizer (exact zero-copy fast path at 512x512)
+//   3. Pure-Taut SigLIP CHW normalization `(x / 255.0 - 0.5) / 0.5`
+//   4. Pure-Taut HuggingFace `tokenizer.json` BPE parser, exact Digits + GPT-2 ByteLevel
+//      pre-tokenizer, integer-hashed rank-ordered BPE encoder, SmolVLM2 single-image chat
+//      template expander (64 `<image>` slots), and UTF-8 ByteLevel BPE decoder!
+
+import "std/core/types.taut"
+import "std/text/text.taut"
+import "std/text/builder.taut"
+
+// =========================================================================
+// 1. Pure-Taut RGB Image Container, PPM (P6) & BMP (24/32-bit) Decoders
+// =========================================================================
+
+pub const VLM_IMG_SIZE        Int = 512
+pub const VLM_IMAGE_SEQ_LEN   Int = 64
+pub const VLM_BOS_ID          Int = 1      // <|im_start|>
+pub const VLM_IM_END_ID       Int = 2      // <|im_end|>
+pub const VLM_GLOBAL_IMG_ID   Int = 49152  // <global-img>
+pub const VLM_FAKE_IMG_ID     Int = 49189  // <fake_token_around_image>
+pub const VLM_IMAGE_TOK_ID    Int = 49190  // <image>
+pub const VLM_EOS_ID          Int = 49279  // <end_of_utterance>
+pub const VLM_VOCAB_SIZE      Int = 49280
+
+pub record RgbImage {
+    width  Int
+    height Int
+    rgb    Bytes // width * height * 3 tightly packed RGB bytes (top-down row-major)
+}
+
+pure fn ppm_skip_ws_comments(buf Bytes, n Int, p Int) Int {
+    var i = p
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+        } else if b == 35 { // '#' comment to newline
+            i += 1
+            while i < n && (bytes_get(buf, i) as Int) != 10 {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+pure fn ppm_read_uint(buf Bytes, n Int, p Int) (Int, Int, Bool) {
+    var i = ppm_skip_ws_comments(buf, n, p)
+    var val = 0
+    var digits = 0
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b >= 48 && b <= 57 {
+            val = val * 10 + (b - 48)
+            digits += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    (val, i, digits > 0)
+}
+
+/// Decodes binary Netpbm PPM (`P6`) RGB image bytes directly into `RgbImage`.
+pub pure fn parse_ppm_p6(raw Bytes) Result[RgbImage, Text] {
+    let n = bytes_len(raw)
+    if n < 11 {
+        return Err("PPM too short")
+    }
+    if (bytes_get(raw, 0) as Int) != 80 || (bytes_get(raw, 1) as Int) != 54 {
+        return Err("PPM magic must be P6")
+    }
+    let (w, p1, ok1) = ppm_read_uint(raw, n, 2)
+    let (h, p2, ok2) = ppm_read_uint(raw, n, p1)
+    let (maxv, p3, ok3) = ppm_read_uint(raw, n, p2)
+    if !ok1 || !ok2 || !ok3 || w <= 0 || h <= 0 || maxv != 255 {
+        return Err("Invalid PPM header (only 8-bit maxval=255 supported)")
+    }
+    if p3 >= n {
+        return Err("Truncated PPM header")
+    }
+    let bws = bytes_get(raw, p3) as Int
+    if bws != 32 && bws != 9 && bws != 10 && bws != 13 {
+        return Err("Expected single whitespace byte after PPM maxval")
+    }
+    let data_start = p3 + 1
+    let need = w * h * 3
+    if data_start + need > n {
+        return Err("PPM pixel payload truncated")
+    }
+    var rgb = bytes_filled(need, 0)
+    var i = 0
+    while i < need {
+        rgb = bytes_set(rgb, i, bytes_get(raw, data_start + i) as Int)
+        i += 1
+    }
+    Ok(RgbImage { width = w, height = h, rgb = rgb })
+}
+
+pure fn vlm_read_u16_le(buf Bytes, off Int) Int {
+    let b0 = bytes_get(buf, off) as Int
+    let b1 = bytes_get(buf, off + 1) as Int
+    b0 | (b1 << 8)
+}
+
+pure fn vlm_read_i32_le(buf Bytes, off Int) Int {
+    let u = bytes_read_u32_le(buf, off) as Int
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
+/// Decodes uncompressed 24-bit BGR or 32-bit BGRA Windows BMP directly into top-down RGB.
+pub pure fn parse_bmp_rgb(raw Bytes) Result[RgbImage, Text] {
+    let n = bytes_len(raw)
+    if n < 54 {
+        return Err("BMP too short")
+    }
+    if (bytes_get(raw, 0) as Int) != 66 || (bytes_get(raw, 1) as Int) != 77 {
+        return Err("BMP magic must be BM")
+    }
+    let pix_off = bytes_read_u32_le(raw, 10) as Int
+    let w = vlm_read_i32_le(raw, 18)
+    let raw_h = vlm_read_i32_le(raw, 22)
+    let bpp = vlm_read_u16_le(raw, 28)
+    let comp = bytes_read_u32_le(raw, 30) as Int
+    let top_down = raw_h < 0
+    let h = if top_down { 0 - raw_h } else { raw_h }
+    if w <= 0 || h <= 0 {
+        return Err("Invalid BMP dimensions")
+    }
+    if bpp != 24 && bpp != 32 {
+        return Err("Only 24-bit and 32-bit BMP supported")
+    }
+    if comp != 0 {
+        return Err("Only uncompressed BI_RGB BMP supported")
+    }
+    let bpp_bytes = bpp / 8
+    let row_stride = ((w * bpp_bytes + 3) / 4) * 4
+    if pix_off < 0 || pix_off + row_stride * h > n {
+        return Err("BMP pixel payload truncated")
+    }
+
+    var rgb = bytes_filled(w * h * 3, 0)
+    var y = 0
+    while y < h {
+        let src_row = if top_down { y } else { h - 1 - y }
+        let src_base = pix_off + src_row * row_stride
+        let dst_base = y * w * 3
+        var x = 0
+        while x < w {
+            let sp = src_base + x * bpp_bytes
+            let dp = dst_base + x * 3
+            let b_v = bytes_get(raw, sp) as Int
+            let g_v = bytes_get(raw, sp + 1) as Int
+            let r_v = bytes_get(raw, sp + 2) as Int
+            rgb = bytes_set(rgb, dp, r_v)
+            rgb = bytes_set(rgb, dp + 1, g_v)
+            rgb = bytes_set(rgb, dp + 2, b_v)
+            x += 1
+        }
+        y += 1
+    }
+    Ok(RgbImage { width = w, height = h, rgb = rgb })
+}
+
+/// Auto-detects PPM (`P6`) or BMP (`BM`) magic and decodes into `RgbImage`.
+pub pure fn decode_image_rgb(raw Bytes) Result[RgbImage, Text] {
+    let n = bytes_len(raw)
+    if n < 2 {
+        return Err("Image buffer too short")
+    }
+    let b0 = bytes_get(raw, 0) as Int
+    let b1 = bytes_get(raw, 1) as Int
+    if b0 == 80 && b1 == 54 {
+        return parse_ppm_p6(raw)
+    }
+    if b0 == 66 && b1 == 77 {
+        return parse_bmp_rgb(raw)
+    }
+    Err("Unsupported image format (expected PPM P6 or BMP)")
+}
+
+// =========================================================================
+// 2. Center-Aligned Bilinear Resize & SigLIP CHW Normalization
+// =========================================================================
+
+pure fn vlm_clamp_int(v Int, lo Int, hi Int) Int {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Center-aligned bilinear resize matching PIL `Resampling.BILINEAR`.
+/// When `img.width == dst_w && img.height == dst_h`, returns `img` unchanged (0 resampling error).
+pub pure fn resize_rgb_bilinear(img RgbImage, dst_w Int, dst_h Int) RgbImage {
+    if img.width == dst_w && img.height == dst_h {
+        return img
+    }
+    let sw = img.width
+    let sh = img.height
+    let scale_x = int_to_float(sw) / int_to_float(dst_w)
+    let scale_y = int_to_float(sh) / int_to_float(dst_h)
+    var out = bytes_filled(dst_w * dst_h * 3, 0)
+
+    var y = 0
+    while y < dst_h {
+        let fy_raw = (int_to_float(y) + 0.5) * scale_y - 0.5
+        let fy = if fy_raw < 0.0 { 0.0 } else if fy_raw > int_to_float(sh - 1) { int_to_float(sh - 1) } else { fy_raw }
+        let y0 = float_to_int(fy)
+        let y1 = vlm_clamp_int(y0 + 1, 0, sh - 1)
+        let wy1 = fy - int_to_float(y0)
+        let wy0 = 1.0 - wy1
+
+        var x = 0
+        while x < dst_w {
+            let fx_raw = (int_to_float(x) + 0.5) * scale_x - 0.5
+            let fx = if fx_raw < 0.0 { 0.0 } else if fx_raw > int_to_float(sw - 1) { int_to_float(sw - 1) } else { fx_raw }
+            let x0 = float_to_int(fx)
+            let x1 = vlm_clamp_int(x0 + 1, 0, sw - 1)
+            let wx1 = fx - int_to_float(x0)
+            let wx0 = 1.0 - wx1
+
+            let p00 = (y0 * sw + x0) * 3
+            let p01 = (y0 * sw + x1) * 3
+            let p10 = (y1 * sw + x0) * 3
+            let p11 = (y1 * sw + x1) * 3
+            let dp = (y * dst_w + x) * 3
+
+            var c = 0
+            while c < 3 {
+                let v00 = int_to_float(bytes_get(img.rgb, p00 + c) as Int)
+                let v01 = int_to_float(bytes_get(img.rgb, p01 + c) as Int)
+                let v10 = int_to_float(bytes_get(img.rgb, p10 + c) as Int)
+                let v11 = int_to_float(bytes_get(img.rgb, p11 + c) as Int)
+                let top = v00 * wx0 + v01 * wx1
+                let bot = v10 * wx0 + v11 * wx1
+                let val = float_to_int(top * wy0 + bot * wy1 + 0.5)
+                out = bytes_set(out, dp + c, vlm_clamp_int(val, 0, 255))
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    RgbImage { width = dst_w, height = dst_h, rgb = out }
+}
+
+/// Converts an `RgbImage` into SigLIP CHW FP32 `[3, H, W]` with `(x/255.0 - 0.5) / 0.5`.
+pub pure fn normalize_siglip_chw(img RgbImage) List[Float32] {
+    let hw = img.width * img.height
+    var out List[Float32] = list_filled(3 * hw, 0.0 as Float32)
+    let rescale = 1.0 / 255.0
+    var i = 0
+    while i < hw {
+        let base = i * 3
+        let r = ((int_to_float(bytes_get(img.rgb, base) as Int) * rescale) - 0.5) * 2.0
+        let g = ((int_to_float(bytes_get(img.rgb, base + 1) as Int) * rescale) - 0.5) * 2.0
+        let b = ((int_to_float(bytes_get(img.rgb, base + 2) as Int) * rescale) - 0.5) * 2.0
+        out[i] = r as Float32
+        out[hw + i] = g as Float32
+        out[2 * hw + i] = b as Float32
+        i += 1
+    }
+    out
+}
+
+// =========================================================================
+// 3. Pure-Taut HuggingFace `tokenizer.json` BPE Encoder & Decoder
+// =========================================================================
+
+const VLM_TOK_HASH_SIZE   Int = 131072
+const VLM_TOK_HASH_MASK   Int = 131071
+const VLM_MERGE_HASH_SIZE Int = 131072
+const VLM_MERGE_HASH_MASK Int = 131071
+
+pub record VlmTokenizer {
+    vocab_size     Int
+    id_to_token    List[Text]
+    is_special     List[Int]  // 1 if special added token, 0 otherwise
+    added_strs     List[Text]
+    added_ids      List[Int]
+    tok_buckets    List[Int]  // FNV-1a open-addressed: piece -> id + 1 (0 = empty)
+    byte_to_tok_id List[Int]  // raw byte 0..255 -> single-byte BPE token ID (-1 if absent)
+    u2b            List[Int]  // 324-entry GPT-2 Unicode codepoint -> raw byte (0..255, -1 if unmapped)
+    merge_keys     List[Int]  // (id_a << 20) | id_b (-1 = empty)
+    merge_ranks    List[Int]
+    merge_out      List[Int]  // merged token ID
+}
+
+pure fn vlm_fnv1a(s Text) Int {
+    var h = 2166136261
+    let n = len(s)
+    var i = 0
+    while i < n {
+        h = ((h ^ byte_at(s, i)) * 16777619) & 2147483647
+        i += 1
+    }
+    h
+}
+
+pure fn vlm_pair_hash(key Int) Int {
+    var x = (key ^ (key >> 16)) * 73244475
+    x = (x ^ (x >> 16)) & 2147483647
+    x
+}
+
+pure fn vlm_build_gpt2_maps() (List[Int], List[Text]) {
+    var u2b List[Int] = list_filled(324, -1)
+    var b2str List[Text] = list_filled(256, "")
+    var b = 0
+    var next_u = 256
+    while b < 256 {
+        let direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)
+        var cp = b
+        if direct {
+            cp = b
+        } else {
+            cp = next_u
+            next_u += 1
+        }
+        if cp < 324 {
+            u2b[cp] = b
+        }
+        let h = buf_new()
+        if cp < 128 {
+            let _ = buf_push_byte(h, cp)
+        } else {
+            let _ = buf_push_byte(h, 192 | (cp >> 6))
+            let _ = buf_push_byte(h, 128 | (cp & 63))
+        }
+        b2str[b] = buf_finish(h)
+        b += 1
+    }
+    (u2b, b2str)
+}
+
+pure fn tj_skip_ws(buf Bytes, n Int, p Int) Int {
+    var i = p
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+pure fn tj_hex_val(c Int) Int {
+    if c >= 48 && c <= 57 { c - 48 }
+    else if c >= 97 && c <= 102 { c - 87 }
+    else if c >= 65 && c <= 70 { c - 55 }
+    else { 0 }
+}
+
+pure fn tj_parse_str(buf Bytes, n Int, p Int) (Text, Int) {
+    var i = tj_skip_ws(buf, n, p)
+    if i >= n || (bytes_get(buf, i) as Int) != 34 { return ("", i) }
+    i += 1
+    let h = buf_new()
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b == 34 { return (buf_finish(h), i + 1) }
+        if b == 92 && i + 1 < n {
+            let nb = bytes_get(buf, i + 1) as Int
+            if nb == 117 && i + 5 < n {
+                let code = tj_hex_val(bytes_get(buf, i + 2) as Int) * 4096 +
+                           tj_hex_val(bytes_get(buf, i + 3) as Int) * 256 +
+                           tj_hex_val(bytes_get(buf, i + 4) as Int) * 16 +
+                           tj_hex_val(bytes_get(buf, i + 5) as Int)
+                if code < 128 {
+                    let _ = buf_push_byte(h, code)
+                } else if code < 2048 {
+                    let _ = buf_push_byte(h, 192 | (code >> 6))
+                    let _ = buf_push_byte(h, 128 | (code & 63))
+                } else {
+                    let _ = buf_push_byte(h, 224 | (code >> 12))
+                    let _ = buf_push_byte(h, 128 | ((code >> 6) & 63))
+                    let _ = buf_push_byte(h, 128 | (code & 63))
+                }
+                i += 6
+            } else if nb == 110 { let _ = buf_push_byte(h, 10); i += 2 }
+            else if nb == 114 { let _ = buf_push_byte(h, 13); i += 2 }
+            else if nb == 116 { let _ = buf_push_byte(h, 9); i += 2 }
+            else if nb == 98  { let _ = buf_push_byte(h, 8); i += 2 }
+            else if nb == 102 { let _ = buf_push_byte(h, 12); i += 2 }
+            else { let _ = buf_push_byte(h, nb); i += 2 }
+        } else {
+            let _ = buf_push_byte(h, b)
+            i += 1
+        }
+    }
+    (buf_finish(h), i)
+}
+
+pure fn tj_parse_int(buf Bytes, n Int, p Int) (Int, Int) {
+    var i = tj_skip_ws(buf, n, p)
+    var neg = false
+    if i < n && (bytes_get(buf, i) as Int) == 45 {
+        neg = true
+        i += 1
+    }
+    var v = 0
+    while i < n {
+        let b = bytes_get(buf, i) as Int
+        if b >= 48 && b <= 57 { v = v * 10 + (b - 48); i += 1 } else { break }
+    }
+    if neg { (0 - v, i) } else { (v, i) }
+}
+
+pure fn tj_parse_bool(buf Bytes, n Int, p Int) (Bool, Int) {
+    let i = tj_skip_ws(buf, n, p)
+    if i + 4 <= n && (bytes_get(buf, i) as Int) == 116 { // 't' -> true
+        return (true, i + 4)
+    }
+    if i + 5 <= n && (bytes_get(buf, i) as Int) == 102 { // 'f' -> false
+        return (false, i + 5)
+    }
+    (false, i)
+}
+
+pure fn tj_skip_val(buf Bytes, n Int, p Int) Int {
+    var i = tj_skip_ws(buf, n, p)
+    if i >= n { return n }
+    let b = bytes_get(buf, i) as Int
+    if b == 34 {
+        i += 1
+        while i < n {
+            let c = bytes_get(buf, i) as Int
+            if c == 92 { i += 2 }
+            else if c == 34 { return i + 1 }
+            else { i += 1 }
+        }
+        return i
+    }
+    if b == 123 || b == 91 {
+        let open_c = b
+        let close_c = if b == 123 { 125 } else { 93 }
+        var depth = 0
+        var in_str = false
+        while i < n {
+            let c = bytes_get(buf, i) as Int
+            if in_str {
+                if c == 92 { i += 2 }
+                else if c == 34 { in_str = false; i += 1 }
+                else { i += 1 }
+            } else {
+                if c == 34 { in_str = true; i += 1 }
+                else if c == open_c { depth += 1; i += 1 }
+                else if c == close_c {
+                    depth -= 1
+                    i += 1
+                    if depth == 0 { return i }
+                } else { i += 1 }
+            }
+        }
+        return i
+    }
+    while i < n {
+        let c = bytes_get(buf, i) as Int
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 {
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+pure fn tok_map_insert(inout buckets List[Int], id_to_token List[Text], piece Text, tid Int) {
+    var slot = vlm_fnv1a(piece) & VLM_TOK_HASH_MASK
+    var probes = 0
+    while probes < 128 {
+        let e = buckets[slot]
+        if e == 0 {
+            buckets[slot] = tid + 1
+            return
+        }
+        if e - 1 >= 0 && e - 1 < len(id_to_token) && id_to_token[e - 1] == piece {
+            return
+        }
+        slot = (slot + 1) & VLM_TOK_HASH_MASK
+        probes += 1
+    }
+}
+
+pure fn tok_map_lookup(buckets List[Int], id_to_token List[Text], piece Text) Int {
+    var slot = vlm_fnv1a(piece) & VLM_TOK_HASH_MASK
+    var probes = 0
+    while probes < 128 {
+        let e = buckets[slot]
+        if e == 0 { return -1 }
+        let idx = e - 1
+        if idx >= 0 && idx < len(id_to_token) && id_to_token[idx] == piece {
+            return idx
+        }
+        slot = (slot + 1) & VLM_TOK_HASH_MASK
+        probes += 1
+    }
+    -1
+}
+
+pure fn merge_map_insert(
+    inout mkeys List[Int],
+    inout mranks List[Int],
+    inout mout List[Int],
+    id_a Int,
+    id_b Int,
+    rank Int,
+    id_ab Int,
+) {
+    let key = (id_a << 20) | id_b
+    var slot = vlm_pair_hash(key) & VLM_MERGE_HASH_MASK
+    var probes = 0
+    while probes < 128 {
+        let cur = mkeys[slot]
+        if cur < 0 {
+            mkeys[slot] = key
+            mranks[slot] = rank
+            mout[slot] = id_ab
+            return
+        }
+        if cur == key {
+            return
+        }
+        slot = (slot + 1) & VLM_MERGE_HASH_MASK
+        probes += 1
+    }
+}
+
+pure fn merge_map_lookup(tok VlmTokenizer, id_a Int, id_b Int) (Int, Int) {
+    let key = (id_a << 20) | id_b
+    var slot = vlm_pair_hash(key) & VLM_MERGE_HASH_MASK
+    var probes = 0
+    while probes < 128 {
+        let cur = tok.merge_keys[slot]
+        if cur < 0 { return (-1, -1) }
+        if cur == key {
+            return (tok.merge_ranks[slot], tok.merge_out[slot])
+        }
+        slot = (slot + 1) & VLM_MERGE_HASH_MASK
+        probes += 1
+    }
+    (-1, -1)
+}
+
+/// Parses a HuggingFace `tokenizer.json` into a full Pure-Taut BPE encoder & decoder.
+pub pure fn parse_vlm_tokenizer(json_bytes Bytes) Result[VlmTokenizer, Text] {
+    let n = bytes_len(json_bytes)
+    var p = tj_skip_ws(json_bytes, n, 0)
+    if p >= n || (bytes_get(json_bytes, p) as Int) != 123 {
+        return Err("tokenizer.json must start with '{'")
+    }
+    p += 1
+
+    var id_to_token List[Text] = list_filled(VLM_VOCAB_SIZE, "")
+    var is_special List[Int] = list_filled(VLM_VOCAB_SIZE, 0)
+    var added_strs List[Text] = []
+    var added_ids List[Int] = []
+    var tok_buckets List[Int] = list_filled(VLM_TOK_HASH_SIZE, 0)
+    var merge_keys List[Int] = list_filled(VLM_MERGE_HASH_SIZE, -1)
+    var merge_ranks List[Int] = list_filled(VLM_MERGE_HASH_SIZE, 0)
+    var merge_out List[Int] = list_filled(VLM_MERGE_HASH_SIZE, -1)
+    var max_id = 0
+    var vocab_count = 0
+
+    while p < n {
+        p = tj_skip_ws(json_bytes, n, p)
+        if p >= n { break }
+        let ch = bytes_get(json_bytes, p) as Int
+        if ch == 125 { break }
+        if ch == 44 { p += 1; continue }
+
+        let (k, p1) = tj_parse_str(json_bytes, n, p)
+        p = tj_skip_ws(json_bytes, n, p1)
+        if p < n && (bytes_get(json_bytes, p) as Int) == 58 { p += 1 }
+        p = tj_skip_ws(json_bytes, n, p)
+
+        if k == "added_tokens" && p < n && (bytes_get(json_bytes, p) as Int) == 91 {
+            p += 1
+            while p < n {
+                p = tj_skip_ws(json_bytes, n, p)
+                if p >= n { break }
+                let ac = bytes_get(json_bytes, p) as Int
+                if ac == 93 { p += 1; break }
+                if ac == 44 { p += 1; continue }
+                if ac != 123 { p = tj_skip_val(json_bytes, n, p); continue }
+                p += 1
+                var aid = -1
+                var acontent = ""
+                var aspec = false
+                while p < n {
+                    p = tj_skip_ws(json_bytes, n, p)
+                    if p >= n { break }
+                    let oc = bytes_get(json_bytes, p) as Int
+                    if oc == 125 { p += 1; break }
+                    if oc == 44 { p += 1; continue }
+                    let (fk, fp1) = tj_parse_str(json_bytes, n, p)
+                    p = tj_skip_ws(json_bytes, n, fp1)
+                    if p < n && (bytes_get(json_bytes, p) as Int) == 58 { p += 1 }
+                    p = tj_skip_ws(json_bytes, n, p)
+                    if fk == "id" {
+                        let (v, np) = tj_parse_int(json_bytes, n, p)
+                        aid = v
+                        p = np
+                    } else if fk == "content" {
+                        let (s, np) = tj_parse_str(json_bytes, n, p)
+                        acontent = s
+                        p = np
+                    } else if fk == "special" {
+                        let (b, np) = tj_parse_bool(json_bytes, n, p)
+                        aspec = b
+                        p = np
+                    } else {
+                        p = tj_skip_val(json_bytes, n, p)
+                    }
+                }
+                if aid >= 0 && aid < VLM_VOCAB_SIZE && len(acontent) > 0 {
+                    id_to_token[aid] = acontent
+                    if aspec { is_special[aid] = 1 }
+                    if aid > max_id { max_id = aid }
+                    added_strs = push(added_strs, acontent)
+                    added_ids = push(added_ids, aid)
+                    tok_map_insert(tok_buckets, id_to_token, acontent, aid)
+                }
+            }
+        } else if k == "model" && p < n && (bytes_get(json_bytes, p) as Int) == 123 {
+            p += 1
+            while p < n {
+                p = tj_skip_ws(json_bytes, n, p)
+                if p >= n { break }
+                let mc = bytes_get(json_bytes, p) as Int
+                if mc == 125 { p += 1; break }
+                if mc == 44 { p += 1; continue }
+                let (mk, mp1) = tj_parse_str(json_bytes, n, p)
+                p = tj_skip_ws(json_bytes, n, mp1)
+                if p < n && (bytes_get(json_bytes, p) as Int) == 58 { p += 1 }
+                p = tj_skip_ws(json_bytes, n, p)
+
+                if mk == "vocab" && p < n && (bytes_get(json_bytes, p) as Int) == 123 {
+                    p += 1
+                    while p < n {
+                        p = tj_skip_ws(json_bytes, n, p)
+                        if p >= n { break }
+                        let vc = bytes_get(json_bytes, p) as Int
+                        if vc == 125 { p += 1; break }
+                        if vc == 44 { p += 1; continue }
+                        let (tstr, vp1) = tj_parse_str(json_bytes, n, p)
+                        p = tj_skip_ws(json_bytes, n, vp1)
+                        if p < n && (bytes_get(json_bytes, p) as Int) == 58 { p += 1 }
+                        let (tid, vp2) = tj_parse_int(json_bytes, n, p)
+                        p = vp2
+                        if tid >= 0 && tid < VLM_VOCAB_SIZE {
+                            id_to_token[tid] = tstr
+                            if tid > max_id { max_id = tid }
+                            tok_map_insert(tok_buckets, id_to_token, tstr, tid)
+                            vocab_count += 1
+                        }
+                    }
+                } else if mk == "merges" && p < n && (bytes_get(json_bytes, p) as Int) == 91 {
+                    p += 1
+                    var rank = 0
+                    while p < n {
+                        p = tj_skip_ws(json_bytes, n, p)
+                        if p >= n { break }
+                        let ec = bytes_get(json_bytes, p) as Int
+                        if ec == 93 { p += 1; break }
+                        if ec == 44 { p += 1; continue }
+                        var sa = ""
+                        var sb = ""
+                        if ec == 91 {
+                            // Modern HF format: ["a", "b"]
+                            p += 1
+                            let (a1, p_a) = tj_parse_str(json_bytes, n, p)
+                            sa = a1
+                            p = tj_skip_ws(json_bytes, n, p_a)
+                            if p < n && (bytes_get(json_bytes, p) as Int) == 44 { p += 1 }
+                            let (b1, p_b) = tj_parse_str(json_bytes, n, p)
+                            sb = b1
+                            p = tj_skip_ws(json_bytes, n, p_b)
+                            if p < n && (bytes_get(json_bytes, p) as Int) == 93 { p += 1 }
+                        } else if ec == 34 {
+                            // Legacy HF format: "a b"
+                            let (pair_s, p_s) = tj_parse_str(json_bytes, n, p)
+                            p = p_s
+                            let plen = len(pair_s)
+                            var sp = 0
+                            while sp < plen && byte_at(pair_s, sp) != 32 {
+                                sp += 1
+                            }
+                            if sp > 0 && sp + 1 < plen {
+                                sa = str_slice(pair_s, 0, sp)
+                                sb = str_slice(pair_s, sp + 1, plen)
+                            }
+                        } else {
+                            p = tj_skip_val(json_bytes, n, p)
+                        }
+                        if len(sa) > 0 && len(sb) > 0 {
+                            let id_a = tok_map_lookup(tok_buckets, id_to_token, sa)
+                            let id_b = tok_map_lookup(tok_buckets, id_to_token, sb)
+                            if id_a >= 0 && id_b >= 0 {
+                                let id_ab = tok_map_lookup(tok_buckets, id_to_token, sa ++ sb)
+                                if id_ab >= 0 {
+                                    merge_map_insert(merge_keys, merge_ranks, merge_out, id_a, id_b, rank, id_ab)
+                                }
+                            }
+                        }
+                        rank += 1
+                    }
+                } else {
+                    p = tj_skip_val(json_bytes, n, p)
+                }
+            }
+        } else {
+            p = tj_skip_val(json_bytes, n, p)
+        }
+    }
+
+    if vocab_count == 0 {
+        return Err("tokenizer.json contained zero vocab entries")
+    }
+
+    let (u2b, b2str) = vlm_build_gpt2_maps()
+    var byte_to_tok_id List[Int] = list_filled(256, -1)
+    var bi = 0
+    while bi < 256 {
+        byte_to_tok_id[bi] = tok_map_lookup(tok_buckets, id_to_token, b2str[bi])
+        bi += 1
+    }
+
+    Ok(VlmTokenizer {
+        vocab_size = max_id + 1,
+        id_to_token = id_to_token,
+        is_special = is_special,
+        added_strs = added_strs,
+        added_ids = added_ids,
+        tok_buckets = tok_buckets,
+        byte_to_tok_id = byte_to_tok_id,
+        u2b = u2b,
+        merge_keys = merge_keys,
+        merge_ranks = merge_ranks,
+        merge_out = merge_out,
+    })
+}
+
+pure fn vlm_is_ascii_ws(b Int) Bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+}
+
+pure fn vlm_is_ascii_digit(b Int) Bool {
+    b >= 48 && b <= 57
+}
+
+pure fn vlm_is_letter_byte(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+pure fn vlm_is_punct_byte(b Int) Bool {
+    !vlm_is_ascii_ws(b) && !vlm_is_ascii_digit(b) && !vlm_is_letter_byte(b)
+}
+
+/// Checks GPT-2 English contraction at `pos`: `'s`, `'t`, `'m`, `'d` (len 2) or `'re`, `'ve`, `'ll` (len 3).
+pure fn vlm_match_contraction(s Text, n Int, pos Int) Int {
+    if byte_at(s, pos) != 39 { return 0 } // '\''
+    if pos + 2 <= n {
+        let c1 = byte_at(s, pos + 1)
+        if c1 == 115 || c1 == 116 || c1 == 109 || c1 == 100 { // s, t, m, d
+            return 2
+        }
+        if pos + 3 <= n {
+            let c2 = byte_at(s, pos + 2)
+            if (c1 == 114 && c2 == 101) || (c1 == 118 && c2 == 101) || (c1 == 108 && c2 == 108) {
+                return 3
+            }
+        }
+    }
+    0
+}
+
+/// Runs rank-ordered BPE merges on a single pre-tokenized UTF-8 chunk -> list of token IDs.
+pure fn vlm_bpe_encode_chunk(tok VlmTokenizer, chunk Text) List[Int] {
+    let n = len(chunk)
+    if n == 0 { return [] }
+    var ids List[Int] = []
+    var i = 0
+    while i < n {
+        let tid = tok.byte_to_tok_id[byte_at(chunk, i)]
+        if tid >= 0 {
+            ids = push(ids, tid)
+        }
+        i += 1
+    }
+    while len(ids) >= 2 {
+        var best_rank = 1000000000
+        var best_a = -1
+        var best_b = -1
+        var best_out = -1
+        var j = 0
+        let m = len(ids)
+        while j + 1 < m {
+            let a = ids[j]
+            let b = ids[j + 1]
+            let (rk, out_id) = merge_map_lookup(tok, a, b)
+            if rk >= 0 && rk < best_rank {
+                best_rank = rk
+                best_a = a
+                best_b = b
+                best_out = out_id
+            }
+            j += 1
+        }
+        if best_out < 0 { break }
+        var next_ids List[Int] = []
+        var k = 0
+        while k < m {
+            if k + 1 < m && ids[k] == best_a && ids[k + 1] == best_b {
+                next_ids = push(next_ids, best_out)
+                k += 2
+            } else {
+                next_ids = push(next_ids, ids[k])
+                k += 1
+            }
+        }
+        ids = next_ids
+    }
+    ids
+}
+
+/// Runs GPT-2 `ByteLevel(use_regex=True)` pre-tokenizer + BPE on a digit-split piece.
+pure fn vlm_encode_gpt2_piece(tok VlmTokenizer, s Text, inout out List[Int]) {
+    let n = len(s)
+    var pos = 0
+    while pos < n {
+        var end = pos
+        let clen = vlm_match_contraction(s, n, pos)
+        if clen > 0 {
+            end = pos + clen
+        } else {
+            let b0 = byte_at(s, pos)
+            if b0 == 32 && pos + 1 < n && vlm_is_letter_byte(byte_at(s, pos + 1)) {
+                end = pos + 2
+                while end < n && vlm_is_letter_byte(byte_at(s, end)) { end += 1 }
+            } else if vlm_is_letter_byte(b0) {
+                end = pos + 1
+                while end < n && vlm_is_letter_byte(byte_at(s, end)) { end += 1 }
+            } else if b0 == 32 && pos + 1 < n && vlm_is_ascii_digit(byte_at(s, pos + 1)) {
+                end = pos + 2
+                while end < n && vlm_is_ascii_digit(byte_at(s, end)) { end += 1 }
+            } else if vlm_is_ascii_digit(b0) {
+                end = pos + 1
+                while end < n && vlm_is_ascii_digit(byte_at(s, end)) { end += 1 }
+            } else if b0 == 32 && pos + 1 < n && vlm_is_punct_byte(byte_at(s, pos + 1)) {
+                end = pos + 2
+                while end < n && vlm_is_punct_byte(byte_at(s, end)) { end += 1 }
+            } else if vlm_is_punct_byte(b0) {
+                end = pos + 1
+                while end < n && vlm_is_punct_byte(byte_at(s, end)) { end += 1 }
+            } else if vlm_is_ascii_ws(b0) {
+                var ws_end = pos + 1
+                while ws_end < n && vlm_is_ascii_ws(byte_at(s, ws_end)) { ws_end += 1 }
+                // `\s+(?!\S)|\s+`: if followed by non-whitespace and run length > 1, leave last ws char
+                if ws_end < n && ws_end - pos > 1 {
+                    end = ws_end - 1
+                } else {
+                    end = ws_end
+                }
+            } else {
+                end = pos + 1
+            }
+        }
+        let chunk = str_slice(s, pos, end)
+        let cids = vlm_bpe_encode_chunk(tok, chunk)
+        var ci = 0
+        while ci < len(cids) {
+            out = push(out, cids[ci])
+            ci += 1
+        }
+        pos = end
+    }
+}
+
+/// Applies `Digits(individual_digits=True)` followed by GPT-2 `ByteLevel(use_regex=True)` BPE.
+pure fn vlm_encode_plain(tok VlmTokenizer, s Text, inout out List[Int]) {
+    let n = len(s)
+    var seg_start = 0
+    var i = 0
+    while i < n {
+        if vlm_is_ascii_digit(byte_at(s, i)) {
+            if i > seg_start {
+                vlm_encode_gpt2_piece(tok, str_slice(s, seg_start, i), out)
+            }
+            vlm_encode_gpt2_piece(tok, str_slice(s, i, i + 1), out)
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < n {
+        vlm_encode_gpt2_piece(tok, str_slice(s, seg_start, n), out)
+    }
+}
+
+pure fn vlm_text_starts_at(hay Text, pos Int, needle Text) Bool {
+    let nlen = len(needle)
+    if pos + nlen > len(hay) { return false }
+    var i = 0
+    while i < nlen {
+        if byte_at(hay, pos + i) != byte_at(needle, i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Encodes arbitrary text (including any `<...>` added special tokens) with 100% HF SmolVLM2 BPE fidelity!
+pub pure fn vlm_encode_text(tok VlmTokenizer, text Text) List[Int] {
+    let n = len(text)
+    let n_added = len(tok.added_strs)
+    var out List[Int] = []
+    var seg_start = 0
+    var pos = 0
+    while pos < n {
+        if byte_at(text, pos) == 60 { // '<' fast guard before scanning added special tokens
+            var best_len = 0
+            var best_id = -1
+            var ai = 0
+            while ai < n_added {
+                let astr = tok.added_strs[ai]
+                let alen = len(astr)
+                if alen > best_len && vlm_text_starts_at(text, pos, astr) {
+                    best_len = alen
+                    best_id = tok.added_ids[ai]
+                }
+                ai += 1
+            }
+            if best_id >= 0 {
+                if pos > seg_start {
+                    vlm_encode_plain(tok, str_slice(text, seg_start, pos), out)
+                }
+                out = push(out, best_id)
+                pos += best_len
+                seg_start = pos
+                continue
+            }
+        }
+        pos += 1
+    }
+    if seg_start < n {
+        vlm_encode_plain(tok, str_slice(text, seg_start, n), out)
+    }
+    out
+}
+
+/// Formats and tokenizes a single-image SmolVLM2 chat turn (`do_image_splitting=False`),
+/// expanding `<image>` into exact `<fake_token_around_image><global-img> + 64*<image> + <fake_token_around_image>`
+/// matching `AutoProcessor.apply_chat_template` + `AutoProcessor(...)` 100% identically!
+pub pure fn vlm_encode_chat_single_image(tok VlmTokenizer, user_prompt Text) List[Int] {
+    var ids List[Int] = []
+    ids = push(ids, VLM_BOS_ID)
+    vlm_encode_plain(tok, "User:", ids)
+    ids = push(ids, VLM_FAKE_IMG_ID)
+    ids = push(ids, VLM_GLOBAL_IMG_ID)
+    var k = 0
+    while k < VLM_IMAGE_SEQ_LEN {
+        ids = push(ids, VLM_IMAGE_TOK_ID)
+        k += 1
+    }
+    ids = push(ids, VLM_FAKE_IMG_ID)
+    let p_ids = vlm_encode_text(tok, user_prompt)
+    var pi = 0
+    while pi < len(p_ids) {
+        ids = push(ids, p_ids[pi])
+        pi += 1
+    }
+    ids = push(ids, VLM_EOS_ID)
+    vlm_encode_plain(tok, "\nAssistant:", ids)
+    ids
+}
+
+/// Decodes SmolVLM2 BPE token IDs into exact UTF-8 text (`skip_special=true` omits special added tokens).
+pub pure fn vlm_decode_tokens(tok VlmTokenizer, tokens List[Int], skip_special Bool) Text {
+    let h = buf_new()
+    let nt = len(tokens)
+    var i = 0
+    while i < nt {
+        let tid = tokens[i]
+        if tid >= 0 && tid < len(tok.id_to_token) {
+            if skip_special && tok.is_special[tid] != 0 {
+                i += 1
+                continue
+            }
+            let piece = tok.id_to_token[tid]
+            if tok.is_special[tid] != 0 {
+                // Non-skipped special token: copy literal UTF-8 bytes
+                var sj = 0
+                while sj < len(piece) {
+                    let _ = buf_push_byte(h, byte_at(piece, sj))
+                    sj += 1
+                }
+            } else {
+                let plen = len(piece)
+                var j = 0
+                while j < plen {
+                    let b0 = byte_at(piece, j)
+                    var cp = b0
+                    var step = 1
+                    if (b0 & 128) == 0 {
+                        cp = b0
+                        step = 1
+                    } else if (b0 & 224) == 192 && j + 1 < plen {
+                        let b1 = byte_at(piece, j + 1)
+                        cp = ((b0 & 31) << 6) | (b1 & 63)
+                        step = 2
+                    } else if (b0 & 240) == 224 && j + 2 < plen {
+                        let b1 = byte_at(piece, j + 1)
+                        let b2 = byte_at(piece, j + 2)
+                        cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+                        step = 3
+                    }
+                    if cp >= 0 && cp < len(tok.u2b) && tok.u2b[cp] >= 0 {
+                        let _ = buf_push_byte(h, tok.u2b[cp])
+                    } else if cp < 128 {
+                        let _ = buf_push_byte(h, cp)
+                    }
+                    j += step
+                }
+            }
+        }
+        i += 1
+    }
+    buf_finish(h)
+}

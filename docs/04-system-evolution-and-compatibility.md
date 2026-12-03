@@ -1,6 +1,6 @@
 # 04 — 系统级版本演化与兼容性推导引擎（System-Level Evolution Calculus）
 
-> 本章定义 Tenon 的双层系统级演化体系（依据 [ADR-0001 (D06 & D12)](adr/0001-architecture-decisions.md) 定稿，采用 `loom/Go` 简洁语法）：将**静态精化类型兼容与已证明双向透镜**，与源自 `dast-os-kernel` 的**少版本化按职责能力子集模型**统一为语言与工具链的一等演算。
+> 本章定义 Taut 的双层系统级演化体系（依据 [ADR-0001 (D06 & D12)](adr/0001-architecture-decisions.md) 定稿，采用 `loom/Go` 简洁语法）：将**静态精化类型兼容与已证明双向透镜**，与源自 `dast-os-kernel` 的**少版本化按职责能力子集模型**统一为语言与工具链的一等演算。
 
 ---
 
@@ -21,7 +21,7 @@
 依据 [ADR-0001 D06](adr/0001-architecture-decisions.md)：
 1. **普通内部代码零注解**：保持普通文本文件与标准 Git 工作流，不为内部函数维护手工 `.loom-ids`；
 2. **跨版本持久化/Wire/公开契约显式稳定身份**：
-   ```tenon
+   ```taut
    @evolve("billing.Order", version = 2, storage = "orders")
    pub record Order {
        @field(1) id           Int64
@@ -31,15 +31,15 @@
    }
    ```
    字段改名但保留 `@field(2)` 自动识别为元数据重命名，而非删列新建。
-3. **自动维护 `tenon.evolution.lock` 与不可变构建回执（Build Receipt）**：
-   - 发布构建（`tenon build --release --receipt prod-v2.receipt`）自动锁定所有可达 `@evolve` 类型、规范化精化谓词（PNF）、公开函数契约、能力集合与依赖哈希；
+3. **自动维护 `taut.evolution.lock` 与不可变构建回执（Build Receipt）**：
+   - 发布构建（`taut build --release --receipt prod-v2.receipt`）自动锁定所有可达 `@evolve` 类型、规范化精化谓词（PNF）、公开函数契约、能力集合与依赖哈希；
    - 兼容性推导**永远对比实际已部署的基线 Receipt 与候选产物**，绝不轻信版本号或 Git Commit 标签。
 
 ---
 
 ## 3. 四维 SMT 兼容性自动推导矩阵
 
-执行 `tenon evolve check --from prod-v1.receipt --to target/v2.receipt` 时，编译器利用 L0+L1 求解器自动推导：
+执行 `taut evolve check --from prod-v1.receipt --to target/v2.receipt` 时，编译器利用 L0+L1 求解器自动推导：
 
 ### 3.1 持久化存储与精化类型维度
 
@@ -81,7 +81,7 @@
 
 下例使用继续兼容的 `evolution` 块。已确认的新入口设计允许用普通纯函数实现迁移，显式登记版本与承诺。当前验证范围和订单回滚反例见 [ADR-0002](adr/0002-interfaces-comptime-and-stdlib.md#migration-functions)。
 
-```tenon
+```taut
 evolution Order: v1 <-> v2
     policy {
         failure = Rollback              // 显式预先确定：Stop | Rollback，禁止故障后猜测

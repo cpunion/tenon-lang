@@ -20,7 +20,7 @@
 
 [`lang-research`](../../lang-research/languages/goose.zh-CN.md) 明确暴露了 Goose 内存模型的 6 大硬限制：**递归不能保留可增长局部数据、无逃逸闭包/函数指针、强依赖大块虚拟地址预留（无法跑在 Wasm 32 位线性内存或无 MMU 嵌入式上）、长容器无法独立回收中间空洞、池复用存在 ABA 身份漏洞、全程序栈编号分配影响增量编译速度**。
 
-因此 Tenon **绝不把 Goose 数据栈作为语言层硬语义限制**，而是彻底反转主次关系：
+因此 Taut **绝不把 Goose 数据栈作为语言层硬语义限制**，而是彻底反转主次关系：
 
 ```mermaid
 flowchart LR
@@ -74,7 +74,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    SRC[".tn 源文件 (loom/Go 风格)\n+ tenon.evolution.lock"] --> LEX["无损容错 Parser (Salsa Query)"]
+    SRC[".taut 源文件 (loom/Go 风格)\n+ taut.evolution.lock"] --> LEX["无损容错 Parser (Salsa Query)"]
     LEX --> HIR["HIR (名称/可见性/@evolve 身份)"]
     HIR --> THIR["THIR (精化类型/效应/线性令牌)"]
     THIR --> VIR["VIR (Verification & Protocol IR)\n• L0 <1ms 抽象域  • L1 增量 SMT\n• L2-a Ghost/Lemma  • L2-b 双引擎 modelcheck"]
@@ -102,12 +102,12 @@ flowchart LR
 - **门禁**：独占 `List` 转换基准插桩验证 **0 次多余堆拷贝**，共享快照写入自动 COW；递归构建变长树与逃逸闭包全通过（验证彻底消除 Goose 限制）；100+ 负控用例 100% 拒绝。
 
 ### M2 — 双层演化引擎 + 双引擎协议模型检验（8–10 周）
-- **交付**：`@evolve` / `@field(N)` + `tenon.evolution.lock` + Build Receipt；`tenon evolve check`（Storage/Wire/API 三维 SMT 兼容矩阵 + 残差域 $\Delta$ + 少版本化能力子集推导）；一等 `evolution V1 <-> V2` 双向透镜四定律证明；**`tenon modelcheck` 双引擎**（内置 Rust 有界状态探索器 + 一等 TLA+/Quint 导出 + 自动负控变异 + 实跑轨迹精化核验）。
-- **门禁**：端到端跑通 `Order`（`amount >= 0` → `> 0` + `note`）升级/降级保留/新写入/故障恢复/再升级全链路；自动发现 `Date` 百年闰年修复反例 `1900-02-29`；用 `tenon modelcheck` 验证标准库 `AttemptProtocol` 与 `FencedExecution` 切片并自动命中全部变异负控。
+- **交付**：`@evolve` / `@field(N)` + `taut.evolution.lock` + Build Receipt；`taut evolve check`（Storage/Wire/API 三维 SMT 兼容矩阵 + 残差域 $\Delta$ + 少版本化能力子集推导）；一等 `evolution V1 <-> V2` 双向透镜四定律证明；**`taut modelcheck` 双引擎**（内置 Rust 有界状态探索器 + 一等 TLA+/Quint 导出 + 自动负控变异 + 实跑轨迹精化核验）。
+- **门禁**：端到端跑通 `Order`（`amount >= 0` → `> 0` + `note`）升级/降级保留/新写入/故障恢复/再升级全链路；自动发现 `Date` 百年闰年修复反例 `1900-02-29`；用 `taut modelcheck` 验证标准库 `AttemptProtocol` 与 `FencedExecution` 切片并自动命中全部变异负控。
 
 ### M3 — 透明 Tier-2 区域优化 + `Store[T]` + 通用同步微内核 + 多端 Wasm/Native & LLVM Release（10–12 周）
 - **交付**：透明 Tier-2 分块池化 Slab Arena 优化 + 硬报错 `@no_heap_alloc`/`@fip` + `Store[T]/Handle/phase`；标准库极简通用 `std.reconcile` & `std.sync`（分片单写者 + 双端硬 Fencing + 不可变 Turn DAG + 4 种可扩展 `SyncArchetype` + 声明式 `SessionMsgList` 响应式流与 `pacing`/`debounce`）；LLVM Release 后端 + Web Wasm/TS & Native Swift/Kotlin 单源构建。
 - **门禁**：热点解析流水线开启 `@no_heap_alloc` 实现工作区间 0 `malloc`；Release 执行追平 C/Rust（≤ 5%），Dev 单文件增量构建追平 Go/Zig（< 200ms）；端到端跑通多节点并发 `AgentSession`（双 Worker 抢占硬 Fencing 拦截 + `Interrupt` 切分支 + `LLM 流 → msg_list` Anti-Join 无闪烁交接 + Web Wasm 33ms 帧合并 + 模拟 IM 渠道节流与死流消除）。
 
 ### M4 — 生态固化、极小证明核验内核与自举评估
-- 探索将关键 L1/L2 证明导出至极小独立核验内核；包管理器深度集成 `tenon evolve check`；在多个生产级服务验证核心稳定后，评估分阶段自举。
+- 探索将关键 L1/L2 证明导出至极小独立核验内核；包管理器深度集成 `taut evolve check`；在多个生产级服务验证核心稳定后，评估分阶段自举。

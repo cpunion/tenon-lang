@@ -1,4 +1,4 @@
-/* Pure-WASM Tenon compiler bridge (zero external runtime or backend server). */
+/* Pure-WASM Taut compiler bridge (zero external runtime or backend server). */
 (function (global) {
   "use strict";
 
@@ -27,42 +27,42 @@
   }
 
   function execOnInstance(instance, reqObj) {
-    const { memory, tenon_wasm_alloc, tenon_wasm_free, tenon_wasm_exec } = instance.exports;
+    const { memory, taut_wasm_alloc, taut_wasm_free, taut_wasm_exec } = instance.exports;
     const raw = encoder.encode(JSON.stringify(reqObj));
-    const reqPtr = tenon_wasm_alloc(raw.length);
+    const reqPtr = taut_wasm_alloc(raw.length);
     if (!reqPtr) throw new Error("WASM alloc failed for request");
 
     new Uint8Array(memory.buffer, reqPtr, raw.length).set(raw);
-    const slotPtr = tenon_wasm_alloc(8);
+    const slotPtr = taut_wasm_alloc(8);
     if (!slotPtr) {
-      tenon_wasm_free(reqPtr, raw.length);
+      taut_wasm_free(reqPtr, raw.length);
       throw new Error("WASM alloc failed for output slots");
     }
 
     const t0 = performance.now();
-    const rc = tenon_wasm_exec(reqPtr, raw.length, slotPtr, slotPtr + 4);
+    const rc = taut_wasm_exec(reqPtr, raw.length, slotPtr, slotPtr + 4);
     const elapsedMs = performance.now() - t0;
 
-    tenon_wasm_free(reqPtr, raw.length);
+    taut_wasm_free(reqPtr, raw.length);
     const dv = new DataView(memory.buffer, slotPtr, 8);
     const outPtr = dv.getUint32(0, true);
     const outLen = dv.getUint32(4, true);
-    tenon_wasm_free(slotPtr, 8);
+    taut_wasm_free(slotPtr, 8);
 
     if (rc !== 0) {
-      throw new Error(`tenon_wasm_exec failed with status ${rc}`);
+      throw new Error(`taut_wasm_exec failed with status ${rc}`);
     }
     const text = decoder.decode(new Uint8Array(memory.buffer, outPtr, outLen));
-    tenon_wasm_free(outPtr, outLen);
+    taut_wasm_free(outPtr, outLen);
     const parsed = JSON.parse(text);
     parsed._elapsed_ms = Math.round(elapsedMs * 10) / 10;
     return parsed;
   }
 
-  const TenonWasm = {
+  const TautWasm = {
     load(wasmUrl) {
       if (!instancePromise) {
-        instancePromise = instantiateWasm(wasmUrl || "./tenon_playground.wasm").then((inst) => {
+        instancePromise = instantiateWasm(wasmUrl || "./taut_playground.wasm").then((inst) => {
           cachedInfo = execOnInstance(inst, { action: "info" });
           return inst;
         });
@@ -70,16 +70,16 @@
       return instancePromise;
     },
     async info(wasmUrl) {
-      await TenonWasm.load(wasmUrl);
+      await TautWasm.load(wasmUrl);
       return cachedInfo;
     },
     async exec(action, source, entry, wasmUrl) {
-      const inst = await TenonWasm.load(wasmUrl);
+      const inst = await TautWasm.load(wasmUrl);
       const req = { action, source: source || "" };
       if (entry) req.entry = entry;
       return execOnInstance(inst, req);
     },
   };
 
-  global.TenonWasm = TenonWasm;
+  global.TautWasm = TautWasm;
 })(window);

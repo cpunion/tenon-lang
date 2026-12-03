@@ -1,4 +1,4 @@
-# Tenon benchmarks
+# Taut benchmarks
 
 This directory contains compiler regression checks and reproducible comparisons with C, Rust, and Go. The workloads cover core language operations, standard-library collections, SIMD, packed data, and concurrency. A separate HTTP/1.1 benchmark measures loopback throughput on a four-worker `kqueue` server.
 
@@ -17,7 +17,7 @@ python3 benchmarks/run.py --warmup 1 --reps 7 --save benchmarks/results.json
 python3 benchmarks/run.py --only 04_hashmap 05_json
 ```
 
-The workspace tests also include `benchmarks_tenon_compile_and_verify_regression`, which checks parsing, imports, and L0/L1 verification for the Tenon benchmark sources when the compiler or standard library changes.
+The workspace tests also include `benchmarks_taut_compile_and_verify_regression`, which checks parsing, imports, and L0/L1 verification for the Taut benchmark sources when the compiler or standard library changes.
 
 ## Measure verification latency with CodSpeed
 
@@ -26,7 +26,7 @@ Install Z3 on Linux and record `z3 --version`. Use the same solver version for b
 ```sh
 cargo generate-lockfile
 cargo test --locked --workspace
-cargo build --locked --release --bin tenon
+cargo build --locked --release --bin taut
 sh benchmarks/codspeed/check.sh cold
 sh benchmarks/codspeed/check.sh warm
 sh benchmarks/codspeed/check.sh warm
@@ -41,8 +41,8 @@ Run the following commands on the target GPU host. Record the device model, driv
 
 ```sh
 clang -O2 -Wall -Wextra benchmarks/gpu/rocm_smoke.c \
-  std/gpu/rocm/rocm_stream_shim.c -ldl -lm -o /tmp/tenon-rocm-smoke
-/tmp/tenon-rocm-smoke gfx942
+  std/gpu/rocm/rocm_stream_shim.c -ldl -lm -o /tmp/taut-rocm-smoke
+/tmp/taut-rocm-smoke gfx942
 ```
 
 The program runs the ROCm backend self-test and checks every output element of a rectangular FP16 GEMM. It exits with a nonzero status if the device is missing, the architecture differs, dispatch fails, or an output differs from the CPU reference.
@@ -64,11 +64,11 @@ The check compiles the embedded HIP source for `gfx900`, `gfx942`, `gfx1100`, an
 | C | Homebrew Clang 22.1.8, `clang -O3` |
 | Rust | rustc 1.100.0, `rustc -C opt-level=3` |
 | Go | Go 1.27.3 on darwin/arm64 |
-| Tenon | L0/L1 verification and LLVM 22 `-O3` with ThinLTO |
+| Taut | L0/L1 verification and LLVM 22 `-O3` with ThinLTO |
 
-The table reports median process CPU time, measured with `os.wait4` as user plus system time. Each benchmark uses one warmup and seven interleaved trials. All four languages must produce the exact integer checksum. Tenon also checks that `live_objects == 0` at exit.
+The table reports median process CPU time, measured with `os.wait4` as user plus system time. Each benchmark uses one warmup and seven interleaved trials. All four languages must produce the exact integer checksum. Taut also checks that `live_objects == 0` at exit.
 
-| Benchmark | Workload | C | Rust | Go | Tenon | Tenon / C | Tenon / Go | Tenon binary | Checksum |
+| Benchmark | Workload | C | Rust | Go | Taut | Taut / C | Taut / Go | Taut binary | Checksum |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `01_fib` | Recursive `fib(40)` with `@no_heap_alloc` | 184.00 ms | 181.34 ms | 239.91 ms | 178.22 ms | 0.97× | 0.74× | 33.1 KB | `102334155` |
 | `02_compute_loop` | 100 million scalar SplitMix64 iterations | 66.20 ms | 66.60 ms | 92.77 ms | 66.68 ms | 1.01× | 0.72× | 33.1 KB | `4378771939937074704` |
@@ -80,16 +80,16 @@ The table reports median process CPU time, measured with `os.wait4` as user plus
 | `08_packet_codec` | Encode and decode 20 million `@packed` network frames with bitfields | 38.06 ms | 38.16 ms | 28.59 ms | 38.13 ms | 1.00× | 1.33× | 33.7 KB | `3935987352753430774` |
 | `09_mpmc_threads` | Four OS threads perform 100 million SplitMix64 iterations with an MPMC `Channel[Int]` | 66.41 ms | 66.25 ms | 93.70 ms | 66.08 ms | 1.00× | 0.71× | 34.6 KB | `7190949260404137825` |
 
-The geometric mean over all nine workloads was 1.00× the runtime of C. The separate [HTTP loopback benchmark](tenon/http_rps_bench.tn) handled 4,000 requests in 67–70 ms, or 56.5–59.6 thousand requests per second, with an 88.9 KB native binary and 94 static proofs.
+The geometric mean over all nine workloads was 1.00× the runtime of C. The separate [HTTP loopback benchmark](taut/http_rps_bench.taut) handled 4,000 requests in 67–70 ms, or 56.5–59.6 thousand requests per second, with an 88.9 KB native binary and 94 static proofs.
 
 ### Recorded binary sizes
 
 | Build | Size |
 | --- | ---: |
 | C workloads, `-O3` | 32.7–33.2 KB |
-| Tenon compute and standard-library workloads, `-O3` with ThinLTO | 33.1–50.6 KB |
-| Tenon [standard-library suite](../examples/stdlib_test.tn) | 118 KB |
-| Tenon [HTTPS/SSE agent example](../examples/agent/cli_agent.tn) | 154 KB |
+| Taut compute and standard-library workloads, `-O3` with ThinLTO | 33.1–50.6 KB |
+| Taut [standard-library suite](../examples/stdlib_test.taut) | 118 KB |
+| Taut [HTTPS/SSE agent example](../examples/agent/cli_agent.taut) | 154 KB |
 | Rust workloads, `-O3` | 460–481 KB |
 | Go workloads | 2.37–3.68 MB |
 

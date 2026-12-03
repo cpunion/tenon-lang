@@ -1,7 +1,7 @@
 // std/gpu/cuda/cuda_shim.c — Zero-Link-Flag Dynamic NVIDIA CUDA Driver + NVRTC Runtime HAL
 //
 // Uses `dlopen("libcuda.so.1")` + `dlopen("libnvrtc.so")` (with automatic `nvcc --ptx` fallback)
-// so Tenon binaries compile cleanly on ANY host (macOS, Linux, CI) without static CUDA SDK links,
+// so Taut binaries compile cleanly on ANY host (macOS, Linux, CI) without static CUDA SDK links,
 // while running at 100% native NVIDIA GPU speed on RTX 4090 / L40S / A100 / H100 / H200 / B200!
 
 #include <stdint.h>
@@ -507,7 +507,7 @@ CUmodule tn_cuda_compile_module(const char* cu_src, int prefer_nvcc) {
         int try_nvcc = (pass == 0) ? prefer_nvcc : !prefer_nvcc;
         if (!try_nvcc && g_tn_cuda.nvrtcCreateProgram && g_tn_cuda.nvrtcCompileProgram) {
             nvrtcProgram prog = NULL;
-            if (g_tn_cuda.nvrtcCreateProgram(&prog, cu_src, "tenon_kernel.cu", 0, NULL, NULL) == NVRTC_SUCCESS) {
+            if (g_tn_cuda.nvrtcCreateProgram(&prog, cu_src, "taut_kernel.cu", 0, NULL, NULL) == NVRTC_SUCCESS) {
                 char arch_opt[64];
                 snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", g_tn_cuda.cc_major, g_tn_cuda.cc_minor);
                 const char* opts[5] = {
@@ -540,7 +540,7 @@ CUmodule tn_cuda_compile_module(const char* cu_src, int prefer_nvcc) {
                         if (log) {
                             g_tn_cuda.nvrtcGetProgramLog(prog, log);
                             log[lsz] = '\0';
-                            fprintf(stderr, "[tenon-cuda] NVRTC note: %s\n", log);
+                            fprintf(stderr, "[taut-cuda] NVRTC note: %s\n", log);
                             free(log);
                         }
                     }
@@ -555,16 +555,16 @@ CUmodule tn_cuda_compile_module(const char* cu_src, int prefer_nvcc) {
             int pid = (int)getpid();
             static int seq = 0;
             int id = ++seq;
-            snprintf(cu_path, sizeof(cu_path), "/tmp/tenon_cuda_%d_%d.cu", pid, id);
-            snprintf(out_path, sizeof(out_path), "/tmp/tenon_cuda_%d_%d.cubin", pid, id);
+            snprintf(cu_path, sizeof(cu_path), "/tmp/taut_cuda_%d_%d.cu", pid, id);
+            snprintf(out_path, sizeof(out_path), "/tmp/taut_cuda_%d_%d.cubin", pid, id);
             FILE* f = fopen(cu_path, "wb");
             if (f) {
                 fwrite(cu_src, 1, strlen(cu_src), f);
                 fclose(f);
                 int arch_num = g_tn_cuda.cc_major * 10 + g_tn_cuda.cc_minor;
                 snprintf(cmd, sizeof(cmd),
-                    "%s -O3 --use_fast_math -arch=sm_%d --cubin %s -o %s 2>/tmp/tenon_nvcc.err || "
-                    "%s -O3 --use_fast_math -arch=compute_%d --ptx %s -o %s 2>>/tmp/tenon_nvcc.err",
+                    "%s -O3 --use_fast_math -arch=sm_%d --cubin %s -o %s 2>/tmp/taut_nvcc.err || "
+                    "%s -O3 --use_fast_math -arch=compute_%d --ptx %s -o %s 2>>/tmp/taut_nvcc.err",
                     nvcc_bin, arch_num, cu_path, out_path, nvcc_bin, arch_num, cu_path, out_path);
                 int rc = system(cmd);
                 if (rc == 0) {
@@ -594,7 +594,7 @@ CUmodule tn_cuda_compile_module(const char* cu_src, int prefer_nvcc) {
     CUmodule mod = NULL;
     CUresult r = g_tn_cuda.cuModuleLoadData(&mod, ptx);
     if (r != CUDA_SUCCESS) {
-        fprintf(stderr, "[tenon-cuda] cuModuleLoadData failed: err=%d\n", r);
+        fprintf(stderr, "[taut-cuda] cuModuleLoadData failed: err=%d\n", r);
         free(ptx);
         return NULL;
     }

@@ -1,4 +1,4 @@
-# ADR-0005　库作者如何用属性、派生和宏扩展 Tenon
+# ADR-0005　库作者如何用属性、派生和宏扩展 Taut
 
 2026-12-01 · **已实现并定稿**（原设计评审于 2026-11-30）。已落地用户可扩展 `@derive_impl(Trait)` 编译期派生生成器、`FieldInfo.attrs` / `TypeInfo.attrs` / `TypeInfo.variants` / `has_attr(info, "name")` 反射 API 以及显式卫生宏 `retry!`；普通用户属性继续保持纯元数据（不可隐式改写任意函数体）。
 
@@ -8,7 +8,7 @@
 
 以下用法现已可编译运行。`RedactedDebug` 由库通过 `@derive_impl(RedactedDebug)` 编译期函数提供，读取记录字段及其 `@redact` 属性元数据（`has_attr(f, "redact")`），生成普通的 `impl RedactedDebug for Account`：
 
-```tenon
+```taut
 @derive_impl(RedactedDebug)
 pub comptime fn derive_redacted_debug(info TypeInfo) Text { ... }
 
@@ -26,13 +26,13 @@ pub fn example() Text {
 
 `@redact` 给字段附上可读取的标记。它对日志的影响来自派生器生成的 `redacted_debug` 方法。其他方法如序列化有各自的规则。库的使用者应能查看生成的实现，了解派生器怎样处理已标记字段和以后新增的字段。
 
-编译器除内建派生（如 `Eq`、`Hash`）和 Web 路由属性扫描外，现已向库作者开放完整派生入口：使用 `@derive_impl(TraitName)` 标注 `comptime fn(info TypeInfo) Text` 即可注册派生器，通过 `TypeInfo.fields`、`TypeInfo.attrs`、`TypeInfo.variants`、`FieldInfo.attrs` 与 `has_attr(info, "attr_name")` 读取属性元数据并生成普通接口实现。[现有派生](../../crates/tenon-syntax/src/derive.rs) · [路由属性](../../std/web/app.tn) · [编译期派生实现](../../crates/tenon-syntax/src/comptime.rs)
+编译器除内建派生（如 `Eq`、`Hash`）和 Web 路由属性扫描外，现已向库作者开放完整派生入口：使用 `@derive_impl(TraitName)` 标注 `comptime fn(info TypeInfo) Text` 即可注册派生器，通过 `TypeInfo.fields`、`TypeInfo.attrs`、`TypeInfo.variants`、`FieldInfo.attrs` 与 `has_attr(info, "attr_name")` 读取属性元数据并生成普通接口实现。[现有派生](../../crates/taut-syntax/src/derive.rs) · [路由属性](../../std/web/app.taut) · [编译期派生实现](../../crates/taut-syntax/src/comptime.rs)
 
 ## 在源码中标出会重复执行的范围
 
 假设库提供一个重试策略，遇到临时错误最多共尝试三次。用普通函数可以这样写：
 
-```tenon
+```taut
 fn load(path Text) Result[Text, ReadError] {
     count_load()
     retry(3, || read_once(path))

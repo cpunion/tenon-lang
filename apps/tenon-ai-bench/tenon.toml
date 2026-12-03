@@ -1,6 +1,0 @@
-[package]
-name = "tenon_ai_bench"
-version = "1.0.0"
-
-[config]
-env = "production"

@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="A source-linked inventory of Tenon syntax, compiler attributes and open design decisions for hygienic macros and type constraints.">
+  <meta name="description" content="A source-linked inventory of Taut syntax, compiler attributes and open design decisions for hygienic macros and type constraints.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Syntax reference — Tenon</title>
+  <title>Syntax reference — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <link rel="stylesheet" href="./syntax.css">
@@ -15,7 +15,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="../guide/">Guide</a></li>
@@ -25,7 +25,7 @@
         <li><a href="../references/">References</a></li>
         <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -39,7 +39,7 @@
         <li><a href="../references/">References</a></li>
         <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -47,7 +47,7 @@
   <main id="main" class="container syntax-layout">
     <header class="guide-intro syntax-intro">
       <h1>Syntax quick-reference</h1>
-      <p>Compact source-linked inventory of Tenon grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Playground</a>.</p>
+      <p>Compact source-linked inventory of Taut grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Playground</a>.</p>
       <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@model_check</code>, contextual <code>ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and unified legacy <code>protocol</code> desugaring are now implemented on <code>main</code>.</p>
     </header>
     <nav class="syntax-index" aria-label="Reference sections">
@@ -79,19 +79,19 @@
         <div class="syntax-entry" id="strings">
           <h3><a href="#strings">Text and interpolation</a></h3>
           <pre><code>"hello"    f"qty={qty}"    """multi-line text"""</code></pre>
-          <p>Double-quoted strings accept escapes. Triple-quoted text can span lines and is dedented. An f-string embeds expressions and desugars to text construction. A generated string containing Tenon source remains text until a generator asks the compiler to parse it.</p>
+          <p>Double-quoted strings accept escapes. Triple-quoted text can span lines and is dedented. An f-string embeds expressions and desugars to text construction. A generated string containing Taut source remains text until a generator asks the compiler to parse it.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/lexer.rs">Lexer</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2297">Block parser</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/lexer.rs">Lexer</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2297">Block parser</a></p>
       </section>
       <section class="guide-section" aria-labelledby="declarations">
         <h2 id="declarations">Declarations and types</h2>
         <div class="syntax-entry" id="imports">
           <h3><a href="#imports">Modules and visibility</a></h3>
-          <pre><code>import "std/core/types.tn"
+          <pre><code>import std.core.types
 import mathlib.vec as v
 import std.text.text.*
 import demo.util.strings.{tag_label, shout as loud}</code></pre>
-          <p>Import a source file, package, wildcard or selected names. Use a dotted qualifier for names from a package. File imports also accept an alias. A declaration can expose a public name with <code>pub</code>. Package layout and dependency resolution come from tenon.toml.</p>
+          <p>Import a source file, package, wildcard or selected names. Use a dotted qualifier for names from a package. File imports also accept an alias. A declaration can expose a public name with <code>pub</code>. Package layout and dependency resolution come from taut.toml.</p>
         </div>
         <div class="syntax-entry" id="const">
           <h3><a href="#const">Constants and type names</a></h3>
@@ -136,7 +136,7 @@ fn bump(inout x Int) { x += 1 }</code></pre>
 impl OrdKey for Int { pure fn key(self) Int { self } }</code></pre>
           <p>Interfaces may declare associated types, generic methods, contracts and default method bodies. Implementations can supply associated types and methods or add inherent methods to a type. An interface writes <code>type Item</code> and an implementation writes <code>type Item = Int</code>. Receiver forms include self and inout self. Generic bounds select implementations statically. A dyn interface type permits dynamic calls. At this revision a duplicate implementation can pass checking and fail during code generation, and a missing unused associated type can pass checking.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L272">Item grammar</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2080">Type grammar</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.tn">Package example</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L272">Item grammar</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2080">Type grammar</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.taut">Package example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="expressions">
         <h2 id="expressions">Expressions and control flow</h2>
@@ -195,7 +195,7 @@ for (key, value) in pairs { … }</code></pre>
 await task    task.await</code></pre>
           <p>Both await forms produce the same AST node. Futures, executors, block_on and synchronization primitives are calls or types in the runtime and standard library.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2401">Statements</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L2582">Expressions and precedence</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L3653">Patterns</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.tn">Executable examples</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2401">Statements</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L2582">Expressions and precedence</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L3653">Patterns</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.taut">Executable examples</a></p>
       </section>
       <section class="guide-section" aria-labelledby="verification">
         <h2 id="verification">Contracts and verification</h2>
@@ -225,7 +225,7 @@ exists i in 0..n: p(i)
 forall x Int where x &gt; 0 =&gt; q(x)</code></pre>
           <p>The range forms bind one index. The typed universal form accepts multiple binders and an optional guard. lemma declarations, ghost fn and ghost blocks express proof steps. The parser also accepts the single-statement forms <code>ghost let</code> and <code>ghost assert</code>.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/refinements/advanced_verification.tn">Contract examples</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L1018">Alias parser</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/core/ops.tn">Standard interfaces</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/refinements/advanced_verification.taut">Contract examples</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L1018">Alias parser</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/core/ops.taut">Standard interfaces</a></p>
       </section>
       <section class="guide-section" aria-labelledby="metaprogramming">
         <h2 id="metaprogramming">Metaprogramming today</h2>
@@ -255,7 +255,7 @@ answer!()</code></pre>
 @derive(Eq, Hash, ToJson, FromJson, JsonSchema)</code></pre>
           <p>The three lines above illustrate separate annotation forms. The attribute grammar accepts @name with optional positional or named arguments. A user-declared attribute supplies metadata. The standard web library declares get, post, put, delete, patch, ws and sse this way. The compiler supplies the implementations of derive. Record derives include Eq, Hash and JsonSchema. Records and enums have JSON derives with the Serialize and Deserialize aliases. Attributes such as @rename, @tag and @skip_if_none customize serialization. Reflection and routing consume designated attributes.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L390">Macro syntax</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/comptime.rs#L391">Expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.tn">Working generators</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/derive.rs#L202">Built-in derives</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L390">Macro syntax</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/comptime.rs#L391">Expansion</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.taut">Working generators</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/derive.rs#L202">Built-in derives</a></p>
       </section>
       <section class="guide-section" aria-labelledby="systems">
         <h2 id="systems">Systems and GPU programming</h2>
@@ -286,7 +286,7 @@ pub fn clear(inout out List[Float32]) {
           <pre><code>@gpu_graph("tensor_dataflow")</code></pre>
           <p>A graph attribute selects a compiler-recognized graph form. Matrix dimensions use existing generic syntax. tg_* operators are calls with per-operator CPU and shader support. The hosted runtime recognizes particular one- and two-layer Float32 graph shapes and offers Metal, CUDA and CPU policies with execution traces. Source export, hardware execution and numerical agreement are separate milestones for each target.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.tn">Systems example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/gpu-bounded-execution.md">Kernel proof scope</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/cross-target-semantics.md">Target evidence</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/gpu/runtime.tn">Hosted graph runtime</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.taut">Systems example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/gpu-bounded-execution.md">Kernel proof scope</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/cross-target-semantics.md">Target evidence</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/gpu/runtime.taut">Hosted graph runtime</a></p>
       </section>
       <section class="guide-section" aria-labelledby="domains">
         <h2 id="domains">Domain-specific declarations</h2>
@@ -297,7 +297,7 @@ pub fn clear(inout out List[Float32]) {
     action One when n == 0 { n = 1 }
     laws { invariant Small: n &lt; 2 }
 }</code></pre>
-          <p>The protocol grammar admits a protocol kind, generic parameters, satisfies, laws and fault_model. A state machine has named initial state, guarded actions, fault actions and named invariants. tenon modelcheck explores transitions. At this revision an unsupported call on an assignment RHS can be skipped, and the 50,000-state cutoff can still yield PASS. Treat these outcomes as incomplete evidence. For application state, an enum and a match already express a transition function.</p>
+          <p>The protocol grammar admits a protocol kind, generic parameters, satisfies, laws and fault_model. A state machine has named initial state, guarded actions, fault actions and named invariants. taut modelcheck explores transitions. At this revision an unsupported call on an assignment RHS can be skipped, and the 50,000-state cutoff can still yield PASS. Treat these outcomes as incomplete evidence. For application state, an enum and a match already express a transition function.</p>
         </div>
         <div class="syntax-entry" id="locks">
           <h3><a href="#locks">Lock orders</a></h3>
@@ -319,11 +319,11 @@ reactive view Timeline(id Text) { … }
 subscriber Feed(id Text) { … }</code></pre>
           <p>A stream carries parameters, an item type and named properties. A view (optionally reactive) can have a from source, bounds, local bindings and output. A subscriber can bind a view and declare pacing and local_storage. Dotted keys and unit literals express policies. @partition, @reconciled, @sync_view, @client_binding and @channel_binding supply related metadata.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/protocols/fenced_lease.tn">Protocol and locking example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-verify/src/modelcheck.rs#L342">State explorer</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/evolution/order_v2.tn">Evolution example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/dast_mini/app.tn">Reactive example</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/protocols/fenced_lease.taut">Protocol and locking example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-verify/src/modelcheck.rs#L342">State explorer</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/evolution/order_v2.taut">Evolution example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/dast_mini/app.taut">Reactive example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="review">
         <h2 id="review">Implemented ADR-0004 &amp; Code-as-Verification Milestones</h2>
-        <p>Design rationale and formal contracts are recorded in <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md">ADR-0004</a> and <a href="../spec/">the full Language Specification</a>.</p>
+        <p>Design rationale and formal contracts are recorded in <a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md">ADR-0004</a> and <a href="../spec/">the full Language Specification</a>.</p>
         <div class="syntax-entry" id="quote">
           <h3><a href="#quote">Landed · hygienic <code>quote</code>, generic refinements &amp; executable <code>StateMachine</code></a></h3>
           <pre><code>// Contextual ghost field (erased in JIT/AOT, checked by E0703)
@@ -345,13 +345,13 @@ pub record Lease {
 pub pure fn verify_lease() Bool { true }</code></pre>
           <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), contextual <code>ghost</code> fields with <code>E0703</code> non-interference &amp; runtime erasure, and unified legacy <code>protocol state_machine</code> desugaring onto Shared-MIR are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the Playground &rarr;</a></p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-syntax/src/comptime.rs">Macro &amp; quote expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-verify/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-verify/src/modelcheck.rs">Shared-MIR model checker</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/comptime.rs">Macro &amp; quote expansion</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/modelcheck.rs">Shared-MIR model checker</a></p>
       </section>
     </article>
   </main>
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../guide/">Guide</a>

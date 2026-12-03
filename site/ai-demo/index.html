@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Run quantized multilingual small LLMs (Qwen2.5-0.5B, Qwen3-0.6B, Gemma-3-270M, SmolLM2-135M, Llama-3.2-1B) locally in your browser via WebGPU or CPU.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Live Browser AI Demo — Tenon</title>
+  <title>Live Browser AI Demo — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <script src="../site.js" defer></script>
@@ -15,7 +15,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="../guide/">Guide</a></li>
@@ -25,7 +25,7 @@
         <li><a href="../references/">References</a></li>
         <li><a href="./" aria-current="page">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -39,7 +39,7 @@
         <li><a href="../references/">References</a></li>
         <li><a href="./" aria-current="page">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -164,8 +164,8 @@
         </div>
 
         <div class="callout callout-info" style="margin-top:1.5rem;">
-          <strong>Browser Demo vs. Native Pure-Tenon Deployment</strong>
-          <p>This browser page runs quantized ONNX models locally via WebGPU / CPU (<code>@huggingface/transformers</code>) for zero-install multilingual testing. For native production serving, Tenon compiles single-source <code>@kernel</code> shaders directly to Metal, CUDA, Vulkan, WebGPU WGSL, and ROCm — running <code>Llama-3.2-1B-Q8</code> at <strong>612.9 tok/s (B=16)</strong> and <strong>315 MiB RSS</strong> in one <strong>1.16 MiB</strong> binary (<a href="../#benchmarks">see benchmarks</a> &middot; <a href="../cookbook/#llama-llm">Llama recipe</a>).</p>
+          <strong>Browser Demo vs. Native Pure-Taut Deployment</strong>
+          <p>This browser page runs quantized ONNX models locally via WebGPU / CPU (<code>@huggingface/transformers</code>) for zero-install multilingual testing. For native production serving, Taut compiles single-source <code>@kernel</code> shaders directly to Metal, CUDA, Vulkan, WebGPU WGSL, and ROCm — running <code>Llama-3.2-1B-Q8</code> at <strong>612.9 tok/s (B=16)</strong> and <strong>315 MiB RSS</strong> in one <strong>1.16 MiB</strong> binary (<a href="../#benchmarks">see benchmarks</a> &middot; <a href="../cookbook/#llama-llm">Llama recipe</a>).</p>
         </div>
       </div>
     </section>
@@ -173,7 +173,7 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../guide/">Guide</a>

@@ -1,5 +1,5 @@
 #version 450
-// Tenon v19 Portable Vulkan 1.1+ Batched RMSNorm
+// Taut v19 Portable Vulkan 1.1+ Batched RMSNorm
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { float x_data[]; };

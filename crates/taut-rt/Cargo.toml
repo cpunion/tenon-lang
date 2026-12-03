@@ -1,0 +1,13 @@
+[package]
+name = "taut-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Same-Machine NVIDIA CUDA (RTX 4090) Head-to-Head Benchmark Harness:
-  Tenon Native CUDA (__dp4a + Dynamic cuBLAS + CUDA Graphs)
+  Taut Native CUDA (__dp4a + Dynamic cuBLAS + CUDA Graphs)
   vs Raw C-CUDA (nvcc -O3 + cuBLAS + CUDA Graph)
   vs PyTorch (Eager & torch.compile reduce-overhead)
   vs TensorFlow (if installed)
@@ -168,8 +168,8 @@ print("JSON_TF:" + json.dumps(res))
             return json.loads(l[len("JSON_TF:"):])
     return {"framework": "TensorFlow", "error": "not installed"}
 
-def parse_tenon(out):
-    r = {"framework": "Tenon CUDA (EpiNorm+cuBLASLt+Graph)"}
+def parse_taut(out):
+    r = {"framework": "Taut CUDA (EpiNorm+cuBLASLt+Graph)"}
     for l in out.splitlines():
         m = re.search(r"ROOFLINE_TC_FP16 4096x4096x4096 ms=[0-9.]+ TFLOPS=([0-9.]+)", l)
         if m: r["tc_4096_tflops"] = float(m.group(1))
@@ -224,14 +224,14 @@ def fmt(v, unit="", pct=None):
     return s
 
 def main():
-    tenon_bin = sys.argv[1] if len(sys.argv) > 1 else "/tmp/tenon_cuda_bench"
+    taut_bin = sys.argv[1] if len(sys.argv) > 1 else "/tmp/taut_cuda_bench"
     ccuda_bin = sys.argv[2] if len(sys.argv) > 2 else "/tmp/cublas_ref"
 
-    print("=== [1/4] Running Tenon Native CUDA ===")
-    tp = subprocess.run([tenon_bin], capture_output=True, text=True)
+    print("=== [1/4] Running Taut Native CUDA ===")
+    tp = subprocess.run([taut_bin], capture_output=True, text=True)
     print(tp.stdout)
-    if tp.returncode != 0: print("TENON ERR:", tp.stderr[-400:])
-    r_tenon = parse_tenon(tp.stdout)
+    if tp.returncode != 0: print("TAUT ERR:", tp.stderr[-400:])
+    r_taut = parse_taut(tp.stdout)
 
     print("=== [2/4] Running Raw C-CUDA (nvcc -O3 + cuBLAS + CUDA Graph) ===")
     cp = subprocess.run([ccuda_bin], capture_output=True, text=True)
@@ -246,7 +246,7 @@ def main():
     r_tf = bench_tensorflow()
     print("TF:", r_tf)
 
-    rows = [r_tenon, r_ccuda] + (pt_rows if isinstance(pt_rows, list) else []) + [r_tf]
+    rows = [r_taut, r_ccuda] + (pt_rows if isinstance(pt_rows, list) else []) + [r_tf]
     print("\n================ SAME-MACHINE NVIDIA RTX 4090 HEAD-TO-HEAD (Silicon Ceiling: 165.2T / 1,008 GB/s) ================")
     hdr = f"{'Framework':<34} | {'TC 4096^3 TFLOPS':<19} | {'FP16 GEMV GB/s':<17} | {'1B S=512 Prefill':<16} | {'1B FP16 Decode':<16} | {'1B FP16 GB/s':<16} | {'1B Q4_0 Decode':<14}"
     print(hdr)
@@ -264,14 +264,14 @@ def main():
             f"{fmt(r.get('decode_1b_fp16_gbs'), '', PEAK_GBS):<16} | "
             f"{fmt(r.get('decode_1b_q4_toks'), ' t/s'):<14}"
         )
-    if r_tenon.get("tc_4096_330t") or r_tenon.get("tc_4096_fp8") or r_tenon.get("tc_4096_fp8_ptx"):
-        print("\n--- Tenon Ada Lovelace sm_89 2x/4x Tensor Core Roofline (330.3T FP16-accum & Native PTX 660.6T FP8) ---")
-        print(f"  4096^3 FP16-accum (330.3T ceiling):      {fmt(r_tenon.get('tc_4096_330t'), 'T', 330.3)} | 1B S=512 Prefill: {fmt(r_tenon.get('prefill_1b_330t'), ' tok/s')}")
-        print(f"  4096^3 FP8 cublasLt (330.3T FP32 cap):   {fmt(r_tenon.get('tc_4096_fp8'), 'T', 330.3)} | 1B S=512 Prefill: {fmt(r_tenon.get('prefill_1b_fp8'), ' tok/s')}")
-        print(f"  4096^3 FP8 Native PTX (660.6T FP16 acc): {fmt(r_tenon.get('tc_4096_fp8_ptx'), 'T', 660.6)} | 1B S=512 Prefill: {fmt(r_tenon.get('prefill_1b_fp8_ptx'), ' tok/s')}")
-    if r_tenon.get("batch_b4_toks"):
-        print("\n--- Tenon CUDA Multi-Token Speculative/Batch Decode (1.24B Q4_0, Register-Direct B<=4 + W4A16 MMA+SplitK B=5..32) ---")
-        print(f"  B=4: {fmt(r_tenon.get('batch_b4_toks'), ' tok/s')} | B=8: {fmt(r_tenon.get('batch_b8_toks'), ' tok/s')} | B=16: {fmt(r_tenon.get('batch_b16_toks'), ' tok/s')} | B=32: {fmt(r_tenon.get('batch_b32_toks'), ' tok/s')}")
+    if r_taut.get("tc_4096_330t") or r_taut.get("tc_4096_fp8") or r_taut.get("tc_4096_fp8_ptx"):
+        print("\n--- Taut Ada Lovelace sm_89 2x/4x Tensor Core Roofline (330.3T FP16-accum & Native PTX 660.6T FP8) ---")
+        print(f"  4096^3 FP16-accum (330.3T ceiling):      {fmt(r_taut.get('tc_4096_330t'), 'T', 330.3)} | 1B S=512 Prefill: {fmt(r_taut.get('prefill_1b_330t'), ' tok/s')}")
+        print(f"  4096^3 FP8 cublasLt (330.3T FP32 cap):   {fmt(r_taut.get('tc_4096_fp8'), 'T', 330.3)} | 1B S=512 Prefill: {fmt(r_taut.get('prefill_1b_fp8'), ' tok/s')}")
+        print(f"  4096^3 FP8 Native PTX (660.6T FP16 acc): {fmt(r_taut.get('tc_4096_fp8_ptx'), 'T', 660.6)} | 1B S=512 Prefill: {fmt(r_taut.get('prefill_1b_fp8_ptx'), ' tok/s')}")
+    if r_taut.get("batch_b4_toks"):
+        print("\n--- Taut CUDA Multi-Token Speculative/Batch Decode (1.24B Q4_0, Register-Direct B<=4 + W4A16 MMA+SplitK B=5..32) ---")
+        print(f"  B=4: {fmt(r_taut.get('batch_b4_toks'), ' tok/s')} | B=8: {fmt(r_taut.get('batch_b8_toks'), ' tok/s')} | B=16: {fmt(r_taut.get('batch_b16_toks'), ' tok/s')} | B=32: {fmt(r_taut.get('batch_b32_toks'), ' tok/s')}")
 
 if __name__ == "__main__":
     main()

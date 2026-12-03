@@ -1,0 +1,7 @@
+[package]
+name = "taut_ai_studio"
+version = "1.0.0"
+
+[config]
+env = "production"
+service = "taut-ai-studio"

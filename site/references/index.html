@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tenon References Hub: CLI subcommands, diagnostic error codes (E01xx-E10xx), compiler attributes, architecture ADRs (0001-0008), and ecosystem workspace packages.">
+  <meta name="description" content="Taut References Hub: CLI subcommands, diagnostic error codes (E01xx-E10xx), compiler attributes, architecture ADRs (0001-0008), and ecosystem workspace packages.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>References — Tenon</title>
+  <title>References — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <script src="../site.js" defer></script>
@@ -14,7 +14,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="../guide/">Guide</a></li>
@@ -24,7 +24,7 @@
         <li><a href="./" aria-current="page">References</a></li>
         <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -38,7 +38,7 @@
         <li><a href="./" aria-current="page">References</a></li>
         <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -60,30 +60,30 @@
       <div class="guide-intro">
         <p class="eyebrow">Technical Reference</p>
         <h1>CLI, Diagnostics, Attributes &amp; Architecture</h1>
-        <p>Authoritative reference for the <code>tenon</code> toolchain, error code families, attributes, Architecture Decision Records (ADRs), and standalone ecosystem packages.</p>
+        <p>Authoritative reference for the <code>taut</code> toolchain, error code families, attributes, Architecture Decision Records (ADRs), and standalone ecosystem packages.</p>
       </div>
 
       <section class="guide-section" id="cli">
         <h2>1. CLI Subcommands</h2>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Tenon CLI commands">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Taut CLI commands">
           <table class="data-table stack-mobile">
             <thead>
               <tr><th>Command</th><th>Purpose</th><th>Key Flags</th></tr>
             </thead>
             <tbody>
-              <tr><td data-label="Command"><code>tenon check &lt;file&gt;</code></td><td data-label="Purpose">Run full static verification (types, L0/L1 refinements, ghost <code>E0703</code>, protocols, GPU writes)</td><td data-label="Key Flags"><code>--mir-verify</code>, <code>--emit-repro-test</code>, <code>--emit-proofs &lt;dir&gt;</code>, <code>--json</code></td></tr>
-              <tr><td data-label="Command"><code>tenon run &lt;file&gt;</code></td><td data-label="Purpose">Verify and execute immediately via Cranelift JIT</td><td data-label="Key Flags"><code>--entry &lt;fn&gt;</code>, <code>--check-leaks</code></td></tr>
-              <tr><td data-label="Command"><code>tenon build &lt;file&gt;</code></td><td data-label="Purpose">Compile standalone native binary via LLVM AOT</td><td data-label="Key Flags"><code>--opt O0|O2|O3</code>, <code>-o &lt;out&gt;</code>, <code>--size</code>, <code>--emit-abi-json</code>, <code>--emit-c-header</code></td></tr>
-              <tr><td data-label="Command"><code>tenon build-wasm &lt;file&gt;</code></td><td data-label="Purpose">Compile Tenon module to WebAssembly (<code>wasm32</code>)</td><td data-label="Key Flags"><code>-o &lt;out.wasm&gt;</code></td></tr>
-              <tr><td data-label="Command"><code>tenon test &lt;path&gt;</code></td><td data-label="Purpose">Discover and run <code>test fn</code> suites with Perceus leak checks</td><td data-label="Key Flags"><code>--aot</code>, <code>--filter &lt;pat&gt;</code></td></tr>
-              <tr><td data-label="Command"><code>tenon modelcheck &lt;file&gt;</code></td><td data-label="Purpose">Run Shared-MIR BFS &amp; Tarjan-SCC liveness checks + export TLA+</td><td data-label="Key Flags"><code>--export-tla &lt;dir&gt;</code>, <code>--json</code></td></tr>
-              <tr><td data-label="Command"><code>tenon verify-proofs &lt;dir&gt;</code></td><td data-label="Purpose">Independently replay exported <code>.smt2</code> proof certificates via Z3 or cvc5</td><td data-label="Key Flags"><code>--solver auto|z3|cvc5</code></td></tr>
-              <tr><td data-label="Command"><code>tenon evolve &lt;file&gt;</code></td><td data-label="Purpose">Verify bidirectional schema evolution lenses and emit migration SQL</td><td data-label="Key Flags"><code>--emit-sql &lt;out.sql&gt;</code>, <code>--lock &lt;file&gt;</code></td></tr>
-              <tr><td data-label="Command"><code>tenon fmt &lt;file&gt;</code></td><td data-label="Purpose">Format Tenon source code canonically</td><td data-label="Key Flags"><code>--check</code></td></tr>
-              <tr><td data-label="Command"><code>tenon bindgen &lt;file&gt;</code></td><td data-label="Purpose">Generate Python DLPack, C++17, Safe Rust, or C headers</td><td data-label="Key Flags"><code>--lang python|cpp|rust|c</code></td></tr>
-              <tr><td data-label="Command"><code>tenon lsp</code></td><td data-label="Purpose">Run built-in Language Server over stdio (L0/L1 live proofs &amp; hover)</td><td data-label="Key Flags">stdio JSON-RPC 2.0</td></tr>
-              <tr><td data-label="Command"><code>tenon pkg / new / doc / bench / cache / targets</code></td><td data-label="Purpose">Package management, scaffolding, docs, benchmarking, VC cache, target info</td><td data-label="Key Flags"><code>tenon --version</code>, <code>tenon --help</code></td></tr>
-              <tr><td data-label="Command"><code>tenon llm / serve / agent</code></td><td data-label="Purpose">Delegates to companion binaries <code>tenon-llm</code> &amp; <code>tenon-dist</code></td><td data-label="Key Flags">Distributed runtime &amp; local LLM</td></tr>
+              <tr><td data-label="Command"><code>taut check &lt;file&gt;</code></td><td data-label="Purpose">Run full static verification (types, L0/L1 refinements, ghost <code>E0703</code>, protocols, GPU writes)</td><td data-label="Key Flags"><code>--mir-verify</code>, <code>--emit-repro-test</code>, <code>--emit-proofs &lt;dir&gt;</code>, <code>--json</code></td></tr>
+              <tr><td data-label="Command"><code>taut run &lt;file&gt;</code></td><td data-label="Purpose">Verify and execute immediately via Cranelift JIT</td><td data-label="Key Flags"><code>--entry &lt;fn&gt;</code>, <code>--check-leaks</code></td></tr>
+              <tr><td data-label="Command"><code>taut build &lt;file&gt;</code></td><td data-label="Purpose">Compile standalone native binary via LLVM AOT</td><td data-label="Key Flags"><code>--opt O0|O2|O3</code>, <code>-o &lt;out&gt;</code>, <code>--size</code>, <code>--emit-abi-json</code>, <code>--emit-c-header</code></td></tr>
+              <tr><td data-label="Command"><code>taut build-wasm &lt;file&gt;</code></td><td data-label="Purpose">Compile Taut module to WebAssembly (<code>wasm32</code>)</td><td data-label="Key Flags"><code>-o &lt;out.wasm&gt;</code></td></tr>
+              <tr><td data-label="Command"><code>taut test &lt;path&gt;</code></td><td data-label="Purpose">Discover and run <code>test fn</code> suites with Perceus leak checks</td><td data-label="Key Flags"><code>--aot</code>, <code>--filter &lt;pat&gt;</code></td></tr>
+              <tr><td data-label="Command"><code>taut modelcheck &lt;file&gt;</code></td><td data-label="Purpose">Run Shared-MIR BFS &amp; Tarjan-SCC liveness checks + export TLA+</td><td data-label="Key Flags"><code>--export-tla &lt;dir&gt;</code>, <code>--json</code></td></tr>
+              <tr><td data-label="Command"><code>taut verify-proofs &lt;dir&gt;</code></td><td data-label="Purpose">Independently replay exported <code>.smt2</code> proof certificates via Z3 or cvc5</td><td data-label="Key Flags"><code>--solver auto|z3|cvc5</code></td></tr>
+              <tr><td data-label="Command"><code>taut evolve &lt;file&gt;</code></td><td data-label="Purpose">Verify bidirectional schema evolution lenses and emit migration SQL</td><td data-label="Key Flags"><code>--emit-sql &lt;out.sql&gt;</code>, <code>--lock &lt;file&gt;</code></td></tr>
+              <tr><td data-label="Command"><code>taut fmt &lt;file&gt;</code></td><td data-label="Purpose">Format Taut source code canonically</td><td data-label="Key Flags"><code>--check</code></td></tr>
+              <tr><td data-label="Command"><code>taut bindgen &lt;file&gt;</code></td><td data-label="Purpose">Generate Python DLPack, C++17, Safe Rust, or C headers</td><td data-label="Key Flags"><code>--lang python|cpp|rust|c</code></td></tr>
+              <tr><td data-label="Command"><code>taut lsp</code></td><td data-label="Purpose">Run built-in Language Server over stdio (L0/L1 live proofs &amp; hover)</td><td data-label="Key Flags">stdio JSON-RPC 2.0</td></tr>
+              <tr><td data-label="Command"><code>taut pkg / new / doc / bench / cache / targets</code></td><td data-label="Purpose">Package management, scaffolding, docs, benchmarking, VC cache, target info</td><td data-label="Key Flags"><code>taut --version</code>, <code>taut --help</code></td></tr>
+              <tr><td data-label="Command"><code>taut llm / serve / agent</code></td><td data-label="Purpose">Delegates to companion binaries <code>taut-llm</code> &amp; <code>taut-dist</code></td><td data-label="Key Flags">Distributed runtime &amp; local LLM</td></tr>
             </tbody>
           </table>
         </div>
@@ -113,7 +113,7 @@
 
       <section class="guide-section" id="attributes">
         <h2>3. Compiler Attributes Reference</h2>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Tenon attributes">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Taut attributes">
           <table class="data-table stack-mobile">
             <thead>
               <tr><th>Attribute</th><th>Applies To</th><th>Effect</th></tr>
@@ -137,32 +137,32 @@
       <section class="guide-section" id="adrs">
         <h2>4. Architecture Docs &amp; ADRs</h2>
         <ul>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0001-architecture-decisions.md">ADR-0001</a>: Architecture Foundations (Perceus RC, Tiered Verification, Shared MIR)</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0002-interfaces-comptime-and-stdlib.md">ADR-0002</a>: Interfaces, Comptime Evaluation &amp; Standard Library Architecture</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0003-declarative-gpu-and-unified-ui.md">ADR-0003</a>: Declarative Single-Source GPU &amp; Unified GPU UI</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md">ADR-0004</a>: Hygienic <code>quote</code>, Generic Refinements, Executable <code>StateMachine</code> &amp; 4-State Verdicts</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0005-library-extension-boundaries.md">ADR-0005</a>: Library vs Compiler Extension Boundaries</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0006-syntax-convergence.md">ADR-0006</a>: Syntax Convergence &amp; Progressive Formalism</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0007-general-purpose-completeness.md">ADR-0007</a>: General-Purpose Completeness</li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0008-stdlib-stability-and-ecosystem-architecture.md">ADR-0008</a>: Stdlib Stability &amp; Standalone Ecosystem Workspaces</li>
-          <li>Deep-dive specs: <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/cross-target-semantics.md">Cross-Target Semantics</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/gpu-bounded-execution.md">GPU Bounded Execution</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/numerics-and-ml-portability.md">Numerics &amp; ML Portability</a></li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0001-architecture-decisions.md">ADR-0001</a>: Architecture Foundations (Perceus RC, Tiered Verification, Shared MIR)</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0002-interfaces-comptime-and-stdlib.md">ADR-0002</a>: Interfaces, Comptime Evaluation &amp; Standard Library Architecture</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0003-declarative-gpu-and-unified-ui.md">ADR-0003</a>: Declarative Single-Source GPU &amp; Unified GPU UI</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md">ADR-0004</a>: Hygienic <code>quote</code>, Generic Refinements, Executable <code>StateMachine</code> &amp; 4-State Verdicts</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0005-library-extension-boundaries.md">ADR-0005</a>: Library vs Compiler Extension Boundaries</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0006-syntax-convergence.md">ADR-0006</a>: Syntax Convergence &amp; Progressive Formalism</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0007-general-purpose-completeness.md">ADR-0007</a>: General-Purpose Completeness</li>
+          <li><a href="https://github.com/taut-lang/taut/blob/main/docs/adr/0008-stdlib-stability-and-ecosystem-architecture.md">ADR-0008</a>: Stdlib Stability &amp; Standalone Ecosystem Workspaces</li>
+          <li>Deep-dive specs: <a href="https://github.com/taut-lang/taut/blob/main/docs/cross-target-semantics.md">Cross-Target Semantics</a> · <a href="https://github.com/taut-lang/taut/blob/main/docs/gpu-bounded-execution.md">GPU Bounded Execution</a> · <a href="https://github.com/taut-lang/taut/blob/main/docs/numerics-and-ml-portability.md">Numerics &amp; ML Portability</a></li>
         </ul>
       </section>
 
       <section class="guide-section" id="ecosystem">
         <h2>5. Ecosystem Workspaces &amp; Industrial Validation Apps</h2>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Tenon ecosystem packages and apps">
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Taut ecosystem packages and apps">
           <table class="data-table stack-mobile">
             <thead>
               <tr><th>Package / App</th><th>Location</th><th>Scope</th></tr>
             </thead>
             <tbody>
-              <tr><td data-label="Package"><code>tenon-ai</code></td><td data-label="Location"><code>packages/tenon-ai</code></td><td data-label="Scope">Modular verified layers, tokenizers, SafeTensors/GGUF loaders, GPU runtime</td></tr>
-              <tr><td data-label="Package"><code>tenon-web</code></td><td data-label="Location"><code>packages/tenon-web</code></td><td data-label="Scope">HTTP/2, SSE, WebSockets, typed router, middleware, and DB integration</td></tr>
-              <tr><td data-label="Package"><code>tenon-desktop</code></td><td data-label="Location"><code>packages/tenon-desktop</code></td><td data-label="Scope">Native GPU-rendered desktop UI framework (<code>gpui_app</code> + scene graph)</td></tr>
-              <tr><td data-label="Package"><code>tenon-game</code></td><td data-label="Location"><code>packages/tenon-game</code></td><td data-label="Scope">Real-time 3D rendering, audio, physics, and Wasm32 export</td></tr>
-              <tr><td data-label="Package"><strong>AI Bench</strong></td><td data-label="Location"><code>apps/tenon-ai-bench</code></td><td data-label="Scope">1.16 MiB Pure-Tenon Metal unified engine: LLM + Whisper ASR + Kokoro-82M TTS + SmolVLM2-500M VLM</td></tr>
-              <tr><td data-label="Package"><strong>Prism Tempo / Forge / AI Studio</strong></td><td data-label="Location"><code>apps/</code></td><td data-label="Scope">3D Wasm32 game, developer tool, and native desktop AI studio built in Tenon</td></tr>
+              <tr><td data-label="Package"><code>taut-ai</code></td><td data-label="Location"><code>packages/taut-ai</code></td><td data-label="Scope">Modular verified layers, tokenizers, SafeTensors/GGUF loaders, GPU runtime</td></tr>
+              <tr><td data-label="Package"><code>taut-web</code></td><td data-label="Location"><code>packages/taut-web</code></td><td data-label="Scope">HTTP/2, SSE, WebSockets, typed router, middleware, and DB integration</td></tr>
+              <tr><td data-label="Package"><code>taut-desktop</code></td><td data-label="Location"><code>packages/taut-desktop</code></td><td data-label="Scope">Native GPU-rendered desktop UI framework (<code>gpui_app</code> + scene graph)</td></tr>
+              <tr><td data-label="Package"><code>taut-game</code></td><td data-label="Location"><code>packages/taut-game</code></td><td data-label="Scope">Real-time 3D rendering, audio, physics, and Wasm32 export</td></tr>
+              <tr><td data-label="Package"><strong>AI Bench</strong></td><td data-label="Location"><code>apps/taut-ai-bench</code></td><td data-label="Scope">1.16 MiB Pure-Taut Metal unified engine: LLM + Whisper ASR + Kokoro-82M TTS + SmolVLM2-500M VLM</td></tr>
+              <tr><td data-label="Package"><strong>Prism Tempo / Forge / AI Studio</strong></td><td data-label="Location"><code>apps/</code></td><td data-label="Scope">3D Wasm32 game, developer tool, and native desktop AI studio built in Taut</td></tr>
             </tbody>
           </table>
         </div>
@@ -170,14 +170,14 @@
 
       <section class="guide-section" id="release-packaging">
         <h2>6. Multi-Platform Pre-Releases, Packaging &amp; Org Migration</h2>
-        <p>Automated release workflows, Homebrew formula, WinGet manifests, Linux <code>.deb</code>/<code>.rpm</code> + Gemfury (<code>fury.io</code>) scripts, <code>setup-tenon</code> GitHub Action, and the <code>tenon-lang</code> GitHub organization migration checklist live in <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/org-migration-and-release.md"><code>docs/org-migration-and-release.md</code></a> and <a href="https://github.com/cpunion/tenon-lang/tree/main/packaging"><code>packaging/</code></a>.</p>
+        <p>Automated release workflows, Homebrew formula, WinGet manifests, Linux <code>.deb</code>/<code>.rpm</code> + Gemfury (<code>fury.io</code>) scripts, <code>setup-taut</code> GitHub Action, and the <code>taut-lang</code> GitHub organization migration checklist live in <a href="https://github.com/taut-lang/taut/blob/main/docs/org-migration-and-release.md"><code>docs/org-migration-and-release.md</code></a> and <a href="https://github.com/taut-lang/taut/tree/main/packaging"><code>packaging/</code></a>.</p>
       </section>
     </div>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../guide/">Guide</a>

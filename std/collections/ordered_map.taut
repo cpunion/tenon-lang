@@ -1,0 +1,538 @@
+// Taut Standard Library — Layer 1: std/collections/ordered_map.taut
+// Flat-Arena Balanced AVL Tree `OrderedMap[K Ord, V]`:
+//   - Guaranteed O(log n) worst-case `get`, `set`, `remove`, `min_entry`, `max_entry`, `floor_key`, `ceil_key`
+//   - O(log n + k) pruned range queries (`range_keys`), O(n) sorted `keys()` / `values()`
+//   - Arena-indexed flat parallel arrays (`keys`, `vals`, `left`, `right`, `height`, `free_list`):
+//     zero cyclic RC references, zero per-node heap allocations, iterative AVL rebalancing (zero recursion overflow)
+//   - Z3-verified `NonNegative` `count` invariant.
+
+import "std/core/types.taut"
+import "std/core/ops.taut"
+import "std/core/iter.taut"
+
+pub record OrderedMap[K Ord, V] {
+    keys      List[K]
+    vals      List[V]
+    left      List[Int32]
+    right     List[Int32]
+    height    List[Int32]
+    free_list List[Int32]
+    path_node List[Int32]
+    path_dir  List[Int32]
+    root      Int
+    count     NonNegative
+}
+
+impl[K Ord, V] OrderedMap[K, V] {
+    pub pure fn new() OrderedMap[K, V] {
+        let ek List[K] = []
+        let ev List[V] = []
+        let el List[Int32] = []
+        let er List[Int32] = []
+        let eh List[Int32] = []
+        let ef List[Int32] = []
+        let epn List[Int32] = []
+        let epd List[Int32] = []
+        OrderedMap {
+            keys = ek,
+            vals = ev,
+            left = el,
+            right = er,
+            height = eh,
+            free_list = ef,
+            path_node = epn,
+            path_dir = epd,
+            root = -1,
+            count = 0
+        }
+    }
+
+    pub pure fn len(self) NonNegative {
+        self.count
+    }
+
+    pub pure fn is_empty(self) Bool {
+        self.count == 0
+    }
+
+    @inline
+    pure fn node_h(self, u Int) Int {
+        if u < 0 { 0 } else { self.height[u] as Int }
+    }
+
+    @inline
+    pure fn update_h(inout self, u Int) {
+        let hl = self.node_h(self.left[u] as Int)
+        let hr = self.node_h(self.right[u] as Int)
+        let mh = if hl > hr { hl } else { hr }
+        self.height[u] = (mh + 1) as Int32
+    }
+
+    @inline
+    pure fn balance_factor(self, u Int) Int {
+        if u < 0 {
+            return 0
+        }
+        self.node_h(self.left[u] as Int) - self.node_h(self.right[u] as Int)
+    }
+
+    pure fn rotate_right(inout self, y Int) Int {
+        let x = self.left[y] as Int
+        let t2 = self.right[x]
+        self.right[x] = y as Int32
+        self.left[y] = t2
+        self.update_h(y)
+        self.update_h(x)
+        x
+    }
+
+    pure fn rotate_left(inout self, x Int) Int {
+        let y = self.right[x] as Int
+        let t2 = self.left[y]
+        self.left[y] = x as Int32
+        self.right[x] = t2
+        self.update_h(x)
+        self.update_h(y)
+        y
+    }
+
+    pure fn rebalance_node(inout self, u Int) Int {
+        self.update_h(u)
+        let bf = self.balance_factor(u)
+        if bf > 1 {
+            let l = self.left[u] as Int
+            if self.balance_factor(l) < 0 {
+                self.left[u] = self.rotate_left(l) as Int32
+            }
+            return self.rotate_right(u)
+        }
+        if bf < -1 {
+            let r = self.right[u] as Int
+            if self.balance_factor(r) > 0 {
+                self.right[u] = self.rotate_right(r) as Int32
+            }
+            return self.rotate_left(u)
+        }
+        u
+    }
+
+    pure fn alloc_node(inout self, key K, val V) Int {
+        let fl = len(self.free_list)
+        if fl > 0 {
+            let slot = self.free_list[fl - 1] as Int
+            mutate self {
+                self.free_list = list_pop_shrink(self.free_list)
+            }
+            self.keys[slot] = key
+            self.vals[slot] = val
+            self.left[slot] = -1 as Int32
+            self.right[slot] = -1 as Int32
+            self.height[slot] = 1 as Int32
+            return slot
+        }
+        let slot = len(self.keys)
+        mutate self {
+            self.keys = push(self.keys, key)
+            self.vals = push(self.vals, val)
+            self.left = push(self.left, -1 as Int32)
+            self.right = push(self.right, -1 as Int32)
+            self.height = push(self.height, 1 as Int32)
+        }
+        slot
+    }
+
+    pure fn free_node(inout self, u Int) {
+        self.left[u] = -1 as Int32
+        self.right[u] = -1 as Int32
+        self.height[u] = 0 as Int32
+        mutate self {
+            self.free_list = push(self.free_list, u as Int32)
+        }
+    }
+
+    pub pure fn get(self, key K) Option[V] {
+        var cur = self.root
+        while cur >= 0 {
+            let c = key.cmp(self.keys[cur])
+            if c == 0 {
+                return Some(self.vals[cur])
+            }
+            cur = if c < 0 { self.left[cur] as Int } else { self.right[cur] as Int }
+        }
+        None
+    }
+
+    pub pure fn get_or(self, key K, default V) V {
+        var cur = self.root
+        while cur >= 0 {
+            let c = key.cmp(self.keys[cur])
+            if c == 0 {
+                return self.vals[cur]
+            }
+            cur = if c < 0 { self.left[cur] as Int } else { self.right[cur] as Int }
+        }
+        default
+    }
+
+    pub pure fn contains_key(self, key K) Bool {
+        var cur = self.root
+        while cur >= 0 {
+            let c = key.cmp(self.keys[cur])
+            if c == 0 {
+                return true
+            }
+            cur = if c < 0 { self.left[cur] as Int } else { self.right[cur] as Int }
+        }
+        false
+    }
+
+    /// Inserts or updates `(key, val)` in O(log n) worst-case time with iterative AVL rebalancing.
+    pub pure fn set(inout self, key K, val V) {
+        if self.root < 0 {
+            let u = self.alloc_node(key, val)
+            mutate self {
+                self.root = u
+                self.count = 1
+            }
+            return
+        }
+        if len(self.path_node) < 64 {
+            mutate self {
+                self.path_node = list_filled(64, -1 as Int32)
+                self.path_dir = list_filled(64, 0 as Int32)
+            }
+        }
+        var depth = 0
+        var cur = self.root
+        while cur >= 0 {
+            let c = key.cmp(self.keys[cur])
+            if c == 0 {
+                self.vals[cur] = val
+                return
+            }
+            self.path_node[depth] = cur as Int32
+            if c < 0 {
+                self.path_dir[depth] = -1 as Int32
+                cur = self.left[cur] as Int
+            } else {
+                self.path_dir[depth] = 1 as Int32
+                cur = self.right[cur] as Int
+            }
+            depth += 1
+        }
+        let fresh = self.alloc_node(key, val)
+        var new_root = self.root
+        var child = fresh
+        var i = depth - 1
+        while i >= 0 {
+            let p = self.path_node[i] as Int
+            let old_h = self.height[p] as Int
+            if (self.path_dir[i] as Int) < 0 {
+                self.left[p] = child as Int32
+            } else {
+                self.right[p] = child as Int32
+            }
+            let sub = self.rebalance_node(p)
+            let new_h = self.height[sub] as Int
+            if i == 0 {
+                new_root = sub
+                break
+            }
+            if sub == p && new_h == old_h {
+                break
+            }
+            child = sub
+            i -= 1
+        }
+        mutate self {
+            self.root = new_root
+            self.count += 1
+        }
+    }
+
+    /// Removes `key` in O(log n) worst-case time, returning its previous value if present.
+    pub pure fn remove(inout self, key K) Option[V] {
+        if self.root < 0 {
+            return None
+        }
+        if len(self.path_node) < 64 {
+            mutate self {
+                self.path_node = list_filled(64, -1 as Int32)
+                self.path_dir = list_filled(64, 0 as Int32)
+            }
+        }
+        var depth = 0
+        var cur = self.root
+        while cur >= 0 {
+            let c = key.cmp(self.keys[cur])
+            if c == 0 {
+                break
+            }
+            self.path_node[depth] = cur as Int32
+            if c < 0 {
+                self.path_dir[depth] = -1 as Int32
+                cur = self.left[cur] as Int
+            } else {
+                self.path_dir[depth] = 1 as Int32
+                cur = self.right[cur] as Int
+            }
+            depth += 1
+        }
+        if cur < 0 {
+            return None
+        }
+        let old_val = self.vals[cur]
+        var target = cur
+        if (self.left[cur] as Int) >= 0 && (self.right[cur] as Int) >= 0 {
+            // Find in-order successor (leftmost node of right subtree), copy into `cur`, then delete successor
+            self.path_node[depth] = cur as Int32
+            self.path_dir[depth] = 1 as Int32
+            depth += 1
+            var succ = self.right[cur] as Int
+            while (self.left[succ] as Int) >= 0 {
+                self.path_node[depth] = succ as Int32
+                self.path_dir[depth] = -1 as Int32
+                depth += 1
+                succ = self.left[succ] as Int
+            }
+            self.keys[cur] = self.keys[succ]
+            self.vals[cur] = self.vals[succ]
+            target = succ
+        }
+        var child = if (self.left[target] as Int) >= 0 { self.left[target] as Int } else { self.right[target] as Int }
+        self.free_node(target)
+        var new_root = if depth == 0 { child } else { self.root }
+        var i = depth - 1
+        while i >= 0 {
+            let p = self.path_node[i] as Int
+            let old_h = self.height[p] as Int
+            if (self.path_dir[i] as Int) < 0 {
+                self.left[p] = child as Int32
+            } else {
+                self.right[p] = child as Int32
+            }
+            let sub = self.rebalance_node(p)
+            let new_h = self.height[sub] as Int
+            if i == 0 {
+                new_root = sub
+                break
+            }
+            if sub == p && new_h == old_h {
+                break
+            }
+            child = sub
+            i -= 1
+        }
+        let next_count = if self.count > 0 { clamp_non_neg(self.count - 1) } else { 0 }
+        mutate self {
+            self.root = new_root
+            self.count = next_count
+        }
+        Some(old_val)
+    }
+
+    pub pure fn min_entry(self) Option[(K, V)] {
+        if self.root < 0 {
+            return None
+        }
+        var cur = self.root
+        while (self.left[cur] as Int) >= 0 {
+            cur = self.left[cur] as Int
+        }
+        Some((self.keys[cur], self.vals[cur]))
+    }
+
+    pub pure fn max_entry(self) Option[(K, V)] {
+        if self.root < 0 {
+            return None
+        }
+        var cur = self.root
+        while (self.right[cur] as Int) >= 0 {
+            cur = self.right[cur] as Int
+        }
+        Some((self.keys[cur], self.vals[cur]))
+    }
+
+    /// Largest key `<= target`, if any exists.
+    pub pure fn floor_key(self, target K) Option[K] {
+        var cur = self.root
+        var best = -1
+        while cur >= 0 {
+            let c = target.cmp(self.keys[cur])
+            if c == 0 {
+                return Some(self.keys[cur])
+            }
+            if c > 0 {
+                best = cur
+                cur = self.right[cur] as Int
+            } else {
+                cur = self.left[cur] as Int
+            }
+        }
+        if best < 0 {
+            return None
+        }
+        Some(self.keys[best])
+    }
+
+    /// Smallest key `>= target`, if any exists.
+    pub pure fn ceil_key(self, target K) Option[K] {
+        var cur = self.root
+        var best = -1
+        while cur >= 0 {
+            let c = target.cmp(self.keys[cur])
+            if c == 0 {
+                return Some(self.keys[cur])
+            }
+            if c < 0 {
+                best = cur
+                cur = self.left[cur] as Int
+            } else {
+                cur = self.right[cur] as Int
+            }
+        }
+        if best < 0 {
+            return None
+        }
+        Some(self.keys[best])
+    }
+
+    /// Returns all keys in ascending sorted order (iterative O(n) traversal).
+    pub pure fn keys(self) List[K] {
+        var out List[K] = []
+        if self.root < 0 {
+            return out
+        }
+        var stk = list_filled(64, -1 as Int32)
+        var sp = 0
+        var cur = self.root
+        while cur >= 0 || sp > 0 {
+            while cur >= 0 {
+                stk[sp] = cur as Int32
+                sp += 1
+                cur = self.left[cur] as Int
+            }
+            sp -= 1
+            let u = stk[sp] as Int
+            out = push(out, self.keys[u])
+            cur = self.right[u] as Int
+        }
+        out
+    }
+
+    /// Returns all values ordered by ascending key.
+    pub pure fn values(self) List[V] {
+        var out List[V] = []
+        if self.root < 0 {
+            return out
+        }
+        var stk = list_filled(64, -1 as Int32)
+        var sp = 0
+        var cur = self.root
+        while cur >= 0 || sp > 0 {
+            while cur >= 0 {
+                stk[sp] = cur as Int32
+                sp += 1
+                cur = self.left[cur] as Int
+            }
+            sp -= 1
+            let u = stk[sp] as Int
+            out = push(out, self.vals[u])
+            cur = self.right[u] as Int
+        }
+        out
+    }
+
+    /// Returns all keys in the inclusive range `[lo, hi]` in ascending order (O(log n + k) pruned).
+    pub pure fn range_keys(self, lo K, hi K) List[K] {
+        var out List[K] = []
+        if self.root < 0 || lo.cmp(hi) > 0 {
+            return out
+        }
+        var stk = list_filled(64, -1 as Int32)
+        var sp = 0
+        var cur = self.root
+        while cur >= 0 || sp > 0 {
+            while cur >= 0 {
+                if self.keys[cur].cmp(lo) < 0 {
+                    cur = self.right[cur] as Int
+                } else {
+                    stk[sp] = cur as Int32
+                    sp += 1
+                    cur = self.left[cur] as Int
+                }
+            }
+            if sp == 0 {
+                break
+            }
+            sp -= 1
+            let u = stk[sp] as Int
+            if self.keys[u].cmp(hi) > 0 {
+                break
+            }
+            out = push(out, self.keys[u])
+            cur = self.right[u] as Int
+        }
+        out
+    }
+
+    pub pure fn clear(inout self) {
+        let ek List[K] = []
+        let ev List[V] = []
+        let el List[Int32] = []
+        let er List[Int32] = []
+        let eh List[Int32] = []
+        let ef List[Int32] = []
+        mutate self {
+            self.keys = ek
+            self.vals = ev
+            self.left = el
+            self.right = er
+            self.height = eh
+            self.free_list = ef
+            self.root = -1
+            self.count = 0
+        }
+    }
+
+    /// Returns a lazy O(log n)-space in-order AVL iterator yielding `(K, V)` pairs in ascending key order.
+    pub pure fn iter(self) OrderedMapIter[K, V] {
+        var stk List[Int] = []
+        var cur = self.root
+        while cur >= 0 && cur < len(self.left) {
+            stk = push(stk, cur)
+            cur = self.left[cur] as Int
+        }
+        OrderedMapIter { map = self, stack = stk }
+    }
+}
+
+/// Lazy O(log n)-space in-order iterator over `OrderedMap[K, V]`.
+pub record OrderedMapIter[K Ord, V] {
+    map   OrderedMap[K, V]
+    stack List[Int]
+}
+
+impl[K Ord, V] Iterator for OrderedMapIter[K, V] {
+    type Item = (K, V)
+
+    pub pure fn next(inout self) Option[(K, V)] {
+        let n = len(self.stack)
+        if n == 0 {
+            return None
+        }
+        let u = self.stack[n - 1]
+        self.stack = list_pop_shrink(self.stack)
+        if u < 0 || u >= len(self.map.keys) || u >= len(self.map.vals) || u >= len(self.map.right) {
+            return None
+        }
+        let k = self.map.keys[u]
+        let v = self.map.vals[u]
+        var cur = self.map.right[u] as Int
+        while cur >= 0 && cur < len(self.map.left) {
+            self.stack = push(self.stack, cur)
+            cur = self.map.left[cur] as Int
+        }
+        Some((k, v))
+    }
+}

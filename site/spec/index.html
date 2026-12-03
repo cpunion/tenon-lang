@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Complete Tenon Language Specification: lexical structure, refinement types, Perceus value semantics, interfaces, hygienic quote macros, executable StateMachine model checking, ghost non-interference, GPU kernels, and FFI.">
+  <meta name="description" content="Complete Taut Language Specification: lexical structure, refinement types, Perceus value semantics, interfaces, hygienic quote macros, executable StateMachine model checking, ghost non-interference, GPU kernels, and FFI.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Language Specification — Tenon</title>
+  <title>Language Specification — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <script src="../site.js" defer></script>
@@ -14,7 +14,7 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
-      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../" aria-label="Taut home"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <ul class="nav-links">
         <li><a href="../">Overview</a></li>
         <li><a href="../guide/">Guide</a></li>
@@ -24,7 +24,7 @@
         <li><a href="../references/">References</a></li>
         <li><a href="../ai-demo/">AI Demo</a></li>
         <li><a class="nav-pill" href="../playground/">Playground</a></li>
-        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+        <li><a class="nav-repo" href="https://github.com/taut-lang/taut">GitHub</a></li>
       </ul>
       <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
@@ -38,7 +38,7 @@
         <li><a href="../references/">References</a></li>
         <li><a href="../ai-demo/">Live AI Demo</a></li>
         <li><a href="../playground/">Playground</a></li>
-        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+        <li><a href="https://github.com/taut-lang/taut">GitHub Repository</a></li>
       </ul>
     </div>
   </header>
@@ -64,18 +64,18 @@
 
     <div class="guide-content">
       <div class="guide-intro">
-        <p class="eyebrow">Tenon Language Specification · v0.1</p>
+        <p class="eyebrow">Taut Language Specification · v0.1</p>
         <h1>Complete Language Specification</h1>
-        <p>Normative overview of Tenon's syntax, static semantics, formal verification tiers, Shared-MIR execution model, and systems/GPU contracts as implemented on <code>main</code>. See also the compact <a href="../syntax/">syntax cheat-sheet</a>.</p>
+        <p>Normative overview of Taut's syntax, static semantics, formal verification tiers, Shared-MIR execution model, and systems/GPU contracts as implemented on <code>main</code>. See also the compact <a href="../syntax/">syntax cheat-sheet</a>.</p>
       </div>
 
       <section class="guide-section" id="lexical">
         <h2>1. Lexical Structure &amp; Modules</h2>
-        <p>Tenon source files use UTF-8 encoding and the <code>.tn</code> extension. Statements are newline-delimited (no mandatory semicolons); braces <code>{ ... }</code> delimit blocks, records, enums, and impls.</p>
+        <p>Taut source files use UTF-8 encoding and the <code>.taut</code> extension. Statements are newline-delimited (no mandatory semicolons); braces <code>{ ... }</code> delimit blocks, records, enums, and impls.</p>
         <ul>
           <li><strong>Comments</strong>: Single-line <code>// ...</code> and nested block comments <code>/* ... */</code>.</li>
           <li><strong>Visibility</strong>: Declarations are module-private by default; prefix with <code>pub</code> to export.</li>
-          <li><strong>Imports</strong>: Relative or stdlib path imports via <code>import "std/collections/map.tn"</code>, resolved against the package root and <code>TENON_STD_DIR</code>.</li>
+          <li><strong>Imports</strong>: Relative or stdlib path imports via <code>import std.collections.map</code>, resolved against the package root and <code>TAUT_STD_DIR</code>.</li>
           <li><strong>Contextual Keywords</strong>: <code>ghost</code> is a contextual keyword (only special on record fields and protocol state variables), preserving backward compatibility with ordinary identifiers.</li>
           <li><strong>Conditional Compilation</strong>: <code>@cfg(os = "macos")</code>, <code>@cfg(arch = "aarch64")</code>, <code>@cfg(target_pointer_width = 64)</code> filter top-level items before verification.</li>
         </ul>
@@ -83,8 +83,8 @@
 
       <section class="guide-section" id="types">
         <h2>2. Type System</h2>
-        <p>Tenon uses a nominal, statically typed core with algebraic data types, fixed-width hardware scalars, SIMD vectors, and zero-GC value-semantic containers.</p>
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Core Tenon types">
+        <p>Taut uses a nominal, statically typed core with algebraic data types, fixed-width hardware scalars, SIMD vectors, and zero-GC value-semantic containers.</p>
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Core Taut types">
           <table class="data-table stack-mobile">
             <thead>
               <tr><th>Category</th><th>Types</th><th>Semantics &amp; Representation</th></tr>
@@ -145,14 +145,14 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
         </div>
         <ul>
           <li><strong>Tier L0 (Fast Algebraic)</strong>: Constant folding, interval arithmetic, parity/modulo rules, and linear inequality discharge in microseconds without spawning external solvers.</li>
-          <li><strong>Tier L1 (SMT — Z3 / cvc5)</strong>: Unresolved obligations compile to SMT-LIB2 with Fail-Closed semantics (<code>SmtOutcome::Unknown</code> is NEVER treated as proved). Standalone <code>.smt2</code> proof certificates can be exported and independently replayed via <code>tenon verify-proofs</code>.</li>
+          <li><strong>Tier L1 (SMT — Z3 / cvc5)</strong>: Unresolved obligations compile to SMT-LIB2 with Fail-Closed semantics (<code>SmtOutcome::Unknown</code> is NEVER treated as proved). Standalone <code>.smt2</code> proof certificates can be exported and independently replayed via <code>taut verify-proofs</code>.</li>
           <li><strong>Optimization Feedback</strong>: Proved bounds (<code>proved_safe_indices</code>), overflow-free arithmetic (<code>proved_no_overflow</code>), and infallible casts (<code>infallible_casts</code>) flow directly into <code>VerifiedMir</code> so Cranelift &amp; LLVM emit zero redundant runtime checks.</li>
         </ul>
       </section>
 
       <section class="guide-section" id="values">
         <h2>4. Value Semantics, Perceus RC &amp; <code>mutate</code></h2>
-        <p>Tenon has <strong>no tracing garbage collector</strong> and <strong>no Rust borrow-checker lifetime annotations</strong>. Every value has logical value semantics backed by deterministic Perceus reference counting with compile-time last-use move insertion (<code>run_last_use_move_pass</code>) and Functional-In-Place (<code>@fip</code>) memory reuse.</p>
+        <p>Taut has <strong>no tracing garbage collector</strong> and <strong>no Rust borrow-checker lifetime annotations</strong>. Every value has logical value semantics backed by deterministic Perceus reference counting with compile-time last-use move insertion (<code>run_last_use_move_pass</code>) and Functional-In-Place (<code>@fip</code>) memory reuse.</p>
         <ul>
           <li><code>let x = expr</code> introduces an immutable binding; <code>var x = expr</code> introduces a reassignable local binding.</li>
           <li><code>mutate x { x.field = val }</code> performs ergonomic structured in-place update on value-semantic records (updating directly in place when uniquely owned, copying only if shared).</li>
@@ -169,8 +169,8 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
         <h2>6. Functions, Purity &amp; Async</h2>
         <ul>
           <li><code>pure fn</code> forbids impure syscalls, I/O, and non-deterministic side effects; only <code>pure fn</code> may be called inside <code>where</code>/<code>requires</code>/<code>ensures</code> predicates and <code>@model_check</code> state transitions.</li>
-          <li><code>async fn</code> / <code>await</code> compiles to deterministic stackless state-machine futures executed via <code>std/sync/sched.tn</code> or <code>block_on</code>.</li>
-          <li><code>test fn</code> marks unit/integration tests discovered automatically by <code>tenon test</code> (supporting Perceus zero-leak verification <code>live_objects == 0</code>).</li>
+          <li><code>async fn</code> / <code>await</code> compiles to deterministic stackless state-machine futures executed via <code>std/sync/sched.taut</code> or <code>block_on</code>.</li>
+          <li><code>test fn</code> marks unit/integration tests discovered automatically by <code>taut test</code> (supporting Perceus zero-leak verification <code>live_objects == 0</code>).</li>
         </ul>
       </section>
 
@@ -185,7 +185,7 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
 
       <section class="guide-section" id="statemachine">
         <h2>8. Executable <code>StateMachine</code> &amp; <code>@model_check</code></h2>
-        <p>Tenon implements <strong>Code-as-Verification</strong>: the exact <code>impl StateMachine for MyRecord</code> compiled to production Cranelift/LLVM code is lowered into Shared-MIR and exhaustively explored by the built-in Rust model checker — eliminating TLA+-to-code drift.</p>
+        <p>Taut implements <strong>Code-as-Verification</strong>: the exact <code>impl StateMachine for MyRecord</code> compiled to production Cranelift/LLVM code is lowered into Shared-MIR and exhaustively explored by the built-in Rust model checker — eliminating TLA+-to-code drift.</p>
         <div class="command-card">
           <div class="command-header"><span>@model_check Parameter Schema</span></div>
           <pre><code>@model_check(
@@ -229,7 +229,7 @@ pub pure fn verify_protocol() Bool { true }</code></pre>
 
       <section class="guide-section" id="evolution">
         <h2>11. Schema Evolution Lenses (<code>evolution</code>)</h2>
-        <p>Tenon's <code>evolution</code> blocks declare versioned bidirectional migrations (<code>forward</code> / <code>backward</code>) between schema versions (<code>User@v1 &lt;-&gt; User@v2</code>). The verifier proves round-trip lens laws (GetPut / PutGet) via SMT, detects breaking changes against an evolution lockfile, and can emit zero-downtime Expand/Contract SQL via <code>tenon evolve</code>.</p>
+        <p>Taut's <code>evolution</code> blocks declare versioned bidirectional migrations (<code>forward</code> / <code>backward</code>) between schema versions (<code>User@v1 &lt;-&gt; User@v2</code>). The verifier proves round-trip lens laws (GetPut / PutGet) via SMT, detects breaking changes against an evolution lockfile, and can emit zero-downtime Expand/Contract SQL via <code>taut evolve</code>.</p>
       </section>
 
       <section class="guide-section" id="gpu">
@@ -245,7 +245,7 @@ pub pure fn verify_protocol() Bool { true }</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Taut</a>
       <div class="footer-links">
         <a href="../">Overview</a>
         <a href="../guide/">Guide</a>

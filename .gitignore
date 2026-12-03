@@ -6,6 +6,7 @@ Cargo.lock
 .DS_Store
 .env
 .env.*
+.taut-cache/
 .tenon-cache/
 benchmarks/bin/
 editors/vscode/node_modules/

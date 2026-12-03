@@ -1,13 +1,13 @@
-// std/gpu/vulkan/vulkan_shim.c — Tenon v19 Zero-SDK Cross-Vendor Vulkan 1.1–1.3 Compute HAL
+// std/gpu/vulkan/vulkan_shim.c — Taut v19 Zero-SDK Cross-Vendor Vulkan 1.1–1.3 Compute HAL
 //
 // Zero compile-time Vulkan SDK or shader-compiler dependency (`dlopen`/`LoadLibraryA`):
 //   - Works out-of-the-box on Linux (`libvulkan.so.1`), Windows (`vulkan-1.dll`), and macOS MoltenVK (`libvulkan.1.dylib`)
-//   - Embedded pre-verified SPIR-V compute suite (`tenon_vk_spv.h`):
+//   - Embedded pre-verified SPIR-V compute suite (`taut_vk_spv.h`):
 //       * Vulkan 1.1 portable (zero extensions): Raw GGUF Q4_0 GEMV, RMSNorm, SwiGLU (std + GPT-OSS), Paged FlashAttention-2
 //       * Vulkan 1.3 hardware-accelerated: `VK_KHR_shader_integer_dot_product` (OpSDot DP4A Q4_0xQ8 GEMM)
 //                                        & `VK_KHR_cooperative_matrix` (16x16x16 FP16 Matrix Core GEMM: Intel XMX / AMD WMMA / NVIDIA TC)
 //   - Real GPU `VkBuffer` + `VkDeviceMemory` + Compute Pipeline + Descriptor + CommandBuffer dispatch
-//   - Unified async storage IO backend via `tenon_io_hal.h`
+//   - Unified async storage IO backend via `taut_io_hal.h`
 
 #include <stdint.h>
 #include <stddef.h>
@@ -15,8 +15,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
-#include "../common/tenon_io_hal.h"
-#include "tenon_vk_spv.h"
+#include "../common/taut_io_hal.h"
+#include "taut_vk_spv.h"
 
 #if defined(_WIN32)
 #  define TN_VK_DLOPEN(n)    ((void*)LoadLibraryA(n))
@@ -560,7 +560,7 @@ int64_t tn_vk_init(void) {
     // Try Vulkan 1.3 first, fall back to 1.2 / 1.1 for older drivers
     uint32_t versions[3] = { (1u << 22) | (3u << 12), (1u << 22) | (2u << 12), (1u << 22) | (1u << 12) };
     for (int vi = 0; vi < 3 && !g_vk.inst; vi++) {
-        TnVkAppInfo ai = { TN_VK_STYPE_APP_INFO, NULL, "tenon", 19u, "tenon-v19", 19u, versions[vi] };
+        TnVkAppInfo ai = { TN_VK_STYPE_APP_INFO, NULL, "taut", 19u, "taut-v19", 19u, versions[vi] };
         TnVkInstanceCreateInfo ci = {
             TN_VK_STYPE_INSTANCE_CI, NULL,
             has_port_enum ? TN_VK_INST_ENUM_PORTABILITY : 0u,

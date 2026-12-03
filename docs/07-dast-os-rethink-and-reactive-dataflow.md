@@ -44,7 +44,7 @@
 
 ### 3.1 防双 Worker 执行 + Branch-Aware Interrupt / Steering / Followup
 
-```tenon
+```taut
 @partition(key = self.id, consistency = LinearizablePerShard, fencing = StorageAndProxyEpoch)
 @reconciled(lock_class = KernelLocks.L3_Control)
 pub record AgentSession {
@@ -77,7 +77,7 @@ pub record AgentSession {
         active_stream Option[StreamLineage]           // (conv_gen, active_branch, run_id, stream_id)
     }
 
-    // 全局安全不变量（由 L1 + tenon modelcheck 双引擎验证）
+    // 全局安全不变量（由 L1 + taut modelcheck 双引擎验证）
     invariant single_active_executor:
         forall w1 Worker, w2 Worker =>
             can_commit(w1, self) && can_commit(w2, self) => w1.epoch == w2.epoch
@@ -112,7 +112,7 @@ pub record AgentSession {
 
 ### 3.2 `LLM 流式` → `msg_list`（Anti-Join 无闪烁交接）→ `多端 Wasm/Native & 多渠道`
 
-```tenon
+```taut
 // Step 1: 易失热流（零 DB 写，绑定精确谱系，丢尾可自愈）
 @stream(durability = Volatile, db_writes = 0, slow_consumer = DropAndResync)
 stream ActiveTurnStream(sid SessionId) Delta[PartDelta] {
@@ -193,7 +193,7 @@ subscriber OutboundChannelSink(ch ChannelRef, sid SessionId) {
 
 ### 3.3 Fabric Sandbox 三层零密钥沙箱一体化
 
-```tenon
+```taut
 @partition(key = self.uid, fencing = StorageAndProxyEpoch)
 @reconciled(lock_class = KernelLocks.L4_Authority.Runtime, conflict_key = self.uid)
 pub record FabricSandbox {
@@ -218,7 +218,7 @@ pub record FabricSandbox {
 
 ```mermaid
 flowchart TD
-    SPEC["七维声明式 Tenon 源码 (loom/Go 风格)"] --> PIPE["编译器前端 + 验证流水线\n• L0/L1: 精化/锁序/防双执行 Fencing/DTO 上界\n• Protocol Solver: 绑定 1 套通用 SyncKernel + 4 种 SyncArchetype\n• Pacing & Dead-Stream Optimizer: 帧合并器与死流裁剪\n• L2 tenon modelcheck: Rust 探索器 + TLA+/Quint 导出 + 变异负控"]
+    SPEC["七维声明式 Taut 源码 (loom/Go 风格)"] --> PIPE["编译器前端 + 验证流水线\n• L0/L1: 精化/锁序/防双执行 Fencing/DTO 上界\n• Protocol Solver: 绑定 1 套通用 SyncKernel + 4 种 SyncArchetype\n• Pacing & Dead-Stream Optimizer: 帧合并器与死流裁剪\n• L2 taut modelcheck: Rust 探索器 + TLA+/Quint 导出 + 变异负控"]
 
     PIPE --> SRV["服务端原生二进制 (Cranelift Dev / LLVM Release)\n• 分片单写者引擎 + SQL DDL/CHECK/Fencing 守卫\n• 唯一 Universal SyncKernel & MuxStream\n• 无状态 Worker Pool + Fenced LLM/Fabric Proxy + 渠道节流外发"]
     PIPE --> CLI["多端统一二进制执行核 (单源直编)\n• Web: Wasm + 自动生成薄 TS 类型胶水 (33ms 帧合并)\n• iOS / macOS / Android / Desktop: Native C-ABI + 薄 Swift/Kotlin 绑定"]

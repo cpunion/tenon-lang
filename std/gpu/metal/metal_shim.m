@@ -90,7 +90,7 @@ int64_t tn_metal_buf_create(int64_t data_ptr, int64_t byte_len) {
 }
 
 /// Registers an externally-allocated `id<MTLBuffer>` (e.g., zero-copy `mmap` `newBufferWithBytesNoCopy`)
-/// into the shared Tenon `@linear GpuBuffer` handle table (takes +1 ARC reference via `__bridge`).
+/// into the shared Taut `@linear GpuBuffer` handle table (takes +1 ARC reference via `__bridge`).
 int64_t tn_metal_wrap_buffer(void* mtl_buf_ptr) {
     if (!ensure_metal_init() || mtl_buf_ptr == NULL) return 0;
     @autoreleasepool {
@@ -130,17 +130,17 @@ int64_t tn_metal_compile_compute(int64_t msl_cstr, int64_t fn_cstr) {
         NSError* err = nil;
         id<MTLLibrary> lib = [g_mtl_device newLibraryWithSource:src options:nil error:&err];
         if (lib == nil) {
-            fprintf(stderr, "[tenon-metal] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-metal] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return 0;
         }
         id<MTLFunction> fn = [lib newFunctionWithName:fnName];
         if (fn == nil) {
-            fprintf(stderr, "[tenon-metal] kernel function `%s` not found\n", [fnName UTF8String]);
+            fprintf(stderr, "[taut-metal] kernel function `%s` not found\n", [fnName UTF8String]);
             return 0;
         }
         id<MTLComputePipelineState> pso = [g_mtl_device newComputePipelineStateWithFunction:fn error:&err];
         if (pso == nil) {
-            fprintf(stderr, "[tenon-metal] pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-metal] pipeline error: %s\n", [[err localizedDescription] UTF8String]);
             return 0;
         }
         int slot = -1;
@@ -149,7 +149,7 @@ int64_t tn_metal_compile_compute(int64_t msl_cstr, int64_t fn_cstr) {
         }
         if (slot < 0) return 0;
         NSDictionary *contract = nil;
-        NSString *marker = @"\n// @tenon.dispatch.v1 ";
+        NSString *marker = @"\n// @taut.dispatch.v1 ";
         NSRange loc = [src rangeOfString:marker];
         if (loc.location != NSNotFound) {
             NSString *line = [[[src substringFromIndex:NSMaxRange(loc)] componentsSeparatedByString:@"\n"] firstObject];
@@ -273,7 +273,7 @@ int64_t tn_metal_dispatch_threadgroups4(
     }
 }
 
-static const char* kTenonGpuiQuadShaderMSL =
+static const char* kTautGpuiQuadShaderMSL =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
 "struct QuadInstance {\n"
@@ -339,10 +339,10 @@ int64_t tn_metal_render_quads_offscreen(
     @autoreleasepool {
         if (g_quad_render_pipe == nil) {
             NSError* err = nil;
-            NSString* src = [NSString stringWithUTF8String:kTenonGpuiQuadShaderMSL];
+            NSString* src = [NSString stringWithUTF8String:kTautGpuiQuadShaderMSL];
             id<MTLLibrary> lib = [g_mtl_device newLibraryWithSource:src options:nil error:&err];
             if (lib == nil) {
-                fprintf(stderr, "[tenon-metal] quad shader compile error: %s\n", [[err localizedDescription] UTF8String]);
+                fprintf(stderr, "[taut-metal] quad shader compile error: %s\n", [[err localizedDescription] UTF8String]);
                 return 0;
             }
             MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -356,7 +356,7 @@ int64_t tn_metal_render_quads_offscreen(
             desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
             g_quad_render_pipe = [g_mtl_device newRenderPipelineStateWithDescriptor:desc error:&err];
             if (g_quad_render_pipe == nil) {
-                fprintf(stderr, "[tenon-metal] quad pipeline error: %s\n", [[err localizedDescription] UTF8String]);
+                fprintf(stderr, "[taut-metal] quad pipeline error: %s\n", [[err localizedDescription] UTF8String]);
                 return 0;
             }
         }
@@ -408,7 +408,7 @@ int64_t tn_metal_render_quads_offscreen(
 
 // =========================================================================
 // Generic Op-Agnostic Metal Graph Plan Executor & Live PGO Auto-Tuner
-// (Zero knowledge of MatMul/Norm/Attention/MXFP4 — 100% driven by Tenon's
+// (Zero knowledge of MatMul/Norm/Attention/MXFP4 — 100% driven by Taut's
 //  compile-time `tile_ir` Execution Plan + MSL source!)
 // =========================================================================
 #include <math.h>
@@ -542,7 +542,7 @@ static id<MTLComputePipelineState> plan_compile_fn_icb(TnMetalPlan* p, const cha
     NSString* ns = [NSString stringWithUTF8String:fn_name];
     id<MTLFunction> fn = [p->lib newFunctionWithName:ns];
     if (!fn) {
-        fprintf(stderr, "[tenon-plan] kernel `%s` not found in compiled MSL\n", fn_name);
+        fprintf(stderr, "[taut-plan] kernel `%s` not found in compiled MSL\n", fn_name);
         return nil;
     }
     NSError* err = nil;
@@ -561,7 +561,7 @@ static id<MTLComputePipelineState> plan_compile_fn_icb(TnMetalPlan* p, const cha
         pso = [g_mtl_device newComputePipelineStateWithFunction:fn error:&err];
     }
     if (!pso) {
-        fprintf(stderr, "[tenon-plan] PSO error for `%s`: %s\n", fn_name, [[err localizedDescription] UTF8String]);
+        fprintf(stderr, "[taut-plan] PSO error for `%s`: %s\n", fn_name, [[err localizedDescription] UTF8String]);
     }
     return pso;
 }
@@ -655,7 +655,7 @@ int64_t tn_metal_plan_create(int64_t msl_cstr, int64_t plan_cstr, int64_t graph_
         NSError* err = nil;
         p->lib = [g_mtl_device newLibraryWithSource:src options:opts error:&err];
         if (!p->lib) {
-            fprintf(stderr, "[tenon-plan] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "[taut-plan] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return 0;
         }
 
@@ -1314,9 +1314,9 @@ static void plan_encode_step(TnMetalPlan* p, id<MTLComputeCommandEncoder> enc, c
 static void plan_run_pgo_autotune(TnMetalPlan* p) {
     if (!p->pgo_enabled || p->pgo_tuned || p->n_pgo == 0) return;
     p->pgo_tuned = 1;
-    const char* cache_path = getenv("TENON_GPU_CACHE");
-    if (!cache_path || !*cache_path) cache_path = "/tmp/.tenon-gpu-cache";
-    int force_fresh = getenv("TENON_GPU_PGO_FRESH") != NULL;
+    const char* cache_path = getenv("TAUT_GPU_CACHE");
+    if (!cache_path || !*cache_path) cache_path = "/tmp/.taut-gpu-cache";
+    int force_fresh = getenv("TAUT_GPU_PGO_FRESH") != NULL;
 
     for (int gi = 0; gi < p->n_pgo; gi++) {
         TnPgoGroup* g = &p->pgo[gi];
@@ -1402,7 +1402,7 @@ static void plan_run_pgo_autotune(TnMetalPlan* p) {
         g->winner_ms = best_ms;
         p->steps[g->step_idx] = g->cands[best_c];
 
-        // Persist empirical winner into `.tenon-gpu-cache`
+        // Persist empirical winner into `.taut-gpu-cache`
         FILE* wf = fopen(cache_path, "a");
         if (wf) {
             fprintf(wf, "%s=%d\n", key, best_c);

@@ -1,0 +1,50 @@
+// Benchmark 16 (Taut): 500,000-element Flat Unboxed POD Record `List[Order]` (push + 5x scan/mutate)
+
+import "std/core/types.taut"
+import "std/random/rng.taut"
+
+pub record Order {
+    id    Int
+    price Int
+    qty   Int
+    side  Int
+}
+
+pub fn main() Int {
+    let n = 500000
+    var rng = Rng.from_seed(7777777)
+    var xs List[Order] = []
+    var i = 0
+    while i < n {
+        let r = rng.next_int()
+        xs = push(xs, Order {
+            id = i,
+            price = (r & 65535) + 100,
+            qty = ((r >> 16) & 1023) + 1,
+            side = (r >> 26) & 1
+        })
+        i += 1
+    }
+    var checksum = 0
+    var pass = 0
+    while pass < 5 {
+        var j = 0
+        while j < n {
+            let o = xs[j]
+            let np = o.price ^ (o.side + pass + 1)
+            let nq = o.qty + 1
+            xs[j] = Order { id = o.id, price = np, qty = nq, side = o.side }
+            checksum = wrapping_add(checksum, wrapping_mul(np, nq))
+            j += 1
+        }
+        pass += 1
+    }
+    var k = 0
+    while k < n {
+        let o = xs[k]
+        checksum = wrapping_add(checksum, o.id + o.price + o.qty + o.side)
+        k += 1
+    }
+    let _ = print_int(checksum)
+    0
+}
