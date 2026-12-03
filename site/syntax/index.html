@@ -9,26 +9,44 @@
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <link rel="stylesheet" href="./syntax.css">
+  <script src="../site.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
       <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
-      <div class="nav-links">
-        <a href="../#language">Language</a>
-        <a href="./" aria-current="page">Syntax</a>
-        <a href="../guide/">Get started</a>
-        <a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a>
-      </div>
+      <ul class="nav-links">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/" aria-current="page">Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="../stdlib/">Stdlib</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a class="nav-pill" href="../playground/">Playground</a></li>
+        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+      </ul>
+      <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
+    <div id="site-menu" class="nav-drawer" popover="auto">
+      <ul class="nav-drawer-list">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/" aria-current="page">Language Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="../stdlib/">Standard Library</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a href="../playground/">WASM Playground</a></li>
+        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+      </ul>
+    </div>
   </header>
 
   <main id="main" class="container syntax-layout">
     <header class="guide-intro syntax-intro">
-      <h1>Syntax reference</h1>
-      <p>Explore the forms you can write in Tenon, from everyday expressions to GPU kernels and protocol models.</p>
-      <p class="reference-note">Checked against <a href="https://github.com/cpunion/tenon-lang/tree/1605c1a1a7e8985e722f045d71d25bb47b118532">compiler 1605c1a</a>. Examples include short fragments. Each section links to its grammar or implementation. <a href="#quote">Hygienic quote</a> and <a href="#review">related designs under review</a> describe future language behavior.</p>
+      <h1>Syntax quick-reference</h1>
+      <p>Compact source-linked inventory of Tenon grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Pure-WASM Playground</a>.</p>
+      <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@model_check</code>, contextual <code>ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and unified legacy <code>protocol</code> desugaring are now implemented on <code>main</code>.</p>
     </header>
     <nav class="syntax-index" aria-label="Reference sections">
       <h2>In this reference</h2>
@@ -302,43 +320,46 @@ subscriber Feed(id Text) { … }</code></pre>
         <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/protocols/fenced_lease.tn">Protocol and locking example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-verify/src/modelcheck.rs#L342">State explorer</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/evolution/order_v2.tn">Evolution example</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/dast_mini/app.tn">Reactive example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="review">
-        <h2 id="review">Language design review</h2>
-        <p>Agreed semantics, pending syntax choices and example programs are recorded in the <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md" hreflang="zh">language design decision record (中文)</a>.</p>
+        <h2 id="review">Implemented ADR-0004 &amp; Code-as-Verification Milestones</h2>
+        <p>Design rationale and formal contracts are recorded in <a href="https://github.com/cpunion/tenon-lang/blob/main/docs/adr/0004-quote-refinements-and-state-machines.md">ADR-0004</a> and <a href="../spec/">the full Language Specification</a>.</p>
         <div class="syntax-entry" id="quote">
-          <h3><a href="#quote">Proposal · hygienic quote and splice</a></h3>
-          <pre><code>// Design sketch only
-quote expr { let tmp = 1; unquote(x) + tmp }</code></pre>
-          <p>quote would return an expression syntax node. unquote(x) would insert the caller’s node and preserve its binding. For the add_one!(tmp) example above, the required result is 41 even when both scopes contain tmp. The current grammar has no built-in quote, unquote or syntax-list splice. The spelling shown here is open for review.</p>
-        </div>
-        <div class="syntax-entry" id="quote-contract">
-          <h3><a href="#quote-contract">Which fragments and guarantees should quote support?</a></h3>
+          <h3><a href="#quote">Landed · hygienic <code>quote</code>, generic refinements &amp; executable <code>StateMachine</code></a></h3>
+          <pre><code>// Contextual ghost field (erased in JIT/AOT, checked by E0703)
+pub record Lease {
+    owner Int
+    ghost ever_revoked Bool
+}
 
-          <p>Start with expression and declaration fragments so the same mechanism can implement add_one! and emit a protocol declaration. Decide whether type, pattern and statement fragments should follow. A single-node splice must match its context. A list splice needs a list position. Give introduced bindings fresh identities and keep definition-site helpers distinct from caller names. Intentional capture should require an explicit operation.</p>
+// Executable Shared-MIR model checking with WF/SF fairness
+@model_check(
+    init = init_safe,
+    events = lease_events,
+    invariants = [revoked_never_reacquires],
+    leads_to = [(is_pending, is_done)],
+    weak_fair = [Settle],
+    strong_fair = [MarkSettled],
+    max_states = 20000
+)
+pub pure fn verify_lease() Bool { true }</code></pre>
+          <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), contextual <code>ghost</code> fields with <code>E0703</code> non-interference &amp; runtime erasure, and unified legacy <code>protocol state_machine</code> desugaring onto Shared-MIR are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the WASM Playground &rarr;</a></p>
         </div>
-        <div class="syntax-entry" id="quote-tests">
-          <h3><a href="#quote-tests">What would qualify a quote implementation?</a></h3>
-
-          <p>Check nested quotes and splices, caller shadowing, same-named helpers across modules, and diagnostics at both call and definition sites. A macro that binds an effectful argument once must evaluate it once on JIT and AOT. Reject an expression spliced into a type position, verify contracts on generated declarations, and bound expansion depth and size. These are acceptance cases for a future implementation.</p>
-        </div>
-        <div class="syntax-entry" id="review-dsl">
-          <h3><a href="#review-dsl">Which domain syntax can move to libraries?</a></h3>
-
-          <p>Try a single state-machine definition as an enum plus transition function for application code and a quoted declaration for model checking. Compare reachable states, counterexamples and source locations. Apply the same test to evolution and reactive views before choosing any syntax to retire. Backend layout, solver meaning and hardware effects need explicit compiler interfaces even if a macro generates their input.</p>
-        </div>
-        <div class="syntax-entry" id="review-bounds">
-          <h3><a href="#review-bounds">How should numeric refinement bounds work?</a></h3>
-
-          <p>The agreed design constrains <code>NonNegative[T]</code> with <code>Zero + PartialOrd</code>. The literal zero resolves at T. A Bool instantiation should report a missing Zero implementation. Compatibility for existing unparameterized uses and verifier contracts for user-defined comparisons remain open.</p>
-        </div>
-        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/comptime.rs#L946">Current macro expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/ast.rs">Current AST</a> · <a href="https://github.com/cpunion/tenon-lang/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/tenon-syntax/src/parser.rs#L1018">Current alias representation</a></p>
+        <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-syntax/src/comptime.rs">Macro &amp; quote expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-verify/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-verify/src/modelcheck.rs">Shared-MIR model checker</a></p>
       </section>
     </article>
   </main>
   <footer class="site-footer">
     <div class="container footer-inner">
       <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="footer-links">
+        <a href="../">Overview</a>
+        <a href="../guide/">Guide</a>
+        <a href="../spec/">Spec</a>
+        <a href="../cookbook/">Cookbook</a>
+        <a href="../stdlib/">Stdlib</a>
+        <a href="../references/">References</a>
+        <a href="../playground/">Playground</a>
+      </div>
       <span>Open source under the MIT License.</span>
-      <a href="https://github.com/cpunion/tenon-lang">GitHub repository</a>
     </div>
   </footer>
 </body>

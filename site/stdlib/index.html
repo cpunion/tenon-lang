@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Complete Tenon Standard Library Reference: searchable index of all 21 std/ namespaces including core, collections, math, simd, gpu, nn, net, web, db, ui, encoding, crypto, sync, os, interop, and testing.">
+  <meta name="theme-color" content="#f8f7f3">
+  <title>Standard Library — Tenon</title>
+  <link rel="icon" href="../mark.png" type="image/png">
+  <link rel="stylesheet" href="../style.css">
+  <script src="../site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="container topbar" aria-label="Main navigation">
+      <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <ul class="nav-links">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/">Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="./" aria-current="page">Stdlib</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a class="nav-pill" href="../playground/">Playground</a></li>
+        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+      </ul>
+      <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
+    </nav>
+    <div id="site-menu" class="nav-drawer" popover="auto">
+      <ul class="nav-drawer-list">
+        <li><a href="../">Overview</a></li>
+        <li><a href="../guide/">Guide</a></li>
+        <li><a href="../spec/">Language Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="./" aria-current="page">Standard Library</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a href="../playground/">WASM Playground</a></li>
+        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+      </ul>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="page-hero">
+      <div class="container">
+        <p class="eyebrow">Standard Library · 21 Namespaces · 90+ Modules</p>
+        <h1>Zero-GC Pure-Tenon Standard Library</h1>
+        <p class="lead">Every module under <code>std/</code> is written in Tenon, verified by <code>tenon check</code>, and tested across Cranelift JIT and LLVM AOT with Perceus <code>live_objects = 0</code>. Import any module via <code>import "std/&lt;namespace&gt;/&lt;module&gt;.tn"</code>.</p>
+      </div>
+    </section>
+
+    <section class="section" data-filter-root>
+      <div class="container">
+        <div class="filter-bar">
+          <input class="filter-input" type="search" placeholder="Search namespaces, modules, or APIs (e.g. map, safetensors, http2, sqlite, gpu)..." aria-label="Search standard library" data-filter-input>
+          <div class="filter-chips" role="group" aria-label="Filter by category">
+            <button type="button" class="chip" aria-pressed="true" data-filter-chip="all">All (21)</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="core">Core &amp; Data</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="ai">GPU, SIMD &amp; AI</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="systems">OS, Net &amp; DB</button>
+            <button type="button" class="chip" aria-pressed="false" data-filter-chip="app">Web, UI &amp; Interop</button>
+          </div>
+          <span style="font-family:var(--mono);font-size:.82rem;color:var(--muted);" data-filter-count></span>
+        </div>
+
+        <div class="pillars-grid" style="margin-top:1.5rem;">
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/core types ops iter freestanding Option Result Eq Ord Hash StateMachine">
+            <span class="language-token">std/core</span>
+            <h3>Core Primitives &amp; Interfaces</h3>
+            <p><code>types.tn</code>, <code>ops.tn</code>, <code>iter.tn</code>, <code>freestanding.tn</code>. Defines <code>Option</code>, <code>Result</code>, <code>Eq</code>, <code>Ord</code>, <code>Hash</code>, <code>StateMachine</code>, iterator adapters, and freestanding/no-OS hooks.</p>
+            <div class="card-foot"><span class="badge badge-ok">4 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/core">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/collections map set ordered_map ordered_set deque heap lru bitvec bytes store algo">
+            <span class="language-token">std/collections</span>
+            <h3>Value-Semantic Collections</h3>
+            <p><code>map.tn</code>, <code>set.tn</code>, <code>ordered_map.tn</code>, <code>ordered_set.tn</code>, <code>deque.tn</code>, <code>heap.tn</code>, <code>lru.tn</code>, <code>bitvec.tn</code>, <code>bytes.tn</code>, <code>store.tn</code>, <code>algo.tn</code>. Perceus unique in-place mutation (0 COW clones).</p>
+            <div class="card-foot"><span class="badge badge-ok">11 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/collections">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/text builder unicode string utf8">
+            <span class="language-token">std/text</span>
+            <h3>Text, Builder &amp; Unicode</h3>
+            <p><code>text.tn</code>, <code>builder.tn</code>, <code>unicode.tn</code>. O(n) string builder, UTF-8 rune iteration, case conversion, splitting, trimming, and formatting helpers.</p>
+            <div class="card-foot"><span class="badge badge-ok">3 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/text">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core ai" data-search="std/math decimal fft linalg math numerics sqrt">
+            <span class="language-token">std/math</span>
+            <h3>Numerics, FFT, LinAlg &amp; Decimal</h3>
+            <p><code>math.tn</code>, <code>sqrt.tn</code>, <code>numerics.tn</code>, <code>fft.tn</code>, <code>linalg.tn</code>, <code>decimal.tn</code>. Deterministic IEEE-754 transcendentals, radix-2 FFT, dense linear algebra, and exact financial decimals.</p>
+            <div class="card-foot"><span class="badge badge-ok">6 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/math">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="ai" data-search="std/simd simd SimdVec vector neon avx2">
+            <span class="language-token">std/simd</span>
+            <h3>Portable Hardware SIMD</h3>
+            <p><code>simd.tn</code>. Portable vector intrinsics over <code>SimdVec[T, N]</code> compiling cleanly to ARM64 NEON, x86-64 AVX2/SSE, and Wasm SIMD128.</p>
+            <div class="card-foot"><span class="badge badge-info">1 module</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/simd">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="ai" data-search="std/gpu runtime tensor Metal CUDA Vulkan ROCm WebGPU">
+            <span class="language-token">std/gpu</span>
+            <h3>Multi-Backend GPU Runtime &amp; Tensors</h3>
+            <p><code>runtime.tn</code>, <code>tensor.tn</code>, <code>tensor_test.tn</code>. Unified device buffers, command encoders, and verified GPU tensor ops across Metal, CUDA, Vulkan, WebGPU, and ROCm.</p>
+            <div class="card-foot"><span class="badge badge-info">3 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/gpu">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="ai" data-search="std/nn tensor module optim train safetensors gguf dlpack interop autograd">
+            <span class="language-token">std/nn</span>
+            <h3>Deep Learning, Autograd &amp; Weight Formats</h3>
+            <p><code>tensor.tn</code>, <code>module.tn</code>, <code>optim.tn</code>, <code>train.tn</code>, <code>safetensors.tn</code>, <code>gguf.tn</code>, <code>dlpack.tn</code>, <code>interop.tn</code>. Pure-Tenon SafeTensors &amp; GGUF loaders, zero-copy DLPack, optimizers, and shape-verified layers.</p>
+            <div class="card-foot"><span class="badge badge-info">9 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/nn">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="systems" data-search="std/os args env fs http io net path process">
+            <span class="language-token">std/os</span>
+            <h3>Operating System, Filesystem &amp; Process</h3>
+            <p><code>io.tn</code>, <code>fs.tn</code>, <code>path.tn</code>, <code>env.tn</code>, <code>args.tn</code>, <code>process.tn</code>, <code>net.tn</code>, <code>http.tn</code>. Portable file descriptors, directory traversal, CLI argument parsing, and subprocess execution.</p>
+            <div class="card-foot"><span class="badge badge-ok">8 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/os">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="systems" data-search="std/net http http2 ws sse tls reactor async_net">
+            <span class="language-token">std/net</span>
+            <h3>Networking, HTTP/1.1, HTTP/2, WS, SSE &amp; TLS</h3>
+            <p><code>http.tn</code>, <code>http2.tn</code>, <code>ws.tn</code>, <code>sse.tn</code>, <code>tls.tn</code>, <code>reactor.tn</code>, <code>async_net.tn</code>. Full wire protocols, event reactor, WebSockets, Server-Sent Events, and TLS transport.</p>
+            <div class="card-foot"><span class="badge badge-ok">9 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/net">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="app" data-search="std/web app router middleware static server">
+            <span class="language-token">std/web</span>
+            <h3>Web Server, Router &amp; Middleware</h3>
+            <p><code>app.tn</code>, <code>router.tn</code>, <code>middleware.tn</code>, <code>static.tn</code>. Composable typed HTTP routing, middleware pipelines, and static asset serving.</p>
+            <div class="card-foot"><span class="badge badge-ok">4 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/web">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="systems" data-search="std/db sqlite postgres ddl pool sql">
+            <span class="language-token">std/db</span>
+            <h3>Databases: SQLite, PostgreSQL, Pool &amp; DDL</h3>
+            <p><code>sqlite.tn</code>, <code>postgres.tn</code>, <code>pool.tn</code>, <code>ddl.tn</code>, <code>db_test.tn</code>. Native SQLite &amp; Postgres drivers, connection pooling, and schema DDL integration with <code>evolution</code> lenses.</p>
+            <div class="card-foot"><span class="badge badge-ok">5 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/db">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/encoding json toml csv base64 url dotenv compress gzip">
+            <span class="language-token">std/encoding</span>
+            <h3>Data Formats &amp; Compression</h3>
+            <p><code>json.tn</code>, <code>toml.tn</code>, <code>csv.tn</code>, <code>base64.tn</code>, <code>url.tn</code>, <code>dotenv.tn</code>, <code>compress.tn</code>. Pure-Tenon parsers, serializers, and compression codecs.</p>
+            <div class="card-foot"><span class="badge badge-ok">7 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/encoding">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="systems" data-search="std/crypto sha256 hmac ed25519 aes hash">
+            <span class="language-token">std/crypto</span>
+            <h3>Cryptography</h3>
+            <p><code>crypto.tn</code>. Constant-time cryptographic hashing, MACs, and secure byte primitives.</p>
+            <div class="card-foot"><span class="badge badge-ok">1 module</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/crypto">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="systems" data-search="std/sync sync sched async channel mutex future">
+            <span class="language-token">std/sync</span>
+            <h3>Concurrency &amp; Deterministic Scheduler</h3>
+            <p><code>sync.tn</code>, <code>sched.tn</code>, <code>sync_test.tn</code>. Channels, mutexes, deterministic task scheduling, and async future combinators.</p>
+            <div class="card-foot"><span class="badge badge-ok">3 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/sync">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="app" data-search="std/ui gpui_app layout scene vdom tui openui font_raster">
+            <span class="language-token">std/ui</span>
+            <h3>GPU-Accelerated Desktop UI, VDOM &amp; TUI</h3>
+            <p><code>gpui_app.tn</code>, <code>scene.tn</code>, <code>layout.tn</code>, <code>font_raster.tn</code>, <code>vdom.tn</code>, <code>openui.tn</code>, <code>tui.tn</code>. Unified scene-graph GPU UI, flexbox layout, glyph rasterizer, VDOM, and terminal UI.</p>
+            <div class="card-foot"><span class="badge badge-info">10 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/ui">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="app ai" data-search="std/interop python objc ffi dlpack c-abi">
+            <span class="language-token">std/interop</span>
+            <h3>Polyglot Interop (Python &amp; Obj-C)</h3>
+            <p><code>python.tn</code>, <code>objc.tn</code>. Direct Python C-API / N-D DLPack bridge and macOS Objective-C runtime bindings.</p>
+            <div class="card-foot"><span class="badge badge-info">2 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/interop">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/regex regex pattern match">
+            <span class="language-token">std/regex</span>
+            <h3>Regular Expressions</h3>
+            <p><code>regex.tn</code>. Linear-time NFA regular expression matching and capture extraction.</p>
+            <div class="card-foot"><span class="badge badge-ok">1 module</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/regex">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/time time clock duration instant">
+            <span class="language-token">std/time</span>
+            <h3>Time, Clocks &amp; Durations</h3>
+            <p><code>time.tn</code>. Monotonic high-resolution timers, wall-clock timestamps, and duration arithmetic.</p>
+            <div class="card-foot"><span class="badge badge-ok">1 module</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/time">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/random rng prng pcg xoshiro">
+            <span class="language-token">std/random</span>
+            <h3>Deterministic Randomness</h3>
+            <p><code>rng.tn</code>. Seedable PRNGs for reproducible simulations, ML sampling, and property testing.</p>
+            <div class="card-foot"><span class="badge badge-ok">1 module</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/random">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="systems" data-search="std/log log structured tracing">
+            <span class="language-token">std/log</span>
+            <h3>Structured Logging</h3>
+            <p><code>log.tn</code>. Leveled, structured diagnostics and JSON log formatting.</p>
+            <div class="card-foot"><span class="badge badge-ok">1 module</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/log">Browse source &rarr;</a></div>
+          </article>
+
+          <article class="pillar-card pillar-card-white" data-filter-item data-category="core" data-search="std/testing assert test stdlib_phase1_test">
+            <span class="language-token">std/testing</span>
+            <h3>Assertions &amp; Test Harnesses</h3>
+            <p><code>assert.tn</code>, <code>stdlib_phase1_test.tn</code>. Assertion helpers and Perceus leak-checked test suites executed via <code>tenon test</code>.</p>
+            <div class="card-foot"><span class="badge badge-ok">2 modules</span><a href="https://github.com/cpunion/tenon-lang/tree/main/std/testing">Browse source &rarr;</a></div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="footer-links">
+        <a href="../">Overview</a>
+        <a href="../guide/">Guide</a>
+        <a href="../spec/">Spec</a>
+        <a href="../cookbook/">Cookbook</a>
+        <a href="../references/">References</a>
+        <a href="../playground/">Playground</a>
+      </div>
+      <span>Open source under the MIT License.</span>
+    </div>
+  </footer>
+</body>
+</html>

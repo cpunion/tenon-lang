@@ -13,12 +13,14 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
 }
 
+#[cfg(unix)]
 const RTLD_NOW: c_int = 2;
 
 type FnLoadGguf = unsafe extern "C" fn(i64, i64, i64, i64) -> i64;
@@ -237,6 +239,7 @@ fn find_shim_source(rel: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+#[cfg(unix)]
 fn load_symbol<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
     let cname = CString::new(name).map_err(|_| format!("invalid symbol name `{}`", name))?;
     let ptr = unsafe { dlsym(handle, cname.as_ptr()) };
@@ -254,6 +257,12 @@ fn load_symbol<T: Copy>(handle: *mut c_void, name: &str) -> Result<T, String> {
     Ok(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
+#[cfg(not(unix))]
+fn load_llm_api() -> Result<LlmApi, String> {
+    Err("`tenon llm` is currently supported on macOS (Metal) and Linux (CUDA)".into())
+}
+
+#[cfg(unix)]
 fn load_llm_api() -> Result<LlmApi, String> {
     let (backend, rel_src, prefix, ext) = if cfg!(target_os = "macos") {
         ("metal", "std/gpu/metal/moe_stream_shim.m", "tn_moe_", "dylib")

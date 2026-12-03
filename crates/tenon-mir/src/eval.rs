@@ -225,8 +225,22 @@ pub fn eval_mir_fn(
     fn_name: &str,
     args: &[MirValue],
 ) -> Result<MirValue, String> {
+    let (val, _) = eval_mir_fn_with_output(prog, fn_name, args)?;
+    Ok(val)
+}
+
+/// Evaluates `fn_name(args)` on `MirProgram`, capturing any stdout lines emitted via
+/// `print_int`, `sys_write_stdout`, or `sys_write_stderr` (used by the browser WASM playground
+/// and MIR execution tests).
+pub fn eval_mir_fn_with_output(
+    prog: &MirProgram,
+    fn_name: &str,
+    args: &[MirValue],
+) -> Result<(MirValue, Vec<String>), String> {
     let mut steps_left = 1_000_000usize;
-    eval_mir_fn_bounded(prog, fn_name, args, &mut steps_left)
+    let mut output = Vec::new();
+    let val = eval_mir_fn_bounded(prog, fn_name, args, &mut steps_left, &mut output)?;
+    Ok((val, output))
 }
 
 fn eval_mir_fn_bounded(
@@ -234,9 +248,10 @@ fn eval_mir_fn_bounded(
     fn_name: &str,
     args: &[MirValue],
     steps_left: &mut usize,
+    output: &mut Vec<String>,
 ) -> Result<MirValue, String> {
     // Handle built-in & canonical stdlib static constructors before looking up MIR functions
-    if let Some(res) = try_eval_builtin_call(fn_name, args)? {
+    if let Some(res) = try_eval_builtin_call(fn_name, args, output)? {
         return Ok(res);
     }
 
@@ -534,7 +549,7 @@ fn eval_mir_fn_bounded(
                                 .ok_or_else(|| format!("undefined SSA value %{} in call", a.0))?,
                         );
                     }
-                    let rv = eval_mir_fn_bounded(prog, callee, &cargs, steps_left)?;
+                    let rv = eval_mir_fn_bounded(prog, callee, &cargs, steps_left, output)?;
                     vals.insert(*dst, rv);
                 }
                 MirInst::MethodCall {
@@ -559,7 +574,7 @@ fn eval_mir_fn_bounded(
                         );
                     }
                     let (ret_val, updated_recv) =
-                        eval_method_call(prog, rv, method, &margs, steps_left)?;
+                        eval_method_call(prog, rv, method, &margs, steps_left, output)?;
                     if let Some(new_r) = updated_recv {
                         if let Some(slot) = inout_slot {
                             locals.insert(slot.clone(), new_r);
@@ -671,8 +686,94 @@ fn eval_mir_fn_bounded(
     }
 }
 
-fn try_eval_builtin_call(fn_name: &str, args: &[MirValue]) -> Result<Option<MirValue>, String> {
+fn try_eval_builtin_call(
+    fn_name: &str,
+    args: &[MirValue],
+    output: &mut Vec<String>,
+) -> Result<Option<MirValue>, String> {
     match fn_name {
+        "print_int" if args.len() == 1 => {
+            let n = args[0].as_i64()?;
+            output.push(n.to_string());
+            Ok(Some(MirValue::Int(n)))
+        }
+        "sys_write_stdout" | "sys_write_stderr" if args.len() == 1 => {
+            let text = match &args[0] {
+                MirValue::Text(s) => s.clone(),
+                other => other.format_tenon_expr(),
+            };
+            let n = text.len() as i64;
+            output.push(text);
+            Ok(Some(MirValue::Int(n)))
+        }
+        "panic" if args.len() == 1 => {
+            let msg = match &args[0] {
+                MirValue::Text(s) => s.clone(),
+                other => other.format_tenon_expr(),
+            };
+            Err(format!("panic: {}", msg))
+        }
+        "Ok" if args.len() == 1 => Ok(Some(MirValue::Enum {
+            enum_name: "Result".into(),
+            variant: "Ok".into(),
+            fields: vec![args[0].clone()],
+        })),
+        "Err" if args.len() == 1 => Ok(Some(MirValue::Enum {
+            enum_name: "Result".into(),
+            variant: "Err".into(),
+            fields: vec![args[0].clone()],
+        })),
+        "Some" if args.len() == 1 => Ok(Some(opt_some(args[0].clone()))),
+        "str_concat" if args.len() == 2 => match (&args[0], &args[1]) {
+            (MirValue::Text(a), MirValue::Text(b)) => Ok(Some(MirValue::Text(format!("{a}{b}")))),
+            _ => Err("`str_concat` expects (Text, Text)".into()),
+        },
+        "byte_at" if args.len() == 2 => match (&args[0], &args[1]) {
+            (MirValue::Text(s), MirValue::Int(i)) => {
+                if *i < 0 || (*i as usize) >= s.len() {
+                    Ok(Some(MirValue::Int(-1)))
+                } else {
+                    Ok(Some(MirValue::Int(s.as_bytes()[*i as usize] as i64)))
+                }
+            }
+            _ => Err("`byte_at` expects (Text, Int)".into()),
+        },
+        "str_slice" if args.len() == 3 => match (&args[0], &args[1], &args[2]) {
+            (MirValue::Text(s), MirValue::Int(a), MirValue::Int(b)) => {
+                let start = (*a).clamp(0, s.len() as i64) as usize;
+                let end = (*b).clamp(start as i64, s.len() as i64) as usize;
+                Ok(Some(MirValue::Text(
+                    String::from_utf8_lossy(&s.as_bytes()[start..end]).into_owned(),
+                )))
+            }
+            _ => Err("`str_slice` expects (Text, Int, Int)".into()),
+        },
+        "byte_to_text" if args.len() == 1 => {
+            let b = (args[0].as_i64()? & 0xff) as u8;
+            Ok(Some(MirValue::Text(
+                String::from_utf8_lossy(&[b]).into_owned(),
+            )))
+        }
+        "int_to_float" if args.len() == 1 => {
+            Ok(Some(MirValue::Float(args[0].as_i64()? as f64)))
+        }
+        "float_to_int" if args.len() == 1 => match &args[0] {
+            MirValue::Float(x) => Ok(Some(MirValue::Int(*x as i64))),
+            other => Err(format!("`float_to_int` expects Float, got {:?}", other)),
+        },
+        "float_to_text" if args.len() == 1 => match &args[0] {
+            MirValue::Float(x) => Ok(Some(MirValue::Text(format!("{}", x)))),
+            other => Err(format!("`float_to_text` expects Float, got {:?}", other)),
+        },
+        "clz" if args.len() == 1 => Ok(Some(MirValue::Int(
+            (args[0].as_i64()? as u64).leading_zeros() as i64,
+        ))),
+        "ctz" if args.len() == 1 => Ok(Some(MirValue::Int(
+            (args[0].as_i64()? as u64).trailing_zeros() as i64,
+        ))),
+        "popcnt" if args.len() == 1 => Ok(Some(MirValue::Int(
+            (args[0].as_i64()? as u64).count_ones() as i64,
+        ))),
         "Map.new" | "Map.with_capacity" | "Map.with_seed" | "OrderedMap.new" => {
             Ok(Some(MirValue::Map(BTreeMap::new())))
         }
@@ -769,6 +870,7 @@ fn eval_method_call(
     method: &str,
     args: &[MirValue],
     steps_left: &mut usize,
+    output: &mut Vec<String>,
 ) -> Result<(MirValue, Option<MirValue>), String> {
     match recv {
         MirValue::Map(mut m) => match method {
@@ -1016,7 +1118,7 @@ fn eval_method_call(
             let mut full_args = Vec::with_capacity(args.len() + 1);
             full_args.push(recv);
             full_args.extend(args.iter().cloned());
-            let rv = eval_mir_fn_bounded(prog, &qname, &full_args, steps_left)?;
+            let rv = eval_mir_fn_bounded(prog, &qname, &full_args, steps_left, output)?;
             Ok((rv, None))
         }
         MirValue::Enum { ref enum_name, .. } => {
@@ -1024,7 +1126,7 @@ fn eval_method_call(
             let mut full_args = Vec::with_capacity(args.len() + 1);
             full_args.push(recv);
             full_args.extend(args.iter().cloned());
-            let rv = eval_mir_fn_bounded(prog, &qname, &full_args, steps_left)?;
+            let rv = eval_mir_fn_bounded(prog, &qname, &full_args, steps_left, output)?;
             Ok((rv, None))
         }
         other => Err(format!(

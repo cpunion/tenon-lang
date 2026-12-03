@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Build Tenon from source and verify, run, and test your first program.">
+  <meta name="description" content="Install Tenon on macOS, Linux, or Windows, set up GitHub Actions with setup-tenon, and walk through progressive verification from everyday code to model-checked StateMachines.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Get started — Tenon</title>
+  <title>Getting Started Guide — Tenon</title>
   <link rel="icon" href="../mark.png" type="image/png">
   <link rel="stylesheet" href="../style.css">
   <script src="../site.js" defer></script>
@@ -15,121 +15,255 @@
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
       <a class="brand" href="../" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
-      <div class="nav-links">
-        <a href="../#language">Language</a>
-        <a href="../syntax/">Syntax</a>
-        <a href="./" aria-current="page">Get started</a>
-        <a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a>
-      </div>
+      <ul class="nav-links">
+        <li><a href="../">Overview</a></li>
+        <li><a href="./" aria-current="page">Guide</a></li>
+        <li><a href="../spec/">Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="../stdlib/">Stdlib</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a class="nav-pill" href="../playground/">Playground</a></li>
+        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+      </ul>
+      <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
+    <div id="site-menu" class="nav-drawer" popover="auto">
+      <ul class="nav-drawer-list">
+        <li><a href="../">Overview</a></li>
+        <li><a href="./" aria-current="page">Guide</a></li>
+        <li><a href="../spec/">Language Spec</a></li>
+        <li><a href="../cookbook/">Cookbook</a></li>
+        <li><a href="../stdlib/">Standard Library</a></li>
+        <li><a href="../references/">References</a></li>
+        <li><a href="../playground/">WASM Playground</a></li>
+        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+      </ul>
+    </div>
   </header>
 
   <main id="main" class="container guide-layout">
-    <aside class="guide-aside">
-      <nav aria-label="On this page">
-        <h2>On this page</h2>
-        <a href="#prerequisites">Install prerequisites</a>
-        <a href="#build">Build Tenon</a>
-        <a href="#verify">Check and run</a>
-        <a href="#diagnostic">Read a diagnostic</a>
-        <a href="#native">Build a native executable</a>
-        <a href="#next">Keep exploring</a>
+    <aside class="guide-aside" aria-label="Guide contents">
+      <nav>
+        <h2>Getting Started</h2>
+        <a href="#install">1. Install Tenon</a>
+        <a href="#ci-action">2. GitHub Action</a>
+        <a href="#first-program">3. First Verified Program</a>
+        <a href="#progressive">4. Progressive Verification</a>
+        <a href="#ghost-and-mc">5. Model Checking &amp; Ghost</a>
+        <a href="#diagnostics">6. Diagnostics &amp; Repro Tests</a>
+        <a href="#editor-lsp">7. Editor &amp; LSP Setup</a>
+        <a href="#next">8. Next Steps</a>
       </nav>
     </aside>
 
-    <article class="guide-article">
+    <div class="guide-content">
       <div class="guide-intro">
-        <h1>Get started</h1>
-        <p>Build the Tenon compiler and run a program whose type describes a range of valid values.</p>
+        <p class="eyebrow">Onboarding Guide</p>
+        <h1>From zero to verified native binaries</h1>
+        <p>Install a pre-built release archive or compile from source, verify your first refinement contract, and graduate smoothly to executable <code>StateMachine</code> model checking and LLVM AOT builds.</p>
       </div>
 
-      <section id="prerequisites" class="guide-section">
-        <h2>Install prerequisites</h2>
-        <p>Install <a href="https://rustup.rs/">stable Rust with rustup</a>. The main CI builds run on Linux x86-64 and macOS on Apple Silicon. Use the commands for your system, then check that <code>z3</code> and <code>clang</code> are on your <code>PATH</code>.</p>
-        <div class="platform-grid">
-          <div class="command-card">
-            <div class="command-header"><span>Ubuntu</span><button type="button" class="copy-button" data-copy="install-ubuntu" hidden>Copy</button></div>
-          <pre><code id="install-ubuntu">sudo apt-get update
-sudo apt-get install -y z3 clang llvm \
-  libsqlite3-dev libssl-dev \
-  libcurl4-openssl-dev</code></pre>
-          </div>
-          <div class="command-card">
-            <div class="command-header"><span>macOS with Homebrew</span><button type="button" class="copy-button" data-copy="install-macos" hidden>Copy</button></div>
-          <pre><code id="install-macos">brew install z3 llvm
-llvm_bin="$(brew --prefix llvm)/bin"
-export PATH="$llvm_bin:$PATH"</code></pre>
-          </div>
-        </div>
-      </section>
+      <section class="guide-section" id="install">
+        <h2>1. Install Tenon</h2>
+        <p>Pre-built multi-platform archives ship for <strong>macOS (Apple Silicon &amp; Intel)</strong>, <strong>Linux (x86_64 &amp; ARM64, plus <code>.deb</code>/<code>.rpm</code>)</strong>, and <strong>Windows (x86_64 MSVC)</strong>, each verified against <code>SHA256SUMS.txt</code>. You can also try Tenon instantly with zero install in the <a href="../playground/">Pure-WASM Playground</a>.</p>
 
-      <section id="build" class="guide-section">
-        <h2>Build Tenon</h2>
-        <div class="command-card">
-          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="build-cli" hidden>Copy</button></div>
-          <pre><code id="build-cli">git clone https://github.com/cpunion/tenon-lang.git
+        <div class="tabs-shell" data-tabs>
+          <div class="tab-bar" role="tablist" aria-label="Installation methods">
+            <button type="button" role="tab" aria-selected="true" aria-controls="inst-sh">macOS / Linux Script</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="inst-ps">Windows PowerShell</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="inst-pkg">Homebrew / WinGet / Gemfury</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="inst-src">Build from Source</button>
+          </div>
+
+          <div id="inst-sh" class="tab-panel" role="tabpanel">
+            <div class="command-card">
+              <div class="command-header">
+                <span>SHA-256 verified installer (installs <code>tenon</code> + <code>std/</code> into <code>~/.tenon</code>)</span>
+                <button class="copy-button" type="button" data-copy="cmd-sh" hidden>Copy</button>
+              </div>
+              <pre><code id="cmd-sh">curl -fsSL https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.sh | sh
+
+# Optional: pin a pre-release tag or install system Z3 + LLVM for L1 SMT &amp; AOT builds
+# TENON_VERSION=v0.1.0-alpha.1 curl -fsSL .../install.sh | sh
+# macOS: brew install z3 llvm
+# Ubuntu/Debian: sudo apt-get install -y z3 llvm clang</code></pre>
+            </div>
+          </div>
+
+          <div id="inst-ps" class="tab-panel" role="tabpanel" hidden>
+            <div class="command-card">
+              <div class="command-header">
+                <span>Windows PowerShell installer (x86_64 MSVC, SHA-256 verified)</span>
+                <button class="copy-button" type="button" data-copy="cmd-ps" hidden>Copy</button>
+              </div>
+              <pre><code id="cmd-ps">irm https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.ps1 | iex
+
+# Optional: pin a pre-release version
+# $env:TENON_VERSION = "v0.1.0-alpha.1"; irm .../install.ps1 | iex</code></pre>
+            </div>
+          </div>
+
+          <div id="inst-pkg" class="tab-panel" role="tabpanel" hidden>
+            <div class="command-card">
+              <div class="command-header">
+                <span>Package managers (manifests &amp; automation under <code>packaging/</code>)</span>
+                <button class="copy-button" type="button" data-copy="cmd-pkg" hidden>Copy</button>
+              </div>
+              <pre><code id="cmd-pkg"># Homebrew (formula ready in packaging/homebrew/tenon.rb for tenon-lang/homebrew-tap)
+brew tap tenon-lang/tap
+brew install tenon
+
+# WinGet (manifests ready in packaging/winget/)
+winget install TenonLang.Tenon
+
+# Linux .deb / .rpm via GitHub Releases or Gemfury (fury.io)
+curl -LO https://github.com/cpunion/tenon-lang/releases/download/v0.1.0-alpha.1/tenon_0.1.0-alpha.1_amd64.deb
+sudo dpkg -i tenon_0.1.0-alpha.1_amd64.deb</code></pre>
+            </div>
+          </div>
+
+          <div id="inst-src" class="tab-panel" role="tabpanel" hidden>
+            <div class="command-card">
+              <div class="command-header">
+                <span>Build from source (Rust 1.85+ / Edition 2024, Z3, LLVM)</span>
+                <button class="copy-button" type="button" data-copy="cmd-src" hidden>Copy</button>
+              </div>
+              <pre><code id="cmd-src">git clone https://github.com/cpunion/tenon-lang.git
 cd tenon-lang
-cargo build --release --bin tenon</code></pre>
+cargo build --release --bin tenon
+./target/release/tenon --version</code></pre>
+            </div>
+          </div>
         </div>
-        <p>Run the remaining commands from the repository root.</p>
       </section>
 
-      <section id="verify" class="guide-section">
-        <h2>Check and run a program</h2>
-        <p>Open <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/percent.tn"><code>examples/refinements/percent.tn</code></a>. Its <code>Percent</code> type constrains an integer to the range from 0 through 100. Tenon checks that <code>42</code> can enter <code>remaining</code> and that the subtraction always returns a value within the same range.</p>
+      <section class="guide-section" id="ci-action">
+        <h2>2. Automate CI with <code>setup-tenon</code></h2>
+        <p>Add Tenon verification, testing, and model checking to any GitHub Actions workflow using the repository's composite action (also packaged standalone in <code>packaging/setup-tenon/</code> for <code>tenon-lang/setup-tenon@v1</code>):</p>
         <div class="command-card">
-          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="check-run" hidden>Copy</button></div>
-          <pre><code id="check-run">./target/release/tenon check examples/refinements/percent.tn
-./target/release/tenon run examples/refinements/percent.tn
-./target/release/tenon test examples/refinements/percent.tn</code></pre>
+          <div class="command-header">
+            <span>.github/workflows/verify.yml</span>
+            <button class="copy-button" type="button" data-copy="cmd-gha" hidden>Copy</button>
+          </div>
+          <pre><code id="cmd-gha">steps:
+  - uses: actions/checkout@v4
+  - uses: cpunion/tenon-lang/.github/actions/setup-tenon@main
+    with:
+      version: v0.1.0-alpha.1
+      install-z3: "true"
+      install-llvm: "false"
+  - run: tenon check src/main.tn
+  - run: tenon test .</code></pre>
         </div>
-        <p><code>check</code> proves two obligations. <code>run</code> executes the program and prints <code>58</code>. <code>test</code> runs the boundary test in the same file.</p>
       </section>
 
-      <section id="diagnostic" class="guide-section">
-        <h2>Read a diagnostic</h2>
-        <p>Make a copy of the example with <code>remaining(120)</code> as the call. The command below keeps the original file intact.</p>
+      <section class="guide-section" id="first-program">
+        <h2>3. Your First Verified Program</h2>
+        <p>Save the following file as <code>percent.tn</code>. It defines a refined integer subtype <code>Percent</code> and a pure function whose return type is proved statically in L0:</p>
         <div class="command-card">
-          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="check-invalid" hidden>Copy</button></div>
-          <pre><code id="check-invalid">work=$(mktemp -d)
-sed 's/remaining(42)/remaining(120)/' examples/refinements/percent.tn &gt; "$work/percent.tn"
-./target/release/tenon check "$work/percent.tn"</code></pre>
-        </div>
-        <div class="diagnostic-note">
-          <code>E0410</code>
-          <p>The argument <code>used</code> violates <code>Percent</code>. The diagnostic points at the call and explains that <code>120 &lt;= 100</code> is false.</p>
-        </div>
-      </section>
+          <div class="command-header">
+            <span>percent.tn</span>
+            <div style="display:flex;gap:.45rem;">
+              <a class="term-btn" href="../playground/#preset=refinements">Open in Playground &rarr;</a>
+              <button class="copy-button" type="button" data-copy="cmd-first" hidden>Copy</button>
+            </div>
+          </div>
+          <pre><code id="cmd-first">pub type Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100
 
-      <section id="native" class="guide-section">
-        <h2>Build a native executable</h2>
-        <p><code>build</code> runs verification before compiling with LLVM. The executable prints the same result.</p>
+pub pure fn remaining(used Percent) Percent {
+    100 - used
+}
+
+pub fn main() Int {
+    let left Percent = remaining(42)
+    let _ = print_int(left)
+    0
+}</code></pre>
+        </div>
+
         <div class="command-card">
-          <div class="command-header"><span>Shell</span><button type="button" class="copy-button" data-copy="build-native" hidden>Copy</button></div>
-          <pre><code id="build-native">work=$(mktemp -d)
-./target/release/tenon build examples/refinements/percent.tn -o "$work/percent"
-"$work/percent"</code></pre>
+          <div class="command-header">
+            <span>Check, run with Cranelift JIT, or build a native LLVM AOT binary</span>
+            <button class="copy-button" type="button" data-copy="cmd-run" hidden>Copy</button>
+          </div>
+          <pre><code id="cmd-run">tenon check percent.tn                 # Static L0/L1 verification
+tenon run percent.tn                   # Fast Cranelift JIT execution (prints 58)
+tenon build --opt O3 -o percent percent.tn &amp;&amp; ./percent   # Native LLVM AOT binary</code></pre>
         </div>
       </section>
 
-      <section id="next" class="guide-section">
-        <h2>Keep exploring</h2>
-        <ul class="guide-links">
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/date_and_odd.tn">Write function contracts and record invariants</a></li>
-          <li><a href="https://github.com/cpunion/tenon-lang/tree/main/examples/modules_demo">Organize code into packages and tests</a></li>
-          <li><a href="https://github.com/cpunion/tenon-lang/blob/main/docs/gpu-bounded-execution.md">Read the GPU execution guide</a></li>
-          <li><a href="https://github.com/cpunion/tenon-lang/tree/main/editors/vscode">Set up the VS Code extension</a></li>
+      <section class="guide-section" id="progressive">
+        <h2>4. Progressive Verification: 4 Levels</h2>
+        <ul>
+          <li><strong>Level 0 (Ordinary Tenon)</strong> — Write standard records, enums, <code>match</code>, loops, and collections with zero verification annotations.</li>
+          <li><strong>Level 1 (Refinements &amp; Contracts)</strong> — Add <code>where</code> predicates, <code>requires</code>, and <code>ensures</code>. Discharged automatically in L0 algebra + L1 Z3/cvc5, eliminating runtime bounds/overflow checks.</li>
+          <li><strong>Level 2 (Code-as-Verification)</strong> — Implement <code>StateMachine</code> on a real production record and annotate <code>@model_check(...)</code> for exhaustive Shared-MIR BFS + Tarjan-SCC <code>WF</code>/<code>SF</code> liveness.</li>
+          <li><strong>Level 3 (Systems, GPU &amp; Proof Audit)</strong> — Add <code>@no_heap_alloc</code>, <code>@fip</code>, <code>@repr(C)</code>, <code>@kernel</code> (Metal/CUDA/Vulkan/WGSL/ROCm), and audit proof certificates with <code>tenon verify-proofs</code>.</li>
         </ul>
-        <p>Tenon is under active development. Use <code>./target/release/tenon --help</code> to see the commands supported by your build.</p>
       </section>
-    </article>
+
+      <section class="guide-section" id="ghost-and-mc">
+        <h2>5. Executable Model Checking &amp; Erased <code>ghost</code> Fields</h2>
+        <p>Unlike external TLA+ specifications that drift from production code, Tenon verifies the exact <code>impl StateMachine</code> MIR lowered to Cranelift and LLVM. When a safety invariant needs history state (such as <code>ever_settled</code> or <code>ever_revoked</code>), mark the field <code>ghost</code>:</p>
+        <ul>
+          <li><strong>Non-interference (<code>E0703</code>)</strong>: Production branches, loops, return values, and non-ghost writes are statically forbidden from reading <code>ghost</code> fields.</li>
+          <li><strong>Runtime erasure</strong>: Cranelift JIT, LLVM AOT, C headers, and polyglot bindings completely strip <code>ghost</code> fields from struct layouts (0 runtime bytes).</li>
+          <li><strong>Non-vacuous negative controls</strong>: Pair a mutated init with <code>baseline = verify_safe</code> and <code>expect_violation = "..."</code> so Tenon confirms <code>fault_traversed = true</code>.</li>
+        </ul>
+        <div class="callout callout-ok">
+          <strong>Try it now in your browser</strong>
+          <p>Run the live <a href="../playground/#preset=state-machine">StateMachine + ghost preset</a> or inspect the full 1,846-state industrial <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/protocols/effect_budget_protocol.tn"><code>EffectBudgetProtocol</code></a> in the repository.</p>
+        </div>
+      </section>
+
+      <section class="guide-section" id="diagnostics">
+        <h2>6. Diagnostics &amp; Counterexample-to-Test</h2>
+        <p>When a contract fails, Tenon prints the exact violated predicate, source line, and a concrete counterexample model (business variable names, never raw SSA temporaries):</p>
+        <div class="diagnostic-note">
+          <code>E0410: argument `used` of `remaining` violates refinement type `Percent`</code>
+          <p>Use <code>tenon check --emit-repro-test repro_test.tn file.tn</code> to automatically turn any Z3 counterexample into a runnable regression <code>test fn</code>.</p>
+        </div>
+      </section>
+
+      <section class="guide-section" id="editor-lsp">
+        <h2>7. Editor &amp; LSP Setup</h2>
+        <p>Tenon ships a built-in Language Server Protocol (LSP) server providing real-time L0/L1 proof badges, counterexample diagnostics, go-to-definition, hover types, and formatting, plus a VS Code extension under <code>editors/vscode/</code>.</p>
+        <div class="command-card">
+          <div class="command-header">
+            <span>Launch Tenon LSP or format files</span>
+            <button class="copy-button" type="button" data-copy="cmd-lsp" hidden>Copy</button>
+          </div>
+          <pre><code id="cmd-lsp">tenon lsp                      # Start LSP over stdio
+tenon fmt src/main.tn          # Format source canonically
+tenon fmt --check src/main.tn  # CI formatting check</code></pre>
+        </div>
+      </section>
+
+      <section class="guide-section" id="next">
+        <h2>8. Next Steps</h2>
+        <ul class="guide-links">
+          <li><a href="../playground/">Experiment live in the Pure-WASM Browser Playground</a></li>
+          <li><a href="../cookbook/">Browse 8 practical recipes in the Tenon Cookbook</a></li>
+          <li><a href="../spec/">Read the complete Language Specification</a></li>
+          <li><a href="../stdlib/">Explore all 21 Standard Library namespaces</a></li>
+          <li><a href="../references/">Look up CLI flags, error codes, attributes, and ADRs</a></li>
+        </ul>
+      </section>
+    </div>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
       <a class="brand" href="../"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="footer-links">
+        <a href="../">Overview</a>
+        <a href="../spec/">Spec</a>
+        <a href="../cookbook/">Cookbook</a>
+        <a href="../stdlib/">Stdlib</a>
+        <a href="../references/">References</a>
+        <a href="../playground/">Playground</a>
+      </div>
       <span>Open source under the MIT License.</span>
-      <a href="https://github.com/cpunion/tenon-lang">GitHub repository</a>
     </div>
   </footer>
 </body>

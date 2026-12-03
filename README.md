@@ -1,90 +1,150 @@
 # Tenon
 
-**A systems programming language with refinement types and compile-time verification.**
+**Ordinary code. Machine-checked before runtime.**
 
-[Website](https://cpunion.github.io/tenon-lang/) · [Getting started](https://cpunion.github.io/tenon-lang/guide/) · [Examples](examples/) · [MIT License](LICENSE)
+[![CI](https://github.com/cpunion/tenon-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/cpunion/tenon-lang/actions/workflows/ci.yml)
+[![Website & WASM Playground](https://img.shields.io/badge/docs%20%26%20WASM%20playground-live-a9441d)](https://cpunion.github.io/tenon-lang/playground/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-266037)](LICENSE)
 
-Tenon lets you express which values are valid and what a function promises to return. The compiler checks those properties before running or building a program. You can run the same source with the Cranelift JIT during development and compile it to a native executable with LLVM.
+Tenon is an open-source, zero-GC systems, GPU, and AI programming language built around **progressive formal verification** and **Code-as-Verification**. Write clean, everyday code with zero extra syntax — then layer on refinement types, executable `StateMachine` model checking, erased `ghost` proofs, and single-source GPU kernels on the **exact same Shared-MIR** that compiles to Cranelift JIT, LLVM AOT, WebAssembly, and five GPU backends.
 
-## A type that carries a constraint
+- **[Try the Pure-WASM Browser Playground](https://cpunion.github.io/tenon-lang/playground/)** — real Rust Tenon compiler (`tenon-syntax` + `tenon-mir` + `tenon-verify`) running 100% client-side in WebAssembly (zero backend server)
+- **[Getting Started Guide](https://cpunion.github.io/tenon-lang/guide/)** · **[Language Specification](https://cpunion.github.io/tenon-lang/spec/)** · **[Cookbook](https://cpunion.github.io/tenon-lang/cookbook/)** · **[Standard Library (21 namespaces)](https://cpunion.github.io/tenon-lang/stdlib/)** · **[References](https://cpunion.github.io/tenon-lang/references/)**
+
+---
+
+## Five Orthogonal Capabilities
+
+| Pillar | Syntax / Primitives | What Tenon Guarantees |
+|---|---|---|
+| **1. Progressive Refinements & Contracts** | `where`, `requires`, `ensures`, `as?` | Fast **L0** algebraic proofs in microseconds + Fail-Closed **L1 Z3/cvc5** SMT with independently replayable `.smt2` proof certificates (`tenon verify-proofs`). Eliminates runtime bounds/overflow checks in MIR. |
+| **2. Code-as-Verification (Zero TLA+ Drift)** | `impl StateMachine`, `@model_check`, `ghost`, `protocol state_machine` | Exhaustive **Shared-MIR** BFS safety + **Tarjan-SCC `WF`/`SF` temporal liveness**, paired non-vacuous negative controls (`baseline = ...`, `fault_traversed = true`), and contextual `ghost` fields checked for non-interference (`E0703`) and **erased to 0 bytes** in Cranelift & LLVM. |
+| **3. Zero-GC Perceus Systems & Self-Hosting** | Perceus RC, `mutate`, `@fip`, `@no_heap_alloc`, `@arena`, `@repr(C)` | Deterministic zero-GC memory safety without lifetime syntax; compile-time in-place reuse (`@fip`); Cranelift JIT + LLVM AOT + Wasm32; **Stage-3 → Stage-4 bit-exact self-hosting compiler bootstrap (0% Rust)**. |
+| **4. Verified Single-Source GPU & Multimodal AI** | `@kernel`, `@gpu_struct`, `@gpu_graph`, `GpuModule`, `SimdVec` | Static bounds & cross-thread write-disjointness proofs compiling one `.tn` kernel to **Metal (MSL), CUDA, Vulkan SPIR-V, WGSL, and AMD ROCm HIP**. |
+| **5. Schema Evolution Lenses & Polyglot FFI** | `evolution`, `lock_lattice`, `@acquires`, `@export` | SMT-proved lossless bidirectional schema migrations + expand/contract SQL; static deadlock freedom; zero-copy Python N-D DLPack, C++17, Safe Rust, and ABI JSON bindings. |
+
+---
+
+## Proven on Real Multimodal AI & Industrial Protocols
+
+### Unified 100% Pure-Tenon Metal AI Engine (`1,156.7 KiB` binary, `Perceus live_objects = 0`, zero Python/PyTorch/ONNX runtime)
+
+Measured on Apple M4 Max (`apps/tenon-ai-bench/`), verified with staged parity against PyTorch MPS/CPU and Apple MLX:
+
+| Workload | Model | Parity vs Reference | Cold Start | Warm Speed | Peak RSS | Highlight |
+|---|---|---|---:|---:|---:|---|
+| **Multimodal VLM** | `SmolVLM2-500M` (SigLIP + PixelShuffle + SmolLM2-360M) | **64/64 exact tokens (100%)**, cos `0.999998` | **556 ms** | **260 tok/s** (`39.5 ms` TTFT) | **103.4 MiB** | **14× lower RSS** than MLX, **32× lower** & **5.1× faster** than PyTorch MPS |
+| **Speech Synthesis (TTS)** | `Kokoro-82M` (24 kHz WAV, Pure-Tenon G2P) | **100% duration match**, Mel cos `0.999981` | **286.5 ms** | **87.6× RT** (`70.8 ms`) | **485.9 MiB** | **4.0× faster** than PyTorch MPS; 0.04 ms G2P (zero espeak) |
+| **Speech Recognition (ASR)** | `Whisper-Tiny` (Pure-Tenon WAV + STFT + Mel) | **28/28 & 91/91 exact tokens (0% WER)** | **~190 ms** | **123.4× RT** (`89.1 ms`) | **147.6 MiB** | 116 formally verified `@kernel` Metal shaders |
+
+### Industrial Code-as-Verification (`examples/protocols/effect_budget_protocol.tn`)
+
+- **1,846 distinct reachable states** — 1:1 exact state-space parity with TLC 2.19 across 2 concurrent workers, lease expiry, reservation TTL, and SIGKILL crash cutpoint between two-phase settlement & mark-settled.
+- Proves all **7 safety invariants** + `leads_to = [(effect_started, terminal_and_settled)]` under mixed `WF` + `SF(FlushMarkSettled)` and catches all **3 negative controls** (`fault_traversed = true`), while erasing `ghost ever_settled Bool` completely from Cranelift JIT & LLVM AOT structs (`size_of == 128`, `0` ghost symbols in LLVM IR).
+
+---
+
+## Quick Example: Code-as-Verification + Erased `ghost` Field
 
 ```tenon
-type Percent = Int where 0 <= self && self <= 100
-
-pure fn remaining(used Percent) Percent {
-    100 - used
+pub record Lease {
+    owner Int
+    epoch Int
+    allow_reopen_bug Bool
+    ghost ever_revoked Bool   // checked by E0703; erased to 0 bytes in JIT & AOT
 }
 
-pub fn main() Int {
-    let _ = print_int(remaining(42))
-    0
+pub pure fn revoked_never_reacquires(s Lease) Bool {
+    !(s.ever_revoked && s.owner == 1)
 }
+
+@model_check(
+    init = init_safe,
+    events = lease_events,
+    invariants = [revoked_never_reacquires],
+    max_states = 128
+)
+pub pure fn verify_lease_safe() Bool { true }
+
+@model_check(
+    baseline = verify_lease_safe,
+    init = init_buggy,
+    events = lease_events,
+    invariants = [revoked_never_reacquires],
+    expect_violation = "revoked_never_reacquires",
+    max_states = 128
+)
+pub pure fn verify_lease_reopen_bug_caught() Bool { true }
 ```
 
-`Percent` describes an integer from 0 through 100. Tenon checks the input to `remaining` and proves that its return value is also a `Percent`. The program prints `58`. Change `42` to `120` and the checker reports `E0410` at the call site. The [complete example](examples/refinements/percent.tn) also includes a test of both boundaries.
+👉 **[Run this exact program live in the Pure-WASM Playground](https://cpunion.github.io/tenon-lang/playground/#preset=state-machine)**
 
-## Build and run
+---
 
-The main CI builds run on Linux x86-64 and macOS on Apple Silicon. Start with the [stable Rust toolchain](https://rustup.rs/), Z3, and LLVM/Clang.
+## Installation
 
-**Ubuntu**
+### Pre-Built Multi-Platform Releases (macOS ARM64/x64, Linux x64/ARM64, Windows x64)
 
-```sh
-sudo apt-get update
-sudo apt-get install -y z3 clang llvm \
-  libsqlite3-dev libssl-dev libcurl4-openssl-dev
+```bash
+# macOS & Linux (SHA-256 verified installer -> ~/.tenon/bin)
+curl -fsSL https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.sh | sh
 ```
 
-**macOS with Homebrew**
-
-```sh
-brew install z3 llvm
-llvm_bin="$(brew --prefix llvm)/bin"
-export PATH="$llvm_bin:$PATH"
+```powershell
+# Windows PowerShell (x86_64 MSVC, SHA-256 verified)
+irm https://raw.githubusercontent.com/cpunion/tenon-lang/main/packaging/install.ps1 | iex
 ```
 
-From a checkout of the repository:
+Also ready for **Homebrew** (`packaging/homebrew/tenon.rb`), **WinGet** (`packaging/winget/`), and **Linux `.deb`/`.rpm` + Gemfury (`fury.io`)** (`packaging/fury/`). See [docs/org-migration-and-release.md](docs/org-migration-and-release.md).
 
-```sh
+### GitHub Actions (`setup-tenon`)
+
+```yaml
+steps:
+  - uses: actions/checkout@v4
+  - uses: cpunion/tenon-lang/.github/actions/setup-tenon@main
+    with:
+      version: v0.1.0-alpha.1
+      install-z3: "true"
+  - run: tenon check src/main.tn
+  - run: tenon test .
+```
+
+### Build from Source
+
+Requires Rust 1.85+ (Edition 2024), `z3` (for L1 SMT proofs), and LLVM/Clang (for `tenon build` AOT):
+
+```bash
 git clone https://github.com/cpunion/tenon-lang.git
 cd tenon-lang
 cargo build --release --bin tenon
 
 ./target/release/tenon check examples/refinements/percent.tn
 ./target/release/tenon run examples/refinements/percent.tn
-./target/release/tenon test examples/refinements/percent.tn
+./target/release/tenon modelcheck examples/protocols/effect_budget_protocol.tn
+./target/release/tenon build --opt O3 -o /tmp/percent examples/refinements/percent.tn
 ```
 
-To build and run a native executable:
+---
 
-```sh
-./target/release/tenon build examples/refinements/percent.tn -o /tmp/tenon-percent
-/tmp/tenon-percent
-```
+## Repository Map
 
-## Explore the language
+| Directory | Contents |
+|---|---|
+| `crates/tenon-syntax` | Lexer, parser, AST, hygienic `quote` / `comptime`, derives, `LayoutEngine`, canonical formatter |
+| `crates/tenon-mir` | Unified typed SSA/CFG MIR, static verifier, last-use move & FBIP reuse passes, reference evaluator |
+| `crates/tenon-verify` | L0 algebraic verifier, L1 Z3/cvc5 SMT + proof certificates, `ghost` `E0703`, Shared-MIR BFS + Tarjan-SCC model checker, evolution lenses, GPU write-disjointness |
+| `crates/tenon-codegen` | Cranelift JIT, LLVM AOT, Wasm32, 5-backend GPU shader codegen, C/Python/C++/Rust bindings |
+| `crates/tenon-wasm-playground` | Zero-server `wasm32-unknown-unknown` compiler powering `site/playground/` |
+| `crates/tenon-cli`, `tenon-rt`, `tenon-dist`, `tenon-llm` | Main CLI + LSP server, Perceus C runtime, distributed runtime, local LLM runner |
+| `std/` | 21 Pure-Tenon stdlib namespaces (`core`, `collections`, `math`, `simd`, `gpu`, `nn`, `os`, `net`, `web`, `db`, `encoding`, `crypto`, `sync`, `ui`, `interop`, `testing`, ...) |
+| `packages/` & `apps/` | Standalone ecosystem workspaces (`tenon-ai`, `tenon-web`, `tenon-desktop`, `tenon-game`) & industrial apps (`tenon-ai-bench`, `prism-tempo`, `tenon-forge`, `tenon-ai-studio`) |
+| `site/` | Multi-page documentation website & Pure-WASM Playground deployed via GitHub Pages |
+| `packaging/` & `.github/actions/setup-tenon` | Multi-platform release scripts, Homebrew, WinGet, Gemfury `.deb`/`.rpm`, and `setup-tenon` GitHub Action |
+| `docs/` & `docs/adr/` | Deep architecture specifications and ADRs `0001`–`0008` |
 
-| What you want to do | Start here |
-| --- | --- |
-| Express invariants across fields and functions | [Calendar, parity, and transfer example](examples/refinements/date_and_odd.tn) |
-| Organize and test a project | [Packages, imports, and compile-time evaluation](examples/modules_demo/) |
-| Run a verified tensor graph | [Linear layer with ReLU](examples/gpu/linear_relu.tn) and the [GPU execution guide](docs/gpu-bounded-execution.md) |
-| Explore protocol invariants across state transitions | [Fenced lease example](examples/protocols/fenced_lease.tn) |
-| Use Tenon from your editor | [VS Code extension](editors/vscode/) and `tenon lsp` |
+---
 
-The CLI also provides `tenon fmt`, `tenon new`, and `tenon doc`. Run `tenon --help` for the complete command list.
+## License
 
-## Project status
-
-Tenon is under active development. The examples above run from source. Check the GPU execution guide for the supported graph shapes, backend policies, and device-specific results. The verifier checks the properties expressed in the program and reports obligations it cannot prove.
-
-- [Verification design](docs/03-formal-verification-engine.md) and [type system notes](docs/02-type-system-and-refinements.md)
-- [Standard library](std/) and [architecture decisions](docs/adr/)
-- [Language design review: hygienic quote, generic refinements and transition coverage](docs/adr/0004-quote-refinements-and-state-machines.md)
-- [Numerical computing, neural networks and cross-platform execution (design draft, 中文)](docs/numerics-and-ml-portability.md)
-- [Benchmark commands and reports](benchmarks/)
-- [Historical project overview](https://github.com/cpunion/tenon-lang/blob/62f6de461c13ed27adf5409c4a36d72b9e3a491c/README.md), including the original design notes and validation record
-
-## Contributing
-
-Run `cargo test --workspace` before opening a pull request. For compiler changes, include a small `.tn` program that demonstrates the behavior and the command used to check it. [Open an issue](https://github.com/cpunion/tenon-lang/issues/new) for bugs or language design discussions.
+MIT — see [LICENSE](LICENSE).

@@ -1,8 +1,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use tenon_syntax::*;
@@ -91,6 +93,7 @@ pub(crate) fn simplified_z3_check(script: &str) -> Option<String> {
 
 // Only remove standalone Z3 tuning commands with an unsigned integer value.
 // Assertions, check-sat commands and every other byte retain their original order.
+#[cfg(not(target_arch = "wasm32"))]
 fn without_z3_tuning(input: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(input).ok()?;
     let clean: String = text.split_inclusive('\n').filter(|line| {
@@ -101,6 +104,7 @@ fn without_z3_tuning(input: &[u8]) -> Option<Vec<u8>> {
     (clean.len() != input.len()).then(|| clean.into_bytes())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn replay_certificate(
     solver: &str,
     is_cvc5: bool,
@@ -130,6 +134,15 @@ fn replay_certificate(
 /// 1. Validates SHA-256 integrity of every `.smt2` file against `proof_manifest.json`.
 /// 2. Invokes standalone external solver (`z3`, `cvc5`, or `auto`) on every `.smt2` file
 ///    and verifies it outputs `unsat` with exit code 0.
+#[cfg(target_arch = "wasm32")]
+pub fn verify_proof_certificates_dir(
+    _dir: &std::path::Path,
+    _solver: &str,
+) -> Result<ProofAuditReport, String> {
+    Err("independent SMT proof auditing requires a native z3/cvc5 binary (unavailable in browser WASM)".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_proof_certificates_dir(
     dir: &std::path::Path,
     solver: &str,
@@ -309,11 +322,18 @@ const VC_CACHE_FILENAME: &str = "vc_cache_v8.tsv";
 const MAX_VC_DISK_ENTRIES: usize = 8192;
 
 fn disk_cache_path() -> Option<PathBuf> {
-    if std::env::var_os("TENON_NO_DISK_CACHE").is_some() {
+    #[cfg(target_arch = "wasm32")]
+    {
         return None;
     }
-    let cwd = std::env::current_dir().ok()?;
-    Some(cwd.join(".tenon-cache").join(VC_CACHE_FILENAME))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if std::env::var_os("TENON_NO_DISK_CACHE").is_some() {
+            return None;
+        }
+        let cwd = std::env::current_dir().ok()?;
+        Some(cwd.join(".tenon-cache").join(VC_CACHE_FILENAME))
+    }
 }
 
 fn encode_vc_tsv(map: &BTreeMap<String, SmtOutcome>) -> String {
@@ -451,26 +471,33 @@ pub fn vc_cache_len() -> usize {
 /// Solves a batch of independent SMT queries in parallel across OS worker threads
 /// (sharing the thread-safe in-memory & disk VC cache).
 pub fn solve_batch_parallel(queries: &[SmtQuery]) -> Vec<SmtOutcome> {
-    if queries.len() <= 1 {
+    #[cfg(target_arch = "wasm32")]
+    {
         return queries.iter().map(|q| q.solve()).collect();
     }
-    let max_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(2)
-        .min(8)
-        .min(queries.len());
-    let chunk_size = queries.len().div_ceil(max_workers);
-    let mut results: Vec<Vec<SmtOutcome>> = Vec::with_capacity(max_workers);
-    std::thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in queries.chunks(chunk_size) {
-            handles.push(s.spawn(move || chunk.iter().map(|q| q.solve()).collect::<Vec<_>>()));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if queries.len() <= 1 {
+            return queries.iter().map(|q| q.solve()).collect();
         }
-        for h in handles {
-            results.push(h.join().unwrap_or_default());
-        }
-    });
-    results.into_iter().flatten().collect()
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .min(8)
+            .min(queries.len());
+        let chunk_size = queries.len().div_ceil(max_workers);
+        let mut results: Vec<Vec<SmtOutcome>> = Vec::with_capacity(max_workers);
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for chunk in queries.chunks(chunk_size) {
+                handles.push(s.spawn(move || chunk.iter().map(|q| q.solve()).collect::<Vec<_>>()));
+            }
+            for h in handles {
+                results.push(h.join().unwrap_or_default());
+            }
+        });
+        results.into_iter().flatten().collect()
+    }
 }
 
 pub struct SmtQuery {
@@ -1200,6 +1227,7 @@ impl SmtQuery {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_z3_errors<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     lines
         .into_iter()
@@ -1209,12 +1237,14 @@ fn collect_z3_errors<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<String
         .collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct PersistentZ3 {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl PersistentZ3 {
     fn spawn() -> Result<Self, String> {
         let mut child = Command::new("z3")
@@ -1296,6 +1326,7 @@ impl PersistentZ3 {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for PersistentZ3 {
     fn drop(&mut self) {
         let _ = writeln!(self.stdin, "(exit)");
@@ -1305,10 +1336,25 @@ impl Drop for PersistentZ3 {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static Z3_DAEMON: std::cell::RefCell<Option<PersistentZ3>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(target_arch = "wasm32")]
+fn run_z3(_script: &str, _vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
+    SmtOutcome::Unknown(
+        "L1 SMT solver (z3) is unavailable in browser WASM (Fail-Closed); L0 proofs, ghost E0703, and Shared-MIR model checking ran natively — run `tenon check` locally for full Z3/cvc5 discharge"
+            .into(),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn run_z3_oneshot(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
+    run_z3(script, vars)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_z3(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
     // Fast path: reuse thread-local persistent incremental Z3 daemon (`(reset)` + framing, 5-10x faster than spawn!)
     let daemon_res = Z3_DAEMON.with(|cell| {
@@ -1339,6 +1385,7 @@ fn run_z3(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
 
 /// Public one-shot Z3 invocation helper (also directly unit-tested as the fallback when the
 /// persistent Z3 session exits). Never sends `(get-model)` unless Z3 answers `sat`.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_z3_oneshot(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutcome {
     let mut child = match Command::new("z3")
         .args(["-in", "-smt2"])
@@ -1457,6 +1504,7 @@ pub fn run_z3_oneshot(script: &str, vars: &BTreeMap<String, SmtSort>) -> SmtOutc
     outcome
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_smt_bitvec_u64(tok: &str) -> Option<u64> {
     if let Some(b) = tok.strip_prefix("#b") {
         u64::from_str_radix(b, 2).ok()
@@ -1467,6 +1515,7 @@ fn parse_smt_bitvec_u64(tok: &str) -> Option<u64> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn format_z3_fp_value(raw: &str, sort: SmtSort) -> Option<String> {
     let t = raw.trim();
     if t.contains("NaN") {
@@ -1504,6 +1553,7 @@ fn format_z3_fp_value(raw: &str, sort: SmtSort) -> Option<String> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_z3_model(stdout: &str, vars: &BTreeMap<String, SmtSort>) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     let lines: Vec<&str> = stdout.lines().collect();

@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod comptime;
 pub mod derive;
+pub mod fmt;
 pub mod layout;
 pub mod graph_calls;
 pub mod lexer;
@@ -11,6 +12,7 @@ pub mod span;
 pub use ast::*;
 pub use comptime::{ComptimeContext, eval_comptime_in_fn, expand_comptime_and_macros};
 pub use derive::expand_derives;
+pub use fmt::format_tenon_source;
 pub use layout::*;
 pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{

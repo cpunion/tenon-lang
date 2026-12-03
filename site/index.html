@@ -3,131 +3,302 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Tenon is an open-source systems programming language with refinement types, function contracts, and compile-time verification.">
+  <meta name="description" content="Tenon is a zero-GC systems, GPU, and AI programming language with progressive formal verification: refinement types, executable StateMachine model checking, ghost non-interference, and a single verified compiler from Cranelift JIT to LLVM AOT and Metal/CUDA/Vulkan/ROCm.">
   <meta name="theme-color" content="#f8f7f3">
-  <title>Tenon — A systems language with checkable contracts</title>
+  <title>Tenon — Code-as-Verification Systems, GPU &amp; AI Language</title>
   <link rel="icon" href="./mark.png" type="image/png">
   <link rel="stylesheet" href="./style.css">
   <script src="./site.js" defer></script>
+  <script src="./playground/wasm-client.js" defer></script>
+  <script src="./playground/presets.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <nav class="container topbar" aria-label="Main navigation">
       <a class="brand" href="./" aria-label="Tenon home"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
-      <div class="nav-links">
-        <a href="#language">Language</a>
-        <a href="./syntax/">Syntax</a>
-        <a href="./guide/">Get started</a>
-        <a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a>
-      </div>
+      <ul class="nav-links">
+        <li><a href="./" aria-current="page">Overview</a></li>
+        <li><a href="./guide/">Guide</a></li>
+        <li><a href="./spec/">Spec</a></li>
+        <li><a href="./cookbook/">Cookbook</a></li>
+        <li><a href="./stdlib/">Stdlib</a></li>
+        <li><a href="./references/">References</a></li>
+        <li><a class="nav-pill" href="./playground/">Playground</a></li>
+        <li><a class="nav-repo" href="https://github.com/cpunion/tenon-lang">GitHub</a></li>
+      </ul>
+      <button class="nav-toggle" type="button" popovertarget="site-menu" aria-label="Open navigation menu">Menu</button>
     </nav>
+    <div id="site-menu" class="nav-drawer" popover="auto">
+      <ul class="nav-drawer-list">
+        <li><a href="./" aria-current="page">Overview</a></li>
+        <li><a href="./guide/">Guide</a></li>
+        <li><a href="./spec/">Language Spec</a></li>
+        <li><a href="./cookbook/">Cookbook</a></li>
+        <li><a href="./stdlib/">Standard Library</a></li>
+        <li><a href="./references/">References</a></li>
+        <li><a href="./playground/">WASM Playground</a></li>
+        <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
+      </ul>
+    </div>
   </header>
 
   <main id="main">
     <section class="hero">
       <div class="container hero-inner">
         <div class="hero-copy">
-          <p class="eyebrow">A systems programming language</p>
-          <h1>Write constraints.<br>Check them<br><em>before runtime.</em></h1>
-          <p class="hero-summary">Tenon brings refinement types and function contracts into systems programming. Describe what makes a value valid, then verify, run, and compile the same source.</p>
+          <p class="eyebrow">Code-as-Verification Systems Language</p>
+          <h1>Ordinary code.<br>Machine-checked<br><em>before runtime.</em></h1>
+          <p class="hero-summary">Tenon unifies zero-GC systems performance, single-source GPU kernels, and progressive formal verification in one compiler. Write clean everyday code with zero extra ceremony — then opt into refinement types, executable <code>StateMachine</code> model checking, and erased <code>ghost</code> proofs on the exact same MIR that compiles to native machine code.</p>
           <div class="hero-actions">
-            <a class="button button-primary" href="./guide/">Get started</a>
-            <a class="button button-secondary" href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/percent.tn">View example</a>
+            <a class="button button-primary" href="./playground/">Try WASM Playground</a>
+            <a class="button button-secondary" href="./guide/">Get Started</a>
+            <a class="button button-ghost" href="./spec/">Language Spec</a>
           </div>
-          <p class="hero-meta">MIT licensed <span aria-hidden="true"></span> Built from source</p>
+          <p class="hero-meta">
+            MIT licensed <span class="dot" aria-hidden="true"></span>
+            Stage-3/4 self-hosted (0% Rust fixed-point) <span class="dot" aria-hidden="true"></span>
+            Pure-WASM browser compiler
+          </p>
         </div>
 
-        <div class="demo" data-demo>
-          <div class="demo-header">
-            <span class="file-name"><span class="file-mark" aria-hidden="true"></span>percent.tn</span>
-            <button class="copy-button" type="button" data-copy="percent-source" hidden>Copy code</button>
+        <div class="demo" id="hero-demo" data-hero-demo>
+          <div class="demo-tabs" role="tablist" aria-label="Orthogonal capability examples">
+            <button type="button" role="tab" aria-selected="true" data-hero-tab="refinements">Refinements</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="state-machine">StateMachine + ghost</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ghost-leak">E0703 Non-Interference</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="liveness-fairness">WF vs SF Liveness</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" data-hero-tab="ordinary-tenon">Zero-Boilerplate</button>
           </div>
-          <div class="demo-source" id="percent-panel" role="region" aria-label="Tenon percentage example">
-            <pre><code id="percent-source"><span class="kw">type</span> <span class="ty">Percent</span> = <span class="ty">Int</span> <span class="kw">where</span> <span class="num">0</span> &lt;= <span class="kw">self</span> &amp;&amp; <span class="kw">self</span> &lt;= <span class="num">100</span>
-
-<span class="kw">pure fn</span> <span class="fn">remaining</span>(used <span class="ty">Percent</span>) <span class="ty">Percent</span> {
-    <span class="num">100</span> - used
-}
-
-<span class="kw">pub fn</span> <span class="fn">main</span>() <span class="ty">Int</span> {
-    <span class="kw">let</span> _ = print_int(remaining(<span class="num" data-demo-value>42</span>))
-    <span class="num">0</span>
-}</code></pre>
+          <div class="demo-header">
+            <span class="file-name"><span class="file-mark" aria-hidden="true"></span><span id="hero-filename">refinements.tn</span></span>
+            <div style="display:flex;gap:.45rem;flex-wrap:wrap;">
+              <button class="term-btn" type="button" id="hero-run-wasm">Verify live in WASM</button>
+              <a class="term-btn" id="hero-open-pg" href="./playground/#preset=refinements">Open in Playground &rarr;</a>
+            </div>
+          </div>
+          <div class="demo-source" role="region" aria-label="Interactive Tenon code sample">
+            <pre><code id="hero-code"></code></pre>
           </div>
           <div class="demo-result">
             <div class="demo-result-bar">
-              <code><span class="prompt" aria-hidden="true">$</span> tenon check percent.tn</code>
-              <div class="switcher" role="group" aria-label="Example input" hidden data-demo-switch>
-                <button type="button" aria-pressed="true" data-input="42">Valid</button>
-                <button type="button" aria-pressed="false" data-input="120">Out of range</button>
-              </div>
+              <code id="hero-cmd"><span class="prompt" aria-hidden="true">$</span> tenon check refinements.tn</code>
+              <span class="badge badge-info" id="hero-wasm-pill" style="font-size:.74rem;">Pure-WASM compiler ready</span>
             </div>
-            <div class="result-output" aria-live="polite">
-              <p data-demo-pass><strong>PASS</strong> <span>2 checks proved. Run it to print <code>58</code>.</span></p>
-              <p data-demo-fail hidden><strong>E0410</strong> <span>Argument <code>used</code> violates <code>Percent</code>. <code>120 &lt;= 100</code> is false.</span></p>
+            <div class="result-output" id="hero-output" aria-live="polite">
+              <p><strong>PASS</strong> <span>Click <em>Verify live in WASM</em> to run the real Rust Tenon verifier right in this browser tab.</span></p>
             </div>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section language-section" id="language">
+    <section class="section section-white" id="pillars">
       <div class="container">
         <div class="section-intro">
-          <h2>From a type to a tested program</h2>
-          <p>Start with a property you want to hold. Tenon checks it at the places where your code depends on it.</p>
+          <h2>Five orthogonal capabilities, one unified core</h2>
+          <p>Every feature in Tenon is designed to compose cleanly without forcing proof boilerplate onto everyday code — and every syntax construct maps to one shared typed SSA MIR.</p>
         </div>
-        <div class="language-grid">
-          <article>
-            <code class="language-token">where</code>
-            <h3>Describe valid values</h3>
-            <p>Refine a base type with a predicate. Use the resulting type in parameters, return values, and record fields.</p>
+        <div class="pillars-grid">
+          <article class="pillar-card">
+            <span class="language-token">where · requires · ensures</span>
+            <h3>1. Progressive Refinement Contracts</h3>
+            <p>Attach domain predicates directly to types, records, and function signatures. Fast algebraic proofs discharge in microseconds in <strong>L0</strong>; non-linear or dependent obligations escalate automatically to <strong>L1 Z3/cvc5</strong> with independent replayable <code>.smt2</code> proof certificates.</p>
+            <div class="card-foot">
+              <a href="./cookbook/#refinements">See recipe</a>
+              <a href="./playground/#preset=date-record">Try Date in WASM &rarr;</a>
+            </div>
           </article>
-          <article>
-            <code class="language-token">requires · ensures</code>
-            <h3>State a function contract</h3>
-            <p>Write down what a caller must provide and what the function returns. The checker reports obligations it cannot prove.</p>
+
+          <article class="pillar-card">
+            <span class="language-token">StateMachine · @model_check · ghost</span>
+            <h3>2. Code-as-Verification (Zero TLA+ Drift)</h3>
+            <p>Exhaustively model-check the exact <code>impl StateMachine</code> MIR that runs in production — safety BFS, Tarjan-SCC <code>WF</code>/<code>SF</code> temporal liveness, paired negative controls (<code>fault_traversed</code>), and <code>ghost</code> history fields enforced by <code>E0703</code> and erased to <strong>0 bytes</strong> at runtime.</p>
+            <div class="card-foot">
+              <a href="./cookbook/#state-machine">See recipe</a>
+              <a href="./playground/#preset=state-machine">Model-check in WASM &rarr;</a>
+            </div>
           </article>
-          <article>
-            <code class="language-token">check · run · build</code>
-            <h3>Choose how to execute</h3>
-            <p>Check a file on its own, run it with the Cranelift JIT, or compile a native executable with LLVM.</p>
+
+          <article class="pillar-card">
+            <span class="language-token">Perceus RC · @fip · @repr(C)</span>
+            <h3>3. Zero-GC Systems &amp; Self-Hosting</h3>
+            <p>Deterministic Perceus reference counting with compile-time reuse (<code>@fip</code>), escape-analyzed stack promotion, <code>@no_heap_alloc</code>, <code>@arena</code>, C-ABI <code>@repr(C)</code>/<code>bitfield</code>, Cranelift JIT + LLVM AOT, and a bit-exact <strong>Stage-3 &rarr; Stage-4 self-hosted compiler</strong> (0% Rust).</p>
+            <div class="card-foot">
+              <a href="./spec/#systems">Systems spec</a>
+              <a href="./playground/#preset=zero-gc-systems">Run in WASM &rarr;</a>
+            </div>
+          </article>
+
+          <article class="pillar-card">
+            <span class="language-token">@kernel · @gpu_graph · GpuModule</span>
+            <h3>4. Verified Single-Source GPU &amp; Multimodal AI</h3>
+            <p>Write GPU kernels once in Tenon (verified for bounds and write-disjointness) and compile to <strong>Metal, CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP</strong>. Powers a 1.15 MiB unified native binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with zero Python runtime.</p>
+            <div class="card-foot">
+              <a href="#benchmarks">See benchmarks</a>
+              <a href="./cookbook/#gpu">GPU recipe &rarr;</a>
+            </div>
+          </article>
+
+          <article class="pillar-card">
+            <span class="language-token">evolution · DLPack · C++17 · Rust</span>
+            <h3>5. Schema Evolution Lenses &amp; Polyglot FFI</h3>
+            <p>Prove lossless bidirectional record migrations across schema versions (<code>evolution</code> lenses + expand/contract SQL), prevent deadlocks statically via <code>lock_lattice</code>, and export zero-copy N-D DLPack Python, C++17, Safe Rust, and ABI JSON bindings.</p>
+            <div class="card-foot">
+              <a href="./cookbook/#evolution">Evolution recipe</a>
+              <a href="./playground/#preset=protocol-desugar">Try lock_lattice &rarr;</a>
+            </div>
+          </article>
+        </div>
+
+        <div class="stats-strip" aria-label="Tenon key engineering metrics">
+          <div class="stat-box"><strong>1,846 states</strong><span>Industrial EffectBudgetProtocol 1:1 with TLC 2.19 (7 invariants + SF liveness)</span></div>
+          <div class="stat-box"><strong>0 bytes</strong><span>Runtime cost of erased <code>ghost</code> fields across Cranelift JIT &amp; LLVM AOT</span></div>
+          <div class="stat-box"><strong>1.16 MiB</strong><span>Unified Pure-Tenon binary for LLM + Whisper + Kokoro TTS + SmolVLM2</span></div>
+          <div class="stat-box"><strong>0% Rust</strong><span>Stage-3 &rarr; Stage-4 bit-exact self-hosting compiler bootstrap fixed-point</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-bordered" id="benchmarks">
+      <div class="container">
+        <div class="section-intro">
+          <h2>Proven on real multimodal AI &amp; distributed systems</h2>
+          <p>All AI workloads below run inside one 100% Pure-Tenon Metal native binary (<code>1,156.7 KiB</code>, <code>Perceus live_objects = 0</code>, zero Python/PyTorch/ONNX runtime) with staged parity verified against PyTorch and Apple MLX on Apple M4 Max.</p>
+        </div>
+
+        <div class="table-wrapper" tabindex="0" role="region" aria-label="Multimodal AI benchmarks on Apple M4 Max">
+          <table class="data-table stack-mobile">
+            <thead>
+              <tr>
+                <th>Workload</th>
+                <th>Model</th>
+                <th>Parity vs Reference</th>
+                <th class="num-col">Cold Start</th>
+                <th class="num-col">Warm Speed</th>
+                <th class="num-col">Peak RSS</th>
+                <th>Comparison</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight-row">
+                <td data-label="Workload"><strong>Multimodal VLM</strong></td>
+                <td data-label="Model"><code>SmolVLM2-500M</code></td>
+                <td data-label="Parity">64/64 exact tokens (100%), cos 0.999998</td>
+                <td data-label="Cold Start" class="num-col">556 ms</td>
+                <td data-label="Warm Speed" class="num-col">260 tok/s (39.5 ms TTFT)</td>
+                <td data-label="Peak RSS" class="num-col">103.4 MiB</td>
+                <td data-label="Comparison"><strong>14&times; lower RSS</strong> than MLX, <strong>32&times; lower</strong> &amp; <strong>5.1&times; faster</strong> than PyTorch MPS</td>
+              </tr>
+              <tr>
+                <td data-label="Workload"><strong>Speech Synthesis (TTS)</strong></td>
+                <td data-label="Model"><code>Kokoro-82M</code> (24 kHz)</td>
+                <td data-label="Parity">100% duration match, Mel cos 0.999981</td>
+                <td data-label="Cold Start" class="num-col">286.5 ms</td>
+                <td data-label="Warm Speed" class="num-col">87.6&times; RT (70.8 ms)</td>
+                <td data-label="Peak RSS" class="num-col">485.9 MiB</td>
+                <td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS; Pure-Tenon G2P (0.04 ms, 0 espeak)</td>
+              </tr>
+              <tr>
+                <td data-label="Workload"><strong>Speech Recognition (ASR)</strong></td>
+                <td data-label="Model"><code>Whisper-Tiny</code></td>
+                <td data-label="Parity">28/28 &amp; 91/91 exact tokens (0% WER)</td>
+                <td data-label="Cold Start" class="num-col">~190 ms</td>
+                <td data-label="Warm Speed" class="num-col">123.4&times; RT (89.1 ms)</td>
+                <td data-label="Peak RSS" class="num-col">147.6 MiB</td>
+                <td data-label="Comparison">Pure-Tenon WAV + STFT + Mel + 116 verified <code>@kernel</code> shaders</td>
+              </tr>
+              <tr>
+                <td data-label="Workload"><strong>Formal Protocol</strong></td>
+                <td data-label="Model"><code>EffectBudgetProtocol</code></td>
+                <td data-label="Parity">1,846/1,846 states vs TLC 2.19 + 3 neg controls</td>
+                <td data-label="Cold Start" class="num-col">&lt; 50 ms</td>
+                <td data-label="Warm Speed" class="num-col">Shared-MIR BFS + SCC</td>
+                <td data-label="Peak RSS" class="num-col">0 B ghost</td>
+                <td data-label="Comparison">Same MIR runs in Cranelift JIT, LLVM AOT, &amp; model checker</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-white" id="ladder">
+      <div class="container">
+        <div class="section-intro">
+          <h2>Progressive formalism: pay only for what you prove</h2>
+          <p>Ordinary developers never fight a theorem prover. Formal specialists unlock full TLA+-class state-machine safety, liveness, and erased ghost history without leaving the language.</p>
+        </div>
+        <div class="pillars-grid">
+          <article class="pillar-card">
+            <span class="badge badge-neutral">Level 0 · Everyday Code</span>
+            <h3>Zero Extra Syntax</h3>
+            <p>Write clean records, enums, exhaustive <code>match</code>, value-semantic collections, and <code>mutate</code> blocks. Automatic Perceus memory safety, overflow-aware checks, and exhaustive matching work out of the box.</p>
+          </article>
+          <article class="pillar-card">
+            <span class="badge badge-ok">Level 1 · Local Contracts</span>
+            <h3><code>where</code>, <code>requires</code>, <code>ensures</code></h3>
+            <p>Add domain invariants like <code>Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100</code>. Discharged automatically via L0 algebra + L1 Z3/cvc5; also eliminates runtime bounds checks in Cranelift and LLVM.</p>
+          </article>
+          <article class="pillar-card">
+            <span class="badge badge-info">Level 2 · Protocol &amp; Ghost</span>
+            <h3><code>StateMachine</code> + <code>@model_check</code></h3>
+            <p>Exhaustively check multi-worker interleavings, crash cutpoints, <code>WF</code>/<code>SF</code> liveness, and <code>ghost</code> history invariants on the exact production MIR — with paired negative controls proving invariants aren't vacuous.</p>
+          </article>
+          <article class="pillar-card">
+            <span class="badge badge-warn">Level 3 · Hardware &amp; Proof Audit</span>
+            <h3><code>@kernel</code>, <code>@fip</code>, <code>verify-proofs</code></h3>
+            <p>Compile verified GPU kernels to 5 backends, enforce constant-space functional-in-place reuse (<code>@fip</code>), and independently replay exported <code>.smt2</code> proof certificates with Z3 or cvc5.</p>
           </article>
         </div>
       </div>
     </section>
 
-    <section class="section examples-section" id="examples">
+    <section class="section section-bordered" id="explore">
       <div class="container examples-layout">
         <div class="section-intro">
-          <h2>Read the source</h2>
-          <p>These examples are small enough to follow and complete enough to run from the repository.</p>
+          <h2>Documentation &amp; Ecosystem</h2>
+          <p>Everything you need from your first five minutes to full specification, stdlib modules, error codes, and CI packaging.</p>
         </div>
         <div class="example-links">
-          <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/refinements/date_and_odd.tn">
-            <span><strong>Validate a calendar date</strong><span>Use a record invariant to relate the day, month, and year.</span></span>
-            <span class="link-kind">.tn source</span>
+          <a href="./playground/">
+            <span><strong>Pure-WASM Browser Playground</strong><span>Run real L0 verification, ghost E0703, Shared-MIR execution, BFS + Tarjan-SCC model checking, and TLA+ export right in your browser.</span></span>
+            <span class="link-kind">Interactive WASM</span>
           </a>
-          <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/gpu/linear_relu.tn">
-            <span><strong>Verify a tensor graph</strong><span>Check matrix dimensions and run a dense layer with ReLU.</span></span>
-            <span class="link-kind">.tn source</span>
+          <a href="./guide/">
+            <span><strong>Getting Started &amp; Installation Guide</strong><span>Pre-release binaries, Homebrew, WinGet, Gemfury, GitHub Action <code>setup-tenon</code>, and building from source.</span></span>
+            <span class="link-kind">Guide</span>
           </a>
-          <a href="https://github.com/cpunion/tenon-lang/blob/main/examples/protocols/fenced_lease.tn">
-            <span><strong>Model a fenced lease</strong><span>Check an invariant across a protocol's state transitions.</span></span>
-            <span class="link-kind">.tn source</span>
+          <a href="./spec/">
+            <span><strong>Complete Language Specification</strong><span>Full formal syntax, type &amp; refinement rules, Perceus value semantics, StateMachine/ghost semantics, GPU &amp; FFI.</span></span>
+            <span class="link-kind">Specification</span>
+          </a>
+          <a href="./cookbook/">
+            <span><strong>Practical Cookbook</strong><span>8 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @repr(C)/@fip, GPU kernels, lenses, and polyglot FFI.</span></span>
+            <span class="link-kind">8 Recipes</span>
+          </a>
+          <a href="./stdlib/">
+            <span><strong>Standard Library Reference</strong><span>Searchable catalog of all 21 <code>std/</code> namespaces (90+ modules): collections, nn, gpu, net, web, db, ui, crypto, sync, and more.</span></span>
+            <span class="link-kind">21 Namespaces</span>
+          </a>
+          <a href="./references/">
+            <span><strong>References Hub (CLI, Error Codes, Attributes &amp; ADRs)</strong><span>Every CLI flag, diagnostic code (<code>E01xx</code>&ndash;<code>E10xx</code>), compiler attribute, ADR, and ecosystem package.</span></span>
+            <span class="link-kind">Reference</span>
           </a>
         </div>
       </div>
     </section>
 
-    <section class="section start-section">
+    <section class="section section-warm">
       <div class="container start-inner">
         <div>
-          <h2>Verify your first file</h2>
-          <p>Build Tenon on Linux or macOS, run the example, and see how the checker responds to an invalid value.</p>
+          <h2>Verify your first Tenon program in 10 seconds</h2>
+          <p>Launch the pure-WASM compiler directly in your browser or install a pre-built release binary for macOS, Linux, or Windows.</p>
         </div>
-        <a class="button button-primary" href="./guide/">Open the guide</a>
+        <div style="display:flex;gap:.75rem;flex-wrap:wrap;">
+          <a class="button button-primary" href="./playground/">Open Playground</a>
+          <a class="button button-secondary" href="./guide/">Install CLI</a>
+        </div>
       </div>
     </section>
   </main>
@@ -135,9 +306,130 @@
   <footer class="site-footer">
     <div class="container footer-inner">
       <a class="brand" href="./"><span class="brand-mark" aria-hidden="true"></span>Tenon</a>
+      <div class="footer-links">
+        <a href="./guide/">Guide</a>
+        <a href="./spec/">Spec</a>
+        <a href="./cookbook/">Cookbook</a>
+        <a href="./stdlib/">Stdlib</a>
+        <a href="./references/">References</a>
+        <a href="./playground/">Playground</a>
+        <a href="https://github.com/cpunion/tenon-lang">GitHub</a>
+      </div>
       <span>Open source under the MIT License.</span>
-      <a href="https://github.com/cpunion/tenon-lang">GitHub repository</a>
     </div>
   </footer>
+
+  <script>
+    document.addEventListener("DOMContentLoaded", () => {
+      const root = document.getElementById("hero-demo");
+      if (!root || !window.TENON_PRESETS) return;
+
+      const tabs = Array.from(root.querySelectorAll("[data-hero-tab]"));
+      const codeEl = document.getElementById("hero-code");
+      const fileEl = document.getElementById("hero-filename");
+      const cmdEl = document.getElementById("hero-cmd");
+      const openPg = document.getElementById("hero-open-pg");
+      const outEl = document.getElementById("hero-output");
+      const pillEl = document.getElementById("hero-wasm-pill");
+      const runBtn = document.getElementById("hero-run-wasm");
+
+      let currentPreset = null;
+      let wasmReady = false;
+
+      function esc(s) {
+        return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      }
+
+      function previewSnippet(src) {
+        const lines = src.trim().split("\n");
+        if (lines.length <= 24) return lines.join("\n");
+        return lines.slice(0, 23).join("\n") + "\n// ... (" + (lines.length - 23) + " more lines — open in Playground for full view)";
+      }
+
+      async function verifyCurrentInWasm() {
+        if (!currentPreset || !window.TenonWasm) return;
+        outEl.innerHTML = `<p><strong>WASM</strong> <span>Running real Tenon compiler on <code>${esc(currentPreset.id)}.tn</code>...</span></p>`;
+        try {
+          const action = currentPreset.defaultAction || "check";
+          const res = await window.TenonWasm.exec(action, currentPreset.source, null, "./playground/tenon_playground.wasm");
+          const ms = res._elapsed_ms != null ? ` (${res._elapsed_ms} ms in WASM)` : "";
+          root.classList.toggle("demo-invalid", !res.ok);
+          if (res.ok) {
+            if (action === "modelcheck" && res.model_check_cases && res.model_check_cases.length) {
+              const states = res.summary ? res.summary.modelcheck_states : 0;
+              const cases = res.model_check_cases.map((c) => `${c.case_name} [${c.verdict}, ${c.states_explored} states]`).join(" · ");
+              outEl.innerHTML = `<p><strong>PASS</strong> <span>${res.model_check_cases.length} checks, ${states} states explored${esc(ms)}.</span></p><p style="opacity:.85;font-family:var(--mono);font-size:.8rem;">${esc(cases)}</p>`;
+            } else if (action === "run") {
+              const l0 = res.summary ? res.summary.l0_proofs : 0;
+              outEl.innerHTML = `<p><strong>PASS</strong> <span>${l0} L0 proof(s) discharged${esc(ms)}. Executed <code>${esc(res.run_entry)}()</code> &rarr; <code>${esc(res.run_value)}</code> (stdout: <code>${esc((res.stdout || []).join(", "))}</code>).</span></p>`;
+            } else {
+              const l0 = res.summary ? res.summary.l0_proofs : 0;
+              outEl.innerHTML = `<p><strong>PASS</strong> <span>${l0} proof(s) discharged cleanly${esc(ms)}.</span></p>`;
+            }
+          } else if (res.diagnostics && res.diagnostics.length) {
+            const d = res.diagnostics[0];
+            outEl.innerHTML = `<p><strong>${esc(d.code)}</strong> <span>${esc(d.message)} (line ${d.line})${esc(ms)}.</span></p>`;
+          } else {
+            outEl.innerHTML = `<p><strong>ERR</strong> <span>${esc(res.error || "Verification failed")}${esc(ms)}.</span></p>`;
+          }
+        } catch (err) {
+          outEl.innerHTML = `<p><strong>INFO</strong> <span>Open <a href="./playground/#preset=${encodeURIComponent(currentPreset.id)}" style="color:#f7bb94;">Playground</a> to run this snippet interactively in WebAssembly.</span></p>`;
+        }
+      }
+
+      function selectTab(id, autoRun) {
+        const preset = window.TENON_PRESETS.find((p) => p.id === id) || window.TENON_PRESETS[0];
+        if (!preset) return;
+        currentPreset = preset;
+        tabs.forEach((t) => {
+          const active = t.dataset.heroTab === preset.id;
+          t.setAttribute("aria-selected", String(active));
+          t.tabIndex = active ? 0 : -1;
+        });
+        fileEl.textContent = `${preset.id}.tn`;
+        codeEl.textContent = previewSnippet(preset.source);
+        const cmdWord = preset.defaultAction === "run" ? "run" : (preset.defaultAction === "modelcheck" ? "modelcheck" : "check");
+        cmdEl.innerHTML = `<span class="prompt" aria-hidden="true">$</span> tenon ${cmdWord} ${esc(preset.id)}.tn`;
+        openPg.href = `./playground/#preset=${encodeURIComponent(preset.id)}`;
+        root.classList.toggle("demo-invalid", preset.id === "ghost-leak");
+        if (autoRun && wasmReady) {
+          verifyCurrentInWasm();
+        } else {
+          outEl.innerHTML = `<p><strong>READY</strong> <span>${esc(preset.description)}</span></p>`;
+        }
+      }
+
+      tabs.forEach((tab, idx) => {
+        tab.addEventListener("click", () => selectTab(tab.dataset.heroTab, true));
+        tab.addEventListener("keydown", (e) => {
+          let next = null;
+          if (e.key === "ArrowRight") next = (idx + 1) % tabs.length;
+          else if (e.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+          if (next !== null) {
+            e.preventDefault();
+            tabs[next].focus();
+            selectTab(tabs[next].dataset.heroTab, true);
+          }
+        });
+      });
+
+      runBtn.addEventListener("click", verifyCurrentInWasm);
+      selectTab("refinements", false);
+
+      if (window.TenonWasm) {
+        window.TenonWasm.info("./playground/tenon_playground.wasm")
+          .then((info) => {
+            wasmReady = true;
+            pillEl.className = "badge badge-ok";
+            pillEl.textContent = `WASM v${info.version} live`;
+            verifyCurrentInWasm();
+          })
+          .catch(() => {
+            pillEl.className = "badge badge-neutral";
+            pillEl.textContent = "Static preview";
+          });
+      }
+    });
+  </script>
 </body>
 </html>

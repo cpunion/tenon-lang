@@ -9,7 +9,16 @@ members = [
     "crates/tenon-dist",
     "crates/tenon-llm",
     "crates/tenon-cli",
+    "crates/tenon-wasm-playground",
 ]
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
 
 [workspace.package]
 version = "0.1.0"

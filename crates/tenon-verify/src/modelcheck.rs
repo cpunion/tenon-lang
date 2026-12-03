@@ -3017,6 +3017,146 @@ fn eval_proto_expr(expr: &Expr, state: &BTreeMap<String, i64>) -> Result<i64, Pr
 }
 
 /// Export TLA+ specs directly from user-declared `.tn` `protocol` ASTs (plus core specs)!
+fn render_protocol_tla_spec(proto: &ProtocolDecl) -> (String, String, String) {
+    let mut tla = String::new();
+    tla.push_str(&format!(
+        "---- MODULE {} ----\nEXTENDS Integers\n\n",
+        proto.name
+    ));
+    let var_names: Vec<&str> = proto.state_vars.iter().map(|v| v.name.as_str()).collect();
+    tla.push_str(&format!("VARIABLES {}\n\n", var_names.join(", ")));
+
+    tla.push_str("Init ==\n");
+    for sv in &proto.state_vars {
+        tla.push_str(&format!("  /\\ {} = {}\n", sv.name, expr_to_tla(&sv.init)));
+    }
+    tla.push('\n');
+
+    let mut act_names = Vec::new();
+    for act in &proto.actions {
+        act_names.push(act.name.clone());
+        tla.push_str(&format!("{} ==\n", act.name));
+        if let Some(g) = &act.guard {
+            tla.push_str(&format!("  /\\ {}\n", expr_to_tla(g)));
+        }
+        let mut mutated = BTreeSet::new();
+        for (v, rhs) in &act.updates {
+            mutated.insert(v.as_str());
+            tla.push_str(&format!("  /\\ {}' = {}\n", v, expr_to_tla(rhs)));
+        }
+        let unchanged: Vec<&str> = var_names
+            .iter()
+            .copied()
+            .filter(|v| !mutated.contains(v))
+            .collect();
+        if !unchanged.is_empty() {
+            tla.push_str(&format!("  /\\ UNCHANGED <<{}>>\n", unchanged.join(", ")));
+        }
+        tla.push('\n');
+    }
+
+    tla.push_str(&format!("Next == {}\n\n", act_names.join(" \\/ ")));
+    for inv in &proto.invariants {
+        tla.push_str(&format!("{} == {}\n", inv.name, expr_to_tla(&inv.expr)));
+    }
+    tla.push_str("====\n");
+
+    let mut cfg = String::from("INIT Init\nNEXT Next\n");
+    for inv in &proto.invariants {
+        cfg.push_str(&format!("INVARIANT {}\n", inv.name));
+    }
+    (proto.name.clone(), tla, cfg)
+}
+
+/// Renders TLA+ specifications (`(name, tla_source, cfg_source)`) in memory for all
+/// `protocol state_machine` declarations and executable `impl StateMachine for Record` models.
+pub fn render_program_tla_specs(program: &Program) -> Vec<(String, String, String)> {
+    let mut specs = Vec::new();
+    let mut records: BTreeMap<&str, &RecordDecl> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::Record(r) = item {
+            records.insert(r.name.as_str(), r);
+        }
+    }
+    for item in &program.items {
+        match item {
+            Item::Protocol(proto) => {
+                if proto.state_vars.is_empty() {
+                    continue;
+                }
+                specs.push(render_protocol_tla_spec(proto));
+            }
+            Item::Impl(imp)
+                if imp.interface.as_ref().is_some_and(|i| {
+                    matches!(i, TypeExpr::Named { name, .. } if name == "StateMachine")
+                }) =>
+            {
+                let target = match &imp.target_ty {
+                    TypeExpr::Named { name, .. } => name.clone(),
+                    other => other.display_name(),
+                };
+                let mut tla = String::new();
+                tla.push_str(&format!(
+                    "---- MODULE {} ----\n\\* Generated from executable Tenon `impl StateMachine for {}`\nEXTENDS Integers, Sequences\n\n",
+                    target, target
+                ));
+                if let Some(rec) = records.get(target.as_str()) {
+                    let raw_names: Vec<&str> =
+                        rec.fields.iter().map(|f| f.name.as_str()).collect();
+                    if !raw_names.is_empty() {
+                        tla.push_str(&format!("VARIABLES {}\n", raw_names.join(", ")));
+                    }
+                    let ghost_names: Vec<&str> = rec
+                        .fields
+                        .iter()
+                        .filter(|f| f.is_ghost)
+                        .map(|f| f.name.as_str())
+                        .collect();
+                    if !ghost_names.is_empty() {
+                        tla.push_str(&format!(
+                            "\\* Proof-only ghost variables (erased in JIT/AOT runtime layout): {}\n",
+                            ghost_names.join(", ")
+                        ));
+                    }
+                    tla.push('\n');
+                }
+                tla.push_str("\\* Executable Shared-MIR methods:\n");
+                for m in &imp.methods {
+                    let params: Vec<String> = m
+                        .params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, p.ty.display_name()))
+                        .collect();
+                    tla.push_str(&format!(
+                        "\\*   fn {}({}) -> {}\n",
+                        m.name,
+                        params.join(", "),
+                        m.ret_ty
+                            .as_ref()
+                            .map(|t| t.display_name())
+                            .unwrap_or_else(|| "Unit".into())
+                    ));
+                }
+                tla.push_str(
+                    "\n\\* Note: Tenon verifies `impl StateMachine` directly on Shared-MIR\n",
+                );
+                tla.push_str(
+                    "\\* (same MIR lowered to Cranelift JIT & LLVM AOT — zero model/code drift).\n",
+                );
+                tla.push_str("====\n");
+
+                let cfg = format!(
+                    "\\* Executable StateMachine `{}` checked directly via Shared-MIR BFS + Tarjan-SCC\n",
+                    target
+                );
+                specs.push((target, tla, cfg));
+            }
+            _ => {}
+        }
+    }
+    specs
+}
+
 pub fn export_program_tla_specs(program: &Program, dir: &Path) -> std::io::Result<Vec<String>> {
     fs::create_dir_all(dir)?;
     let mut files = Vec::new();
@@ -3025,55 +3165,12 @@ pub fn export_program_tla_specs(program: &Program, dir: &Path) -> std::io::Resul
             if proto.state_vars.is_empty() {
                 continue;
             }
-            let mut tla = String::new();
-            tla.push_str(&format!("---- MODULE {} ----\nEXTENDS Integers\n\n", proto.name));
-            let var_names: Vec<&str> = proto.state_vars.iter().map(|v| v.name.as_str()).collect();
-            tla.push_str(&format!("VARIABLES {}\n\n", var_names.join(", ")));
-
-            tla.push_str("Init ==\n");
-            for sv in &proto.state_vars {
-                tla.push_str(&format!("  /\\ {} = {}\n", sv.name, expr_to_tla(&sv.init)));
-            }
-            tla.push('\n');
-
-            let mut act_names = Vec::new();
-            for act in &proto.actions {
-                act_names.push(act.name.clone());
-                tla.push_str(&format!("{} ==\n", act.name));
-                if let Some(g) = &act.guard {
-                    tla.push_str(&format!("  /\\ {}\n", expr_to_tla(g)));
-                }
-                let mut mutated = BTreeSet::new();
-                for (v, rhs) in &act.updates {
-                    mutated.insert(v.as_str());
-                    tla.push_str(&format!("  /\\ {}' = {}\n", v, expr_to_tla(rhs)));
-                }
-                let unchanged: Vec<&str> = var_names
-                    .iter()
-                    .copied()
-                    .filter(|v| !mutated.contains(v))
-                    .collect();
-                if !unchanged.is_empty() {
-                    tla.push_str(&format!("  /\\ UNCHANGED <<{}>>\n", unchanged.join(", ")));
-                }
-                tla.push('\n');
-            }
-
-            tla.push_str(&format!("Next == {}\n\n", act_names.join(" \\/ ")));
-            for inv in &proto.invariants {
-                tla.push_str(&format!("{} == {}\n", inv.name, expr_to_tla(&inv.expr)));
-            }
-            tla.push_str("====\n");
-
-            let tla_path = dir.join(format!("{}.tla", proto.name));
+            let (name, tla, cfg) = render_protocol_tla_spec(proto);
+            let tla_path = dir.join(format!("{}.tla", name));
             fs::write(&tla_path, tla)?;
             files.push(tla_path.display().to_string());
 
-            let mut cfg = String::from("INIT Init\nNEXT Next\n");
-            for inv in &proto.invariants {
-                cfg.push_str(&format!("INVARIANT {}\n", inv.name));
-            }
-            let cfg_path = dir.join(format!("{}.cfg", proto.name));
+            let cfg_path = dir.join(format!("{}.cfg", name));
             fs::write(&cfg_path, cfg)?;
             files.push(cfg_path.display().to_string());
         }
