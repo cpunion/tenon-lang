@@ -142,6 +142,15 @@ pub record AiPipelines {
     f32_to_f16         Int
     axpby_f32          Int
     nhwc_to_rgb24      Int
+    // Part C: Whisper ASR (FP16 Metal)
+    whisper_mel_s1     Int
+    whisper_mel_max    Int
+    whisper_mel_norm   Int
+    conv1d_f16         Int
+    gelu_exact_f16     Int
+    whisper_embed_f16  Int
+    gemv_f16           Int
+    gemv_f16_f32       Int
 }
 
 /// Compiles ALL pure-Tenon `@kernel` compute shaders emitted by Tenon's own `gpu_embedded_msl()`!
@@ -210,8 +219,16 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
         f32_to_f16         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_f32_to_f16")) },
         axpby_f32          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_axpby_f32")) },
         nhwc_to_rgb24      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_nhwc_f16_to_rgb24")) },
+        whisper_mel_s1     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_whisper_mel_s1")) },
+        whisper_mel_max    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_whisper_mel_max")) },
+        whisper_mel_norm   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_whisper_mel_norm")) },
+        conv1d_f16         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv1d_f16")) },
+        gelu_exact_f16     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gelu_exact_f16")) },
+        whisper_embed_f16  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_whisper_embed_f16")) },
+        gemv_f16           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f16")) },
+        gemv_f16_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f16_f32")) },
     }
-    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 {
+    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 {
         return Err("One or more Tenon @kernel Metal pipelines failed to build")
     }
     Ok(p)
