@@ -1714,12 +1714,29 @@ impl Parser {
                                     self.bump();
                                     break;
                                 }
-                                let (vname, vstart) = self.expect_ident()?;
+                                // Contextual same-line `ghost <name> <Type> = <init>`
+                                let (is_ghost, ghost_span) = if matches!(
+                                    &self.peek().kind,
+                                    TokenKind::Ident(s) if s == "ghost"
+                                ) && matches!(
+                                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                                    Some(TokenKind::Ident(_))
+                                ) && matches!(
+                                    self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                                    Some(TokenKind::Ident(_) | TokenKind::LParen | TokenKind::Fn | TokenKind::Dyn)
+                                ) {
+                                    (true, Some(self.bump().span))
+                                } else {
+                                    (false, None)
+                                };
+                                let (vname, name_span) = self.expect_ident()?;
+                                let vstart = ghost_span.map(|gs| gs.merge(name_span)).unwrap_or(name_span);
                                 let vty = self.parse_type_expr()?;
                                 self.expect(TokenKind::Eq)?;
                                 let init = self.parse_expr()?;
                                 let span = vstart.merge(init.span);
                                 state_vars.push(ProtocolVarDecl {
+                                    is_ghost,
                                     name: vname,
                                     ty: vty,
                                     init,

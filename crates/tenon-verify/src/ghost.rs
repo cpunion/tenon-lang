@@ -2019,15 +2019,31 @@ fn collect_called_fn_names_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Runs compile-time ghost field non-interference checking across the program.
+/// Runs compile-time ghost field non-interference checking across the program (including
+/// desugared legacy `protocol state_machine` blocks with `ghost` state variables).
 pub fn check_ghost_field_non_interference(program: &Program) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
     let mut analyzer = GhostAnalyzer::new(program);
-    if !analyzer.has_any_ghost_fields() {
-        return Vec::new();
+    if analyzer.has_any_ghost_fields() {
+        analyzer.classify_ghost_observing_fns();
+        analyzer.check_all_production_fns();
+        diagnostics.extend(analyzer.diagnostics);
     }
-    analyzer.classify_ghost_observing_fns();
-    analyzer.check_all_production_fns();
-    analyzer.diagnostics
+    for item in &program.items {
+        if let Item::Protocol(proto) = item {
+            if proto.state_vars.iter().any(|sv| sv.is_ghost) {
+                if let Ok(desugared) = crate::modelcheck::desugar_protocol_to_state_machine(proto) {
+                    let mut proto_analyzer = GhostAnalyzer::new(&desugared);
+                    if proto_analyzer.has_any_ghost_fields() {
+                        proto_analyzer.classify_ghost_observing_fns();
+                        proto_analyzer.check_all_production_fns();
+                        diagnostics.extend(proto_analyzer.diagnostics);
+                    }
+                }
+            }
+        }
+    }
+    diagnostics
 }
 
 /// Validates ghost field non-interference (fail-closed) and returns the exact runtime erasure plan

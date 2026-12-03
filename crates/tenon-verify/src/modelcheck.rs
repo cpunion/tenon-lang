@@ -372,48 +372,15 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
         }
     }
 
-    // 2. Compile and BFS-explore every `.tn` `protocol` with explicit `state` & `action`s!
+    // 2. Desugar every legacy `.tn` `protocol state_machine` declaration to core Tenon
+    //    (`record` + `enum` + `impl step` + `@model_check`) and verify through the SINGLE unified
+    //    Shared-MIR `check_mir_state_machines` engine (zero duplicate AST BFS interpreter!).
     for item in &program.items {
         if let Item::Protocol(proto) = item {
             if proto.state_vars.is_empty() {
                 continue;
             }
-            // Normal safety proof (only legitimate `action`s)
-            let safety_res = explore_ast_protocol(proto, None, "safety_proof", false);
-            let baseline_ok = safety_res.passed && safety_res.verdict == ModelCheckVerdict::ExhaustiveInModel;
-            cases.push(safety_res);
-            // Automatic negative control for EVERY `fault` declared in the protocol!
-            for fault in &proto.fault_actions {
-                if !baseline_ok {
-                    cases.push(ModelCheckCaseResult {
-                        protocol: proto.name.clone(),
-                        case_name: format!("negative_fault_{}", fault.name),
-                        expect_violation: true,
-                        passed: false,
-                        verdict: ModelCheckVerdict::Unknown,
-                        states_explored: 0,
-                        violated_invariant: None,
-                        expected_invariant: fault.expected_invariant.clone(),
-                        fault_traversed: Some(false),
-                        reason: Some(format!(
-                            "baseline `safety_proof` for `{}` did not pass exhaustively; negative-control fault `{}` cannot be validated on a broken or incomplete baseline",
-                            proto.name, fault.name
-                        )),
-                        diagnostic_span: Some(fault.span),
-                        counterexample_trace: Vec::new(),
-                        counterexample_events: Vec::new(),
-                        counterexample_cycle_events: Vec::new(),
-                        counterexample_states: Vec::new(),
-                    });
-                    continue;
-                }
-                cases.push(explore_ast_protocol(
-                    proto,
-                    Some(fault),
-                    &format!("negative_fault_{}", fault.name),
-                    true,
-                ));
-            }
+            cases.extend(check_desugared_protocol_via_mir(proto));
         }
     }
 
@@ -430,11 +397,6 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
 struct ProtoEvalError {
     span: Span,
     message: String,
-}
-
-fn format_proto_state(state: &BTreeMap<String, i64>) -> String {
-    let parts: Vec<String> = state.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
-    format!("{{{}}}", parts.join(", "))
 }
 
 fn protocol_max_states(proto: &ProtocolDecl) -> Result<usize, ProtoEvalError> {
@@ -512,294 +474,164 @@ fn unknown_case_ext(
     }
 }
 
-fn explore_ast_protocol(
-    proto: &ProtocolDecl,
-    injected_fault: Option<&ProtocolActionDecl>,
-    case_name: &str,
-    expect_violation: bool,
-) -> ModelCheckCaseResult {
-    let expected_inv = injected_fault.and_then(|f| f.expected_invariant.clone());
-    let max_states = match protocol_max_states(proto) {
-        Ok(m) => m,
-        Err(err) => {
-            return unknown_case(
+/// Unified verifier for legacy `protocol state_machine P { ... }` declarations:
+/// validates structural preconditions (`@max_states`, declared update targets, declared `@expects`
+/// invariant targets), losslessly desugars `proto` into core Tenon (`record` + `enum` + `impl step`
+/// + paired `@model_check`s), and evaluates everything through the single Shared-MIR
+/// `check_mir_state_machines` engine.
+fn check_desugared_protocol_via_mir(proto: &ProtocolDecl) -> Vec<ModelCheckCaseResult> {
+    if let Err(err) = protocol_max_states(proto) {
+        let mut out = vec![unknown_case(
+            &proto.name,
+            "safety_proof",
+            false,
+            None,
+            0,
+            err.span,
+            err.message.clone(),
+        )];
+        for fault in &proto.fault_actions {
+            out.push(unknown_case(
                 &proto.name,
-                case_name,
-                expect_violation,
-                expected_inv,
+                &format!("negative_fault_{}", fault.name),
+                true,
+                fault.expected_invariant.clone(),
                 0,
                 err.span,
-                err.message,
-            );
+                err.message.clone(),
+            ));
         }
-    };
-
-    // Validate expected invariant name if declared on a fault!
-    if let Some(exp) = &expected_inv {
-        if !proto.invariants.iter().any(|inv| &inv.name == exp) {
-            return unknown_case(
-                &proto.name,
-                case_name,
-                expect_violation,
-                expected_inv.clone(),
-                0,
-                injected_fault.map(|f| f.span).unwrap_or(proto.span),
-                format!(
-                    "fault `{}` expects unknown invariant `{}` not declared in `{}`",
-                    injected_fault.map(|f| f.name.as_str()).unwrap_or(""),
-                    exp,
-                    proto.name
-                ),
-            );
-        }
+        return out;
     }
 
-    let mut init_state: BTreeMap<String, i64> = BTreeMap::new();
-    for sv in &proto.state_vars {
-        match eval_proto_expr(&sv.init, &init_state) {
-            Ok(v) => {
-                init_state.insert(sv.name.clone(), v);
-            }
-            Err(err) => {
-                return unknown_case(
-                    &proto.name,
-                    case_name,
-                    expect_violation,
-                    expected_inv,
-                    0,
-                    err.span,
-                    format!(
-                        "protocol `{}` init variable `{}` failed evaluation: {}",
-                        proto.name, sv.name, err.message
-                    ),
-                );
-            }
-        }
-    }
-
-    let mut active_actions: Vec<&ProtocolActionDecl> = proto.actions.iter().collect();
-    if let Some(f) = injected_fault {
-        active_actions.push(f);
-    }
-
-    // Validate every action update target refers to a declared state variable.
-    for act in &active_actions {
+    let declared_vars: BTreeSet<&str> = proto.state_vars.iter().map(|v| v.name.as_str()).collect();
+    for act in &proto.actions {
         for (var, rhs) in &act.updates {
-            if !init_state.contains_key(var) {
-                return unknown_case(
+            if !declared_vars.contains(var.as_str()) {
+                let msg = format!(
+                    "protocol `{}` action `{}` assigns undeclared state variable `{}`",
+                    proto.name, act.name, var
+                );
+                let mut out = vec![unknown_case(
                     &proto.name,
-                    case_name,
-                    expect_violation,
-                    expected_inv,
+                    "safety_proof",
+                    false,
+                    None,
                     0,
                     rhs.span,
-                    format!(
-                        "protocol `{}` action `{}` assigns undeclared state variable `{}`",
-                        proto.name, act.name, var
+                    msg.clone(),
+                )];
+                for fault in &proto.fault_actions {
+                    out.push(unknown_case(
+                        &proto.name,
+                        &format!("negative_fault_{}", fault.name),
+                        true,
+                        fault.expected_invariant.clone(),
+                        0,
+                        fault.span,
+                        format!(
+                            "baseline `safety_proof` for `{}` failed validation ({})",
+                            proto.name, msg
+                        ),
+                    ));
+                }
+                return out;
+            }
+        }
+    }
+
+    // Validate each fault independently so an invalid fault `@expects("Unknown")` or undeclared
+    // fault update target reports `Unknown` at `fault.span` without blocking `safety_proof`.
+    let mut invalid_faults: BTreeMap<usize, ModelCheckCaseResult> = BTreeMap::new();
+    let mut valid_faults: Vec<ProtocolActionDecl> = Vec::new();
+    for (fi, fault) in proto.fault_actions.iter().enumerate() {
+        let case_name = format!("negative_fault_{}", fault.name);
+        if let Some(exp) = &fault.expected_invariant {
+            if !proto.invariants.iter().any(|inv| &inv.name == exp) {
+                invalid_faults.insert(
+                    fi,
+                    unknown_case(
+                        &proto.name,
+                        &case_name,
+                        true,
+                        Some(exp.clone()),
+                        0,
+                        fault.span,
+                        format!(
+                            "fault `{}` expects unknown invariant `{}` not declared in `{}`",
+                            fault.name, exp, proto.name
+                        ),
                     ),
                 );
-            }
-        }
-    }
-
-    let mut visited: BTreeSet<BTreeMap<String, i64>> = BTreeSet::new();
-    let mut queue: VecDeque<(BTreeMap<String, i64>, Vec<String>, Vec<String>)> = VecDeque::new();
-    let init_snap = format_proto_state(&init_state);
-    visited.insert(init_state.clone());
-    queue.push_back((init_state, vec!["Init".into()], vec![init_snap]));
-
-    let mut truncated = false;
-    let mut dropped_successors = 0usize;
-
-    while let Some((state, trace, state_snaps)) = queue.pop_front() {
-        for inv in &proto.invariants {
-            let val = match eval_proto_expr(&inv.expr, &state) {
-                Ok(v) => v,
-                Err(err) => {
-                    return unknown_case(
-                        &proto.name,
-                        case_name,
-                        expect_violation,
-                        expected_inv,
-                        visited.len(),
-                        err.span,
-                        format!(
-                            "protocol `{}` invariant `{}` failed evaluation: {}",
-                            proto.name, inv.name, err.message
-                        ),
-                    );
-                }
-            };
-            if val == 0 {
-                let (passed, fault_traversed, reason) = if let Some(fault) = injected_fault {
-                    let traversed = trace.iter().any(|s| s == &fault.name);
-                    let target_ok = match &expected_inv {
-                        Some(exp) => &inv.name == exp,
-                        None => true,
-                    };
-                    if !traversed {
-                        (
-                            false,
-                            Some(false),
-                            Some(format!(
-                                "violation of `{}` occurred without traversing injected fault `{}`",
-                                inv.name, fault.name
-                            )),
-                        )
-                    } else if !target_ok {
-                        (
-                            false,
-                            Some(true),
-                            Some(format!(
-                                "injected fault `{}` violated `{}`, but expected `{}`",
-                                fault.name,
-                                inv.name,
-                                expected_inv.as_deref().unwrap_or("")
-                            )),
-                        )
-                    } else {
-                        (true, Some(true), None)
-                    }
-                } else {
-                    (
-                        false,
-                        None,
-                        Some(format!(
-                            "safety invariant `{}` violated in `{}`",
-                            inv.name, proto.name
-                        )),
-                    )
-                };
-                return ModelCheckCaseResult {
-                    protocol: proto.name.clone(),
-                    case_name: case_name.into(),
-                    expect_violation,
-                    passed,
-                    verdict: ModelCheckVerdict::CounterexampleFound,
-                    states_explored: visited.len(),
-                    violated_invariant: Some(inv.name.clone()),
-                    expected_invariant: expected_inv,
-                    fault_traversed,
-                    reason,
-                    diagnostic_span: Some(inv.span),
-                    counterexample_trace: trace,
-                    counterexample_events: Vec::new(),
-                    counterexample_cycle_events: Vec::new(),
-                    counterexample_states: state_snaps,
-                };
-            }
-        }
-        for act in &active_actions {
-            let enabled = match &act.guard {
-                Some(g) => match eval_proto_expr(g, &state) {
-                    Ok(v) => v != 0,
-                    Err(err) => {
-                        return unknown_case(
-                            &proto.name,
-                            case_name,
-                            expect_violation,
-                            expected_inv,
-                            visited.len(),
-                            err.span,
-                            format!(
-                                "protocol `{}` action `{}` guard failed evaluation: {}",
-                                proto.name, act.name, err.message
-                            ),
-                        );
-                    }
-                },
-                None => true,
-            };
-            if !enabled {
                 continue;
             }
-            let mut next = state.clone();
-            for (var, rhs) in &act.updates {
-                match eval_proto_expr(rhs, &state) {
-                    Ok(val) => {
-                        next.insert(var.clone(), val);
-                    }
-                    Err(err) => {
-                        return unknown_case(
-                            &proto.name,
-                            case_name,
-                            expect_violation,
-                            expected_inv,
-                            visited.len(),
-                            err.span,
-                            format!(
-                                "protocol `{}` action `{}` update `{}` failed evaluation: {}",
-                                proto.name, act.name, var, err.message
-                            ),
-                        );
-                    }
-                }
-            }
-            if !visited.contains(&next) {
-                if visited.len() >= max_states {
-                    // Fail-closed: record truncation so we NEVER report ExhaustiveInModel/PASS!
-                    truncated = true;
-                    dropped_successors += 1;
-                    continue;
-                }
-                let snap = format_proto_state(&next);
-                visited.insert(next.clone());
-                let mut t = trace.clone();
-                t.push(act.name.clone());
-                let mut ss = state_snaps.clone();
-                ss.push(snap);
-                queue.push_back((next, t, ss));
+        }
+        let mut bad_update: Option<(Span, String)> = None;
+        for (var, rhs) in &fault.updates {
+            if !declared_vars.contains(var.as_str()) {
+                bad_update = Some((
+                    rhs.span,
+                    format!(
+                        "protocol `{}` fault `{}` assigns undeclared state variable `{}`",
+                        proto.name, fault.name, var
+                    ),
+                ));
+                break;
             }
         }
+        if let Some((sp, msg)) = bad_update {
+            invalid_faults.insert(
+                fi,
+                unknown_case(
+                    &proto.name,
+                    &case_name,
+                    true,
+                    fault.expected_invariant.clone(),
+                    0,
+                    sp,
+                    msg,
+                ),
+            );
+            continue;
+        }
+        valid_faults.push(fault.clone());
     }
 
-    if truncated {
-        return unknown_case(
-            &proto.name,
-            case_name,
-            expect_violation,
-            expected_inv,
-            visited.len(),
-            injected_fault.map(|f| f.span).unwrap_or(proto.span),
-            format!(
-                "state space budget exhausted at {} states ({} unexplored successor edge(s) truncated); verdict is Unknown, NOT proved",
-                max_states, dropped_successors
-            ),
-        );
-    }
+    let mut clean_proto = proto.clone();
+    clean_proto.fault_actions = valid_faults;
 
-    let (passed, reason, span) = if expect_violation {
-        let fname = injected_fault.map(|f| f.name.as_str()).unwrap_or(case_name);
-        (
-            false,
-            Some(format!(
-                "negative-control fault `{}` did not violate any invariant across all {} reachable states",
-                fname,
-                visited.len()
-            )),
-            Some(injected_fault.map(|f| f.span).unwrap_or(proto.span)),
-        )
-    } else {
-        (true, None, None)
+    let desugared = match desugar_protocol_to_state_machine(&clean_proto) {
+        Ok(p) => p,
+        Err(msg) => {
+            return vec![unknown_case(
+                &proto.name,
+                "safety_proof",
+                false,
+                None,
+                0,
+                proto.span,
+                msg,
+            )];
+        }
     };
 
-    ModelCheckCaseResult {
-        protocol: proto.name.clone(),
-        case_name: case_name.into(),
-        expect_violation,
-        passed,
-        verdict: ModelCheckVerdict::ExhaustiveInModel,
-        states_explored: visited.len(),
-        violated_invariant: None,
-        expected_invariant: expected_inv,
-        fault_traversed: if expect_violation { Some(false) } else { None },
-        reason,
-        diagnostic_span: span,
-        counterexample_trace: Vec::new(),
-        counterexample_events: Vec::new(),
-        counterexample_cycle_events: Vec::new(),
-        counterexample_states: Vec::new(),
+    let mir_cases = check_executable_state_machines(&desugared);
+    let mut mir_iter = mir_cases.into_iter();
+    let mut out = Vec::with_capacity(1 + proto.fault_actions.len());
+    if let Some(safety) = mir_iter.next() {
+        out.push(safety);
     }
+    for (fi, fault) in proto.fault_actions.iter().enumerate() {
+        if let Some(bad) = invalid_faults.remove(&fi) {
+            out.push(bad);
+        } else if let Some(mut res) = mir_iter.next() {
+            if fault.expected_invariant.is_none() && res.expected_invariant.as_deref() == Some("*") {
+                res.expected_invariant = None;
+            }
+            out.push(res);
+        }
+    }
+    out
 }
 
 // =========================================================================
@@ -3952,13 +3784,13 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
 
     let mut items: Vec<Item> = Vec::new();
 
-    // 1. `pub record <P> { <state_vars...> }`
+    // 1. `pub record <P> { <state_vars...> }` (preserving `ghost` state variables!)
     let fields: Vec<FieldDecl> = proto
         .state_vars
         .iter()
         .map(|sv| FieldDecl {
             attrs: Vec::new(),
-            is_ghost: false,
+            is_ghost: sv.is_ghost,
             name: sv.name.clone(),
             ty: sv.ty.clone(),
             predicate: None,
@@ -3984,15 +3816,24 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
         .iter()
         .chain(proto.fault_actions.iter())
         .collect();
-    let ev_variants: Vec<VariantDecl> = all_actions
-        .iter()
-        .map(|a| VariantDecl {
-            name: a.name.clone(),
+    let ev_variants: Vec<VariantDecl> = if all_actions.is_empty() {
+        vec![VariantDecl {
+            name: "__NoAction".into(),
             fields: Vec::new(),
             predicate: None,
-            span: a.span,
-        })
-        .collect();
+            span: sp,
+        }]
+    } else {
+        all_actions
+            .iter()
+            .map(|a| VariantDecl {
+                name: a.name.clone(),
+                fields: Vec::new(),
+                predicate: None,
+                span: a.span,
+            })
+            .collect()
+    };
     items.push(Item::Enum(EnumDecl {
         attrs: Vec::new(),
         is_pub: true,
@@ -4147,6 +3988,35 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
             span: act.span,
         });
     }
+    let step_tail = if arms.is_empty() {
+        Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("Err".into()),
+                    span: sp,
+                }),
+                args: vec![CallArg {
+                    name: None,
+                    value: Expr {
+                        kind: ExprKind::Ident("GuardDisabled".into()),
+                        span: sp,
+                    },
+                }],
+            },
+            span: sp,
+        }
+    } else {
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(Expr {
+                    kind: ExprKind::Ident("event".into()),
+                    span: sp,
+                }),
+                arms,
+            },
+            span: sp,
+        }
+    };
     let step_fn = FnDecl {
         attrs: vec![Attr {
             name: "strict_match".into(),
@@ -4193,16 +4063,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
         ensures: Vec::new(),
         body: Block {
             stmts: bind_self_fields(sp),
-            tail: Some(Box::new(Expr {
-                kind: ExprKind::Match {
-                    scrutinee: Box::new(Expr {
-                        kind: ExprKind::Ident("event".into()),
-                        span: sp,
-                    }),
-                    arms,
-                },
-                span: sp,
-            })),
+            tail: Some(Box::new(step_tail)),
             span: sp,
         },
         span: sp,
@@ -4218,8 +4079,19 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
         span: sp,
     }));
 
-    // 5. `init` helper
+    // 5. `init` helper (sequential `let` bindings so later state vars may reference earlier ones!)
     let init_fn_name = format!("__proto_init_{}", proto.name);
+    let init_stmts: Vec<Stmt> = proto
+        .state_vars
+        .iter()
+        .map(|sv| Stmt::Let {
+            name: sv.name.clone(),
+            ty: Some(sv.ty.clone()),
+            value: sv.init.clone(),
+            is_mut: false,
+            span: sv.span,
+        })
+        .collect();
     items.push(Item::Fn(FnDecl {
         attrs: Vec::new(),
         is_pub: true,
@@ -4237,7 +4109,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
         requires: Vec::new(),
         ensures: Vec::new(),
         body: Block {
-            stmts: Vec::new(),
+            stmts: init_stmts,
             tail: Some(Box::new(Expr {
                 kind: ExprKind::RecordLit {
                     name: rec_name.clone(),
@@ -4245,7 +4117,15 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
                     fields: proto
                         .state_vars
                         .iter()
-                        .map(|sv| (sv.name.clone(), sv.init.clone()))
+                        .map(|sv| {
+                            (
+                                sv.name.clone(),
+                                Expr {
+                                    kind: ExprKind::Ident(sv.name.clone()),
+                                    span: sv.span,
+                                },
+                            )
+                        })
                         .collect(),
                 },
                 span: sp,
@@ -4482,12 +4362,15 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
     })
 }
 
-/// Extracts the full reachable state set and labeled transition edges `(state, label, next)` from a
+/// Extracts the reachable state set and labeled transition edges `(state, label, next)` from a
 /// legacy `protocol` using the AST explorer (`eval_proto_expr`), for differential desugaring checks.
+/// Uses a deterministic BFS cap (`512` states) so even unbounded fault actions (e.g. `stale_writes += 1`)
+/// yield a finite, deterministic prefix identical to `extract_desugared_mir_protocol_graph`.
 pub fn extract_ast_protocol_graph(
     proto: &ProtocolDecl,
     injected_fault: Option<&ProtocolActionDecl>,
 ) -> Result<ProtocolTransitionGraph, String> {
+    const GRAPH_CAP: usize = 512;
     let mut init = BTreeMap::new();
     for sv in &proto.state_vars {
         let v = eval_proto_expr(&sv.init, &init).map_err(|e| e.message)?;
@@ -4517,8 +4400,11 @@ pub fn extract_ast_protocol_graph(
                 let v = eval_proto_expr(rhs, &st).map_err(|e| e.message)?;
                 nxt.insert(k.clone(), v);
             }
-            transitions.insert((st.clone(), act.name.clone(), nxt.clone()));
-            if states.insert(nxt.clone()) {
+            if states.contains(&nxt) {
+                transitions.insert((st.clone(), act.name.clone(), nxt));
+            } else if states.len() < GRAPH_CAP {
+                transitions.insert((st.clone(), act.name.clone(), nxt.clone()));
+                states.insert(nxt.clone());
                 queue.push_back(nxt);
             }
         }
@@ -4555,6 +4441,7 @@ pub fn extract_desugared_mir_protocol_graph(
     proto: &ProtocolDecl,
     injected_fault: Option<&ProtocolActionDecl>,
 ) -> Result<ProtocolTransitionGraph, String> {
+    const GRAPH_CAP: usize = 512;
     let desugared = desugar_protocol_to_state_machine(proto)?;
     let mir = tenon_mir::lower_program_to_mir(&desugared);
     let init_fn = format!("__proto_init_{}", proto.name);
@@ -4593,9 +4480,12 @@ pub fn extract_desugared_mir_protocol_graph(
                 if variant == "Ok" && fields.len() == 1 {
                     let nxt_val = fields.remove(0);
                     let nxt_map = mir_record_to_proto_map(&nxt_val)?;
-                    transitions.insert((st_map.clone(), ev.format_tenon_expr(), nxt_map.clone()));
-                    states.insert(nxt_map);
-                    if seen_vals.insert(nxt_val.clone()) {
+                    if seen_vals.contains(&nxt_val) {
+                        transitions.insert((st_map.clone(), ev.format_tenon_expr(), nxt_map));
+                    } else if seen_vals.len() < GRAPH_CAP {
+                        transitions.insert((st_map.clone(), ev.format_tenon_expr(), nxt_map.clone()));
+                        seen_vals.insert(nxt_val.clone());
+                        states.insert(nxt_map);
                         queue.push_back(nxt_val);
                     }
                 }

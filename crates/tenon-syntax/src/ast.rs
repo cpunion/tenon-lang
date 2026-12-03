@@ -382,6 +382,8 @@ pub struct LockLatticeDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProtocolVarDecl {
+    #[serde(default)]
+    pub is_ghost: bool,
     pub name: String,
     pub ty: TypeExpr,
     pub init: Expr,
