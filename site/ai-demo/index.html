@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Run quantized multilingual small LLMs (Qwen2.5-0.5B, Qwen3-0.6B, Gemma-3-270M, SmolLM2-135M, Llama-3.2-1B) locally in your browser via WebGPU or CPU.">
+  <meta name="description" content="Run verified quantized multilingual LLMs (Gemma-4-E2B-IT, Qwen3.5-2B, Gemma-3-1B-IT, Qwen3.5-0.8B) locally in your browser via WebGPU or CPU.">
   <meta name="theme-color" content="#f8f7f3">
   <title>Live Browser AI Demo — Taut</title>
   <link rel="icon" href="../mark.png" type="image/png">
@@ -49,8 +49,8 @@
       <div class="container">
         <div class="guide-intro">
           <p class="eyebrow">In-Browser Quantized Multilingual LLM</p>
-          <h1>Test a multilingual small model locally in your browser</h1>
-          <p>Download a quantized model once (cached locally in your browser) and chat privately with <strong>zero backend servers</strong>. Supports Chinese, English, Japanese, Korean, French, Spanish, and more — accelerated by WebGPU with automatic CPU fallback.</p>
+          <h1>Test Gemma 4 &amp; Qwen 3.5 locally in your browser</h1>
+          <p>Download a quantized model once (cached locally in your browser's Cache API) and chat privately with <strong>zero backend servers</strong>. Every model in the list is verified for accurate multilingual answers across Chinese, English, Japanese, Korean, and European languages — accelerated by WebGPU with automatic CPU fallback.</p>
         </div>
 
         <div class="ai-lab-grid" style="margin-top:1.5rem;">
@@ -63,12 +63,15 @@
             <div class="ai-field">
               <label for="ai-model-select">Quantized Model</label>
               <select id="ai-model-select" class="ai-select">
-                <option value="qwen25-0.5b" selected>Qwen2.5-0.5B-Instruct (29+ langs · ~460 MB)</option>
-                <option value="qwen3-0.6b">Qwen3-0.6B (100+ langs · ~543 MB)</option>
-                <option value="gemma3-270m">Gemma-3-270M-IT (Multilingual · ~260 MB)</option>
-                <option value="smollm2-135m">SmolLM2-135M-Instruct (Fastest test · ~112 MB)</option>
-                <option value="llama32-1b">Llama-3.2-1B-Instruct (WebGPU · ~1.18 GB)</option>
+                <option value="gemma4-e2b">○ Gemma-4-E2B-IT (140+ langs · ~3.2 GB · WebGPU Flagship)</option>
+                <option value="qwen35-2b" selected>○ Qwen3.5-2B (Multilingual · ~1.5 GB · Balanced)</option>
+                <option value="gemma3-1b">○ Gemma-3-1B-IT (140+ langs · ~728 MB · WebGPU &amp; CPU)</option>
+                <option value="qwen35-0.8b">○ Qwen3.5-0.8B (Multilingual · ~615 MB · WebGPU &amp; CPU)</option>
               </select>
+              <div class="ai-cache-row">
+                <span class="badge badge-neutral" id="ai-cache-badge">Checking cache...</span>
+                <button type="button" class="ai-cache-clear" id="ai-clear-cache-btn" hidden>Clear cache</button>
+              </div>
             </div>
 
             <div class="ai-field">
@@ -124,7 +127,7 @@
             </div>
 
             <p id="ai-model-note" style="margin-top:.85rem;font-size:.82rem;color:var(--muted);line-height:1.5;">
-              Weights are fetched directly from Hugging Face (or mirror) into browser cache — nothing is sent to any remote inference API.
+              Weights are fetched directly into browser Cache API (<code>transformers-cache</code>) — nothing is sent to any remote inference API.
             </p>
           </aside>
 
@@ -145,7 +148,7 @@
 
             <div class="ai-chat-log" id="ai-chat-log" aria-live="polite">
               <div class="ai-msg ai-msg-sys">
-                Select a quantized multilingual model on the left and click <strong>Load Model</strong> (recommended: <strong>Qwen2.5-0.5B-Instruct</strong> for Chinese, English, Japanese, Korean, and European languages; or <strong>SmolLM2-135M</strong> for a fast ~112 MB smoke test).
+                Select a verified multilingual model on the left — cached models show <strong>✓ [Cached]</strong> for instant reload. Click <strong>Load Model</strong>, or type a message and click <strong>Load &amp; Send</strong> (recommended: <strong>Gemma-4-E2B-IT</strong> on WebGPU for highest quality, <strong>Qwen3.5-2B</strong> for best balance, or <strong>Gemma-3-1B-IT</strong> for fast downloads).
               </div>
             </div>
 
@@ -156,7 +159,7 @@
                 <span style="font-size:.82rem;color:var(--muted);">100% local in-browser inference &middot; Private &amp; offline-capable once cached</span>
                 <div style="display:flex;gap:.5rem;">
                   <button type="button" class="button button-secondary" id="ai-stop-btn" hidden>Stop</button>
-                  <button type="submit" class="button button-primary" id="ai-send-btn" disabled>Send</button>
+                  <button type="submit" class="button button-primary" id="ai-send-btn">Load &amp; Send</button>
                 </div>
               </div>
             </form>
@@ -164,8 +167,8 @@
         </div>
 
         <div class="callout callout-info" style="margin-top:1.5rem;">
-          <strong>Browser Demo vs. Native Pure-Taut Deployment</strong>
-          <p>This browser page runs quantized ONNX models locally via WebGPU / CPU (<code>@huggingface/transformers</code>) for zero-install multilingual testing. For native production serving, Taut compiles single-source <code>@kernel</code> shaders directly to Metal, CUDA, Vulkan, WebGPU WGSL, and ROCm — running <code>Llama-3.2-1B-Q8</code> at <strong>612.9 tok/s (B=16)</strong> and <strong>315 MiB RSS</strong> in one <strong>1.16 MiB</strong> binary (<a href="../#benchmarks">see benchmarks</a> &middot; <a href="../cookbook/#llama-llm">Llama recipe</a>).</p>
+          <strong>Browser Demo vs. Native Taut Deployment</strong>
+          <p>This browser page runs quantized ONNX models locally via WebGPU / CPU (<code>@huggingface/transformers@4</code>) for zero-install multilingual testing. For native production serving, Taut compiles single-source <code>@kernel</code> / <code>@gpu_graph</code> shaders to Metal, CUDA, Vulkan, WebGPU WGSL, and ROCm alongside its native Metal/CUDA quantized inference runtime — running <code>Llama-3.2-1B-Q8</code> at <strong>612.9 tok/s (B=16)</strong> and <strong>315 MiB RSS</strong> in one <strong>1.16 MiB</strong> binary (<a href="../#benchmarks">see benchmarks</a> &middot; <a href="../cookbook/#llama-llm">Llama recipe</a>).</p>
         </div>
       </div>
     </section>
