@@ -4,12 +4,12 @@
 
 [![CI](https://github.com/cpunion/tenon-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/cpunion/tenon-lang/actions/workflows/ci.yml)
 [![Pre-Release](https://img.shields.io/github/v/release/cpunion/tenon-lang?include_prereleases&label=release&color=a9441d)](https://github.com/cpunion/tenon-lang/releases/tag/v0.1.0-alpha.1)
-[![WASM Playground](https://img.shields.io/badge/playground-pure%20WASM-266037)](https://cpunion.github.io/tenon-lang/playground/)
+[![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://cpunion.github.io/tenon-lang/playground/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-50574a)](LICENSE)
 
 Tenon is a compiled, zero-GC systems, GPU, and AI programming language. Everyday code looks clean and familiar with **no garbage collector, no lifetime annotations, and no proof ceremony**. When correctness matters, you add refinement types, executable state-machine model checking, erased `ghost` fields, or verified GPU kernels directly in the same file — checked and compiled from one shared IR.
 
-**[Try in Browser (Pure WASM)](https://cpunion.github.io/tenon-lang/playground/)** · **[Guide](https://cpunion.github.io/tenon-lang/guide/)** · **[Spec](https://cpunion.github.io/tenon-lang/spec/)** · **[Cookbook](https://cpunion.github.io/tenon-lang/cookbook/)** · **[Stdlib](https://cpunion.github.io/tenon-lang/stdlib/)** · **[References](https://cpunion.github.io/tenon-lang/references/)**
+**[Try Playground](https://cpunion.github.io/tenon-lang/playground/)** · **[Guide](https://cpunion.github.io/tenon-lang/guide/)** · **[Spec](https://cpunion.github.io/tenon-lang/spec/)** · **[Cookbook](https://cpunion.github.io/tenon-lang/cookbook/)** · **[Stdlib](https://cpunion.github.io/tenon-lang/stdlib/)** · **[References](https://cpunion.github.io/tenon-lang/references/)**
 
 ---
 
@@ -236,7 +236,7 @@ pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
 ## Install & Use
 
 ### Option 1: Try Instantly in Your Browser (Zero Install)
-Open the **[Pure-WASM Tenon Playground](https://cpunion.github.io/tenon-lang/playground/)** — compiles, checks, executes, and model-checks Tenon 100% client-side in WebAssembly.
+Open the **[Tenon Playground](https://cpunion.github.io/tenon-lang/playground/)** — checks, executes, and model-checks Tenon code right in your browser with no setup required.
 
 ### Option 2: Install Pre-Built Release (`v0.1.0-alpha.1`)
 

@@ -266,7 +266,7 @@ jobs:
           - Windows x86_64 (\`x86_64-pc-windows-msvc\`) — \`.zip\`
           - Generated Homebrew formula (\`tenon.rb\`), WinGet manifests bundle, and \`SHA256SUMS.txt\`
 
-          Try Tenon instantly in the **[Pure-WASM Browser Playground](https://cpunion.github.io/tenon-lang/playground/)**.
+          Try Tenon instantly in the **[Tenon Playground](https://cpunion.github.io/tenon-lang/playground/)**.
           EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then

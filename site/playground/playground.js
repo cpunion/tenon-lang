@@ -217,7 +217,7 @@
   }
 
   function renderResponse(res) {
-    const elapsed = res._elapsed_ms != null ? `${res._elapsed_ms} ms in WASM` : "WASM";
+    const elapsed = res._elapsed_ms != null ? `${res._elapsed_ms} ms` : "";
     const summary = res.summary || {};
 
     if (res.parse_error) {
@@ -355,13 +355,13 @@
       format: "Format Source"
     };
     if (outputTitle) outputTitle.textContent = labelMap[action] || action;
-    outputEl.innerHTML = `<div class="pg-banner"><strong>Running ${esc(action)} in WebAssembly...</strong></div>`;
+    outputEl.innerHTML = `<div class="pg-banner"><strong>Running ${esc(action)}...</strong></div>`;
     try {
       const res = await window.TenonWasm.exec(action, editor.value);
       renderResponse(res);
     } catch (err) {
       outputEl.innerHTML = `<div class="pg-banner" data-verdict="err">
-        <strong>WASM Execution Error</strong>
+        <strong>Compiler Execution Error</strong>
       </div>
       <div class="pg-diag-item"><div>${esc(err && err.message ? err.message : String(err))}</div></div>`;
     }
@@ -472,24 +472,24 @@
     initialAction = params.get("action") || (p ? p.defaultAction : "check");
   }
 
-  // Boot the real WebAssembly Tenon compiler
+  // Boot the in-browser Tenon compiler
   window.TenonWasm.info("./tenon_playground.wasm")
     .then((info) => {
       if (statusEl) statusEl.dataset.state = "ready";
       if (statusText) {
-        statusText.textContent = `WASM Ready · v${info.version} · ${info.target} · 100% client-side`;
+        statusText.textContent = `Compiler ready · v${info.version} · runs locally in browser`;
       }
       runAction(initialAction);
     })
     .catch((err) => {
       if (statusEl) statusEl.dataset.state = "error";
-      if (statusText) statusText.textContent = "WASM failed to load";
+      if (statusText) statusText.textContent = "Compiler failed to load";
       outputEl.innerHTML = `<div class="pg-banner" data-verdict="err">
-        <strong>Could not load tenon_playground.wasm</strong>
+        <strong>Could not load browser compiler</strong>
       </div>
       <div class="callout">
         <strong>Local HTTP server required</strong>
-        <p>${esc(err && err.message ? err.message : String(err))}. When previewing locally, serve <code>site/</code> with <code>python3 -m http.server -d site 8080</code> so browsers can stream WebAssembly.</p>
+        <p>${esc(err && err.message ? err.message : String(err))}. When previewing locally, serve <code>site/</code> with <code>python3 -m http.server -d site 8080</code>.</p>
       </div>`;
     });
 })();

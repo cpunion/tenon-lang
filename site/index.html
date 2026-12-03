@@ -37,7 +37,7 @@
         <li><a href="./cookbook/">Cookbook</a></li>
         <li><a href="./stdlib/">Standard Library</a></li>
         <li><a href="./references/">References</a></li>
-        <li><a href="./playground/">WASM Playground</a></li>
+        <li><a href="./playground/">Playground</a></li>
         <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
       </ul>
     </div>
@@ -51,14 +51,14 @@
           <h1>Ordinary code.<br>Machine-checked<br><em>before runtime.</em></h1>
           <p class="hero-summary">Tenon unifies zero-GC systems performance, single-source GPU kernels, and progressive formal verification in one compiler. Write clean everyday code with zero extra ceremony — then opt into refinement types, executable <code>StateMachine</code> model checking, and erased <code>ghost</code> proofs on the exact same MIR that compiles to native machine code.</p>
           <div class="hero-actions">
-            <a class="button button-primary" href="./playground/">Try WASM Playground</a>
+            <a class="button button-primary" href="./playground/">Try Playground</a>
             <a class="button button-secondary" href="./guide/">Get Started</a>
             <a class="button button-ghost" href="./spec/">Language Spec</a>
           </div>
           <p class="hero-meta">
             MIT licensed <span class="dot" aria-hidden="true"></span>
             Stage-3/4 self-hosted (0% Rust fixed-point) <span class="dot" aria-hidden="true"></span>
-            Pure-WASM browser compiler
+            Interactive browser Playground
           </p>
         </div>
 
@@ -73,7 +73,7 @@
           <div class="demo-header">
             <span class="file-name"><span class="file-mark" aria-hidden="true"></span><span id="hero-filename">refinements.tn</span></span>
             <div style="display:flex;gap:.45rem;flex-wrap:wrap;">
-              <button class="term-btn" type="button" id="hero-run-wasm">Verify live in WASM</button>
+              <button class="term-btn" type="button" id="hero-run-wasm">Verify live</button>
               <a class="term-btn" id="hero-open-pg" href="./playground/#preset=refinements">Open in Playground &rarr;</a>
             </div>
           </div>
@@ -83,10 +83,10 @@
           <div class="demo-result">
             <div class="demo-result-bar">
               <code id="hero-cmd"><span class="prompt" aria-hidden="true">$</span> tenon check refinements.tn</code>
-              <span class="badge badge-info" id="hero-wasm-pill" style="font-size:.74rem;">Pure-WASM compiler ready</span>
+              <span class="badge badge-info" id="hero-wasm-pill" style="font-size:.74rem;">Compiler loading...</span>
             </div>
             <div class="result-output" id="hero-output" aria-live="polite">
-              <p><strong>PASS</strong> <span>Click <em>Verify live in WASM</em> to run the real Rust Tenon verifier right in this browser tab.</span></p>
+              <p><strong>PASS</strong> <span>Click <em>Verify live</em> to run the real Tenon verifier right in your browser.</span></p>
             </div>
           </div>
         </div>
@@ -111,7 +111,7 @@
             </ul>
             <div class="card-foot">
               <a href="./cookbook/#refinements">Recipe</a>
-              <a href="./playground/#preset=date-record">Try Date in WASM &rarr;</a>
+              <a href="./playground/#preset=date-record">Try Date &rarr;</a>
             </div>
           </article>
 
@@ -126,7 +126,7 @@
             </ul>
             <div class="card-foot">
               <a href="./cookbook/#state-machine">Recipe</a>
-              <a href="./playground/#preset=state-machine">Model-check in WASM &rarr;</a>
+              <a href="./playground/#preset=state-machine">Try Model Check &rarr;</a>
             </div>
           </article>
 
@@ -141,7 +141,7 @@
             </ul>
             <div class="card-foot">
               <a href="./spec/#values">Systems spec</a>
-              <a href="./playground/#preset=zero-gc-systems">Run in WASM &rarr;</a>
+              <a href="./playground/#preset=zero-gc-systems">Try in Playground &rarr;</a>
             </div>
           </article>
 
@@ -390,8 +390,8 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
         </div>
         <div class="example-links">
           <a href="./playground/">
-            <span><strong>Pure-WASM Browser Playground</strong><span>Run real L0 verification, ghost E0703, Shared-MIR execution, BFS + Tarjan-SCC model checking, and TLA+ export right in your browser.</span></span>
-            <span class="link-kind">Interactive WASM</span>
+            <span><strong>Interactive Playground</strong><span>Run real L0 verification, ghost E0703, Shared-MIR execution, BFS + Tarjan-SCC model checking, and TLA+ export right in your browser.</span></span>
+            <span class="link-kind">Interactive</span>
           </a>
           <a href="./guide/">
             <span><strong>Getting Started &amp; Installation Guide</strong><span>Pre-release binaries, Homebrew, WinGet, Gemfury, GitHub Action <code>setup-tenon</code>, and building from source.</span></span>
@@ -421,7 +421,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
       <div class="container start-inner">
         <div>
           <h2>Verify your first Tenon program in 10 seconds</h2>
-          <p>Launch the pure-WASM compiler directly in your browser or install a pre-built release binary for macOS, Linux, or Windows.</p>
+          <p>Launch the Playground directly in your browser or install a pre-built release binary for macOS, Linux, or Windows.</p>
         </div>
         <div style="display:flex;gap:.75rem;flex-wrap:wrap;">
           <a class="button button-primary" href="./playground/">Open Playground</a>
@@ -476,11 +476,11 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
 
       async function verifyCurrentInWasm() {
         if (!currentPreset || !window.TenonWasm) return;
-        outEl.innerHTML = `<p><strong>WASM</strong> <span>Running real Tenon compiler on <code>${esc(currentPreset.id)}.tn</code>...</span></p>`;
+        outEl.innerHTML = `<p><strong>RUN</strong> <span>Checking <code>${esc(currentPreset.id)}.tn</code>...</span></p>`;
         try {
           const action = currentPreset.defaultAction || "check";
           const res = await window.TenonWasm.exec(action, currentPreset.source, null, "./playground/tenon_playground.wasm");
-          const ms = res._elapsed_ms != null ? ` (${res._elapsed_ms} ms in WASM)` : "";
+          const ms = res._elapsed_ms != null ? ` (${res._elapsed_ms} ms)` : "";
           root.classList.toggle("demo-invalid", !res.ok);
           if (res.ok) {
             if (action === "modelcheck" && res.model_check_cases && res.model_check_cases.length) {
@@ -501,7 +501,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
             outEl.innerHTML = `<p><strong>ERR</strong> <span>${esc(res.error || "Verification failed")}${esc(ms)}.</span></p>`;
           }
         } catch (err) {
-          outEl.innerHTML = `<p><strong>INFO</strong> <span>Open <a href="./playground/#preset=${encodeURIComponent(currentPreset.id)}" style="color:#f7bb94;">Playground</a> to run this snippet interactively in WebAssembly.</span></p>`;
+          outEl.innerHTML = `<p><strong>INFO</strong> <span>Open <a href="./playground/#preset=${encodeURIComponent(currentPreset.id)}" style="color:#f7bb94;">Playground</a> to run this snippet interactively.</span></p>`;
         }
       }
 
@@ -554,7 +554,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
           .then((info) => {
             wasmReady = true;
             pillEl.className = "badge badge-ok";
-            pillEl.textContent = `WASM v${info.version} live`;
+            pillEl.textContent = `Tenon v${info.version} live`;
             verifyCurrentInWasm();
           })
           .catch(() => {

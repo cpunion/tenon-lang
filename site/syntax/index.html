@@ -36,7 +36,7 @@
         <li><a href="../cookbook/">Cookbook</a></li>
         <li><a href="../stdlib/">Standard Library</a></li>
         <li><a href="../references/">References</a></li>
-        <li><a href="../playground/">WASM Playground</a></li>
+        <li><a href="../playground/">Playground</a></li>
         <li><a href="https://github.com/cpunion/tenon-lang">GitHub Repository</a></li>
       </ul>
     </div>
@@ -45,7 +45,7 @@
   <main id="main" class="container syntax-layout">
     <header class="guide-intro syntax-intro">
       <h1>Syntax quick-reference</h1>
-      <p>Compact source-linked inventory of Tenon grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Pure-WASM Playground</a>.</p>
+      <p>Compact source-linked inventory of Tenon grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Playground</a>.</p>
       <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@model_check</code>, contextual <code>ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and unified legacy <code>protocol</code> desugaring are now implemented on <code>main</code>.</p>
     </header>
     <nav class="syntax-index" aria-label="Reference sections">
@@ -341,7 +341,7 @@ pub record Lease {
     max_states = 20000
 )
 pub pure fn verify_lease() Bool { true }</code></pre>
-          <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), contextual <code>ghost</code> fields with <code>E0703</code> non-interference &amp; runtime erasure, and unified legacy <code>protocol state_machine</code> desugaring onto Shared-MIR are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the WASM Playground &rarr;</a></p>
+          <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), contextual <code>ghost</code> fields with <code>E0703</code> non-interference &amp; runtime erasure, and unified legacy <code>protocol state_machine</code> desugaring onto Shared-MIR are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the Playground &rarr;</a></p>
         </div>
         <p class="reference-sources"><a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-syntax/src/comptime.rs">Macro &amp; quote expansion</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-verify/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/cpunion/tenon-lang/blob/main/crates/tenon-verify/src/modelcheck.rs">Shared-MIR model checker</a></p>
       </section>
