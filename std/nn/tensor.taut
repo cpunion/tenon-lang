@@ -153,6 +153,9 @@ pub enum OpKind {
     OpLeaf
     OpMatMul
     OpAdd
+    OpSub
+    OpMul
+    OpDiv
     OpAddBias
     OpScale
     OpTranspose
@@ -285,6 +288,88 @@ pub pure fn tape_add(inout tape AutogradTape, a_id Int, b_id Int) Int {
     let id = len(tape.nodes)
     tape.nodes = push(tape.nodes, TapeNode {
         op = OpAdd,
+        rows = a.rows,
+        cols = a.cols,
+        lhs = a_id,
+        rhs = b_id,
+        aux = 0.0,
+        data = out,
+        grad = zeros_f64(sz),
+        targets = [],
+    })
+    id
+}
+
+/// Elementwise subtraction `A - B`
+pub pure fn tape_sub(inout tape AutogradTape, a_id Int, b_id Int) Int {
+    if a_id < 0 || a_id >= len(tape.nodes) || b_id < 0 || b_id >= len(tape.nodes) { return -1 }
+    let a = tape.nodes[a_id]
+    let b = tape.nodes[b_id]
+    let sz = len(a.data)
+    var out = zeros_f64(sz)
+    var i = 0
+    while i < sz && i < len(b.data) {
+        out[i] = a.data[i] - b.data[i]
+        i += 1
+    }
+    let id = len(tape.nodes)
+    tape.nodes = push(tape.nodes, TapeNode {
+        op = OpSub,
+        rows = a.rows,
+        cols = a.cols,
+        lhs = a_id,
+        rhs = b_id,
+        aux = 0.0,
+        data = out,
+        grad = zeros_f64(sz),
+        targets = [],
+    })
+    id
+}
+
+/// Elementwise multiplication `A * B`
+pub pure fn tape_mul(inout tape AutogradTape, a_id Int, b_id Int) Int {
+    if a_id < 0 || a_id >= len(tape.nodes) || b_id < 0 || b_id >= len(tape.nodes) { return -1 }
+    let a = tape.nodes[a_id]
+    let b = tape.nodes[b_id]
+    let sz = len(a.data)
+    var out = zeros_f64(sz)
+    var i = 0
+    while i < sz && i < len(b.data) {
+        out[i] = a.data[i] * b.data[i]
+        i += 1
+    }
+    let id = len(tape.nodes)
+    tape.nodes = push(tape.nodes, TapeNode {
+        op = OpMul,
+        rows = a.rows,
+        cols = a.cols,
+        lhs = a_id,
+        rhs = b_id,
+        aux = 0.0,
+        data = out,
+        grad = zeros_f64(sz),
+        targets = [],
+    })
+    id
+}
+
+/// Elementwise division `A / B`
+pub pure fn tape_div(inout tape AutogradTape, a_id Int, b_id Int) Int {
+    if a_id < 0 || a_id >= len(tape.nodes) || b_id < 0 || b_id >= len(tape.nodes) { return -1 }
+    let a = tape.nodes[a_id]
+    let b = tape.nodes[b_id]
+    let sz = len(a.data)
+    var out = zeros_f64(sz)
+    var i = 0
+    while i < sz && i < len(b.data) {
+        let bv = b.data[i]
+        out[i] = if nn_abs(bv) > 0.000000000001 { a.data[i] / bv } else { 0.0 }
+        i += 1
+    }
+    let id = len(tape.nodes)
+    tape.nodes = push(tape.nodes, TapeNode {
+        op = OpDiv,
         rows = a.rows,
         cols = a.cols,
         lhs = a_id,
@@ -717,6 +802,51 @@ pub pure fn tape_backward(inout tape AutogradTape, loss_id Int) {
             OpAdd => {
                 accum_grad(tape, nd.lhs, dout)
                 accum_grad(tape, nd.rhs, dout)
+            }
+            OpSub => {
+                accum_grad(tape, nd.lhs, dout)
+                var db = zeros_f64(len(dout))
+                var i = 0
+                while i < len(dout) {
+                    db[i] = 0.0 - dout[i]
+                    i += 1
+                }
+                accum_grad(tape, nd.rhs, db)
+            }
+            OpMul => {
+                if nd.lhs >= 0 && nd.lhs < len(tape.nodes) && nd.rhs >= 0 && nd.rhs < len(tape.nodes) {
+                    let a = tape.nodes[nd.lhs]
+                    let b = tape.nodes[nd.rhs]
+                    var da = zeros_f64(len(dout))
+                    var db = zeros_f64(len(dout))
+                    var i = 0
+                    while i < len(dout) && i < len(a.data) && i < len(b.data) {
+                        da[i] = dout[i] * b.data[i]
+                        db[i] = dout[i] * a.data[i]
+                        i += 1
+                    }
+                    accum_grad(tape, nd.lhs, da)
+                    accum_grad(tape, nd.rhs, db)
+                }
+            }
+            OpDiv => {
+                if nd.lhs >= 0 && nd.lhs < len(tape.nodes) && nd.rhs >= 0 && nd.rhs < len(tape.nodes) {
+                    let a = tape.nodes[nd.lhs]
+                    let b = tape.nodes[nd.rhs]
+                    var da = zeros_f64(len(dout))
+                    var db = zeros_f64(len(dout))
+                    var i = 0
+                    while i < len(dout) && i < len(a.data) && i < len(b.data) {
+                        let bv = b.data[i]
+                        if nn_abs(bv) > 0.000000000001 {
+                            da[i] = dout[i] / bv
+                            db[i] = (0.0 - dout[i]) * a.data[i] / (bv * bv)
+                        }
+                        i += 1
+                    }
+                    accum_grad(tape, nd.lhs, da)
+                    accum_grad(tape, nd.rhs, db)
+                }
             }
             OpAddBias => {
                 accum_grad(tape, nd.lhs, dout)

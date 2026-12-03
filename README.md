@@ -206,63 +206,55 @@ pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
 
 If you know PyTorch, `std/nn` feels immediately familiar — except tensor shape mismatches are caught **at compile time** instead of crashing hours into a training run:
 
-| PyTorch (Runtime) | Taut `std/nn` (Static + Value-Semantic) |
+| PyTorch (Runtime) | Taut `std/nn` (Static + Zero-GC) |
 |---|---|
-| `nn.Linear(4, 2)` | `Linear.new(4, 2, seed)` / `MixedPrecisionLinear.new(...)` |
-| `nn.TransformerEncoderLayer(...)` | `TransformerBlock.new(d_model, d_ff, seed)` |
-| `loss.backward()` | `tape_backward(tape, loss_id)` |
-| `optimizer.step()` | `transformer_adam_step(...)` / `linear_adam_step(...)` |
-| `x @ w` → runtime `RuntimeError` | `nn_matmul_verified(x, w)` → **compile-time `E0440`** |
+| `nn.Linear(4, 2)` | `nn.Linear(4, 2, seed=71)` |
+| `nn.TransformerEncoderLayer(4, 1, 8)` | `nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)` |
+| `opt = AdamW(params, lr=0.05)` | `var opt = nn.AdamW(blk.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)` |
+| `loss = cross_entropy(head(blk(x)), y)` | `let loss = nn.cross_entropy(head(blk(x)), targets)` |
+| `loss.backward(); opt.step()` | `loss.backward(); opt.step()` |
+| `x @ w` → runtime `RuntimeError` | `x @ w` → **compile-time `E0440`** on `Matrix[R, C]` |
 
 ```taut
-import std.core.types
-import std.gpu.tensor
-import std.nn.tensor
-import std.nn.module
-import std.nn.optim
+import std.nn as nn
 
-// 1. Compile-time shape verification: Matrix[4, 8] @ Matrix[8, 2]
+// 1. Compile-time shape verification: Matrix[4, 8] @ Matrix[8, 2] -> Matrix[4, 2]
 //    Changing Matrix[8, 2] -> Matrix[6, 2] is rejected statically before runtime (E0440)!
-pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Tensor2D {
-    nn_matmul_verified(x, w)
+pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
+    x @ w
 }
 
-// 2. PyTorch-style TransformerBlock + reverse-mode autograd + AdamW training loop
-pub pure fn train_transformer() Float {
-    let seq List[Float] = [
+// 2. PyTorch-style TransformerEncoderLayer + callable modules + reverse-mode autograd + AdamW
+pub fn train_transformer() Float {
+    let seq = nn.tensor2d(3, 4, [
         1.0,  0.2, -0.5,  0.3,
        -0.4,  1.1,  0.2, -0.8,
         0.5, -0.6,  1.2,  0.4,
-    ]
+    ])
     let targets List[Int] = [0, 1, 0]
-    var blk    = TransformerBlock.new(4, 8, 17)
-    var head   = Linear.new(4, 2, 71)
-    var st_blk = transformer_adam_new(blk)
-    var st_h   = linear_adam_new(head)
+    let blk  = nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
+    let head = nn.Linear(4, 2, seed=71)
+    var opt  = nn.AdamW(blk.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
 
-    var loss = 0.0
+    var loss_val = 0.0
     var ep = 0
     while ep < 25 {
-        var tape = tape_new()
-        let x_id = tape_leaf(tape, 3, 4, seq)
-        let tids = blk.forward(tape, x_id)
-        let hids = head.forward(tape, tids.out_id)
-        let loss_id = tape_cross_entropy(tape, hids.out_id, targets)
-        loss = tape_scalar(tape, loss_id)
-        tape_backward(tape, loss_id)
-        transformer_adam_step(blk, st_blk, tape, tids, 0.05, 0.001)
-        linear_adam_step(head, st_h, tape, hids, 0.05, 0.001)
+        opt.zero_grad()
+        let loss = nn.cross_entropy(head(blk(seq)), targets)
+        loss_val = loss.item()
+        loss.backward()
+        opt.step()
         ep += 1
     }
-    loss
+    loss_val
 }
 ```
 
 Pass a mismatched `Matrix[6, 2]` ([`examples/showcase/bad_nn_shape.taut`](examples/showcase/bad_nn_shape.taut)) and `taut check` fails immediately in L0:
 
 ```text
-error[E0440]: precondition `requires` of `nn_matmul_verified` violated
-  --> examples/showcase/bad_nn_shape.taut:15:5
+error[E0440]: precondition `requires` of `Matrix[4, 8].matmul` violated
+  --> examples/showcase/bad_nn_shape.taut:13:5
    = verdict: refuted (static contradiction proved by L0)
    = note: disjoint intervals `[8..=8] == [6..=6]`
 ```

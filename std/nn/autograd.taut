@@ -1,0 +1,736 @@
+// std/nn/autograd.taut — Pythonic OOP Reverse-Mode Autograd, Modules & Optimizers (`import std.nn as nn`)
+//
+// PyTorch-ergonomic object-oriented deep learning API built 100% in pure Taut with:
+//   - Operator overloading on autograd tensors: `x @ w`, `a + b`, `a - b`, `a * b`, `a / b`, `-a`
+//   - Callable modules (`layer(x)` / `layer.forward(x)`): `nn.Linear`, `nn.SelfAttentionLayer`, `nn.TransformerEncoderLayer`
+//   - Named arguments & defaults: `nn.Linear(4, 2, seed=71)`, `nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)`
+//   - Zero-ceremony training loop: `opt.zero_grad()`, `loss.backward()`, `opt.step()`
+//   - Acyclic Perceus RC object graph — deterministic `live_objects == 0` with zero garbage collection!
+
+import "std/core/types.taut"
+import "std/nn/tensor.taut"
+import "std/nn/module.taut"
+import "std/nn/optim.taut"
+
+pure fn ag_zeros_f64(n Int) List[Float] {
+    var out List[Float] = []
+    var i = 0
+    while i < n {
+        out = push(out, 0.0)
+        i += 1
+    }
+    out
+}
+
+// =========================================================================
+// 1. Learnable Parameter & Composable ParamGroup (`encoder.parameters() + head.parameters()`)
+// =========================================================================
+
+pub record ParamData {
+    rows Int
+    cols Int
+    data List[Float]
+    grad List[Float]
+}
+
+/// Learnable weight/bias tensor cell (mirrors `torch.nn.Parameter`), backed by Perceus RC with zero cycles.
+pub record Parameter {
+    cell Mutex[ParamData]
+}
+
+impl Parameter {
+    pub fn new(rows Dim, cols Dim, data List[Float]) Parameter {
+        Parameter {
+            cell = mutex_new(ParamData {
+                rows = rows,
+                cols = cols,
+                data = data,
+                grad = ag_zeros_f64(len(data)),
+            }),
+        }
+    }
+
+    pub fn rows(self) Int {
+        mutex_get(self.cell).rows
+    }
+
+    pub fn cols(self) Int {
+        mutex_get(self.cell).cols
+    }
+
+    pub fn data(self) List[Float] {
+        mutex_get(self.cell).data
+    }
+
+    pub fn grad(self) List[Float] {
+        mutex_get(self.cell).grad
+    }
+
+    pub fn zero_grad(self) {
+        var pd = mutex_get(self.cell)
+        pd.grad = ag_zeros_f64(len(pd.data))
+        let _ = mutex_set(self.cell, pd)
+    }
+
+    pub fn tensor(self) GradTensor {
+        let pd = mutex_get(self.cell)
+        GradTensor {
+            rows = pd.rows,
+            cols = pd.cols,
+            id = -1,
+            leaf_data = pd.data,
+            param = Some(self),
+            graph = None,
+        }
+    }
+}
+
+/// Composable parameter list supporting `+` concatenation (`blk.parameters() + head.parameters()`).
+pub record ParamGroup {
+    items List[Parameter]
+}
+
+impl ParamGroup {
+    pub pure fn empty() ParamGroup {
+        ParamGroup { items = [] }
+    }
+
+    pub pure fn add(self, rhs ParamGroup) ParamGroup {
+        var out = self.items
+        var i = 0
+        while i < len(rhs.items) {
+            out = push(out, rhs.items[i])
+            i += 1
+        }
+        ParamGroup { items = out }
+    }
+
+    pub pure fn len(self) Int {
+        len(self.items)
+    }
+}
+
+// =========================================================================
+// 2. Dynamic Acyclic Autograd Graph & Operator-Overloaded `GradTensor`
+// =========================================================================
+
+pub record ParamBinding {
+    node_id Int
+    param   Parameter
+}
+
+pub record AutogradGraph {
+    tape        AutogradTape
+    bindings    List[ParamBinding]
+    merge_probe Int
+}
+
+/// Differentiable 2D tensor carrying its dynamic reverse-mode computation graph (`torch.Tensor`).
+pub record GradTensor {
+    rows      Int
+    cols      Int
+    id        Int
+    leaf_data List[Float]
+    param     Option[Parameter]
+    graph     Option[Mutex[AutogradGraph]]
+}
+
+fn ag_new_graph() Mutex[AutogradGraph] {
+    mutex_new(AutogradGraph {
+        tape = tape_new(),
+        bindings = [],
+        merge_probe = 0,
+    })
+}
+
+fn ag_same_graph(g1 Mutex[AutogradGraph], g2 Mutex[AutogradGraph]) Bool {
+    var a1 = mutex_get(g1)
+    a1.merge_probe = 1
+    let _ = mutex_set(g1, a1)
+    let a2 = mutex_get(g2)
+    let same = a2.merge_probe == 1
+    var a1_reset = mutex_get(g1)
+    a1_reset.merge_probe = 0
+    let _ = mutex_set(g1, a1_reset)
+    same
+}
+
+fn ag_attach(g_cell Mutex[AutogradGraph], t GradTensor) Int {
+    match t.graph {
+        None => {
+            var ag = mutex_get(g_cell)
+            let vals = match t.param {
+                Some(p) => mutex_get(p.cell).data
+                None => t.leaf_data
+            }
+            let nid = tape_leaf(ag.tape, t.rows, t.cols, vals)
+            match t.param {
+                Some(p) => {
+                    ag.bindings = push(ag.bindings, ParamBinding { node_id = nid, param = p })
+                }
+                None => {}
+            }
+            let _ = mutex_set(g_cell, ag)
+            nid
+        }
+        Some(tg) => {
+            if ag_same_graph(g_cell, tg) {
+                return t.id
+            }
+            // Merge distinct branch graph `tg` into `g_cell` with shifted node IDs.
+            var dst = mutex_get(g_cell)
+            let src = mutex_get(tg)
+            let off = len(dst.tape.nodes)
+            var i = 0
+            while i < len(src.tape.nodes) {
+                let nd = src.tape.nodes[i]
+                let nlhs = if nd.lhs >= 0 { nd.lhs + off } else { -1 }
+                let nrhs = if nd.rhs >= 0 { nd.rhs + off } else { -1 }
+                dst.tape.nodes = push(dst.tape.nodes, TapeNode {
+                    op = nd.op,
+                    rows = nd.rows,
+                    cols = nd.cols,
+                    lhs = nlhs,
+                    rhs = nrhs,
+                    aux = nd.aux,
+                    data = nd.data,
+                    grad = nd.grad,
+                    targets = nd.targets,
+                })
+                i += 1
+            }
+            var j = 0
+            while j < len(src.bindings) {
+                let b = src.bindings[j]
+                dst.bindings = push(dst.bindings, ParamBinding {
+                    node_id = b.node_id + off,
+                    param = b.param,
+                })
+                j += 1
+            }
+            let _ = mutex_set(g_cell, dst)
+            t.id + off
+        }
+    }
+}
+
+fn ag_ensure_unary(a GradTensor) (Mutex[AutogradGraph], Int) {
+    match a.graph {
+        Some(g) => (g, a.id)
+        None => {
+            let g = ag_new_graph()
+            let aid = ag_attach(g, a)
+            (g, aid)
+        }
+    }
+}
+
+fn ag_ensure_pair(a GradTensor, b GradTensor) (Mutex[AutogradGraph], Int, Int) {
+    let g = match a.graph {
+        Some(ga) => ga
+        None => match b.graph {
+            Some(gb) => gb
+            None => ag_new_graph()
+        }
+    }
+    let aid = ag_attach(g, a)
+    let bid = ag_attach(g, b)
+    (g, aid, bid)
+}
+
+fn ag_make_node(g Mutex[AutogradGraph], id Int, rows Int, cols Int) GradTensor {
+    GradTensor {
+        rows = rows,
+        cols = cols,
+        id = id,
+        leaf_data = [],
+        param = None,
+        graph = Some(g),
+    }
+}
+
+impl GradTensor {
+    /// Differentiable matrix multiplication (`a @ b`).
+    pub fn matmul(self, rhs GradTensor) GradTensor {
+        let (g, aid, bid) = ag_ensure_pair(self, rhs)
+        var ag = mutex_get(g)
+        let id = tape_matmul(ag.tape, aid, bid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, rhs.cols)
+    }
+
+    /// Differentiable addition (`a + b`), automatically supporting `[R, C] + [1, C]` row-bias broadcasting.
+    pub fn add(self, rhs GradTensor) GradTensor {
+        let (g, aid, bid) = ag_ensure_pair(self, rhs)
+        var ag = mutex_get(g)
+        let id = if rhs.rows == 1 && self.rows != 1 && rhs.cols == self.cols {
+            tape_add_bias(ag.tape, aid, bid)
+        } else {
+            tape_add(ag.tape, aid, bid)
+        }
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    /// Differentiable subtraction (`a - b`).
+    pub fn sub(self, rhs GradTensor) GradTensor {
+        let (g, aid, bid) = ag_ensure_pair(self, rhs)
+        var ag = mutex_get(g)
+        let id = tape_sub(ag.tape, aid, bid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    /// Differentiable elementwise multiplication (`a * b`).
+    pub fn mul(self, rhs GradTensor) GradTensor {
+        let (g, aid, bid) = ag_ensure_pair(self, rhs)
+        var ag = mutex_get(g)
+        let id = tape_mul(ag.tape, aid, bid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    /// Differentiable elementwise division (`a / b`).
+    pub fn div(self, rhs GradTensor) GradTensor {
+        let (g, aid, bid) = ag_ensure_pair(self, rhs)
+        var ag = mutex_get(g)
+        let id = tape_div(ag.tape, aid, bid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    /// Differentiable negation (`-a`).
+    pub fn neg(self) GradTensor {
+        self.scale(-1.0)
+    }
+
+    /// Differentiable scalar multiplication (`x.scale(factor)`).
+    pub fn scale(self, factor Float) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_scale(ag.tape, aid, factor)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    /// Differentiable 2D transpose (`[R, C] -> [C, R]`).
+    pub fn transpose(self) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_transpose(ag.tape, aid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.cols, self.rows)
+    }
+
+    /// Shorthand alias for `transpose()`.
+    pub fn t(self) GradTensor {
+        self.transpose()
+    }
+
+    pub fn relu(self) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_relu(ag.tape, aid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    pub fn gelu(self) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_gelu(ag.tape, aid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    pub fn softmax(self) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_softmax(ag.tape, aid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    pub fn layer_norm(self, eps PosFloat = 0.00001) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_layer_norm(ag.tape, aid, eps)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, self.rows, self.cols)
+    }
+
+    pub fn cross_entropy(self, targets List[Int]) GradTensor {
+        let (g, aid) = ag_ensure_unary(self)
+        var ag = mutex_get(g)
+        let id = tape_cross_entropy(ag.tape, aid, targets)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, 1, 1)
+    }
+
+    pub fn mse_loss(self, target GradTensor) GradTensor {
+        let (g, pid, tid) = ag_ensure_pair(self, target)
+        var ag = mutex_get(g)
+        let id = tape_mse_loss(ag.tape, pid, tid)
+        let _ = mutex_set(g, ag)
+        ag_make_node(g, id, 1, 1)
+    }
+
+    /// Returns scalar loss/value (`loss.item()`).
+    pub fn item(self) Float {
+        match self.graph {
+            Some(g) => {
+                let ag = mutex_get(g)
+                tape_scalar(ag.tape, self.id)
+            }
+            None => {
+                match self.param {
+                    Some(p) => {
+                        let d = mutex_get(p.cell).data
+                        if len(d) > 0 { d[0] } else { 0.0 }
+                    }
+                    None => if len(self.leaf_data) > 0 { self.leaf_data[0] } else { 0.0 }
+                }
+            }
+        }
+    }
+
+    /// Returns underlying row-major `List[Float]` values.
+    pub fn data(self) List[Float] {
+        match self.graph {
+            Some(g) => {
+                let ag = mutex_get(g)
+                tape_data(ag.tape, self.id)
+            }
+            None => match self.param {
+                Some(p) => mutex_get(p.cell).data
+                None => self.leaf_data
+            }
+        }
+    }
+
+    /// Returns gradient `List[Float]` after `backward()`.
+    pub fn grad(self) List[Float] {
+        match self.param {
+            Some(p) => mutex_get(p.cell).grad
+            None => match self.graph {
+                Some(g) => {
+                    let ag = mutex_get(g)
+                    tape_grad(ag.tape, self.id)
+                }
+                None => ag_zeros_f64(len(self.leaf_data))
+            }
+        }
+    }
+
+    /// Reverse-mode automatic differentiation (`loss.backward()`):
+    /// Propagates analytical gradients through the dynamic graph and accumulates into all bound `Parameter`s.
+    pub fn backward(self) {
+        match self.graph {
+            Some(g) => {
+                var ag = mutex_get(g)
+                tape_backward(ag.tape, self.id)
+                var i = 0
+                while i < len(ag.bindings) {
+                    let b = ag.bindings[i]
+                    let ng = tape_grad(ag.tape, b.node_id)
+                    var pd = mutex_get(b.param.cell)
+                    var k = 0
+                    while k < len(pd.grad) && k < len(ng) {
+                        pd.grad[k] = pd.grad[k] + ng[k]
+                        k += 1
+                    }
+                    let _ = mutex_set(b.param.cell, pd)
+                    i += 1
+                }
+                let _ = mutex_set(g, ag)
+            }
+            None => {}
+        }
+    }
+}
+
+// =========================================================================
+// 3. PyTorch-Style Functional & Tensor Constructors (`nn.tensor2d`, `nn.cross_entropy`, ...)
+// =========================================================================
+
+pub fn tensor2d(rows Dim, cols Dim, data List[Float]) GradTensor {
+    GradTensor {
+        rows = rows,
+        cols = cols,
+        id = -1,
+        leaf_data = data,
+        param = None,
+        graph = None,
+    }
+}
+
+pub fn parameter(rows Dim, cols Dim, data List[Float]) Parameter {
+    Parameter.new(rows, cols, data)
+}
+
+pub fn cross_entropy(logits GradTensor, targets List[Int]) GradTensor {
+    logits.cross_entropy(targets)
+}
+
+pub fn mse_loss(pred GradTensor, target GradTensor) GradTensor {
+    pred.mse_loss(target)
+}
+
+pub fn relu(x GradTensor) GradTensor {
+    x.relu()
+}
+
+pub fn gelu(x GradTensor) GradTensor {
+    x.gelu()
+}
+
+pub fn softmax(x GradTensor) GradTensor {
+    x.softmax()
+}
+
+pub fn layer_norm(x GradTensor, eps PosFloat = 0.00001) GradTensor {
+    x.layer_norm(eps=eps)
+}
+
+// =========================================================================
+// 4. PyTorch-Style Callable OOP Neural Layers (`nn.Linear`, `nn.TransformerEncoderLayer`)
+// =========================================================================
+
+/// Callable OOP Linear layer (`y = x @ W + b`) supporting `layer(x)` and `layer.forward(x)`.
+pub record LinearLayer {
+    in_features  Dim
+    out_features Dim
+    weight       Parameter
+    bias         Parameter
+}
+
+impl LinearLayer {
+    pub fn new(in_features Dim, out_features Dim, seed Int = 42) LinearLayer {
+        let base = Linear.new(in_features, out_features, seed)
+        LinearLayer {
+            in_features = in_features,
+            out_features = out_features,
+            weight = Parameter.new(in_features, out_features, base.weight),
+            bias = Parameter.new(1, out_features, base.bias),
+        }
+    }
+
+    pub fn forward(self, x GradTensor) GradTensor {
+        x @ self.weight.tensor() + self.bias.tensor()
+    }
+
+    pub fn call(self, x GradTensor) GradTensor {
+        self.forward(x)
+    }
+
+    pub pure fn parameters(self) ParamGroup {
+        ParamGroup { items = [self.weight, self.bias] }
+    }
+}
+
+/// PyTorch-style `nn.Linear(in_features, out_features, seed=42)` constructor returning a callable `LinearLayer`.
+pub fn Linear(in_features Dim, out_features Dim, seed Int = 42) LinearLayer {
+    LinearLayer.new(in_features, out_features, seed=seed)
+}
+
+/// Callable Scaled Dot-Product Self-Attention layer (`Q = X @ W_Q`, `Attn = Softmax((Q @ K^T) / sqrt(d)) @ V @ W_O`).
+pub record SelfAttentionLayer {
+    d_model Dim
+    wq      LinearLayer
+    wk      LinearLayer
+    wv      LinearLayer
+    wo      LinearLayer
+}
+
+impl SelfAttentionLayer {
+    pub fn new(d_model Dim, seed Int = 42) SelfAttentionLayer {
+        SelfAttentionLayer {
+            d_model = d_model,
+            wq = LinearLayer.new(d_model, d_model, seed=seed + 11),
+            wk = LinearLayer.new(d_model, d_model, seed=seed + 23),
+            wv = LinearLayer.new(d_model, d_model, seed=seed + 37),
+            wo = LinearLayer.new(d_model, d_model, seed=seed + 53),
+        }
+    }
+
+    pub fn forward(self, x GradTensor) GradTensor {
+        let q = self.wq(x)
+        let k = self.wk(x)
+        let v = self.wv(x)
+        let inv_sqrt = 1.0 / nn_sqrt(int_to_float(self.d_model))
+        let scores = (q @ k.transpose()).scale(inv_sqrt)
+        let attn = scores.softmax()
+        self.wo(attn @ v)
+    }
+
+    pub fn call(self, x GradTensor) GradTensor {
+        self.forward(x)
+    }
+
+    pub pure fn parameters(self) ParamGroup {
+        self.wq.parameters() + self.wk.parameters() + self.wv.parameters() + self.wo.parameters()
+    }
+}
+
+/// Callable Pre-Norm Residual Transformer Encoder Layer (`nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)`).
+pub record TransformerEncoderLayer {
+    d_model         Dim
+    dim_feedforward Dim
+    attn            SelfAttentionLayer
+    ff1             LinearLayer
+    ff2             LinearLayer
+}
+
+impl TransformerEncoderLayer {
+    pub fn new(d_model Dim, dim_feedforward Dim = 16, seed Int = 42) TransformerEncoderLayer {
+        TransformerEncoderLayer {
+            d_model = d_model,
+            dim_feedforward = dim_feedforward,
+            attn = SelfAttentionLayer.new(d_model, seed=seed + 101),
+            ff1 = LinearLayer.new(d_model, dim_feedforward, seed=seed + 211),
+            ff2 = LinearLayer.new(dim_feedforward, d_model, seed=seed + 307),
+        }
+    }
+
+    pub fn forward(self, x GradTensor) GradTensor {
+        let h = x + self.attn(x.layer_norm())
+        h + self.ff2(self.ff1(h.layer_norm()).gelu())
+    }
+
+    pub fn call(self, x GradTensor) GradTensor {
+        self.forward(x)
+    }
+
+    pub pure fn parameters(self) ParamGroup {
+        self.attn.parameters() + self.ff1.parameters() + self.ff2.parameters()
+    }
+}
+
+// =========================================================================
+// 5. Verified OOP Optimizers (`nn.AdamW`, `nn.SGD`)
+// =========================================================================
+
+/// Verified OOP PyTorch-style `AdamW` optimizer with statically checked `PosFloat`/`UnitInterval`/`NonNegFloat` hyperparameters.
+pub record AdamW {
+    params       List[Parameter]
+    states       List[AdamWParamState]
+    lr           PosFloat
+    weight_decay NonNegFloat
+    beta1        UnitInterval
+    beta2        UnitInterval
+    eps          PosFloat
+}
+
+impl AdamW {
+    pub fn new(
+        params ParamGroup = ParamGroup.empty(),
+        lr PosFloat = 0.001,
+        weight_decay NonNegFloat = 0.01,
+        beta1 UnitInterval = 0.9,
+        beta2 UnitInterval = 0.999,
+        eps PosFloat = 0.00000001,
+    ) AdamW {
+        var sts List[AdamWParamState] = []
+        var i = 0
+        while i < len(params.items) {
+            let pd = mutex_get(params.items[i].cell)
+            sts = push(sts, adamw_state_new(len(pd.data)))
+            i += 1
+        }
+        AdamW {
+            params = params.items,
+            states = sts,
+            lr = lr,
+            weight_decay = weight_decay,
+            beta1 = beta1,
+            beta2 = beta2,
+            eps = eps,
+        }
+    }
+
+    pub fn add_params(inout self, group ParamGroup) {
+        var i = 0
+        while i < len(group.items) {
+            let p = group.items[i]
+            let pd = mutex_get(p.cell)
+            let st = adamw_state_new(len(pd.data))
+            mutate self {
+                self.params = push(self.params, p)
+                self.states = push(self.states, st)
+            }
+            i += 1
+        }
+    }
+
+    pub fn zero_grad(self) {
+        var i = 0
+        while i < len(self.params) {
+            self.params[i].zero_grad()
+            i += 1
+        }
+    }
+
+    pub fn step(inout self) {
+        var i = 0
+        while i < len(self.params) && i < len(self.states) {
+            var pd = mutex_get(self.params[i].cell)
+            var st = self.states[i]
+            let wd NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
+            adamw_step(pd.data, pd.grad, st, self.lr, self.beta1, self.beta2, self.eps, wd)
+            self.states[i] = st
+            let _ = mutex_set(self.params[i].cell, pd)
+            i += 1
+        }
+    }
+}
+
+/// Verified OOP PyTorch-style `SGD` optimizer with optional weight decay.
+pub record SGD {
+    params       List[Parameter]
+    lr           PosFloat
+    weight_decay NonNegFloat
+}
+
+impl SGD {
+    pub fn new(
+        params ParamGroup = ParamGroup.empty(),
+        lr PosFloat = 0.01,
+        weight_decay NonNegFloat = 0.0,
+    ) SGD {
+        SGD {
+            params = params.items,
+            lr = lr,
+            weight_decay = weight_decay,
+        }
+    }
+
+    pub fn add_params(inout self, group ParamGroup) {
+        var i = 0
+        while i < len(group.items) {
+            let p = group.items[i]
+            mutate self {
+                self.params = push(self.params, p)
+            }
+            i += 1
+        }
+    }
+
+    pub fn zero_grad(self) {
+        var i = 0
+        while i < len(self.params) {
+            self.params[i].zero_grad()
+            i += 1
+        }
+    }
+
+    pub fn step(self) {
+        var i = 0
+        while i < len(self.params) {
+            var pd = mutex_get(self.params[i].cell)
+            let wd NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
+            sgd_step(pd.data, pd.grad, self.lr, wd)
+            let _ = mutex_set(self.params[i].cell, pd)
+            i += 1
+        }
+    }
+}

@@ -6,13 +6,11 @@
 // In Taut, running `./target/release/taut check examples/showcase/bad_nn_shape.taut` catches the
 // exact dimension mismatch AT COMPILE TIME before running a single instruction!
 
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
-import "std/nn/tensor.taut"
+import std.nn as nn
 
-pub pure fn broken_linear_layer(x Matrix[4, 8], w Matrix[6, 2]) Tensor2D {
-    // Compile-time FAIL-CLOSED error: requires `a.cols == b.rows` (8 != 6)!
-    nn_matmul_verified(x, w)
+pub pure fn broken_linear_layer(x Matrix[4, 8], w Matrix[6, 2]) Matrix[4, 2] {
+    // Compile-time FAIL-CLOSED error: requires `self.cols == rhs.rows` (8 != 6)!
+    x @ w
 }
 
 pub fn main() Int { 0 }

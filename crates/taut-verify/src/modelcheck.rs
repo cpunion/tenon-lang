@@ -1549,6 +1549,7 @@ fn synthesize_record_where_helpers(program: &Program, target_records: &BTreeSet<
                             span: r.span,
                         },
                         predicate: None,
+                        default: None,
                         span: r.span,
                     }],
                     ret_ty: Some(TypeExpr::Named {
@@ -4137,6 +4138,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
                 is_comptime: false,
                 ty: named_ty(&rec_name, Vec::new(), sp),
                 predicate: None,
+                default: None,
                 span: sp,
             },
             ParamDecl {
@@ -4145,6 +4147,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
                 is_comptime: false,
                 ty: named_ty(&ev_enum_name, Vec::new(), sp),
                 predicate: None,
+                default: None,
                 span: sp,
             },
         ],
@@ -4301,6 +4304,7 @@ pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program
                 is_comptime: false,
                 ty: named_ty(&rec_name, Vec::new(), inv.span),
                 predicate: None,
+                default: None,
                 span: inv.span,
             }],
             ret_ty: Some(named_ty("Bool", Vec::new(), inv.span)),

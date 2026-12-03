@@ -492,6 +492,7 @@ impl Parser {
                             name: pname,
                             ty: pty,
                             predicate: None,
+                            default: None,
                             span: pspan,
                         });
                         if !self.eat(&TokenKind::Comma) {
@@ -623,6 +624,7 @@ impl Parser {
                 name: pname,
                 ty: pty,
                 predicate: None,
+                default: None,
                 span: pstart.merge(pspan),
             });
             if !self.eat(&TokenKind::Comma) {
@@ -1368,13 +1370,24 @@ impl Parser {
             } else {
                 None
             };
-            let pend = predicate.as_ref().map(|e| e.span).unwrap_or(nspan);
+            let default = if self.peek().kind == TokenKind::Eq {
+                self.bump();
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let pend = default
+                .as_ref()
+                .map(|e| e.span)
+                .or_else(|| predicate.as_ref().map(|e| e.span))
+                .unwrap_or(nspan);
             params.push(ParamDecl {
                 is_inout,
                 is_comptime,
                 name,
                 ty,
                 predicate,
+                default,
                 span: pstart.merge(pend),
             });
             if !self.eat(&TokenKind::Comma) {
@@ -2802,6 +2815,7 @@ impl Parser {
             TokenKind::Star => Some(BinOp::Mul),
             TokenKind::Slash => Some(BinOp::Div),
             TokenKind::Percent => Some(BinOp::Mod),
+            TokenKind::At => Some(BinOp::MatMul),
             _ => None,
         } {
             self.bump();
@@ -3553,13 +3567,20 @@ impl Parser {
                 }
                 self.bump();
                 // Check for versioned record literal `Order@v1 { ... }` or `Date { year = 2024, ... }`
-                let version = if self.peek().kind == TokenKind::At {
+                // Only treat `@ident` as a record version when followed immediately by `{` so
+                // matrix multiplication `x @ w` and `X @ W` parse cleanly as `BinOp::MatMul`.
+                let is_upper = s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+                let version = if !self.no_struct_lit
+                    && is_upper
+                    && self.peek().kind == TokenKind::At
+                    && matches!(self.peek_ahead_non_nl(1).kind, TokenKind::Ident(_))
+                    && self.peek_ahead_non_nl(2).kind == TokenKind::LBrace
+                {
                     self.bump();
                     Some(self.expect_ident()?.0)
                 } else {
                     None
                 };
-                let is_upper = s.chars().next().is_some_and(|c| c.is_ascii_uppercase());
                 if !self.no_struct_lit && is_upper && self.peek().kind == TokenKind::LBrace {
                     self.bump();
                     let mut fields = Vec::new();

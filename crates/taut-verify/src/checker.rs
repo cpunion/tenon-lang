@@ -2076,8 +2076,11 @@ impl CheckerCtx {
             &m.params[..]
         };
         let mut subst = BTreeMap::new();
+        let resolved_slots = resolve_call_args_best_effort(explicit_params, args);
         // Pass 1: unify non-lambda arguments first (e.g. `init U` in `fold(init, |acc, x| ...)`!)
-        for (p, a) in explicit_params.iter().zip(args.iter()) {
+        for (p, opt_ra) in explicit_params.iter().zip(resolved_slots.iter()) {
+            let Some(ra) = opt_ra else { continue; };
+            let a = &ra.arg;
             if !matches!(a.value.kind, ExprKind::Lambda { .. }) {
                 let aty = self.infer_expr_type(&a.value, var_types);
                 self.unify_type_pattern(&p.ty, &aty, &m.type_params, &mut subst);
@@ -2087,7 +2090,9 @@ impl CheckerCtx {
         // lambdas like `|acc, x| acc + x` receive concrete `I.Item` parameter types!
         self.expand_assoc_projections(&mut subst);
         // Pass 2: unify lambda arguments using expected parameter types after substituting Pass 1!
-        for (p, a) in explicit_params.iter().zip(args.iter()) {
+        for (p, opt_ra) in explicit_params.iter().zip(resolved_slots.iter()) {
+            let Some(ra) = opt_ra else { continue; };
+            let a = &ra.arg;
             if matches!(a.value.kind, ExprKind::Lambda { .. }) {
                 let expected_pty = subst_type_expr(&p.ty, &subst);
                 let aty = self.infer_expr_type_expected(&a.value, Some(&expected_pty), var_types);
@@ -3162,6 +3167,7 @@ impl CheckerCtx {
                 | BinOp::Sub
                 | BinOp::Mul
                 | BinOp::Div
+                | BinOp::MatMul
                 | BinOp::Mod
                 | BinOp::BitAnd
                 | BinOp::BitOr
@@ -3174,12 +3180,16 @@ impl CheckerCtx {
                         BinOp::Sub => Some("sub"),
                         BinOp::Mul => Some("mul"),
                         BinOp::Div => Some("div"),
+                        BinOp::MatMul => Some("matmul"),
                         _ => None,
                     };
                     if let Some(mname) = op_method {
                         if let Some(m) = self.resolve_op_method(&lt, mname) {
                             return m.ret_ty.unwrap_or(lt);
                         }
+                    }
+                    if matches!(op, BinOp::MatMul) {
+                        return named_ty("Any");
                     }
                     let rt = self.infer_expr_type_expected(right, Some(&lt), var_types);
                     if matches!(left.kind, ExprKind::Int(_) | ExprKind::Float(_))
@@ -3299,10 +3309,15 @@ impl CheckerCtx {
                         let inst = self.instantiate_method_from_args(&m, true, args, var_types);
                         return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                     }
-                    // Callable field on a record (e.g. `obj.callback(x)`)
-                    let fty = self.resolve_base_type(&self.infer_expr_type(callee, var_types));
+                    // Callable field on a record (e.g. `obj.callback(x)` or callable record field `self.head(x)`)
+                    let raw_fty = self.infer_expr_type(callee, var_types);
+                    let fty = self.resolve_base_type(&raw_fty);
                     if let TypeExpr::Fn { ret, .. } = fty {
                         return ret.map(|r| *r).unwrap_or_else(|| named_ty("Any"));
+                    }
+                    if let Some(cm) = self.resolve_method_sig(&raw_fty, "call") {
+                        let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                        return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                     }
                     named_ty("Any")
                 }
@@ -3343,6 +3358,12 @@ impl CheckerCtx {
                                     subst.insert(tp.clone(), ta.clone());
                                 }
                                 return subst_type_expr(rt, &subst);
+                            }
+                        } else if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
+                            if let Some(m) = self.resolve_assoc_method_sig(fname, "new") {
+                                let inst0 = self.instantiate_container_method(&m, fname, type_args);
+                                let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                                return inst.ret_ty.unwrap_or_else(|| generic_ty(fname, type_args.clone()));
                             }
                         }
                     } else if let ExprKind::Field { target, field } = &inner.kind {
@@ -3390,6 +3411,10 @@ impl CheckerCtx {
                     if let Some(vty) = var_types.get(fname) {
                         if let TypeExpr::Fn { ret, .. } = self.resolve_base_type(vty) {
                             return ret.map(|r| *r).unwrap_or_else(|| named_ty("Any"));
+                        }
+                        if let Some(cm) = self.resolve_method_sig(vty, "call") {
+                            let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                            return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                         }
                     }
                     if (fname == "ptr_of" || fname == "mut_ptr_of") && args.len() == 1 {
@@ -3555,12 +3580,22 @@ impl CheckerCtx {
                             named_ty(b.ret_type)
                         };
                     }
+                    if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
+                        if let Some(m) = self.resolve_assoc_method_sig(fname, "new") {
+                            let inst = self.instantiate_assoc_method_from_args(&m, args, var_types);
+                            return inst.ret_ty.unwrap_or_else(|| named_ty(fname));
+                        }
+                    }
                     named_ty("Any")
                 }
                 _ => {
-                    let cty = self.resolve_base_type(&self.infer_expr_type(callee, var_types));
+                    let raw_cty = self.infer_expr_type(callee, var_types);
+                    let cty = self.resolve_base_type(&raw_cty);
                     if let TypeExpr::Fn { ret, .. } = cty {
                         ret.map(|r| *r).unwrap_or_else(|| named_ty("Any"))
+                    } else if let Some(cm) = self.resolve_method_sig(&raw_cty, "call") {
+                        let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                        inst.ret_ty.unwrap_or_else(|| named_ty("Any"))
                     } else {
                         named_ty("Any")
                     }
@@ -4444,6 +4479,67 @@ impl CheckerCtx {
         }
         let param_names: BTreeSet<String> = f_canon.params.iter().map(|p| p.name.clone()).collect();
         collect_lambda_mutated_vars_block(&f_canon.body, &mut self.cur_closure_mutated_vars);
+
+        // 0b. Validate parameter default expressions in isolated const-only scope (no param/local capture)
+        for p in &f_canon.params {
+            if let Some(def) = &p.default {
+                if p.is_inout {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0202".into(),
+                        message: format!(
+                            "`inout` parameter `{}` of `{}` cannot have a default value",
+                            p.name, f.name
+                        ),
+                        span: def.span,
+                        notes: vec![],
+                        counterexample: BTreeMap::new(),
+                    });
+                } else {
+                    let mut def_env = env.clone();
+                    let mut def_smt_vars = smt_int_vars.clone();
+                    let mut def_smt_premises = smt_premises.clone();
+                    let def_var_types = var_types.clone();
+                    let def_mut = BTreeSet::new();
+                    let mut def_ret = false;
+                    self.check_expr(
+                        def,
+                        &f_canon,
+                        &mut def_env,
+                        &mut def_smt_vars,
+                        &mut def_smt_premises,
+                        &def_var_types,
+                        &def_mut,
+                        &None,
+                        &mut def_ret,
+                    );
+                    let def_ty = self.infer_expr_type_expected(def, Some(&p.ty), &def_var_types);
+                    if !self.types_compatible(&p.ty, &def_ty) {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0205".into(),
+                            message: format!(
+                                "default value for parameter `{}` of `{}`: expected `{}`, found `{}`",
+                                p.name,
+                                f.name,
+                                p.ty.display_name(),
+                                def_ty.display_name()
+                            ),
+                            span: def.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    self.check_expr_satisfies_type(
+                        def,
+                        &p.ty,
+                        &def_env,
+                        &def_smt_vars,
+                        &def_smt_premises,
+                        &format!("default value for parameter `{}` of `{}`", p.name, f.name),
+                        def.span,
+                    );
+                }
+            }
+        }
 
         // 1. Register parameters, mutability, dyn object-safety, refinements, `old(...)` snapshots & record invariants
         for p in &f_canon.params {
@@ -5624,7 +5720,8 @@ impl CheckerCtx {
                             saw_return,
                         );
                         self.cur_call_ret_syms
-                            .remove(&(value.span.start, value.span.end))
+                            .get(&(value.span.start, value.span.end))
+                            .cloned()
                     };
                     let inferred = self.infer_expr_type_expected(value, ty.as_ref(), var_types);
                     let effective_ty = if let Some(t) = ty {
@@ -5690,6 +5787,11 @@ impl CheckerCtx {
 
                     if self.diagnostics.len() == errors_before_value && crate::gpu_graph::has_kernel_attr(&cur_fn.attrs) {
                         self.check_kernel_precision(cur_fn, &effective_ty, *span);
+                    }
+
+                    if call_ret_sym.is_some() {
+                        self.cur_call_ret_syms
+                            .remove(&(value.span.start, value.span.end));
                     }
 
                     // Discard binding `let _ = expr`: never declare `_` (reserved SMT-LIB2 keyword!).
@@ -6111,7 +6213,8 @@ impl CheckerCtx {
                     );
                     let assign_call_ret_sym = if matches!(op, AssignOp::Set) {
                         self.cur_call_ret_syms
-                            .remove(&(value.span.start, value.span.end))
+                            .get(&(value.span.start, value.span.end))
+                            .cloned()
                     } else {
                         None
                     };
@@ -8002,27 +8105,42 @@ impl CheckerCtx {
                     BinOp::Sub => self.resolve_op_method(&raw_lt, "sub"),
                     BinOp::Mul => self.resolve_op_method(&raw_lt, "mul"),
                     BinOp::Div => self.resolve_op_method(&raw_lt, "div"),
+                    BinOp::MatMul => self.resolve_op_method(&raw_lt, "matmul"),
                     _ => None,
                 };
                 if let Some(ref om) = user_op_method {
-                    if let Some(rhs_param) = om.params.get(1) {
-                        let actual_rt = self.infer_expr_type_expected(right, Some(&rhs_param.ty), var_types);
-                        if !self.types_compatible(&rhs_param.ty, &actual_rt) {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0205".into(),
-                                message: format!(
-                                    "operator `{}` on `{}` expects `{}`, found `{}`",
-                                    om.name,
-                                    raw_lt.display_name(),
-                                    rhs_param.ty.display_name(),
-                                    actual_rt.display_name()
-                                ),
-                                span: right.span,
-                                notes: vec![],
-                                counterexample: BTreeMap::new(),
-                            });
-                        }
-                    }
+                    let rhs_arg = CallArg {
+                        name: None,
+                        value: (**right).clone(),
+                    };
+                    self.check_method_call_contract(
+                        &format!("{}.{}", raw_lt.display_name(), om.name),
+                        om,
+                        Some(left),
+                        &[rhs_arg],
+                        cur_fn,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                        mutable_vars,
+                        active_mutate,
+                        expr.span,
+                    );
+                } else if *op == BinOp::MatMul && raw_lt.display_name() != "Any" {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0205".into(),
+                        message: format!(
+                            "operator `@` is not defined for type `{}`",
+                            raw_lt.display_name()
+                        ),
+                        span: expr.span,
+                        notes: vec![format!(
+                            "define `fn matmul(self, rhs ...) ...` in `impl {}`",
+                            raw_lt.display_name()
+                        )],
+                        counterexample: BTreeMap::new(),
+                    });
                 }
                 let mut lt = self.resolve_base_type(&raw_lt);
                 let mut rt = self.resolve_base_type(&self.infer_expr_type(right, var_types));
@@ -8880,936 +8998,19 @@ impl CheckerCtx {
                 }
             }
             ExprKind::Call { callee, args } => {
-                // Check non-lambda arguments upfront; lambda arguments are checked with bidirectional expected fn types!
-                for a in args {
-                    if !matches!(a.value.kind, ExprKind::Lambda { .. }) {
-                        self.check_expr(
-                            &a.value,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            saw_return,
-                        );
-                    }
-                }
-                let mut lambdas_checked = false;
-                match &callee.kind {
-                    ExprKind::Field { target, field }
-                        if field == "parse"
-                            && matches!(&target.kind, ExprKind::Ident(rname) if self.records.contains_key(rname) && self.resolve_assoc_method_sig(rname, "parse").is_none()) =>
-                    {
-                        if let ExprKind::Ident(rname) = &target.kind {
-                            if let Some(rec) = self.records.get(rname) {
-                                if args.len() != rec.fields.len() {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0202".into(),
-                                        message: format!(
-                                            "`{}.parse` expects {} argument(s), found {}",
-                                            rname,
-                                            rec.fields.len(),
-                                            args.len()
-                                        ),
-                                        span: expr.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    ExprKind::Field { target, field } => {
-                        let is_enum_ctor = matches!(&target.kind, ExprKind::Ident(ename)
-                            if self.enum_variants.contains_key(&format!("{}.{}", ename, field)));
-                        if is_enum_ctor {
-                            if let ExprKind::Ident(ename) = &target.kind {
-                                if let Some(vi) =
-                                    self.enum_variants.get(&format!("{}.{}", ename, field)).cloned()
-                                {
-                                    self.check_variant_ctor_args(&format!("{}.{}", ename, field), &vi, args, var_types, expr.span);
-                                }
-                            }
-                        } else if let ExprKind::GenericInst { expr: inner, type_args } = &target.kind {
-                            if let ExprKind::Ident(tname) = &inner.kind {
-                                if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
-                                    let inst_ty = generic_ty(tname, type_args.clone());
-                                    self.check_type_bounds(&inst_ty, expr.span);
-                                    if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
-                                        for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
-                                            if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
-                                                if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
-                                                    for b in bounds {
-                                                        if !self.type_implements(ta, b) {
-                                                            self.diagnostics.push(Diagnostic {
-                                                                code: "E0505".into(),
-                                                                message: format!(
-                                                                    "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
-                                                                    ta.display_name(),
-                                                                    b,
-                                                                    tp,
-                                                                    tname,
-                                                                    field
-                                                                ),
-                                                                span: expr.span,
-                                                                notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                                                counterexample: BTreeMap::new(),
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let inst0 = self.instantiate_container_method(&mdecl, tname, type_args);
-                                        let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
-                                        self.check_method_call_contract(
-                                            &format!("{}.{}", inst_ty.display_name(), field),
-                                            &inst,
-                                            None,
-                                            args,
-                                            cur_fn,
-                                            env,
-                                            smt_int_vars,
-                                            smt_premises,
-                                            var_types,
-                                            mutable_vars,
-                                            active_mutate,
-                                            expr.span,
-                                        );
-                                        lambdas_checked = true;
-                                    } else {
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0207".into(),
-                                            message: format!(
-                                                "unknown associated method `{}` on type `{}`",
-                                                field, tname
-                                            ),
-                                            span: expr.span,
-                                            notes: vec![],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                }
-                            }
-                        } else if let ExprKind::Ident(tname) = &target.kind {
-                            if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
-                                // Bitfield `from_raw(val)` constructor
-                                if field == "from_raw" && self.bitfields.contains_key(tname) {
-                                    if args.len() != 1 {
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0202".into(),
-                                            message: format!(
-                                                "`{}.from_raw` expects 1 argument, found {}",
-                                                tname,
-                                                args.len()
-                                            ),
-                                            span: expr.span,
-                                            notes: vec![],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                    lambdas_checked = true;
-                                } else if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
-                                    let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
-                                    self.check_method_call_contract(
-                                        &format!("{}.{}", tname, field),
-                                        &inst,
-                                        None,
-                                        args,
-                                        cur_fn,
-                                        env,
-                                        smt_int_vars,
-                                        smt_premises,
-                                        var_types,
-                                        mutable_vars,
-                                        active_mutate,
-                                        expr.span,
-                                    );
-                                    lambdas_checked = true;
-                                } else {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0207".into(),
-                                        message: format!(
-                                            "unknown associated method `{}` on type `{}`",
-                                            field, tname
-                                        ),
-                                        span: expr.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
-                            } else {
-                                // Receiver method call on variable `target.field(args)` (or callable record field!)
-                                self.check_expr(
-                                    target,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    saw_return,
-                                );
-                                let recv_ty = self.infer_expr_type(target, var_types);
-                                if field == "raw"
-                                    && matches!(self.resolve_base_type(&recv_ty), TypeExpr::Named { ref name, .. } if self.bitfields.contains_key(name))
-                                {
-                                    if !args.is_empty() {
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0202".into(),
-                                            message: "bitfield `.raw()` expects 0 arguments".into(),
-                                            span: expr.span,
-                                            notes: vec![],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                    lambdas_checked = true;
-                                } else if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                                    let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
-                                    self.check_method_call_contract(
-                                        &format!("{}.{}", recv_ty.display_name(), field),
-                                        &inst,
-                                        Some(target),
-                                        args,
-                                        cur_fn,
-                                        env,
-                                        smt_int_vars,
-                                        smt_premises,
-                                        var_types,
-                                        mutable_vars,
-                                        active_mutate,
-                                        expr.span,
-                                    );
-                                    lambdas_checked = true;
-                                } else if let TypeExpr::Fn { params, .. } =
-                                    self.resolve_base_type(&self.infer_expr_type(callee, var_types))
-                                {
-                                    self.check_indirect_fn_call(
-                                        &format!("{}.{}", recv_ty.display_name(), field),
-                                        &params,
-                                        args,
-                                        env,
-                                        smt_int_vars,
-                                        smt_premises,
-                                        var_types,
-                                        expr.span,
-                                    );
-                                    lambdas_checked = true;
-                                } else if recv_ty.display_name() != "Any" {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0207".into(),
-                                        message: format!(
-                                            "unknown method `{}` on type `{}`",
-                                            field,
-                                            recv_ty.display_name()
-                                        ),
-                                        span: expr.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
-                            }
-                        } else {
-                            // Receiver method call on arbitrary expression `(expr).field(args)`
-                            self.check_expr(
-                                target,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                saw_return,
-                            );
-                            let recv_ty = self.infer_expr_type(target, var_types);
-                            if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                                let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
-                                self.check_method_call_contract(
-                                    &format!("{}.{}", recv_ty.display_name(), field),
-                                    &inst,
-                                    Some(target),
-                                    args,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    expr.span,
-                                );
-                                lambdas_checked = true;
-                            } else if let TypeExpr::Fn { params, .. } =
-                                self.resolve_base_type(&self.infer_expr_type(callee, var_types))
-                            {
-                                self.check_indirect_fn_call(
-                                    &format!("{}.{}", recv_ty.display_name(), field),
-                                    &params,
-                                    args,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    expr.span,
-                                );
-                                lambdas_checked = true;
-                            } else if recv_ty.display_name() != "Any" {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0207".into(),
-                                    message: format!(
-                                        "unknown method `{}` on type `{}`",
-                                        field,
-                                        recv_ty.display_name()
-                                    ),
-                                    span: expr.span,
-                                    notes: vec![],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                        }
-                    }
-                    ExprKind::GenericInst { expr: inner, type_args } => {
-                        if let ExprKind::Ident(fname) = &inner.kind {
-                            if fname == "refine_cast" && args.len() == 1 {
-                                let dst_ty = type_args.first().cloned().unwrap_or_else(|| named_ty("Any"));
-                                match self.eval_refinement_cast(
-                                    &args[0].value,
-                                    &dst_ty,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                ) {
-                                    CastVerdict::Infallible => {
-                                        self.infallible_casts.insert(expr.span.start);
-                                        self.refine_cast_types.insert(expr.span.start, dst_ty.clone());
-                                        self.proofs.push(ProofRecord {
-                                            obligation: format!(
-                                                "refine_cast[{}] proved infallible (direct `{}`)",
-                                                dst_ty.display_name(),
-                                                dst_ty.display_name()
-                                            ),
-                                            tier: ProofTier::L0Fast,
-                                            span: expr.span,
-                                        });
-                                    }
-                                    CastVerdict::Fallible => {
-                                        self.refine_cast_types.insert(
-                                            expr.span.start,
-                                            generic_ty("Result", vec![dst_ty, named_ty("Text")]),
-                                        );
-                                    }
-                                    CastVerdict::Disjoint(reason) => {
-                                        self.refine_cast_types.insert(
-                                            expr.span.start,
-                                            generic_ty("Result", vec![dst_ty.clone(), named_ty("Text")]),
-                                        );
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0416".into(),
-                                            message: format!(
-                                                "impossible `refine_cast[{}]`: source and target refinements are provably disjoint",
-                                                dst_ty.display_name()
-                                            ),
-                                            span: expr.span,
-                                            notes: vec![reason],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                }
-                            } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
-                                let mut tsubst = BTreeMap::new();
-                                for (tp, ta) in fdecl.type_params.iter().zip(type_args.iter()) {
-                                    tsubst.insert(tp.clone(), ta.clone());
-                                    if let Some(bounds) = fdecl.type_param_bounds.get(tp) {
-                                        for b in bounds {
-                                            if !self.type_implements(ta, b) {
-                                                self.diagnostics.push(Diagnostic {
-                                                    code: "E0505".into(),
-                                                    message: format!(
-                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
-                                                        ta.display_name(),
-                                                        b,
-                                                        tp,
-                                                        fname
-                                                    ),
-                                                    span: expr.span,
-                                                    notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                                    counterexample: BTreeMap::new(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                let mut inst_fn = fdecl.clone();
-                                for p in &mut inst_fn.params {
-                                    p.ty = subst_type_expr(&p.ty, &tsubst);
-                                }
-                                if let Some(rt) = &inst_fn.ret_ty {
-                                    inst_fn.ret_ty = Some(subst_type_expr(rt, &tsubst));
-                                }
-                                self.check_method_call_contract(
-                                    fname,
-                                    &inst_fn,
-                                    None,
-                                    args,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    expr.span,
-                                );
-                                lambdas_checked = true;
-                            }
-                        } else if let ExprKind::Field { target, field } = &inner.kind {
-                            let mut handled_assoc = false;
-                            if let ExprKind::Ident(tname) = &target.kind {
-                                if !var_types.contains_key(tname) {
-                                    if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
-                                        let mut tsubst = BTreeMap::new();
-                                        for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
-                                            tsubst.insert(tp.clone(), ta.clone());
-                                            if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
-                                                for b in bounds {
-                                                    if !self.type_implements(ta, b) {
-                                                        self.diagnostics.push(Diagnostic {
-                                                            code: "E0505".into(),
-                                                            message: format!(
-                                                                "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
-                                                                ta.display_name(),
-                                                                b,
-                                                                tp,
-                                                                tname,
-                                                                field
-                                                            ),
-                                                            span: expr.span,
-                                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                                            counterexample: BTreeMap::new(),
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        let mut pre = mdecl.clone();
-                                        for p in &mut pre.params {
-                                            p.ty = subst_type_expr(&p.ty, &tsubst);
-                                        }
-                                        if let Some(rt) = &pre.ret_ty {
-                                            pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
-                                        }
-                                        pre.type_params.retain(|tp| !tsubst.contains_key(tp));
-                                        let inst = self.instantiate_assoc_method_from_args(&pre, args, var_types);
-                                        self.check_method_call_contract(
-                                            &format!("{}.{}", tname, field),
-                                            &inst,
-                                            None,
-                                            args,
-                                            cur_fn,
-                                            env,
-                                            smt_int_vars,
-                                            smt_premises,
-                                            var_types,
-                                            mutable_vars,
-                                            active_mutate,
-                                            expr.span,
-                                        );
-                                        lambdas_checked = true;
-                                        handled_assoc = true;
-                                    }
-                                }
-                            }
-                            if !handled_assoc {
-                                self.check_expr(
-                                    target,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    saw_return,
-                                );
-                                let recv_ty = self.infer_expr_type(target, var_types);
-                                if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                                    let mut tsubst = BTreeMap::new();
-                                    for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
-                                        tsubst.insert(tp.clone(), ta.clone());
-                                        if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
-                                            for b in bounds {
-                                                if !self.type_implements(ta, b) {
-                                                    self.diagnostics.push(Diagnostic {
-                                                        code: "E0505".into(),
-                                                        message: format!(
-                                                            "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
-                                                            ta.display_name(),
-                                                            b,
-                                                            tp,
-                                                            recv_ty.display_name(),
-                                                            field
-                                                        ),
-                                                        span: expr.span,
-                                                        notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                                        counterexample: BTreeMap::new(),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                    let mut pre = mdecl.clone();
-                                    for p in &mut pre.params {
-                                        p.ty = subst_type_expr(&p.ty, &tsubst);
-                                    }
-                                    if let Some(rt) = &pre.ret_ty {
-                                        pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
-                                    }
-                                    pre.type_params.retain(|tp| !tsubst.contains_key(tp));
-                                    let inst = self.instantiate_method_from_args(&pre, true, args, var_types);
-                                    self.check_method_call_contract(
-                                        &format!("{}.{}", recv_ty.display_name(), field),
-                                        &inst,
-                                        Some(target),
-                                        args,
-                                        cur_fn,
-                                        env,
-                                        smt_int_vars,
-                                        smt_premises,
-                                        var_types,
-                                        mutable_vars,
-                                        active_mutate,
-                                        expr.span,
-                                    );
-                                    lambdas_checked = true;
-                                } else if recv_ty.display_name() != "Any" {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0207".into(),
-                                        message: format!(
-                                            "unknown method `{}` on type `{}`",
-                                            field,
-                                            recv_ty.display_name()
-                                        ),
-                                        span: expr.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    ExprKind::Ident(fname) => {
-                        if let Some(vty) = var_types.get(fname).cloned() {
-                            if let TypeExpr::Fn { params, .. } = self.resolve_base_type(&vty) {
-                                self.check_indirect_fn_call(
-                                    fname,
-                                    &params,
-                                    args,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    expr.span,
-                                );
-                                lambdas_checked = true;
-                            } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
-                                self.check_direct_fn_call(
-                                    fname,
-                                    &fdecl,
-                                    args,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    expr.span,
-                                );
-                                lambdas_checked = true;
-                            } else {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0201".into(),
-                                    message: format!(
-                                        "`{}` of type `{}` is not callable",
-                                        fname,
-                                        vty.display_name()
-                                    ),
-                                    span: expr.span,
-                                    notes: vec![],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                        } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
-                            if fdecl.is_unsafe && !self.in_unsafe {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0800".into(),
-                                    message: format!(
-                                        "calling `unsafe fn {}` requires an `unsafe` block or `unsafe fn`",
-                                        fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec!["wrap the call in `unsafe { ... }`".into()],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            if !self.same_package(self.cur_file_id, fdecl.span.file_id)
-                                && !fdecl.is_pub
-                                && !fdecl.name.starts_with("__")
-                            {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0105".into(),
-                                    message: format!(
-                                        "private function `{}` cannot be accessed outside its defining package",
-                                        fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec![format!("mark `pub fn {}` to export it", fname)],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            if self.cur_file_id != 0
-                                && !self.test_file_ids.contains(&self.cur_file_id)
-                                && self.test_file_ids.contains(&fdecl.span.file_id)
-                            {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0107".into(),
-                                    message: format!(
-                                        "production code cannot depend on test-only function `{}`",
-                                        fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec!["move shared helpers out of `*_test.taut` into a production file".into()],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            // MVS Send thread-safety boundary check on `thread_start(|| { ... })`
-                            if fname == "thread_start" && !self.in_unsafe {
-                                if let Some(arg0) = args.first() {
-                                    if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
-                                        let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
-                                        let mut captured = BTreeSet::new();
-                                        collect_captured_idents_expr(lbody, &mut bound, &mut captured);
-                                        for cap in captured {
-                                            if let Some(cty) = var_types.get(&cap) {
-                                                let base = self.resolve_base_type(cty);
-                                                if matches!(
-                                                    &base,
-                                                    TypeExpr::Named { name, .. }
-                                                        if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
-                                                ) {
-                                                    self.diagnostics.push(Diagnostic {
-                                                        code: "E0810".into(),
-                                                        message: format!(
-                                                            "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
-                                                            cap,
-                                                            cty.display_name()
-                                                        ),
-                                                        span: arg0.value.span,
-                                                        notes: vec!["use `AtomicInt`, `Mutex[T]`, `Channel[T]`, or value types for thread-safe sharing".into()],
-                                                        counterexample: BTreeMap::new(),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            self.check_direct_fn_call(
-                                fname,
-                                &fdecl,
-                                args,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                expr.span,
-                            );
-                            lambdas_checked = true;
-                        } else if let Some(ef) = self.extern_fns.get(fname).cloned() {
-                            if !self.in_unsafe {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0800".into(),
-                                    message: format!(
-                                        "calling `extern \"{}\"` function `{}` requires an `unsafe` block",
-                                        ef.abi, fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec!["wrap C FFI calls in `unsafe { ... }`".into()],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            let arity_ok = if ef.is_variadic {
-                                args.len() >= ef.params.len()
-                            } else {
-                                args.len() == ef.params.len()
-                            };
-                            if !arity_ok {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0202".into(),
-                                    message: format!(
-                                        "extern function `{}` expects {} argument(s), found {}",
-                                        fname,
-                                        ef.params.len(),
-                                        args.len()
-                                    ),
-                                    span: expr.span,
-                                    notes: vec![],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            for (p, a) in ef.params.iter().zip(args.iter()) {
-                                let actual = self.infer_expr_type_expected(&a.value, Some(&p.ty), var_types);
-                                if !self.types_compatible(&p.ty, &actual) {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0205".into(),
-                                        message: format!(
-                                            "extern `{}` argument `{}` expects `{}`, found `{}`",
-                                            fname,
-                                            p.name,
-                                            p.ty.display_name(),
-                                            actual.display_name()
-                                        ),
-                                        span: a.value.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
-                            }
-                            lambdas_checked = true;
-                        } else if let Some(vi) = self.enum_variants.get(fname).cloned() {
-                            self.check_variant_ctor_args(fname, &vi, args, var_types, expr.span);
-                        } else if let Some(b) = lookup_builtin(fname) {
-                            if fname == "thread_spawn" && !self.in_unsafe {
-                                if let Some(arg0) = args.first() {
-                                    if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
-                                        let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
-                                        let mut captured = BTreeSet::new();
-                                        collect_captured_idents_expr(lbody, &mut bound, &mut captured);
-                                        for cap in captured {
-                                            if let Some(cty) = var_types.get(&cap) {
-                                                let base = self.resolve_base_type(cty);
-                                                if matches!(
-                                                    &base,
-                                                    TypeExpr::Named { name, .. }
-                                                        if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
-                                                ) {
-                                                    self.diagnostics.push(Diagnostic {
-                                                        code: "E0810".into(),
-                                                        message: format!(
-                                                            "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
-                                                            cap,
-                                                            cty.display_name()
-                                                        ),
-                                                        span: arg0.value.span,
-                                                        notes: vec!["MVS value types (`Int`/`Float`/`Text`/`Bytes`/`Record`/`List`/`Map`) and `AtomicInt`/`Mutex`/`Channel` are `Send`; raw pointers require `unsafe`".into()],
-                                                        counterexample: BTreeMap::new(),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if is_unsafe_builtin(fname) && !self.in_unsafe {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0800".into(),
-                                    message: format!(
-                                        "calling unsafe memory/pointer builtin `{}` requires an `unsafe` block",
-                                        fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec!["wrap raw pointer/memory calls in `unsafe { ... }`".into()],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            if fname == "c_fn_ptr" && args.len() == 1 {
-                                match &args[0].value.kind {
-                                    ExprKind::Ident(target_fn) => {
-                                        if let Some(fdecl) = self.all_fns.get(target_fn) {
-                                            if !fdecl.type_params.is_empty()
-                                                || fdecl.is_async
-                                                || fdecl.params.iter().any(|p| p.is_inout)
-                                            {
-                                                self.diagnostics.push(Diagnostic {
-                                                    code: "E0801".into(),
-                                                    message: format!(
-                                                        "`c_fn_ptr({})` requires a concrete synchronous function without `inout` parameters",
-                                                        target_fn
-                                                    ),
-                                                    span: args[0].value.span,
-                                                    notes: vec![],
-                                                    counterexample: BTreeMap::new(),
-                                                });
-                                            }
-                                        } else {
-                                            self.diagnostics.push(Diagnostic {
-                                                code: "E0801".into(),
-                                                message: format!(
-                                                    "`c_fn_ptr` target `{}` is not a top-level function",
-                                                    target_fn
-                                                ),
-                                                span: args[0].value.span,
-                                                notes: vec!["pass the name of a top-level `fn` (capturing closures cannot be converted to C function pointers)".into()],
-                                                counterexample: BTreeMap::new(),
-                                            });
-                                        }
-                                    }
-                                    _ => {
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0801".into(),
-                                            message: "`c_fn_ptr` expects a top-level function identifier".into(),
-                                            span: args[0].value.span,
-                                            notes: vec![],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                }
-                            }
-                            if fname == "offset_of" && args.len() == 2 {
-                                match (&args[0].value.kind, &args[1].value.kind) {
-                                    (ExprKind::Ident(tname), ExprKind::Str(field_name)) => {
-                                        if self.layout.offset_of(tname, field_name).is_none() {
-                                            self.diagnostics.push(Diagnostic {
-                                                code: "E0206".into(),
-                                                message: format!(
-                                                    "unknown field `{}` on type `{}` in `offset_of`",
-                                                    field_name, tname
-                                                ),
-                                                span: expr.span,
-                                                notes: vec![],
-                                                counterexample: BTreeMap::new(),
-                                            });
-                                        }
-                                    }
-                                    _ => {
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0205".into(),
-                                            message: "`offset_of` expects `(TypeName, \"field_name\")`".into(),
-                                            span: expr.span,
-                                            notes: vec![],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                }
-                            }
-                            if fname == "push" && args.len() == 2 {
-                                let list_ty = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
-                                if let TypeExpr::Named { name: ln, args: la, .. } = list_ty {
-                                    if ln == "List" && la.len() == 1 {
-                                        let item_ty = self.infer_expr_type(&args[1].value, var_types);
-                                        if let TypeExpr::Dyn { interface, .. } = &la[0] {
-                                            if !self.type_implements(&item_ty, interface) {
-                                                self.diagnostics.push(Diagnostic {
-                                                    code: "E0505".into(),
-                                                    message: format!(
-                                                        "cannot push `{}` into `List[dyn {}]`: `{}` does not implement `{}`",
-                                                        item_ty.display_name(),
-                                                        interface,
-                                                        item_ty.display_name(),
-                                                        interface
-                                                    ),
-                                                    span: args[1].value.span,
-                                                    notes: vec![format!("add `impl {} for {} {{ ... }}`", interface, item_ty.display_name())],
-                                                    counterexample: BTreeMap::new(),
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if args.len() != b.arity {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0202".into(),
-                                    message: format!(
-                                        "builtin `{}` expects {} argument(s), found {}",
-                                        fname,
-                                        b.arity,
-                                        args.len()
-                                    ),
-                                    span: expr.span,
-                                    notes: vec![],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                            for (pt, a) in b.param_types.iter().zip(args.iter()) {
-                                let expected = named_ty(pt);
-                                let actual =
-                                    self.infer_expr_type_expected(&a.value, Some(&expected), var_types);
-                                if !self.types_compatible(&expected, &actual) {
-                                    self.diagnostics.push(Diagnostic {
-                                        code: "E0205".into(),
-                                        message: format!(
-                                            "builtin `{}` argument expects `{}`, found `{}`",
-                                            fname,
-                                            pt,
-                                            actual.display_name()
-                                        ),
-                                        span: a.value.span,
-                                        notes: vec![],
-                                        counterexample: BTreeMap::new(),
-                                    });
-                                }
-                            }
-                        } else {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0201".into(),
-                                message: format!("call to undefined function `{}`", fname),
-                                span: expr.span,
-                                notes: vec![],
-                                counterexample: BTreeMap::new(),
-                            });
-                        }
-                    }
-                    _ => {
-                        self.check_expr(
-                            callee,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            saw_return,
-                        );
-                        if let TypeExpr::Fn { params, .. } =
-                            self.resolve_base_type(&self.infer_expr_type(callee, var_types))
-                        {
-                            self.check_indirect_fn_call(
-                                "<fn>",
-                                &params,
-                                args,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                expr.span,
-                            );
-                            lambdas_checked = true;
-                        }
-                    }
-                }
-                if !lambdas_checked {
-                    for a in args {
-                        if let ExprKind::Lambda { params, ret_ty, body } = &a.value.kind {
-                            self.check_lambda(
-                                params,
-                                ret_ty.as_ref(),
-                                body,
-                                None,
-                                var_types,
-                                a.value.span,
-                            );
-                        }
-                    }
-                }
+                self.check_expr_call(
+                    expr,
+                    callee,
+                    args,
+                    cur_fn,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    var_types,
+                    mutable_vars,
+                    active_mutate,
+                    saw_return,
+                );
             }
             ExprKind::If {
                 cond,
@@ -10085,6 +9286,1075 @@ impl CheckerCtx {
                 );
             }
             _ => {}
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn check_expr_call(
+        &mut self,
+        expr: &Expr,
+        callee: &Expr,
+        args: &[CallArg],
+        cur_fn: &FnDecl,
+        env: &mut L0Env,
+        smt_int_vars: &mut BTreeSet<String>,
+        smt_premises: &mut Vec<(Expr, BTreeMap<String, String>)>,
+        var_types: &BTreeMap<String, TypeExpr>,
+        mutable_vars: &BTreeSet<String>,
+        active_mutate: &Option<String>,
+        saw_return: &mut bool,
+    ) {
+        // Check non-lambda arguments upfront; lambda arguments are checked with bidirectional expected fn types!
+        for a in args {
+            if !matches!(a.value.kind, ExprKind::Lambda { .. }) {
+                self.check_expr(
+                    &a.value,
+                    cur_fn,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    var_types,
+                    mutable_vars,
+                    active_mutate,
+                    saw_return,
+                );
+            }
+        }
+        let mut lambdas_checked = false;
+        match &callee.kind {
+            ExprKind::Field { target, field }
+                if field == "parse"
+                    && matches!(&target.kind, ExprKind::Ident(rname) if self.records.contains_key(rname) && self.resolve_assoc_method_sig(rname, "parse").is_none()) =>
+            {
+                if let ExprKind::Ident(rname) = &target.kind {
+                    if let Some(rec) = self.records.get(rname) {
+                        if args.len() != rec.fields.len() {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0202".into(),
+                                message: format!(
+                                    "`{}.parse` expects {} argument(s), found {}",
+                                    rname,
+                                    rec.fields.len(),
+                                    args.len()
+                                ),
+                                span: expr.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            ExprKind::Field { target, field } => {
+                let is_enum_ctor = matches!(&target.kind, ExprKind::Ident(ename)
+                    if self.enum_variants.contains_key(&format!("{}.{}", ename, field)));
+                if is_enum_ctor {
+                    if let ExprKind::Ident(ename) = &target.kind {
+                        if let Some(vi) =
+                            self.enum_variants.get(&format!("{}.{}", ename, field)).cloned()
+                        {
+                            self.check_variant_ctor_args(&format!("{}.{}", ename, field), &vi, args, var_types, expr.span);
+                        }
+                    }
+                } else if let ExprKind::GenericInst { expr: inner, type_args } = &target.kind {
+                    if let ExprKind::Ident(tname) = &inner.kind {
+                        if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
+                            let inst_ty = generic_ty(tname, type_args.clone());
+                            self.check_type_bounds(&inst_ty, expr.span);
+                            if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
+                                for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                    if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
+                                        if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                            for b in bounds {
+                                                if !self.type_implements(ta, b) {
+                                                    self.diagnostics.push(Diagnostic {
+                                                        code: "E0505".into(),
+                                                        message: format!(
+                                                            "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                            ta.display_name(),
+                                                            b,
+                                                            tp,
+                                                            tname,
+                                                            field
+                                                        ),
+                                                        span: expr.span,
+                                                        notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                                        counterexample: BTreeMap::new(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let inst0 = self.instantiate_container_method(&mdecl, tname, type_args);
+                                let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                                self.check_method_call_contract(
+                                    &format!("{}.{}", inst_ty.display_name(), field),
+                                    &inst,
+                                    None,
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                                lambdas_checked = true;
+                            } else {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0207".into(),
+                                    message: format!(
+                                        "unknown associated method `{}` on type `{}`",
+                                        field, tname
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
+                } else if let ExprKind::Ident(tname) = &target.kind {
+                    if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
+                        // Bitfield `from_raw(val)` constructor
+                        if field == "from_raw" && self.bitfields.contains_key(tname) {
+                            if args.len() != 1 {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0202".into(),
+                                    message: format!(
+                                        "`{}.from_raw` expects 1 argument, found {}",
+                                        tname,
+                                        args.len()
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                            lambdas_checked = true;
+                        } else if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
+                            let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
+                            self.check_method_call_contract(
+                                &format!("{}.{}", tname, field),
+                                &inst,
+                                None,
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
+                            lambdas_checked = true;
+                        } else {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0207".into(),
+                                message: format!(
+                                    "unknown associated method `{}` on type `{}`",
+                                    field, tname
+                                ),
+                                span: expr.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    } else {
+                        // Receiver method call on variable `target.field(args)` (or callable record field!)
+                        self.check_expr(
+                            target,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            saw_return,
+                        );
+                        let recv_ty = self.infer_expr_type(target, var_types);
+                        if field == "raw"
+                            && matches!(self.resolve_base_type(&recv_ty), TypeExpr::Named { ref name, .. } if self.bitfields.contains_key(name))
+                        {
+                            if !args.is_empty() {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0202".into(),
+                                    message: "bitfield `.raw()` expects 0 arguments".into(),
+                                    span: expr.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                            lambdas_checked = true;
+                        } else if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
+                            let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
+                            self.check_method_call_contract(
+                                &format!("{}.{}", recv_ty.display_name(), field),
+                                &inst,
+                                Some(target),
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
+                            lambdas_checked = true;
+                        } else {
+                            let raw_fty = self.infer_expr_type(callee, var_types);
+                            if let TypeExpr::Fn { params, .. } = self.resolve_base_type(&raw_fty) {
+                                self.check_indirect_fn_call(
+                                    &format!("{}.{}", recv_ty.display_name(), field),
+                                    &params,
+                                    args,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    expr.span,
+                                );
+                                lambdas_checked = true;
+                            } else if let Some(cm) = self.resolve_method_sig(&raw_fty, "call") {
+                                let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                                self.check_method_call_contract(
+                                    &format!("{}.call", raw_fty.display_name()),
+                                    &inst,
+                                    Some(callee),
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                                lambdas_checked = true;
+                            } else if recv_ty.display_name() != "Any" {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0207".into(),
+                                    message: format!(
+                                        "unknown method `{}` on type `{}`",
+                                        field,
+                                        recv_ty.display_name()
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    // Receiver method call on arbitrary expression `(expr).field(args)`
+                    self.check_expr(
+                        target,
+                        cur_fn,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                        mutable_vars,
+                        active_mutate,
+                        saw_return,
+                    );
+                    let recv_ty = self.infer_expr_type(target, var_types);
+                    if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
+                        let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
+                        self.check_method_call_contract(
+                            &format!("{}.{}", recv_ty.display_name(), field),
+                            &inst,
+                            Some(target),
+                            args,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            expr.span,
+                        );
+                        lambdas_checked = true;
+                    } else {
+                        let raw_fty = self.infer_expr_type(callee, var_types);
+                        if let TypeExpr::Fn { params, .. } = self.resolve_base_type(&raw_fty) {
+                            self.check_indirect_fn_call(
+                                &format!("{}.{}", recv_ty.display_name(), field),
+                                &params,
+                                args,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                expr.span,
+                            );
+                            lambdas_checked = true;
+                        } else if let Some(cm) = self.resolve_method_sig(&raw_fty, "call") {
+                            let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                            self.check_method_call_contract(
+                                &format!("{}.call", raw_fty.display_name()),
+                                &inst,
+                                Some(callee),
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
+                            lambdas_checked = true;
+                        } else if recv_ty.display_name() != "Any" {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0207".into(),
+                                message: format!(
+                                    "unknown method `{}` on type `{}`",
+                                    field,
+                                    recv_ty.display_name()
+                                ),
+                                span: expr.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            ExprKind::GenericInst { expr: inner, type_args } => {
+                if let ExprKind::Ident(fname) = &inner.kind {
+                    if fname == "refine_cast" && args.len() == 1 {
+                        let dst_ty = type_args.first().cloned().unwrap_or_else(|| named_ty("Any"));
+                        match self.eval_refinement_cast(
+                            &args[0].value,
+                            &dst_ty,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                        ) {
+                            CastVerdict::Infallible => {
+                                self.infallible_casts.insert(expr.span.start);
+                                self.refine_cast_types.insert(expr.span.start, dst_ty.clone());
+                                self.proofs.push(ProofRecord {
+                                    obligation: format!(
+                                        "refine_cast[{}] proved infallible (direct `{}`)",
+                                        dst_ty.display_name(),
+                                        dst_ty.display_name()
+                                    ),
+                                    tier: ProofTier::L0Fast,
+                                    span: expr.span,
+                                });
+                            }
+                            CastVerdict::Fallible => {
+                                self.refine_cast_types.insert(
+                                    expr.span.start,
+                                    generic_ty("Result", vec![dst_ty, named_ty("Text")]),
+                                );
+                            }
+                            CastVerdict::Disjoint(reason) => {
+                                self.refine_cast_types.insert(
+                                    expr.span.start,
+                                    generic_ty("Result", vec![dst_ty.clone(), named_ty("Text")]),
+                                );
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0416".into(),
+                                    message: format!(
+                                        "impossible `refine_cast[{}]`: source and target refinements are provably disjoint",
+                                        dst_ty.display_name()
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![reason],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
+                        let mut tsubst = BTreeMap::new();
+                        for (tp, ta) in fdecl.type_params.iter().zip(type_args.iter()) {
+                            tsubst.insert(tp.clone(), ta.clone());
+                            if let Some(bounds) = fdecl.type_param_bounds.get(tp) {
+                                for b in bounds {
+                                    if !self.type_implements(ta, b) {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0505".into(),
+                                            message: format!(
+                                                "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
+                                                ta.display_name(),
+                                                b,
+                                                tp,
+                                                fname
+                                            ),
+                                            span: expr.span,
+                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        let mut inst_fn = fdecl.clone();
+                        for p in &mut inst_fn.params {
+                            p.ty = subst_type_expr(&p.ty, &tsubst);
+                        }
+                        if let Some(rt) = &inst_fn.ret_ty {
+                            inst_fn.ret_ty = Some(subst_type_expr(rt, &tsubst));
+                        }
+                        self.check_method_call_contract(
+                            fname,
+                            &inst_fn,
+                            None,
+                            args,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            expr.span,
+                        );
+                        lambdas_checked = true;
+                    } else if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
+                        let inst_ty = generic_ty(fname, type_args.clone());
+                        self.check_type_bounds(&inst_ty, expr.span);
+                        if let Some(mdecl) = self.resolve_assoc_method_sig(fname, "new") {
+                            let inst0 = self.instantiate_container_method(&mdecl, fname, type_args);
+                            let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                            self.check_method_call_contract(
+                                &format!("{}.new", inst_ty.display_name()),
+                                &inst,
+                                None,
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
+                            lambdas_checked = true;
+                        }
+                    }
+                } else if let ExprKind::Field { target, field } = &inner.kind {
+                    let mut handled_assoc = false;
+                    if let ExprKind::Ident(tname) = &target.kind {
+                        if !var_types.contains_key(tname) {
+                            if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
+                                let mut tsubst = BTreeMap::new();
+                                for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                    tsubst.insert(tp.clone(), ta.clone());
+                                    if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                        for b in bounds {
+                                            if !self.type_implements(ta, b) {
+                                                self.diagnostics.push(Diagnostic {
+                                                    code: "E0505".into(),
+                                                    message: format!(
+                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                        ta.display_name(),
+                                                        b,
+                                                        tp,
+                                                        tname,
+                                                        field
+                                                    ),
+                                                    span: expr.span,
+                                                    notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                                    counterexample: BTreeMap::new(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut pre = mdecl.clone();
+                                for p in &mut pre.params {
+                                    p.ty = subst_type_expr(&p.ty, &tsubst);
+                                }
+                                if let Some(rt) = &pre.ret_ty {
+                                    pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
+                                }
+                                pre.type_params.retain(|tp| !tsubst.contains_key(tp));
+                                let inst = self.instantiate_assoc_method_from_args(&pre, args, var_types);
+                                self.check_method_call_contract(
+                                    &format!("{}.{}", tname, field),
+                                    &inst,
+                                    None,
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                                lambdas_checked = true;
+                                handled_assoc = true;
+                            }
+                        }
+                    }
+                    if !handled_assoc {
+                        self.check_expr(
+                            target,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            saw_return,
+                        );
+                        let recv_ty = self.infer_expr_type(target, var_types);
+                        if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
+                            let mut tsubst = BTreeMap::new();
+                            for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                tsubst.insert(tp.clone(), ta.clone());
+                                if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                    for b in bounds {
+                                        if !self.type_implements(ta, b) {
+                                            self.diagnostics.push(Diagnostic {
+                                                code: "E0505".into(),
+                                                message: format!(
+                                                    "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                    ta.display_name(),
+                                                    b,
+                                                    tp,
+                                                    recv_ty.display_name(),
+                                                    field
+                                                ),
+                                                span: expr.span,
+                                                notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                                counterexample: BTreeMap::new(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            let mut pre = mdecl.clone();
+                            for p in &mut pre.params {
+                                p.ty = subst_type_expr(&p.ty, &tsubst);
+                            }
+                            if let Some(rt) = &pre.ret_ty {
+                                pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
+                            }
+                            pre.type_params.retain(|tp| !tsubst.contains_key(tp));
+                            let inst = self.instantiate_method_from_args(&pre, true, args, var_types);
+                            self.check_method_call_contract(
+                                &format!("{}.{}", recv_ty.display_name(), field),
+                                &inst,
+                                Some(target),
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
+                            lambdas_checked = true;
+                        } else if recv_ty.display_name() != "Any" {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0207".into(),
+                                message: format!(
+                                    "unknown method `{}` on type `{}`",
+                                    field,
+                                    recv_ty.display_name()
+                                ),
+                                span: expr.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            ExprKind::Ident(fname) => {
+                if let Some(vty) = var_types.get(fname).cloned() {
+                    if let TypeExpr::Fn { params, .. } = self.resolve_base_type(&vty) {
+                        self.check_indirect_fn_call(
+                            fname,
+                            &params,
+                            args,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            expr.span,
+                        );
+                        lambdas_checked = true;
+                    } else if let Some(cm) = self.resolve_method_sig(&vty, "call") {
+                        let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                        self.check_method_call_contract(
+                            &format!("{}.call", vty.display_name()),
+                            &inst,
+                            Some(callee),
+                            args,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            expr.span,
+                        );
+                        lambdas_checked = true;
+                    } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
+                        self.check_direct_fn_call(
+                            fname,
+                            &fdecl,
+                            args,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            expr.span,
+                        );
+                        lambdas_checked = true;
+                    } else {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0201".into(),
+                            message: format!(
+                                "`{}` of type `{}` is not callable",
+                                fname,
+                                vty.display_name()
+                            ),
+                            span: expr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
+                    if fdecl.is_unsafe && !self.in_unsafe {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0800".into(),
+                            message: format!(
+                                "calling `unsafe fn {}` requires an `unsafe` block or `unsafe fn`",
+                                fname
+                            ),
+                            span: expr.span,
+                            notes: vec!["wrap the call in `unsafe { ... }`".into()],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    if !self.same_package(self.cur_file_id, fdecl.span.file_id)
+                        && !fdecl.is_pub
+                        && !fdecl.name.starts_with("__")
+                    {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0105".into(),
+                            message: format!(
+                                "private function `{}` cannot be accessed outside its defining package",
+                                fname
+                            ),
+                            span: expr.span,
+                            notes: vec![format!("mark `pub fn {}` to export it", fname)],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    if self.cur_file_id != 0
+                        && !self.test_file_ids.contains(&self.cur_file_id)
+                        && self.test_file_ids.contains(&fdecl.span.file_id)
+                    {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0107".into(),
+                            message: format!(
+                                "production code cannot depend on test-only function `{}`",
+                                fname
+                            ),
+                            span: expr.span,
+                            notes: vec!["move shared helpers out of `*_test.taut` into a production file".into()],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    // MVS Send thread-safety boundary check on `thread_start(|| { ... })`
+                    if fname == "thread_start" && !self.in_unsafe {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
+                                let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
+                                let mut captured = BTreeSet::new();
+                                collect_captured_idents_expr(lbody, &mut bound, &mut captured);
+                                for cap in captured {
+                                    if let Some(cty) = var_types.get(&cap) {
+                                        let base = self.resolve_base_type(cty);
+                                        if matches!(
+                                            &base,
+                                            TypeExpr::Named { name, .. }
+                                                if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
+                                        ) {
+                                            self.diagnostics.push(Diagnostic {
+                                                code: "E0810".into(),
+                                                message: format!(
+                                                    "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
+                                                    cap,
+                                                    cty.display_name()
+                                                ),
+                                                span: arg0.value.span,
+                                                notes: vec!["use `AtomicInt`, `Mutex[T]`, `Channel[T]`, or value types for thread-safe sharing".into()],
+                                                counterexample: BTreeMap::new(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.check_direct_fn_call(
+                        fname,
+                        &fdecl,
+                        args,
+                        cur_fn,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                        mutable_vars,
+                        active_mutate,
+                        expr.span,
+                    );
+                    lambdas_checked = true;
+                } else if let Some(ef) = self.extern_fns.get(fname).cloned() {
+                    if !self.in_unsafe {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0800".into(),
+                            message: format!(
+                                "calling `extern \"{}\"` function `{}` requires an `unsafe` block",
+                                ef.abi, fname
+                            ),
+                            span: expr.span,
+                            notes: vec!["wrap C FFI calls in `unsafe { ... }`".into()],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    let arity_ok = if ef.is_variadic {
+                        args.len() >= ef.params.len()
+                    } else {
+                        args.len() == ef.params.len()
+                    };
+                    if !arity_ok {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0202".into(),
+                            message: format!(
+                                "extern function `{}` expects {} argument(s), found {}",
+                                fname,
+                                ef.params.len(),
+                                args.len()
+                            ),
+                            span: expr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    for (p, a) in ef.params.iter().zip(args.iter()) {
+                        let actual = self.infer_expr_type_expected(&a.value, Some(&p.ty), var_types);
+                        if !self.types_compatible(&p.ty, &actual) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "extern `{}` argument `{}` expects `{}`, found `{}`",
+                                    fname,
+                                    p.name,
+                                    p.ty.display_name(),
+                                    actual.display_name()
+                                ),
+                                span: a.value.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                    lambdas_checked = true;
+                } else if let Some(vi) = self.enum_variants.get(fname).cloned() {
+                    self.check_variant_ctor_args(fname, &vi, args, var_types, expr.span);
+                } else if let Some(b) = lookup_builtin(fname) {
+                    if fname == "thread_spawn" && !self.in_unsafe {
+                        if let Some(arg0) = args.first() {
+                            if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
+                                let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
+                                let mut captured = BTreeSet::new();
+                                collect_captured_idents_expr(lbody, &mut bound, &mut captured);
+                                for cap in captured {
+                                    if let Some(cty) = var_types.get(&cap) {
+                                        let base = self.resolve_base_type(cty);
+                                        if matches!(
+                                            &base,
+                                            TypeExpr::Named { name, .. }
+                                                if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
+                                        ) {
+                                            self.diagnostics.push(Diagnostic {
+                                                code: "E0810".into(),
+                                                message: format!(
+                                                    "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
+                                                    cap,
+                                                    cty.display_name()
+                                                ),
+                                                span: arg0.value.span,
+                                                notes: vec!["MVS value types (`Int`/`Float`/`Text`/`Bytes`/`Record`/`List`/`Map`) and `AtomicInt`/`Mutex`/`Channel` are `Send`; raw pointers require `unsafe`".into()],
+                                                counterexample: BTreeMap::new(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if is_unsafe_builtin(fname) && !self.in_unsafe {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0800".into(),
+                            message: format!(
+                                "calling unsafe memory/pointer builtin `{}` requires an `unsafe` block",
+                                fname
+                            ),
+                            span: expr.span,
+                            notes: vec!["wrap raw pointer/memory calls in `unsafe { ... }`".into()],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    if fname == "c_fn_ptr" && args.len() == 1 {
+                        match &args[0].value.kind {
+                            ExprKind::Ident(target_fn) => {
+                                if let Some(fdecl) = self.all_fns.get(target_fn) {
+                                    if !fdecl.type_params.is_empty()
+                                        || fdecl.is_async
+                                        || fdecl.params.iter().any(|p| p.is_inout)
+                                    {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0801".into(),
+                                            message: format!(
+                                                "`c_fn_ptr({})` requires a concrete synchronous function without `inout` parameters",
+                                                target_fn
+                                            ),
+                                            span: args[0].value.span,
+                                            notes: vec![],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                } else {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0801".into(),
+                                        message: format!(
+                                            "`c_fn_ptr` target `{}` is not a top-level function",
+                                            target_fn
+                                        ),
+                                        span: args[0].value.span,
+                                        notes: vec!["pass the name of a top-level `fn` (capturing closures cannot be converted to C function pointers)".into()],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                            }
+                            _ => {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0801".into(),
+                                    message: "`c_fn_ptr` expects a top-level function identifier".into(),
+                                    span: args[0].value.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
+                    if fname == "offset_of" && args.len() == 2 {
+                        match (&args[0].value.kind, &args[1].value.kind) {
+                            (ExprKind::Ident(tname), ExprKind::Str(field_name)) => {
+                                if self.layout.offset_of(tname, field_name).is_none() {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0206".into(),
+                                        message: format!(
+                                            "unknown field `{}` on type `{}` in `offset_of`",
+                                            field_name, tname
+                                        ),
+                                        span: expr.span,
+                                        notes: vec![],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                            }
+                            _ => {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0205".into(),
+                                    message: "`offset_of` expects `(TypeName, \"field_name\")`".into(),
+                                    span: expr.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    }
+                    if fname == "push" && args.len() == 2 {
+                        let list_ty = self.resolve_base_type(&self.infer_expr_type(&args[0].value, var_types));
+                        if let TypeExpr::Named { name: ln, args: la, .. } = list_ty {
+                            if ln == "List" && la.len() == 1 {
+                                let item_ty = self.infer_expr_type(&args[1].value, var_types);
+                                if let TypeExpr::Dyn { interface, .. } = &la[0] {
+                                    if !self.type_implements(&item_ty, interface) {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0505".into(),
+                                            message: format!(
+                                                "cannot push `{}` into `List[dyn {}]`: `{}` does not implement `{}`",
+                                                item_ty.display_name(),
+                                                interface,
+                                                item_ty.display_name(),
+                                                interface
+                                            ),
+                                            span: args[1].value.span,
+                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", interface, item_ty.display_name())],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if args.len() != b.arity {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0202".into(),
+                            message: format!(
+                                "builtin `{}` expects {} argument(s), found {}",
+                                fname,
+                                b.arity,
+                                args.len()
+                            ),
+                            span: expr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                    for (pt, a) in b.param_types.iter().zip(args.iter()) {
+                        let expected = named_ty(pt);
+                        let actual =
+                            self.infer_expr_type_expected(&a.value, Some(&expected), var_types);
+                        if !self.types_compatible(&expected, &actual) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "builtin `{}` argument expects `{}`, found `{}`",
+                                    fname,
+                                    pt,
+                                    actual.display_name()
+                                ),
+                                span: a.value.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
+                } else if self.is_known_type_name(fname) {
+                    if let Some(mdecl) = self.resolve_assoc_method_sig(fname, "new") {
+                        let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
+                        self.check_method_call_contract(
+                            &format!("{}.new", fname),
+                            &inst,
+                            None,
+                            args,
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            expr.span,
+                        );
+                        lambdas_checked = true;
+                    } else {
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0201".into(),
+                            message: format!(
+                                "type `{}` is not directly callable (no associated `new` method)",
+                                fname
+                            ),
+                            span: expr.span,
+                            notes: vec![format!("define `impl {} {{ pub fn new(...) {} }}` or use record literal `{} {{ ... }}`", fname, fname, fname)],
+                            counterexample: BTreeMap::new(),
+                        });
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0201".into(),
+                        message: format!("call to undefined function `{}`", fname),
+                        span: expr.span,
+                        notes: vec![],
+                        counterexample: BTreeMap::new(),
+                    });
+                }
+            }
+            _ => {
+                self.check_expr(
+                    callee,
+                    cur_fn,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    var_types,
+                    mutable_vars,
+                    active_mutate,
+                    saw_return,
+                );
+                let raw_cty = self.infer_expr_type(callee, var_types);
+                if let TypeExpr::Fn { params, .. } = self.resolve_base_type(&raw_cty) {
+                    self.check_indirect_fn_call(
+                        "<fn>",
+                        &params,
+                        args,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                        expr.span,
+                    );
+                    lambdas_checked = true;
+                } else if let Some(cm) = self.resolve_method_sig(&raw_cty, "call") {
+                    let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                    self.check_method_call_contract(
+                        &format!("{}.call", raw_cty.display_name()),
+                        &inst,
+                        Some(callee),
+                        args,
+                        cur_fn,
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        var_types,
+                        mutable_vars,
+                        active_mutate,
+                        expr.span,
+                    );
+                    lambdas_checked = true;
+                }
+            }
+        }
+        if !lambdas_checked {
+            for a in args {
+                if let ExprKind::Lambda { params, ret_ty, body } = &a.value.kind {
+                    self.check_lambda(
+                        params,
+                        ret_ty.as_ref(),
+                        body,
+                        None,
+                        var_types,
+                        a.value.span,
+                    );
+                }
+            }
         }
     }
 
@@ -10725,6 +10995,108 @@ impl CheckerCtx {
         }
     }
 
+    fn canonicalize_call_args(
+        &mut self,
+        kind_word: &str,
+        label: &str,
+        params: &[ParamDecl],
+        args: &[CallArg],
+        span: Span,
+    ) -> (Vec<Option<ResolvedCallArg>>, bool) {
+        match resolve_call_args(params, args, span) {
+            Ok(resolved) => (resolved.into_iter().map(Some).collect(), true),
+            Err(errs) => {
+                for e in errs {
+                    let (msg, err_span) = match e {
+                        CallArgError::PositionalAfterNamed { span: s } => (
+                            format!(
+                                "positional argument cannot follow named argument in call to `{}`",
+                                label
+                            ),
+                            s,
+                        ),
+                        CallArgError::UnknownNamed { name, span: s } => (
+                            format!(
+                                "unknown named argument `{}` for {} `{}`",
+                                name, kind_word, label
+                            ),
+                            s,
+                        ),
+                        CallArgError::DuplicateArg { name, span: s } => (
+                            format!(
+                                "duplicate argument `{}` for {} `{}`",
+                                name, kind_word, label
+                            ),
+                            s,
+                        ),
+                        CallArgError::TooManyPositional {
+                            expected_min,
+                            expected_max,
+                            found,
+                            span: s,
+                        } => {
+                            if expected_min == expected_max {
+                                (
+                                    format!(
+                                        "{} `{}` expects {} argument(s), found {}",
+                                        kind_word, label, expected_max, found
+                                    ),
+                                    s,
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "{} `{}` expects at most {} argument(s), found {}",
+                                        kind_word, label, expected_max, found
+                                    ),
+                                    s,
+                                )
+                            }
+                        }
+                        CallArgError::MissingRequired {
+                            missing,
+                            expected_min,
+                            expected_max,
+                            found,
+                            span: s,
+                        } => {
+                            if expected_min == expected_max {
+                                (
+                                    format!(
+                                        "{} `{}` expects {} argument(s), found {}",
+                                        kind_word, label, expected_min, found
+                                    ),
+                                    s,
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "{} `{}` missing required argument(s) `{}` (expects {}-{} argument(s), found {})",
+                                        kind_word,
+                                        label,
+                                        missing.join("`, `"),
+                                        expected_min,
+                                        expected_max,
+                                        found
+                                    ),
+                                    s,
+                                )
+                            }
+                        }
+                    };
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0202".into(),
+                        message: msg,
+                        span: err_span,
+                        notes: vec![],
+                        counterexample: BTreeMap::new(),
+                    });
+                }
+                (resolve_call_args_best_effort(params, args), false)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_method_call_contract(
         &mut self,
@@ -10804,27 +11176,26 @@ impl CheckerCtx {
             }
         }
 
-        if args.len() != explicit_params.len() {
-            self.diagnostics.push(Diagnostic {
-                code: "E0202".into(),
-                message: format!(
-                    "method `{}` expects {} argument(s), found {}",
-                    label,
-                    explicit_params.len(),
-                    args.len()
-                ),
-                span,
-                notes: vec![],
-                counterexample: BTreeMap::new(),
-            });
-        }
+        let (resolved_slots, arity_ok) =
+            self.canonicalize_call_args("method", label, explicit_params, args, span);
 
         let mut param_arg_map: BTreeMap<String, Expr> = BTreeMap::new();
         let mut excl_inout_paths: Vec<(Vec<String>, Span, String)> = Vec::new();
         let mut excl_read_paths: Vec<(Vec<String>, Span, TypeExpr)> = Vec::new();
         let mut mutated_inout_targets: Vec<(String, TypeExpr)> = Vec::new();
         if let Some(r_expr) = recv {
-            param_arg_map.insert("self".into(), r_expr.clone());
+            let eff_recv = if !matches!(r_expr.kind, ExprKind::Ident(_)) {
+                self.cur_call_ret_syms
+                    .get(&(r_expr.span.start, r_expr.span.end))
+                    .map(|sym| Expr {
+                        kind: ExprKind::Ident(sym.clone()),
+                        span: r_expr.span,
+                    })
+                    .unwrap_or_else(|| r_expr.clone())
+            } else {
+                r_expr.clone()
+            };
+            param_arg_map.insert("self".into(), eff_recv);
             if let Some(rp) = extract_access_path(r_expr) {
                 if has_self && mdecl.params[0].is_inout {
                     excl_inout_paths.push((rp, r_expr.span, "self".into()));
@@ -10838,8 +11209,46 @@ impl CheckerCtx {
                 }
             }
         }
-        for (p, a) in explicit_params.iter().zip(args.iter()) {
-            param_arg_map.insert(p.name.clone(), a.value.clone());
+        for (p, opt_ra) in explicit_params.iter().zip(resolved_slots.iter()) {
+            let Some(ra) = opt_ra else { continue; };
+            let a = &ra.arg;
+            let eff_arg = if !ra.is_default && !matches!(a.value.kind, ExprKind::Ident(_)) {
+                self.cur_call_ret_syms
+                    .get(&(a.value.span.start, a.value.span.end))
+                    .map(|sym| Expr {
+                        kind: ExprKind::Ident(sym.clone()),
+                        span: a.value.span,
+                    })
+                    .unwrap_or_else(|| a.value.clone())
+            } else {
+                a.value.clone()
+            };
+            param_arg_map.insert(p.name.clone(), eff_arg);
+            if ra.is_default {
+                self.check_expr_satisfies_type(
+                    &a.value,
+                    &p.ty,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    &format!("default argument `{}` of `{}`", p.name, label),
+                    span,
+                );
+                if let Some(pred) = &p.predicate {
+                    self.check_predicate_obligation(
+                        pred,
+                        Some(&a.value),
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        &format!("parameter `{}` predicate of `{}`", p.name, label),
+                        "E0440",
+                        "E0441",
+                        span,
+                    );
+                }
+                continue;
+            }
             if let ExprKind::Lambda { params, ret_ty, body } = &a.value.kind {
                 self.check_lambda(params, ret_ty.as_ref(), body, Some(&p.ty), var_types, a.value.span);
             }
@@ -11006,7 +11415,6 @@ impl CheckerCtx {
                 inout_param_names.insert(p.name.clone());
             }
         }
-        let arity_ok = args.len() == explicit_params.len();
         self.apply_call_postconditions(
             label,
             mdecl,
@@ -11037,17 +11445,23 @@ impl CheckerCtx {
         active_mutate: &Option<String>,
         span: Span,
     ) {
+        let (resolved_slots, arity_ok) =
+            self.canonicalize_call_args("function", fname, &fdecl.params, args, span);
         // Infer generic type parameter bindings (two-pass: non-lambda then lambda) & verify interface bounds!
         let mut inferred_tp: BTreeMap<String, TypeExpr> = BTreeMap::new();
         if !fdecl.type_params.is_empty() {
-            for (p, a) in fdecl.params.iter().zip(args.iter()) {
+            for (p, opt_ra) in fdecl.params.iter().zip(resolved_slots.iter()) {
+                let Some(ra) = opt_ra else { continue; };
+                let a = &ra.arg;
                 if !matches!(a.value.kind, ExprKind::Lambda { .. }) {
                     let aty = self.infer_expr_type(&a.value, var_types);
                     self.unify_type_pattern(&p.ty, &aty, &fdecl.type_params, &mut inferred_tp);
                 }
             }
             self.expand_assoc_projections(&mut inferred_tp);
-            for (p, a) in fdecl.params.iter().zip(args.iter()) {
+            for (p, opt_ra) in fdecl.params.iter().zip(resolved_slots.iter()) {
+                let Some(ra) = opt_ra else { continue; };
+                let a = &ra.arg;
                 if matches!(a.value.kind, ExprKind::Lambda { .. }) {
                     let expected_pty = subst_type_expr(&p.ty, &inferred_tp);
                     let aty = self.infer_expr_type_expected(&a.value, Some(&expected_pty), var_types);
@@ -11076,30 +11490,54 @@ impl CheckerCtx {
                 }
             }
         }
-        if args.len() != fdecl.params.len() {
-            self.diagnostics.push(Diagnostic {
-                code: "E0202".into(),
-                message: format!(
-                    "function `{}` expects {} argument(s), found {}",
-                    fname,
-                    fdecl.params.len(),
-                    args.len()
-                ),
-                span,
-                notes: vec![],
-                counterexample: BTreeMap::new(),
-            });
-        }
         let mut inout_vars_seen = BTreeSet::new();
         let mut param_arg_map: BTreeMap<String, Expr> = BTreeMap::new();
         let mut mutated_inout_targets: Vec<(String, TypeExpr)> = Vec::new();
-        for (p, a) in fdecl.params.iter().zip(args.iter()) {
-            param_arg_map.insert(p.name.clone(), a.value.clone());
+        for (p, opt_ra) in fdecl.params.iter().zip(resolved_slots.iter()) {
+            let Some(ra) = opt_ra else { continue; };
+            let a = &ra.arg;
+            let eff_arg = if !ra.is_default && !matches!(a.value.kind, ExprKind::Ident(_)) {
+                self.cur_call_ret_syms
+                    .get(&(a.value.span.start, a.value.span.end))
+                    .map(|sym| Expr {
+                        kind: ExprKind::Ident(sym.clone()),
+                        span: a.value.span,
+                    })
+                    .unwrap_or_else(|| a.value.clone())
+            } else {
+                a.value.clone()
+            };
+            param_arg_map.insert(p.name.clone(), eff_arg);
             let expected_pty = if inferred_tp.is_empty() {
                 p.ty.clone()
             } else {
                 subst_type_expr(&p.ty, &inferred_tp)
             };
+            if ra.is_default {
+                self.check_expr_satisfies_type(
+                    &a.value,
+                    &expected_pty,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    &format!("default argument `{}` of `{}`", p.name, fname),
+                    span,
+                );
+                if let Some(pred) = &p.predicate {
+                    self.check_predicate_obligation(
+                        pred,
+                        Some(&a.value),
+                        env,
+                        smt_int_vars,
+                        smt_premises,
+                        &format!("parameter `{}` predicate of `{}`", p.name, fname),
+                        "E0440",
+                        "E0441",
+                        span,
+                    );
+                }
+                continue;
+            }
             if let ExprKind::Lambda { params, ret_ty, body } = &a.value.kind {
                 self.check_lambda(params, ret_ty.as_ref(), body, Some(&expected_pty), var_types, a.value.span);
             }
@@ -11220,7 +11658,12 @@ impl CheckerCtx {
         // and simultaneous mutable + read aliases (`f(inout r, r)`).
         let mut fn_inout_paths: Vec<(Vec<String>, Span, String)> = Vec::new();
         let mut fn_read_paths: Vec<(Vec<String>, Span, TypeExpr)> = Vec::new();
-        for (p, a) in fdecl.params.iter().zip(args.iter()) {
+        for (p, opt_ra) in fdecl.params.iter().zip(resolved_slots.iter()) {
+            let Some(ra) = opt_ra else { continue; };
+            if ra.is_default {
+                continue;
+            }
+            let a = &ra.arg;
             if let Some(ap) = extract_access_path(&a.value) {
                 if p.is_inout {
                     for (prev_p, _, prev_name) in &fn_inout_paths {
@@ -11306,7 +11749,6 @@ impl CheckerCtx {
                 subst_type_expr(rt, &inferred_tp)
             }
         });
-        let arity_ok = args.len() == fdecl.params.len();
         self.apply_call_postconditions(
             fname,
             fdecl,
@@ -12029,7 +12471,16 @@ impl CheckerCtx {
         if pred_uses_self_field {
             let mut extra_smt_premises: Vec<(Expr, BTreeMap<String, String>)> = Vec::new();
             let mut extra_smt_vars: BTreeSet<String> = BTreeSet::new();
-            let (l0_res, l1_goal, l1_subst) = match &expr.kind {
+            let (l0_res, l1_goal, l1_subst) = if let Some(crs) = self
+                .cur_call_ret_syms
+                .get(&(expr.span.start, expr.span.end))
+                .cloned()
+            {
+                let mut s = BTreeMap::new();
+                s.insert("self".into(), crs.clone());
+                (env.check_predicate(pred, Some(&crs)), pred.clone(), s)
+            } else {
+                match &expr.kind {
                 ExprKind::Ident(vname) => {
                     let mut s = BTreeMap::new();
                     s.insert("self".into(), vname.clone());
@@ -12041,7 +12492,13 @@ impl CheckerCtx {
                 }
                 ExprKind::Call { callee, args } => {
                     let fd_opt = match &callee.kind {
-                        ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned(),
+                        ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned().or_else(|| {
+                            if self.is_known_type_name(fnm) {
+                                self.resolve_assoc_method_sig(fnm, "new")
+                            } else {
+                                None
+                            }
+                        }),
                         ExprKind::Field { target, field } => {
                             if let ExprKind::Ident(tname) = &target.kind {
                                 self.resolve_assoc_method_sig(tname, field)
@@ -12064,19 +12521,21 @@ impl CheckerCtx {
                                 &mut extra_smt_premises,
                             );
                         }
-                        if !fdecl.ensures.is_empty() && fdecl.params.len() == args.len() {
-                            let mut map = BTreeMap::new();
-                            map.insert(
-                                "result".to_string(),
-                                Expr { kind: ExprKind::Ident(res_sym.clone()), span },
-                            );
-                            for (p, a) in fdecl.params.iter().zip(args.iter()) {
-                                map.insert(p.name.clone(), a.value.clone());
-                            }
-                            for ens in &fdecl.ensures {
-                                let inst = substitute_expr_idents(ens, &map);
-                                call_env.assume_expr(&inst, None);
-                                extra_smt_premises.push((inst, BTreeMap::new()));
+                        if !fdecl.ensures.is_empty() {
+                            if let Ok(resolved) = resolve_call_args(&fdecl.params, args, span) {
+                                let mut map = BTreeMap::new();
+                                map.insert(
+                                    "result".to_string(),
+                                    Expr { kind: ExprKind::Ident(res_sym.clone()), span },
+                                );
+                                for (p, ra) in fdecl.params.iter().zip(resolved.iter()) {
+                                    map.insert(p.name.clone(), ra.arg.value.clone());
+                                }
+                                for ens in &fdecl.ensures {
+                                    let inst = substitute_expr_idents(ens, &map);
+                                    call_env.assume_expr(&inst, None);
+                                    extra_smt_premises.push((inst, BTreeMap::new()));
+                                }
                             }
                         }
                         let mut s = BTreeMap::new();
@@ -12087,6 +12546,7 @@ impl CheckerCtx {
                     }
                 }
                 _ => (L0Result::Unknown, pred.clone(), BTreeMap::new()),
+            }
             };
             match l0_res {
                 L0Result::Proved => {

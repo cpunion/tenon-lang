@@ -8915,4 +8915,154 @@ pub pure fn int_helper(n Int) Int {
         assert!(rendered_fp.contains("(define-fun float_helper"), "got:\n{}", rendered_fp);
         assert!(!rendered_fp.contains("(define-fun int_helper"), "got:\n{}", rendered_fp);
     }
+
+    #[test]
+    fn matmul_operator_named_default_args_and_callable_ctor_sugar() {
+        // 1. `@` operator with `requires`/`ensures` compile-time shape verification + chained `(x @ w1) @ w2`
+        //    + `X @ W` uppercase ident disambiguation alongside versioned record literal `Order@v1 { ... }`
+        let matmul_ok = parse(r#"
+pub type Positive = Int where self >= 1
+pub record Mat {
+    rows Positive
+    cols Positive
+}
+pub type Matrix[R Int, C Int] = Mat where self.rows == R && self.cols == C
+
+impl Mat {
+    pub pure fn matmul(self, rhs Mat) Mat
+        requires self.cols == rhs.rows
+        ensures result.rows == self.rows && result.cols == rhs.cols
+    {
+        Mat { rows = self.rows, cols = rhs.cols }
+    }
+}
+
+pub pure fn proj(X Matrix[4, 8], W Matrix[8, 2]) Matrix[4, 2] {
+    X @ W
+}
+
+pub pure fn chain(x Matrix[4, 8], w1 Matrix[8, 6], w2 Matrix[6, 2]) Matrix[4, 2] {
+    let mid Matrix[4, 6] = x @ w1
+    let direct Matrix[4, 2] = (x @ w1) @ w2
+    let via_mid Matrix[4, 2] = mid @ w2
+    let _ = direct
+    via_mid
+}
+
+pub record Order { id Int }
+pub pure fn make_order() Order@v1 {
+    Order@v1 { id = 7 }
+}
+"#).unwrap();
+        let rep = check_program(&matmul_ok);
+        assert!(rep.ok, "valid @ matmul + versioned literal must verify: {:?}", rep.diagnostics);
+
+        // 2. Mismatched `Matrix[4, 8] @ Matrix[6, 2]` MUST fail closed with E0440
+        let matmul_bad = parse(r#"
+pub type Positive = Int where self >= 1
+pub record Mat {
+    rows Positive
+    cols Positive
+}
+pub type Matrix[R Int, C Int] = Mat where self.rows == R && self.cols == C
+
+impl Mat {
+    pub pure fn matmul(self, rhs Mat) Mat
+        requires self.cols == rhs.rows
+        ensures result.rows == self.rows && result.cols == rhs.cols
+    {
+        Mat { rows = self.rows, cols = rhs.cols }
+    }
+}
+
+pub pure fn bad_proj(x Matrix[4, 8], w Matrix[6, 2]) Matrix[4, 2] {
+    x @ w
+}
+"#).unwrap();
+        let bad_rep = check_program(&matmul_bad);
+        assert!(
+            !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0440"),
+            "mismatched Matrix[4, 8] @ Matrix[6, 2] MUST emit E0440, got: {:?}",
+            bad_rep.diagnostics
+        );
+
+        // 3. `@` on type without `matmul` method MUST emit E0205
+        let matmul_undef = parse("pub pure fn f(a Int, b Int) Int { a @ b }\n").unwrap();
+        let undef_rep = check_program(&matmul_undef);
+        assert!(
+            !undef_rep.ok && undef_rep.diagnostics.iter().any(|d| d.code == "E0205"),
+            "Int @ Int MUST emit E0205, got: {:?}",
+            undef_rep.diagnostics
+        );
+
+        // 4. Named call args, default param values, record ctor `Type(...)`, and callable `obj(...)` + `self.field(...)`
+        let pythonic_ok = parse(r#"
+pub type Pos = Int where self >= 1
+
+pub pure fn sub_pair(a Int, b Int = 5) Int
+    ensures result == a - b
+{
+    a - b
+}
+
+pub record Affine {
+    scale Pos
+    bias  Int
+}
+
+impl Affine {
+    pub pure fn new(scale Pos, bias Int = 0) Affine {
+        Affine { scale = scale, bias = bias }
+    }
+
+    pub pure fn call(self, x Int, extra Int = 1) Int {
+        self.scale * x + self.bias + extra
+    }
+}
+
+pub record Pipeline {
+    layer Affine
+}
+
+impl Pipeline {
+    pub pure fn run(self, x Int) Int {
+        self.layer(x, extra=2)
+    }
+}
+
+pub type Seven = Int where self == 7
+pub type Five  = Int where self == 5
+
+pub pure fn driver() Int {
+    let r1 Seven = sub_pair(b=3, a=10)
+    let r2 Five  = sub_pair(10)
+    let f = Affine(3, bias=4)
+    let f2 = Affine(bias=1, scale=2)
+    let p = Pipeline { layer = f }
+    r1 + r2 + f(10) + f2(5, extra=0) + p.run(2)
+}
+"#).unwrap();
+        let py_rep = check_program(&pythonic_ok);
+        assert!(py_rep.ok, "named/default args + ctor + callable must verify: {:?}", py_rep.diagnostics);
+
+        // 5. Named/default argument error cases MUST fail closed
+        for (label, bad_src, expected_code) in [
+            ("unknown named arg", "pub pure fn f(a Int, b Int = 1) Int { a + b }\npub pure fn g() Int { f(1, c=2) }\n", "E0202"),
+            ("duplicate arg", "pub pure fn f(a Int, b Int = 1) Int { a + b }\npub pure fn g() Int { f(1, a=2) }\n", "E0202"),
+            ("positional after named", "pub pure fn f(a Int, b Int = 1) Int { a + b }\npub pure fn g() Int { f(a=1, 2) }\n", "E0202"),
+            ("missing required arg", "pub pure fn f(a Int, b Int = 1) Int { a + b }\npub pure fn g() Int { f(b=2) }\n", "E0202"),
+            ("inout param with default", "pub pure fn f(inout a Int = 1) Int { a }\n", "E0202"),
+            ("default violates refinement", "pub type Pos = Int where self >= 1\npub pure fn f(x Pos = 0) Int { x }\n", "E0410"),
+        ] {
+            let p = parse(bad_src).unwrap();
+            let r = check_program(&p);
+            assert!(
+                !r.ok && r.diagnostics.iter().any(|d| d.code == expected_code),
+                "case `{}` must fail with {}, got: {:?}",
+                label,
+                expected_code,
+                r.diagnostics
+            );
+        }
+    }
 }
