@@ -18,6 +18,6 @@ pub pure fn compute_mix(iters Int) Int {
 
 pub fn main() Int {
     let ans = compute_mix(100000000)
-    let _ = print_int(ans)
+    print(ans)
     0
 }

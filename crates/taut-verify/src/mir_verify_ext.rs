@@ -487,22 +487,42 @@ fn encode_ext_expr(
                         Err("is_finite on non-float".into())
                     }
                 }
-                "abs_int" if args.len() == 1 => {
+                "abs_int" | "abs" | "abs__ov__Int" if args.len() == 1 => {
                     let av = encode_ext_expr(&args[0].value, env, self_val, result_val, ctx, enc)?;
-                    let x = av.as_int().ok_or("abs_int expects Int")?;
-                    Ok(ExtSym::Int(format!("(ite (< {} 0) (- {}) {})", x, x, x)))
+                    if let Some(x) = av.as_int() {
+                        Ok(ExtSym::Int(format!("(ite (< {} 0) (- {}) {})", x, x, x)))
+                    } else if let Some(fx) = av.as_float() {
+                        Ok(ExtSym::Float(format!("(ite (< {} 0.0) (- {}) {})", fx, fx, fx)))
+                    } else {
+                        Err("abs expects Int or Float".into())
+                    }
                 }
-                "min_int" if args.len() == 2 => {
+                "abs__ov__Float" if args.len() == 1 => {
+                    let av = encode_ext_expr(&args[0].value, env, self_val, result_val, ctx, enc)?;
+                    let fx = av.as_float().ok_or("abs(Float) expects Float")?;
+                    Ok(ExtSym::Float(format!("(ite (< {} 0.0) (- {}) {})", fx, fx, fx)))
+                }
+                "min_int" | "min" | "min__ov__Int__Int" if args.len() == 2 => {
                     let a = encode_ext_expr(&args[0].value, env, self_val, result_val, ctx, enc)?;
                     let b = encode_ext_expr(&args[1].value, env, self_val, result_val, ctx, enc)?;
-                    let (ax, bx) = (a.as_int().ok_or("min_int")?, b.as_int().ok_or("min_int")?);
-                    Ok(ExtSym::Int(format!("(ite (<= {} {}) {} {})", ax, bx, ax, bx)))
+                    if let (Some(ax), Some(bx)) = (a.as_int(), b.as_int()) {
+                        Ok(ExtSym::Int(format!("(ite (<= {} {}) {} {})", ax, bx, ax, bx)))
+                    } else if let (Some(ax), Some(bx)) = (a.as_float(), b.as_float()) {
+                        Ok(ExtSym::Float(format!("(ite (<= {} {}) {} {})", ax, bx, ax, bx)))
+                    } else {
+                        Err("min expects matching Int or Float args".into())
+                    }
                 }
-                "max_int" if args.len() == 2 => {
+                "max_int" | "max" | "max__ov__Int__Int" if args.len() == 2 => {
                     let a = encode_ext_expr(&args[0].value, env, self_val, result_val, ctx, enc)?;
                     let b = encode_ext_expr(&args[1].value, env, self_val, result_val, ctx, enc)?;
-                    let (ax, bx) = (a.as_int().ok_or("max_int")?, b.as_int().ok_or("max_int")?);
-                    Ok(ExtSym::Int(format!("(ite (>= {} {}) {} {})", ax, bx, ax, bx)))
+                    if let (Some(ax), Some(bx)) = (a.as_int(), b.as_int()) {
+                        Ok(ExtSym::Int(format!("(ite (>= {} {}) {} {})", ax, bx, ax, bx)))
+                    } else if let (Some(ax), Some(bx)) = (a.as_float(), b.as_float()) {
+                        Ok(ExtSym::Float(format!("(ite (>= {} {}) {} {})", ax, bx, ax, bx)))
+                    } else {
+                        Err("max expects matching Int or Float args".into())
+                    }
                 }
                 "int_to_float" if args.len() == 1 => {
                     let a = encode_ext_expr(&args[0].value, env, self_val, result_val, ctx, enc)?;
@@ -1385,31 +1405,46 @@ pub(crate) fn verify_single_fn_via_mir_ext(
                             };
                             val_syms.insert(*dst, ExtSym::Int(format!("(to_int {})", fv)));
                         }
-                        "abs_int" if arg_syms.len() == 1 => {
-                            let Some(iv) = arg_syms[0].as_int() else {
-                                return MirVerifyOutcome::Unsupported("abs_int non-int".into());
-                            };
-                            val_syms.insert(*dst, ExtSym::Int(format!("(ite (< {} 0) (- {}) {})", iv, iv, iv)));
+                        "abs_int" | "abs" | "abs__ov__Int" | "abs__ov__Float" if arg_syms.len() == 1 => {
+                            if let Some(iv) = arg_syms[0].as_int() {
+                                val_syms.insert(*dst, ExtSym::Int(format!("(ite (< {} 0) (- {}) {})", iv, iv, iv)));
+                            } else if let Some(fv) = arg_syms[0].as_float() {
+                                val_syms.insert(*dst, ExtSym::Float(format!("(ite (< {} 0.0) (- {}) {})", fv, fv, fv)));
+                            } else {
+                                return MirVerifyOutcome::Unsupported("abs non-numeric".into());
+                            }
                         }
-                        "sqrt_float" | "sqrt_nonnegative_float" if arg_syms.len() == 1 => {
+                        "sqrt_float" | "sqrt" | "sqrt__ov__Float" | "sqrt__ov__Int" | "sqrt_nonnegative_float" if arg_syms.len() == 1 => {
                             enc.has_approx = true;
                             let r = enc.fresh_real("sqrt");
                             if let Some(x) = arg_syms[0].as_float() {
                                 enc.asserts.push(format!("(=> (>= {} 0.0) (>= {} 0.0))", x, r));
                                 enc.asserts.push(format!("(=> (> {} 0.0) (> {} 0.0))", x, r));
+                            } else if let Some(ix) = arg_syms[0].as_int() {
+                                enc.asserts.push(format!("(=> (>= {} 0) (>= {} 0.0))", ix, r));
+                                enc.asserts.push(format!("(=> (> {} 0) (> {} 0.0))", ix, r));
                             }
                             val_syms.insert(*dst, ExtSym::Float(r));
                         }
-                        "clamp_float" if arg_syms.len() == 3 => {
+                        "clamp_float" | "clamp" | "clamp__ov__Float__Float__Float" | "clamp__ov__Int__Int__Int" if arg_syms.len() == 3 => {
                             enc.has_approx = true;
-                            let r = enc.fresh_real("clampf");
                             if let (Some(lo), Some(hi)) = (arg_syms[1].as_float(), arg_syms[2].as_float()) {
+                                let r = enc.fresh_real("clampf");
                                 enc.asserts.push(format!(
                                     "(=> (<= {} {}) (and (>= {} {}) (<= {} {})))",
                                     lo, hi, r, lo, r, hi
                                 ));
+                                val_syms.insert(*dst, ExtSym::Float(r));
+                            } else if let (Some(lo), Some(hi)) = (arg_syms[1].as_int(), arg_syms[2].as_int()) {
+                                let r = enc.fresh_int("clampi");
+                                enc.asserts.push(format!(
+                                    "(=> (<= {} {}) (and (>= {} {}) (<= {} {})))",
+                                    lo, hi, r, lo, r, hi
+                                ));
+                                val_syms.insert(*dst, ExtSym::Int(r));
+                            } else {
+                                return MirVerifyOutcome::Unsupported("clamp non-numeric".into());
                             }
-                            val_syms.insert(*dst, ExtSym::Float(r));
                         }
                         other => {
                             if let Some(cdecl) = ctx.decl_map.get(other).copied() {

@@ -54,8 +54,13 @@ pub pure fn is_hex_byte(b Int) Bool {
 }
 
 @no_heap_alloc
-pub pure fn abs_int(n Int) Int {
+pub pure fn abs(n Int) Int
+    ensures result >= 0
+{
     if n < 0 {
+        if n == -9223372036854775807 - 1 {
+            return 9223372036854775807
+        }
         return -n
     }
     n
@@ -75,7 +80,7 @@ pub pure fn signum_int(n Int) Int
 }
 
 @no_heap_alloc
-pub pure fn clamp_int(x Int, lo Int, hi Int) Int
+pub pure fn clamp(x Int, lo Int, hi Int) Int
     requires lo <= hi
     ensures result >= lo && result <= hi
 {
@@ -99,7 +104,17 @@ pub pure fn clamp_non_neg(n Int) NonNegative
 }
 
 @no_heap_alloc
-pub pure fn min_int(a Int, b Int) Int
+pub pure fn clamp_non_neg(x Float) NonNegFloat
+    ensures is_finite(result) && result >= 0.0
+{
+    if is_finite(x) && x >= 0.0 {
+        return x
+    }
+    0.0
+}
+
+@no_heap_alloc
+pub pure fn min(a Int, b Int) Int
     ensures result <= a && result <= b
 {
     if a <= b {
@@ -109,7 +124,7 @@ pub pure fn min_int(a Int, b Int) Int
 }
 
 @no_heap_alloc
-pub pure fn max_int(a Int, b Int) Int
+pub pure fn max(a Int, b Int) Int
     ensures result >= a && result >= b
 {
     if a >= b {

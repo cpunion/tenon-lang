@@ -9,6 +9,7 @@ pub(crate) struct BuiltinSig {
 
 pub(crate) const BUILTIN_SIGS: &[BuiltinSig] = &[
     // Core builtins
+    BuiltinSig { name: "print", arity: 1, is_pure: false, allocates: false, param_types: &["Any"], ret_type: "Unit" },
     BuiltinSig { name: "print_int", arity: 1, is_pure: false, allocates: false, param_types: &["Int"], ret_type: "Int" },
     BuiltinSig { name: "len", arity: 1, is_pure: true, allocates: false, param_types: &["Any"], ret_type: "Int" },
     BuiltinSig { name: "push", arity: 2, is_pure: true, allocates: true, param_types: &["Any", "Any"], ret_type: "List[Any]" },

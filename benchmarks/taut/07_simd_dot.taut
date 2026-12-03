@@ -34,6 +34,6 @@ pub fn main() Int {
     }
 
     let checksum = (total * 16.0) as Int
-    let _ = print_int(checksum)
+    print(checksum)
     0
 }

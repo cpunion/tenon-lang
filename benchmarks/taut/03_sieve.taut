@@ -30,6 +30,6 @@ pub fn main() Int {
         total += sieve_count(1000000)
         r += 1
     }
-    let _ = print_int(total)
+    print(total)
     0
 }

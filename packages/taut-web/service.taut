@@ -92,7 +92,7 @@ impl RateLimiter {
     pub pure fn refill(self, ticks NonNegative) RateLimiter {
         let cap = self.capacity
         let added = self.tokens + ticks * self.refill_per
-        let next = clamp_int(added, 0, cap)
+        let next = clamp(added, 0, cap)
         RateLimiter { capacity = cap, tokens = next, refill_per = self.refill_per }
     }
 

@@ -692,6 +692,20 @@ fn try_eval_builtin_call(
     output: &mut Vec<String>,
 ) -> Result<Option<MirValue>, String> {
     match fn_name {
+        "print" if args.len() == 1 => {
+            let text = match &args[0] {
+                MirValue::Int(n) => n.to_string(),
+                MirValue::Float(x) => {
+                    let clean = if *x == 0.0 { 0.0 } else { *x };
+                    format!("{}", clean)
+                }
+                MirValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
+                MirValue::Text(s) => s.clone(),
+                other => other.format_taut_expr(),
+            };
+            output.push(text);
+            Ok(Some(MirValue::Unit))
+        }
         "print_int" if args.len() == 1 => {
             let n = args[0].as_i64()?;
             output.push(n.to_string());

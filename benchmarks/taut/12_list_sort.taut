@@ -26,6 +26,6 @@ pub fn main() Int {
         checksum += lower_bound(xs, target)
         q += 1
     }
-    let _ = print_int(checksum)
+    print(checksum)
     0
 }

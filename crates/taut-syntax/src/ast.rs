@@ -1067,6 +1067,171 @@ pub fn resolve_call_args_best_effort(
     slots
 }
 
+fn sanitize_overload_ident(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "Any".into()
+    } else {
+        out
+    }
+}
+
+fn canonical_scalar_overload_key(name: &str) -> Option<&'static str> {
+    match name {
+        "Int" | "Int64" | "ISize" => Some("Int"),
+        "Float" | "Float64" => Some("Float"),
+        "Int8" | "CChar" => Some("Int8"),
+        "Int16" => Some("Int16"),
+        "Int32" | "CInt" => Some("Int32"),
+        "UInt8" | "Byte" => Some("UInt8"),
+        "UInt16" => Some("UInt16"),
+        "UInt32" | "CUInt" => Some("UInt32"),
+        "UInt64" | "USize" | "CSize" => Some("UInt64"),
+        "Float16" => Some("Float16"),
+        "BFloat16" => Some("BFloat16"),
+        "Float32" => Some("Float32"),
+        _ => None,
+    }
+}
+
+fn erased_type_key_rec(
+    ty: &TypeExpr,
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+    type_params: &[String],
+    depth: usize,
+) -> String {
+    if depth > 8 {
+        return "Any".into();
+    }
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            if args.is_empty() {
+                if let Some(idx) = type_params.iter().position(|tp| tp == name) {
+                    return format!("T{}", idx);
+                }
+            }
+            if let Some(alias) = type_aliases.get(name) {
+                let instantiated = instantiate_alias_base(alias, args);
+                return erased_type_key_rec(&instantiated, type_aliases, type_params, depth + 1);
+            }
+            let head = canonical_scalar_overload_key(name)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| sanitize_overload_ident(name));
+            // Normalize `Tensor2D[Float32]` / `NdTensor[Float32]` default DType to match bare `Tensor2D` / `NdTensor`
+            if (head == "Tensor2D" || head == "NdTensor") && args.len() == 1 {
+                let a0 = erased_type_key_rec(&args[0], type_aliases, type_params, depth + 1);
+                if a0 == "Float32" {
+                    return head;
+                }
+                return format!("{}_{}", head, a0);
+            }
+            if args.is_empty() {
+                head
+            } else {
+                let arg_keys: Vec<String> = args
+                    .iter()
+                    .map(|a| erased_type_key_rec(a, type_aliases, type_params, depth + 1))
+                    .collect();
+                format!("{}_{}", head, arg_keys.join("_"))
+            }
+        }
+        TypeExpr::Dyn { interface, args, .. } => {
+            let head = format!("dyn_{}", sanitize_overload_ident(interface));
+            if args.is_empty() {
+                head
+            } else {
+                let arg_keys: Vec<String> = args
+                    .iter()
+                    .map(|a| erased_type_key_rec(a, type_aliases, type_params, depth + 1))
+                    .collect();
+                format!("{}_{}", head, arg_keys.join("_"))
+            }
+        }
+        TypeExpr::Tuple(es, _) => {
+            let elem_keys: Vec<String> = es
+                .iter()
+                .map(|e| erased_type_key_rec(e, type_aliases, type_params, depth + 1))
+                .collect();
+            format!("Tuple{}_{}", es.len(), elem_keys.join("_"))
+        }
+        TypeExpr::Fn { params, ret, .. } => {
+            let pkeys: Vec<String> = params
+                .iter()
+                .map(|p| erased_type_key_rec(p, type_aliases, type_params, depth + 1))
+                .collect();
+            let rkey = ret
+                .as_ref()
+                .map(|r| erased_type_key_rec(r, type_aliases, type_params, depth + 1))
+                .unwrap_or_else(|| "Unit".into());
+            if pkeys.is_empty() {
+                format!("Fn0__{}", rkey)
+            } else {
+                format!("Fn{}_{}__{}", params.len(), pkeys.join("_"), rkey)
+            }
+        }
+        TypeExpr::Array { elem, len, .. } => {
+            let ekey = erased_type_key_rec(elem, type_aliases, type_params, depth + 1);
+            format!("Arr{}_{}", len, ekey)
+        }
+    }
+}
+
+/// Computes the canonical erased base-type key for overload resolution and deterministic mangling
+/// (strips refinement predicates, expands type aliases, normalizes scalar synonyms like `Int64` -> `Int`).
+pub fn erased_type_key(ty: &TypeExpr, type_aliases: &BTreeMap<String, TypeAliasDecl>) -> String {
+    erased_type_key_rec(ty, type_aliases, &[], 0)
+}
+
+/// Computes the canonical erased parameter signature key for an overloaded function or method.
+pub fn overload_sig_key(
+    params: &[ParamDecl],
+    type_params: &[String],
+    type_aliases: &BTreeMap<String, TypeAliasDecl>,
+) -> String {
+    if params.is_empty() {
+        return "unit".into();
+    }
+    params
+        .iter()
+        .map(|p| {
+            if p.name == "self" {
+                "self".to_string()
+            } else {
+                erased_type_key_rec(&p.ty, type_aliases, type_params, 0)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("__")
+}
+
+/// Deterministic lowered symbol name for an overloaded function/method (`abs__ov__Int`, `abs__ov__Float`).
+pub fn mangled_overload_name(base_name: &str, sig_key: &str) -> String {
+    format!("{}__ov__{}", base_name, sig_key)
+}
+
+/// Human-readable parameter type list for overload diagnostics (e.g. `(Int, Int)`).
+pub fn format_overload_param_sig(params: &[ParamDecl]) -> String {
+    let parts: Vec<String> = params
+        .iter()
+        .filter(|p| p.name != "self")
+        .map(|p| {
+            if p.default.is_some() {
+                format!("{}: {} = ...", p.name, p.ty.display_name())
+            } else {
+                format!("{}: {}", p.name, p.ty.display_name())
+            }
+        })
+        .collect();
+    format!("({})", parts.join(", "))
+}
+
 /// Resolves positional, keyword-named (`DType = Float16`), default (`DType = Float32`),
 /// and variadic const-pack (`...Shape Int`) type arguments into `(param_bindings, variadic_pack)`.
 pub fn resolve_type_args(

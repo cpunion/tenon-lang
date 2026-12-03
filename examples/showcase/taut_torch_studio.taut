@@ -4,8 +4,8 @@
 //   ./target/release/taut build examples/showcase/taut_torch_studio.taut -o /tmp/taut_torch_studio && /tmp/taut_torch_studio
 //
 // Showcases ALL Taut language superpowers in one 160 KB native AI desktop studio:
-//   1. PyTorch-style `std/nn`: `Linear`, `SelfAttention`, `TransformerBlock`, `AutogradTape`, `CrossEntropyLoss`, `AdamW`
-//   2. Compile-time shape verification (`Matrix[R, C]` / `nn_matmul_verified`) & zero-NaN `PosFloat` / `UnitInterval`
+//   1. PyTorch-style `std/nn`: `nn.Linear`, `nn.SelfAttention`, `nn.TransformerEncoderLayer`, `nn.cross_entropy`, `nn.AdamW`
+//   2. Compile-time shape verification (`nn.Tensor[R, C]` / `Matrix[R, C]` / `x @ w`) & zero-NaN `PosFloat` / `UnitInterval`
 //   3. Live Finite-Difference Numerical Gradient Verification (`|dAutograd - dNumeric| < 1e-4`)
 //   4. Live Apple Silicon Metal GPU Fused Inference (`@gpu_graph` `nn_bias_add__fused__nn_relu_act` via `gpu_embedded_msl()`)
 //      evaluating all 400 (20x20) 2D nonlinear decision-boundary grid points on Metal GPU + checking CPU == GPU parity!
@@ -20,28 +20,27 @@ import "std/text/text.taut"
 import "std/os/io.taut"
 import "std/gpu/metal/gpu.taut"
 import "std/gpu/window/window.taut"
-import "std/nn/tensor.taut"
-import "std/nn/module.taut"
-import "std/nn/optim.taut"
+import std.nn as nn
 import "std/nn/gpu/gpu_ops.taut"
 
 pub record TorchDataset {
     x      List[Float] // [N, 2]
     y      List[Int]   // [N] in 0..3
-    count  Int
+    count  nn.Dim
+    where len(y) == count
 }
 
 pub record TorchState {
-    l1        Linear
-    l2        Linear
-    st1       LinearAdamState
-    st2       LinearAdamState
-    attn_blk  TransformerBlock
+    l1        nn.Linear
+    l2        nn.Linear
+    opt       nn.AdamW
+    attn_blk  nn.TransformerEncoderLayer
     attn_mat  List[Float] // 4x4 = 16 attention weights
     loss_hist List[Float]
     acc_hist  List[Float]
     epochs    Int
     grad_err  Float
+    where l1.in_features == 2 && l1.out_features == 16 && l2.in_features == 16 && l2.out_features == 4
 }
 
 pure fn push_quad(
@@ -88,7 +87,9 @@ pure fn make_nonlinear_dataset() TorchDataset {
     var xs List[Float] = []
     var ys List[Int] = []
     var i = 0
-    while i < 48 {
+    while i < 48
+        invariant i >= 0 && i <= 48 && len(xs) == i * 2 && len(ys) == i
+    {
         let cls = i % 4
         let k = i / 4 // 0..11
         let r = 0.28 + int_to_float(k) * 0.06
@@ -130,85 +131,82 @@ pure fn compute_accuracy(logits List[Float], targets List[Int], n Int, num_cls I
     if n > 0 { (int_to_float(ok) / int_to_float(n)) * 100.0 } else { 0.0 }
 }
 
-pure fn eval_loss_only(ds TorchDataset, l1 Linear, l2 Linear) Float {
-    var tape = tape_new()
-    let x_id = tape_leaf(tape, ds.count, 2, ds.x)
-    let h1 = l1.forward(tape, x_id)
-    let a1 = tape_relu(tape, h1.out_id)
-    let h2 = l2.forward(tape, a1)
-    let lid = tape_cross_entropy(tape, h2.out_id, ds.y)
-    tape_scalar(tape, lid)
+fn eval_loss_only(ds TorchDataset, l1 nn.Linear, l2 nn.Linear) Float
+    requires l1.in_features == 2 && l1.out_features == 16 && l2.in_features == 16 && l2.out_features == 4
+{
+    let x = nn.tensor(ds.count, 2, ds.x)
+    nn.cross_entropy(l2(l1(x).relu()), ds.y).item()
 }
 
 /// Runs a numerical finite-difference gradient check on Layer 1 weights to prove Autograd exactness!
-pure fn check_autograd_max_err(ds TorchDataset, l1 Linear, l2 Linear) Float {
-    var tape = tape_new()
-    let x_id = tape_leaf(tape, ds.count, 2, ds.x)
-    let h1 = l1.forward(tape, x_id)
-    let a1 = tape_relu(tape, h1.out_id)
-    let h2 = l2.forward(tape, a1)
-    let lid = tape_cross_entropy(tape, h2.out_id, ds.y)
-    tape_backward(tape, lid)
-    let g_w1 = tape_grad(tape, h1.w_id)
+fn check_autograd_max_err(ds TorchDataset, l1 nn.Linear, l2 nn.Linear) Float
+    requires l1.in_features == 2 && l1.out_features == 16 && l2.in_features == 16 && l2.out_features == 4
+{
+    l1.weight.zero_grad()
+    let x = nn.tensor(ds.count, 2, ds.x)
+    let loss = nn.cross_entropy(l2(l1(x).relu()), ds.y)
+    loss.backward()
+    let g_w1 = l1.weight.grad()
+    let base_w = l1.weight.data()
 
     let eps = 0.0001
     var max_e = 0.0
     var i = 0
-    while i < 8 && i < len(l1.weight) && i < len(g_w1) {
-        var lp = l1
-        var lm = l1
-        lp.weight[i] = l1.weight[i] + eps
-        lm.weight[i] = l1.weight[i] - eps
-        let num_g = (eval_loss_only(ds, lp, l2) - eval_loss_only(ds, lm, l2)) / (2.0 * eps)
-        let d = nn_abs(g_w1[i] - num_g)
+    while i < 8 && i < len(base_w) && i < len(g_w1) {
+        var wp = base_w
+        var wm = base_w
+        wp[i] = base_w[i] + eps
+        wm[i] = base_w[i] - eps
+        l1.weight.set_data(wp)
+        let lp = eval_loss_only(ds, l1, l2)
+        l1.weight.set_data(wm)
+        let lm = eval_loss_only(ds, l1, l2)
+        l1.weight.set_data(base_w)
+        let num_g = (lp - lm) / (2.0 * eps)
+        let d = nn.nn_abs(g_w1[i] - num_g)
         if d > max_e { max_e = d }
         i += 1
     }
+    l1.weight.zero_grad()
     max_e
 }
 
-/// Trains a 4-token Pre-Norm `TransformerBlock` (`SelfAttention` + `LayerNorm` + `GELU` FFN)
+/// Trains a 4-token Pre-Norm `nn.TransformerEncoderLayer` (`SelfAttention` + `LayerNorm` + `GELU` FFN)
 /// and returns its learned 4x4 Attention probability matrix (`Softmax(Q·K^T / sqrt(d))`).
-pure fn train_attention_probe() (TransformerBlock, List[Float]) {
-    let seq List[Float] = [
+fn train_attention_probe() (nn.TransformerEncoderLayer, List[Float]) {
+    let seq nn.Tensor[4, 4] = nn.tensor(4, 4, [
          1.2,  0.3, -0.4,  0.2, // Token 0: "Quant"
         -0.5,  1.1,  0.4, -0.3, // Token 1: "Metal"
          0.9,  0.5, -0.3,  0.6, // Token 2: "Torch" (high affinity with Token 0!)
         -0.4, -0.7,  1.3,  0.5, // Token 3: "Proof"
-    ]
+    ])
     let tgts List[Int] = [0, 1, 0, 2]
-    var blk = TransformerBlock.new(4, 8, 31)
-    var head = Linear.new(4, 3, 67)
-    var st_blk = transformer_adam_new(blk)
-    var st_h = linear_adam_new(head)
+    let blk  = nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=31)
+    let head = nn.Linear(4, 3, seed=67)
+    var opt  = nn.AdamW(blk.parameters() + head.parameters(), lr=0.08, weight_decay=0.0)
 
-    var last_attn List[Float] = []
     var ep = 0
     while ep < 18 {
-        var tape = tape_new()
-        let x_id = tape_leaf(tape, 4, 4, seq)
-        let tids = blk.forward(tape, x_id)
-        let h_ids = head.forward(tape, tids.out_id)
-        let lid = tape_cross_entropy(tape, h_ids.out_id, tgts)
-        last_attn = tape_data(tape, tids.attn_ids.attn_id)
-        tape_backward(tape, lid)
-        transformer_adam_step(blk, st_blk, tape, tids, 0.08, 0.0)
-        linear_adam_step(head, st_h, tape, h_ids, 0.08, 0.0)
+        opt.zero_grad()
+        let loss = nn.cross_entropy(head(blk(seq)), tgts)
+        loss.backward()
+        opt.step()
         ep += 1
     }
+    let last_attn = blk.attn.attention_weights(seq.layer_norm()).data()
     (blk, last_attn)
 }
 
-pure fn torch_state_init(ds TorchDataset) TorchState {
-    let l1 = Linear.new(2, 16, 42)
-    let l2 = Linear.new(16, 4, 137)
+fn torch_state_init(ds TorchDataset) TorchState {
+    let l1 = nn.Linear(2, 16, seed=42)
+    let l2 = nn.Linear(16, 4, seed=137)
     let grad_err = check_autograd_max_err(ds, l1, l2)
     let (blk, amat) = train_attention_probe()
+    let opt = nn.AdamW(l1.parameters() + l2.parameters(), lr=0.06, weight_decay=0.0005)
     TorchState {
         l1 = l1,
         l2 = l2,
-        st1 = linear_adam_new(l1),
-        st2 = linear_adam_new(l2),
+        opt = opt,
         attn_blk = blk,
         attn_mat = amat,
         loss_hist = [],
@@ -218,23 +216,23 @@ pure fn torch_state_init(ds TorchDataset) TorchState {
     }
 }
 
-pure fn train_epochs(inout st TorchState, ds TorchDataset, n_epochs Int, lr PosFloat) {
+fn train_epochs(inout st TorchState, ds TorchDataset, n_epochs Int, lr nn.PosFloat) {
+    st.opt.lr = lr
+    let x = nn.tensor(ds.count, 2, ds.x)
     var ep = 0
     while ep < n_epochs {
-        var tape = tape_new()
-        let x_id = tape_leaf(tape, ds.count, 2, ds.x)
-        let h1 = st.l1.forward(tape, x_id)
-        let a1 = tape_relu(tape, h1.out_id)
-        let h2 = st.l2.forward(tape, a1)
-        let lid = tape_cross_entropy(tape, h2.out_id, ds.y)
-        let lval = tape_scalar(tape, lid)
-        let acc = compute_accuracy(tape_data(tape, h2.out_id), ds.y, ds.count, 4)
-        st.loss_hist = push(st.loss_hist, lval)
-        st.acc_hist = push(st.acc_hist, acc)
-        tape_backward(tape, lid)
-        linear_adam_step(st.l1, st.st1, tape, h1, lr, 0.0005)
-        linear_adam_step(st.l2, st.st2, tape, h2, lr, 0.0005)
-        st.epochs += 1
+        st.opt.zero_grad()
+        let logits = st.l2(st.l1(x).relu())
+        let loss = nn.cross_entropy(logits, ds.y)
+        let lval = loss.item()
+        let acc = compute_accuracy(logits.data(), ds.y, ds.count, 4)
+        loss.backward()
+        st.opt.step()
+        mutate st {
+            st.loss_hist = push(st.loss_hist, lval)
+            st.acc_hist = push(st.acc_hist, acc)
+            st.epochs = st.epochs + 1
+        }
         ep += 1
     }
 }
@@ -264,18 +262,14 @@ fn eval_decision_grid(st TorchState, use_gpu Bool, gpu_ready Bool) GridEvalResul
     }
 
     // Verified CPU reference logits
-    var tape = tape_new()
-    let x_id = tape_leaf(tape, 400, 2, grid_x)
-    let h1 = st.l1.forward(tape, x_id)
-    let a1 = tape_relu(tape, h1.out_id)
-    let h2 = st.l2.forward(tape, a1)
-    let cpu_logits = tape_data(tape, h2.out_id)
+    let gx_t = nn.tensor(400, 2, grid_x)
+    let cpu_logits = st.l2(st.l1(gx_t).relu()).data()
 
     var final_logits = cpu_logits
     var used_gpu = false
     var elapsed_us = 0
     if use_gpu && gpu_ready {
-        match metal_mlp2_forward_timed(grid_x, st.l1.weight, st.l1.bias, st.l2.weight, st.l2.bias, 400, 2, 16, 4) {
+        match metal_mlp2_forward_timed(grid_x, st.l1.weight.data(), st.l1.bias.data(), st.l2.weight.data(), st.l2.bias.data(), 400, 2, 16, 4) {
             Ok((gpu_logits, us)) => {
                 elapsed_us = us
                 final_logits = gpu_logits
@@ -409,16 +403,16 @@ fn render_torch_frame(
         while hi < nh {
             let ex = int_to_float(cpx) + int_to_float(hi) * step_x
             let acc_v = if hi < len(st.acc_hist) { st.acc_hist[hi] } else { 0.0 }
-            let acc_h = nn_max(2.0, (acc_v / 100.0) * int_to_float(cph))
+            let acc_h = nn.nn_max(2.0, (acc_v / 100.0) * int_to_float(cph))
             let acc_y = int_to_float(cpy + cph) - acc_h
             // Subtle emerald accuracy bar + crisp top cap
-            push_quad(qf, ex + 0.5, acc_y, nn_max(2.0, step_x - 1.5), acc_h, 0.06, 0.24, 0.22, 1.0, 1.5, 0.0, 0.0, 0.0)
-            push_quad(qf, ex + 0.5, acc_y, nn_max(2.0, step_x - 1.5), 2.5, 0.16, 0.84, 0.58, 1.0, 1.0, 0.0, 0.0, 0.0)
+            push_quad(qf, ex + 0.5, acc_y, nn.nn_max(2.0, step_x - 1.5), acc_h, 0.06, 0.24, 0.22, 1.0, 1.5, 0.0, 0.0, 0.0)
+            push_quad(qf, ex + 0.5, acc_y, nn.nn_max(2.0, step_x - 1.5), 2.5, 0.16, 0.84, 0.58, 1.0, 1.0, 0.0, 0.0, 0.0)
 
             // Coral red training loss curve dot
             let lv = st.loss_hist[hi]
-            let ly = int_to_float(cpy) + (1.0 - nn_min(1.0, lv / max_l)) * int_to_float(cph - 6)
-            push_quad(qf, ex, ly, nn_max(4.0, step_x), 4.0, 0.98, 0.34, 0.46, 1.0, 2.0, 0.0, 0.0, 0.0)
+            let ly = int_to_float(cpy) + (1.0 - nn.nn_min(1.0, lv / max_l)) * int_to_float(cph - 6)
+            push_quad(qf, ex, ly, nn.nn_max(4.0, step_x), 4.0, 0.98, 0.34, 0.46, 1.0, 2.0, 0.0, 0.0, 0.0)
             qcount += 3
             hi += 1
         }
@@ -437,7 +431,7 @@ fn render_torch_frame(
         while ac < 4 {
             let idx = ar * 4 + ac
             let wv = if idx < len(st.attn_mat) { st.attn_mat[idx] } else { 0.25 }
-            let intensity = nn_min(1.0, wv * 1.9)
+            let intensity = nn.nn_min(1.0, wv * 1.9)
             let cr = 0.08 + intensity * 0.48
             let cg = 0.14 + intensity * 0.34
             let cb = 0.26 + intensity * 0.72
@@ -517,7 +511,7 @@ fn render_torch_frame(
     win_begin_text()
 
     win_draw_text("Taut-Torch Studio | PyTorch 风格精化验证 AI 库 + Apple Silicon Metal", pad + 18, hdr_y + 7, 17, true, 255, 255, 255)
-    win_draw_text("AutogradTape · AdamW · Transformer Self-Attention · Embedded Fused Metal MSL · Compile-Time Matrix[R, C]", pad + 18, hdr_y + 31, 12, false, 224, 231, 255)
+    win_draw_text("GradTensor Autograd · AdamW · TransformerEncoderLayer · Embedded Fused Metal MSL · Compile-Time Tensor[R, C]", pad + 18, hdr_y + 31, 12, false, 224, 231, 255)
 
     // KPI Cards
     let init_l = if len(st.loss_hist) > 0 { st.loss_hist[0] } else { 1.39 }
@@ -576,10 +570,10 @@ fn render_torch_frame(
     // Architecture summary inside bottom-left card
     win_draw_text("Taut-Torch Verified Stack (std/nn)", arch_x + 12, attn_y + 42, 12, true, 248, 250, 252)
     win_draw_text("• Model : Linear(2→16) → Fused ReLU → Linear(16→4)", arch_x + 12, attn_y + 62, 11, false, 186, 230, 253)
-    win_draw_text("• Attn  : Pre-Norm TransformerBlock(d=4, ff=8, GELU)", arch_x + 12, attn_y + 80, 11, false, 196, 181, 253)
-    win_draw_text("• Safety: Matrix[R,C] Compile-Time Shape · Zero NaN", arch_x + 12, attn_y + 98, 11, false, 110, 231, 183)
+    win_draw_text("• Attn  : Pre-Norm TransformerEncoderLayer(d=4, ff=8, GELU)", arch_x + 12, attn_y + 80, 11, false, 196, 181, 253)
+    win_draw_text("• Safety: Tensor[R,C] Compile-Time Shape · Zero NaN", arch_x + 12, attn_y + 98, 11, false, 110, 231, 183)
     win_draw_text("• GPU   : @gpu_graph Fused MSL Embedded (0 Leaks)", arch_x + 12, attn_y + 116, 11, false, 253, 224, 71)
-    win_draw_text("• Mem   : MVS Tape + Perceus RC (0 GC Pauses)", arch_x + 12, attn_y + 134, 11, false, 148, 163, 184)
+    win_draw_text("• Mem   : Acyclic GradTensor + Perceus RC (0 GC Pauses)", arch_x + 12, attn_y + 134, 11, false, 148, 163, 184)
 
     // Right Panel Decision Boundary Title & Color-Coded Class Legend
     win_draw_text("Metal GPU 20x20 决策边界 (400 Grid Pts)", right_x + 18, main_y + 11, 13, true, 248, 250, 252)

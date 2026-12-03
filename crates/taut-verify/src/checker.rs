@@ -838,13 +838,15 @@ struct CheckerCtx {
     consts: BTreeMap<String, (ConstDecl, Option<i64>, Option<f64>)>,
     layout: LayoutEngine,
     interfaces: BTreeMap<String, InterfaceDecl>,
-    inherent_methods: BTreeMap<(String, String), FnDecl>,
+    inherent_methods: BTreeMap<(String, String), Vec<FnDecl>>,
     interface_impls: BTreeMap<(String, String), ImplDecl>,
     impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>>,
     /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
     type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
     pure_fns: BTreeMap<String, FnDecl>,
+    pure_fn_overloads: BTreeMap<String, Vec<FnDecl>>,
     smt_pure_fns: BTreeMap<String, FnDecl>,
+    smt_pure_overloads: BTreeMap<String, Vec<String>>,
     no_heap_fns: BTreeSet<String>,
     fip_fns: BTreeSet<String>,
     fip_verified_fns: BTreeSet<String>,
@@ -852,6 +854,7 @@ struct CheckerCtx {
     checkfree_verified_fns: BTreeSet<String>,
     linear_records: BTreeSet<String>,
     all_fns: BTreeMap<String, FnDecl>,
+    fn_overloads: BTreeMap<String, Vec<FnDecl>>,
     async_fns: BTreeSet<String>,
     cur_type_params: BTreeSet<String>,
     cur_type_param_bounds: BTreeMap<String, Vec<String>>,
@@ -864,6 +867,7 @@ struct CheckerCtx {
     cur_shadowed_consts: BTreeSet<String>,
     cur_used_idents: BTreeSet<String>,
     cur_call_ret_syms: BTreeMap<(usize, usize), String>,
+    cur_resolved_calls: BTreeMap<(usize, usize), FnDecl>,
     cur_outer_mutable_vars: BTreeSet<String>,
     cur_closure_mutated_vars: BTreeSet<String>,
     cur_file_id: u32,
@@ -1053,17 +1057,20 @@ impl CheckerCtx {
         let mut raw_consts = Vec::new();
         let layout = LayoutEngine::from_program(program);
         let mut interfaces = BTreeMap::new();
-        let mut inherent_methods = BTreeMap::new();
+        let mut inherent_methods: BTreeMap<(String, String), Vec<FnDecl>> = BTreeMap::new();
         let mut interface_impls = BTreeMap::new();
         let mut impl_methods: BTreeMap<(String, String), Vec<(String, FnDecl)>> = BTreeMap::new();
         let mut type_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)> =
             BTreeMap::new();
         let mut pure_fns = BTreeMap::new();
+        let mut pure_fn_overloads: BTreeMap<String, Vec<FnDecl>> = BTreeMap::new();
         let mut no_heap_fns = BTreeSet::new();
         let mut fip_fns = BTreeSet::new();
         let mut linear_records = BTreeSet::new();
         let mut all_fns = BTreeMap::new();
+        let mut fn_overloads: BTreeMap<String, Vec<FnDecl>> = BTreeMap::new();
         let mut async_fns = BTreeSet::new();
+        let mut init_diagnostics: Vec<Diagnostic> = Vec::new();
         async_fns.insert("yield_val".into());
 
         for item in &program.items {
@@ -1108,7 +1115,8 @@ impl CheckerCtx {
                 Item::Impl(_) => {}
                 Item::Fn(f) => {
                     if f.is_pure {
-                        pure_fns.insert(f.name.clone(), f.clone());
+                        pure_fns.entry(f.name.clone()).or_insert_with(|| f.clone());
+                        pure_fn_overloads.entry(f.name.clone()).or_default().push(f.clone());
                     }
                     if f.attrs.iter().any(|a| a.name == "no_heap_alloc") {
                         no_heap_fns.insert(f.name.clone());
@@ -1119,9 +1127,37 @@ impl CheckerCtx {
                     if f.is_async {
                         async_fns.insert(f.name.clone());
                     }
-                    all_fns.insert(f.name.clone(), f.clone());
+                    all_fns.entry(f.name.clone()).or_insert_with(|| f.clone());
+                    fn_overloads.entry(f.name.clone()).or_default().push(f.clone());
                 }
                 _ => {}
+            }
+        }
+
+        // Validate that overloaded top-level functions have distinct erased parameter signatures.
+        for (fname, cands) in &fn_overloads {
+            if cands.len() > 1 {
+                let mut seen: BTreeMap<String, Span> = BTreeMap::new();
+                for f in cands {
+                    let sig = overload_sig_key(&f.params, &f.type_params, &type_aliases);
+                    if seen.contains_key(&sig) {
+                        init_diagnostics.push(Diagnostic {
+                            code: "E0202".into(),
+                            message: format!(
+                                "duplicate function overload `{}` with identical parameter signature `{}`",
+                                fname,
+                                format_overload_param_sig(&f.params)
+                            ),
+                            span: f.span,
+                            notes: vec![
+                                "overloaded functions must differ in parameter count or erased base parameter types".into(),
+                            ],
+                            counterexample: BTreeMap::new(),
+                        });
+                    } else {
+                        seen.insert(sig, f.span);
+                    }
+                }
             }
         }
 
@@ -1221,13 +1257,47 @@ impl CheckerCtx {
                                 .or_default()
                                 .extend(bs.iter().cloned());
                         }
-                        inherent_methods.insert((tname.clone(), m.name.clone()), sub);
+                        inherent_methods
+                            .entry((tname.clone(), m.name.clone()))
+                            .or_default()
+                            .push(sub);
                     }
                 }
             }
         }
 
-        // Compute fixpoint subset of `pure_fns` that are strictly scalar (Int/Float/Bool) and SMT-encodable
+        // Validate that overloaded inherent methods on the same type have distinct erased parameter signatures.
+        for ((tname, mname), cands) in &inherent_methods {
+            if cands.len() > 1 {
+                let mut seen: BTreeMap<String, Span> = BTreeMap::new();
+                for m in cands {
+                    let sig = overload_sig_key(&m.params, &m.type_params, &type_aliases);
+                    if seen.contains_key(&sig) {
+                        init_diagnostics.push(Diagnostic {
+                            code: "E0202".into(),
+                            message: format!(
+                                "duplicate method overload `{}.{}` with identical parameter signature `{}`",
+                                tname,
+                                mname,
+                                format_overload_param_sig(&m.params)
+                            ),
+                            span: m.span,
+                            notes: vec![
+                                "overloaded methods must differ in receiver kind, parameter count, or erased base parameter types".into(),
+                            ],
+                            counterexample: BTreeMap::new(),
+                        });
+                    } else {
+                        seen.insert(sig, m.span);
+                    }
+                }
+            }
+        }
+
+        // Compute fixpoint subset of `pure_fn_overloads` that are strictly scalar (Int/Float/Bool) and SMT-encodable.
+        // Single-definition pure functions keep their raw name; overloaded pure functions are registered under
+        // their deterministic mangled overload name (`abs__ov__Int`, `abs__ov__Float`) in `smt_pure_fns` and
+        // indexed via `smt_pure_overloads` so Z3 gets distinct `define-fun` symbols with zero sort collisions!
         let resolve_scalar_smt_ty = |ty: &TypeExpr| -> Option<TypeExpr> {
             let mut cur = ty;
             for _ in 0..8 {
@@ -1257,11 +1327,27 @@ impl CheckerCtx {
             consts.insert(c.name.clone(), (c, iv, fv));
         }
 
+        // Flatten all pure function candidates to `(smt_key, orig_name, decl)`.
+        let mut pure_smt_candidates: Vec<(String, String, FnDecl)> = Vec::new();
+        for (orig_name, cands) in &pure_fn_overloads {
+            let is_overloaded = fn_overloads.get(orig_name).is_some_and(|v| v.len() > 1);
+            for f in cands {
+                let smt_key = if is_overloaded {
+                    let sig = overload_sig_key(&f.params, &f.type_params, &type_aliases);
+                    mangled_overload_name(orig_name, &sig)
+                } else {
+                    orig_name.clone()
+                };
+                pure_smt_candidates.push((smt_key, orig_name.clone(), f.clone()));
+            }
+        }
+
         let mut smt_pure_fns: BTreeMap<String, FnDecl> = BTreeMap::new();
+        let mut smt_pure_overloads: BTreeMap<String, Vec<String>> = BTreeMap::new();
         loop {
             let mut added = false;
-            for (name, f) in &pure_fns {
-                if smt_pure_fns.contains_key(name) {
+            for (smt_key, orig_name, f) in &pure_smt_candidates {
+                if smt_pure_fns.contains_key(smt_key) {
                     continue;
                 }
                 let Some(resolved_ret) = f.ret_ty.as_ref().and_then(&resolve_scalar_smt_ty) else {
@@ -1283,11 +1369,24 @@ impl CheckerCtx {
                     continue;
                 }
                 let mut f_inlined = f.clone();
+                f_inlined.name = smt_key.clone();
                 f_inlined.params = resolved_params;
                 f_inlined.ret_ty = Some(resolved_ret);
                 let param_bound: BTreeSet<String> =
                     f_inlined.params.iter().map(|p| p.name.clone()).collect();
                 inline_int_consts_in_block(&mut f_inlined.body, &consts, &param_bound);
+                // Rewrite any calls inside `f_inlined.body` to already-registered overloaded SMT pure fns!
+                if !smt_pure_overloads.is_empty() {
+                    let mut tmp_q = crate::smt::SmtQuery::new(smt_pure_fns.clone())
+                        .with_type_aliases(type_aliases.clone())
+                        .with_pure_fn_overloads(smt_pure_overloads.clone());
+                    for p in &f_inlined.params {
+                        if let Ok(s) = crate::smt::type_to_smt_sort_enum_with_aliases(&p.ty, &type_aliases) {
+                            tmp_q.vars.insert(p.name.clone(), s);
+                        }
+                    }
+                    f_inlined.body = tmp_q.canonicalize_block_calls_with_subst(&f_inlined.body, &BTreeMap::new());
+                }
                 let mut bound: BTreeSet<String> = param_bound;
                 let mut free = BTreeSet::new();
                 collect_captured_idents_block(&f_inlined.body, &mut bound, &mut free);
@@ -1312,7 +1411,7 @@ impl CheckerCtx {
                 if let Some(rt) = &f_inlined.ret_ty {
                     if let Ok(fs) = crate::smt::type_to_smt_sort_enum_with_aliases(rt, &type_aliases) {
                         if fs.is_float_like() {
-                            float_fns.insert(name.clone(), fs);
+                            float_fns.insert(smt_key.clone(), fs);
                         }
                     }
                 }
@@ -1321,7 +1420,7 @@ impl CheckerCtx {
                 if let Some(ps) =
                     crate::smt::fn_param_sorts_for_decl_with_aliases(&f_inlined, &type_aliases)
                 {
-                    fn_param_sorts.insert(name.clone(), ps);
+                    fn_param_sorts.insert(smt_key.clone(), ps);
                 }
                 if !free.is_empty()
                     || !crate::smt::can_encode_pure_fn_with_aliases(
@@ -1333,8 +1432,17 @@ impl CheckerCtx {
                 {
                     continue;
                 }
-                if callees.iter().all(|c| c == name || smt_pure_fns.contains_key(c)) {
-                    smt_pure_fns.insert(name.clone(), f_inlined);
+                if callees
+                    .iter()
+                    .all(|c| c == smt_key || smt_pure_fns.contains_key(c))
+                {
+                    smt_pure_fns.insert(smt_key.clone(), f_inlined);
+                    if smt_key != orig_name {
+                        smt_pure_overloads
+                            .entry(orig_name.clone())
+                            .or_default()
+                            .push(smt_key.clone());
+                    }
                     added = true;
                 }
             }
@@ -1359,7 +1467,9 @@ impl CheckerCtx {
             impl_methods,
             type_assoc_types,
             pure_fns,
+            pure_fn_overloads,
             smt_pure_fns,
+            smt_pure_overloads,
             no_heap_fns,
             fip_fns,
             fip_verified_fns: BTreeSet::new(),
@@ -1367,6 +1477,7 @@ impl CheckerCtx {
             checkfree_verified_fns: BTreeSet::new(),
             linear_records,
             all_fns,
+            fn_overloads,
             async_fns,
             cur_type_params: BTreeSet::new(),
             cur_type_param_bounds: BTreeMap::new(),
@@ -1379,6 +1490,7 @@ impl CheckerCtx {
             cur_shadowed_consts: BTreeSet::new(),
             cur_used_idents: BTreeSet::new(),
             cur_call_ret_syms: BTreeMap::new(),
+            cur_resolved_calls: BTreeMap::new(),
             cur_outer_mutable_vars: BTreeSet::new(),
             cur_closure_mutated_vars: BTreeSet::new(),
             cur_file_id: 0,
@@ -1395,7 +1507,7 @@ impl CheckerCtx {
             bf16_shader_items: BTreeSet::new(),
             fn_summaries: BTreeMap::new(),
             proofs: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: init_diagnostics,
         }
     }
 
@@ -1805,13 +1917,16 @@ impl CheckerCtx {
         }
     }
 
-    fn resolve_method_sig(&self, recv_ty: &TypeExpr, method_name: &str) -> Option<FnDecl> {
+    fn resolve_method_candidates(&self, recv_ty: &TypeExpr, method_name: &str) -> Vec<FnDecl> {
         let base = self.resolve_base_type(recv_ty);
         match &base {
             TypeExpr::Dyn { interface, .. } => {
-                let idecl = self.interfaces.get(interface)?;
-                let m = idecl.methods.iter().find(|m| m.name == method_name)?;
-                Some(iface_method_to_fn_decl(m, recv_ty))
+                if let Some(idecl) = self.interfaces.get(interface) {
+                    if let Some(m) = idecl.methods.iter().find(|m| m.name == method_name) {
+                        return vec![iface_method_to_fn_decl(m, recv_ty)];
+                    }
+                }
+                Vec::new()
             }
             TypeExpr::Named { name, args, .. } => {
                 // 1. Bounded generic type parameter `T` -> check bound interfaces
@@ -1819,12 +1934,12 @@ impl CheckerCtx {
                     for b in bounds {
                         if let Some(idecl) = self.interfaces.get(b) {
                             if let Some(m) = idecl.methods.iter().find(|m| m.name == method_name) {
-                                return Some(iface_method_to_fn_decl(m, recv_ty));
+                                return vec![iface_method_to_fn_decl(m, recv_ty)];
                             }
                         }
                     }
                 }
-                // 2. Inherent method on exact or base type name
+                // 2. Inherent method(s) on exact or base type name
                 let lookup_names: Vec<String> = match recv_ty {
                     TypeExpr::Named { name: orig, .. } if orig != name => {
                         vec![orig.clone(), name.clone()]
@@ -1832,22 +1947,394 @@ impl CheckerCtx {
                     _ => vec![name.clone()],
                 };
                 for tn in &lookup_names {
-                    if let Some(m) = self.inherent_methods.get(&(tn.clone(), method_name.to_string())) {
-                        return Some(self.instantiate_container_method(m, tn, args));
+                    if let Some(list) = self.inherent_methods.get(&(tn.clone(), method_name.to_string())) {
+                        if !list.is_empty() {
+                            return list
+                                .iter()
+                                .map(|m| self.instantiate_container_method(m, tn, args))
+                                .collect();
+                        }
                     }
                 }
                 // 3. Interface impl method on concrete type
                 for tn in &lookup_names {
                     if let Some(list) = self.impl_methods.get(&(tn.clone(), method_name.to_string())) {
                         if let Some((_, m)) = list.first() {
-                            return Some(self.instantiate_container_method(m, tn, args));
+                            return vec![self.instantiate_container_method(m, tn, args)];
                         }
                     }
                 }
-                None
+                Vec::new()
             }
-            _ => None,
+            _ => Vec::new(),
         }
+    }
+
+    fn resolve_method_sig(&self, recv_ty: &TypeExpr, method_name: &str) -> Option<FnDecl> {
+        self.resolve_method_candidates(recv_ty, method_name)
+            .into_iter()
+            .next()
+    }
+
+    fn resolve_assoc_method_candidates(&self, type_name: &str, method_name: &str) -> Vec<FnDecl> {
+        if let Some(bounds) = self.cur_type_param_bounds.get(type_name) {
+            for b in bounds {
+                if let Some(idecl) = self.interfaces.get(b) {
+                    if let Some(m) = idecl.methods.iter().find(|m| m.name == method_name) {
+                        return vec![iface_method_to_fn_decl(m, &named_ty(type_name))];
+                    }
+                }
+            }
+        }
+        if let Some(list) = self
+            .inherent_methods
+            .get(&(type_name.to_string(), method_name.to_string()))
+        {
+            if !list.is_empty() {
+                return list.clone();
+            }
+        }
+        if let Some(list) = self
+            .impl_methods
+            .get(&(type_name.to_string(), method_name.to_string()))
+        {
+            if let Some((_, m)) = list.first() {
+                return vec![m.clone()];
+            }
+        }
+        Vec::new()
+    }
+
+    fn match_overload_arg_rank(
+        &self,
+        param_ty: &TypeExpr,
+        arg_expr: &Expr,
+        cand_tps: &[String],
+        unify_map: &mut BTreeMap<String, TypeExpr>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<u8> {
+        let natural_ty = self.infer_expr_type(arg_expr, var_types);
+        let natural_base = self.resolve_base_type(&natural_ty);
+        // Generic parameter match
+        if let TypeExpr::Named { name, args, .. } = param_ty {
+            if args.is_empty() && cand_tps.contains(name) {
+                if natural_base.display_name() != "Any" {
+                    if let Some(prev) = unify_map.get(name) {
+                        if !self.types_compatible(prev, &natural_base) {
+                            return None;
+                        }
+                    } else {
+                        unify_map.insert(name.clone(), natural_base);
+                    }
+                }
+                return Some(0);
+            }
+        }
+        // Container/compound type containing candidate type parameters (e.g. `List[T]`)
+        let uses_cand_tp = !cand_tps.is_empty() && {
+            fn contains_tp(ty: &TypeExpr, tps: &[String]) -> bool {
+                match ty {
+                    TypeExpr::Named { name, args, .. } => {
+                        (args.is_empty() && tps.contains(name))
+                            || args.iter().any(|a| contains_tp(a, tps))
+                    }
+                    TypeExpr::Dyn { args, .. } => args.iter().any(|a| contains_tp(a, tps)),
+                    TypeExpr::Tuple(es, _) => es.iter().any(|e| contains_tp(e, tps)),
+                    TypeExpr::Fn { params, ret, .. } => {
+                        params.iter().any(|p| contains_tp(p, tps))
+                            || ret.as_deref().is_some_and(|r| contains_tp(r, tps))
+                    }
+                    TypeExpr::Array { elem, .. } => contains_tp(elem, tps),
+                }
+            }
+            contains_tp(param_ty, cand_tps)
+        };
+        if uses_cand_tp {
+            let mut local_unify = unify_map.clone();
+            self.unify_type_pattern(param_ty, &natural_base, cand_tps, &mut local_unify);
+            let inst_p = subst_type_expr(param_ty, &local_unify);
+            let hinted_ty = self.infer_expr_type_expected(arg_expr, Some(&inst_p), var_types);
+            if self.types_compatible(&inst_p, &hinted_ty) {
+                *unify_map = local_unify;
+                return Some(0);
+            }
+            return None;
+        }
+        // Concrete parameter type: compare erased base type keys first for Exact match (rank 2)
+        let p_key = erased_type_key(param_ty, &self.type_aliases);
+        let a_key = erased_type_key(&natural_base, &self.type_aliases);
+        if natural_base.display_name() != "Any" && !a_key.contains("_Any") && p_key == a_key {
+            return Some(2);
+        }
+        // Fallback: expected-type-directed inference (e.g. `[]` -> `List[Int]`, `None` -> `Option[T]`,
+        // `42` -> `Int8`, `dyn Interface` coercion, or lambda inference) gives Compatible match (rank 1).
+        let hinted_ty = self.infer_expr_type_expected(arg_expr, Some(param_ty), var_types);
+        if self.types_compatible(param_ty, &hinted_ty) {
+            return Some(1);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_overload(
+        &self,
+        label: &str,
+        cands: &[FnDecl],
+        has_self: bool,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+        span: Span,
+    ) -> Result<FnDecl, Diagnostic> {
+        if cands.len() == 1 {
+            return Ok(cands[0].clone());
+        }
+        // Score each matching candidate with a rank vector aligned to explicitly passed `args[0..args.len()]`
+        let mut matches: Vec<(FnDecl, Vec<u8>)> = Vec::new();
+        for cand in cands {
+            let cand_has_self = cand.params.first().is_some_and(|p| p.name == "self");
+            if has_self && !cand_has_self {
+                continue;
+            }
+            let explicit_params = if has_self {
+                &cand.params[1..]
+            } else {
+                &cand.params[..]
+            };
+            if !type_args.is_empty() && type_args.len() > cand.type_params.len() {
+                continue;
+            }
+            // Pre-substitute explicit `type_args` if provided
+            let mut pre_subst = BTreeMap::new();
+            for (tp, ta) in cand.type_params.iter().zip(type_args.iter()) {
+                pre_subst.insert(tp.clone(), ta.clone());
+            }
+            let eff_params: Vec<ParamDecl> = if pre_subst.is_empty() {
+                explicit_params.to_vec()
+            } else {
+                explicit_params
+                    .iter()
+                    .map(|p| {
+                        let mut p2 = p.clone();
+                        p2.ty = subst_type_expr(&p.ty, &pre_subst);
+                        p2
+                    })
+                    .collect()
+            };
+            let rem_tps: Vec<String> = cand
+                .type_params
+                .iter()
+                .filter(|tp| !pre_subst.contains_key(*tp))
+                .cloned()
+                .collect();
+
+            // Verify arity + named + default binding
+            if resolve_call_args(&eff_params, args, span).is_err() {
+                continue;
+            }
+
+            // Compute call-order rank for each explicitly passed arg
+            let mut ranks = Vec::with_capacity(args.len());
+            let mut unify_map = BTreeMap::new();
+            let mut ok = true;
+            let mut next_pos = 0usize;
+            for a in args {
+                let p_idx = if let Some(ref k) = a.name {
+                    eff_params.iter().position(|p| p.name == *k)
+                } else {
+                    let idx = next_pos;
+                    next_pos += 1;
+                    Some(idx)
+                };
+                let Some(idx) = p_idx else {
+                    ok = false;
+                    break;
+                };
+                let Some(p) = eff_params.get(idx) else {
+                    ok = false;
+                    break;
+                };
+                if let Some(rank) = self.match_overload_arg_rank(
+                    &p.ty,
+                    &a.value,
+                    &rem_tps,
+                    &mut unify_map,
+                    var_types,
+                ) {
+                    ranks.push(rank);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                matches.push((cand.clone(), ranks));
+            }
+        }
+
+        if matches.is_empty() {
+            let arg_ty_str: Vec<String> = args
+                .iter()
+                .map(|a| {
+                    let ty = self.infer_expr_type(&a.value, var_types).display_name();
+                    if let Some(ref k) = a.name {
+                        format!("{}={}", k, ty)
+                    } else {
+                        ty
+                    }
+                })
+                .collect();
+            let notes: Vec<String> = cands
+                .iter()
+                .map(|c| format!("candidate: `{}{}`", label, format_overload_param_sig(&c.params)))
+                .collect();
+            return Err(Diagnostic {
+                code: "E0202".into(),
+                message: format!(
+                    "no matching overload for `{}` with arguments `({})`",
+                    label,
+                    arg_ty_str.join(", ")
+                ),
+                span,
+                notes,
+                counterexample: BTreeMap::new(),
+            });
+        }
+
+        // Keep only non-dominated maximal candidates
+        let mut best: Vec<usize> = Vec::new();
+        for i in 0..matches.len() {
+            let dominated = (0..matches.len()).any(|j| {
+                if i == j {
+                    return false;
+                }
+                let ra = &matches[j].1;
+                let rb = &matches[i].1;
+                ra.len() == rb.len()
+                    && ra.iter().zip(rb.iter()).all(|(a, b)| a >= b)
+                    && ra.iter().zip(rb.iter()).any(|(a, b)| a > b)
+            });
+            if !dominated {
+                best.push(i);
+            }
+        }
+
+        if best.len() == 1 {
+            return Ok(matches[best[0]].0.clone());
+        }
+
+        let notes: Vec<String> = best
+            .iter()
+            .map(|&idx| {
+                format!(
+                    "candidate: `{}{}`",
+                    label,
+                    format_overload_param_sig(&matches[idx].0.params)
+                )
+            })
+            .collect();
+        Err(Diagnostic {
+            code: "E0202".into(),
+            message: format!("ambiguous overload call to `{}`", label),
+            span,
+            notes,
+            counterexample: BTreeMap::new(),
+        })
+    }
+
+    fn resolve_fn_overload(
+        &self,
+        fname: &str,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+        span: Span,
+    ) -> Option<Result<FnDecl, Diagnostic>> {
+        let cands = self.fn_overloads.get(fname)?;
+        Some(self.select_overload(fname, cands, false, type_args, args, var_types, span))
+    }
+
+    fn resolve_fn_overload_best(
+        &self,
+        fname: &str,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<FnDecl> {
+        let cands = self.fn_overloads.get(fname)?;
+        self.select_overload(fname, cands, false, type_args, args, var_types, Span::default())
+            .ok()
+            .or_else(|| cands.first().cloned())
+    }
+
+    fn resolve_method_overload(
+        &self,
+        recv_ty: &TypeExpr,
+        method_name: &str,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+        span: Span,
+    ) -> Option<Result<FnDecl, Diagnostic>> {
+        let cands = self.resolve_method_candidates(recv_ty, method_name);
+        if cands.is_empty() {
+            return None;
+        }
+        let label = format!("{}.{}", recv_ty.display_name(), method_name);
+        Some(self.select_overload(&label, &cands, true, type_args, args, var_types, span))
+    }
+
+    fn resolve_method_overload_best(
+        &self,
+        recv_ty: &TypeExpr,
+        method_name: &str,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<FnDecl> {
+        let cands = self.resolve_method_candidates(recv_ty, method_name);
+        if cands.is_empty() {
+            return None;
+        }
+        let label = format!("{}.{}", recv_ty.display_name(), method_name);
+        self.select_overload(&label, &cands, true, type_args, args, var_types, Span::default())
+            .ok()
+            .or_else(|| cands.into_iter().next())
+    }
+
+    fn resolve_assoc_method_overload(
+        &self,
+        type_name: &str,
+        method_name: &str,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+        span: Span,
+    ) -> Option<Result<FnDecl, Diagnostic>> {
+        let cands = self.resolve_assoc_method_candidates(type_name, method_name);
+        if cands.is_empty() {
+            return None;
+        }
+        let label = format!("{}.{}", type_name, method_name);
+        Some(self.select_overload(&label, &cands, false, type_args, args, var_types, span))
+    }
+
+    fn resolve_assoc_method_overload_best(
+        &self,
+        type_name: &str,
+        method_name: &str,
+        type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<FnDecl> {
+        let cands = self.resolve_assoc_method_candidates(type_name, method_name);
+        if cands.is_empty() {
+            return None;
+        }
+        let label = format!("{}.{}", type_name, method_name);
+        self.select_overload(&label, &cands, false, type_args, args, var_types, Span::default())
+            .ok()
+            .or_else(|| cands.into_iter().next())
     }
 
     fn resolve_iterator_elem_ty(&self, iter_ty: &TypeExpr) -> Option<TypeExpr> {
@@ -1991,25 +2478,9 @@ impl CheckerCtx {
     }
 
     fn resolve_assoc_method_sig(&self, type_name: &str, method_name: &str) -> Option<FnDecl> {
-        // Check bounded generic type param `T.from_json(...)`
-        if let Some(bounds) = self.cur_type_param_bounds.get(type_name) {
-            for b in bounds {
-                if let Some(idecl) = self.interfaces.get(b) {
-                    if let Some(m) = idecl.methods.iter().find(|m| m.name == method_name) {
-                        return Some(iface_method_to_fn_decl(m, &named_ty(type_name)));
-                    }
-                }
-            }
-        }
-        if let Some(m) = self.inherent_methods.get(&(type_name.to_string(), method_name.to_string())) {
-            return Some(m.clone());
-        }
-        if let Some(list) = self.impl_methods.get(&(type_name.to_string(), method_name.to_string())) {
-            if let Some((_, m)) = list.first() {
-                return Some(m.clone());
-            }
-        }
-        None
+        self.resolve_assoc_method_candidates(type_name, method_name)
+            .into_iter()
+            .next()
     }
 
     fn unify_type_pattern(
@@ -2828,7 +3299,7 @@ impl CheckerCtx {
                 if fname == "len" && args.len() == 1 && matches!(&args[0].value.kind, ExprKind::Ident(_)) {
                     return true;
                 }
-                self.smt_pure_fns.contains_key(fname)
+                (self.smt_pure_fns.contains_key(fname) || self.smt_pure_overloads.contains_key(fname))
                     && args.iter().all(|a| self.expr_smt_encodable(&a.value))
             }
             _ => false,
@@ -3275,9 +3746,17 @@ impl CheckerCtx {
                     if let ExprKind::GenericInst { expr: inner, type_args } = &target.kind {
                         if let ExprKind::Ident(tname) = &inner.kind {
                             if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
-                                if let Some(m) = self.resolve_assoc_method_sig(tname, field) {
-                                    let inst0 = self.instantiate_container_method(&m, tname, type_args);
-                                    let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                                let cands: Vec<FnDecl> = self
+                                    .resolve_assoc_method_candidates(tname, field)
+                                    .into_iter()
+                                    .map(|m| self.instantiate_container_method(&m, tname, type_args))
+                                    .collect();
+                                if let Some(m) = (!cands.is_empty()).then(|| {
+                                    self.select_overload(&format!("{}.{}", tname, field), &cands, false, &[], args, var_types, Span::default())
+                                        .ok()
+                                        .unwrap_or_else(|| cands[0].clone())
+                                }) {
+                                    let inst = self.instantiate_assoc_method_from_args(&m, args, var_types);
                                     return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                                 }
                             }
@@ -3291,7 +3770,7 @@ impl CheckerCtx {
                             if field == "from_raw" && self.bitfields.contains_key(ename) {
                                 return named_ty(ename);
                             }
-                            if let Some(m) = self.resolve_assoc_method_sig(ename, field) {
+                            if let Some(m) = self.resolve_assoc_method_overload_best(ename, field, &[], args, var_types) {
                                 let inst = self.instantiate_assoc_method_from_args(&m, args, var_types);
                                 return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                             }
@@ -3305,7 +3784,7 @@ impl CheckerCtx {
                             }
                         }
                     }
-                    if let Some(m) = self.resolve_method_sig(&recv_ty, field) {
+                    if let Some(m) = self.resolve_method_overload_best(&recv_ty, field, &[], args, var_types) {
                         let inst = self.instantiate_method_from_args(&m, true, args, var_types);
                         return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                     }
@@ -3315,7 +3794,7 @@ impl CheckerCtx {
                     if let TypeExpr::Fn { ret, .. } = fty {
                         return ret.map(|r| *r).unwrap_or_else(|| named_ty("Any"));
                     }
-                    if let Some(cm) = self.resolve_method_sig(&raw_fty, "call") {
+                    if let Some(cm) = self.resolve_method_overload_best(&raw_fty, "call", &[], args, var_types) {
                         let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
                         return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                     }
@@ -3351,7 +3830,7 @@ impl CheckerCtx {
                                 }
                             };
                         }
-                        if let Some(fdecl) = self.all_fns.get(fname) {
+                        if let Some(fdecl) = self.resolve_fn_overload_best(fname, type_args, args, var_types) {
                             if let Some(rt) = &fdecl.ret_ty {
                                 let mut subst = BTreeMap::new();
                                 for (tp, ta) in fdecl.type_params.iter().zip(type_args.iter()) {
@@ -3360,16 +3839,24 @@ impl CheckerCtx {
                                 return subst_type_expr(rt, &subst);
                             }
                         } else if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
-                            if let Some(m) = self.resolve_assoc_method_sig(fname, "new") {
-                                let inst0 = self.instantiate_container_method(&m, fname, type_args);
-                                let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                            let cands: Vec<FnDecl> = self
+                                .resolve_assoc_method_candidates(fname, "new")
+                                .into_iter()
+                                .map(|m| self.instantiate_container_method(&m, fname, type_args))
+                                .collect();
+                            if !cands.is_empty() {
+                                let m = self
+                                    .select_overload(&format!("{}.new", fname), &cands, false, &[], args, var_types, Span::default())
+                                    .ok()
+                                    .unwrap_or_else(|| cands[0].clone());
+                                let inst = self.instantiate_assoc_method_from_args(&m, args, var_types);
                                 return inst.ret_ty.unwrap_or_else(|| generic_ty(fname, type_args.clone()));
                             }
                         }
                     } else if let ExprKind::Field { target, field } = &inner.kind {
                         if let ExprKind::Ident(tname) = &target.kind {
                             if !var_types.contains_key(tname) {
-                                if let Some(m) = self.resolve_assoc_method_sig(tname, field) {
+                                if let Some(m) = self.resolve_assoc_method_overload_best(tname, field, type_args, args, var_types) {
                                     let mut subst = BTreeMap::new();
                                     for (tp, ta) in m.type_params.iter().zip(type_args.iter()) {
                                         subst.insert(tp.clone(), ta.clone());
@@ -3388,7 +3875,7 @@ impl CheckerCtx {
                             }
                         }
                         let recv_ty = self.infer_expr_type(target, var_types);
-                        if let Some(m) = self.resolve_method_sig(&recv_ty, field) {
+                        if let Some(m) = self.resolve_method_overload_best(&recv_ty, field, type_args, args, var_types) {
                             let mut subst = BTreeMap::new();
                             for (tp, ta) in m.type_params.iter().zip(type_args.iter()) {
                                 subst.insert(tp.clone(), ta.clone());
@@ -3412,7 +3899,7 @@ impl CheckerCtx {
                         if let TypeExpr::Fn { ret, .. } = self.resolve_base_type(vty) {
                             return ret.map(|r| *r).unwrap_or_else(|| named_ty("Any"));
                         }
-                        if let Some(cm) = self.resolve_method_sig(vty, "call") {
+                        if let Some(cm) = self.resolve_method_overload_best(vty, "call", &[], args, var_types) {
                             let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
                             return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                         }
@@ -3540,8 +4027,8 @@ impl CheckerCtx {
                     if fname == "block_on" && args.len() == 1 {
                         return self.infer_expr_type(&args[0].value, var_types);
                     }
-                    if let Some(fdecl) = self.all_fns.get(fname) {
-                        let inst = self.instantiate_method_from_args(fdecl, false, args, var_types);
+                    if let Some(fdecl) = self.resolve_fn_overload_best(fname, &[], args, var_types) {
+                        let inst = self.instantiate_method_from_args(&fdecl, false, args, var_types);
                         return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                     }
                     if let Some(vi) = self.enum_variants.get(fname) {
@@ -3581,7 +4068,7 @@ impl CheckerCtx {
                         };
                     }
                     if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
-                        if let Some(m) = self.resolve_assoc_method_sig(fname, "new") {
+                        if let Some(m) = self.resolve_assoc_method_overload_best(fname, "new", &[], args, var_types) {
                             let inst = self.instantiate_assoc_method_from_args(&m, args, var_types);
                             return inst.ret_ty.unwrap_or_else(|| named_ty(fname));
                         }
@@ -4304,6 +4791,7 @@ impl CheckerCtx {
         let prev_shadowed_consts = std::mem::take(&mut self.cur_shadowed_consts);
         let prev_used_idents = std::mem::take(&mut self.cur_used_idents);
         let prev_call_ret_syms = std::mem::take(&mut self.cur_call_ret_syms);
+        let prev_resolved_calls = std::mem::take(&mut self.cur_resolved_calls);
         let prev_outer_mutable_vars = std::mem::take(&mut self.cur_outer_mutable_vars);
         let prev_closure_mutated_vars = std::mem::take(&mut self.cur_closure_mutated_vars);
         let prev_file_id = self.cur_file_id;
@@ -4346,6 +4834,7 @@ impl CheckerCtx {
 
         let mut env = L0Env {
             pure_fns: self.pure_fns.clone(),
+            pure_fn_overloads: self.pure_fn_overloads.clone(),
             type_aliases: self.type_aliases.clone(),
             ..Default::default()
         };
@@ -4866,10 +5355,28 @@ impl CheckerCtx {
                                 });
                             }
                             if let Some(af) = self.all_fns.get_mut(&f.name) {
-                                af.ensures.extend(inferred_ens.clone());
+                                if af.span == f.span {
+                                    af.ensures.extend(inferred_ens.clone());
+                                }
+                            }
+                            if let Some(ov) = self.fn_overloads.get_mut(&f.name) {
+                                for cand in ov.iter_mut() {
+                                    if cand.span == f.span {
+                                        cand.ensures.extend(inferred_ens.clone());
+                                    }
+                                }
                             }
                             if let Some(pf) = self.pure_fns.get_mut(&f.name) {
-                                pf.ensures.extend(inferred_ens);
+                                if pf.span == f.span {
+                                    pf.ensures.extend(inferred_ens.clone());
+                                }
+                            }
+                            if let Some(pov) = self.pure_fn_overloads.get_mut(&f.name) {
+                                for cand in pov.iter_mut() {
+                                    if cand.span == f.span {
+                                        cand.ensures.extend(inferred_ens.clone());
+                                    }
+                                }
                             }
                             if has_lo && has_hi {
                                 if let Some(sum) = self.fn_summaries.get_mut(&f.name) {
@@ -5072,6 +5579,7 @@ impl CheckerCtx {
         self.cur_shadowed_consts = prev_shadowed_consts;
         self.cur_used_idents = prev_used_idents;
         self.cur_call_ret_syms = prev_call_ret_syms;
+        self.cur_resolved_calls = prev_resolved_calls;
         self.cur_outer_mutable_vars = prev_outer_mutable_vars;
         self.cur_closure_mutated_vars = prev_closure_mutated_vars;
         self.cur_file_id = prev_file_id;
@@ -5245,65 +5753,92 @@ impl CheckerCtx {
             ExprKind::Call { callee, args } => {
                 let is_block_on = matches!(&callee.kind, ExprKind::Ident(s) if s == "block_on" || s == "async_task");
                 if let ExprKind::Ident(fname) = &callee.kind {
-                    if self.async_fns.contains(fname) && !in_async && !inside_block_on {
-                        self.diagnostics.push(Diagnostic {
-                            code: "E0601".into(),
-                            message: format!(
-                                "async effect violation: `{}` is `async` and cannot be called directly from sync fn `{}`",
-                                fname, fn_name
-                            ),
-                            span: expr.span,
-                            notes: vec![format!("use `await {}(...)` inside an `async fn` or `block_on({}(...))`", fname, fname)],
-                            counterexample: BTreeMap::new(),
-                        });
-                    }
-                    // Purity enforcement: `pure fn` cannot call impure user functions or impure OS syscalls!
-                    if in_pure {
-                        if let Some(b) = lookup_builtin(fname) {
-                            if !b.is_pure {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0610".into(),
-                                    message: format!(
-                                        "purity violation: `pure fn {}` cannot call impure builtin/syscall `{}`",
-                                        fn_name, fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec!["remove `pure` or move I/O effects out of pure functions".into()],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
-                        } else if let Some(target_fn) = self.all_fns.get(fname) {
-                            let eff_params = target_fn.effect_params();
-                            let decl_effs = target_fn.declared_effects();
-                            let is_effect_poly_pure = !eff_params.is_empty()
-                                && decl_effs
+                    let is_overloaded_user_fn = self.fn_overloads.get(fname).is_some_and(|v| v.len() > 1);
+                    if !is_overloaded_user_fn {
+                        if self.async_fns.contains(fname) && !in_async && !inside_block_on {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0601".into(),
+                                message: format!(
+                                    "async effect violation: `{}` is `async` and cannot be called directly from sync fn `{}`",
+                                    fname, fn_name
+                                ),
+                                span: expr.span,
+                                notes: vec![format!("use `await {}(...)` inside an `async fn` or `block_on({}(...))`", fname, fname)],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                        // Purity enforcement: `pure fn` cannot call impure user functions or impure OS syscalls!
+                        if in_pure {
+                            if let Some(target_fn) = self.all_fns.get(fname) {
+                                let eff_params = target_fn.effect_params();
+                                let decl_effs = target_fn.declared_effects();
+                                let is_effect_poly_pure = !eff_params.is_empty()
+                                    && decl_effs
+                                        .iter()
+                                        .all(|e| e == "pure" || eff_params.contains(e));
+                                let has_impure_decl = decl_effs
                                     .iter()
-                                    .all(|e| e == "pure" || eff_params.contains(e));
-                            let has_impure_decl = decl_effs
-                                .iter()
-                                .any(|e| matches!(e.as_str(), "io" | "net" | "db" | "async"));
-                            if has_impure_decl || (!target_fn.is_pure && !is_effect_poly_pure) {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0610".into(),
-                                    message: format!(
-                                        "purity violation: `pure fn {}` cannot call non-pure function `{}`",
-                                        fn_name, fname
-                                    ),
-                                    span: expr.span,
-                                    notes: vec![format!("mark `{}` as `pure fn`, make it effect-polymorphic `[effect E] / E`, or remove `pure` from `{}`", fname, fn_name)],
-                                    counterexample: BTreeMap::new(),
-                                });
+                                    .any(|e| matches!(e.as_str(), "io" | "net" | "db" | "async"));
+                                if has_impure_decl || (!target_fn.is_pure && !is_effect_poly_pure) {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0610".into(),
+                                        message: format!(
+                                            "purity violation: `pure fn {}` cannot call non-pure function `{}`",
+                                            fn_name, fname
+                                        ),
+                                        span: expr.span,
+                                        notes: vec![format!("mark `{}` as `pure fn`, make it effect-polymorphic `[effect E] / E`, or remove `pure` from `{}`", fname, fn_name)],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                            } else if let Some(b) = lookup_builtin(fname) {
+                                if !b.is_pure {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0610".into(),
+                                        message: format!(
+                                            "purity violation: `pure fn {}` cannot call impure builtin/syscall `{}`",
+                                            fn_name, fname
+                                        ),
+                                        span: expr.span,
+                                        notes: vec!["remove `pure` or move I/O effects out of pure functions".into()],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
                             }
                         }
-                    }
-                    // `@no_heap_alloc` enforcement on calls!
-                    if no_heap {
-                        if let Some(b) = lookup_builtin(fname) {
-                            if b.allocates {
+                        // `@no_heap_alloc` enforcement on calls!
+                        if no_heap {
+                            if self.all_fns.contains_key(fname) {
+                                if !self.no_heap_fns.contains(fname) {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0701".into(),
+                                        message: format!(
+                                            "`@no_heap_alloc` contract violated in `{}`: callee `{}` is not annotated `@no_heap_alloc`",
+                                            fn_name, fname
+                                        ),
+                                        span: expr.span,
+                                        notes: vec![format!("annotate `{}` with `@no_heap_alloc` to call it from a no-alloc hot path", fname)],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                            } else if let Some(b) = lookup_builtin(fname) {
+                                if b.allocates {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0701".into(),
+                                        message: format!(
+                                            "`@no_heap_alloc` contract violated in `{}`: `{}(...)` allocates on the heap",
+                                            fn_name, fname
+                                        ),
+                                        span: expr.span,
+                                        notes: vec![],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                            } else if self.enum_variants.contains_key(fname) {
                                 self.diagnostics.push(Diagnostic {
                                     code: "E0701".into(),
                                     message: format!(
-                                        "`@no_heap_alloc` contract violated in `{}`: `{}(...)` allocates on the heap",
+                                        "`@no_heap_alloc` contract violated in `{}`: enum allocation `{}(...)`",
                                         fn_name, fname
                                     ),
                                     span: expr.span,
@@ -5311,28 +5846,6 @@ impl CheckerCtx {
                                     counterexample: BTreeMap::new(),
                                 });
                             }
-                        } else if self.enum_variants.contains_key(fname) && !self.all_fns.contains_key(fname) {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0701".into(),
-                                message: format!(
-                                    "`@no_heap_alloc` contract violated in `{}`: enum allocation `{}(...)`",
-                                    fn_name, fname
-                                ),
-                                span: expr.span,
-                                notes: vec![],
-                                counterexample: BTreeMap::new(),
-                            });
-                        } else if self.all_fns.contains_key(fname) && !self.no_heap_fns.contains(fname) {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0701".into(),
-                                message: format!(
-                                    "`@no_heap_alloc` contract violated in `{}`: callee `{}` is not annotated `@no_heap_alloc`",
-                                    fn_name, fname
-                                ),
-                                span: expr.span,
-                                notes: vec![format!("annotate `{}` with `@no_heap_alloc` to call it from a no-alloc hot path", fname)],
-                                counterexample: BTreeMap::new(),
-                            });
                         }
                     }
                 }
@@ -5539,7 +6052,9 @@ impl CheckerCtx {
     }
 
     fn new_smt_query(&self) -> SmtQuery {
-        SmtQuery::new(self.smt_pure_fns.clone()).with_type_aliases(self.type_aliases.clone())
+        SmtQuery::new(self.smt_pure_fns.clone())
+            .with_type_aliases(self.type_aliases.clone())
+            .with_pure_fn_overloads(self.smt_pure_overloads.clone())
     }
 
     fn float_scalar_of_ty(&self, ty: &TypeExpr) -> Option<ScalarKind> {
@@ -8320,7 +8835,39 @@ impl CheckerCtx {
                 let mut q_premises = smt_premises.clone();
                 self.check_expr(body, cur_fn, &mut q_env, &mut q_smt_vars, &mut q_premises, &q_vars, mutable_vars, active_mutate, saw_return);
             }
-            ExprKind::Unary { expr: inner, .. } | ExprKind::Await(inner) | ExprKind::Old(inner) => {
+            ExprKind::Unary { op, expr: inner } => {
+                self.check_expr(
+                    inner,
+                    cur_fn,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    var_types,
+                    mutable_vars,
+                    active_mutate,
+                    saw_return,
+                );
+                if *op == UnOp::Neg {
+                    let raw_it = self.infer_expr_type(inner, var_types);
+                    if let Some(om) = self.resolve_op_method(&raw_it, "neg") {
+                        self.check_method_call_contract(
+                            &format!("{}.neg", raw_it.display_name()),
+                            &om,
+                            Some(inner),
+                            &[],
+                            cur_fn,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            var_types,
+                            mutable_vars,
+                            active_mutate,
+                            expr.span,
+                        );
+                    }
+                }
+            }
+            ExprKind::Await(inner) | ExprKind::Old(inner) => {
                 self.check_expr(
                     inner,
                     cur_fn,
@@ -9362,48 +9909,71 @@ impl CheckerCtx {
                         if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
                             let inst_ty = generic_ty(tname, type_args.clone());
                             self.check_type_bounds(&inst_ty, expr.span);
-                            if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
-                                for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
-                                    if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
-                                        if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
-                                            for b in bounds {
-                                                if !self.type_implements(ta, b) {
-                                                    self.diagnostics.push(Diagnostic {
-                                                        code: "E0505".into(),
-                                                        message: format!(
-                                                            "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
-                                                            ta.display_name(),
-                                                            b,
-                                                            tp,
-                                                            tname,
-                                                            field
-                                                        ),
-                                                        span: expr.span,
-                                                        notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                                        counterexample: BTreeMap::new(),
-                                                    });
+                            let raw_cands = self.resolve_assoc_method_candidates(tname, field);
+                            if !raw_cands.is_empty() {
+                                let inst_cands: Vec<FnDecl> = raw_cands
+                                    .iter()
+                                    .map(|m| self.instantiate_container_method(m, tname, type_args))
+                                    .collect();
+                                match self.select_overload(
+                                    &format!("{}.{}", inst_ty.display_name(), field),
+                                    &inst_cands,
+                                    false,
+                                    &[],
+                                    args,
+                                    var_types,
+                                    expr.span,
+                                ) {
+                                    Ok(inst0) => {
+                                        if let Some(mdecl) = raw_cands.first() {
+                                            for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                                if ta.display_name() != "Any" && !self.cur_type_params.contains(&ta.display_name()) {
+                                                    if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                                        for b in bounds {
+                                                            if !self.type_implements(ta, b) {
+                                                                self.diagnostics.push(Diagnostic {
+                                                                    code: "E0505".into(),
+                                                                    message: format!(
+                                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                                        ta.display_name(),
+                                                                        b,
+                                                                        tp,
+                                                                        tname,
+                                                                        field
+                                                                    ),
+                                                                    span: expr.span,
+                                                                    notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                                                    counterexample: BTreeMap::new(),
+                                                                });
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
+                                        let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                                        self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                        self.check_method_call_contract(
+                                            &format!("{}.{}", inst_ty.display_name(), field),
+                                            &inst,
+                                            None,
+                                            args,
+                                            cur_fn,
+                                            env,
+                                            smt_int_vars,
+                                            smt_premises,
+                                            var_types,
+                                            mutable_vars,
+                                            active_mutate,
+                                            expr.span,
+                                        );
+                                        lambdas_checked = true;
+                                    }
+                                    Err(diag) => {
+                                        self.diagnostics.push(diag);
+                                        lambdas_checked = true;
                                     }
                                 }
-                                let inst0 = self.instantiate_container_method(&mdecl, tname, type_args);
-                                let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
-                                self.check_method_call_contract(
-                                    &format!("{}.{}", inst_ty.display_name(), field),
-                                    &inst,
-                                    None,
-                                    args,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    expr.span,
-                                );
-                                lambdas_checked = true;
                             } else {
                                 self.diagnostics.push(Diagnostic {
                                     code: "E0207".into(),
@@ -9436,22 +10006,28 @@ impl CheckerCtx {
                                 });
                             }
                             lambdas_checked = true;
-                        } else if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
-                            let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
-                            self.check_method_call_contract(
-                                &format!("{}.{}", tname, field),
-                                &inst,
-                                None,
-                                args,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                expr.span,
-                            );
+                        } else if let Some(res) = self.resolve_assoc_method_overload(tname, field, &[], args, var_types, expr.span) {
+                            match res {
+                                Ok(mdecl) => {
+                                    let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
+                                    self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                    self.check_method_call_contract(
+                                        &format!("{}.{}", tname, field),
+                                        &inst,
+                                        None,
+                                        args,
+                                        cur_fn,
+                                        env,
+                                        smt_int_vars,
+                                        smt_premises,
+                                        var_types,
+                                        mutable_vars,
+                                        active_mutate,
+                                        expr.span,
+                                    );
+                                }
+                                Err(diag) => self.diagnostics.push(diag),
+                            }
                             lambdas_checked = true;
                         } else {
                             self.diagnostics.push(Diagnostic {
@@ -9492,22 +10068,28 @@ impl CheckerCtx {
                                 });
                             }
                             lambdas_checked = true;
-                        } else if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                            let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
-                            self.check_method_call_contract(
-                                &format!("{}.{}", recv_ty.display_name(), field),
-                                &inst,
-                                Some(target),
-                                args,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                expr.span,
-                            );
+                        } else if let Some(res) = self.resolve_method_overload(&recv_ty, field, &[], args, var_types, expr.span) {
+                            match res {
+                                Ok(mdecl) => {
+                                    let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
+                                    self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                    self.check_method_call_contract(
+                                        &format!("{}.{}", recv_ty.display_name(), field),
+                                        &inst,
+                                        Some(target),
+                                        args,
+                                        cur_fn,
+                                        env,
+                                        smt_int_vars,
+                                        smt_premises,
+                                        var_types,
+                                        mutable_vars,
+                                        active_mutate,
+                                        expr.span,
+                                    );
+                                }
+                                Err(diag) => self.diagnostics.push(diag),
+                            }
                             lambdas_checked = true;
                         } else {
                             let raw_fty = self.infer_expr_type(callee, var_types);
@@ -9523,22 +10105,28 @@ impl CheckerCtx {
                                     expr.span,
                                 );
                                 lambdas_checked = true;
-                            } else if let Some(cm) = self.resolve_method_sig(&raw_fty, "call") {
-                                let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
-                                self.check_method_call_contract(
-                                    &format!("{}.call", raw_fty.display_name()),
-                                    &inst,
-                                    Some(callee),
-                                    args,
-                                    cur_fn,
-                                    env,
-                                    smt_int_vars,
-                                    smt_premises,
-                                    var_types,
-                                    mutable_vars,
-                                    active_mutate,
-                                    expr.span,
-                                );
+                            } else if let Some(res) = self.resolve_method_overload(&raw_fty, "call", &[], args, var_types, expr.span) {
+                                match res {
+                                    Ok(cm) => {
+                                        let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                                        self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                        self.check_method_call_contract(
+                                            &format!("{}.call", raw_fty.display_name()),
+                                            &inst,
+                                            Some(callee),
+                                            args,
+                                            cur_fn,
+                                            env,
+                                            smt_int_vars,
+                                            smt_premises,
+                                            var_types,
+                                            mutable_vars,
+                                            active_mutate,
+                                            expr.span,
+                                        );
+                                    }
+                                    Err(diag) => self.diagnostics.push(diag),
+                                }
                                 lambdas_checked = true;
                             } else if recv_ty.display_name() != "Any" {
                                 self.diagnostics.push(Diagnostic {
@@ -9569,22 +10157,28 @@ impl CheckerCtx {
                         saw_return,
                     );
                     let recv_ty = self.infer_expr_type(target, var_types);
-                    if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                        let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
-                        self.check_method_call_contract(
-                            &format!("{}.{}", recv_ty.display_name(), field),
-                            &inst,
-                            Some(target),
-                            args,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            expr.span,
-                        );
+                    if let Some(res) = self.resolve_method_overload(&recv_ty, field, &[], args, var_types, expr.span) {
+                        match res {
+                            Ok(mdecl) => {
+                                let inst = self.instantiate_method_from_args(&mdecl, true, args, var_types);
+                                self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                self.check_method_call_contract(
+                                    &format!("{}.{}", recv_ty.display_name(), field),
+                                    &inst,
+                                    Some(target),
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                            }
+                            Err(diag) => self.diagnostics.push(diag),
+                        }
                         lambdas_checked = true;
                     } else {
                         let raw_fty = self.infer_expr_type(callee, var_types);
@@ -9600,22 +10194,28 @@ impl CheckerCtx {
                                 expr.span,
                             );
                             lambdas_checked = true;
-                        } else if let Some(cm) = self.resolve_method_sig(&raw_fty, "call") {
-                            let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
-                            self.check_method_call_contract(
-                                &format!("{}.call", raw_fty.display_name()),
-                                &inst,
-                                Some(callee),
-                                args,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                expr.span,
-                            );
+                        } else if let Some(res) = self.resolve_method_overload(&raw_fty, "call", &[], args, var_types, expr.span) {
+                            match res {
+                                Ok(cm) => {
+                                    let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                                    self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                    self.check_method_call_contract(
+                                        &format!("{}.call", raw_fty.display_name()),
+                                        &inst,
+                                        Some(callee),
+                                        args,
+                                        cur_fn,
+                                        env,
+                                        smt_int_vars,
+                                        smt_premises,
+                                        var_types,
+                                        mutable_vars,
+                                        active_mutate,
+                                        expr.span,
+                                    );
+                                }
+                                Err(diag) => self.diagnostics.push(diag),
+                            }
                             lambdas_checked = true;
                         } else if recv_ty.display_name() != "Any" {
                             self.diagnostics.push(Diagnostic {
@@ -9680,95 +10280,23 @@ impl CheckerCtx {
                                 });
                             }
                         }
-                    } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
-                        let mut tsubst = BTreeMap::new();
-                        for (tp, ta) in fdecl.type_params.iter().zip(type_args.iter()) {
-                            tsubst.insert(tp.clone(), ta.clone());
-                            if let Some(bounds) = fdecl.type_param_bounds.get(tp) {
-                                for b in bounds {
-                                    if !self.type_implements(ta, b) {
-                                        self.diagnostics.push(Diagnostic {
-                                            code: "E0505".into(),
-                                            message: format!(
-                                                "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
-                                                ta.display_name(),
-                                                b,
-                                                tp,
-                                                fname
-                                            ),
-                                            span: expr.span,
-                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                            counterexample: BTreeMap::new(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        let mut inst_fn = fdecl.clone();
-                        for p in &mut inst_fn.params {
-                            p.ty = subst_type_expr(&p.ty, &tsubst);
-                        }
-                        if let Some(rt) = &inst_fn.ret_ty {
-                            inst_fn.ret_ty = Some(subst_type_expr(rt, &tsubst));
-                        }
-                        self.check_method_call_contract(
-                            fname,
-                            &inst_fn,
-                            None,
-                            args,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            expr.span,
-                        );
-                        lambdas_checked = true;
-                    } else if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
-                        let inst_ty = generic_ty(fname, type_args.clone());
-                        self.check_type_bounds(&inst_ty, expr.span);
-                        if let Some(mdecl) = self.resolve_assoc_method_sig(fname, "new") {
-                            let inst0 = self.instantiate_container_method(&mdecl, fname, type_args);
-                            let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
-                            self.check_method_call_contract(
-                                &format!("{}.new", inst_ty.display_name()),
-                                &inst,
-                                None,
-                                args,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                expr.span,
-                            );
-                            lambdas_checked = true;
-                        }
-                    }
-                } else if let ExprKind::Field { target, field } = &inner.kind {
-                    let mut handled_assoc = false;
-                    if let ExprKind::Ident(tname) = &target.kind {
-                        if !var_types.contains_key(tname) {
-                            if let Some(mdecl) = self.resolve_assoc_method_sig(tname, field) {
+                    } else if let Some(res) = self.resolve_fn_overload(fname, type_args, args, var_types, expr.span) {
+                        match res {
+                            Ok(fdecl) => {
                                 let mut tsubst = BTreeMap::new();
-                                for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                for (tp, ta) in fdecl.type_params.iter().zip(type_args.iter()) {
                                     tsubst.insert(tp.clone(), ta.clone());
-                                    if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                    if let Some(bounds) = fdecl.type_param_bounds.get(tp) {
                                         for b in bounds {
                                             if !self.type_implements(ta, b) {
                                                 self.diagnostics.push(Diagnostic {
                                                     code: "E0505".into(),
                                                     message: format!(
-                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                        "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}`",
                                                         ta.display_name(),
                                                         b,
                                                         tp,
-                                                        tname,
-                                                        field
+                                                        fname
                                                     ),
                                                     span: expr.span,
                                                     notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
@@ -9778,18 +10306,17 @@ impl CheckerCtx {
                                         }
                                     }
                                 }
-                                let mut pre = mdecl.clone();
-                                for p in &mut pre.params {
+                                let mut inst_fn = fdecl.clone();
+                                for p in &mut inst_fn.params {
                                     p.ty = subst_type_expr(&p.ty, &tsubst);
                                 }
-                                if let Some(rt) = &pre.ret_ty {
-                                    pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
+                                if let Some(rt) = &inst_fn.ret_ty {
+                                    inst_fn.ret_ty = Some(subst_type_expr(rt, &tsubst));
                                 }
-                                pre.type_params.retain(|tp| !tsubst.contains_key(tp));
-                                let inst = self.instantiate_assoc_method_from_args(&pre, args, var_types);
+                                self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst_fn.clone());
                                 self.check_method_call_contract(
-                                    &format!("{}.{}", tname, field),
-                                    &inst,
+                                    fname,
+                                    &inst_fn,
                                     None,
                                     args,
                                     cur_fn,
@@ -9801,6 +10328,109 @@ impl CheckerCtx {
                                     active_mutate,
                                     expr.span,
                                 );
+                            }
+                            Err(diag) => self.diagnostics.push(diag),
+                        }
+                        lambdas_checked = true;
+                    } else if !var_types.contains_key(fname) && self.is_known_type_name(fname) {
+                        let inst_ty = generic_ty(fname, type_args.clone());
+                        self.check_type_bounds(&inst_ty, expr.span);
+                        let raw_cands = self.resolve_assoc_method_candidates(fname, "new");
+                        if !raw_cands.is_empty() {
+                            let inst_cands: Vec<FnDecl> = raw_cands
+                                .iter()
+                                .map(|m| self.instantiate_container_method(m, fname, type_args))
+                                .collect();
+                            match self.select_overload(
+                                &format!("{}.new", inst_ty.display_name()),
+                                &inst_cands,
+                                false,
+                                &[],
+                                args,
+                                var_types,
+                                expr.span,
+                            ) {
+                                Ok(inst0) => {
+                                    let inst = self.instantiate_assoc_method_from_args(&inst0, args, var_types);
+                                    self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                    self.check_method_call_contract(
+                                        &format!("{}.new", inst_ty.display_name()),
+                                        &inst,
+                                        None,
+                                        args,
+                                        cur_fn,
+                                        env,
+                                        smt_int_vars,
+                                        smt_premises,
+                                        var_types,
+                                        mutable_vars,
+                                        active_mutate,
+                                        expr.span,
+                                    );
+                                }
+                                Err(diag) => self.diagnostics.push(diag),
+                            }
+                            lambdas_checked = true;
+                        }
+                    }
+                } else if let ExprKind::Field { target, field } = &inner.kind {
+                    let mut handled_assoc = false;
+                    if let ExprKind::Ident(tname) = &target.kind {
+                        if !var_types.contains_key(tname) {
+                            if let Some(res) = self.resolve_assoc_method_overload(tname, field, type_args, args, var_types, expr.span) {
+                                match res {
+                                    Ok(mdecl) => {
+                                        let mut tsubst = BTreeMap::new();
+                                        for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                            tsubst.insert(tp.clone(), ta.clone());
+                                            if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                                for b in bounds {
+                                                    if !self.type_implements(ta, b) {
+                                                        self.diagnostics.push(Diagnostic {
+                                                            code: "E0505".into(),
+                                                            message: format!(
+                                                                "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                                ta.display_name(),
+                                                                b,
+                                                                tp,
+                                                                tname,
+                                                                field
+                                                            ),
+                                                            span: expr.span,
+                                                            notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                                            counterexample: BTreeMap::new(),
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let mut pre = mdecl.clone();
+                                        for p in &mut pre.params {
+                                            p.ty = subst_type_expr(&p.ty, &tsubst);
+                                        }
+                                        if let Some(rt) = &pre.ret_ty {
+                                            pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
+                                        }
+                                        pre.type_params.retain(|tp| !tsubst.contains_key(tp));
+                                        let inst = self.instantiate_assoc_method_from_args(&pre, args, var_types);
+                                        self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                        self.check_method_call_contract(
+                                            &format!("{}.{}", tname, field),
+                                            &inst,
+                                            None,
+                                            args,
+                                            cur_fn,
+                                            env,
+                                            smt_int_vars,
+                                            smt_premises,
+                                            var_types,
+                                            mutable_vars,
+                                            active_mutate,
+                                            expr.span,
+                                        );
+                                    }
+                                    Err(diag) => self.diagnostics.push(diag),
+                                }
                                 lambdas_checked = true;
                                 handled_assoc = true;
                             }
@@ -9819,54 +10449,60 @@ impl CheckerCtx {
                             saw_return,
                         );
                         let recv_ty = self.infer_expr_type(target, var_types);
-                        if let Some(mdecl) = self.resolve_method_sig(&recv_ty, field) {
-                            let mut tsubst = BTreeMap::new();
-                            for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
-                                tsubst.insert(tp.clone(), ta.clone());
-                                if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
-                                    for b in bounds {
-                                        if !self.type_implements(ta, b) {
-                                            self.diagnostics.push(Diagnostic {
-                                                code: "E0505".into(),
-                                                message: format!(
-                                                    "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
-                                                    ta.display_name(),
-                                                    b,
-                                                    tp,
-                                                    recv_ty.display_name(),
-                                                    field
-                                                ),
-                                                span: expr.span,
-                                                notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
-                                                counterexample: BTreeMap::new(),
-                                            });
+                        if let Some(res) = self.resolve_method_overload(&recv_ty, field, type_args, args, var_types, expr.span) {
+                            match res {
+                                Ok(mdecl) => {
+                                    let mut tsubst = BTreeMap::new();
+                                    for (tp, ta) in mdecl.type_params.iter().zip(type_args.iter()) {
+                                        tsubst.insert(tp.clone(), ta.clone());
+                                        if let Some(bounds) = mdecl.type_param_bounds.get(tp) {
+                                            for b in bounds {
+                                                if !self.type_implements(ta, b) {
+                                                    self.diagnostics.push(Diagnostic {
+                                                        code: "E0505".into(),
+                                                        message: format!(
+                                                            "type `{}` does not satisfy interface bound `{}` for type parameter `{}` of `{}.{}`",
+                                                            ta.display_name(),
+                                                            b,
+                                                            tp,
+                                                            recv_ty.display_name(),
+                                                            field
+                                                        ),
+                                                        span: expr.span,
+                                                        notes: vec![format!("add `impl {} for {} {{ ... }}`", b, ta.display_name())],
+                                                        counterexample: BTreeMap::new(),
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
+                                    let mut pre = mdecl.clone();
+                                    for p in &mut pre.params {
+                                        p.ty = subst_type_expr(&p.ty, &tsubst);
+                                    }
+                                    if let Some(rt) = &pre.ret_ty {
+                                        pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
+                                    }
+                                    pre.type_params.retain(|tp| !tsubst.contains_key(tp));
+                                    let inst = self.instantiate_method_from_args(&pre, true, args, var_types);
+                                    self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                    self.check_method_call_contract(
+                                        &format!("{}.{}", recv_ty.display_name(), field),
+                                        &inst,
+                                        Some(target),
+                                        args,
+                                        cur_fn,
+                                        env,
+                                        smt_int_vars,
+                                        smt_premises,
+                                        var_types,
+                                        mutable_vars,
+                                        active_mutate,
+                                        expr.span,
+                                    );
                                 }
+                                Err(diag) => self.diagnostics.push(diag),
                             }
-                            let mut pre = mdecl.clone();
-                            for p in &mut pre.params {
-                                p.ty = subst_type_expr(&p.ty, &tsubst);
-                            }
-                            if let Some(rt) = &pre.ret_ty {
-                                pre.ret_ty = Some(subst_type_expr(rt, &tsubst));
-                            }
-                            pre.type_params.retain(|tp| !tsubst.contains_key(tp));
-                            let inst = self.instantiate_method_from_args(&pre, true, args, var_types);
-                            self.check_method_call_contract(
-                                &format!("{}.{}", recv_ty.display_name(), field),
-                                &inst,
-                                Some(target),
-                                args,
-                                cur_fn,
-                                env,
-                                smt_int_vars,
-                                smt_premises,
-                                var_types,
-                                mutable_vars,
-                                active_mutate,
-                                expr.span,
-                            );
                             lambdas_checked = true;
                         } else if recv_ty.display_name() != "Any" {
                             self.diagnostics.push(Diagnostic {
@@ -9898,37 +10534,49 @@ impl CheckerCtx {
                             expr.span,
                         );
                         lambdas_checked = true;
-                    } else if let Some(cm) = self.resolve_method_sig(&vty, "call") {
-                        let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
-                        self.check_method_call_contract(
-                            &format!("{}.call", vty.display_name()),
-                            &inst,
-                            Some(callee),
-                            args,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            expr.span,
-                        );
+                    } else if let Some(res) = self.resolve_method_overload(&vty, "call", &[], args, var_types, expr.span) {
+                        match res {
+                            Ok(cm) => {
+                                let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                                self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                self.check_method_call_contract(
+                                    &format!("{}.call", vty.display_name()),
+                                    &inst,
+                                    Some(callee),
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                            }
+                            Err(diag) => self.diagnostics.push(diag),
+                        }
                         lambdas_checked = true;
-                    } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
-                        self.check_direct_fn_call(
-                            fname,
-                            &fdecl,
-                            args,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            expr.span,
-                        );
+                    } else if let Some(res) = self.resolve_fn_overload(fname, &[], args, var_types, expr.span) {
+                        match res {
+                            Ok(fdecl) => {
+                                self.cur_resolved_calls.insert((expr.span.start, expr.span.end), fdecl.clone());
+                                self.check_direct_fn_call(
+                                    fname,
+                                    &fdecl,
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                            }
+                            Err(diag) => self.diagnostics.push(diag),
+                        }
                         lambdas_checked = true;
                     } else {
                         self.diagnostics.push(Diagnostic {
@@ -9943,94 +10591,150 @@ impl CheckerCtx {
                             counterexample: BTreeMap::new(),
                         });
                     }
-                } else if let Some(fdecl) = self.all_fns.get(fname).cloned() {
-                    if fdecl.is_unsafe && !self.in_unsafe {
-                        self.diagnostics.push(Diagnostic {
-                            code: "E0800".into(),
-                            message: format!(
-                                "calling `unsafe fn {}` requires an `unsafe` block or `unsafe fn`",
-                                fname
-                            ),
-                            span: expr.span,
-                            notes: vec!["wrap the call in `unsafe { ... }`".into()],
-                            counterexample: BTreeMap::new(),
-                        });
-                    }
-                    if !self.same_package(self.cur_file_id, fdecl.span.file_id)
-                        && !fdecl.is_pub
-                        && !fdecl.name.starts_with("__")
-                    {
-                        self.diagnostics.push(Diagnostic {
-                            code: "E0105".into(),
-                            message: format!(
-                                "private function `{}` cannot be accessed outside its defining package",
-                                fname
-                            ),
-                            span: expr.span,
-                            notes: vec![format!("mark `pub fn {}` to export it", fname)],
-                            counterexample: BTreeMap::new(),
-                        });
-                    }
-                    if self.cur_file_id != 0
-                        && !self.test_file_ids.contains(&self.cur_file_id)
-                        && self.test_file_ids.contains(&fdecl.span.file_id)
-                    {
-                        self.diagnostics.push(Diagnostic {
-                            code: "E0107".into(),
-                            message: format!(
-                                "production code cannot depend on test-only function `{}`",
-                                fname
-                            ),
-                            span: expr.span,
-                            notes: vec!["move shared helpers out of `*_test.taut` into a production file".into()],
-                            counterexample: BTreeMap::new(),
-                        });
-                    }
-                    // MVS Send thread-safety boundary check on `thread_start(|| { ... })`
-                    if fname == "thread_start" && !self.in_unsafe {
-                        if let Some(arg0) = args.first() {
-                            if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
-                                let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
-                                let mut captured = BTreeSet::new();
-                                collect_captured_idents_expr(lbody, &mut bound, &mut captured);
-                                for cap in captured {
-                                    if let Some(cty) = var_types.get(&cap) {
-                                        let base = self.resolve_base_type(cty);
-                                        if matches!(
-                                            &base,
-                                            TypeExpr::Named { name, .. }
-                                                if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
-                                        ) {
-                                            self.diagnostics.push(Diagnostic {
-                                                code: "E0810".into(),
-                                                message: format!(
-                                                    "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
-                                                    cap,
-                                                    cty.display_name()
-                                                ),
-                                                span: arg0.value.span,
-                                                notes: vec!["use `AtomicInt`, `Mutex[T]`, `Channel[T]`, or value types for thread-safe sharing".into()],
-                                                counterexample: BTreeMap::new(),
-                                            });
+                } else if let Some(res) = self.resolve_fn_overload(fname, &[], args, var_types, expr.span) {
+                    let is_overloaded = self.fn_overloads.get(fname).is_some_and(|v| v.len() > 1);
+                    match res {
+                        Ok(fdecl) => {
+                            self.cur_resolved_calls.insert((expr.span.start, expr.span.end), fdecl.clone());
+                            if is_overloaded {
+                                if fdecl.is_async && !cur_fn.is_async {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0601".into(),
+                                        message: format!(
+                                            "async effect violation: `{}` is `async` and cannot be called directly from sync fn `{}`",
+                                            fname, cur_fn.name
+                                        ),
+                                        span: expr.span,
+                                        notes: vec![format!("use `await {}(...)` inside an `async fn` or `block_on({}(...))`", fname, fname)],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                                if cur_fn.is_pure {
+                                    let eff_params = fdecl.effect_params();
+                                    let decl_effs = fdecl.declared_effects();
+                                    let is_effect_poly_pure = !eff_params.is_empty()
+                                        && decl_effs.iter().all(|e| e == "pure" || eff_params.contains(e));
+                                    let has_impure_decl = decl_effs
+                                        .iter()
+                                        .any(|e| matches!(e.as_str(), "io" | "net" | "db" | "async"));
+                                    if has_impure_decl || (!fdecl.is_pure && !is_effect_poly_pure) {
+                                        self.diagnostics.push(Diagnostic {
+                                            code: "E0610".into(),
+                                            message: format!(
+                                                "purity violation: `pure fn {}` cannot call non-pure function `{}`",
+                                                cur_fn.name, fname
+                                            ),
+                                            span: expr.span,
+                                            notes: vec![],
+                                            counterexample: BTreeMap::new(),
+                                        });
+                                    }
+                                }
+                                if cur_fn.attrs.iter().any(|a| a.name == "no_heap_alloc")
+                                    && !fdecl.attrs.iter().any(|a| a.name == "no_heap_alloc")
+                                {
+                                    self.diagnostics.push(Diagnostic {
+                                        code: "E0701".into(),
+                                        message: format!(
+                                            "`@no_heap_alloc` contract violated in `{}`: callee `{}` is not annotated `@no_heap_alloc`",
+                                            cur_fn.name, fname
+                                        ),
+                                        span: expr.span,
+                                        notes: vec![format!("annotate `{}` with `@no_heap_alloc` to call it from a no-alloc hot path", fname)],
+                                        counterexample: BTreeMap::new(),
+                                    });
+                                }
+                            }
+                            if fdecl.is_unsafe && !self.in_unsafe {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0800".into(),
+                                    message: format!(
+                                        "calling `unsafe fn {}` requires an `unsafe` block or `unsafe fn`",
+                                        fname
+                                    ),
+                                    span: expr.span,
+                                    notes: vec!["wrap the call in `unsafe { ... }`".into()],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                            if !self.same_package(self.cur_file_id, fdecl.span.file_id)
+                                && !fdecl.is_pub
+                                && !fdecl.name.starts_with("__")
+                            {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0105".into(),
+                                    message: format!(
+                                        "private function `{}` cannot be accessed outside its defining package",
+                                        fname
+                                    ),
+                                    span: expr.span,
+                                    notes: vec![format!("mark `pub fn {}` to export it", fname)],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                            if self.cur_file_id != 0
+                                && !self.test_file_ids.contains(&self.cur_file_id)
+                                && self.test_file_ids.contains(&fdecl.span.file_id)
+                            {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0107".into(),
+                                    message: format!(
+                                        "production code cannot depend on test-only function `{}`",
+                                        fname
+                                    ),
+                                    span: expr.span,
+                                    notes: vec!["move shared helpers out of `*_test.taut` into a production file".into()],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                            // MVS Send thread-safety boundary check on `thread_start(|| { ... })`
+                            if fname == "thread_start" && !self.in_unsafe {
+                                if let Some(arg0) = args.first() {
+                                    if let ExprKind::Lambda { params: lps, body: lbody, .. } = &arg0.value.kind {
+                                        let mut bound: BTreeSet<String> = lps.iter().map(|p| p.name.clone()).collect();
+                                        let mut captured = BTreeSet::new();
+                                        collect_captured_idents_expr(lbody, &mut bound, &mut captured);
+                                        for cap in captured {
+                                            if let Some(cty) = var_types.get(&cap) {
+                                                let base = self.resolve_base_type(cty);
+                                                if matches!(
+                                                    &base,
+                                                    TypeExpr::Named { name, .. }
+                                                        if matches!(name.as_str(), "Ptr" | "MutPtr" | "CStr")
+                                                ) {
+                                                    self.diagnostics.push(Diagnostic {
+                                                        code: "E0810".into(),
+                                                        message: format!(
+                                                            "cannot capture non-Send raw pointer `{}` (`{}`) across OS thread boundary outside `unsafe`",
+                                                            cap,
+                                                            cty.display_name()
+                                                        ),
+                                                        span: arg0.value.span,
+                                                        notes: vec!["use `AtomicInt`, `Mutex[T]`, `Channel[T]`, or value types for thread-safe sharing".into()],
+                                                        counterexample: BTreeMap::new(),
+                                                    });
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
+                            self.check_direct_fn_call(
+                                fname,
+                                &fdecl,
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
                         }
+                        Err(diag) => self.diagnostics.push(diag),
                     }
-                    self.check_direct_fn_call(
-                        fname,
-                        &fdecl,
-                        args,
-                        cur_fn,
-                        env,
-                        smt_int_vars,
-                        smt_premises,
-                        var_types,
-                        mutable_vars,
-                        active_mutate,
-                        expr.span,
-                    );
                     lambdas_checked = true;
                 } else if let Some(ef) = self.extern_fns.get(fname).cloned() {
                     if !self.in_unsafe {
@@ -10238,6 +10942,32 @@ impl CheckerCtx {
                             counterexample: BTreeMap::new(),
                         });
                     }
+                    if fname == "print" && args.len() == 1 {
+                        let actual = self.infer_expr_type(&args[0].value, var_types);
+                        let base = self.resolve_base_type(&actual);
+                        let supported = match &base {
+                            TypeExpr::Named { name, args: ta, .. } if ta.is_empty() => {
+                                name == "Any"
+                                    || name == "Bool"
+                                    || name == "Text"
+                                    || ScalarKind::from_name(name).is_some()
+                                    || self.cur_type_params.contains(name)
+                            }
+                            _ => false,
+                        };
+                        if !supported {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "builtin `print` expects `Int`, `Float`, `Bool`, or `Text`, found `{}`",
+                                    actual.display_name()
+                                ),
+                                span: args[0].value.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                    }
                     for (pt, a) in b.param_types.iter().zip(args.iter()) {
                         let expected = named_ty(pt);
                         let actual =
@@ -10258,22 +10988,28 @@ impl CheckerCtx {
                         }
                     }
                 } else if self.is_known_type_name(fname) {
-                    if let Some(mdecl) = self.resolve_assoc_method_sig(fname, "new") {
-                        let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
-                        self.check_method_call_contract(
-                            &format!("{}.new", fname),
-                            &inst,
-                            None,
-                            args,
-                            cur_fn,
-                            env,
-                            smt_int_vars,
-                            smt_premises,
-                            var_types,
-                            mutable_vars,
-                            active_mutate,
-                            expr.span,
-                        );
+                    if let Some(res) = self.resolve_assoc_method_overload(fname, "new", &[], args, var_types, expr.span) {
+                        match res {
+                            Ok(mdecl) => {
+                                let inst = self.instantiate_assoc_method_from_args(&mdecl, args, var_types);
+                                self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                                self.check_method_call_contract(
+                                    &format!("{}.new", fname),
+                                    &inst,
+                                    None,
+                                    args,
+                                    cur_fn,
+                                    env,
+                                    smt_int_vars,
+                                    smt_premises,
+                                    var_types,
+                                    mutable_vars,
+                                    active_mutate,
+                                    expr.span,
+                                );
+                            }
+                            Err(diag) => self.diagnostics.push(diag),
+                        }
                         lambdas_checked = true;
                     } else {
                         self.diagnostics.push(Diagnostic {
@@ -10322,22 +11058,28 @@ impl CheckerCtx {
                         expr.span,
                     );
                     lambdas_checked = true;
-                } else if let Some(cm) = self.resolve_method_sig(&raw_cty, "call") {
-                    let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
-                    self.check_method_call_contract(
-                        &format!("{}.call", raw_cty.display_name()),
-                        &inst,
-                        Some(callee),
-                        args,
-                        cur_fn,
-                        env,
-                        smt_int_vars,
-                        smt_premises,
-                        var_types,
-                        mutable_vars,
-                        active_mutate,
-                        expr.span,
-                    );
+                } else if let Some(res) = self.resolve_method_overload(&raw_cty, "call", &[], args, var_types, expr.span) {
+                    match res {
+                        Ok(cm) => {
+                            let inst = self.instantiate_method_from_args(&cm, true, args, var_types);
+                            self.cur_resolved_calls.insert((expr.span.start, expr.span.end), inst.clone());
+                            self.check_method_call_contract(
+                                &format!("{}.call", raw_cty.display_name()),
+                                &inst,
+                                Some(callee),
+                                args,
+                                cur_fn,
+                                env,
+                                smt_int_vars,
+                                smt_premises,
+                                var_types,
+                                mutable_vars,
+                                active_mutate,
+                                expr.span,
+                            );
+                        }
+                        Err(diag) => self.diagnostics.push(diag),
+                    }
                     lambdas_checked = true;
                 }
             }
@@ -10838,6 +11580,87 @@ impl CheckerCtx {
                 span: val_expr.span,
             };
             local_premises.push((eq, BTreeMap::new()));
+            // Propagate list/text length equality (`len(field) == len(val_var)`) for record invariants
+            if matches!(
+                self.resolve_base_type(&f.ty),
+                TypeExpr::Named { ref name, .. } if name == "List" || name == "Text"
+            ) {
+                if let Some(src_var) = expr_simple_path(val_expr) {
+                    let src_len = format!("len({})", src_var);
+                    let dst_len = format!("len({})", f.name);
+                    if src_len != dst_len {
+                        local_env.set_int(dst_len.clone(), local_env.get_int(&src_len));
+                        local_env.diffs.insert((dst_len.clone(), src_len.clone()), 0);
+                        local_env.diffs.insert((src_len.clone(), dst_len.clone()), 0);
+                        let mk_len = |arg: Expr| Expr {
+                            kind: ExprKind::Call {
+                                callee: Box::new(Expr {
+                                    kind: ExprKind::Ident("len".into()),
+                                    span: val_expr.span,
+                                }),
+                                args: vec![CallArg {
+                                    name: None,
+                                    value: arg,
+                                }],
+                            },
+                            span: val_expr.span,
+                        };
+                        local_premises.push((
+                            Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinOp::Eq,
+                                    left: Box::new(mk_len(Expr {
+                                        kind: ExprKind::Ident(f.name.clone()),
+                                        span: val_expr.span,
+                                    })),
+                                    right: Box::new(mk_len(val_expr.clone())),
+                                },
+                                span: val_expr.span,
+                            },
+                            BTreeMap::new(),
+                        ));
+                    }
+                }
+            }
+            // Propagate nested record field facts (e.g. `weight = Parameter.new(...)` -> `weight.rows == in_features`)
+            if let TypeExpr::Named { name: sub_rname, .. } = self.resolve_base_type(&f.ty) {
+                if let Some(sub_rec) = self.records.get(&sub_rname).cloned() {
+                    let src_pfx = self
+                        .cur_call_ret_syms
+                        .get(&(val_expr.span.start, val_expr.span.end))
+                        .cloned()
+                        .or_else(|| expr_simple_path(val_expr));
+                    if let Some(spfx) = src_pfx {
+                        for sf in &sub_rec.fields {
+                            let src_k = format!("{}.{}", spfx, sf.name);
+                            let dst_k = format!("{}.{}", f.name, sf.name);
+                            local_env.set_int(dst_k.clone(), local_env.get_int(&src_k));
+                            if self.is_int_ty(&sf.ty) {
+                                local_env.diffs.insert((dst_k.clone(), src_k.clone()), 0);
+                                local_env.diffs.insert((src_k.clone(), dst_k.clone()), 0);
+                                local_vars.insert(dst_k.clone());
+                                local_premises.push((
+                                    Expr {
+                                        kind: ExprKind::Binary {
+                                            op: BinOp::Eq,
+                                            left: Box::new(Expr {
+                                                kind: ExprKind::Ident(dst_k),
+                                                span: val_expr.span,
+                                            }),
+                                            right: Box::new(Expr {
+                                                kind: ExprKind::Ident(src_k),
+                                                span: val_expr.span,
+                                            }),
+                                        },
+                                        span: val_expr.span,
+                                    },
+                                    BTreeMap::new(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
 
             self.check_expr_satisfies_type(
                 val_expr,
@@ -11917,6 +12740,7 @@ impl CheckerCtx {
         let mut lam_vars = outer_var_types.clone();
         let mut lam_env = L0Env {
             pure_fns: self.pure_fns.clone(),
+            pure_fn_overloads: self.pure_fn_overloads.clone(),
             type_aliases: self.type_aliases.clone(),
             ..Default::default()
         };
@@ -12491,23 +13315,27 @@ impl CheckerCtx {
                     (env.check_predicate(&rewritten, None), rewritten, BTreeMap::new())
                 }
                 ExprKind::Call { callee, args } => {
-                    let fd_opt = match &callee.kind {
-                        ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned().or_else(|| {
-                            if self.is_known_type_name(fnm) {
-                                self.resolve_assoc_method_sig(fnm, "new")
-                            } else {
-                                None
+                    let fd_opt = self
+                        .cur_resolved_calls
+                        .get(&(expr.span.start, expr.span.end))
+                        .cloned()
+                        .or_else(|| match &callee.kind {
+                            ExprKind::Ident(fnm) => self.all_fns.get(fnm).cloned().or_else(|| {
+                                if self.is_known_type_name(fnm) {
+                                    self.resolve_assoc_method_sig(fnm, "new")
+                                } else {
+                                    None
+                                }
+                            }),
+                            ExprKind::Field { target, field } => {
+                                if let ExprKind::Ident(tname) = &target.kind {
+                                    self.resolve_assoc_method_sig(tname, field)
+                                } else {
+                                    None
+                                }
                             }
-                        }),
-                        ExprKind::Field { target, field } => {
-                            if let ExprKind::Ident(tname) = &target.kind {
-                                self.resolve_assoc_method_sig(tname, field)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
+                            _ => None,
+                        });
                     if let Some(fdecl) = fd_opt {
                         let mut call_env = env.clone();
                         let res_sym = "__call_res".to_string();
@@ -13069,6 +13897,7 @@ impl CheckerCtx {
     fn compute_elem_abs_int(&self, elem_ty: &TypeExpr, base_env: &L0Env) -> Option<AbsInt> {
         let mut tmp = L0Env {
             pure_fns: base_env.pure_fns.clone(),
+            pure_fn_overloads: base_env.pure_fn_overloads.clone(),
             type_aliases: base_env.type_aliases.clone(),
             ..Default::default()
         };
@@ -13308,6 +14137,7 @@ impl CheckerCtx {
 
         let mut env = L0Env {
             pure_fns: self.pure_fns.clone(),
+            pure_fn_overloads: self.pure_fn_overloads.clone(),
             type_aliases: self.type_aliases.clone(),
             ..Default::default()
         };
@@ -14384,20 +15214,46 @@ impl CheckerCtx {
                 };
                 match &callee.kind {
                     ExprKind::Ident(fname) => {
-                        if let Some(fd) = self.all_fns.get(fname) {
-                            for (p, a) in fd.params.iter().zip(args.iter()) {
-                                if p.is_inout {
-                                    record_target(&a.value, out);
+                        if let Some(cands) = self.fn_overloads.get(fname) {
+                            let resolved_fd = var_types.and_then(|vt| {
+                                self.select_overload(fname, cands, false, &[], args, vt, Span::default()).ok()
+                            });
+                            if let Some(fd) = resolved_fd {
+                                for (p, a) in fd.params.iter().zip(args.iter()) {
+                                    if p.is_inout {
+                                        record_target(&a.value, out);
+                                    }
+                                }
+                            } else {
+                                for fd in cands {
+                                    for (p, a) in fd.params.iter().zip(args.iter()) {
+                                        if p.is_inout {
+                                            record_target(&a.value, out);
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    ExprKind::GenericInst { expr: inner, .. } => {
+                    ExprKind::GenericInst { expr: inner, type_args } => {
                         if let ExprKind::Ident(fname) = &inner.kind {
-                            if let Some(fd) = self.all_fns.get(fname) {
-                                for (p, a) in fd.params.iter().zip(args.iter()) {
-                                    if p.is_inout {
-                                        record_target(&a.value, out);
+                            if let Some(cands) = self.fn_overloads.get(fname) {
+                                let resolved_fd = var_types.and_then(|vt| {
+                                    self.select_overload(fname, cands, false, type_args, args, vt, Span::default()).ok()
+                                });
+                                if let Some(fd) = resolved_fd {
+                                    for (p, a) in fd.params.iter().zip(args.iter()) {
+                                        if p.is_inout {
+                                            record_target(&a.value, out);
+                                        }
+                                    }
+                                } else {
+                                    for fd in cands {
+                                        for (p, a) in fd.params.iter().zip(args.iter()) {
+                                            if p.is_inout {
+                                                record_target(&a.value, out);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -14408,16 +15264,16 @@ impl CheckerCtx {
                         if let Some(vt) = var_types {
                             if let ExprKind::Ident(tname) = &target.kind {
                                 if !vt.contains_key(tname) && self.is_known_type_name(tname) {
-                                    resolved_mdecl = self.resolve_assoc_method_sig(tname, field);
+                                    resolved_mdecl = self.resolve_assoc_method_overload_best(tname, field, &[], args, vt);
                                 }
                             } else if let ExprKind::GenericInst { expr: inner, .. } = &target.kind {
                                 if let ExprKind::Ident(tname) = &inner.kind {
-                                    resolved_mdecl = self.resolve_assoc_method_sig(tname, field);
+                                    resolved_mdecl = self.resolve_assoc_method_overload_best(tname, field, &[], args, vt);
                                 }
                             }
                             if resolved_mdecl.is_none() {
                                 let recv_ty = self.infer_expr_type(target, vt);
-                                resolved_mdecl = self.resolve_method_sig(&recv_ty, field);
+                                resolved_mdecl = self.resolve_method_overload_best(&recv_ty, field, &[], args, vt);
                             }
                         }
                         if let Some(mdecl) = resolved_mdecl {
@@ -14436,9 +15292,11 @@ impl CheckerCtx {
                             // inspect ALL methods named `field` across inherent methods, impl methods,
                             // and interfaces for BOTH `inout self` AND explicit `inout` arguments!
                             let mut candidates: Vec<&[_]> = Vec::new();
-                            for ((_, mn), fd) in &self.inherent_methods {
+                            for ((_, mn), fds) in &self.inherent_methods {
                                 if mn == field {
-                                    candidates.push(&fd.params);
+                                    for fd in fds {
+                                        candidates.push(&fd.params);
+                                    }
                                 }
                             }
                             for ((_, mn), fds) in &self.impl_methods {

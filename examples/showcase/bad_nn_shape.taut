@@ -1,16 +1,23 @@
 // examples/showcase/bad_nn_shape.taut — Negative Compile-Time Verification Demo for Taut-Torch!
 //
-// In PyTorch, multiplying a `[4, 8]` activation matrix by a `[6, 2]` weight matrix crashes at RUNTIME
-// (`RuntimeError: mat1 and mat2 shapes cannot be multiplied (4x8 and 6x2)`).
+// In PyTorch, multiplying a `[4, 8]` activation matrix by a `[6, 2]` weight matrix OR plugging a
+// `Linear(6, 2)` head after a `d_model=4` Transformer encoder crashes at RUNTIME.
 //
-// In Taut, running `./target/release/taut check examples/showcase/bad_nn_shape.taut` catches the
-// exact dimension mismatch AT COMPILE TIME before running a single instruction!
+// In Taut, running `./target/release/taut check examples/showcase/bad_nn_shape.taut` catches BOTH
+// dimension mismatches AT COMPILE TIME (`E0440`) before running a single instruction!
 
 import std.nn as nn
 
-pub pure fn broken_linear_layer(x Matrix[4, 8], w Matrix[6, 2]) Matrix[4, 2] {
-    // Compile-time FAIL-CLOSED error: requires `self.cols == rhs.rows` (8 != 6)!
+pub pure fn broken_matmul(x Matrix[4, 8], w Matrix[6, 2]) Matrix[4, 2] {
+    // Compile-time FAIL-CLOSED error (E0440): requires `self.cols == rhs.rows` (8 != 6)!
     x @ w
+}
+
+pub fn broken_transformer_head(seq nn.Tensor[3, 4]) nn.Tensor[3, 2] {
+    let blk  = nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8)
+    let head = nn.Linear(6, 2)
+    // Compile-time FAIL-CLOSED error (E0440): `blk(seq)` has cols == 4, but `head` requires `x.cols == 6`!
+    head(blk(seq))
 }
 
 pub fn main() Int { 0 }

@@ -376,6 +376,7 @@ struct FnLowerer<'a> {
     fn_ret_types: &'a BTreeMap<String, MirType>,
     fn_ret_int_specs: &'a BTreeMap<String, (u8, bool)>,
     fn_ret_records: &'a BTreeMap<String, String>,
+    fn_overloads: &'a BTreeMap<String, Vec<(String, Vec<MirType>)>>,
     const_values: &'a BTreeMap<String, MirConst>,
     /// Maps unqualified variant name (e.g. `Takeover`, `TermNone`, `Ok`) or qualified
     /// `Enum.Variant` to `(enum_name, arity)`.
@@ -420,6 +421,7 @@ impl<'a> FnLowerer<'a> {
         fn_ret_types: &'a BTreeMap<String, MirType>,
         fn_ret_int_specs: &'a BTreeMap<String, (u8, bool)>,
         fn_ret_records: &'a BTreeMap<String, String>,
+        fn_overloads: &'a BTreeMap<String, Vec<(String, Vec<MirType>)>>,
         const_values: &'a BTreeMap<String, MirConst>,
         enum_variants: &'a BTreeMap<String, (String, usize)>,
         known_type_names: &'a BTreeSet<String>,
@@ -447,6 +449,7 @@ impl<'a> FnLowerer<'a> {
             fn_ret_types,
             fn_ret_int_specs,
             fn_ret_records,
+            fn_overloads,
             const_values,
             enum_variants,
             known_type_names,
@@ -1629,25 +1632,52 @@ impl<'a> FnLowerer<'a> {
 
                 // 4. Plain free function / builtin call
                 let mut avs = Vec::with_capacity(args.len() + 1);
-                let (cname, ret_ty) = match &callee.kind {
-                    ExprKind::Ident(s) => (
-                        s.clone(),
-                        self.fn_ret_types.get(s).copied().unwrap_or(MirType::Any),
-                    ),
+                let mut arg_tys = Vec::with_capacity(args.len());
+                let raw_ident = match &callee.kind {
+                    ExprKind::Ident(s) => Some(s.clone()),
                     _ => {
                         avs.push(self.lower_expr(callee, None)?);
-                        ("<indirect>".into(), MirType::Any)
+                        None
                     }
                 };
                 for a in args {
-                    avs.push(self.lower_expr(&a.value, None)?);
+                    let v = self.lower_expr(&a.value, None)?;
+                    arg_tys.push(self.val_types.get(&v).copied().unwrap_or(MirType::Any));
+                    avs.push(v);
                 }
+                let cname = if let Some(ref s) = raw_ident {
+                    if let Some(ov_list) = self.fn_overloads.get(s) {
+                        ov_list
+                            .iter()
+                            .find(|(_, ptys)| {
+                                ptys.len() == arg_tys.len()
+                                    && ptys.iter().zip(arg_tys.iter()).all(|(p, a)| {
+                                        *p == *a || *p == MirType::Any || *a == MirType::Any
+                                    })
+                            })
+                            .or_else(|| ov_list.iter().find(|(_, ptys)| ptys.len() == arg_tys.len()))
+                            .map(|(m, _)| m.clone())
+                            .unwrap_or_else(|| s.clone())
+                    } else {
+                        s.clone()
+                    }
+                } else {
+                    "<indirect>".into()
+                };
+                let ret_ty = if raw_ident.is_some() {
+                    self.fn_ret_types
+                        .get(&cname)
+                        .copied()
+                        .unwrap_or(MirType::Any)
+                } else {
+                    MirType::Any
+                };
                 let d = self.fresh_val(ret_ty);
-                if let ExprKind::Ident(s) = &callee.kind {
-                    if let Some(&spec) = self.fn_ret_int_specs.get(s) {
+                if raw_ident.is_some() {
+                    if let Some(&spec) = self.fn_ret_int_specs.get(&cname) {
                         self.val_int_specs.insert(d, spec);
                     }
-                    if let Some(rn) = self.fn_ret_records.get(s).cloned() {
+                    if let Some(rn) = self.fn_ret_records.get(&cname).cloned() {
                         self.val_records.insert(d, rn);
                     }
                 }
@@ -2911,6 +2941,35 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
         }
     }
 
+    let mut full_type_aliases: BTreeMap<String, TypeAliasDecl> = BTreeMap::new();
+    for item in &program.items {
+        if let Item::TypeAlias(ta) = item {
+            full_type_aliases.insert(ta.name.clone(), ta.clone());
+        }
+    }
+    let mut fn_name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut method_name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for item in &program.items {
+        match item {
+            Item::Fn(f) if !f.is_ghost && f.type_params.is_empty() => {
+                *fn_name_counts.entry(f.name.clone()).or_insert(0) += 1;
+            }
+            Item::Impl(imp) if imp.type_params.is_empty() => {
+                let tname = imp.target_ty.display_name();
+                if !tname.contains('[') {
+                    for m in &imp.methods {
+                        if !m.is_ghost && m.type_params.is_empty() {
+                            *method_name_counts
+                                .entry(format!("{}.{}", tname, m.name))
+                                .or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     let mut fn_ret_types: BTreeMap<String, MirType> = BTreeMap::new();
     for int_bi in [
         "len",
@@ -2926,30 +2985,55 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
     ] {
         fn_ret_types.insert(int_bi.into(), MirType::Int);
     }
+    fn_ret_types.insert("print".into(), MirType::Unit);
     let mut fn_ret_int_specs: BTreeMap<String, (u8, bool)> = BTreeMap::new();
     let mut fn_ret_records: BTreeMap<String, String> = BTreeMap::new();
+    let mut fn_overloads: BTreeMap<String, Vec<(String, Vec<MirType>)>> = BTreeMap::new();
     for item in &program.items {
         match item {
             Item::Fn(f) => {
+                let is_ov = fn_name_counts.get(&f.name).copied().unwrap_or(0) > 1;
+                let mir_name = if is_ov {
+                    let sig = overload_sig_key(&f.params, &f.type_params, &full_type_aliases);
+                    let m = mangled_overload_name(&f.name, &sig);
+                    let ptys: Vec<MirType> = f
+                        .params
+                        .iter()
+                        .map(|p| resolve_mir_type(&p.ty, &aliases))
+                        .collect();
+                    fn_overloads
+                        .entry(f.name.clone())
+                        .or_default()
+                        .push((m.clone(), ptys));
+                    m
+                } else {
+                    f.name.clone()
+                };
                 let rt = f
                     .ret_ty
                     .as_ref()
                     .map(|t| resolve_mir_type(t, &aliases))
                     .unwrap_or(MirType::Unit);
-                fn_ret_types.insert(f.name.clone(), rt);
+                fn_ret_types.insert(mir_name.clone(), rt);
                 if let Some(ret_ast) = &f.ret_ty {
                     if let Some(spec) = resolve_int_cast_spec(ret_ast, &aliases, &refined_aliases) {
-                        fn_ret_int_specs.insert(f.name.clone(), spec);
+                        fn_ret_int_specs.insert(mir_name.clone(), spec);
                     }
                     if let Some(rn) = resolve_record_name_ty(ret_ast, &aliases, &known_records) {
-                        fn_ret_records.insert(f.name.clone(), rn);
+                        fn_ret_records.insert(mir_name.clone(), rn);
                     }
                 }
             }
             Item::Impl(imp) => {
                 let tname = imp.target_ty.display_name();
                 for m in &imp.methods {
-                    let qname = format!("{}.{}", tname, m.name);
+                    let base_qname = format!("{}.{}", tname, m.name);
+                    let qname = if method_name_counts.get(&base_qname).copied().unwrap_or(0) > 1 {
+                        let sig = overload_sig_key(&m.params, &m.type_params, &full_type_aliases);
+                        mangled_overload_name(&base_qname, &sig)
+                    } else {
+                        base_qname
+                    };
                     let rt = m
                         .ret_ty
                         .as_ref()
@@ -2981,7 +3065,13 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
         match item {
             Item::Fn(f) => {
                 if !f.is_ghost && f.type_params.is_empty() {
-                    lower_fn_list.push((f.name.clone(), f, None));
+                    let mir_name = if fn_name_counts.get(&f.name).copied().unwrap_or(0) > 1 {
+                        let sig = overload_sig_key(&f.params, &f.type_params, &full_type_aliases);
+                        mangled_overload_name(&f.name, &sig)
+                    } else {
+                        f.name.clone()
+                    };
+                    lower_fn_list.push((mir_name, f, None));
                 }
             }
             Item::Impl(imp) => {
@@ -2995,11 +3085,14 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
                 }
                 for m in &imp.methods {
                     if !m.is_ghost && m.type_params.is_empty() {
-                        lower_fn_list.push((
-                            format!("{}.{}", tname, m.name),
-                            m,
-                            Some(tname.clone()),
-                        ));
+                        let base_qname = format!("{}.{}", tname, m.name);
+                        let qname = if method_name_counts.get(&base_qname).copied().unwrap_or(0) > 1 {
+                            let sig = overload_sig_key(&m.params, &m.type_params, &full_type_aliases);
+                            mangled_overload_name(&base_qname, &sig)
+                        } else {
+                            base_qname
+                        };
+                        lower_fn_list.push((qname, m, Some(tname.clone())));
                     }
                 }
             }
@@ -3020,6 +3113,7 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
             &fn_ret_types,
             &fn_ret_int_specs,
             &fn_ret_records,
+            &fn_overloads,
             &const_values,
             &enum_variants,
             &known_type_names,

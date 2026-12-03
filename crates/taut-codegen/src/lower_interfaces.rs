@@ -490,14 +490,16 @@ struct LowerCtx {
     layout: LayoutEngine,
     defer_stack: Vec<Vec<Block>>,
     interfaces: BTreeMap<String, InterfaceDecl>,
-    /// Inherent methods: `(TypeName, method_name) -> mangled_fn_name`
-    inherent_methods: BTreeMap<(String, String), String>,
+    /// Inherent methods: `(TypeName, method_name) -> Vec<mangled_fn_name>` (1 entry if not overloaded)
+    inherent_methods: BTreeMap<(String, String), Vec<String>>,
     /// Interface impl methods: `(TypeName, method_name) -> Vec<(IfaceName, mangled_fn_name)>`
     impl_methods: BTreeMap<(String, String), Vec<(String, String)>>,
     /// Associated type bindings: `(TypeName, assoc_name) -> (impl_type_params, raw_assoc_ty)`
     impl_assoc_types: BTreeMap<(String, String), (Vec<String>, TypeExpr)>,
     /// Exact `(IfaceName, TypeName) -> vtable_sym_name`
     vtable_syms: BTreeMap<(String, String), String>,
+    /// Top-level function overload groups: `orig_name -> Vec<lowered_name>` (unmangled if len == 1)
+    fn_overloads: BTreeMap<String, Vec<String>>,
     /// Generic function templates (not emitted directly; monomorphized on demand)
     generic_templates: BTreeMap<String, FnDecl>,
     /// Concrete function signatures (including flattened methods & monomorphized copies)
@@ -864,7 +866,7 @@ impl LowerCtx {
                     _ => None,
                 };
                 if let Some(mname) = op_method {
-                    if let Some(ret_t) = self.infer_user_op_ret_ty(&lt, mname) {
+                    if let Some(ret_t) = self.infer_user_op_ret_ty(&lt, mname, Some(right), var_types) {
                         return ret_t;
                     }
                 }
@@ -888,7 +890,7 @@ impl LowerCtx {
             ExprKind::Unary { op: op @ (UnOp::Neg | UnOp::BitNot), expr: inner } => {
                 let it = self.infer_expr_ty(inner, var_types);
                 if matches!(op, UnOp::Neg) {
-                    if let Some(ret_t) = self.infer_user_op_ret_ty(&it, "neg") {
+                    if let Some(ret_t) = self.infer_user_op_ret_ty(&it, "neg", None, var_types) {
                         return ret_t;
                     }
                 }
@@ -956,7 +958,7 @@ impl LowerCtx {
                 }
                 named_ty("Any")
             }
-            ExprKind::Index { target, .. } => {
+            ExprKind::Index { target, index } => {
                 let raw_t = self.infer_expr_ty(target, var_types);
                 let t = self.resolve_alias(&raw_t);
                 match t {
@@ -965,7 +967,7 @@ impl LowerCtx {
                         args[0].clone()
                     }
                     _ => self
-                        .infer_user_op_ret_ty(&raw_t, "index")
+                        .infer_user_op_ret_ty(&raw_t, "index", Some(index), var_types)
                         .unwrap_or_else(|| named_ty("Any")),
                 }
             }
@@ -1027,19 +1029,31 @@ impl LowerCtx {
                             return ret_t;
                         }
                     }
-                    if fname == "Ok" && args.len() == 1 && !self.fn_sigs.contains_key(fname) {
+                    if fname == "Ok"
+                        && args.len() == 1
+                        && !self.fn_overloads.contains_key(fname)
+                        && !self.fn_sigs.contains_key(fname)
+                    {
                         return generic_ty(
                             "Result",
                             vec![self.infer_expr_ty(&args[0].value, var_types), named_ty("Any")],
                         );
                     }
-                    if fname == "Err" && args.len() == 1 && !self.fn_sigs.contains_key(fname) {
+                    if fname == "Err"
+                        && args.len() == 1
+                        && !self.fn_overloads.contains_key(fname)
+                        && !self.fn_sigs.contains_key(fname)
+                    {
                         return generic_ty(
                             "Result",
                             vec![named_ty("Any"), self.infer_expr_ty(&args[0].value, var_types)],
                         );
                     }
-                    if fname == "Some" && args.len() == 1 && !self.fn_sigs.contains_key(fname) {
+                    if fname == "Some"
+                        && args.len() == 1
+                        && !self.fn_overloads.contains_key(fname)
+                        && !self.fn_sigs.contains_key(fname)
+                    {
                         return generic_ty("Option", vec![self.infer_expr_ty(&args[0].value, var_types)]);
                     }
                     if fname == "push" && args.len() == 2 {
@@ -1054,6 +1068,27 @@ impl LowerCtx {
                     }
                     if fname == "list_pop_shrink" && args.len() == 1 {
                         return self.infer_expr_ty(&args[0].value, var_types);
+                    }
+                    if matches!(
+                        fname.as_str(),
+                        "__print_int" | "__print_float" | "__print_bool" | "__print_text"
+                    ) || (fname == "print"
+                        && !self.fn_overloads.contains_key("print")
+                        && !self.extern_fns.contains_key("print")
+                        && !var_types.contains_key("print"))
+                    {
+                        return named_ty("Unit");
+                    }
+                    if let Some(resolved) = self.resolve_fn_overload(fname, &[], args, var_types) {
+                        if let Some(sig) = self.fn_sigs.get(&resolved) {
+                            return sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
+                        }
+                        if let Some(tmpl) = self.generic_templates.get(&resolved) {
+                            if let Some(rt) = &tmpl.ret_ty {
+                                let subst = self.infer_generic_subst(tmpl, &[], args, var_types);
+                                return subst_type(rt, &subst);
+                            }
+                        }
                     }
                     if let Some(sig) = self.fn_sigs.get(fname) {
                         return sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
@@ -1071,7 +1106,9 @@ impl LowerCtx {
                         return ef.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
                     }
                     if !var_types.contains_key(fname) && self.is_known_type(fname) {
-                        if let Some(mname) = self.lookup_concrete_method(fname, "new") {
+                        if let Some(mname) =
+                            self.resolve_concrete_method(fname, "new", false, &[], args, var_types)
+                        {
                             if let Some(sig) = self.fn_sigs.get(&mname) {
                                 return sig.ret_ty.clone().unwrap_or_else(|| named_ty(fname));
                             }
@@ -1293,13 +1330,27 @@ impl LowerCtx {
                             }
                             return generic_ty("Result", vec![dst_ty.clone(), named_ty("Text")]);
                         }
-                        if let Some(tmpl) = self.generic_templates.get(fname) {
+                        if let Some(resolved) =
+                            self.resolve_fn_overload(fname, type_args, args, var_types)
+                        {
+                            if let Some(tmpl) = self.generic_templates.get(&resolved) {
+                                if let Some(rt) = &tmpl.ret_ty {
+                                    let subst = self.infer_generic_subst(tmpl, type_args, args, var_types);
+                                    return subst_type(rt, &subst);
+                                }
+                            }
+                            if let Some(sig) = self.fn_sigs.get(&resolved) {
+                                return sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
+                            }
+                        } else if let Some(tmpl) = self.generic_templates.get(fname) {
                             if let Some(rt) = &tmpl.ret_ty {
                                 let subst = self.infer_generic_subst(tmpl, type_args, args, var_types);
                                 return subst_type(rt, &subst);
                             }
                         } else if !var_types.contains_key(fname) && self.is_known_type(fname) {
-                            if let Some(mname) = self.lookup_concrete_method(fname, "new") {
+                            if let Some(mname) = self.resolve_concrete_method(
+                                fname, "new", false, type_args, args, var_types,
+                            ) {
                                 if let Some(tmpl) = self.generic_templates.get(&mname) {
                                     if let Some(rt) = &tmpl.ret_ty {
                                         let subst = self.infer_generic_subst(tmpl, type_args, args, var_types);
@@ -1314,7 +1365,9 @@ impl LowerCtx {
                     } else if let ExprKind::Field { target, field } = &inner.kind {
                         if let ExprKind::Ident(tname) = &target.kind {
                             if !var_types.contains_key(tname) && self.is_known_type(tname) {
-                                if let Some(mname) = self.lookup_concrete_method(tname, field) {
+                                if let Some(mname) = self.resolve_concrete_method(
+                                    tname, field, false, type_args, args, var_types,
+                                ) {
                                     if let Some(tmpl) = self.generic_templates.get(&mname) {
                                         if let Some(rt) = &tmpl.ret_ty {
                                             let subst = self.infer_generic_subst(tmpl, type_args, args, var_types);
@@ -1331,7 +1384,7 @@ impl LowerCtx {
                         let rbase = self.resolve_alias(&rty);
                         if let TypeExpr::Named { name, args: rargs, .. } = &rbase {
                             let lookup_name = if let TypeExpr::Named { name: orig, .. } = &rty {
-                                if self.lookup_concrete_method(orig, field).is_some() {
+                                if self.has_concrete_method(orig, field) {
                                     orig.clone()
                                 } else {
                                     name.clone()
@@ -1339,7 +1392,14 @@ impl LowerCtx {
                             } else {
                                 name.clone()
                             };
-                            if let Some(mname) = self.lookup_concrete_method(&lookup_name, field) {
+                            if let Some(mname) = self.resolve_concrete_method(
+                                &lookup_name,
+                                field,
+                                true,
+                                type_args,
+                                args,
+                                var_types,
+                            ) {
                                 if let Some(tmpl) = self.generic_templates.get(&mname) {
                                     if let Some(rt) = &tmpl.ret_ty {
                                         let mut explicit_targs = rargs.clone();
@@ -1371,7 +1431,9 @@ impl LowerCtx {
                     if let ExprKind::GenericInst { expr: inner, type_args } = &target.kind {
                         if let ExprKind::Ident(tname) = &inner.kind {
                             if !var_types.contains_key(tname) && self.is_known_type(tname) {
-                                if let Some(mname) = self.lookup_concrete_method(tname, field) {
+                                if let Some(mname) = self.resolve_concrete_method(
+                                    tname, field, false, type_args, args, var_types,
+                                ) {
                                     if let Some(tmpl) = self.generic_templates.get(&mname) {
                                         if let Some(rt) = &tmpl.ret_ty {
                                             let subst = self.infer_generic_subst(tmpl, type_args, args, var_types);
@@ -1388,7 +1450,7 @@ impl LowerCtx {
                     if field == "parse" {
                         if let ExprKind::Ident(rname) = &target.kind {
                             if self.records.contains_key(rname)
-                                && self.lookup_concrete_method(rname, "parse").is_none()
+                                && !self.has_concrete_method(rname, "parse")
                             {
                                 return generic_ty("Result", vec![named_ty(rname), named_ty("Int")]);
                             }
@@ -1399,7 +1461,9 @@ impl LowerCtx {
                             return self.infer_enum_ctor_ty(en, ptys, args, var_types);
                         }
                         if !var_types.contains_key(ename) && self.is_known_type(ename) {
-                            if let Some(mname) = self.lookup_concrete_method(ename, field) {
+                            if let Some(mname) = self.resolve_concrete_method(
+                                ename, field, false, &[], args, var_types,
+                            ) {
                                 if let Some(sig) = self.fn_sigs.get(&mname) {
                                     return sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
                                 }
@@ -1423,7 +1487,23 @@ impl LowerCtx {
                             }
                         }
                         TypeExpr::Named { name, args: rargs, .. } => {
-                            if let Some(mname) = self.lookup_concrete_method(name, field) {
+                            let lookup_name = if let TypeExpr::Named { name: orig, .. } = &rty {
+                                if self.has_concrete_method(orig, field) {
+                                    orig.clone()
+                                } else {
+                                    name.clone()
+                                }
+                            } else {
+                                name.clone()
+                            };
+                            if let Some(mname) = self.resolve_concrete_method(
+                                &lookup_name,
+                                field,
+                                true,
+                                &[],
+                                args,
+                                var_types,
+                            ) {
                                 if let Some(sig) = self.fn_sigs.get(&mname) {
                                     return sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any"));
                                 }
@@ -1636,9 +1716,282 @@ impl LowerCtx {
         }
     }
 
-    fn lookup_concrete_method(&self, ty_name: &str, method: &str) -> Option<String> {
-        if let Some(m) = self.inherent_methods.get(&(ty_name.to_string(), method.to_string())) {
-            return Some(m.clone());
+    fn has_concrete_method(&self, ty_name: &str, method: &str) -> bool {
+        self.inherent_methods
+            .get(&(ty_name.to_string(), method.to_string()))
+            .is_some_and(|v| !v.is_empty())
+            || self
+                .impl_methods
+                .get(&(ty_name.to_string(), method.to_string()))
+                .is_some_and(|v| !v.is_empty())
+    }
+
+    fn type_contains_tparam(ty: &TypeExpr, tparams: &BTreeSet<&str>) -> bool {
+        if tparams.is_empty() {
+            return false;
+        }
+        match ty {
+            TypeExpr::Named { name, args, .. } => {
+                tparams.contains(name.as_str())
+                    || args.iter().any(|a| Self::type_contains_tparam(a, tparams))
+            }
+            TypeExpr::Tuple(es, _) => es.iter().any(|e| Self::type_contains_tparam(e, tparams)),
+            TypeExpr::Fn { params, ret, .. } => {
+                params.iter().any(|p| Self::type_contains_tparam(p, tparams))
+                    || ret
+                        .as_deref()
+                        .is_some_and(|r| Self::type_contains_tparam(r, tparams))
+            }
+            TypeExpr::Array { elem, .. } => Self::type_contains_tparam(elem, tparams),
+            TypeExpr::Dyn { .. } => false,
+        }
+    }
+
+    fn erased_types_compatible(&self, pty: &TypeExpr, aty: &TypeExpr, arg_expr: &Expr) -> bool {
+        let pb = self.resolve_alias(pty);
+        let ab = self.resolve_alias(aty);
+        match (&pb, &ab) {
+            (TypeExpr::Named { name: pn, .. }, _) if pn == "Any" => true,
+            (_, TypeExpr::Named { name: an, .. }) if an == "Any" => true,
+            (TypeExpr::Dyn { interface: iname, .. }, TypeExpr::Named { name: an, .. }) => {
+                self.vtable_syms.contains_key(&(iname.clone(), an.clone()))
+            }
+            (TypeExpr::Named { name: pn, args: pa, .. }, TypeExpr::Named { name: an, args: aa, .. }) => {
+                if pn == an && pa.len() == aa.len() {
+                    return pa
+                        .iter()
+                        .zip(aa.iter())
+                        .all(|(p, a)| self.erased_types_compatible(p, a, arg_expr));
+                }
+                if let Some(pk) = ScalarKind::from_name(pn) {
+                    if let Some(ak) = ScalarKind::from_name(an) {
+                        if pk.is_int() && ak.is_int() {
+                            return matches!(arg_expr.kind, ExprKind::Int(_))
+                                || pk.canonical_name() == ak.canonical_name()
+                                || (an == "Int" || pn == "Int");
+                        }
+                        if pk.is_float() && ak.is_float() {
+                            return matches!(arg_expr.kind, ExprKind::Float(_))
+                                || pk.canonical_name() == ak.canonical_name();
+                        }
+                    }
+                }
+                false
+            }
+            (TypeExpr::Tuple(ps, _), TypeExpr::Tuple(as_, _)) if ps.len() == as_.len() => ps
+                .iter()
+                .zip(as_.iter())
+                .all(|(p, a)| self.erased_types_compatible(p, a, arg_expr)),
+            (TypeExpr::Array { elem: pe, len: pl, .. }, TypeExpr::Array { elem: ae, len: al, .. }) => {
+                pl == al && self.erased_types_compatible(pe, ae, arg_expr)
+            }
+            (TypeExpr::Fn { params: pp, .. }, TypeExpr::Fn { params: ap, .. }) => {
+                pp.len() == ap.len()
+            }
+            _ => false,
+        }
+    }
+
+    fn score_overload_arg(
+        &self,
+        pty: &TypeExpr,
+        aty: &TypeExpr,
+        arg_expr: &Expr,
+        tparam_set: &BTreeSet<&str>,
+    ) -> Option<u8> {
+        let a_key = erased_type_key(aty, &self.type_aliases);
+        let p_key = erased_type_key(pty, &self.type_aliases);
+        if a_key == "Any" || p_key == "Any" {
+            return Some(1);
+        }
+        if !Self::type_contains_tparam(pty, tparam_set) {
+            if p_key == a_key {
+                return Some(2);
+            }
+            if self.erased_types_compatible(pty, aty, arg_expr) {
+                return Some(1);
+            }
+            return None;
+        }
+        // Generic parameter type
+        let pb = self.resolve_alias(pty);
+        let ab = self.resolve_alias(aty);
+        match (&pb, &ab) {
+            (TypeExpr::Named { name, args, .. }, _)
+                if args.is_empty() && tparam_set.contains(name.as_str()) =>
+            {
+                Some(0)
+            }
+            (
+                TypeExpr::Named { name: pn, args: pa, .. },
+                TypeExpr::Named { name: an, args: aa, .. },
+            ) if pn == an && pa.len() == aa.len() => {
+                for (p_sub, a_sub) in pa.iter().zip(aa.iter()) {
+                    if !Self::type_contains_tparam(p_sub, tparam_set)
+                        && erased_type_key(p_sub, &self.type_aliases)
+                            != erased_type_key(a_sub, &self.type_aliases)
+                        && !self.erased_types_compatible(p_sub, a_sub, arg_expr)
+                    {
+                        return None;
+                    }
+                }
+                Some(1)
+            }
+            (TypeExpr::Tuple(ps, _), TypeExpr::Tuple(as_, _)) if ps.len() == as_.len() => Some(1),
+            (TypeExpr::Fn { params: pp, .. }, TypeExpr::Fn { params: ap, .. })
+                if pp.len() == ap.len() =>
+            {
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+
+    fn candidate_overload_scores(
+        &self,
+        decl: &FnDecl,
+        skip_first_self: bool,
+        explicit_type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<Vec<u8>> {
+        if skip_first_self && !decl.params.first().is_some_and(|p| p.name == "self") {
+            return None;
+        }
+        if !explicit_type_args.is_empty() && explicit_type_args.len() > decl.type_params.len() {
+            return None;
+        }
+        let params: &[ParamDecl] = if skip_first_self {
+            &decl.params[1..]
+        } else {
+            &decl.params[..]
+        };
+        if args.len() > params.len() {
+            return None;
+        }
+        let mut bound: Vec<Option<usize>> = vec![None; params.len()];
+        let mut seen_named = false;
+        for (ai, arg) in args.iter().enumerate() {
+            if let Some(aname) = &arg.name {
+                seen_named = true;
+                let pi = params.iter().position(|p| p.name == *aname)?;
+                if bound[pi].is_some() {
+                    return None;
+                }
+                bound[pi] = Some(ai);
+            } else {
+                if seen_named || ai >= params.len() || bound[ai].is_some() {
+                    return None;
+                }
+                bound[ai] = Some(ai);
+            }
+        }
+        for (pi, p) in params.iter().enumerate() {
+            if bound[pi].is_none() && p.default.is_none() {
+                return None;
+            }
+        }
+        let tparam_set: BTreeSet<&str> = decl.type_params.iter().map(|s| s.as_str()).collect();
+        let mut scores = vec![0u8; args.len()];
+        for (pi, opt_ai) in bound.iter().enumerate() {
+            if let Some(ai) = *opt_ai {
+                let aty = self.infer_expr_ty(&args[ai].value, var_types);
+                let sc = self.score_overload_arg(
+                    &params[pi].ty,
+                    &aty,
+                    &args[ai].value,
+                    &tparam_set,
+                )?;
+                scores[ai] = sc;
+            }
+        }
+        Some(scores)
+    }
+
+    fn pick_best_overload(
+        &self,
+        candidates: &[String],
+        skip_first_self: bool,
+        explicit_type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<String> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return Some(candidates[0].clone());
+        }
+        let mut matches: Vec<(&String, Vec<u8>)> = Vec::new();
+        for cname in candidates {
+            let Some(decl) = self
+                .fn_sigs
+                .get(cname)
+                .or_else(|| self.generic_templates.get(cname))
+            else {
+                continue;
+            };
+            if let Some(sc) =
+                self.candidate_overload_scores(decl, skip_first_self, explicit_type_args, args, var_types)
+            {
+                matches.push((cname, sc));
+            }
+        }
+        if matches.is_empty() {
+            return None;
+        }
+        if matches.len() == 1 {
+            return Some(matches[0].0.clone());
+        }
+        // Rank dominance: find candidate whose score vector >= every other in all positions and > in at least one
+        for (i, (cname, si)) in matches.iter().enumerate() {
+            let dominates_all = matches.iter().enumerate().all(|(j, (_, sj))| {
+                if i == j {
+                    return true;
+                }
+                si.iter().zip(sj.iter()).all(|(a, b)| a >= b)
+                    && si.iter().zip(sj.iter()).any(|(a, b)| a > b)
+            });
+            if dominates_all {
+                return Some((*cname).clone());
+            }
+        }
+        // Tie-break fallback by highest total score (checker has already rejected truly ambiguous calls)
+        matches
+            .into_iter()
+            .max_by_key(|(_, sc)| sc.iter().map(|&v| v as usize).sum::<usize>())
+            .map(|(c, _)| c.clone())
+    }
+
+    fn resolve_fn_overload(
+        &self,
+        fname: &str,
+        explicit_type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<String> {
+        let cands = self.fn_overloads.get(fname)?;
+        self.pick_best_overload(cands, false, explicit_type_args, args, var_types)
+    }
+
+    fn resolve_concrete_method(
+        &self,
+        ty_name: &str,
+        method: &str,
+        has_self: bool,
+        explicit_type_args: &[TypeExpr],
+        args: &[CallArg],
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<String> {
+        if let Some(cands) = self
+            .inherent_methods
+            .get(&(ty_name.to_string(), method.to_string()))
+        {
+            if let Some(best) =
+                self.pick_best_overload(cands, has_self, explicit_type_args, args, var_types)
+            {
+                return Some(best);
+            }
         }
         if let Some(list) = self.impl_methods.get(&(ty_name.to_string(), method.to_string())) {
             if let Some((_, m)) = list.first() {
@@ -1719,7 +2072,7 @@ impl LowerCtx {
             }
             TypeExpr::Named { name, args: rargs, .. } => {
                 let lookup_name = if let TypeExpr::Named { name: orig, .. } = recv_ty {
-                    if self.lookup_concrete_method(orig, "call").is_some() {
+                    if self.has_concrete_method(orig, "call") {
                         orig.clone()
                     } else {
                         name.clone()
@@ -1727,7 +2080,14 @@ impl LowerCtx {
                 } else {
                     name.clone()
                 };
-                let mname = self.lookup_concrete_method(&lookup_name, "call")?;
+                let mname = self.resolve_concrete_method(
+                    &lookup_name,
+                    "call",
+                    true,
+                    &[],
+                    args,
+                    var_types,
+                )?;
                 if let Some(sig) = self.fn_sigs.get(&mname) {
                     return Some(sig.ret_ty.clone().unwrap_or_else(|| named_ty("Any")));
                 }
@@ -1947,7 +2307,13 @@ impl LowerCtx {
         out
     }
 
-    fn infer_user_op_ret_ty(&self, recv_ty: &TypeExpr, method: &str) -> Option<TypeExpr> {
+    fn infer_user_op_ret_ty(
+        &self,
+        recv_ty: &TypeExpr,
+        method: &str,
+        rhs_expr: Option<&Expr>,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> Option<TypeExpr> {
         let base = self.resolve_alias(recv_ty);
         let TypeExpr::Named { name, args: rargs, .. } = &base else {
             return None;
@@ -1962,7 +2328,7 @@ impl LowerCtx {
             return None;
         }
         let lookup_name = if let TypeExpr::Named { name: orig, .. } = recv_ty {
-            if self.lookup_concrete_method(orig, method).is_some() {
+            if self.has_concrete_method(orig, method) {
                 orig.clone()
             } else {
                 name.clone()
@@ -1970,7 +2336,11 @@ impl LowerCtx {
         } else {
             name.clone()
         };
-        let mname = self.lookup_concrete_method(&lookup_name, method)?;
+        let rhs_args: Vec<CallArg> = rhs_expr
+            .map(|r| vec![CallArg { name: None, value: r.clone() }])
+            .unwrap_or_default();
+        let mname =
+            self.resolve_concrete_method(&lookup_name, method, true, &[], &rhs_args, var_types)?;
         let sig = self
             .fn_sigs
             .get(&mname)
@@ -2019,7 +2389,7 @@ impl LowerCtx {
             return None;
         }
         let lookup_name = if let TypeExpr::Named { name: orig, .. } = &lty {
-            if self.lookup_concrete_method(orig, op_method).is_some() {
+            if self.has_concrete_method(orig, op_method) {
                 orig.clone()
             } else {
                 name.clone()
@@ -2027,7 +2397,12 @@ impl LowerCtx {
         } else {
             name.clone()
         };
-        let mname = self.lookup_concrete_method(&lookup_name, op_method)?;
+        let rhs_args: Vec<CallArg> = rhs
+            .as_ref()
+            .map(|r| vec![CallArg { name: None, value: r.clone() }])
+            .unwrap_or_default();
+        let mname =
+            self.resolve_concrete_method(&lookup_name, op_method, true, &[], &rhs_args, var_types)?;
         let mut full_args = vec![CallArg { name: None, value: recv }];
         if let Some(r) = rhs {
             full_args.push(CallArg { name: None, value: r });
@@ -2080,7 +2455,8 @@ impl LowerCtx {
             TypeExpr::Named { name, .. }
                 if !matches!(name.as_str(), "Range" | "Map" | "List" | "Any") =>
             {
-                let opt_ty = self.infer_user_op_ret_ty(iter_ty, "next")?;
+                let empty_vars = BTreeMap::new();
+                let opt_ty = self.infer_user_op_ret_ty(iter_ty, "next", None, &empty_vars)?;
                 match self.resolve_alias(&opt_ty) {
                     TypeExpr::Named { name: on, args: oa, .. } if on == "Option" && oa.len() == 1 => {
                         Some(oa[0].clone())
@@ -3732,7 +4108,7 @@ impl LowerCtx {
             return None;
         };
         let lookup_name = if let TypeExpr::Named { name: orig, .. } = recv_ty {
-            if self.lookup_concrete_method(orig, "call").is_some() {
+            if self.has_concrete_method(orig, "call") {
                 orig.clone()
             } else {
                 name.clone()
@@ -3740,7 +4116,8 @@ impl LowerCtx {
         } else {
             name.clone()
         };
-        let mname = self.lookup_concrete_method(&lookup_name, "call")?;
+        let mname =
+            self.resolve_concrete_method(&lookup_name, "call", true, &[], args, var_types)?;
         let (final_fn, lowered_args) =
             if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                 let mut subst = BTreeMap::new();
@@ -4107,7 +4484,7 @@ impl LowerCtx {
                             );
                         if !is_prim {
                             let lookup_name = if let TypeExpr::Named { name: orig, .. } = &lty {
-                                if self.lookup_concrete_method(orig, "eq").is_some() {
+                                if self.has_concrete_method(orig, "eq") {
                                     orig.clone()
                                 } else {
                                     name.clone()
@@ -4115,7 +4492,15 @@ impl LowerCtx {
                             } else {
                                 name.clone()
                             };
-                            if let Some(mname) = self.lookup_concrete_method(&lookup_name, "eq") {
+                            let eq_rhs = vec![CallArg { name: None, value: lr.clone() }];
+                            if let Some(mname) = self.resolve_concrete_method(
+                                &lookup_name,
+                                "eq",
+                                true,
+                                &[],
+                                &eq_rhs,
+                                var_types,
+                            ) {
                                 let full_args = vec![
                                     CallArg { name: None, value: ll },
                                     CallArg { name: None, value: lr },
@@ -4662,7 +5047,10 @@ impl LowerCtx {
                                     span: sp,
                                 };
                             }
-                            if let Some(tmpl) = self.generic_templates.get(fname).cloned() {
+                            let resolved_gen_fn = self
+                                .resolve_fn_overload(fname, type_args, args, var_types)
+                                .unwrap_or_else(|| fname.clone());
+                            if let Some(tmpl) = self.generic_templates.get(&resolved_gen_fn).cloned() {
                                 let mut subst = BTreeMap::new();
                                 for (tp, ta) in tmpl.type_params.iter().zip(type_args.iter()) {
                                     if ta.display_name() != "Any" {
@@ -4678,7 +5066,7 @@ impl LowerCtx {
                                     ret_ty,
                                     sp,
                                 );
-                                if let Some(mono) = self.ensure_monomorphized(fname, &subst) {
+                                if let Some(mono) = self.ensure_monomorphized(&resolved_gen_fn, &subst) {
                                     self.box_call_args(&mono, &mut lowered_args, var_types);
                                     return Expr {
                                         kind: ExprKind::Call {
@@ -4692,7 +5080,9 @@ impl LowerCtx {
                                     };
                                 }
                             } else if !var_types.contains_key(fname) && self.is_known_type(fname) {
-                                if let Some(mname) = self.lookup_concrete_method(fname, "new") {
+                                if let Some(mname) = self.resolve_concrete_method(
+                                    fname, "new", false, type_args, args, var_types,
+                                ) {
                                     let (final_fn, mut lowered_args) =
                                         if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                             let mut subst = BTreeMap::new();
@@ -4741,7 +5131,9 @@ impl LowerCtx {
                             // 1a. Associated generic method `Type.method[T](args)`
                             if let ExprKind::Ident(tname) = &target.kind {
                                 if !var_types.contains_key(tname) && self.is_known_type(tname) {
-                                    if let Some(mname) = self.lookup_concrete_method(tname, field) {
+                                    if let Some(mname) = self.resolve_concrete_method(
+                                        tname, field, false, type_args, args, var_types,
+                                    ) {
                                         let (final_fn, mut lowered_args) =
                                             if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                                 let mut subst = BTreeMap::new();
@@ -4793,7 +5185,7 @@ impl LowerCtx {
                             let recv_base = self.resolve_alias(&recv_ty);
                             if let TypeExpr::Named { name, args: rargs, .. } = &recv_base {
                                 let lookup_name = if let TypeExpr::Named { name: orig, .. } = &recv_ty {
-                                    if self.lookup_concrete_method(orig, field).is_some() {
+                                    if self.has_concrete_method(orig, field) {
                                         orig.clone()
                                     } else {
                                         name.clone()
@@ -4801,7 +5193,14 @@ impl LowerCtx {
                                 } else {
                                     name.clone()
                                 };
-                                if let Some(mname) = self.lookup_concrete_method(&lookup_name, field) {
+                                if let Some(mname) = self.resolve_concrete_method(
+                                    &lookup_name,
+                                    field,
+                                    true,
+                                    type_args,
+                                    args,
+                                    var_types,
+                                ) {
                                     let (final_fn, lowered_args) =
                                         if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                             let mut subst = BTreeMap::new();
@@ -5043,8 +5442,67 @@ impl LowerCtx {
                                 return call_expr;
                             }
                         }
+                        // 2a2. Built-in polymorphic `print(x)` (only when user has NOT defined/imported `print`)
+                        if fname == "print"
+                            && args.len() == 1
+                            && !self.fn_overloads.contains_key("print")
+                            && !self.extern_fns.contains_key("print")
+                            && !var_types.contains_key("print")
+                        {
+                            let lowered_arg = self.lower_expr(&args[0].value, var_types, ret_ty, None);
+                            let mut raw_ty = self.infer_expr_ty(&lowered_arg, var_types);
+                            if raw_ty.display_name() == "Any" {
+                                raw_ty = self.infer_expr_ty(&args[0].value, var_types);
+                            }
+                            let base_ty = self.resolve_alias(&raw_ty);
+                            let (helper_name, final_arg) = match &base_ty {
+                                TypeExpr::Named { name, .. } => match name.as_str() {
+                                    "Bool" => ("__print_bool", lowered_arg),
+                                    "Text" => ("__print_text", lowered_arg),
+                                    "Float" | "Float64" => ("__print_float", lowered_arg),
+                                    "Float32" | "Float16" | "BFloat16" => (
+                                        "__print_float",
+                                        Expr {
+                                            kind: ExprKind::Cast {
+                                                expr: Box::new(lowered_arg),
+                                                ty: named_ty("Float"),
+                                            },
+                                            span: sp,
+                                        },
+                                    ),
+                                    "Int" | "Int64" | "ISize" => ("__print_int", lowered_arg),
+                                    s if ScalarKind::from_name(s).is_some_and(|k| k.is_int()) => (
+                                        "__print_int",
+                                        Expr {
+                                            kind: ExprKind::Cast {
+                                                expr: Box::new(lowered_arg),
+                                                ty: named_ty("Int"),
+                                            },
+                                            span: sp,
+                                        },
+                                    ),
+                                    _ => ("__print_int", lowered_arg),
+                                },
+                                _ => ("__print_int", lowered_arg),
+                            };
+                            return Expr {
+                                kind: ExprKind::Call {
+                                    callee: Box::new(Expr {
+                                        kind: ExprKind::Ident(helper_name.into()),
+                                        span: callee.span,
+                                    }),
+                                    args: vec![CallArg {
+                                        name: None,
+                                        value: final_arg,
+                                    }],
+                                },
+                                span: sp,
+                            };
+                        }
+                        let resolved_fn_name = self.resolve_fn_overload(fname, &[], args, var_types);
+                        let target_fn_name = resolved_fn_name.as_deref().unwrap_or(fname.as_str());
                         // 2b. Generic function call `apply(x, |v| v + 1)`
-                        if let Some(tmpl) = self.generic_templates.get(fname).cloned() {
+                        if let Some(tmpl) = self.generic_templates.get(target_fn_name).cloned() {
                             let mut subst = BTreeMap::new();
                             let mut lowered_args = self.lower_args_for_params(
                                 &tmpl.params,
@@ -5055,7 +5513,7 @@ impl LowerCtx {
                                 ret_ty,
                                 sp,
                             );
-                            if let Some(mono) = self.ensure_monomorphized(fname, &subst) {
+                            if let Some(mono) = self.ensure_monomorphized(target_fn_name, &subst) {
                                 self.box_call_args(&mono, &mut lowered_args, var_types);
                                 return Expr {
                                     kind: ExprKind::Call {
@@ -5071,12 +5529,15 @@ impl LowerCtx {
                         }
                         // 2b2. Record constructor call `Type(args...)` -> `Type.new(args...)`
                         if !var_types.contains_key(fname)
+                            && !self.fn_overloads.contains_key(fname)
                             && !self.fn_sigs.contains_key(fname)
                             && !self.extern_fns.contains_key(fname)
                             && !self.enum_variants.contains_key(fname)
                             && self.is_known_type(fname)
                         {
-                            if let Some(mname) = self.lookup_concrete_method(fname, "new") {
+                            if let Some(mname) =
+                                self.resolve_concrete_method(fname, "new", false, &[], args, var_types)
+                            {
                                 let (final_fn, mut lowered_args) =
                                     if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                         let mut subst = BTreeMap::new();
@@ -5117,7 +5578,7 @@ impl LowerCtx {
                             }
                         }
                         // 2c. Concrete function / extern fn / builtin / enum variant call
-                        let mut lowered_args = if let Some(sig) = self.fn_sigs.get(fname).cloned() {
+                        let mut lowered_args = if let Some(sig) = self.fn_sigs.get(target_fn_name).cloned() {
                             let mut empty_subst = BTreeMap::new();
                             self.lower_args_for_params(
                                 &sig.params,
@@ -5158,9 +5619,17 @@ impl LowerCtx {
                                 }
                             }
                         }
-                        self.box_call_args(fname, &mut lowered_args, var_types);
+                        self.box_call_args(target_fn_name, &mut lowered_args, var_types);
+                        let final_callee = if target_fn_name != fname.as_str() {
+                            Box::new(Expr {
+                                kind: ExprKind::Ident(target_fn_name.to_string()),
+                                span: callee.span,
+                            })
+                        } else {
+                            callee.clone()
+                        };
                         ExprKind::Call {
-                            callee: callee.clone(),
+                            callee: final_callee,
                             args: lowered_args,
                         }
                     }
@@ -5170,7 +5639,7 @@ impl LowerCtx {
                         if field == "parse" {
                             if let ExprKind::Ident(rname) = &target.kind {
                                 if self.records.contains_key(rname)
-                                    && self.lookup_concrete_method(rname, "parse").is_none()
+                                    && !self.has_concrete_method(rname, "parse")
                                 {
                                     let lowered_args: Vec<CallArg> = args
                                         .iter()
@@ -5192,7 +5661,9 @@ impl LowerCtx {
                         if let ExprKind::GenericInst { expr: inner, type_args } = &target.kind {
                             if let ExprKind::Ident(tname) = &inner.kind {
                                 if !var_types.contains_key(tname) && self.is_known_type(tname) {
-                                    if let Some(mname) = self.lookup_concrete_method(tname, field) {
+                                    if let Some(mname) = self.resolve_concrete_method(
+                                        tname, field, false, type_args, args, var_types,
+                                    ) {
                                         let (final_fn, mut lowered_args) =
                                             if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                                 let mut subst = BTreeMap::new();
@@ -5269,7 +5740,9 @@ impl LowerCtx {
                                 };
                             }
                             if !var_types.contains_key(ename) && self.is_known_type(ename) {
-                                if let Some(mname) = self.lookup_concrete_method(ename, field) {
+                                if let Some(mname) = self.resolve_concrete_method(
+                                    ename, field, false, &[], args, var_types,
+                                ) {
                                     let (final_fn, mut lowered_args) =
                                         if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                             let mut subst = BTreeMap::new();
@@ -5361,7 +5834,7 @@ impl LowerCtx {
                                     }
                                 }
                                 let lookup_name = if let TypeExpr::Named { name: orig, .. } = &recv_ty {
-                                    if self.lookup_concrete_method(orig, field).is_some() {
+                                    if self.has_concrete_method(orig, field) {
                                         orig.clone()
                                     } else {
                                         name.clone()
@@ -5369,7 +5842,14 @@ impl LowerCtx {
                                 } else {
                                     name.clone()
                                 };
-                                if let Some(mname) = self.lookup_concrete_method(&lookup_name, field) {
+                                if let Some(mname) = self.resolve_concrete_method(
+                                    &lookup_name,
+                                    field,
+                                    true,
+                                    &[],
+                                    args,
+                                    var_types,
+                                ) {
                                     let (final_fn, lowered_args) =
                                         if let Some(tmpl) = self.generic_templates.get(&mname).cloned() {
                                             let mut subst = BTreeMap::new();
@@ -6908,6 +7388,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         impl_methods: BTreeMap::new(),
         impl_assoc_types: BTreeMap::new(),
         vtable_syms: BTreeMap::new(),
+        fn_overloads: BTreeMap::new(),
         generic_templates: BTreeMap::new(),
         fn_sigs: BTreeMap::new(),
         mono_emitted: BTreeSet::new(),
@@ -6921,13 +7402,30 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         boxed_cells: BTreeMap::new(),
     };
 
-    // Pass 1: collect types, interfaces, unions, bitfields, externs, consts, and top-level fns
+    // Pre-pass: collect type aliases & non-ghost top-level fn counts so overload sig keys see all aliases
+    let mut top_fn_counts: BTreeMap<String, usize> = BTreeMap::new();
     for item in &expanded.items {
         match item {
             Item::TypeAlias(ta) => {
                 ctx.alias_bases.insert(ta.name.clone(), ta.base.clone());
                 ctx.type_aliases.insert(ta.name.clone(), ta.clone());
             }
+            Item::Fn(f) => {
+                if f.is_ghost || ctx.ghost_fns.contains(&f.name) {
+                    ctx.ghost_fns.insert(f.name.clone());
+                } else {
+                    *top_fn_counts.entry(f.name.clone()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 1: collect types, interfaces, unions, bitfields, externs, consts, and top-level fns
+    let mut concrete_top_fns: Vec<FnDecl> = Vec::new();
+    for item in &expanded.items {
+        match item {
+            Item::TypeAlias(_) => {} // collected in pre-pass
             Item::Record(r) => {
                 if r.type_params.is_empty() {
                     ctx.records.insert(r.name.clone(), r.clone());
@@ -6969,10 +7467,26 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
             Item::Fn(f) => {
                 if f.is_ghost || ctx.ghost_fns.contains(&f.name) {
                     ctx.ghost_fns.insert(f.name.clone());
-                } else if f.type_params.is_empty() {
-                    ctx.fn_sigs.insert(f.name.clone(), f.clone());
                 } else {
-                    ctx.generic_templates.insert(f.name.clone(), f.clone());
+                    let is_overloaded = top_fn_counts.get(&f.name).copied().unwrap_or(0) > 1;
+                    let lowered_name = if is_overloaded {
+                        let sig_key = overload_sig_key(&f.params, &f.type_params, &ctx.type_aliases);
+                        mangled_overload_name(&f.name, &sig_key)
+                    } else {
+                        f.name.clone()
+                    };
+                    let mut stored = f.clone();
+                    stored.name = lowered_name.clone();
+                    ctx.fn_overloads
+                        .entry(f.name.clone())
+                        .or_default()
+                        .push(lowered_name.clone());
+                    if stored.type_params.is_empty() {
+                        ctx.fn_sigs.insert(lowered_name, stored.clone());
+                        concrete_top_fns.push(stored);
+                    } else {
+                        ctx.generic_templates.insert(lowered_name, stored);
+                    }
                 }
             }
             _ => {}
@@ -7013,6 +7527,19 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
     }
 
     // Pass 2: flatten `impl` blocks (inherent + interface impls + default methods) & build vtables!
+    let mut inherent_method_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for item in &expanded.items {
+        if let Item::Impl(imp) = item {
+            if imp.interface.is_none() {
+                let tname = type_head_name(&imp.target_ty);
+                for m in &imp.methods {
+                    *inherent_method_counts
+                        .entry((tname.clone(), m.name.clone()))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+    }
     let mut flattened_fns: Vec<FnDecl> = Vec::new();
     let mut vtables: Vec<VtableSpec> = Vec::new();
     let mut drop_impls: Vec<DropSpec> = Vec::new();
@@ -7142,29 +7669,42 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
             } else {
                 // Inherent `impl Target { ... }`
                 for m in &imp.methods {
-                    let mangled = format!("__m__{}__{}", tname, m.name);
                     let mut f = subst_fn_types(m, &self_subst);
+                    let mut combined_tps = Vec::new();
+                    for tp in &imp.type_params {
+                        if !combined_tps.contains(tp) {
+                            combined_tps.push(tp.clone());
+                        }
+                    }
+                    for tp in &f.type_params {
+                        if !combined_tps.contains(tp) {
+                            combined_tps.push(tp.clone());
+                        }
+                    }
+                    let base_mangled = format!("__m__{}__{}", tname, m.name);
+                    let is_overloaded = inherent_method_counts
+                        .get(&(tname.clone(), m.name.clone()))
+                        .copied()
+                        .unwrap_or(0)
+                        > 1;
+                    let mangled = if is_overloaded {
+                        let sig_key = overload_sig_key(&f.params, &combined_tps, &ctx.type_aliases);
+                        mangled_overload_name(&base_mangled, &sig_key)
+                    } else {
+                        base_mangled
+                    };
                     f.name = mangled.clone();
                     if f.type_params.is_empty() && imp.type_params.is_empty() {
                         ctx.fn_sigs.insert(mangled.clone(), f.clone());
                         flattened_fns.push(f);
                     } else {
-                        let mut combined_tps = Vec::new();
-                        for tp in &imp.type_params {
-                            if !combined_tps.contains(tp) {
-                                combined_tps.push(tp.clone());
-                            }
-                        }
-                        for tp in &f.type_params {
-                            if !combined_tps.contains(tp) {
-                                combined_tps.push(tp.clone());
-                            }
-                        }
                         f.type_params = combined_tps;
                         ctx.generic_templates.insert(mangled.clone(), f);
                     }
                     ctx.inherent_methods
-                        .insert((tname.clone(), m.name.clone()), mangled);
+                        .entry((tname.clone(), m.name.clone()))
+                        .or_default()
+                        .push(mangled);
                 }
             }
         }
@@ -7174,14 +7714,12 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
     let mut final_items: Vec<Item> = Vec::new();
     for item in &expanded.items {
         match item {
-            Item::Fn(f) => {
-                if !f.is_ghost && !ctx.ghost_fns.contains(&f.name) && f.type_params.is_empty() {
-                    final_items.push(Item::Fn(ctx.lower_fn(f)));
-                }
-            }
-            Item::Impl(_) | Item::Bitfield(_) | Item::Const(_) => {} // lowered/inlined
+            Item::Fn(_) | Item::Impl(_) | Item::Bitfield(_) | Item::Const(_) => {} // lowered/inlined
             other => final_items.push(other.clone()),
         }
+    }
+    for f in concrete_top_fns {
+        final_items.push(Item::Fn(ctx.lower_fn(&f)));
     }
     for f in flattened_fns {
         final_items.push(Item::Fn(ctx.lower_fn(&f)));

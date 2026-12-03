@@ -41,6 +41,6 @@ pub fn main() Int {
         Ok(run) => (match run.trace.actual_backend { CpuBackend => false _ => true }) && run.trace.fused_passes == 1 && backend > 0
         Err(reason) => len(reason) > 0 && backend == 0 && (match gpu_last_linear_relu_trace() { None => true _ => false })
     }
-    let _ = print_int(backend)
+    print(backend)
     if correct && strict && backend >= 0 { 0 } else { 1 }
 }

@@ -90,28 +90,29 @@ btn = Button("Deploy Verified Build", @deploy)`,
         artifact: '// Click "Simulate State Signal (+10)" to compute minimal Wasm32 VDomPatch[] JSON!'
       },
       torch: {
-        title: 'Taut-Torch (std/nn) — Compile-Time Matrix Shape Proofs + Autograd + AdamW',
-        code: `import "std/nn/tensor.taut"
-import "std/nn/module.taut"
-import "std/nn/optim.taut"
+        title: 'Taut-Torch (std/nn) — Compile-Time Tensor Shape Proofs + PyTorch-Style Autograd + AdamW',
+        code: `import std.nn as nn
 
 // Compile-time dimension proof: Matrix[4, 8] @ Matrix[8, 2] -> Matrix[4, 2]
-// Changing Matrix[8, 2] to Matrix[6, 2] is REJECTED AT COMPILE TIME (E0440)!
-pub pure fn forward_checked(x Matrix[4, 8], w Matrix[8, 2]) Tensor2D {
-    nn_matmul_verified(x, w)
+// Changing Matrix[8, 2] to Matrix[6, 2] (or Linear(6, 2) after d_model=4) fails AT COMPILE TIME (E0440)!
+pub pure fn forward_checked(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
+    x @ w
 }
 
-// Dynamic Reverse-Mode Autograd + Transformer Self-Attention + Verified AdamW
-pub pure fn train_step(inout blk TransformerBlock, inout st TransformerAdamState, seq List[Float], y List[Int]) Float {
-    var tape = tape_new()
-    let x_id = tape_leaf(tape, 4, 4, seq)
-    let tids = blk.forward(tape, x_id)
-    let loss = tape_cross_entropy(tape, tids.out_id, y)
-    tape_backward(tape, loss)
-    transformer_adam_step(blk, st, tape, tids, 0.05, 0.001) // lr: PosFloat proved > 0.0!
-    tape_scalar(tape, loss)
+// PyTorch-style TransformerEncoderLayer + callable modules + reverse-mode autograd + AdamW
+pub fn train_step(seq nn.Tensor[3, 4], targets List[Int]) Float
+    requires len(targets) == 3
+{
+    let blk  = nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
+    let head = nn.Linear(4, 2, seed=71)
+    var opt  = nn.AdamW(blk.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
+    opt.zero_grad()
+    let loss = nn.cross_entropy(head(blk(seq)), targets)
+    loss.backward()
+    opt.step()
+    loss.item()
 }`,
-        artifact: `PASS  std/nn/nn_test.taut  (270 proofs verified, 4/4 tests ok, live=0)\n  ✓ test_compile_time_verified_matrix_matmul (0.04ms, live=0)\n  ✓ test_autograd_finite_difference_gradient_check (0.16ms, live=0)\n  ✓ test_mlp_xor_convergence_with_adamw (1.87ms, live=0)\n  ✓ test_transformer_block_self_attention_autograd (2.42ms, live=0)\n\nNegative Control (` + '`examples/showcase/bad_nn_shape.taut`' + `):\n  error[E0440]: precondition requires of nn_matmul_verified violated\n    = note: disjoint intervals [8..=8] == [6..=6]`
+        artifact: `PASS  std/nn/nn_test.taut  (973 proofs verified, 5/5 tests ok, live=0)\n  ✓ test_compile_time_verified_matrix_and_tensor_shapes (0.14ms, live=0)\n  ✓ test_autograd_operators_and_finite_difference_gradcheck (0.99ms, live=0)\n  ✓ test_mlp_xor_convergence_with_adamw (7.75ms, live=0)\n  ✓ test_transformer_encoder_convergence_and_sgd (11.67ms, live=0)\n  ✓ test_mixed_precision_fp16_amp_and_grad_scaler (0.47ms, live=0)\n\nNegative Control (` + '`examples/showcase/bad_nn_shape.taut`' + `):\n  error[E0440]: precondition requires of Matrix[4, 8].matmul violated (disjoint intervals [8..=8] == [6..=6])\n  error[E0440]: precondition requires of Linear.call violated (blk.d_model = 4, head.in_features = 6)`
       },
       gpu: {
         title: 'Single-Source Declarative @kernel + @gpu_graph (Embedded MSL + WGSL + WebGPU)',

@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 标量、数组与线性代数 | `std/math` 有整数、浮点、统计和定标小数。`std/gpu/tensor.taut` 有带维度精化的矩阵、N 维张量及部分广播、重排与矩阵运算。 | 统一类型提升、零长维度、视图、归约、复数与线性代数错误语义。现有维度类型和调用契约逐项做兼容评估。[标量库](../std/math/) · [张量库](../std/gpu/tensor.taut) |
 | 宿主计算图 | 一、两层特定 Float32 图可经 JIT/AOT 使用 Metal、CUDA 或 CPU，有实际后端回执。`tensor2d_matmul` 的 Float32 路径与泛型 `tg_matmul` 的宽累加路径各有语义。宿主 `tg_qmatmul` 等仍显式报告未支持。 | 按算子、数值模式及形状选择等价实现。把支持的前向图形状、着色器导出和 CPU 参考实现分别登记。[宿主执行](gpu-bounded-execution.md) · [tg 算子](../std/gpu/tensor.taut) |
-| 网络与训练 | `std/nn` 有反向 tape、Linear、注意力、SGD、AdamW、混合精度层和 GradScaler。测试包括 MLP 有限差分、XOR 收敛、注意力反传与 FP16 梯度缩放。 | 将梯度规则与可替换的前向算子对齐，验证设备上的整步训练、恢复和跨 rank 行为。[已有训练测试](../std/nn/nn_test.taut) · [优化器](../std/nn/optim.taut) |
+| 网络与训练 | `std/nn` 有统一 OOP 自动微分、静态维度契约 `Tensor[R, C]`、Linear、注意力、TransformerEncoderLayer、SGD、AdamW、混合精度层和 GradScaler。测试包括 MLP 有限差分、XOR 收敛、注意力反传与 FP16 梯度缩放。 | 将梯度规则与可替换的前向算子对齐，验证设备上的整步训练、恢复和跨 rank 行为。[已有训练测试](../std/nn/nn_test.taut) · [模块与优化器](../std/nn/module.taut) |
 | 交换与部署 | 已有 DLTensor 结构和 FP16 list 包装、部分 SafeTensors、GGUF 读写，以及 Tile-IR、图导出和设备专用内核。 | 明确借用、同步、格式版本和执行语义；为可部署的算子子集提供覆盖清单。[DLPack 包装](../std/nn/dlpack.taut) · [SafeTensors](../std/nn/safetensors.taut) · [GGUF](../std/nn/gguf.taut) |
 
 <a id="workloads"></a>
@@ -127,7 +127,7 @@ let output = run.output
 
 ### 自动微分、混合精度和可恢复训练
 
-建议初期以反向模式 VJP 覆盖训练核心算子。算子注册时声明可微输入、梯度 dtype、需要保存的值、重算条件和别名规则。广播的梯度须沿广播轴求和，重复 embedding 索引须累加。带最大值并列点、ReLU 零点和复数共轭的算子要有梯度约定。前向可执行但缺少梯度规则时，构建训练图应定位首个缺失节点。JVP、高阶导数和稀疏梯度可独立标记支持程度。[Taut 反向 tape](../std/nn/tensor.taut) · [PyTorch 算子与梯度注册](https://docs.pytorch.org/docs/main/library.html)
+建议初期以反向模式 VJP 覆盖训练核心算子。算子注册时声明可微输入、梯度 dtype、需要保存的值、重算条件和别名规则。广播的梯度须沿广播轴求和，重复 embedding 索引须累加。带最大值并列点、ReLU 零点和复数共轭的算子要有梯度约定。前向可执行但缺少梯度规则时，构建训练图应定位首个缺失节点。JVP、高阶导数和稀疏梯度可独立标记支持程度。[Taut 反向 autograd](../std/nn/autograd.taut) · [PyTorch 算子与梯度注册](https://docs.pytorch.org/docs/main/library.html)
 
 ```taut
 // 拟议。policy 由训练入口传入，网络层可以复用同一个 forward。
@@ -136,7 +136,7 @@ let (loss_value, grads) = value_and_grad(loss, params, batch, step_key, policy)?
 let update = optimizer.try_step(params, optimizer_state, grads, scaler)?
 ```
 
-建议让训练策略显式区分前向权重和激活、归约、梯度桶、主权重、优化器状态的精度。FP16、BF16 的动态范围不同，loss scaling 的需要取决于算子和数据。梯度累积跨微批应共享该步的缩放因子，在更新边界统一 unscale、检查有限性、裁剪并执行更新。出现 Inf/NaN 时跳过此次参数和动量更新，按策略更新 scaler，并分别记录「已消费的 batch」和「已提交的优化步」。BatchNorm 的训练统计、dropout 开关、权重共享和 train/eval 模式都是可观察状态。[Taut GradScaler](../std/nn/optim.taut) · [PyTorch AMP 梯度累积与 unscale](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
+建议让训练策略显式区分前向权重和激活、归约、梯度桶、主权重、优化器状态的精度。FP16、BF16 的动态范围不同，loss scaling 的需要取决于算子和数据。梯度累积跨微批应共享该步的缩放因子，在更新边界统一 unscale、检查有限性、裁剪并执行更新。出现 Inf/NaN 时跳过此次参数和动量更新，按策略更新 scaler，并分别记录「已消费的 batch」和「已提交的优化步」。BatchNorm 的训练统计、dropout 开关、权重共享和 train/eval 模式都是可观察状态。[Taut GradScaler](../std/nn/module.taut) · [PyTorch AMP 梯度累积与 unscale](https://docs.pytorch.org/docs/stable/notes/amp_examples.html)
 
 **数据管线。** 样本标识、打乱、分桶、变长序列的有效长度及缺失/尾批策略都是训练输入。预取、页锁定、异步上传和双缓冲应受内存预算约束。可重放运行记录采样器版本、epoch 和已提交批游标；工作线程数改变时需要说明顺序是否保持。对 `mean loss` 应传递有效样本或 token 计数，避免掩码和填充改变梯度权重。
 

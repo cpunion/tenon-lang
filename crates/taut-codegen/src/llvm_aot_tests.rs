@@ -2670,6 +2670,7 @@ pub fn main() Int {
 }
 "#;
     let pid = std::process::id();
+    let _ = fs::create_dir_all(root_dir.join("target"));
     let entry = root_dir
         .join("target")
         .join(format!("test_store_clear_live_{}.taut", pid));
@@ -2842,6 +2843,7 @@ pub fn main() Int {
 }
 "#;
     let pid = std::process::id();
+    let _ = fs::create_dir_all(root_dir.join("target"));
     let entry = root_dir
         .join("target")
         .join(format!("test_m2_perf_soundness_{}.taut", pid));
@@ -7109,7 +7111,7 @@ fn step2_os_fs_net_compress_timezone_e2e() {
     let src = format!(
         r#"
 import "std/core/types.taut"
-import "std/os/fs.taut"
+import "std/os/fs.taut" as fs
 import "std/os/io.taut"
 import "std/os/env.taut"
 import "std/os/process.taut"
@@ -7120,12 +7122,12 @@ import "std/encoding/compress.taut"
 pub fn main() Int {{
     let base = "{tmp_base_str}"
     let sub = base ++ "/nested/dir"
-    let mk_ok = fs_mkdir_all(sub)
+    let mk_ok = fs.mkdir_all(sub)
 
     // 1. Streaming binary File open/write/seek/read/flush/close + stat + rename + read_dir
     let fpath = sub ++ "/bin.dat"
     var f_ok = false
-    match File.open(fpath, "c") {{
+    match fs.open(fpath, "c") {{
         Ok(f) => {{
             let payload = text_to_bytes("ABCDEFGH")
             let w1 = match f.write(payload) {{ Ok(n) => n, Err(_) => -1 }}
@@ -7139,10 +7141,10 @@ pub fn main() Int {{
         }}
         Err(_) => {{ f_ok = false }}
     }}
-    let st = fs_stat(fpath)
+    let st = fs.stat(fpath)
     let rpath = sub ++ "/bin_renamed.dat"
-    let ren_ok = fs_rename(fpath, rpath)
-    let entries = fs_read_dir(sub)
+    let ren_ok = fs.rename(fpath, rpath)
+    let entries = fs.read_dir(sub)
     let fs_ok = mk_ok && f_ok && st.exists && st.is_file && !st.is_dir && st.size == 8 && st.mtime_ms > 0 && ren_ok && len(entries) == 1 && entries[0] == "bin_renamed.dat"
 
     // 2. Env.set + Direct non-shell Process.spawn_capture (stdout & stderr separate!)
@@ -7240,14 +7242,14 @@ pub fn main() Int {{
     }}
     // Write Taut `.gz` -> decompress with real system `gzip -dc`
     let gz_path = sub ++ "/taut_out.gz"
-    let _ = fs_write_bytes(gz_path, gz)
+    let _ = fs.write_bytes(gz_path, gz)
     let sys_gunzip = Process.spawn_capture("/usr/bin/gzip", ["-dc", gz_path])
     let interop_out_ok = sys_gunzip.is_ok() && sys_gunzip.stdout == msg
     // Compress a text file with real system `gzip -k -f` -> decompress with Taut `gzip_decompress`!
     let sys_plain = sub ++ "/sys_in.txt"
-    let _ = fs_write(sys_plain, msg ++ msg ++ msg)
+    let _ = fs.write(sys_plain, msg ++ msg ++ msg)
     let sys_gzip = Process.spawn_capture("/usr/bin/gzip", ["-k", "-f", sys_plain])
-    let interop_in_ok = sys_gzip.is_ok() && match fs_read_bytes(sys_plain ++ ".gz") {{
+    let interop_in_ok = sys_gzip.is_ok() && match fs.read_bytes(sys_plain ++ ".gz") {{
         Ok(sys_gz_bytes) => match gzip_decompress(sys_gz_bytes) {{
             Ok(dec) => bytes_to_text(dec) == (msg ++ msg ++ msg)
             Err(_) => false
@@ -7256,7 +7258,7 @@ pub fn main() Int {{
     }}
     let comp_ok = gz_smaller && gz_rt && zl_rt && interop_out_ok && interop_in_ok
 
-    let clean_ok = fs_remove_dir_all(base) && !fs_exists(base)
+    let clean_ok = fs.remove_dir_all(base) && !fs.exists(base)
 
     var score = 0
     if fs_ok && clean_ok {{ score += 10000 }}
@@ -8123,7 +8125,7 @@ pub fn main() Int {{
     if atomic_load(st_udp, 2) != 0 {{ return -6 }}
     if atomic_load(st_rx, 2) != 0 {{ return -7 }}
 
-    let _ = fs_remove_file(path)
+    let _ = remove_file(path)
     0
 }}
 "#,
@@ -9484,7 +9486,7 @@ pub fn main() Int {
     assert float_to_int(c.data[3] as Float) == 154
 
     // 4. Pythonic OOP Transformer training (`nn.TransformerEncoderLayer`, `nn.Linear`, `nn.AdamW`, `loss.backward()`, `opt.step()`)
-    let seq = nn.tensor2d(3, 4, [
+    let seq = nn.tensor(3, 4, [
         1.0,  0.2, -0.5,  0.3,
        -0.4,  1.1,  0.2, -0.8,
         0.5, -0.6,  1.2,  0.4,
@@ -9550,5 +9552,225 @@ pub fn main() Int {
         run.status,
         aot_out,
         String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Negative control: verify BOTH `x @ w` mismatch AND `head(blk(seq))` layer mismatch fail statically with E0440!
+    let bad_path = repo_root.join("examples/showcase/bad_nn_shape.taut");
+    let bad_prog = taut_syntax::load_program_with_imports(&bad_path).expect("load bad_nn_shape.taut");
+    let bad_rep = taut_verify::check_program(&bad_prog);
+    let e0440_count = bad_rep.diagnostics.iter().filter(|d| d.code == "E0440").count();
+    assert!(
+        !bad_rep.ok && e0440_count >= 2,
+        "expected >= 2 E0440 diagnostics (x @ w AND head(blk(seq))), got: {:?}",
+        bad_rep.diagnostics
+    );
+}
+
+#[test]
+fn static_overloading_and_polymorphic_print_jit_aot_parity() {
+    let src = r#"
+pub pure fn abs(n Int) Int
+    ensures result >= 0
+{
+    if n < 0 { -n } else { n }
+}
+
+pub pure fn abs(x Float) Float {
+    if x < 0.0 { -x } else { x }
+}
+
+pub pure fn min(a Int, b Int) Int {
+    if a <= b { a } else { b }
+}
+
+pub pure fn min(a Float, b Float) Float {
+    if a <= b { a } else { b }
+}
+
+pub pure fn max(a Int, b Int) Int {
+    if a >= b { a } else { b }
+}
+
+pub pure fn max(a Float, b Float) Float {
+    if a >= b { a } else { b }
+}
+
+pub pure fn clamp(x Int, lo Int, hi Int) Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub pure fn clamp(x Float, lo Float, hi Float) Float
+    requires lo <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub pure fn sum(xs List[Int]) Int {
+    var acc = 0
+    var i = 0
+    while i < len(xs) {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+pub pure fn sum(xs List[Float]) Float {
+    var acc = 0.0
+    var i = 0
+    while i < len(xs) {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+pub record Box2D {
+    rows Int
+    cols Int
+    vals List[Float]
+}
+
+pub pure fn tensor(data List[Float]) Box2D {
+    Box2D { rows = 1, cols = len(data), vals = data }
+}
+
+pub pure fn tensor(rows Int, cols Int, data List[Float]) Box2D {
+    Box2D { rows = rows, cols = cols, vals = data }
+}
+
+pub record Affine {
+    scale Int
+}
+
+impl Affine {
+    pub pure fn make(s Int) Affine { Affine { scale = s } }
+    pub pure fn make(a Int, b Int) Affine { Affine { scale = a + b } }
+
+    pub pure fn apply(self, x Int, bias Int = 1) Int {
+        self.scale * x + bias
+    }
+
+    pub pure fn apply(self, x Float, bias Float = 0.5) Float {
+        int_to_float(self.scale) * x + bias
+    }
+}
+
+pub fn main() Int {
+    assert abs(-12) == 12
+    assert float_to_int(abs(-3.5) * 2.0) == 7
+    assert min(9, 4) == 4
+    assert max(9, 4) == 9
+    assert float_to_int(min(1.5, 4.5) * 2.0) == 3
+    assert float_to_int(max(1.5, 4.5) * 2.0) == 9
+    assert clamp(50, 0, 10) == 10
+    assert float_to_int(clamp(-2.5, 0.0, 5.0)) == 0
+    assert sum([1, 2, 3, 4]) == 10
+    assert float_to_int(sum([1.5, 2.5, 3.0])) == 7
+
+    let t1 = tensor([1.0, 2.0, 3.0])
+    let t2 = tensor(2, 2, [1.0, 2.0, 3.0, 4.0])
+    assert t1.rows == 1 && t1.cols == 3
+    assert t2.rows == 2 && t2.cols == 2
+
+    let a1 = Affine.make(3)
+    let a2 = Affine.make(2, 2)
+    assert a1.apply(4) == 13
+    assert a1.apply(4, bias=5) == 17
+    assert float_to_int(a2.apply(2.0) * 2.0) == 17
+    assert float_to_int(a2.apply(2.0, bias=1.5) * 2.0) == 19
+
+    // Built-in polymorphic `print(...)` across Int, Float, Bool, and temporary concatenated Text
+    print(123)
+    print(3.5)
+    print(true)
+    print("hello " ++ "taut")
+    77
+}
+"#;
+    let prog = taut_syntax::parse(src).expect("parse overload + print test");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "verify overload + print failed: {:?}", rep.diagnostics);
+
+    // Cranelift JIT + Perceus leak check (`live_objects == 0`)
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        taut_rt::perceus::reset_stats();
+        let jit = crate::JitProgram::compile(&prog).expect("JIT compile overload + print");
+        let rv = jit.call_0("main").expect("JIT run overload + print");
+        assert_eq!(rv, 77);
+        let stats = taut_rt::perceus::snapshot_stats();
+        assert_eq!(stats.live_objects, 0, "JIT overload + print leaked Perceus objects: {:?}", stats);
+    }
+
+    // LLVM AOT -O2 + stdout verification + Perceus leak check (`live_objects == 0`)
+    let aot_bin = std::env::temp_dir().join(format!("taut_overload_print_aot_{}", std::process::id()));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT overload + print");
+    let _ = fs::remove_file(&aot_bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && aot_out.contains("123\n")
+            && aot_out.contains("3.5\n")
+            && aot_out.contains("true\n")
+            && aot_out.contains("hello taut\n")
+            && aot_out.contains("main() => 77")
+            && aot_out.contains("live_objects=0"),
+        "AOT overload + print mismatch: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    // Also verify zero conflict when user defines overloaded `print` (as in `std/os/io.taut`)
+    let user_print_src = r#"
+pub fn print(s Text) {
+    let _ = sys_write_stdout("U:" ++ s ++ "\n")
+}
+pub fn print(n Int) {
+    let _ = sys_write_stdout("I:" ++ byte_to_text(48 + n) ++ "\n")
+}
+pub fn main() Int {
+    print("ok")
+    print(9)
+    0
+}
+"#;
+    let up = taut_syntax::parse(user_print_src).expect("parse user print");
+    let urep = taut_verify::check_program(&up);
+    assert!(urep.ok, "user overloaded print failed verify: {:?}", urep.diagnostics);
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        taut_rt::perceus::reset_stats();
+        let ujit = crate::JitProgram::compile(&up).expect("JIT compile user print");
+        assert_eq!(ujit.call_0("main").expect("JIT run user print"), 0);
+        assert_eq!(taut_rt::perceus::snapshot_stats().live_objects, 0);
+    }
+    let ubin = std::env::temp_dir().join(format!("taut_user_print_aot_{}", std::process::id()));
+    let mut uopts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    uopts.apply_verified_mir(&urep.mir);
+    let (_, urun) = compile_and_run_for_test(&up, &ubin, &uopts).expect("AOT user print");
+    let _ = fs::remove_file(&ubin);
+    let uout = String::from_utf8_lossy(&urun.stdout);
+    assert!(
+        urun.status.success() && uout.contains("U:ok\n") && uout.contains("I:9\n"),
+        "AOT user overloaded print mismatch: stdout={} stderr={}",
+        uout,
+        String::from_utf8_lossy(&urun.stderr)
     );
 }

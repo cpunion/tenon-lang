@@ -16,8 +16,8 @@ pub const LN2 Float = 0.6931471805599453
 
 /// Greatest common divisor (`gcd(0, 0) == 0`, always `>= 0`).
 pub pure fn gcd(a Int, b Int) NonNegative {
-    var x = abs_int(a)
-    var y = abs_int(b)
+    var x = abs(a)
+    var y = abs(b)
     while y != 0 {
         let r = x % y
         x = y
@@ -36,7 +36,7 @@ pub pure fn lcm(a Int, b Int) NonNegative {
         return 0
     }
     let d Positive = g
-    clamp_non_neg((abs_int(a) / d) * abs_int(b))
+    clamp_non_neg((abs(a) / d) * abs(b))
 }
 
 /// Returns `true` iff `n` is a strictly positive power of two.
@@ -145,26 +145,28 @@ pub pure fn trailing_zeros(x Int) NonNegative {
 }
 
 // ---------------------------------------------------------------------------
-// Floating-Point Math & Basic Statistics
+// Overloaded Floating-Point & Sequence Math (Static Contracts + Zero Overhead)
 // ---------------------------------------------------------------------------
 
 @no_heap_alloc
-pub pure fn abs_float(x Float) Float {
+pub pure fn abs(x Float) Float {
     if x < 0.0 { -x } else { x }
 }
 
 @no_heap_alloc
-pub pure fn min_float(a Float, b Float) Float {
+pub pure fn min(a Float, b Float) Float {
     if a <= b { a } else { b }
 }
 
 @no_heap_alloc
-pub pure fn max_float(a Float, b Float) Float {
+pub pure fn max(a Float, b Float) Float {
     if a >= b { a } else { b }
 }
 
 @no_heap_alloc
-pub pure fn clamp_float(x Float, lo Float, hi Float) Float {
+pub pure fn clamp(x Float, lo Float, hi Float) Float
+    requires lo <= hi
+{
     if x < lo {
         lo
     } else if x > hi {
@@ -181,7 +183,7 @@ pub pure fn lerp(a Float, b Float, t Float) Float {
 
 @no_heap_alloc
 pub pure fn approx_eq(a Float, b Float, eps Float) Bool {
-    abs_float(a - b) <= eps
+    abs(a - b) <= eps
 }
 
 @no_heap_alloc
@@ -194,15 +196,20 @@ pub pure fn rad_to_deg(rad Float) Float {
     rad * (180.0 / PI)
 }
 
-/// Pure-Taut Newton-Raphson square root. Nonpositive or nonfinite inputs give zero.
+/// Pure-Taut Newton-Raphson square root statically guarded against negative/NaN inputs (`NonNegFloat`).
 @no_heap_alloc
-pub pure fn sqrt_float(x Float) Float {
-    if !is_finite(x) { return 0.0 }
+pub pure fn sqrt(x NonNegFloat) Float {
     sqrt_nonnegative_float(x)
 }
 
+/// Overloaded square root for non-negative integers (`NonNegative`).
 @no_heap_alloc
-pub pure fn floor_float(x Float) Float {
+pub pure fn sqrt(n NonNegative) Float {
+    sqrt_nonnegative_float(int_to_float(n))
+}
+
+@no_heap_alloc
+pub pure fn floor(x Float) Float {
     if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
     }
@@ -212,7 +219,12 @@ pub pure fn floor_float(x Float) Float {
 }
 
 @no_heap_alloc
-pub pure fn ceil_float(x Float) Float {
+pub pure fn floor(n Int) Int {
+    n
+}
+
+@no_heap_alloc
+pub pure fn ceil(x Float) Float {
     if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
     }
@@ -222,7 +234,12 @@ pub pure fn ceil_float(x Float) Float {
 }
 
 @no_heap_alloc
-pub pure fn round_float(x Float) Float {
+pub pure fn ceil(n Int) Int {
+    n
+}
+
+@no_heap_alloc
+pub pure fn round(x Float) Float {
     if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
     }
@@ -236,7 +253,23 @@ pub pure fn round_float(x Float) Float {
     }
 }
 
-pub pure fn sum_float(xs List[Float]) Float {
+@no_heap_alloc
+pub pure fn round(n Int) Int {
+    n
+}
+
+pub pure fn sum(xs List[Int]) Int {
+    var acc = 0
+    let n = len(xs)
+    var i = 0
+    while i < n {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+pub pure fn sum(xs List[Float]) Float {
     var acc = 0.0
     let n = len(xs)
     var i = 0
@@ -247,29 +280,37 @@ pub pure fn sum_float(xs List[Float]) Float {
     acc
 }
 
-pub pure fn mean_float(xs List[Float]) Option[Float] {
+pub pure fn mean(xs List[Float]) Option[Float] {
     let n = len(xs)
     if n == 0 {
         return None
     }
-    Some(sum_float(xs) / int_to_float(n))
+    Some(sum(xs) / int_to_float(n))
+}
+
+pub pure fn mean(xs List[Int]) Option[Float] {
+    let n = len(xs)
+    if n == 0 {
+        return None
+    }
+    Some(int_to_float(sum(xs)) / int_to_float(n))
 }
 
 /// Population variance (Welford's numerically stable single-pass algorithm).
-pub pure fn variance_float(xs List[Float]) Option[Float] {
+pub pure fn variance(xs List[Float]) Option[Float] {
     let n = len(xs)
     if n == 0 {
         return None
     }
-    var mean = 0.0
+    var m = 0.0
     var m2 = 0.0
     var i = 0
     while i < n {
         let x = xs[i]
         let k = int_to_float(i + 1)
-        let delta = x - mean
-        mean = mean + delta / k
-        let delta2 = x - mean
+        let delta = x - m
+        m = m + delta / k
+        let delta2 = x - m
         m2 = m2 + delta * delta2
         i += 1
     }

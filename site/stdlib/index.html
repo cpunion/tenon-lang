@@ -67,13 +67,13 @@
         </div>
 
         <div class="stdlib-grid">
-          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/core types ops iter freestanding Option Result Eq Ord Hash StateMachine">
+          <article class="stdlib-card" data-filter-item data-category="core" data-search="std/core types ops iter freestanding Option Result Eq Ord Hash StateMachine abs min max clamp">
             <div class="stdlib-head">
               <span class="language-token">std/core</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/core">4 modules &rarr;</a>
             </div>
             <h3>Core Primitives &amp; Interfaces</h3>
-            <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, iterators, and freestanding hooks.</p>
+            <p class="stdlib-summary"><code>Option</code>, <code>Result</code>, refined types, overloaded <code>abs</code>/<code>min</code>/<code>max</code>/<code>clamp</code>, <code>Eq</code>/<code>Ord</code>/<code>Hash</code>, <code>StateMachine</code>, and iterators.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/types.taut">types</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/core/ops.taut">ops</a>
@@ -118,13 +118,13 @@
             </div>
           </article>
 
-          <article class="stdlib-card" data-filter-item data-category="core ai" data-search="std/math decimal fft linalg math numerics sqrt">
+          <article class="stdlib-card" data-filter-item data-category="core ai" data-search="std/math decimal fft linalg math numerics sqrt abs min max clamp floor ceil round sum mean">
             <div class="stdlib-head">
               <span class="language-token">std/math</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/math">6 modules &rarr;</a>
             </div>
             <h3>Numerics, FFT, LinAlg &amp; Decimal</h3>
-            <p class="stdlib-summary">IEEE-754 math, radix-2 FFT, dense linear algebra, and exact decimal arithmetic.</p>
+            <p class="stdlib-summary">Overloaded <code>abs</code>/<code>min</code>/<code>max</code>/<code>clamp</code>/<code>sqrt</code>/<code>floor</code>/<code>ceil</code>/<code>round</code>/<code>sum</code>/<code>mean</code>, radix-2 FFT, dense LinAlg, and exact decimal arithmetic.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/math.taut">math</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/math/sqrt.taut">sqrt</a>
@@ -135,17 +135,17 @@
             </div>
           </article>
 
-          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/nn tensor module optim train safetensors gguf dlpack interop autograd">
+          <article class="stdlib-card" data-filter-item data-category="ai" data-search="std/nn tensor autograd module train safetensors gguf dlpack interop Linear TransformerEncoderLayer AdamW SGD GradScaler">
             <div class="stdlib-head">
               <span class="language-token">std/nn</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/nn">8 modules &rarr;</a>
             </div>
             <h3>Deep Learning &amp; Weight Formats</h3>
-            <p class="stdlib-summary">Shape-verified tensors, autograd, optimizers, DLPack, and native SafeTensors / GGUF loaders.</p>
+            <p class="stdlib-summary">Compile-time shape-verified <code>Tensor[R, C]</code>, callable OOP modules (<code>Linear</code>, <code>TransformerEncoderLayer</code>, <code>AdamW</code>/<code>SGD</code>), autograd, DLPack, SafeTensors, and GGUF.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/tensor.taut">tensor</a>
+              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/autograd.taut">autograd</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/module.taut">module</a>
-              <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/optim.taut">optim</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut">train</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/safetensors.taut">safetensors</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/nn/gguf.taut">gguf</a>
@@ -179,13 +179,13 @@
             </div>
           </article>
 
-          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/os args env fs http io net path process">
+          <article class="stdlib-card" data-filter-item data-category="systems" data-search="std/os args env fs http io net path process print println read write open">
             <div class="stdlib-head">
               <span class="language-token">std/os</span>
               <a href="https://github.com/taut-lang/taut/tree/main/std/os">8 modules &rarr;</a>
             </div>
             <h3>OS, Filesystem &amp; Processes</h3>
-            <p class="stdlib-summary">Portable file I/O, paths, environment variables, CLI arguments, and subprocess management.</p>
+            <p class="stdlib-summary">Overloaded <code>print</code>/<code>println</code>, Pythonic <code>fs.read</code>/<code>write</code>/<code>open</code>, paths, env vars, CLI args, and subprocesses.</p>
             <div class="mod-pills">
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/io.taut">io</a>
               <a class="mod-pill" href="https://github.com/taut-lang/taut/blob/main/std/os/fs.taut">fs</a>

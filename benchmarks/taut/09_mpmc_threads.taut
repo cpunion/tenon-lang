@@ -49,6 +49,6 @@ pub fn main() Int {
     let _ = thread_join(t1)
     let _ = thread_join(t2)
     let _ = thread_join(t3)
-    let _ = print_int(total)
+    print(total)
     0
 }

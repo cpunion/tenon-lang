@@ -60,7 +60,8 @@ pub fn main() Int {
     c = apply(c, AddItem(200))
     c = apply(c, ApplyCoupon(25))
     c = apply(c, Close)
-    print_int(c.subtotal - c.discount) // prints 175, zero GC pauses, 0 leaks
+    print(c.subtotal - c.discount) // prints 175, zero GC pauses, 0 leaks
+    0
 }
 ```
 
@@ -81,7 +82,7 @@ pub pure fn remaining(used Percent) Percent {
 
 pub fn main() Int {
     let left = remaining(42)   // PASS: 2 L0-fast proofs, prints 58
-    print_int(left)
+    print(left)
     0
 }
 ```
@@ -208,12 +209,12 @@ If you know PyTorch, `std/nn` feels immediately familiar — except tensor shape
 
 | PyTorch (Runtime) | Taut `std/nn` (Static + Zero-GC) |
 |---|---|
-| `nn.Linear(4, 2)` | `nn.Linear(4, 2, seed=71)` |
+| `nn.Linear(4, 2)` | `nn.Linear(4, 2, seed=71)` (tracks `in_features`, `out_features` statically) |
 | `nn.TransformerEncoderLayer(4, 1, 8)` | `nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)` |
 | `opt = AdamW(params, lr=0.05)` | `var opt = nn.AdamW(blk.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)` |
-| `loss = cross_entropy(head(blk(x)), y)` | `let loss = nn.cross_entropy(head(blk(x)), targets)` |
+| `loss = cross_entropy(head(blk(x)), y)` | `let loss = nn.cross_entropy(head(blk(x)), targets)` — **shape-proved at compile time** |
 | `loss.backward(); opt.step()` | `loss.backward(); opt.step()` |
-| `x @ w` → runtime `RuntimeError` | `x @ w` → **compile-time `E0440`** on `Matrix[R, C]` |
+| `x @ w` / `head(blk(x))` → runtime `RuntimeError` | `x @ w` & `head(blk(x))` → **compile-time `E0440`** on `Matrix[R, C]` & `nn.Tensor[R, C]` |
 
 ```taut
 import std.nn as nn
@@ -225,8 +226,9 @@ pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
 }
 
 // 2. PyTorch-style TransformerEncoderLayer + callable modules + reverse-mode autograd + AdamW
+//    Every layer tracks rows/cols statically: plugging nn.Linear(6, 2) after d_model=4 fails with E0440!
 pub fn train_transformer() Float {
-    let seq = nn.tensor2d(3, 4, [
+    let seq = nn.tensor(3, 4, [
         1.0,  0.2, -0.5,  0.3,
        -0.4,  1.1,  0.2, -0.8,
         0.5, -0.6,  1.2,  0.4,
@@ -250,13 +252,18 @@ pub fn train_transformer() Float {
 }
 ```
 
-Pass a mismatched `Matrix[6, 2]` ([`examples/showcase/bad_nn_shape.taut`](examples/showcase/bad_nn_shape.taut)) and `taut check` fails immediately in L0:
+Pass a mismatched `Matrix[6, 2]` or wire `nn.Linear(6, 2)` after a `d_model=4` `TransformerEncoderLayer` ([`examples/showcase/bad_nn_shape.taut`](examples/showcase/bad_nn_shape.taut)) and `taut check` fails immediately at compile time:
 
 ```text
 error[E0440]: precondition `requires` of `Matrix[4, 8].matmul` violated
   --> examples/showcase/bad_nn_shape.taut:13:5
    = verdict: refuted (static contradiction proved by L0)
    = note: disjoint intervals `[8..=8] == [6..=6]`
+
+error[E0440]: precondition `requires` of `Linear.call` may be violated
+  --> examples/showcase/bad_nn_shape.taut:20:5
+   = verdict: refuted (concrete counterexample found)
+   = note: counterexample found by L1 SMT (Z3)
 ```
 
 Full finite-difference gradient checks, XOR MLP convergence, Transformer training, and FP16 AMP (`MixedPrecisionLinear` + `GradScaler`) live in [`std/nn/nn_test.taut`](std/nn/nn_test.taut).
@@ -301,7 +308,6 @@ For LLM **training & fine-tuning**, Taut pairs declarative `@gpu_graph` optimize
 import std.core.types
 import std.gpu.tensor
 import std.nn.tensor
-import std.nn.optim
 import std.nn.train
 
 // Declarative GPU training op: master-weight-free FP16 AdamW (zero hand-written GPU kernels)

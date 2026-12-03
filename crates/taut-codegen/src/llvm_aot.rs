@@ -2876,6 +2876,9 @@ pub fn emit_llvm_ir_units_with_build_options(
         ir.push_str("declare void @taut_trace_push(i64, i64, i64)\n");
         ir.push_str("declare void @taut_trace_pop()\n");
         ir.push_str("declare i64 @taut_rt_print_int(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_float(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_bool(i64)\n");
+        ir.push_str("declare i64 @taut_rt_print_text(i64)\n");
         ir.push_str("declare i64 @taut_rc_alloc(i64, i64)\n");
         ir.push_str("declare void @taut_rc_set_rc_mask(i64, i64)\n");
         ir.push_str("declare i64 @taut_rc_inc(i64)\n");
@@ -11446,18 +11449,29 @@ impl<'a> LlvmFnGen<'a> {
                         ));
                         return Ok(obj);
                     }
-                    if fname == "print_int" && args.len() == 1 {
+                    if matches!(
+                        fname.as_str(),
+                        "print_int" | "__print_int" | "__print_float" | "__print_bool" | "__print_text"
+                    ) && args.len() == 1
+                    {
+                        let rt_sym = match fname.as_str() {
+                            "print_int" | "__print_int" => "@taut_rt_print_int",
+                            "__print_float" => "@taut_rt_print_float",
+                            "__print_bool" => "@taut_rt_print_bool",
+                            "__print_text" => "@taut_rt_print_text",
+                            _ => unreachable!(),
+                        };
                         let mut temps = Vec::new();
                         let v = self.lower_expr_borrowed(&args[0].value, &mut temps)?;
                         if self.terminated {
                             return Ok("0".into());
                         }
-                        self.flush_temps(&temps);
                         let res = self.fresh_tmp();
                         self.code.push_str(&format!(
-                            "  {} = call i64 @taut_rt_print_int(i64 {})\n",
-                            res, v
+                            "  {} = call i64 {}(i64 {})\n",
+                            res, rt_sym, v
                         ));
+                        self.flush_temps(&temps);
                         return Ok(res);
                     }
                     if fname == "len" && args.len() == 1 {

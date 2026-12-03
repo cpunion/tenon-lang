@@ -9,7 +9,7 @@ pub const AI_TILE_K Int = comptime { 4 }
 
 /// Deterministic pure-Taut `exp(x)` (range reduction + 12-term Taylor, portable across CPU/Wasm).
 pub pure fn exp_float(x Float) Float {
-    var clamped = clamp_float(x, -40.0, 40.0)
+    var clamped = clamp(x, -40.0, 40.0)
     // Scale by 2^-4 so |u| <= 2.5, compute Taylor series, then square 4 times
     let u = clamped * 0.0625
     var term = 1.0
@@ -111,7 +111,7 @@ pub pure fn ai_rmsnorm(x List[Float], weight List[Float], eps Float) List[Float]
         i += 1
     }
     let mean_sq = sq_sum / int_to_float(n)
-    let inv_rms = 1.0 / sqrt_float(mean_sq + eps)
+    let inv_rms = 1.0 / sqrt(clamp_non_neg(mean_sq + eps))
     var out List[Float] = []
     var j = 0
     while j < n
@@ -186,7 +186,7 @@ pub pure fn verified_layernorm(
         var_sum = var_sum + d * d
         j += 1
     }
-    let inv_std = 1.0 / sqrt_float(var_sum / nf + eps)
+    let inv_std = 1.0 / sqrt(clamp_non_neg(var_sum / nf + eps))
     var out List[Float] = []
     var k = 0
     while k < n
@@ -256,7 +256,7 @@ pub pure fn verified_adamw_step(
         let m_hat = m_i / bc1
         let v_hat = v_i / bc2
         let p_decayed = st.param[i] * (1.0 - lr * weight_decay)
-        np[i] = p_decayed - lr * m_hat / (sqrt_float(v_hat) + eps)
+        np[i] = p_decayed - lr * m_hat / (sqrt(clamp_non_neg(v_hat)) + eps)
         nm[i] = m_i
         nv[i] = v_i
         i += 1

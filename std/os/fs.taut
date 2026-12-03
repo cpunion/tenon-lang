@@ -86,11 +86,11 @@ impl FileSystem for MemFs {
     }
 }
 
-pub fn fs_read(path Text) Result[Text, FsError] {
+pub fn read(path Text) Result[Text, FsError] {
     OsFs.read(path)
 }
 
-pub fn fs_write(path Text, content Text) Result[NonNegative, FsError] {
+pub fn write(path Text, content Text) Result[NonNegative, FsError] {
     OsFs.write(path, content)
 }
 
@@ -106,7 +106,7 @@ pub record File {
 }
 
 impl File {
-    pub fn open(path Text, mode Text) Result[File, FsError] {
+    pub fn open(path Text, mode Text = "r") Result[File, FsError] {
         let h = sys_fs_open(path, mode)
         if h < 0 {
             return Err(IoFailure("failed to open `" ++ path ++ "` with mode `" ++ mode ++ "`"))
@@ -170,7 +170,7 @@ impl Drop for File {
     }
 }
 
-/// Filesystem metadata snapshot returned by `fs_stat`.
+/// Filesystem metadata snapshot returned by `fs.stat(path)`.
 pub record FileMeta {
     exists   Bool
     is_dir   Bool
@@ -179,7 +179,11 @@ pub record FileMeta {
     mtime_ms Int
 }
 
-pub fn fs_stat(path Text) FileMeta {
+pub fn open(path Text, mode Text = "r") Result[File, FsError] {
+    File.open(path, mode=mode)
+}
+
+pub fn stat(path Text) FileMeta {
     FileMeta {
         exists = sys_fs_exists(path),
         is_dir = sys_fs_is_dir(path),
@@ -189,7 +193,7 @@ pub fn fs_stat(path Text) FileMeta {
     }
 }
 
-pub fn fs_read_bytes(path Text) Result[Bytes, FsError] {
+pub fn read_bytes(path Text) Result[Bytes, FsError] {
     let data = sys_fs_read_file_bytes(path)
     if !sys_file_ok() {
         return Err(NotFound(path))
@@ -197,18 +201,18 @@ pub fn fs_read_bytes(path Text) Result[Bytes, FsError] {
     Ok(data)
 }
 
-pub fn fs_write_bytes(path Text, data Bytes) Result[Int, FsError] {
+pub fn write_bytes(path Text, data Bytes) Result[Int, FsError] {
     if !sys_fs_write_file_bytes(path, data) {
         return Err(IoFailure("failed to write bytes to `" ++ path ++ "`"))
     }
     Ok(bytes_len(data))
 }
 
-pub fn fs_exists(path Text) Bool { sys_fs_exists(path) }
-pub fn fs_is_dir(path Text) Bool { sys_fs_is_dir(path) }
-pub fn fs_is_file(path Text) Bool { sys_fs_is_file(path) }
-pub fn fs_mkdir_all(path Text) Bool { sys_fs_mkdir_all(path) }
-pub fn fs_remove_file(path Text) Bool { sys_fs_remove_file(path) }
-pub fn fs_remove_dir_all(path Text) Bool { sys_fs_remove_dir_all(path) }
-pub fn fs_rename(src Text, dst Text) Bool { sys_fs_rename(src, dst) }
-pub fn fs_read_dir(path Text) List[Text] { sys_fs_read_dir(path) }
+pub fn exists(path Text) Bool { sys_fs_exists(path) }
+pub fn is_dir(path Text) Bool { sys_fs_is_dir(path) }
+pub fn is_file(path Text) Bool { sys_fs_is_file(path) }
+pub fn mkdir_all(path Text) Bool { sys_fs_mkdir_all(path) }
+pub fn remove_file(path Text) Bool { sys_fs_remove_file(path) }
+pub fn remove_dir_all(path Text) Bool { sys_fs_remove_dir_all(path) }
+pub fn rename(src Text, dst Text) Bool { sys_fs_rename(src, dst) }
+pub fn read_dir(path Text) List[Text] { sys_fs_read_dir(path) }

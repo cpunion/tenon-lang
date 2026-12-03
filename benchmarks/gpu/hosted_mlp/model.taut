@@ -27,7 +27,7 @@ pub fn main() Int {
                 while j < n*n { if r.output.data[j] != (expected as Float32) { return 3 }; j += 1 }
             }
         }
-        let _ = print_int(elapsed)
+        print(elapsed)
         i += 1
     }
     0

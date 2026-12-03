@@ -82,7 +82,7 @@ pure fn generate_gaussian_latents(count Int, seed Int, sigma Float) List[Float32
         let u1 = if u1_raw < 0.0000001 { 0.0000001 } else { u1_raw }
         st = (st * 1103515245 + 12345) & 2147483647
         let u2 = int_to_float(st) / 2147483648.0
-        let mag = sqrt_float(-2.0 * sd_ln(u1)) * sigma
+        let mag = sqrt(clamp_non_neg(-2.0 * sd_ln(u1))) * sigma
         let z0 = mag * cos_f64(two_pi * u2)
         let z1 = mag * sin_f64(two_pi * u2)
         out[i] = z0 as Float32
@@ -880,7 +880,7 @@ fn pure_unet_step(m PureSdTurbo, timestep Float, sigma Float, sigma_next Float) 
     let _ = gpu_cmd_begin()
 
     // Scale latent input `[4, 64, 64]` FP32 CHW -> `[64, 64, 4]` FP16 NHWC (`b_model_in`)
-    let inv_scale = 1.0 / sqrt_float(sigma * sigma + 1.0)
+    let inv_scale = 1.0 / sqrt(clamp_non_neg(sigma * sigma + 1.0))
     let _ = unsafe {
         tn_gpu_dispatch(
             p.chw_to_nhwc_f16,

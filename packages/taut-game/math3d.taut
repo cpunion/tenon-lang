@@ -268,7 +268,7 @@ pub pure fn quat_normalize(q Quatf) Quatf {
     if n2 <= 0.0000000001 {
         return quat_identity()
     }
-    let inv = 1.0 / sqrt_float(n2)
+    let inv = 1.0 / sqrt(clamp_non_neg(n2))
     Quatf {
         x = (x * inv) as Float32,
         y = (y * inv) as Float32,

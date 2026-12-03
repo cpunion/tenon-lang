@@ -100,7 +100,7 @@ pub pure fn render_verified_pbr_frame(
     let lx = sun.dir_x as Float
     let ly = sun.dir_y as Float
     let lz = sun.dir_z as Float
-    let l_len = sqrt_float(lx * lx + ly * ly + lz * lz + 0.000001)
+    let l_len = sqrt(clamp_non_neg(lx * lx + ly * ly + lz * lz + 0.000001))
     let lnx = lx / l_len
     let lny = ly / l_len
     let lnz = lz / l_len
@@ -123,7 +123,7 @@ pub pure fn render_verified_pbr_frame(
             let dist2 = dx * dx + dy * dy
             let base = (py * width + px) * 3
             if dist2 <= sr * sr && sr > 0.0 {
-                let dz = sqrt_float(sr * sr - dist2)
+                let dz = sqrt(clamp_non_neg(sr * sr - dist2))
                 let nx = dx / sr
                 let ny = dy / sr
                 let nz = -dz / sr
@@ -133,7 +133,7 @@ pub pure fn render_verified_pbr_frame(
                 let hx = lnx
                 let hy = lny
                 let hz = lnz - 1.0
-                let hlen = sqrt_float(hx * hx + hy * hy + hz * hz + 0.000001)
+                let hlen = sqrt(clamp_non_neg(hx * hx + hy * hy + hz * hz + 0.000001))
                 let ndoth = (nx * hx + ny * hy + nz * hz) / hlen
                 let ndf = pbr_ggx_ndf(ndoth, rough)
                 let fres = pbr_schlick_fresnel(ndotl, 0.04 + 0.96 * metal)

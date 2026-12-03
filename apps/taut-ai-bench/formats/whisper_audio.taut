@@ -72,7 +72,7 @@ pub pure fn log10_f64(x Float) Float {
 pub pure fn exp_f64(x Float) Float {
     if x > 700.0 { return 1.0e300 }
     if x < -700.0 { return 0.0 }
-    let kf = round_float(x / LN2)
+    let kf = round(x / LN2)
     let k = float_to_int(kf)
     let r = x - kf * LN2
     var term = 1.0
