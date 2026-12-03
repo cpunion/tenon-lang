@@ -2504,6 +2504,9 @@ pub fn emit_c_header(program: &Program) -> String {
                 }
                 out.push_str(&format!("typedef struct{} {} {{\n", attrs_c, r.name));
                 for f in &r.fields {
+                    if f.is_ghost {
+                        continue;
+                    }
                     out.push_str(&format!(
                         "    {};\n",
                         c_field_decl(&f.name, &f.ty, &aliases, &bitfield_backing)

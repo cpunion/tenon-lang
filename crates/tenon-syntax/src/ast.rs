@@ -192,6 +192,8 @@ pub struct RecordDecl {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldDecl {
     pub attrs: Vec<Attr>,
+    #[serde(default)]
+    pub is_ghost: bool,
     pub name: String,
     pub ty: TypeExpr,
     pub predicate: Option<Expr>,

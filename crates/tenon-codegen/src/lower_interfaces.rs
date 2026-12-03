@@ -465,6 +465,9 @@ struct LowerCtx {
     alias_bases: BTreeMap<String, TypeExpr>,
     type_aliases: BTreeMap<String, TypeAliasDecl>,
     ghost_fns: BTreeSet<String>,
+    ghost_fields: BTreeMap<String, BTreeSet<String>>,
+    ghost_only_field_names: BTreeSet<String>,
+    erased_ghost_locals: BTreeSet<String>,
     infallible_casts: BTreeSet<usize>,
     orig_program: Program,
     records: BTreeMap<String, RecordDecl>,
@@ -514,6 +517,104 @@ struct LowerCtx {
 }
 
 impl LowerCtx {
+    fn is_ghost_record_field(&self, rec_name: &str, field_name: &str) -> bool {
+        self.ghost_fields
+            .get(rec_name)
+            .is_some_and(|fs| fs.contains(field_name))
+    }
+
+    fn is_ghost_field_target(
+        &self,
+        target: &Expr,
+        field_name: &str,
+        var_types: &BTreeMap<String, TypeExpr>,
+    ) -> bool {
+        if self.ghost_fields.is_empty() {
+            return false;
+        }
+        let tty = self.resolve_alias(&self.infer_expr_ty(target, var_types));
+        if let TypeExpr::Named { name, .. } = &tty {
+            if name != "Any" && (self.records.contains_key(name) || self.generic_records.contains_key(name)) {
+                return self.is_ghost_record_field(name, field_name);
+            }
+        }
+        self.ghost_only_field_names.contains(field_name)
+    }
+
+    fn expr_uses_ghost_data(&self, expr: &Expr, var_types: &BTreeMap<String, TypeExpr>) -> bool {
+        if self.ghost_fields.is_empty() && self.erased_ghost_locals.is_empty() {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::Ident(name) => self.erased_ghost_locals.contains(name),
+            ExprKind::Field { target, field } => {
+                self.is_ghost_field_target(target, field, var_types)
+                    || self.expr_uses_ghost_data(target, var_types)
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(cname) = &callee.kind {
+                    if self.ghost_fns.contains(cname) {
+                        return true;
+                    }
+                }
+                self.expr_uses_ghost_data(callee, var_types)
+                    || args.iter().any(|a| self.expr_uses_ghost_data(&a.value, var_types))
+            }
+            ExprKind::RecordLit { name, fields, .. } => fields.iter().any(|(k, v)| {
+                !self.is_ghost_record_field(name, k) && self.expr_uses_ghost_data(v, var_types)
+            }),
+            ExprKind::Binary { left, right, .. } => {
+                self.expr_uses_ghost_data(left, var_types)
+                    || self.expr_uses_ghost_data(right, var_types)
+            }
+            ExprKind::Unary { expr: e, .. }
+            | ExprKind::Try(e)
+            | ExprKind::Cast { expr: e, .. }
+            | ExprKind::TryCast { expr: e, .. }
+            | ExprKind::Await(e)
+            | ExprKind::Old(e)
+            | ExprKind::GenericInst { expr: e, .. }
+            | ExprKind::TupleIndex { target: e, .. }
+            | ExprKind::ArrayRepeat { value: e, .. } => self.expr_uses_ghost_data(e, var_types),
+            ExprKind::Index { target, index } => {
+                self.expr_uses_ghost_data(target, var_types)
+                    || self.expr_uses_ghost_data(index, var_types)
+            }
+            ExprKind::Range { start, end } => {
+                self.expr_uses_ghost_data(start, var_types)
+                    || self.expr_uses_ghost_data(end, var_types)
+            }
+            ExprKind::Tuple(es) | ExprKind::List(es) => {
+                es.iter().any(|e| self.expr_uses_ghost_data(e, var_types))
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                self.expr_uses_ghost_data(cond, var_types)
+                    || then_block
+                        .tail
+                        .as_ref()
+                        .is_some_and(|t| self.expr_uses_ghost_data(t, var_types))
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|e| self.expr_uses_ghost_data(e, var_types))
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.expr_uses_ghost_data(scrutinee, var_types)
+                    || arms
+                        .iter()
+                        .any(|a| self.expr_uses_ghost_data(&a.body, var_types))
+            }
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => b
+                .tail
+                .as_ref()
+                .is_some_and(|t| self.expr_uses_ghost_data(t, var_types)),
+            _ => false,
+        }
+    }
+
     fn fresh_id(&mut self) -> usize {
         let id = self.next_tmp_id;
         self.next_tmp_id += 1;
@@ -1913,6 +2014,7 @@ impl LowerCtx {
     ) -> Block {
         let saved = var_types.clone();
         let saved_cells = self.boxed_cells.clone();
+        let saved_ghost_locals = self.erased_ghost_locals.clone();
         let mut_cap_here = find_mutably_captured_vars_in_block(blk);
         self.defer_stack.push(Vec::new());
         let mut stmts = Vec::with_capacity(blk.stmts.len());
@@ -1935,6 +2037,11 @@ impl LowerCtx {
                     is_mut,
                     span,
                 } => {
+                    if self.expr_uses_ghost_data(value, var_types) {
+                        self.erased_ghost_locals.insert(name.clone());
+                        continue;
+                    }
+                    self.erased_ghost_locals.remove(name);
                     let pre_ty = match &value.kind {
                         ExprKind::Range { .. } => {
                             Some(generic_ty("Range", vec![named_ty("Int")]))
@@ -2024,6 +2131,17 @@ impl LowerCtx {
                     value,
                     span,
                 } => {
+                    // Erase runtime writes to `ghost` record fields or ghost-only locals.
+                    if let ExprKind::Field { target: obj, field } = &target.kind {
+                        if self.is_ghost_field_target(obj, field, var_types) {
+                            continue;
+                        }
+                    }
+                    if let ExprKind::Ident(vname) = &target.kind {
+                        if self.erased_ghost_locals.contains(vname) {
+                            continue;
+                        }
+                    }
                     // Shared mutable cell assignment for mutably captured closure `var`s!
                     if let ExprKind::Ident(vname) = &target.kind {
                         if let Some(inner_ty) = self.boxed_cells.get(vname).cloned() {
@@ -2334,11 +2452,16 @@ impl LowerCtx {
                     cond: self.lower_expr(cond, var_types, ret_ty, None),
                     span: *span,
                 }),
-                Stmt::Mutate { target, body, span } => stmts.push(Stmt::Mutate {
-                    target: target.clone(),
-                    body: self.lower_block(body, var_types, ret_ty),
-                    span: *span,
-                }),
+                Stmt::Mutate { target, body, span } => {
+                    let lb = self.lower_block(body, var_types, ret_ty);
+                    if !lb.stmts.is_empty() || lb.tail.is_some() {
+                        stmts.push(Stmt::Mutate {
+                            target: target.clone(),
+                            body: lb,
+                            span: *span,
+                        });
+                    }
+                }
                 Stmt::While {
                     cond,
                     invariants,
@@ -3221,6 +3344,7 @@ impl LowerCtx {
         };
         *var_types = saved;
         self.boxed_cells = saved_cells;
+        self.erased_ghost_locals = saved_ghost_locals;
         Block {
             stmts,
             tail,
@@ -3991,6 +4115,11 @@ impl LowerCtx {
                 let union_opt = self.unions.get(name).cloned();
                 let new_fields = fields
                     .iter()
+                    .filter(|(k, _)| {
+                        !rec_opt
+                            .as_ref()
+                            .is_some_and(|rec| rec.fields.iter().any(|f| f.name == *k && f.is_ghost))
+                    })
                     .map(|(k, v)| {
                         let f_expected = rec_opt
                             .as_ref()
@@ -6239,6 +6368,24 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
     }
     crate::linear_graph::lower(&mut expanded);
     crate::gpu_shader::inline_embedded_gpu_shaders(&mut expanded)?;
+    let ghost_plan = tenon_verify::ghost::collect_ghost_erasure_plan(&expanded)?;
+    let mut non_ghost_field_names: BTreeSet<String> = BTreeSet::new();
+    let mut all_ghost_field_names: BTreeSet<String> = BTreeSet::new();
+    for item in &expanded.items {
+        if let Item::Record(r) = item {
+            for f in &r.fields {
+                if f.is_ghost {
+                    all_ghost_field_names.insert(f.name.clone());
+                } else {
+                    non_ghost_field_names.insert(f.name.clone());
+                }
+            }
+        }
+    }
+    let ghost_only_field_names: BTreeSet<String> = all_ghost_field_names
+        .difference(&non_ghost_field_names)
+        .cloned()
+        .collect();
 
     let layout = LayoutEngine::from_program(&expanded);
     let comptime_ctx = ComptimeContext::from_program(&expanded);
@@ -6250,7 +6397,10 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
     let mut ctx = LowerCtx {
         alias_bases: BTreeMap::new(),
         type_aliases: BTreeMap::new(),
-        ghost_fns: BTreeSet::new(),
+        ghost_fns: ghost_plan.erased_spec_fns,
+        ghost_fields: ghost_plan.ghost_fields,
+        ghost_only_field_names,
+        erased_ghost_locals: BTreeSet::new(),
         infallible_casts,
         orig_program: expanded.clone(),
         records: BTreeMap::new(),
@@ -6331,7 +6481,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
                 ctx.interfaces.insert(iface.name.clone(), iface.clone());
             }
             Item::Fn(f) => {
-                if f.is_ghost {
+                if f.is_ghost || ctx.ghost_fns.contains(&f.name) {
                     ctx.ghost_fns.insert(f.name.clone());
                 } else if f.type_params.is_empty() {
                     ctx.fn_sigs.insert(f.name.clone(), f.clone());
@@ -6539,7 +6689,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
     for item in &expanded.items {
         match item {
             Item::Fn(f) => {
-                if !f.is_ghost && f.type_params.is_empty() {
+                if !f.is_ghost && !ctx.ghost_fns.contains(&f.name) && f.type_params.is_empty() {
                     final_items.push(Item::Fn(ctx.lower_fn(f)));
                 }
             }
@@ -6696,6 +6846,26 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
         }
         out_items.extend(rewritten_items);
         final_items = out_items;
+    }
+
+    // Pass 5: Erase all `ghost` fields (and any ghost-referencing `where` clauses) from runtime
+    // record layouts so Cranelift JIT, LLVM AOT, and Wasm emit zero bytes and zero instructions
+    // for ghost state.
+    if !ctx.ghost_fields.is_empty() {
+        for item in &mut final_items {
+            if let Item::Record(r) = item {
+                if r.fields.iter().any(|f| f.is_ghost) {
+                    r.fields.retain(|f| !f.is_ghost);
+                    r.where_clauses.retain(|w| {
+                        !tenon_verify::ghost::expr_references_ghost_field(
+                            w,
+                            &ctx.ghost_fields,
+                            Some(&r.name),
+                        )
+                    });
+                }
+            }
+        }
     }
 
     Ok(PreparedProgram {

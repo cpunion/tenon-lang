@@ -575,6 +575,9 @@ impl LayoutEngine {
         let mut fields = Vec::with_capacity(rec.fields.len());
 
         for f in &rec.fields {
+            if f.is_ghost {
+                continue;
+            }
             let (fsize, falign) = if is_c_repr {
                 self.size_and_align_depth(&f.ty, depth + 1)
             } else {

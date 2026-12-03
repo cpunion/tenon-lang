@@ -9073,12 +9073,18 @@ pub fn main() Int {{
 
     let eb_src = fs::read_to_string(&eb_path).unwrap();
     let eb_base = eb_src.split("pub fn main() Int {").next().unwrap();
+    // Production replay verifies all runtime business fields (with `ghost ever_settled` erased!):
+    // - `r1` (`init_eb_reopen_bug` on `ce_reopen_lit`): cancelled effect has its settled reservation
+    //   reopened (`!st.rsv_settled && st.rsv_hold == 20 && st.available == 80 && is_rsv_active(st.rsv_status)`).
+    // - `r2` (`init_eb_dup_settle_bug` on `ce_dup_lit`): double-charge yields `st.ledger_sum == 14`.
+    // - `r3` (`init_eb_safe` on `ce_dup_lit`): idempotent settle preserves `st.ledger_sum == 7`.
+    // - `r4` (`init_eb_safe` on `ce_lasso_lit`): WF-without-SF crash-loop leaves effect non-terminal.
     let eb_replay_src = format!(
         "{eb_base}
 pub fn main() Int {{
     let r1 = replay(init_eb_reopen_bug(), {ce_reopen_lit})
     let hit_reopen = match r1 {{
-        Ok(st) => if !settled_reservation_never_reopens(st) && st.ever_settled && st.rsv_hold == 20 {{ 1 }} else {{ 0 }}
+        Ok(st) => if !st.rsv_settled && st.rsv_hold == 20 && st.available == 80 && is_eff_cancelled(st.effect_state) && is_rsv_active(st.rsv_status) {{ 1 }} else {{ 0 }}
         Err(_) => 0
     }}
     let r2 = replay(init_eb_dup_settle_bug(), {ce_dup_lit})
@@ -9123,5 +9129,286 @@ pub fn main() Int {{
     assert!(
         eb_out.contains("main() => 1111") && eb_out.contains("live_objects=0"),
         "AOT effect_budget replay mismatch or leak: {eb_out}"
+    );
+}
+
+#[test]
+fn ghost_field_ever_settled_cranelift_and_llvm_erasure_and_business_state_replay() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let eb_path = repo_root.join("examples/protocols/effect_budget_protocol.tn");
+    let eb_src = fs::read_to_string(&eb_path).unwrap();
+    let eb_base = eb_src.split("pub fn main() Int {").next().unwrap();
+
+    // 1. Add a helper exposing `size_of[EffectBudget]()` plus full business-state checksum across
+    //    BOTH the safe SIGKILL-cutpoint trace AND the reopen-bug trace.
+    let probe_src = format!(
+        "{eb_base}
+pub pure fn pack_business_state(st EffectBudget) Int {{
+    let eff_code = match st.effect_state {{
+        EffNone => 0
+        EffPending => 1
+        EffDispatched => 2
+        EffSucceeded => 3
+        EffFailed => 4
+        EffCancelled => 5
+        EffUnknown => 6
+    }}
+    let rsv_code = match st.rsv_status {{
+        RsvNone => 0
+        RsvReserved => 1
+        RsvCommitted => 2
+        RsvReleased => 3
+        RsvExpired => 4
+    }}
+    let set_bit = if st.rsv_settled {{ 1 }} else {{ 0 }}
+    let w1 = st.worker_pc.get_or(1, 0)
+    let w2 = st.worker_pc.get_or(2, 0)
+    let p1 = st.available + st.rsv_hold * 1000 + st.ledger_sum * 100000
+    let p2 = set_bit * 10000000 + eff_code * 20000000 + rsv_code * 200000000
+    let p3 = (st.outbox.len() + st.settled_unmarked.len() * 10 + st.ledger.len() * 100 + st.business_winners.len() * 1000) * 1000000000
+    let p4 = (w1 + w2 * 10 + st.active_attempt * 100 + st.attempt_seq * 1000) * 10000000000000
+    p1 + p2 + p3 + p4
+}}
+
+pub pure fn eb_runtime_size() Int {{
+    size_of[EffectBudget]() as Int
+}}
+
+pub pure fn replay_eb(init EffectBudget, evs List[EffectEvent]) Result[EffectBudget, EffectReject] {{
+    var cur = init
+    for ev in evs {{
+        match cur.step(ev) {{
+            Ok(nxt) => {{ cur = nxt }}
+            Err(e) => {{ return Err(e) }}
+        }}
+    }}
+    Ok(cur)
+}}
+
+pub pure fn replay_safe_checksum() Int {{
+    let primary_item = pack_outbox(KIND_PRIMARY, 1, false, false)
+    let r = replay_eb(
+        init_eb_safe(),
+        [
+            CommitEffect,
+            ClaimPending(1),
+            WorkerConfirm(1),
+            WorkerLookupAndDispatch(1),
+            WorkerUpstreamComplete(1),
+            FlushSettle(primary_item),
+            CrashAfterSettleBeforeMark(primary_item),
+            FlushSettle(primary_item),
+            FlushMarkSettled(primary_item)
+        ]
+    )
+    match r {{
+        Ok(st) => pack_business_state(st)
+        Err(_) => -1
+    }}
+}}
+
+pub pure fn replay_reopen_bug_checksum() Int {{
+    let cancel_item = pack_outbox(KIND_CANCEL, 0, false, true)
+    let r = replay_eb(
+        init_eb_reopen_bug(),
+        [
+            CommitEffect,
+            ClaimPending(1),
+            CancelEffect,
+            FlushSettle(cancel_item),
+            WorkerConfirm(1)
+        ]
+    )
+    match r {{
+        Ok(st) => pack_business_state(st)
+        Err(_) => -2
+    }}
+}}
+
+pub pure fn replay_generic_matches() Int {{
+    let cancel_item = pack_outbox(KIND_CANCEL, 0, false, true)
+    let r = replay(
+        init_eb_reopen_bug(),
+        [
+            CommitEffect,
+            ClaimPending(1),
+            CancelEffect,
+            FlushSettle(cancel_item),
+            WorkerConfirm(1)
+        ]
+    )
+    match r {{
+        Ok(st) => pack_business_state(st)
+        Err(_) => -3
+    }}
+}}
+
+pub fn main() Int {{
+    let _ = print_int(eb_runtime_size())
+    let _ = print_int(replay_safe_checksum())
+    let _ = print_int(replay_reopen_bug_checksum())
+    let _ = print_int(replay_generic_matches())
+    eb_runtime_size()
+}}
+"
+    );
+
+    let tmp_path = repo_root.join(format!(
+        "examples/protocols/.tmp_eb_ghost_erasure_{}.tn",
+        std::process::id()
+    ));
+    fs::write(&tmp_path, &probe_src).unwrap();
+    let prog = tenon_syntax::load_package(&tmp_path, tenon_syntax::LoadMode::Production)
+        .expect("load ghost erasure probe");
+    let _ = fs::remove_file(&tmp_path);
+
+    let vrep = tenon_verify::check_program(&prog);
+    assert!(vrep.ok, "probe failed verification: {:?}", vrep.diagnostics);
+
+    // 2. Shared-MIR ground-truth business state (where `ever_settled` IS live in MIR!).
+    let mir = tenon_mir::lower_program_to_mir(&prog);
+    let mir_safe = tenon_mir::eval_mir_fn(&mir, "replay_safe_checksum", &[])
+        .expect("MIR eval replay_safe_checksum")
+        .as_i64()
+        .unwrap();
+    let mir_reopen = tenon_mir::eval_mir_fn(&mir, "replay_reopen_bug_checksum", &[])
+        .expect("MIR eval replay_reopen_bug_checksum")
+        .as_i64()
+        .unwrap();
+    assert!(mir_safe > 0 && mir_reopen > 0);
+
+    // 3. Control program with `ever_settled` completely absent (16 fields) to compare exact layout.
+    let mut control_prog = prog.clone();
+    for item in &mut control_prog.items {
+        if let tenon_syntax::Item::Record(r) = item {
+            if r.name == "EffectBudget" {
+                r.fields.retain(|f| f.name != "ever_settled");
+            }
+        }
+    }
+    let control_field_names: Vec<String> = control_prog
+        .items
+        .iter()
+        .find_map(|it| match it {
+            tenon_syntax::Item::Record(r) if r.name == "EffectBudget" => {
+                Some(r.fields.iter().map(|f| f.name.clone()).collect())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(control_field_names.len(), 16);
+    assert!(!control_field_names.contains(&"ever_settled".to_string()));
+
+    // 4. Cranelift JIT verification:
+    //    - Runtime `RecordLayout` has 16 fields (exact match with control, no `ever_settled`)!
+    //    - Spec-only `settled_reservation_never_reopens` is NOT compiled!
+    //    - `size_of[EffectBudget]() == 128` (16 * 8 bytes, not 17 * 8 = 136)!
+    //    - Replayed business state matches Shared-MIR bit-for-bit!
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile with ghost field");
+        let jit_fields = jit
+            .runtime_record_fields("EffectBudget")
+            .expect("EffectBudget runtime layout");
+        assert_eq!(
+            jit_fields,
+            control_field_names.as_slice(),
+            "Cranelift JIT runtime layout must strip `ghost ever_settled` completely"
+        );
+        assert!(
+            !jit.compiled_fns
+                .iter()
+                .any(|f| f == "settled_reservation_never_reopens"),
+            "spec-only ghost-observing predicate must be erased from Cranelift JIT"
+        );
+        assert_eq!(jit.call_0("eb_runtime_size").unwrap(), 128);
+        assert_eq!(jit.call_0("replay_safe_checksum").unwrap(), mir_safe);
+        assert_eq!(jit.call_0("replay_reopen_bug_checksum").unwrap(), mir_reopen);
+        assert_eq!(jit.call_0("replay_generic_matches").unwrap(), mir_reopen);
+    }
+
+    // 5. LLVM AOT verification:
+    //    - Emitted LLVM IR allocates 16 slots (`tenon_rc_alloc(..., i64 16)`), NOT 17!
+    //    - Zero occurrences of `ever_settled` or `settled_reservation_never_reopens` in LLVM IR!
+    //    - Native binary prints `128`, exact `mir_safe`, exact `mir_reopen`, and `live_objects=0`!
+    let ir = emit_llvm_ir(&prog).expect("emit LLVM IR with ghost field");
+    assert!(
+        !ir.contains("ever_settled"),
+        "ghost field `ever_settled` leaked into LLVM IR!"
+    );
+    assert!(
+        !ir.contains("settled_reservation_never_reopens"),
+        "spec-only ghost-observing predicate leaked into LLVM IR!"
+    );
+    let make_eb_idx = ir
+        .find("define internal i64 @tenon_fn_make_effect_budget(")
+        .expect("find make_effect_budget in LLVM IR");
+    let make_eb_slice = &ir[make_eb_idx..(make_eb_idx + 4096).min(ir.len())];
+    assert!(
+        make_eb_slice.contains("@tenon_rc_alloc(") && make_eb_slice.contains(", i64 16)"),
+        "expected EffectBudget LLVM allocation to use 16 runtime slots (erasing ever_settled), got:\n{}",
+        make_eb_slice
+    );
+    assert!(
+        !make_eb_slice.contains(", i64 17)"),
+        "EffectBudget LLVM allocation must NOT allocate 17 slots!"
+    );
+
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let aot_bin = std::env::temp_dir().join(format!("tenon_eb_ghost_aot_{}", std::process::id()));
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("LLVM AOT run");
+    let _ = fs::remove_file(&aot_bin);
+    assert!(run.status.success(), "LLVM AOT binary failed");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let expected_lines = [
+        "128".to_string(),
+        mir_safe.to_string(),
+        mir_reopen.to_string(),
+    ];
+    for expected in &expected_lines {
+        assert!(
+            stdout.lines().any(|l| l.trim() == expected),
+            "LLVM AOT output missing `{expected}`:\n{stdout}"
+        );
+    }
+    assert!(
+        stdout.contains("main() => 128") && stdout.contains("live_objects=0"),
+        "LLVM AOT return value or Perceus leak check failed:\n{stdout}"
+    );
+
+    // 6. Defense-in-depth: direct codegen on an unverified program that tries to read `st.ever_settled`
+    //    in production `main()` MUST be rejected fail-closed by BOTH Cranelift JIT AND LLVM AOT!
+    let illegal_src = format!(
+        "{eb_base}
+pub fn main() Int {{
+    let st = init_eb_safe()
+    if st.ever_settled {{ 1 }} else {{ 0 }}
+}}
+"
+    );
+    let bad_tmp = repo_root.join(format!(
+        "examples/protocols/.tmp_eb_ghost_illegal_{}.tn",
+        std::process::id()
+    ));
+    fs::write(&bad_tmp, &illegal_src).unwrap();
+    let bad_prog = tenon_syntax::load_package(&bad_tmp, tenon_syntax::LoadMode::Production)
+        .expect("load illegal ghost read");
+    let _ = fs::remove_file(&bad_tmp);
+    assert!(
+        crate::JitProgram::compile(&bad_prog).is_err(),
+        "Cranelift JIT must fail-closed on illegal production read of ghost field"
+    );
+    assert!(
+        emit_llvm_ir(&bad_prog).is_err(),
+        "LLVM AOT must fail-closed on illegal production read of ghost field"
     );
 }

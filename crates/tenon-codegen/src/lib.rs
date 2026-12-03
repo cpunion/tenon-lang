@@ -967,6 +967,7 @@ pub struct JitProgram {
     drop_registrations: Vec<(i64, usize, bool)>,
     pub compiled_fns: Vec<String>,
     pub derived_parsers: Vec<String>,
+    pub record_runtime_fields: BTreeMap<String, Vec<String>>,
 }
 
 fn program_calls_builtin(program: &Program, target: &str) -> bool {
@@ -2366,6 +2367,15 @@ impl JitProgram {
                 }
             }
         }
+        let record_runtime_fields: BTreeMap<String, Vec<String>> = records
+            .iter()
+            .map(|(name, rl)| {
+                (
+                    name.clone(),
+                    rl.fields.iter().map(|f| f.name.clone()).collect(),
+                )
+            })
+            .collect();
         let arena = std::sync::Arc::new(JitModuleArena {
             module: Some(module),
             _interned_strings: interned_strings,
@@ -2376,7 +2386,12 @@ impl JitProgram {
             drop_registrations,
             compiled_fns,
             derived_parsers,
+            record_runtime_fields,
         })
+    }
+
+    pub fn runtime_record_fields(&self, name: &str) -> Option<&[String]> {
+        self.record_runtime_fields.get(name).map(|v| v.as_slice())
     }
 
     pub fn call_0(&self, name: &str) -> Result<i64, String> {

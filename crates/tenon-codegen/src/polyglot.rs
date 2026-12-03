@@ -27,22 +27,25 @@ enum BridgeTy {
     Void,
 }
 
-fn collect_c_structs(program: &Program) -> Vec<&RecordDecl> {
+fn collect_c_structs(program: &Program) -> Vec<RecordDecl> {
     let mut out = Vec::new();
     for item in &program.items {
         if let Item::Record(r) = item {
             let exported = r.attrs.iter().any(|a| a.name == "export");
             let is_c = r.attrs.iter().any(|a| a.name == "repr" || a.name == "packed" || a.name == "align");
+            let rt_fields: Vec<FieldDecl> = r.fields.iter().filter(|f| !f.is_ghost).cloned().collect();
             if is_c
                 && (exported || (r.is_pub && is_user_source_file(program, r.span.file_id)))
                 && r.type_params.is_empty()
-                && !r.fields.is_empty()
-                && r.fields.iter().all(|f| {
+                && !rt_fields.is_empty()
+                && rt_fields.iter().all(|f| {
                     let tn = f.ty.display_name();
                     tenon_syntax::ScalarKind::from_name(&tn).is_some() || tn == "Bool"
                 })
             {
-                out.push(r);
+                let mut stripped = r.clone();
+                stripped.fields = rt_fields;
+                out.push(stripped);
             }
         }
     }
@@ -86,18 +89,21 @@ fn is_user_source_file(program: &Program, file_id: u32) -> bool {
         .is_some_and(|p| !p.contains("/std/") && !p.starts_with("std/"))
 }
 
-fn collect_export_records(program: &Program) -> Vec<&RecordDecl> {
+fn collect_export_records(program: &Program) -> Vec<RecordDecl> {
     let mut out = Vec::new();
     for item in &program.items {
         if let Item::Record(r) = item {
             let exported = r.attrs.iter().any(|a| a.name == "export");
             let is_c = r.attrs.iter().any(|a| a.name == "repr");
+            let rt_fields: Vec<FieldDecl> = r.fields.iter().filter(|f| !f.is_ghost).cloned().collect();
             if (exported || (r.is_pub && is_user_source_file(program, r.span.file_id)))
                 && !is_c
                 && r.type_params.is_empty()
-                && !r.fields.is_empty()
+                && !rt_fields.is_empty()
             {
-                out.push(r);
+                let mut stripped = r.clone();
+                stripped.fields = rt_fields;
+                out.push(stripped);
             }
         }
     }
