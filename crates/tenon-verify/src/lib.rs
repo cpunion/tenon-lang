@@ -8664,4 +8664,210 @@ pub fn bad_runtime_assert(s Ledger) Int {
             );
         }
     }
+
+    #[test]
+    fn unified_legacy_protocol_all_repo_examples_and_ghost_state_vars() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        // 1. Differential equivalence across ALL 5 real `protocol state_machine` declarations in the repo:
+        //    - examples/protocols/fenced_lease.tn (CustomFencedLease, QuotaBudgetProtocol)
+        //    - examples/agent/cli_agent.tn (TenonCliAgentFence)
+        //    - examples/dast_os_kernel/kernel_v2.tn (DastFencedTurnDAG, DastAttemptDualFence)
+        let proto_files = [
+            ("examples/protocols/fenced_lease.tn", 2usize),
+            ("examples/agent/cli_agent.tn", 1usize),
+            ("examples/dast_os_kernel/kernel_v2.tn", 2usize),
+        ];
+        let mut total_checked = 0usize;
+        for (rel, expected_cnt) in proto_files {
+            let src = std::fs::read_to_string(repo_root.join(rel))
+                .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+            let prog = parse(&src).unwrap_or_else(|e| panic!("parse {rel}: {e}"));
+            let protos: Vec<&tenon_syntax::ProtocolDecl> = prog
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    tenon_syntax::Item::Protocol(p) if !p.state_vars.is_empty() => Some(p),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(protos.len(), expected_cnt, "unexpected protocol count in {rel}");
+
+            for proto in protos {
+                total_checked += 1;
+                // Exact reachable-state & labeled-transition parity on baseline AND every fault!
+                let ast_safe = extract_ast_protocol_graph(proto, None).unwrap();
+                let mir_safe = extract_desugared_mir_protocol_graph(proto, None).unwrap();
+                assert_eq!(ast_safe.init, mir_safe.init, "{} init mismatch", proto.name);
+                assert_eq!(ast_safe.states, mir_safe.states, "{} safe states mismatch", proto.name);
+                assert_eq!(
+                    ast_safe.transitions, mir_safe.transitions,
+                    "{} safe transitions mismatch",
+                    proto.name
+                );
+
+                for fault in &proto.fault_actions {
+                    let ast_f = extract_ast_protocol_graph(proto, Some(fault)).unwrap();
+                    let mir_f = extract_desugared_mir_protocol_graph(proto, Some(fault)).unwrap();
+                    assert_eq!(
+                        ast_f.states, mir_f.states,
+                        "{}::{} states mismatch",
+                        proto.name, fault.name
+                    );
+                    assert_eq!(
+                        ast_f.transitions, mir_f.transitions,
+                        "{}::{} transitions mismatch",
+                        proto.name, fault.name
+                    );
+                }
+
+                // Unified `check_program_protocols` now executes directly through Shared-MIR and
+                // populates Tenon-replayable `counterexample_events` for every fault!
+                let single = tenon_syntax::Program {
+                    items: vec![tenon_syntax::Item::Protocol(proto.clone())],
+                    source_files: Vec::new(),
+                    file_packages: Vec::new(),
+                    test_file_ids: Vec::new(),
+                    build_config: std::collections::BTreeMap::new(),
+                    comptime_items: Vec::new(),
+                };
+                let mc = check_program_protocols(&single);
+                assert!(mc.ok, "unified MIR protocol check failed for {}: {:?}", proto.name, mc.cases);
+                assert_eq!(mc.cases[0].verdict, ModelCheckVerdict::ExhaustiveInModel);
+                assert_eq!(mc.cases[0].states_explored, ast_safe.states.len());
+                for fcase in &mc.cases[1..] {
+                    assert!(fcase.passed);
+                    assert_eq!(fcase.verdict, ModelCheckVerdict::CounterexampleFound);
+                    assert_eq!(fcase.fault_traversed, Some(true));
+                    assert!(
+                        !fcase.counterexample_events.is_empty(),
+                        "unified MIR protocol fault `{}` should emit replayable counterexample_events",
+                        fcase.case_name
+                    );
+                }
+            }
+        }
+        assert_eq!(total_checked, 5);
+
+        // 2. Sequential init dependency, zero-action protocol, undeclared update, and unknown @expects!
+        let seq_init = parse(r#"
+pub protocol state_machine SeqInit {
+    state {
+        a Int = 2
+        b Int = a + 3
+    }
+    action Bump when a < 4 {
+        a = a + 1
+        b = a + 4
+    }
+    laws {
+        invariant SumBound: b >= 5 && b <= 7
+    }
+}
+"#).unwrap();
+        let seq_rep = check_program_protocols(&seq_init);
+        assert!(seq_rep.ok, "sequential init protocol must pass: {:?}", seq_rep.cases);
+        assert_eq!(seq_rep.cases[0].states_explored, 3);
+
+        let bad_expects = parse(r#"
+pub protocol state_machine BadExpects {
+    state { x Int = 0 }
+    action Step when x < 1 { x = 1 }
+    @expects("NoSuchInvariant")
+    fault Break when x == 1 { x = 2 }
+    laws { invariant Small: x <= 1 }
+}
+"#).unwrap();
+        let be_rep = check_program_protocols(&bad_expects);
+        assert!(!be_rep.ok);
+        assert!(be_rep.cases[0].passed && be_rep.cases[0].verdict == ModelCheckVerdict::ExhaustiveInModel);
+        assert!(!be_rep.cases[1].passed && be_rep.cases[1].verdict == ModelCheckVerdict::Unknown);
+
+        let bad_upd = parse(r#"
+pub protocol state_machine BadUpdate {
+    state { x Int = 0 }
+    action Step when x < 1 { missing_var = 1 }
+    laws { invariant Small: x <= 1 }
+}
+"#).unwrap();
+        let bu_rep = check_program_protocols(&bad_upd);
+        assert!(!bu_rep.ok && bu_rep.cases[0].verdict == ModelCheckVerdict::Unknown);
+
+        // 3. `ghost` state variables inside `protocol state_machine`:
+        //    desugared directly to `record` `ghost` fields -> inherits `E0703` non-interference!
+        let proto_ghost_ok = parse(r#"
+pub protocol state_machine GhostHistoryProto {
+    state {
+        settled Bool = false
+        hold Int = 20
+        ghost ever_settled Bool = false
+    }
+    action Settle when !settled {
+        settled = true
+        hold = 0
+        ever_settled = ever_settled || true
+    }
+    @expects("SettledNeverReopens")
+    fault ReopenSettled when settled {
+        settled = false
+        hold = 20
+    }
+    laws {
+        invariant SettledNeverReopens: !ever_settled || (settled && hold == 0)
+    }
+}
+"#).unwrap();
+        let pg_ok_rep = check_program(&proto_ghost_ok);
+        assert!(pg_ok_rep.ok, "valid protocol with ghost state var must pass: {:?}", pg_ok_rep.diagnostics);
+        let pg_ok_mc = check_program_protocols(&proto_ghost_ok);
+        assert!(pg_ok_mc.ok && pg_ok_mc.cases[1].fault_traversed == Some(true));
+
+        let proto_ghost_bad_guard = parse(r#"
+pub protocol state_machine GhostBadGuard {
+    state {
+        settled Bool = false
+        ghost ever_settled Bool = false
+    }
+    action LeakGuard when !ever_settled {
+        settled = true
+        ever_settled = true
+    }
+    laws {
+        invariant Ok: !ever_settled || settled
+    }
+}
+"#).unwrap();
+        let pbg_rep = check_program(&proto_ghost_bad_guard);
+        assert!(
+            !pbg_rep.ok && pbg_rep.diagnostics.iter().any(|d| d.code == "E0703"),
+            "protocol action guard reading ghost var MUST fail with E0703, got: {:?}",
+            pbg_rep.diagnostics
+        );
+
+        let proto_ghost_bad_write = parse(r#"
+pub protocol state_machine GhostBadWrite {
+    state {
+        settled Bool = false
+        ghost ever_settled Bool = false
+    }
+    action LeakWrite when !settled {
+        settled = ever_settled
+        ever_settled = true
+    }
+    laws {
+        invariant Ok: !ever_settled || settled
+    }
+}
+"#).unwrap();
+        let pbw_rep = check_program(&proto_ghost_bad_write);
+        assert!(
+            !pbw_rep.ok && pbw_rep.diagnostics.iter().any(|d| d.code == "E0703"),
+            "protocol action writing ghost var into non-ghost var MUST fail with E0703, got: {:?}",
+            pbw_rep.diagnostics
+        );
+    }
 }
