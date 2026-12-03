@@ -440,35 +440,160 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 
 .pillars-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(17.5rem, 1fr));
-  gap: 1.25rem;
-  margin-top: 1.9rem;
+  grid-template-columns: repeat(auto-fit, minmax(21rem, 1fr));
+  gap: 1.45rem;
+  margin-top: 2rem;
 }
 .pillar-card {
   background: var(--paper);
   border: 1px solid var(--line);
-  border-radius: .65rem;
-  padding: 1.35rem 1.35rem 1.45rem;
+  border-radius: .7rem;
+  padding: 1.55rem 1.6rem 1.5rem;
   display: flex;
   flex-direction: column;
-  gap: .65rem;
+  gap: .8rem;
 }
 .section-white .pillar-card { background: var(--paper); }
 .pillar-card-white { background: var(--white); }
-.pillar-card h3 { font-size: 1.18rem; font-weight: 760; letter-spacing: -.022em; }
-.pillar-card p { color: var(--muted); font-size: .95rem; }
+.pillar-card h3 { font-size: 1.2rem; font-weight: 760; letter-spacing: -.022em; }
+.pillar-lead { color: var(--ink); font-size: .98rem; line-height: 1.55; }
+.pillar-card p { color: var(--muted); font-size: .95rem; line-height: 1.6; }
+.pillar-points {
+  list-style: none;
+  margin: .15rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: .45rem;
+  font-size: .9rem;
+  color: var(--muted);
+}
+.pillar-points li {
+  position: relative;
+  padding-left: 1.05rem;
+  line-height: 1.5;
+}
+.pillar-points li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: .58em;
+  width: .38rem;
+  height: .38rem;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.pillar-points code, .ladder-step code {
+  font-size: .86em;
+  background: var(--paper-alt);
+  color: var(--ink);
+  padding: .08rem .32rem;
+  border-radius: .24rem;
+}
 .pillar-card .card-foot {
   margin-top: auto;
-  padding-top: .7rem;
+  padding-top: .85rem;
   border-top: 1px solid var(--line);
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: .6rem;
-  font-size: .85rem;
+  font-size: .86rem;
 }
 .pillar-card .card-foot a { color: var(--accent-dark); font-weight: 680; text-decoration: none; }
 .pillar-card .card-foot a:hover { text-decoration: underline; }
+
+/* Progressive Formalism Ladder (scannable horizontal/stacked rows) */
+.ladder-list {
+  display: grid;
+  gap: .95rem;
+  margin-top: 1.85rem;
+}
+.ladder-step {
+  display: grid;
+  grid-template-columns: 9.5rem minmax(0, 1fr) minmax(16rem, .95fr);
+  align-items: center;
+  gap: 1.35rem;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  padding: 1.2rem 1.45rem;
+}
+.ladder-level { display: grid; gap: .3rem; align-content: center; }
+.ladder-step h3 { font-size: 1.12rem; font-weight: 760; letter-spacing: -.02em; }
+.ladder-step p { margin-top: .28rem; color: var(--muted); font-size: .93rem; line-height: 1.55; }
+.ladder-snippet {
+  background: var(--terminal);
+  color: var(--terminal-text);
+  border-radius: .48rem;
+  padding: .68rem .9rem;
+  font-family: var(--mono);
+  font-size: .8rem;
+  line-height: 1.55;
+  overflow-x: auto;
+}
+.ladder-snippet code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  font-size: inherit;
+}
+
+/* Spacious Stdlib Directory Grid & Module Chips */
+.stdlib-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(23.5rem, 1fr));
+  gap: 1.35rem;
+  margin-top: 1.6rem;
+}
+.stdlib-card {
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: .7rem;
+  padding: 1.4rem 1.5rem 1.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: .85rem;
+}
+.stdlib-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.stdlib-head a {
+  font-size: .84rem;
+  font-weight: 680;
+  color: var(--accent-dark);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.stdlib-head a:hover { text-decoration: underline; }
+.stdlib-card h3 { font-size: 1.12rem; font-weight: 750; letter-spacing: -.018em; }
+.stdlib-summary { color: var(--muted); font-size: .94rem; line-height: 1.55; }
+.mod-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  margin-top: auto;
+  padding-top: .75rem;
+  border-top: 1px solid var(--line);
+}
+.mod-pill {
+  display: inline-block;
+  font-family: var(--mono);
+  font-size: .78rem;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: .34rem;
+  padding: .2rem .52rem;
+  text-decoration: none;
+}
+.mod-pill:hover {
+  background: var(--soft-accent);
+  border-color: #dfbaa4;
+  color: var(--accent-dark);
+}
 
 .language-token, .badge {
   display: inline-flex;
@@ -787,6 +912,7 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
   .guide-layout { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; }
   .guide-aside { display: none; }
   .examples-layout { grid-template-columns: minmax(0, 1fr); }
+  .ladder-step { grid-template-columns: minmax(0, 1fr); gap: .8rem; }
 }
 @media (max-width: 38rem) {
   .container, .container-wide { width: calc(100% - 1.8rem); }

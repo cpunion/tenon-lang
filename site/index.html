@@ -97,25 +97,35 @@
       <div class="container">
         <div class="section-intro">
           <h2>Five orthogonal capabilities, one unified core</h2>
-          <p>Every feature in Tenon is designed to compose cleanly without forcing proof boilerplate onto everyday code — and every syntax construct maps to one shared typed SSA MIR.</p>
+          <p>Adopt each capability independently — everyday code stays clean, and every layer compiles through one shared typed MIR.</p>
         </div>
         <div class="pillars-grid">
           <article class="pillar-card">
             <span class="language-token">where · requires · ensures</span>
-            <h3>1. Progressive Refinement Contracts</h3>
-            <p>Attach domain predicates directly to types, records, and function signatures. Fast algebraic proofs discharge in microseconds in <strong>L0</strong>; non-linear or dependent obligations escalate automatically to <strong>L1 Z3/cvc5</strong> with independent replayable <code>.smt2</code> proof certificates.</p>
+            <h3>1. Refinement Contracts</h3>
+            <p class="pillar-lead">Encode domain rules directly in types and catch violations before runtime.</p>
+            <ul class="pillar-points">
+              <li>Instant <strong>L0</strong> algebraic proofs in milliseconds</li>
+              <li>Fail-closed <strong>L1 Z3 / cvc5</strong> with replayable <code>.smt2</code> certificates</li>
+              <li>Automatically eliminates runtime bounds &amp; overflow checks</li>
+            </ul>
             <div class="card-foot">
-              <a href="./cookbook/#refinements">See recipe</a>
+              <a href="./cookbook/#refinements">Recipe</a>
               <a href="./playground/#preset=date-record">Try Date in WASM &rarr;</a>
             </div>
           </article>
 
           <article class="pillar-card">
             <span class="language-token">StateMachine · @model_check · ghost</span>
-            <h3>2. Code-as-Verification (Zero TLA+ Drift)</h3>
-            <p>Exhaustively model-check the exact <code>impl StateMachine</code> MIR that runs in production — safety BFS, Tarjan-SCC <code>WF</code>/<code>SF</code> temporal liveness, paired negative controls (<code>fault_traversed</code>), and <code>ghost</code> history fields enforced by <code>E0703</code> and erased to <strong>0 bytes</strong> at runtime.</p>
+            <h3>2. Code-as-Verification</h3>
+            <p class="pillar-lead">Model-check the exact production MIR — zero TLA+ drift.</p>
+            <ul class="pillar-points">
+              <li>Exhaustive BFS safety &amp; Tarjan-SCC <code>WF</code>/<code>SF</code> liveness</li>
+              <li>Paired negative controls verify <code>fault_traversed</code></li>
+              <li>Erased <code>ghost</code> fields: <code>0 B</code> at runtime, enforced by <code>E0703</code></li>
+            </ul>
             <div class="card-foot">
-              <a href="./cookbook/#state-machine">See recipe</a>
+              <a href="./cookbook/#state-machine">Recipe</a>
               <a href="./playground/#preset=state-machine">Model-check in WASM &rarr;</a>
             </div>
           </article>
@@ -123,27 +133,42 @@
           <article class="pillar-card">
             <span class="language-token">Perceus RC · @fip · @repr(C)</span>
             <h3>3. Zero-GC Systems &amp; Self-Hosting</h3>
-            <p>Deterministic Perceus reference counting with compile-time reuse (<code>@fip</code>), escape-analyzed stack promotion, <code>@no_heap_alloc</code>, <code>@arena</code>, C-ABI <code>@repr(C)</code>/<code>bitfield</code>, Cranelift JIT + LLVM AOT, and a bit-exact <strong>Stage-3 &rarr; Stage-4 self-hosted compiler</strong> (0% Rust).</p>
+            <p class="pillar-lead">C-class speed and 33 KB binaries without GC pauses or lifetime syntax.</p>
+            <ul class="pillar-points">
+              <li>Deterministic Perceus RC with <code>@fip</code> in-place reuse</li>
+              <li><code>@no_heap_alloc</code>, <code>@arena</code>, C-ABI <code>@repr(C)</code> &amp; SIMD</li>
+              <li>Cranelift JIT, LLVM AOT, Wasm32 &amp; Stage-3/4 self-hosted (0% Rust)</li>
+            </ul>
             <div class="card-foot">
-              <a href="./spec/#systems">Systems spec</a>
+              <a href="./spec/#values">Systems spec</a>
               <a href="./playground/#preset=zero-gc-systems">Run in WASM &rarr;</a>
             </div>
           </article>
 
           <article class="pillar-card">
             <span class="language-token">@kernel · @gpu_graph · GpuModule</span>
-            <h3>4. Verified Single-Source GPU &amp; Multimodal AI</h3>
-            <p>Write GPU kernels once in Tenon (verified for bounds and write-disjointness) and compile to <strong>Metal, CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP</strong>. Powers a 1.15 MiB unified native binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with zero Python runtime.</p>
+            <h3>4. Single-Source GPU &amp; Multimodal AI</h3>
+            <p class="pillar-lead">Write compute kernels once and target five GPU backends natively.</p>
+            <ul class="pillar-points">
+              <li>Static bounds &amp; cross-thread write-disjointness proofs</li>
+              <li>Emits Metal, CUDA, Vulkan SPIR-V, WGSL &amp; ROCm HIP</li>
+              <li>1.16 MiB Pure-Tenon binary runs LLM, ASR, TTS &amp; VLM</li>
+            </ul>
             <div class="card-foot">
-              <a href="#benchmarks">See benchmarks</a>
+              <a href="#benchmarks">Benchmarks</a>
               <a href="./cookbook/#gpu">GPU recipe &rarr;</a>
             </div>
           </article>
 
           <article class="pillar-card">
-            <span class="language-token">evolution · DLPack · C++17 · Rust</span>
-            <h3>5. Schema Evolution Lenses &amp; Polyglot FFI</h3>
-            <p>Prove lossless bidirectional record migrations across schema versions (<code>evolution</code> lenses + expand/contract SQL), prevent deadlocks statically via <code>lock_lattice</code>, and export zero-copy N-D DLPack Python, C++17, Safe Rust, and ABI JSON bindings.</p>
+            <span class="language-token">evolution · lock_lattice · FFI</span>
+            <h3>5. Schema Lenses &amp; Polyglot FFI</h3>
+            <p class="pillar-lead">Safe upgrades across services, databases, and host languages.</p>
+            <ul class="pillar-points">
+              <li>SMT-proved bidirectional <code>evolution</code> migrations &amp; SQL</li>
+              <li>Static deadlock freedom via <code>lock_lattice</code></li>
+              <li>Zero-copy Python N-D DLPack, C++17, Safe Rust &amp; ABI JSON</li>
+            </ul>
             <div class="card-foot">
               <a href="./cookbook/#evolution">Evolution recipe</a>
               <a href="./playground/#preset=protocol-desugar">Try lock_lattice &rarr;</a>
@@ -311,28 +336,47 @@
       <div class="container">
         <div class="section-intro">
           <h2>Progressive formalism: pay only for what you prove</h2>
-          <p>Ordinary developers never fight a theorem prover. Formal specialists unlock full TLA+-class state-machine safety, liveness, and erased ghost history without leaving the language.</p>
+          <p>Start with clean everyday code. Add stronger static guarantees only on the modules that need them.</p>
         </div>
-        <div class="pillars-grid">
-          <article class="pillar-card">
-            <span class="badge badge-neutral">Level 0 · Everyday Code</span>
-            <h3>Zero Extra Syntax</h3>
-            <p>Write clean records, enums, exhaustive <code>match</code>, value-semantic collections, and <code>mutate</code> blocks. Automatic Perceus memory safety, overflow-aware checks, and exhaustive matching work out of the box.</p>
+        <div class="ladder-list">
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-neutral">Level 0</span><span style="font-size:.82rem;color:var(--muted);">Everyday Code</span></div>
+            <div>
+              <h3>Zero Extra Syntax</h3>
+              <p>Ordinary records, enums, exhaustive <code>match</code>, and <code>mutate</code> — with automatic zero-GC Perceus memory safety.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">var next = cart
+mutate next { next.total = total }</code></pre>
           </article>
-          <article class="pillar-card">
-            <span class="badge badge-ok">Level 1 · Local Contracts</span>
-            <h3><code>where</code>, <code>requires</code>, <code>ensures</code></h3>
-            <p>Add domain invariants like <code>Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100</code>. Discharged automatically via L0 algebra + L1 Z3/cvc5; also eliminates runtime bounds checks in Cranelift and LLVM.</p>
+
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-ok">Level 1</span><span style="font-size:.82rem;color:var(--muted);">Local Contracts</span></div>
+            <div>
+              <h3>Types That Enforce Invariants</h3>
+              <p>Add <code>where</code>, <code>requires</code>, and <code>ensures</code> to prove bounds and ranges in L0 / Z3 before runtime.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">type Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100
+pure fn remaining(used Percent) Percent { 100 - used }</code></pre>
           </article>
-          <article class="pillar-card">
-            <span class="badge badge-info">Level 2 · Protocol &amp; Ghost</span>
-            <h3><code>StateMachine</code> + <code>@model_check</code></h3>
-            <p>Exhaustively check multi-worker interleavings, crash cutpoints, <code>WF</code>/<code>SF</code> liveness, and <code>ghost</code> history invariants on the exact production MIR — with paired negative controls proving invariants aren't vacuous.</p>
+
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-info">Level 2</span><span style="font-size:.82rem;color:var(--muted);">Protocols &amp; Ghost</span></div>
+            <div>
+              <h3>Executable Model Checking</h3>
+              <p>Exhaustively verify concurrency, crashes, <code>WF</code>/<code>SF</code> liveness, and erased <code>ghost</code> history on production MIR.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">ghost ever_settled Bool  // 0 B runtime, checked by E0703
+@model_check(init = init_safe, invariants = [safe_inv])</code></pre>
           </article>
-          <article class="pillar-card">
-            <span class="badge badge-warn">Level 3 · Hardware &amp; Proof Audit</span>
-            <h3><code>@kernel</code>, <code>@fip</code>, <code>verify-proofs</code></h3>
-            <p>Compile verified GPU kernels to 5 backends, enforce constant-space functional-in-place reuse (<code>@fip</code>), and independently replay exported <code>.smt2</code> proof certificates with Z3 or cvc5.</p>
+
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-warn">Level 3</span><span style="font-size:.82rem;color:var(--muted);">Hardware &amp; Audit</span></div>
+            <div>
+              <h3>Verified Kernels &amp; Proof Certificates</h3>
+              <p>Prove GPU write-disjointness, constant-space <code>@fip</code> reuse, and independently replay <code>.smt2</code> proofs.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">@kernel(grid_x = 8, group_x = 4)
+pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
           </article>
         </div>
       </div>
