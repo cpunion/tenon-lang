@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 455" width="980" height="455" role="img" aria-label="Tenon vs C, Rust, and Go CPU benchmark runtime and binary size comparison">
+<rect x="0.5" y="0.5" width="979" height="454" rx="12" fill="#f8f7f3" stroke="#d9dbd1"/>
+<text x="26" y="34" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="750" fill="#20241d">Systems Language Performance — Tenon vs C, Rust &amp; Go (Apple M4 Max)</text>
+<text x="26" y="54" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12" fill="#50574a">LLVM -O3 ThinLTO with L0/L1 static verification &amp; Perceus live_objects = 0 · benchmarks/README.md</text>
+<rect x="540" y="22" width="11" height="11" rx="2.5" fill="#a9441d"/>
+<text x="556" y="32" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#20241d">Tenon -O3</text>
+<rect x="648" y="22" width="11" height="11" rx="2.5" fill="#3d4a3a"/>
+<text x="664" y="32" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#20241d">C (clang -O3)</text>
+<rect x="756" y="22" width="11" height="11" rx="2.5" fill="#768471"/>
+<text x="772" y="32" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#20241d">Rust -O3</text>
+<rect x="864" y="22" width="11" height="11" rx="2.5" fill="#b2baa9"/>
+<text x="880" y="32" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="600" fill="#20241d">Go 1.27</text>
+<rect x="24" y="72" width="600" height="360" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
+<text x="40" y="96" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#20241d">Execution Time Relative to C (1.00× = C -O3 · lower is faster)</text>
+<line x1="198.0" y1="108" x2="198.0" y2="404" stroke="#e8e9e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="198.0" y="420" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" fill="#50574a">0.0×</text>
+<line x1="270.5" y1="108" x2="270.5" y2="404" stroke="#e8e9e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="270.5" y="420" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" fill="#50574a">0.5×</text>
+<line x1="343.0" y1="108" x2="343.0" y2="404" stroke="#c98b72" stroke-width="1.4"/>
+<text x="343.0" y="420" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" fill="#50574a">1.0×</text>
+<line x1="415.5" y1="108" x2="415.5" y2="404" stroke="#e8e9e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="415.5" y="420" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" fill="#50574a">1.5×</text>
+<line x1="488.0" y1="108" x2="488.0" y2="404" stroke="#e8e9e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="488.0" y="420" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" fill="#50574a">2.0×</text>
+<line x1="560.5" y1="108" x2="560.5" y2="404" stroke="#e8e9e1" stroke-width="1" stroke-dasharray="3,3"/>
+<text x="560.5" y="420" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="10.5" fill="#50574a">2.5×</text>
+<text x="190" y="137" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600" fill="#20241d">05_json (5k nested)</text>
+<rect x="198" y="118" width="142.1" height="7" rx="2" fill="#a9441d"/>
+<text x="345.1" y="124.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">0.98×</text>
+<rect x="198" y="127" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="136" width="145.0" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="145" width="353.8" height="7" rx="2" fill="#b2baa9"/>
+<text x="556.8" y="151.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#50574a">2.44×</text>
+<text x="190" y="178" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600" fill="#20241d">06_dyn_dispatch (5M)</text>
+<rect x="198" y="159" width="143.5" height="7" rx="2" fill="#a9441d"/>
+<text x="346.5" y="165.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">0.99×</text>
+<rect x="198" y="168" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="177" width="152.2" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="186" width="204.4" height="7" rx="2" fill="#b2baa9"/>
+<text x="407.4" y="192.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#50574a">1.41×</text>
+<text x="190" y="219" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600" fill="#20241d">09_mpmc_threads (4T)</text>
+<rect x="198" y="200" width="145.0" height="7" rx="2" fill="#a9441d"/>
+<text x="348.0" y="206.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">1.00×</text>
+<rect x="198" y="209" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="218" width="145.0" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="227" width="204.4" height="7" rx="2" fill="#b2baa9"/>
+<text x="407.4" y="233.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#50574a">1.41×</text>
+<text x="190" y="260" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600" fill="#20241d">01_fib(40) @no_heap</text>
+<rect x="198" y="241" width="140.6" height="7" rx="2" fill="#a9441d"/>
+<text x="343.6" y="247.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">0.97×</text>
+<rect x="198" y="250" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="259" width="143.5" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="268" width="188.5" height="7" rx="2" fill="#b2baa9"/>
+<text x="391.5" y="274.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#50574a">1.30×</text>
+<text x="190" y="301" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600" fill="#20241d">04_hashmap (50k Map)</text>
+<rect x="198" y="282" width="142.1" height="7" rx="2" fill="#a9441d"/>
+<text x="345.1" y="288.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">0.98×</text>
+<rect x="198" y="291" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="300" width="134.8" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="309" width="146.5" height="7" rx="2" fill="#b2baa9"/>
+<text x="190" y="342" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="600" fill="#20241d">07_simd_dot (51.2M)</text>
+<rect x="198" y="323" width="147.9" height="7" rx="2" fill="#a9441d"/>
+<text x="350.9" y="329.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">1.02×</text>
+<rect x="198" y="332" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="341" width="152.2" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="350" width="153.7" height="7" rx="2" fill="#b2baa9"/>
+<line x1="36" y1="358" x2="610" y2="358" stroke="#d9dbd1" stroke-width="1"/>
+<text x="190" y="387" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="750" fill="#20241d">Geo-Mean (all 9)</text>
+<rect x="198" y="368" width="145.0" height="7" rx="2" fill="#a9441d"/>
+<text x="348.0" y="374.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#a9441d">1.00×</text>
+<rect x="198" y="377" width="145.0" height="7" rx="2" fill="#3d4a3a"/>
+<rect x="198" y="386" width="145.0" height="7" rx="2" fill="#768471"/>
+<rect x="198" y="395" width="187.1" height="7" rx="2" fill="#b2baa9"/>
+<text x="390.1" y="401.5" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="9.5" font-weight="700" fill="#50574a">1.29×</text>
+<rect x="640" y="72" width="316" height="360" rx="8" fill="#ffffff" stroke="#d9dbd1"/>
+<text x="656" y="96" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="13.5" font-weight="700" fill="#20241d">Native Binary Size (lower is smaller)</text>
+<text x="656" y="114" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#50574a">Same compute &amp; stdlib workloads (KB, log-scaled)</text>
+<text x="656" y="138" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="650" fill="#20241d">C (-O3)</text>
+<text x="926" y="138" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700" fill="#50574a">33 KB</text>
+<rect x="656" y="144" width="270" height="15" rx="3.5" fill="#e8e9e1"/>
+<rect x="656" y="144" width="115.7" height="15" rx="3.5" fill="#3d4a3a"/>
+<text x="656" y="190" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="650" fill="#20241d">Tenon (-O3 ThinLTO)</text>
+<text x="926" y="190" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700" fill="#a9441d">33–51 KB</text>
+<rect x="656" y="196" width="270" height="15" rx="3.5" fill="#e8e9e1"/>
+<rect x="656" y="196" width="117.3" height="15" rx="3.5" fill="#a9441d"/>
+<text x="656" y="242" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="650" fill="#20241d">Tenon HTTP Server</text>
+<text x="926" y="242" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700" fill="#50574a">88.9 KB</text>
+<rect x="656" y="248" width="270" height="15" rx="3.5" fill="#e8e9e1"/>
+<rect x="656" y="248" width="148.5" height="15" rx="3.5" fill="#c65c32"/>
+<text x="656" y="294" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="650" fill="#20241d">Rust (-O3)</text>
+<text x="926" y="294" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700" fill="#50574a">460–481 KB</text>
+<rect x="656" y="300" width="270" height="15" rx="3.5" fill="#e8e9e1"/>
+<rect x="656" y="300" width="203.6" height="15" rx="3.5" fill="#768471"/>
+<text x="656" y="346" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11.5" font-weight="650" fill="#20241d">Go 1.27</text>
+<text x="926" y="346" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700" fill="#50574a">2.4–3.7 MB</text>
+<rect x="656" y="352" width="270" height="15" rx="3.5" fill="#e8e9e1"/>
+<rect x="656" y="352" width="262.6" height="15" rx="3.5" fill="#b2baa9"/>
+<rect x="656" y="394" width="284" height="26" rx="5" fill="#fae9de"/>
+<text x="798" y="411" text-anchor="middle" font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="700" fill="#893613">HTTP/1.1 Loopback: 59.6k req/s · 88.9 KB binary</text>
+</svg>

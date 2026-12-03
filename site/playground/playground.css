@@ -121,22 +121,49 @@
   overflow: hidden;
   white-space: pre;
 }
+.pg-code-stack {
+  position: relative;
+  min-width: 0;
+  min-height: 29rem;
+  height: 100%;
+  overflow: hidden;
+  background: var(--terminal);
+}
+.pg-highlight,
 .pg-textarea {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
-  min-height: 29rem;
-  resize: none;
+  margin: 0;
   border: 0;
   padding: .95rem 1.05rem;
-  background: var(--terminal);
-  color: var(--terminal-text);
   font-family: var(--mono);
   font-size: .84rem;
   line-height: 1.62;
+  letter-spacing: 0;
   tab-size: 4;
   white-space: pre;
   overflow: auto;
+  box-sizing: border-box;
+}
+.pg-highlight {
+  pointer-events: none;
+  color: var(--terminal-text);
+  background: transparent;
+  overflow: hidden;
+}
+.pg-textarea {
+  resize: none;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: #f7bb94;
   outline: none;
+}
+.pg-textarea::selection {
+  background: #f0aa7640;
+  color: transparent;
 }
 .pg-textarea:focus-visible { outline: inset 2px solid #d26832; }
 
@@ -288,5 +315,5 @@
     min-height: auto;
   }
   .pg-editor-pane { border-right: 0; border-bottom: 1px solid var(--terminal-border); }
-  .pg-editor-wrap, .pg-textarea { min-height: 22rem; }
+  .pg-editor-wrap, .pg-code-stack, .pg-textarea { min-height: 22rem; }
 }

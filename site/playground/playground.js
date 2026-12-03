@@ -4,6 +4,7 @@
 
   const presets = window.TENON_PRESETS || [];
   const editor = document.getElementById("pg-editor");
+  const highlightEl = document.getElementById("pg-highlight");
   const gutter = document.getElementById("pg-gutter");
   const presetSelect = document.getElementById("pg-preset");
   const presetDesc = document.getElementById("pg-preset-desc");
@@ -23,6 +24,19 @@
       .replace(/"/g, "&quot;");
   }
 
+  function syncHighlight() {
+    if (!highlightEl) return;
+    // Append trailing space when ending with newline so final empty line matches textarea height
+    const raw = editor.value.endsWith("\n") ? editor.value + " " : editor.value;
+    if (window.TenonHighlight) {
+      highlightEl.innerHTML = window.TenonHighlight.highlight(raw, "tenon");
+    } else {
+      highlightEl.textContent = raw;
+    }
+    highlightEl.scrollTop = editor.scrollTop;
+    highlightEl.scrollLeft = editor.scrollLeft;
+  }
+
   function updateGutter() {
     const lines = editor.value.split("\n").length;
     let out = "";
@@ -31,6 +45,7 @@
     }
     gutter.textContent = out;
     gutter.scrollTop = editor.scrollTop;
+    syncHighlight();
   }
 
   function updateCursor() {
@@ -53,6 +68,10 @@
     const approxLineH = 21.5;
     editor.scrollTop = Math.max(0, (target - 5) * approxLineH);
     gutter.scrollTop = editor.scrollTop;
+    if (highlightEl) {
+      highlightEl.scrollTop = editor.scrollTop;
+      highlightEl.scrollLeft = editor.scrollLeft;
+    }
     updateCursor();
   }
 
@@ -242,11 +261,12 @@
         </div>`;
         return;
       }
+      const hlTla = (s) => (window.TenonHighlight ? window.TenonHighlight.highlight(s, "tla") : esc(s));
       const blocks = specs.map((s) => `<div class="pg-card">
         <div class="pg-card-head"><span>${esc(s.name)}.tla</span><span class="badge badge-info">TLA+ Spec</span></div>
-        <pre class="pg-code-out">${esc(s.tla)}</pre>
+        <pre class="pg-code-out">${hlTla(s.tla)}</pre>
         <div class="pg-card-head" style="border-top:1px solid var(--line);"><span>${esc(s.name)}.cfg</span><span class="badge badge-neutral">TLC Config</span></div>
-        <pre class="pg-code-out">${esc(s.cfg)}</pre>
+        <pre class="pg-code-out">${hlTla(s.cfg)}</pre>
       </div>`).join("");
       outputEl.innerHTML = `<div class="pg-banner" data-verdict="ok">
         <strong>Exported ${specs.length} TLA+ specification(s)</strong>
@@ -265,7 +285,7 @@
         ${renderGhostRecords(summary.ghost_records)}
         ${res.mir_text ? `<div class="pg-card">
           <div class="pg-card-head"><span>Unified Shared-MIR (SSA CFG)</span><span class="badge badge-ok">verify_mir_program: PASS</span></div>
-          <pre class="pg-code-out">${esc(res.mir_text)}</pre>
+          <pre class="pg-code-out">${window.TenonHighlight ? window.TenonHighlight.highlight(res.mir_text, "mir") : esc(res.mir_text)}</pre>
         </div>` : ""}`;
       return;
     }
@@ -404,7 +424,13 @@
 
   // Editor ergonomics: line numbers, scroll sync, Tab indent, shortcuts
   editor.addEventListener("input", () => { updateGutter(); updateCursor(); });
-  editor.addEventListener("scroll", () => { gutter.scrollTop = editor.scrollTop; });
+  editor.addEventListener("scroll", () => {
+    gutter.scrollTop = editor.scrollTop;
+    if (highlightEl) {
+      highlightEl.scrollTop = editor.scrollTop;
+      highlightEl.scrollLeft = editor.scrollLeft;
+    }
+  });
   editor.addEventListener("click", updateCursor);
   editor.addEventListener("keyup", updateCursor);
   editor.addEventListener("keydown", (e) => {
