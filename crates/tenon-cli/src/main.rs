@@ -1067,10 +1067,11 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
     );
     for c in &report.cases {
         let status = if c.passed { "PASS" } else { "FAIL" };
-        let kind = if c.expect_violation {
-            "negative-control"
-        } else {
-            "safety-proof"
+        let kind = match (c.expect_violation, c.fault_traversed) {
+            (true, Some(true)) => "negative-control, fault-traversed",
+            (true, Some(false)) => "negative-control, fault-not-traversed",
+            (true, None) => "expected-counterexample",
+            (false, _) => "safety-proof",
         };
         println!(
             "  [{} | {}] {} :: {} ({}) — {} states explored",

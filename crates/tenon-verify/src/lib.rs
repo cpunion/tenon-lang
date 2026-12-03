@@ -36,9 +36,10 @@ pub use smt::{
 };
 pub use modelcheck::{
     FairnessConstraint, FairnessKind, LabeledEdge, LassoCounterexample, LivenessCheckResult,
-    ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict, TraceEvent,
-    TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
-    check_program_protocols, export_program_tla_specs, export_tla_specs,
+    ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict, ProtocolTransitionGraph,
+    TraceEvent, TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
+    check_program_protocols, desugar_protocol_to_state_machine, export_program_tla_specs,
+    export_tla_specs, extract_ast_protocol_graph, extract_desugared_mir_protocol_graph,
     find_fair_liveness_counterexample, replay_trace_jsonl_file, run_all_protocol_checks,
     verify_runtime_trace,
 };
@@ -8130,5 +8131,266 @@ pure fn bad_fair_check() Bool { true }
             "unknown fairness target must fail closed with E0951: {:?}",
             bad_fair_v.diagnostics
         );
+    }
+
+    #[test]
+    fn p0_modelcheck_negative_control_vs_fault_traversed_semantics() {
+        // 1. Exact user repro: standalone `@model_check(..., expect_violation = "non_neg")`
+        //    with NO paired baseline and Init ALREADY violating `non_neg` (0 steps executed).
+        //    `expect_violation` accurately means "found specified counterexample", so
+        //    `passed == true` AND `fault_traversed == None` (NEVER fabricated `Some(true)`!).
+        let init_broken_standalone = r#"
+enum Ev { Inc }
+enum Rej { No }
+record Counter { n Int }
+impl Counter {
+    pure fn step(self, ev Ev) Result[Counter, Rej] {
+        match ev { Inc => Ok(Counter { n = self.n + 1 }) }
+    }
+}
+pure fn bad_init() Counter { Counter { n = -1 } }
+pure fn evs() List[Ev] { [Inc] }
+pure fn non_neg(c Counter) Bool { c.n >= 0 }
+
+@model_check(init = bad_init, events = evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+pure fn only_negative_init_violates() Bool { true }
+"#;
+        let p1 = parse(init_broken_standalone).unwrap();
+        let mc1 = check_program_protocols(&p1);
+        assert!(mc1.ok, "standalone expect_violation finding Init violation must pass as expected-counterexample: {:?}", mc1.cases);
+        let c1 = &mc1.cases[0];
+        assert_eq!(c1.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert!(c1.passed);
+        assert_eq!(c1.violated_invariant.as_deref(), Some("non_neg"));
+        assert!(c1.counterexample_events.is_empty(), "0 steps executed at Init");
+        assert_eq!(
+            c1.fault_traversed, None,
+            "standalone expect_violation without paired baseline MUST NOT claim fault_traversed=Some(true)"
+        );
+
+        // 2. Paired `baseline = safe_base` where mutated Init ALREADY violates `non_neg` (0 steps!):
+        //    MUST FAIL with `fault_traversed == Some(false)` because no fault step was ever traversed!
+        let paired_init_broken = r#"
+enum Ev { Inc, FaultDec }
+enum Rej { No }
+record Counter { n Int }
+impl Counter {
+    pure fn step(self, ev Ev) Result[Counter, Rej] {
+        match ev {
+            Inc => if self.n < 2 { Ok(Counter { n = self.n + 1 }) } else { Err(No) }
+            FaultDec => Ok(Counter { n = self.n - 1 })
+        }
+    }
+}
+pure fn good_init() Counter { Counter { n = 0 } }
+pure fn bad_init() Counter { Counter { n = -1 } }
+pure fn safe_evs() List[Ev] { [Inc] }
+pure fn fault_evs() List[Ev] { [Inc, FaultDec] }
+pure fn non_neg(c Counter) Bool { c.n >= 0 }
+
+@model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 16)
+pure fn safe_base() Bool { true }
+
+@model_check(baseline = safe_base, init = bad_init, events = fault_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+pure fn paired_bad_init_0_steps() Bool { true }
+"#;
+        let p2 = parse(paired_init_broken).unwrap();
+        let mc2 = check_program_protocols(&p2);
+        assert!(!mc2.ok, "paired negative control violating at Init (0 steps) MUST fail");
+        let c2 = mc2.cases.iter().find(|c| c.case_name == "paired_bad_init_0_steps").unwrap();
+        assert_eq!(c2.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert!(!c2.passed);
+        assert_eq!(c2.fault_traversed, Some(false));
+        assert!(!check_program(&p2).ok, "tenon check must fail closed");
+
+        // 3. Paired `baseline = safe_base, fault_action = UnusedFault` where a DIFFERENT action breaks `non_neg`:
+        //    MUST FAIL with `fault_traversed == Some(false)` because `UnusedFault` was never executed!
+        let paired_wrong_fault = r#"
+enum Ev { Inc, OtherBug, UnusedFault }
+enum Rej { No }
+record Counter { n Int }
+impl Counter {
+    pure fn step(self, ev Ev) Result[Counter, Rej] {
+        match ev {
+            Inc => if self.n < 2 { Ok(Counter { n = self.n + 1 }) } else { Err(No) }
+            OtherBug => Ok(Counter { n = -5 })
+            UnusedFault => if self.n == 99 { Ok(Counter { n = -9 }) } else { Err(No) }
+        }
+    }
+}
+pure fn good_init() Counter { Counter { n = 0 } }
+pure fn safe_evs() List[Ev] { [Inc] }
+pure fn bug_evs() List[Ev] { [Inc, OtherBug, UnusedFault] }
+pure fn non_neg(c Counter) Bool { c.n >= 0 }
+
+@model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 16)
+pure fn safe_base() Bool { true }
+
+@model_check(baseline = safe_base, fault_action = UnusedFault, init = good_init, events = bug_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+pure fn paired_unhit_fault_action() Bool { true }
+"#;
+        let p3 = parse(paired_wrong_fault).unwrap();
+        let mc3 = check_program_protocols(&p3);
+        assert!(!mc3.ok);
+        let c3 = mc3.cases.iter().find(|c| c.case_name == "paired_unhit_fault_action").unwrap();
+        assert!(!c3.passed);
+        assert_eq!(c3.fault_traversed, Some(false));
+
+        // 4. Paired `baseline = capped_base` where baseline hits state budget (`Unknown`):
+        //    paired fault MUST fail closed with `Unknown` and `fault_traversed == Some(false)`!
+        let paired_unknown_base = r#"
+enum Ev { Inc, FaultDec }
+enum Rej { No }
+record Counter { n Int }
+impl Counter {
+    pure fn step(self, ev Ev) Result[Counter, Rej] {
+        match ev {
+            Inc => if self.n < 10 { Ok(Counter { n = self.n + 1 }) } else { Err(No) }
+            FaultDec => Ok(Counter { n = self.n - 1 })
+        }
+    }
+}
+pure fn good_init() Counter { Counter { n = 0 } }
+pure fn safe_evs() List[Ev] { [Inc] }
+pure fn fault_evs() List[Ev] { [Inc, FaultDec] }
+pure fn non_neg(c Counter) Bool { c.n >= 0 }
+
+@model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 2)
+pure fn capped_base() Bool { true }
+
+@model_check(baseline = capped_base, fault_action = FaultDec, init = good_init, events = fault_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+pure fn paired_against_incomplete_base() Bool { true }
+"#;
+        let p4 = parse(paired_unknown_base).unwrap();
+        let mc4 = check_program_protocols(&p4);
+        assert!(!mc4.ok);
+        let c4 = mc4.cases.iter().find(|c| c.case_name == "paired_against_incomplete_base").unwrap();
+        assert_eq!(c4.verdict, ModelCheckVerdict::Unknown);
+        assert!(!c4.passed);
+        assert_eq!(c4.fault_traversed, Some(false));
+
+        // 5. Valid paired baseline (`ExhaustiveInModel` PASS) + genuine fault step hit:
+        //    PASSES with `fault_traversed == Some(true)`!
+        let paired_valid = paired_unknown_base.replace("max_states = 2", "max_states = 32");
+        let p5 = parse(&paired_valid).unwrap();
+        let mc5 = check_program_protocols(&p5);
+        assert!(mc5.ok, "valid paired baseline + fault must pass: {:?}", mc5.cases);
+        let c5 = mc5.cases.iter().find(|c| c.case_name == "paired_against_incomplete_base").unwrap();
+        assert_eq!(c5.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert!(c5.passed);
+        assert_eq!(c5.fault_traversed, Some(true));
+        assert_eq!(c5.counterexample_events, vec!["FaultDec".to_string()]);
+    }
+
+    #[test]
+    fn pilot_legacy_protocol_desugaring_differential_equivalence() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let fenced_src = std::fs::read_to_string(repo_root.join("examples/protocols/fenced_lease.tn"))
+            .expect("read examples/protocols/fenced_lease.tn");
+        let prog = parse(&fenced_src).expect("parse fenced_lease.tn");
+
+        let protos: Vec<&tenon_syntax::ProtocolDecl> = prog
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                tenon_syntax::Item::Protocol(p) if !p.state_vars.is_empty() => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            protos.len(),
+            2,
+            "expected CustomFencedLease and QuotaBudgetProtocol in fenced_lease.tn"
+        );
+
+        for proto in protos {
+            // 1. Exact reachable states & labeled transitions on safe baseline!
+            let ast_safe = extract_ast_protocol_graph(proto, None)
+                .expect("extract AST safe graph");
+            let mir_safe = extract_desugared_mir_protocol_graph(proto, None)
+                .expect("extract desugared MIR safe graph");
+            assert_eq!(
+                ast_safe.init, mir_safe.init,
+                "protocol `{}` init mismatch between AST and desugared MIR",
+                proto.name
+            );
+            assert_eq!(
+                ast_safe.states, mir_safe.states,
+                "protocol `{}` safe reachable states mismatch between AST and desugared MIR",
+                proto.name
+            );
+            assert_eq!(
+                ast_safe.transitions, mir_safe.transitions,
+                "protocol `{}` safe labeled transitions mismatch between AST and desugared MIR",
+                proto.name
+            );
+
+            // 2. Exact reachable states & labeled transitions with each injected fault!
+            for fault in &proto.fault_actions {
+                let ast_f = extract_ast_protocol_graph(proto, Some(fault))
+                    .expect("extract AST fault graph");
+                let mir_f = extract_desugared_mir_protocol_graph(proto, Some(fault))
+                    .expect("extract desugared MIR fault graph");
+                assert_eq!(
+                    ast_f.states, mir_f.states,
+                    "protocol `{}` fault `{}` reachable states mismatch",
+                    proto.name, fault.name
+                );
+                assert_eq!(
+                    ast_f.transitions, mir_f.transitions,
+                    "protocol `{}` fault `{}` labeled transitions mismatch",
+                    proto.name, fault.name
+                );
+            }
+
+            // 3. Desugared program must pass full `tenon_verify::check_program` cleanly AND
+            //    produce identical verdicts, violated invariants, counterexample traces, and
+            //    `fault_traversed` flags as the legacy AST protocol checker!
+            let desugared = desugar_protocol_to_state_machine(proto)
+                .expect("desugar legacy protocol");
+            let vrep = check_program(&desugared);
+            assert!(
+                vrep.ok,
+                "desugared protocol `{}` failed static verification: {:?}",
+                proto.name, vrep.diagnostics
+            );
+
+            let ast_only = tenon_syntax::Program {
+                items: vec![tenon_syntax::Item::Protocol(proto.clone())],
+                source_files: Vec::new(),
+                file_packages: Vec::new(),
+                test_file_ids: Vec::new(),
+                build_config: std::collections::BTreeMap::new(),
+                comptime_items: Vec::new(),
+            };
+            let ast_mc = check_program_protocols(&ast_only);
+            let mir_mc = check_program_protocols(&desugared);
+            assert!(ast_mc.ok && mir_mc.ok);
+            assert_eq!(ast_mc.cases.len(), mir_mc.cases.len());
+            for (ac, mc) in ast_mc.cases.iter().zip(mir_mc.cases.iter()) {
+                assert_eq!(ac.case_name, mc.case_name, "case name mismatch for {}", proto.name);
+                assert_eq!(ac.verdict, mc.verdict, "verdict mismatch for {}::{}", proto.name, ac.case_name);
+                assert_eq!(ac.passed, mc.passed, "passed mismatch for {}::{}", proto.name, ac.case_name);
+                assert_eq!(
+                    ac.violated_invariant, mc.violated_invariant,
+                    "violated invariant mismatch for {}::{}",
+                    proto.name, ac.case_name
+                );
+                assert_eq!(
+                    ac.counterexample_trace, mc.counterexample_trace,
+                    "counterexample trace mismatch for {}::{}",
+                    proto.name, ac.case_name
+                );
+                assert_eq!(
+                    ac.fault_traversed, mc.fault_traversed,
+                    "fault_traversed mismatch for {}::{}",
+                    proto.name, ac.case_name
+                );
+            }
+        }
     }
 }

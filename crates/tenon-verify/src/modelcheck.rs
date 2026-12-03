@@ -470,6 +470,29 @@ fn unknown_case(
     span: Span,
     reason: String,
 ) -> ModelCheckCaseResult {
+    unknown_case_ext(
+        proto_name,
+        case_name,
+        expect_violation,
+        expect_violation,
+        expected_invariant,
+        states_explored,
+        span,
+        reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unknown_case_ext(
+    proto_name: &str,
+    case_name: &str,
+    expect_violation: bool,
+    is_paired_fault: bool,
+    expected_invariant: Option<String>,
+    states_explored: usize,
+    span: Span,
+    reason: String,
+) -> ModelCheckCaseResult {
     ModelCheckCaseResult {
         protocol: proto_name.to_string(),
         case_name: case_name.to_string(),
@@ -479,7 +502,7 @@ fn unknown_case(
         states_explored,
         violated_invariant: None,
         expected_invariant,
-        fault_traversed: if expect_violation { Some(false) } else { None },
+        fault_traversed: if is_paired_fault { Some(false) } else { None },
         reason: Some(reason),
         diagnostic_span: Some(span),
         counterexample_trace: Vec::new(),
@@ -1287,6 +1310,8 @@ struct ExecutableModelSpec {
     fairness: Vec<FairnessSpecItem>,
     max_states: usize,
     expect_violation: Option<String>,
+    baseline: Option<String>,
+    fault_action: Option<FairnessSpecItem>,
     span: Span,
 }
 
@@ -1479,6 +1504,8 @@ fn parse_model_check_attr(
     let mut fairness: Vec<FairnessSpecItem> = Vec::new();
     let mut max_states: usize = 50_000;
     let mut expect_violation: Option<String> = None;
+    let mut baseline: Option<String> = None;
+    let mut fault_action: Option<FairnessSpecItem> = None;
 
     for arg in &attr.args {
         let Some(key) = arg.key.as_deref() else {
@@ -1556,6 +1583,17 @@ fn parse_model_check_attr(
                     )
                 })?);
             }
+            "baseline" => {
+                baseline = Some(attr_arg_name(&arg.value).ok_or_else(|| {
+                    (
+                        arg.value.span,
+                        "`baseline` must be a baseline `@model_check` case name".into(),
+                    )
+                })?);
+            }
+            "fault_action" => {
+                fault_action = Some(parse_fairness_item(&arg.value, FairnessKind::Weak)?);
+            }
             other => {
                 return Err((
                     arg.value.span,
@@ -1589,6 +1627,18 @@ fn parse_model_check_attr(
             )
         })?;
     let resolved_step = step_fn.unwrap_or_else(|| format!("{}.step", machine_name));
+    if fault_action.is_some() && baseline.is_none() {
+        return Err((
+            attr.span,
+            "`fault_action` in `@model_check` requires a paired `baseline = <safe_case>`".into(),
+        ));
+    }
+    if baseline.is_some() && expect_violation.is_none() {
+        return Err((
+            attr.span,
+            "`baseline` in `@model_check` is for paired fault negative controls and requires `expect_violation = ...`".into(),
+        ));
+    }
 
     Ok(ExecutableModelSpec {
         machine_name,
@@ -1603,6 +1653,8 @@ fn parse_model_check_attr(
         fairness,
         max_states,
         expect_violation,
+        baseline,
+        fault_action,
         span: attr.span,
     })
 }
@@ -1785,24 +1837,110 @@ fn check_executable_state_machines(program: &Program) -> Vec<ModelCheckCaseResul
     let (synth_prog, record_where_fns) = synthesize_record_where_helpers(program, &target_records);
     let mir = tenon_mir::lower_program_to_mir(&synth_prog);
 
-    let mut results = Vec::with_capacity(specs.len());
-    for sp in specs {
+    // Two-pass evaluation preserving original declaration order:
+    //   Pass 1: evaluate all non-baseline cases (safety baselines & standalone expected-counterexample cases).
+    //   Pass 2: evaluate paired fault negative controls (`baseline = <safe_case>`), verifying the
+    //           paired baseline passed with `ExhaustiveInModel` and confirming fault traversal via live replay!
+    let mut results: Vec<Option<ModelCheckCaseResult>> = vec![None; specs.len()];
+    let mut baseline_map: BTreeMap<String, (&ExecutableModelSpec, usize)> = BTreeMap::new();
+
+    for (idx, sp) in specs.iter().enumerate() {
         match sp {
             Err((proto, case, span, msg)) => {
-                results.push(unknown_case(&proto, &case, false, None, 0, span, msg));
-            }
-            Ok(spec) => {
-                results.push(explore_mir_state_machine(
-                    &mir,
-                    &spec,
-                    &fn_meta,
-                    &known_enum_variants,
-                    record_where_fns.get(&spec.machine_name).map(|v| v.as_slice()).unwrap_or(&[]),
+                results[idx] = Some(unknown_case_ext(
+                    proto, case, false, false, None, 0, *span, msg.clone(),
                 ));
             }
+            Ok(spec) if spec.baseline.is_none() => {
+                let res = explore_mir_state_machine(
+                    &mir,
+                    spec,
+                    None,
+                    &fn_meta,
+                    &known_enum_variants,
+                    record_where_fns
+                        .get(&spec.machine_name)
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]),
+                );
+                results[idx] = Some(res);
+                baseline_map.insert(spec.case_name.clone(), (spec, idx));
+            }
+            Ok(_) => {}
         }
     }
-    results
+
+    for (idx, sp) in specs.iter().enumerate() {
+        let Ok(spec) = sp else { continue };
+        let Some(base_name) = spec.baseline.as_deref() else {
+            continue;
+        };
+        let Some(&(base_spec, base_idx)) = baseline_map.get(base_name) else {
+            results[idx] = Some(unknown_case_ext(
+                &spec.machine_name,
+                &spec.case_name,
+                true,
+                true,
+                spec.expect_violation.clone(),
+                0,
+                spec.span,
+                format!(
+                    "paired baseline `{}` not found (or is itself a paired negative control); fault traversal cannot be validated",
+                    base_name
+                ),
+            ));
+            continue;
+        };
+        let base_res = results[base_idx].as_ref().expect("baseline already evaluated");
+        if base_spec.expect_violation.is_some() {
+            results[idx] = Some(unknown_case_ext(
+                &spec.machine_name,
+                &spec.case_name,
+                true,
+                true,
+                spec.expect_violation.clone(),
+                0,
+                spec.span,
+                format!(
+                    "paired baseline `{}` is itself an `expect_violation` negative control; pair against a positive safety baseline instead",
+                    base_name
+                ),
+            ));
+            continue;
+        }
+        if !(base_res.passed && base_res.verdict == ModelCheckVerdict::ExhaustiveInModel) {
+            results[idx] = Some(unknown_case_ext(
+                &spec.machine_name,
+                &spec.case_name,
+                true,
+                true,
+                spec.expect_violation.clone(),
+                0,
+                spec.span,
+                format!(
+                    "paired baseline `{}` did not pass exhaustively (verdict={}, passed={}); negative-control fault cannot be validated on a broken or incomplete baseline",
+                    base_name,
+                    base_res.verdict.as_str(),
+                    base_res.passed
+                ),
+            ));
+            continue;
+        }
+        let res = explore_mir_state_machine(
+            &mir,
+            spec,
+            Some(base_spec),
+            &fn_meta,
+            &known_enum_variants,
+            record_where_fns
+                .get(&spec.machine_name)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]),
+        );
+        results[idx] = Some(res);
+    }
+
+    results.into_iter().map(|r| r.expect("all specs evaluated")).collect()
 }
 
 fn check_mir_fn_ready(
@@ -1870,28 +2008,297 @@ enum ResolvedFairnessMatcher {
     ExactEvent(String),
 }
 
+enum ViolatedPropKind {
+    StateInv(String),
+    ActionInv(String),
+    Liveness,
+}
+
+fn eval_matcher_on_event(
+    mir: &tenon_mir::MirProgram,
+    matcher: &ResolvedFairnessMatcher,
+    ev: &tenon_mir::MirValue,
+) -> Result<bool, String> {
+    match matcher {
+        ResolvedFairnessMatcher::Variant(v) => Ok(matches!(
+            ev,
+            tenon_mir::MirValue::Enum { variant, .. } if variant == v
+        )),
+        ResolvedFairnessMatcher::ExactEvent(s) => Ok(ev.format_tenon_expr() == *s),
+        ResolvedFairnessMatcher::PredFn(pfn) => {
+            match tenon_mir::eval_mir_fn(mir, pfn, std::slice::from_ref(ev)) {
+                Ok(tenon_mir::MirValue::Bool(b)) => Ok(b),
+                Ok(other) => Err(format!(
+                    "event predicate `{}` returned non-Bool `{}`",
+                    pfn,
+                    other.format_tenon_expr()
+                )),
+                Err(e) => Err(format!("MIR evaluation failed in event predicate `{}`: {}", pfn, e)),
+            }
+        }
+    }
+}
+
+fn resolve_event_matcher(
+    mir: &tenon_mir::MirProgram,
+    item: &FairnessSpecItem,
+    fn_meta: &BTreeMap<String, (bool, usize, Span)>,
+    known_enum_variants: &BTreeSet<String>,
+    role: &str,
+) -> Result<(String, ResolvedFairnessMatcher), (Span, String)> {
+    match &item.target {
+        FairnessTarget::NameOrPred(name) => {
+            if let Some((true, 1, _)) = fn_meta.get(name) {
+                check_mir_fn_ready(mir, fn_meta, name, &[1], item.span, role)?;
+                Ok((name.clone(), ResolvedFairnessMatcher::PredFn(name.clone())))
+            } else if known_enum_variants.contains(name) {
+                let short = name.rsplit('.').next().unwrap_or(name).to_string();
+                Ok((name.clone(), ResolvedFairnessMatcher::Variant(short)))
+            } else {
+                Err((
+                    item.span,
+                    format!(
+                        "unknown {} target `{}` in `@model_check` (expected declared enum variant or 1-arg `pure fn(Event) -> Bool`)",
+                        role, name
+                    ),
+                ))
+            }
+        }
+        FairnessTarget::ExactEvent(ev_str) => {
+            let vname = ev_str.split('(').next().unwrap_or(ev_str).trim();
+            if !known_enum_variants.contains(vname) {
+                return Err((
+                    item.span,
+                    format!(
+                        "unknown event variant `{}` in `@model_check` {} literal `{}`",
+                        vname, role, ev_str
+                    ),
+                ));
+            }
+            Ok((
+                ev_str.clone(),
+                ResolvedFairnessMatcher::ExactEvent(ev_str.clone()),
+            ))
+        }
+    }
+}
+
+/// Confirms via live MIR replay against the paired exhaustive baseline whether the counterexample
+/// actually traversed the specified fault action / mutation (NEVER returns `true` for 0-step Init
+/// violations or traces that would have violated the baseline identically!).
+fn confirm_paired_fault_traversal(
+    mir: &tenon_mir::MirProgram,
+    spec: &ExecutableModelSpec,
+    base_spec: &ExecutableModelSpec,
+    fault_action: Option<&ResolvedFairnessMatcher>,
+    stem_events: &[tenon_mir::MirValue],
+    cycle_events: &[tenon_mir::MirValue],
+    violated_kind: &ViolatedPropKind,
+) -> Result<(bool, Option<String>), String> {
+    // 1. A 0-step violation (Init already broken) NEVER traversed any transition or fault mutation!
+    if stem_events.is_empty() && cycle_events.is_empty() {
+        return Ok((
+            false,
+            Some(
+                "counterexample violated at Init (0 steps executed); specified fault/mutation was NEVER traversed"
+                    .into(),
+            ),
+        ));
+    }
+
+    // 2. If `fault_action` is specified, confirm at least one executed event along the trace matches it!
+    if let Some(matcher) = fault_action {
+        let mut hit = false;
+        for ev in stem_events.iter().chain(cycle_events.iter()) {
+            if eval_matcher_on_event(mir, matcher, ev)? {
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            return Ok((
+                false,
+                Some(
+                    "counterexample trace did NOT execute the specified `fault_action`"
+                        .into(),
+                ),
+            ));
+        }
+        // Pure injected fault event on identical `(init, step)` (e.g. desugared legacy `protocol`
+        // where baseline omits the fault event from `events()` and already passed exhaustively):
+        if spec.init_fn == base_spec.init_fn && spec.step_fn == base_spec.step_fn {
+            return Ok((true, None));
+        }
+    }
+
+    // 3. Dual-replay the counterexample events through the paired baseline `(init_fn, step_fn)`!
+    let mut b_cur = tenon_mir::eval_mir_fn(mir, &base_spec.init_fn, &[])
+        .map_err(|e| format!("baseline init `{}` replay failed: {}", base_spec.init_fn, e))?;
+    let mut b_prev: Option<tenon_mir::MirValue> = None;
+    for ev in stem_events {
+        let step_res = tenon_mir::eval_mir_fn(
+            mir,
+            &base_spec.step_fn,
+            &[b_cur.clone(), ev.clone()],
+        )
+        .map_err(|e| {
+            format!(
+                "baseline step `{}` replay failed on `{}`: {}",
+                base_spec.step_fn,
+                ev.format_tenon_expr(),
+                e
+            )
+        })?;
+        match step_res {
+            tenon_mir::MirValue::Enum {
+                variant,
+                mut fields,
+                ..
+            } if variant == "Ok" && fields.len() == 1 => {
+                b_prev = Some(b_cur);
+                b_cur = fields.remove(0);
+            }
+            tenon_mir::MirValue::Enum { variant, .. } if variant == "Err" => {
+                // Baseline rejected a transition that the mutated machine accepted -> mutation proved!
+                return Ok((true, None));
+            }
+            other => {
+                return Err(format!(
+                    "baseline step `{}` returned non-Result `{}` during fault-traversal replay",
+                    base_spec.step_fn,
+                    other.format_tenon_expr()
+                ));
+            }
+        }
+    }
+
+    // Baseline accepted every event in `stem_events`: check whether baseline STILL satisfies the
+    // property that the mutated machine violated on this exact event sequence!
+    match violated_kind {
+        ViolatedPropKind::StateInv(inv_fn) => {
+            match tenon_mir::eval_mir_fn(mir, inv_fn, std::slice::from_ref(&b_cur))? {
+                tenon_mir::MirValue::Bool(true) => Ok((true, None)),
+                tenon_mir::MirValue::Bool(false) => Ok((
+                    false,
+                    Some(format!(
+                        "replaying the counterexample on paired baseline `{}` ALSO violated `{}`; mutation was not responsible for the violation",
+                        base_spec.case_name, inv_fn
+                    )),
+                )),
+                other => Err(format!(
+                    "invariant `{}` returned non-Bool `{}` during baseline replay",
+                    inv_fn,
+                    other.format_tenon_expr()
+                )),
+            }
+        }
+        ViolatedPropKind::ActionInv(ainv_fn) => {
+            if let (Some(prev), Some(last_ev)) = (b_prev, stem_events.last()) {
+                match tenon_mir::eval_mir_fn(mir, ainv_fn, &[prev, last_ev.clone(), b_cur])? {
+                    tenon_mir::MirValue::Bool(true) => Ok((true, None)),
+                    tenon_mir::MirValue::Bool(false) => Ok((
+                        false,
+                        Some(format!(
+                            "replaying the counterexample on paired baseline `{}` ALSO violated action invariant `{}`",
+                            base_spec.case_name, ainv_fn
+                        )),
+                    )),
+                    other => Err(format!(
+                        "action invariant `{}` returned non-Bool `{}` during baseline replay",
+                        ainv_fn,
+                        other.format_tenon_expr()
+                    )),
+                }
+            } else {
+                Ok((false, Some("empty action counterexample trace".into())))
+            }
+        }
+        ViolatedPropKind::Liveness => {
+            // If `fault_action` already matched above, or if cycle diverges from baseline:
+            if fault_action.is_some() {
+                return Ok((true, None));
+            }
+            for ev in cycle_events {
+                let step_res = tenon_mir::eval_mir_fn(
+                    mir,
+                    &base_spec.step_fn,
+                    &[b_cur.clone(), ev.clone()],
+                )?;
+                match step_res {
+                    tenon_mir::MirValue::Enum {
+                        variant,
+                        mut fields,
+                        ..
+                    } if variant == "Ok" && fields.len() == 1 => {
+                        b_cur = fields.remove(0);
+                    }
+                    tenon_mir::MirValue::Enum { variant, .. } if variant == "Err" => {
+                        return Ok((true, None));
+                    }
+                    other => {
+                        return Err(format!(
+                            "baseline step `{}` returned non-Result `{}` during lasso replay",
+                            base_spec.step_fn,
+                            other.format_tenon_expr()
+                        ));
+                    }
+                }
+            }
+            Ok((
+                false,
+                Some(format!(
+                    "liveness counterexample did not traverse a mutated transition relative to paired baseline `{}` (use standalone `expect_violation` without `baseline` for fairness-weakening checks)",
+                    base_spec.case_name
+                )),
+            ))
+        }
+    }
+}
+
 fn explore_mir_state_machine(
     mir: &tenon_mir::MirProgram,
     spec: &ExecutableModelSpec,
+    paired_baseline: Option<&ExecutableModelSpec>,
     fn_meta: &BTreeMap<String, (bool, usize, Span)>,
     known_enum_variants: &BTreeSet<String>,
     record_where_fns: &[(String, String, Span)],
 ) -> ModelCheckCaseResult {
     let expect_violation = spec.expect_violation.is_some();
+    let is_paired_fault = paired_baseline.is_some() || spec.baseline.is_some();
     let exp_inv = spec.expect_violation.clone();
+    let mk_unknown = |explored: usize, sp: Span, msg: String| -> ModelCheckCaseResult {
+        unknown_case_ext(
+            &spec.machine_name,
+            &spec.case_name,
+            expect_violation,
+            is_paired_fault,
+            exp_inv.clone(),
+            explored,
+            sp,
+            msg,
+        )
+    };
 
     if let Err((sp, msg)) = check_mir_fn_ready(mir, fn_meta, &spec.init_fn, &[0], spec.span, "init") {
-        return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+        return mk_unknown(0, sp, msg);
     }
     let events_arity = match check_mir_fn_ready(mir, fn_meta, &spec.events_fn, &[0, 1], spec.span, "events") {
         Ok((a, _)) => a,
         Err((sp, msg)) => {
-            return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+            return mk_unknown(0, sp, msg);
         }
     };
     if let Err((sp, msg)) = check_mir_fn_ready(mir, fn_meta, &spec.step_fn, &[2], spec.span, "step") {
-        return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+        return mk_unknown(0, sp, msg);
     }
+
+    let resolved_fault_action = match &spec.fault_action {
+        Some(fi) => match resolve_event_matcher(mir, fi, fn_meta, known_enum_variants, "fault_action") {
+            Ok((_, m)) => Some(m),
+            Err((sp, msg)) => return mk_unknown(0, sp, msg),
+        },
+        None => None,
+    };
 
     let mut state_invs: Vec<(String, String, Span)> = Vec::new();
     let mut action_invs: Vec<(String, String, Span)> = Vec::new();
@@ -1899,11 +2306,7 @@ fn explore_mir_state_machine(
         if let Some(mf) = mir.functions.iter().find(|f| f.name == *helper) {
             if let Err(errs) = tenon_mir::verify_mir_fn(mf) {
                 let joined = errs.into_iter().map(|e| e.message).collect::<Vec<_>>().join("; ");
-                return unknown_case(
-                    &spec.machine_name,
-                    &spec.case_name,
-                    expect_violation,
-                    exp_inv,
+                return mk_unknown(
                     0,
                     *sp,
                     format!("MIR IR verification failed for record where-clause `{}`: {}", disp, joined),
@@ -1918,7 +2321,7 @@ fn explore_mir_state_machine(
             Ok((3, sp)) => action_invs.push((inv.clone(), inv.clone(), sp)),
             Ok(_) => unreachable!(),
             Err((sp, msg)) => {
-                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+                return mk_unknown(0, sp, msg);
             }
         }
     }
@@ -1928,7 +2331,7 @@ fn explore_mir_state_machine(
         match check_mir_fn_ready(mir, fn_meta, w, &[1], spec.span, "witness") {
             Ok((_, sp)) => witness_fns.push((w.clone(), sp)),
             Err((sp, msg)) => {
-                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+                return mk_unknown(0, sp, msg);
             }
         }
     }
@@ -1938,7 +2341,7 @@ fn explore_mir_state_machine(
         match check_mir_fn_ready(mir, fn_meta, g, &[1], spec.span, "eventually") {
             Ok((_, sp)) => eventually_fns.push((g.clone(), sp)),
             Err((sp, msg)) => {
-                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+                return mk_unknown(0, sp, msg);
             }
         }
     }
@@ -1946,12 +2349,12 @@ fn explore_mir_state_machine(
     let mut leads_to_fns: Vec<(String, String, Span)> = Vec::new();
     for (p, q) in &spec.leads_to {
         if let Err((sp, msg)) = check_mir_fn_ready(mir, fn_meta, p, &[1], spec.span, "leads_to trigger") {
-            return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+            return mk_unknown(0, sp, msg);
         }
         let q_span = match check_mir_fn_ready(mir, fn_meta, q, &[1], spec.span, "leads_to goal") {
             Ok((_, sp)) => sp,
             Err((sp, msg)) => {
-                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+                return mk_unknown(0, sp, msg);
             }
         };
         leads_to_fns.push((p.clone(), q.clone(), q_span));
@@ -1961,77 +2364,11 @@ fn explore_mir_state_machine(
     let mut resolved_fairness: Vec<(FairnessKind, bool, String, ResolvedFairnessMatcher, Span)> =
         Vec::new();
     for fi in &spec.fairness {
-        match &fi.target {
-            FairnessTarget::NameOrPred(name) => {
-                if let Some((true, 1, _)) = fn_meta.get(name) {
-                    if let Err((sp, msg)) =
-                        check_mir_fn_ready(mir, fn_meta, name, &[1], fi.span, "fairness predicate")
-                    {
-                        return unknown_case(
-                            &spec.machine_name,
-                            &spec.case_name,
-                            expect_violation,
-                            exp_inv,
-                            0,
-                            sp,
-                            msg,
-                        );
-                    }
-                    resolved_fairness.push((
-                        fi.kind,
-                        fi.per_event,
-                        name.clone(),
-                        ResolvedFairnessMatcher::PredFn(name.clone()),
-                        fi.span,
-                    ));
-                } else if known_enum_variants.contains(name) {
-                    let short = name.rsplit('.').next().unwrap_or(name).to_string();
-                    resolved_fairness.push((
-                        fi.kind,
-                        fi.per_event,
-                        name.clone(),
-                        ResolvedFairnessMatcher::Variant(short),
-                        fi.span,
-                    ));
-                } else {
-                    return unknown_case(
-                        &spec.machine_name,
-                        &spec.case_name,
-                        expect_violation,
-                        exp_inv,
-                        0,
-                        fi.span,
-                        format!(
-                            "unknown fairness target `{}` in `@model_check` (expected declared enum variant or 1-arg `pure fn(Event) -> Bool`)",
-                            name
-                        ),
-                    );
-                }
+        match resolve_event_matcher(mir, fi, fn_meta, known_enum_variants, "fairness") {
+            Ok((name, matcher)) => {
+                resolved_fairness.push((fi.kind, fi.per_event, name, matcher, fi.span));
             }
-            FairnessTarget::ExactEvent(ev_str) => {
-                let vname = ev_str.split('(').next().unwrap_or(ev_str).trim();
-                if !known_enum_variants.contains(vname) {
-                    return unknown_case(
-                        &spec.machine_name,
-                        &spec.case_name,
-                        expect_violation,
-                        exp_inv,
-                        0,
-                        fi.span,
-                        format!(
-                            "unknown event variant `{}` in `@model_check` fairness literal `{}`",
-                            vname, ev_str
-                        ),
-                    );
-                }
-                resolved_fairness.push((
-                    fi.kind,
-                    fi.per_event,
-                    ev_str.clone(),
-                    ResolvedFairnessMatcher::ExactEvent(ev_str.clone()),
-                    fi.span,
-                ));
-            }
+            Err((sp, msg)) => return mk_unknown(0, sp, msg),
         }
     }
 
@@ -2040,11 +2377,7 @@ fn explore_mir_state_machine(
     let init_state = match tenon_mir::eval_mir_fn(mir, &spec.init_fn, &[]) {
         Ok(v) => v,
         Err(e) => {
-            return unknown_case(
-                &spec.machine_name,
-                &spec.case_name,
-                expect_violation,
-                exp_inv,
+            return mk_unknown(
                 0,
                 spec.span,
                 format!("MIR evaluation failed in init `{}`: {}", spec.init_fn, e),
@@ -2052,11 +2385,11 @@ fn explore_mir_state_machine(
         }
     };
 
-    // Indexed state graph with parent pointers (fast, zero per-edge trace cloning!)
+    // Indexed state graph with parent pointers (stores exact `MirValue` events for replay confirmation!)
     let mut states: Vec<tenon_mir::MirValue> = vec![init_state.clone()];
     let mut state_ids: BTreeMap<tenon_mir::MirValue, usize> = BTreeMap::new();
     state_ids.insert(init_state, 0);
-    let mut parents: Vec<Option<(usize, String)>> = vec![None];
+    let mut parents: Vec<Option<(usize, String, tenon_mir::MirValue)>> = vec![None];
     let mut edges: Vec<Vec<LabeledEdge>> = vec![Vec::new()];
     let mut actions: Vec<tenon_mir::MirValue> = Vec::new();
     let mut action_ids: BTreeMap<tenon_mir::MirValue, usize> = BTreeMap::new();
@@ -2069,18 +2402,21 @@ fn explore_mir_state_machine(
 
     let reconstruct_path =
         |target_id: usize,
-         parents: &[Option<(usize, String)>],
+         parents: &[Option<(usize, String, tenon_mir::MirValue)>],
          states: &[tenon_mir::MirValue]|
-         -> (Vec<String>, Vec<String>, Vec<String>) {
+         -> (Vec<String>, Vec<String>, Vec<tenon_mir::MirValue>, Vec<String>) {
             let mut rev_ev = Vec::new();
+            let mut rev_val = Vec::new();
             let mut rev_st = Vec::new();
             let mut cur = target_id;
-            while let Some((p, lbl)) = &parents[cur] {
+            while let Some((p, lbl, val)) = &parents[cur] {
                 rev_ev.push(lbl.clone());
+                rev_val.push(val.clone());
                 rev_st.push(states[cur].format_tenon_expr());
                 cur = *p;
             }
             rev_ev.reverse();
+            rev_val.reverse();
             rev_st.reverse();
             let mut trace = Vec::with_capacity(rev_ev.len() + 1);
             trace.push("Init".into());
@@ -2088,27 +2424,98 @@ fn explore_mir_state_machine(
             let mut snaps = Vec::with_capacity(rev_st.len() + 1);
             snaps.push(states[0].format_tenon_expr());
             snaps.extend(rev_st);
-            (trace, rev_ev, snaps)
+            (trace, rev_ev, rev_val, snaps)
         };
 
     let make_ce = |inv_name: String,
                    aliases: &[String],
+                   violated_kind: ViolatedPropKind,
                    inv_span: Span,
                    trace: Vec<String>,
                    ev_exprs: Vec<String>,
+                   ev_vals: Vec<tenon_mir::MirValue>,
                    cycle_ev_exprs: Vec<String>,
+                   cycle_ev_vals: Vec<tenon_mir::MirValue>,
                    snaps: Vec<String>,
                    explored: usize|
      -> ModelCheckCaseResult {
+        let inv_matches = match &exp_inv {
+            Some(expected) => {
+                expected == "*"
+                    || &inv_name == expected
+                    || aliases.iter().any(|a| a == expected)
+            }
+            None => false,
+        };
+        if let Some(base_spec) = paired_baseline {
+            // Paired fault negative control: ONLY report `fault_traversed: Some(true)` and
+            // `passed: true` when live replay against the exhausted baseline proves the
+            // mutation/fault was actually traversed (never on 0-step Init violations!).
+            let (traversed, trav_reason) = match confirm_paired_fault_traversal(
+                mir,
+                spec,
+                base_spec,
+                resolved_fault_action.as_ref(),
+                &ev_vals,
+                &cycle_ev_vals,
+                &violated_kind,
+            ) {
+                Ok(res) => res,
+                Err(e) => return mk_unknown(explored, inv_span, e),
+            };
+            let (passed, reason) = if !inv_matches {
+                (
+                    false,
+                    Some(format!(
+                        "violated property `{}`, but paired negative control expected `{}`",
+                        inv_name,
+                        exp_inv.as_deref().unwrap_or("")
+                    )),
+                )
+            } else if !traversed {
+                (
+                    false,
+                    trav_reason.or_else(|| {
+                        Some(format!(
+                            "violated `{}`, but paired fault/mutation was NOT confirmed traversed on replay",
+                            inv_name
+                        ))
+                    }),
+                )
+            } else {
+                (true, None)
+            };
+            return ModelCheckCaseResult {
+                protocol: spec.machine_name.clone(),
+                case_name: spec.case_name.clone(),
+                expect_violation,
+                passed,
+                verdict: ModelCheckVerdict::CounterexampleFound,
+                states_explored: explored,
+                violated_invariant: Some(inv_name),
+                expected_invariant: exp_inv.clone(),
+                fault_traversed: Some(traversed),
+                reason,
+                diagnostic_span: Some(inv_span),
+                counterexample_trace: trace,
+                counterexample_events: ev_exprs,
+                counterexample_cycle_events: cycle_ev_exprs,
+                counterexample_states: snaps,
+            };
+        }
+
+        // Standalone `expect_violation` (no paired baseline) OR normal positive safety/liveness check:
+        // `expect_violation` accurately means "found specified counterexample", NEVER fabricates
+        // `fault_traversed: Some(true)`!
         let (passed, reason) = match &exp_inv {
             Some(expected) => {
-                if &inv_name == expected || aliases.iter().any(|a| a == expected) {
+                if inv_matches {
                     (true, None)
                 } else {
                     (
                         false,
                         Some(format!(
-                            "violated property `{}`, but negative control expected `{}`",
+                            "violated property `{}`, but expected counterexample for `{}`",
                             inv_name, expected
                         )),
                     )
@@ -2131,7 +2538,7 @@ fn explore_mir_state_machine(
             states_explored: explored,
             violated_invariant: Some(inv_name),
             expected_invariant: exp_inv.clone(),
-            fault_traversed: if expect_violation { Some(true) } else { None },
+            fault_traversed: None,
             reason,
             diagnostic_span: Some(inv_span),
             counterexample_trace: trace,
@@ -2149,24 +2556,23 @@ fn explore_mir_state_machine(
             match tenon_mir::eval_mir_fn(mir, inv_fn, std::slice::from_ref(&state)) {
                 Ok(tenon_mir::MirValue::Bool(true)) => {}
                 Ok(tenon_mir::MirValue::Bool(false)) => {
-                    let (trace, ev_exprs, snaps) = reconstruct_path(u, &parents, &states);
+                    let (trace, ev_exprs, ev_vals, snaps) = reconstruct_path(u, &parents, &states);
                     return make_ce(
                         inv_disp.clone(),
                         &[],
+                        ViolatedPropKind::StateInv(inv_fn.clone()),
                         *inv_span,
                         trace,
                         ev_exprs,
+                        ev_vals,
+                        Vec::new(),
                         Vec::new(),
                         snaps,
                         states.len(),
                     );
                 }
                 Ok(other) => {
-                    return unknown_case(
-                        &spec.machine_name,
-                        &spec.case_name,
-                        expect_violation,
-                        exp_inv,
+                    return mk_unknown(
                         states.len(),
                         *inv_span,
                         format!(
@@ -2177,11 +2583,7 @@ fn explore_mir_state_machine(
                     );
                 }
                 Err(e) => {
-                    return unknown_case(
-                        &spec.machine_name,
-                        &spec.case_name,
-                        expect_violation,
-                        exp_inv,
+                    return mk_unknown(
                         states.len(),
                         *inv_span,
                         format!("MIR evaluation failed in invariant `{}`: {}", inv_disp, e),
@@ -2199,11 +2601,7 @@ fn explore_mir_state_machine(
                     }
                     Ok(tenon_mir::MirValue::Bool(false)) => {}
                     Ok(other) => {
-                        return unknown_case(
-                            &spec.machine_name,
-                            &spec.case_name,
-                            expect_violation,
-                            exp_inv,
+                        return mk_unknown(
                             states.len(),
                             *w_span,
                             format!(
@@ -2214,11 +2612,7 @@ fn explore_mir_state_machine(
                         );
                     }
                     Err(e) => {
-                        return unknown_case(
-                            &spec.machine_name,
-                            &spec.case_name,
-                            expect_violation,
-                            exp_inv,
+                        return mk_unknown(
                             states.len(),
                             *w_span,
                             format!("MIR evaluation failed in witness `{}`: {}", w_fn, e),
@@ -2237,11 +2631,7 @@ fn explore_mir_state_machine(
         let ev_list = match tenon_mir::eval_mir_fn(mir, &spec.events_fn, &ev_args) {
             Ok(tenon_mir::MirValue::List(xs)) => xs,
             Ok(other) => {
-                return unknown_case(
-                    &spec.machine_name,
-                    &spec.case_name,
-                    expect_violation,
-                    exp_inv,
+                return mk_unknown(
                     states.len(),
                     spec.span,
                     format!(
@@ -2252,11 +2642,7 @@ fn explore_mir_state_machine(
                 );
             }
             Err(e) => {
-                return unknown_case(
-                    &spec.machine_name,
-                    &spec.case_name,
-                    expect_violation,
-                    exp_inv,
+                return mk_unknown(
                     states.len(),
                     spec.span,
                     format!("MIR evaluation failed in events `{}`: {}", spec.events_fn, e),
@@ -2274,11 +2660,7 @@ fn explore_mir_state_machine(
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    return unknown_case(
-                        &spec.machine_name,
-                        &spec.case_name,
-                        expect_violation,
-                        exp_inv,
+                    return mk_unknown(
                         states.len(),
                         spec.span,
                         format!(
@@ -2305,28 +2687,28 @@ fn explore_mir_state_machine(
                         ) {
                             Ok(tenon_mir::MirValue::Bool(true)) => {}
                             Ok(tenon_mir::MirValue::Bool(false)) => {
-                                let (mut trace, mut evs, mut snaps) =
+                                let (mut trace, mut evs, mut ev_vals, mut snaps) =
                                     reconstruct_path(u, &parents, &states);
                                 trace.push(ev_expr.clone());
                                 evs.push(ev_expr.clone());
+                                ev_vals.push(ev.clone());
                                 snaps.push(next.format_tenon_expr());
                                 return make_ce(
                                     ainv_disp.clone(),
                                     &[],
+                                    ViolatedPropKind::ActionInv(ainv_fn.clone()),
                                     *ainv_span,
                                     trace,
                                     evs,
+                                    ev_vals,
+                                    Vec::new(),
                                     Vec::new(),
                                     snaps,
                                     states.len(),
                                 );
                             }
                             Ok(other) => {
-                                return unknown_case(
-                                    &spec.machine_name,
-                                    &spec.case_name,
-                                    expect_violation,
-                                    exp_inv,
+                                return mk_unknown(
                                     states.len(),
                                     *ainv_span,
                                     format!(
@@ -2337,11 +2719,7 @@ fn explore_mir_state_machine(
                                 );
                             }
                             Err(e) => {
-                                return unknown_case(
-                                    &spec.machine_name,
-                                    &spec.case_name,
-                                    expect_violation,
-                                    exp_inv,
+                                return mk_unknown(
                                     states.len(),
                                     *ainv_span,
                                     format!(
@@ -2364,7 +2742,7 @@ fn explore_mir_state_machine(
                         let nid = states.len();
                         state_ids.insert(next.clone(), nid);
                         states.push(next);
-                        parents.push(Some((u, ev_expr.clone())));
+                        parents.push(Some((u, ev_expr.clone(), ev.clone())));
                         edges.push(Vec::new());
                         queue.push_back(nid);
                         nid
@@ -2390,11 +2768,7 @@ fn explore_mir_state_machine(
                     // Cleanly rejected / disabled event in this state (ADR-0004 §3).
                 }
                 other => {
-                    return unknown_case(
-                        &spec.machine_name,
-                        &spec.case_name,
-                        expect_violation,
-                        exp_inv,
+                    return mk_unknown(
                         states.len(),
                         spec.span,
                         format!(
@@ -2409,11 +2783,7 @@ fn explore_mir_state_machine(
     }
 
     if truncated {
-        return unknown_case(
-            &spec.machine_name,
-            &spec.case_name,
-            expect_violation,
-            exp_inv,
+        return mk_unknown(
             states.len(),
             spec.span,
             format!(
@@ -2430,46 +2800,9 @@ fn explore_mir_state_machine(
         for (kind, per_event, name, matcher, fspan) in &resolved_fairness {
             let mut matching: BTreeSet<usize> = BTreeSet::new();
             for (aid, act_val) in actions.iter().enumerate() {
-                let matched = match matcher {
-                    ResolvedFairnessMatcher::Variant(v) => matches!(
-                        act_val,
-                        tenon_mir::MirValue::Enum { variant, .. } if variant == v
-                    ),
-                    ResolvedFairnessMatcher::ExactEvent(s) => act_val.format_tenon_expr() == *s,
-                    ResolvedFairnessMatcher::PredFn(pfn) => {
-                        match tenon_mir::eval_mir_fn(mir, pfn, std::slice::from_ref(act_val)) {
-                            Ok(tenon_mir::MirValue::Bool(b)) => b,
-                            Ok(other) => {
-                                return unknown_case(
-                                    &spec.machine_name,
-                                    &spec.case_name,
-                                    expect_violation,
-                                    exp_inv,
-                                    states.len(),
-                                    *fspan,
-                                    format!(
-                                        "fairness predicate `{}` returned non-Bool `{}`",
-                                        pfn,
-                                        other.format_tenon_expr()
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                return unknown_case(
-                                    &spec.machine_name,
-                                    &spec.case_name,
-                                    expect_violation,
-                                    exp_inv,
-                                    states.len(),
-                                    *fspan,
-                                    format!(
-                                        "MIR evaluation failed in fairness predicate `{}`: {}",
-                                        pfn, e
-                                    ),
-                                );
-                            }
-                        }
-                    }
+                let matched = match eval_matcher_on_event(mir, matcher, act_val) {
+                    Ok(b) => b,
+                    Err(e) => return mk_unknown(states.len(), *fspan, e),
                 };
                 if matched {
                     matching.insert(aid);
@@ -2498,11 +2831,7 @@ fn explore_mir_state_machine(
                 match tenon_mir::eval_mir_fn(mir, fn_name, std::slice::from_ref(st)) {
                     Ok(tenon_mir::MirValue::Bool(b)) => mask.push(b),
                     Ok(other) => {
-                        return Err(unknown_case(
-                            &spec.machine_name,
-                            &spec.case_name,
-                            expect_violation,
-                            exp_inv.clone(),
+                        return Err(mk_unknown(
                             states.len(),
                             fspan,
                             format!(
@@ -2513,11 +2842,7 @@ fn explore_mir_state_machine(
                         ));
                     }
                     Err(e) => {
-                        return Err(unknown_case(
-                            &spec.machine_name,
-                            &spec.case_name,
-                            expect_violation,
-                            exp_inv.clone(),
+                        return Err(mk_unknown(
                             states.len(),
                             fspan,
                             format!("MIR evaluation failed in liveness predicate `{}`: {}", fn_name, e),
@@ -2528,7 +2853,30 @@ fn explore_mir_state_machine(
             Ok(mask)
         };
 
-        let format_lasso = |lasso: LassoCounterexample| -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+        let resolve_edge_vals = |st_seq: &[usize], ev_lbls: &[String]| -> Vec<tenon_mir::MirValue> {
+            let mut vals = Vec::with_capacity(ev_lbls.len());
+            for (idx, lbl) in ev_lbls.iter().enumerate() {
+                if idx + 1 < st_seq.len() {
+                    let from = st_seq[idx];
+                    let to = st_seq[idx + 1];
+                    if let Some(e) = edges[from].iter().find(|e| e.to == to && e.label == *lbl) {
+                        vals.push(actions[e.action_id].clone());
+                    }
+                }
+            }
+            vals
+        };
+
+        let format_lasso = |lasso: LassoCounterexample| -> (
+            Vec<String>,
+            Vec<String>,
+            Vec<tenon_mir::MirValue>,
+            Vec<String>,
+            Vec<tenon_mir::MirValue>,
+            Vec<String>,
+        ) {
+            let stem_vals = resolve_edge_vals(&lasso.stem_states, &lasso.stem_edges);
+            let cycle_vals = resolve_edge_vals(&lasso.cycle_states, &lasso.cycle_edges);
             let mut trace = vec!["Init".to_string()];
             trace.extend(lasso.stem_edges.iter().cloned());
             if lasso.is_stuttering {
@@ -2548,7 +2896,7 @@ fn explore_mir_state_machine(
                     snaps.push(states[id].format_tenon_expr());
                 }
             }
-            (trace, lasso.stem_edges, lasso.cycle_edges, snaps)
+            (trace, lasso.stem_edges, stem_vals, lasso.cycle_edges, cycle_vals, snaps)
         };
 
         // 5a. Check `eventually = [goal_fn]` (`<> goal`)
@@ -2566,15 +2914,18 @@ fn explore_mir_state_machine(
                 &constraints,
                 true,
             ) {
-                let (trace, stem_evs, cycle_evs, snaps) = format_lasso(lasso);
+                let (trace, stem_evs, stem_vals, cycle_evs, cycle_vals, snaps) = format_lasso(lasso);
                 let prop_name = format!("eventually::{}", goal_fn);
                 return make_ce(
                     prop_name,
                     &[goal_fn.clone()],
+                    ViolatedPropKind::Liveness,
                     *gspan,
                     trace,
                     stem_evs,
+                    stem_vals,
                     cycle_evs,
+                    cycle_vals,
                     snaps,
                     states.len(),
                 );
@@ -2603,16 +2954,19 @@ fn explore_mir_state_machine(
                 &constraints,
                 true,
             ) {
-                let (trace, stem_evs, cycle_evs, snaps) = format_lasso(lasso);
+                let (trace, stem_evs, stem_vals, cycle_evs, cycle_vals, snaps) = format_lasso(lasso);
                 let short_pair = format!("{}~>{}", trig_fn, goal_fn);
                 let prop_name = format!("leads_to::{}", short_pair);
                 return make_ce(
                     prop_name,
                     &[short_pair, goal_fn.clone()],
+                    ViolatedPropKind::Liveness,
                     *gspan,
                     trace,
                     stem_evs,
+                    stem_vals,
                     cycle_evs,
+                    cycle_vals,
                     snaps,
                     states.len(),
                 );
@@ -2653,7 +3007,7 @@ fn explore_mir_state_machine(
         (
             false,
             Some(format!(
-                "negative control expected violation of `{}`, but all {} reachable states satisfied every safety and liveness property",
+                "expected counterexample violating `{}`, but all {} reachable states satisfied every safety and liveness property",
                 expected,
                 states.len()
             )),
@@ -2672,7 +3026,7 @@ fn explore_mir_state_machine(
         states_explored: states.len(),
         violated_invariant: None,
         expected_invariant: exp_inv,
-        fault_traversed: if expect_violation { Some(false) } else { None },
+        fault_traversed: if is_paired_fault { Some(false) } else { None },
         reason,
         diagnostic_span: span,
         counterexample_trace: Vec::new(),
@@ -3553,4 +3907,704 @@ pub fn replay_trace_jsonl_file(path: &Path) -> Result<TraceRefinementReport, Str
         events.push(ev);
     }
     Ok(verify_runtime_trace(&events))
+}
+
+// =========================================================================
+// Lossless Desugaring Pilot: Legacy `protocol` -> Shared-MIR `StateMachine`
+// =========================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolTransitionGraph {
+    pub init: BTreeMap<String, i64>,
+    pub states: BTreeSet<BTreeMap<String, i64>>,
+    pub transitions: BTreeSet<(BTreeMap<String, i64>, String, BTreeMap<String, i64>)>,
+}
+
+fn named_ty(name: &str, args: Vec<TypeExpr>, span: Span) -> TypeExpr {
+    TypeExpr::Named {
+        name: name.to_string(),
+        version: None,
+        args,
+        span,
+    }
+}
+
+fn attr_kv(key: &str, value: Expr) -> AttrArg {
+    AttrArg {
+        key: Some(key.to_string()),
+        value,
+    }
+}
+
+/// Losslessly desugars a legacy `protocol state_machine P { ... }` declaration into pure core Tenon
+/// items (`record P`, `enum PEvent`, `enum PReject`, `impl P { pure fn step }`, invariant `pure fn`s,
+/// and paired `@model_check` registrations) that execute over the EXACT same shared `tenon-mir`
+/// semantics as user-authored `impl StateMachine` code!
+pub fn desugar_protocol_to_state_machine(proto: &ProtocolDecl) -> Result<Program, String> {
+    if proto.state_vars.is_empty() {
+        return Err(format!("protocol `{}` has no state variables", proto.name));
+    }
+    let max_states = protocol_max_states(proto).map_err(|e| e.message)?;
+    let sp = proto.span;
+    let rec_name = proto.name.clone();
+    let ev_enum_name = format!("{}Event", proto.name);
+    let rej_enum_name = format!("{}Reject", proto.name);
+
+    let mut items: Vec<Item> = Vec::new();
+
+    // 1. `pub record <P> { <state_vars...> }`
+    let fields: Vec<FieldDecl> = proto
+        .state_vars
+        .iter()
+        .map(|sv| FieldDecl {
+            attrs: Vec::new(),
+            name: sv.name.clone(),
+            ty: sv.ty.clone(),
+            predicate: None,
+            default: None,
+            span: sv.span,
+        })
+        .collect();
+    items.push(Item::Record(RecordDecl {
+        attrs: Vec::new(),
+        is_pub: true,
+        name: rec_name.clone(),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        type_param_defaults: BTreeMap::new(),
+        fields,
+        where_clauses: Vec::new(),
+        span: sp,
+    }));
+
+    // 2. `pub enum <P>Event { <actions...>, <faults...> }`
+    let all_actions: Vec<&ProtocolActionDecl> = proto
+        .actions
+        .iter()
+        .chain(proto.fault_actions.iter())
+        .collect();
+    let ev_variants: Vec<VariantDecl> = all_actions
+        .iter()
+        .map(|a| VariantDecl {
+            name: a.name.clone(),
+            fields: Vec::new(),
+            predicate: None,
+            span: a.span,
+        })
+        .collect();
+    items.push(Item::Enum(EnumDecl {
+        attrs: Vec::new(),
+        is_pub: true,
+        name: ev_enum_name.clone(),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        type_param_defaults: BTreeMap::new(),
+        variants: ev_variants,
+        span: sp,
+    }));
+
+    // 3. `pub enum <P>Reject { GuardDisabled }`
+    items.push(Item::Enum(EnumDecl {
+        attrs: Vec::new(),
+        is_pub: true,
+        name: rej_enum_name.clone(),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        type_param_defaults: BTreeMap::new(),
+        variants: vec![VariantDecl {
+            name: "GuardDisabled".into(),
+            fields: Vec::new(),
+            predicate: None,
+            span: sp,
+        }],
+        span: sp,
+    }));
+
+    // Helper: bind every state var as immutable `let <v> = self.<v>` so every update RHS sees the
+    // OLD state simultaneously (exact TLA+ parallel assignment semantics matching `explore_ast_protocol`!).
+    let bind_self_fields = |span: Span| -> Vec<Stmt> {
+        proto
+            .state_vars
+            .iter()
+            .map(|sv| Stmt::Let {
+                name: sv.name.clone(),
+                is_mut: false,
+                ty: None,
+                value: Expr {
+                    kind: ExprKind::Field {
+                        target: Box::new(Expr {
+                            kind: ExprKind::Ident("self".into()),
+                            span,
+                        }),
+                        field: sv.name.clone(),
+                    },
+                    span,
+                },
+                span: sv.span,
+            })
+            .collect()
+    };
+
+    // 4. `impl <P> { @strict_match pub pure fn step(self, event <P>Event) Result[<P>, <P>Reject] { ... } }`
+    let mut arms: Vec<MatchArm> = Vec::with_capacity(all_actions.len());
+    for act in &all_actions {
+        let mut arm_stmts = Vec::new();
+        if let Some(g) = &act.guard {
+            arm_stmts.push(Stmt::Expr {
+                expr: Expr {
+                    kind: ExprKind::If {
+                        cond: Box::new(Expr {
+                            kind: ExprKind::Unary {
+                                op: UnOp::Not,
+                                expr: Box::new(g.clone()),
+                            },
+                            span: g.span,
+                        }),
+                        then_block: Block {
+                            stmts: vec![Stmt::Return {
+                                value: Some(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(Expr {
+                                            kind: ExprKind::Ident("Err".into()),
+                                            span: act.span,
+                                        }),
+                                        args: vec![CallArg {
+                                            name: None,
+                                            value: Expr {
+                                                kind: ExprKind::Ident("GuardDisabled".into()),
+                                                span: act.span,
+                                            },
+                                        }],
+                                    },
+                                    span: act.span,
+                                }),
+                                span: act.span,
+                            }],
+                            tail: None,
+                            span: act.span,
+                        },
+                        else_branch: None,
+                    },
+                    span: act.span,
+                },
+                span: act.span,
+            });
+        }
+        let mut upd_map: BTreeMap<&str, &Expr> = BTreeMap::new();
+        for (k, v) in &act.updates {
+            upd_map.insert(k.as_str(), v);
+        }
+        let rec_fields: Vec<(String, Expr)> = proto
+            .state_vars
+            .iter()
+            .map(|sv| {
+                let expr = upd_map
+                    .get(sv.name.as_str())
+                    .map(|e| (*e).clone())
+                    .unwrap_or_else(|| Expr {
+                        kind: ExprKind::Ident(sv.name.clone()),
+                        span: act.span,
+                    });
+                (sv.name.clone(), expr)
+            })
+            .collect();
+        let ok_expr = Expr {
+            kind: ExprKind::Call {
+                callee: Box::new(Expr {
+                    kind: ExprKind::Ident("Ok".into()),
+                    span: act.span,
+                }),
+                args: vec![CallArg {
+                    name: None,
+                    value: Expr {
+                        kind: ExprKind::RecordLit {
+                            name: rec_name.clone(),
+                            version: None,
+                            fields: rec_fields,
+                        },
+                        span: act.span,
+                    },
+                }],
+            },
+            span: act.span,
+        };
+        arms.push(MatchArm {
+            patterns: vec![Pattern::Variant {
+                name: act.name.clone(),
+                binding: None,
+                span: act.span,
+            }],
+            guard: None,
+            body: Expr {
+                kind: ExprKind::Block(Block {
+                    stmts: arm_stmts,
+                    tail: Some(Box::new(ok_expr)),
+                    span: act.span,
+                }),
+                span: act.span,
+            },
+            span: act.span,
+        });
+    }
+    let step_fn = FnDecl {
+        attrs: vec![Attr {
+            name: "strict_match".into(),
+            args: Vec::new(),
+            span: sp,
+        }],
+        is_pub: true,
+        is_pure: true,
+        is_async: false,
+        is_test: false,
+        is_unsafe: false,
+        is_comptime: false,
+        is_ghost: false,
+        name: "step".into(),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        params: vec![
+            ParamDecl {
+                name: "self".into(),
+                is_inout: false,
+                is_comptime: false,
+                ty: named_ty(&rec_name, Vec::new(), sp),
+                predicate: None,
+                span: sp,
+            },
+            ParamDecl {
+                name: "event".into(),
+                is_inout: false,
+                is_comptime: false,
+                ty: named_ty(&ev_enum_name, Vec::new(), sp),
+                predicate: None,
+                span: sp,
+            },
+        ],
+        ret_ty: Some(named_ty(
+            "Result",
+            vec![
+                named_ty(&rec_name, Vec::new(), sp),
+                named_ty(&rej_enum_name, Vec::new(), sp),
+            ],
+            sp,
+        )),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        body: Block {
+            stmts: bind_self_fields(sp),
+            tail: Some(Box::new(Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(Expr {
+                        kind: ExprKind::Ident("event".into()),
+                        span: sp,
+                    }),
+                    arms,
+                },
+                span: sp,
+            })),
+            span: sp,
+        },
+        span: sp,
+    };
+    items.push(Item::Impl(ImplDecl {
+        attrs: Vec::new(),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        interface: None,
+        target_ty: named_ty(&rec_name, Vec::new(), sp),
+        assoc_bindings: Vec::new(),
+        methods: vec![step_fn],
+        span: sp,
+    }));
+
+    // 5. `init` helper
+    let init_fn_name = format!("__proto_init_{}", proto.name);
+    items.push(Item::Fn(FnDecl {
+        attrs: Vec::new(),
+        is_pub: true,
+        is_pure: true,
+        is_async: false,
+        is_test: false,
+        is_unsafe: false,
+        is_comptime: false,
+        is_ghost: false,
+        name: init_fn_name.clone(),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        params: Vec::new(),
+        ret_ty: Some(named_ty(&rec_name, Vec::new(), sp)),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(Expr {
+                kind: ExprKind::RecordLit {
+                    name: rec_name.clone(),
+                    version: None,
+                    fields: proto
+                        .state_vars
+                        .iter()
+                        .map(|sv| (sv.name.clone(), sv.init.clone()))
+                        .collect(),
+                },
+                span: sp,
+            })),
+            span: sp,
+        },
+        span: sp,
+    }));
+
+    // 6. Safe events list helper
+    let safe_events_name = format!("__proto_events_safe_{}", proto.name);
+    let make_events_fn = |fname: String, acts: &[&ProtocolActionDecl]| -> Item {
+        Item::Fn(FnDecl {
+            attrs: Vec::new(),
+            is_pub: true,
+            is_pure: true,
+            is_async: false,
+            is_test: false,
+            is_unsafe: false,
+            is_comptime: false,
+            is_ghost: false,
+            name: fname,
+            type_params: Vec::new(),
+            type_param_bounds: BTreeMap::new(),
+            params: Vec::new(),
+            ret_ty: Some(named_ty(
+                "List",
+                vec![named_ty(&ev_enum_name, Vec::new(), sp)],
+                sp,
+            )),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(Expr {
+                    kind: ExprKind::List(
+                        acts.iter()
+                            .map(|a| Expr {
+                                kind: ExprKind::Ident(a.name.clone()),
+                                span: a.span,
+                            })
+                            .collect(),
+                    ),
+                    span: sp,
+                })),
+                span: sp,
+            },
+            span: sp,
+        })
+    };
+    let safe_act_refs: Vec<&ProtocolActionDecl> = proto.actions.iter().collect();
+    items.push(make_events_fn(safe_events_name.clone(), &safe_act_refs));
+
+    // 7. Invariant pure functions
+    let mut inv_exprs: Vec<Expr> = Vec::with_capacity(proto.invariants.len());
+    for inv in &proto.invariants {
+        inv_exprs.push(Expr {
+            kind: ExprKind::Ident(inv.name.clone()),
+            span: inv.span,
+        });
+        items.push(Item::Fn(FnDecl {
+            attrs: Vec::new(),
+            is_pub: true,
+            is_pure: true,
+            is_async: false,
+            is_test: false,
+            is_unsafe: false,
+            is_comptime: false,
+            is_ghost: false,
+            name: inv.name.clone(),
+            type_params: Vec::new(),
+            type_param_bounds: BTreeMap::new(),
+            params: vec![ParamDecl {
+                name: "self".into(),
+                is_inout: false,
+                is_comptime: false,
+                ty: named_ty(&rec_name, Vec::new(), inv.span),
+                predicate: None,
+                span: inv.span,
+            }],
+            ret_ty: Some(named_ty("Bool", Vec::new(), inv.span)),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: Block {
+                stmts: bind_self_fields(inv.span),
+                tail: Some(Box::new(inv.expr.clone())),
+                span: inv.span,
+            },
+            span: inv.span,
+        }));
+    }
+
+    // 8. Baseline safety `@model_check` registration
+    let safe_check_attr = Attr {
+        name: "model_check".into(),
+        args: vec![
+            attr_kv("name", Expr { kind: ExprKind::Str("safety_proof".into()), span: sp }),
+            attr_kv("init", Expr { kind: ExprKind::Ident(init_fn_name.clone()), span: sp }),
+            attr_kv("events", Expr { kind: ExprKind::Ident(safe_events_name), span: sp }),
+            attr_kv("invariants", Expr { kind: ExprKind::List(inv_exprs.clone()), span: sp }),
+            attr_kv("max_states", Expr { kind: ExprKind::Int(max_states as i64), span: sp }),
+        ],
+        span: sp,
+    };
+    items.push(Item::Fn(FnDecl {
+        attrs: vec![safe_check_attr],
+        is_pub: true,
+        is_pure: true,
+        is_async: false,
+        is_test: false,
+        is_unsafe: false,
+        is_comptime: false,
+        is_ghost: false,
+        name: format!("__proto_verify_safe_{}", proto.name),
+        type_params: Vec::new(),
+        type_param_bounds: BTreeMap::new(),
+        params: Vec::new(),
+        ret_ty: Some(named_ty("Bool", Vec::new(), sp)),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        body: Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(Expr { kind: ExprKind::Bool(true), span: sp })),
+            span: sp,
+        },
+        span: sp,
+    }));
+
+    // 9. Paired fault negative-control `@model_check` registrations
+    for fault in &proto.fault_actions {
+        let fault_events_name = format!("__proto_events_fault_{}_{}", proto.name, fault.name);
+        let mut with_fault = safe_act_refs.clone();
+        with_fault.push(fault);
+        items.push(make_events_fn(fault_events_name.clone(), &with_fault));
+
+        let exp_target = fault
+            .expected_invariant
+            .clone()
+            .unwrap_or_else(|| "*".to_string());
+        let fault_attr = Attr {
+            name: "model_check".into(),
+            args: vec![
+                attr_kv(
+                    "name",
+                    Expr {
+                        kind: ExprKind::Str(format!("negative_fault_{}", fault.name)),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "baseline",
+                    Expr {
+                        kind: ExprKind::Str("safety_proof".into()),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "fault_action",
+                    Expr {
+                        kind: ExprKind::Ident(fault.name.clone()),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "init",
+                    Expr {
+                        kind: ExprKind::Ident(init_fn_name.clone()),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "events",
+                    Expr {
+                        kind: ExprKind::Ident(fault_events_name),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "invariants",
+                    Expr {
+                        kind: ExprKind::List(inv_exprs.clone()),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "expect_violation",
+                    Expr {
+                        kind: ExprKind::Str(exp_target),
+                        span: fault.span,
+                    },
+                ),
+                attr_kv(
+                    "max_states",
+                    Expr {
+                        kind: ExprKind::Int(max_states as i64),
+                        span: fault.span,
+                    },
+                ),
+            ],
+            span: fault.span,
+        };
+        items.push(Item::Fn(FnDecl {
+            attrs: vec![fault_attr],
+            is_pub: true,
+            is_pure: true,
+            is_async: false,
+            is_test: false,
+            is_unsafe: false,
+            is_comptime: false,
+            is_ghost: false,
+            name: format!("__proto_verify_fault_{}_{}", proto.name, fault.name),
+            type_params: Vec::new(),
+            type_param_bounds: BTreeMap::new(),
+            params: Vec::new(),
+            ret_ty: Some(named_ty("Bool", Vec::new(), fault.span)),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(Expr { kind: ExprKind::Bool(true), span: fault.span })),
+                span: fault.span,
+            },
+            span: fault.span,
+        }));
+    }
+
+    Ok(Program {
+        items,
+        source_files: Vec::new(),
+        file_packages: Vec::new(),
+        test_file_ids: Vec::new(),
+        build_config: BTreeMap::new(),
+        comptime_items: Vec::new(),
+    })
+}
+
+/// Extracts the full reachable state set and labeled transition edges `(state, label, next)` from a
+/// legacy `protocol` using the AST explorer (`eval_proto_expr`), for differential desugaring checks.
+pub fn extract_ast_protocol_graph(
+    proto: &ProtocolDecl,
+    injected_fault: Option<&ProtocolActionDecl>,
+) -> Result<ProtocolTransitionGraph, String> {
+    let mut init = BTreeMap::new();
+    for sv in &proto.state_vars {
+        let v = eval_proto_expr(&sv.init, &init).map_err(|e| e.message)?;
+        init.insert(sv.name.clone(), v);
+    }
+    let mut active_actions: Vec<&ProtocolActionDecl> = proto.actions.iter().collect();
+    if let Some(f) = injected_fault {
+        active_actions.push(f);
+    }
+    let mut states: BTreeSet<BTreeMap<String, i64>> = BTreeSet::new();
+    let mut transitions: BTreeSet<(BTreeMap<String, i64>, String, BTreeMap<String, i64>)> =
+        BTreeSet::new();
+    let mut queue = VecDeque::new();
+    states.insert(init.clone());
+    queue.push_back(init.clone());
+    while let Some(st) = queue.pop_front() {
+        for act in &active_actions {
+            let enabled = match &act.guard {
+                Some(g) => eval_proto_expr(g, &st).map_err(|e| e.message)? != 0,
+                None => true,
+            };
+            if !enabled {
+                continue;
+            }
+            let mut nxt = st.clone();
+            for (k, rhs) in &act.updates {
+                let v = eval_proto_expr(rhs, &st).map_err(|e| e.message)?;
+                nxt.insert(k.clone(), v);
+            }
+            transitions.insert((st.clone(), act.name.clone(), nxt.clone()));
+            if states.insert(nxt.clone()) {
+                queue.push_back(nxt);
+            }
+        }
+    }
+    Ok(ProtocolTransitionGraph {
+        init,
+        states,
+        transitions,
+    })
+}
+
+fn mir_record_to_proto_map(val: &tenon_mir::MirValue) -> Result<BTreeMap<String, i64>, String> {
+    let tenon_mir::MirValue::Record { fields, .. } = val else {
+        return Err(format!("expected Record state, found {:?}", val));
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in fields {
+        let iv = match v {
+            tenon_mir::MirValue::Int(n) => *n,
+            tenon_mir::MirValue::Bool(b) => if *b { 1 } else { 0 },
+            other => {
+                return Err(format!("non-scalar field `{}`: {:?}", k, other));
+            }
+        };
+        out.insert(k.clone(), iv);
+    }
+    Ok(out)
+}
+
+/// Extracts the full reachable state set and labeled transition edges `(state, label, next)` from a
+/// desugared legacy `protocol` running over shared `tenon-mir` (`eval_mir_fn`), for exact 1-to-1
+/// differential equivalence verification against `extract_ast_protocol_graph`.
+pub fn extract_desugared_mir_protocol_graph(
+    proto: &ProtocolDecl,
+    injected_fault: Option<&ProtocolActionDecl>,
+) -> Result<ProtocolTransitionGraph, String> {
+    let desugared = desugar_protocol_to_state_machine(proto)?;
+    let mir = tenon_mir::lower_program_to_mir(&desugared);
+    let init_fn = format!("__proto_init_{}", proto.name);
+    let events_fn = match injected_fault {
+        None => format!("__proto_events_safe_{}", proto.name),
+        Some(f) => format!("__proto_events_fault_{}_{}", proto.name, f.name),
+    };
+    let step_fn = format!("{}.step", proto.name);
+
+    let init_val = tenon_mir::eval_mir_fn(&mir, &init_fn, &[])?;
+    let init_map = mir_record_to_proto_map(&init_val)?;
+    let evs = match tenon_mir::eval_mir_fn(&mir, &events_fn, &[])? {
+        tenon_mir::MirValue::List(xs) => xs,
+        other => return Err(format!("events fn returned non-List {:?}", other)),
+    };
+
+    let mut states: BTreeSet<BTreeMap<String, i64>> = BTreeSet::new();
+    let mut transitions: BTreeSet<(BTreeMap<String, i64>, String, BTreeMap<String, i64>)> =
+        BTreeSet::new();
+    let mut seen_vals: BTreeSet<tenon_mir::MirValue> = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    seen_vals.insert(init_val.clone());
+    states.insert(init_map.clone());
+    queue.push_back(init_val);
+
+    while let Some(st_val) = queue.pop_front() {
+        let st_map = mir_record_to_proto_map(&st_val)?;
+        for ev in &evs {
+            let step_res = tenon_mir::eval_mir_fn(&mir, &step_fn, &[st_val.clone(), ev.clone()])?;
+            if let tenon_mir::MirValue::Enum {
+                variant,
+                mut fields,
+                ..
+            } = step_res
+            {
+                if variant == "Ok" && fields.len() == 1 {
+                    let nxt_val = fields.remove(0);
+                    let nxt_map = mir_record_to_proto_map(&nxt_val)?;
+                    transitions.insert((st_map.clone(), ev.format_tenon_expr(), nxt_map.clone()));
+                    states.insert(nxt_map);
+                    if seen_vals.insert(nxt_val.clone()) {
+                        queue.push_back(nxt_val);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ProtocolTransitionGraph {
+        init: init_map,
+        states,
+        transitions,
+    })
 }

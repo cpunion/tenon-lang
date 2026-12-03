@@ -739,6 +739,7 @@ pub pure fn verify_effect_budget_safe() Bool { true }
 
 // Negative control #1: AllowReopenSettled = true -> catches `settled_reservation_never_reopens`!
 @model_check(
+    baseline = verify_effect_budget_safe,
     init = init_eb_reopen_bug,
     events = eb_events,
     invariants = [
@@ -754,6 +755,7 @@ pub pure fn verify_effect_budget_reopen_settled_bug_caught() Bool { true }
 
 // Negative control #2: AllowDuplicateSettle = true -> catches `ledger_sum_exact` via crash redelivery!
 @model_check(
+    baseline = verify_effect_budget_safe,
     init = init_eb_dup_settle_bug,
     events = eb_events,
     invariants = [
