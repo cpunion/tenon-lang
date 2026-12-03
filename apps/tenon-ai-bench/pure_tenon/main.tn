@@ -1,9 +1,11 @@
 // apps/tenon-ai-bench/pure_tenon/main.tn
 // Single Unified 100% Pure-Tenon Native AI Binary!
-// Runs ALL FOUR:
+// Runs ALL SIX:
 //   - Llama-3.2-1B-Instruct (`Q8_0` GGUF) single-stream & vLLM-grade PagedAttention Continuous Batching + SSE Server
 //   - stabilityai/sd-turbo (`FP16` safetensors CLIP + SD-2.1 UNet + VAE) -> 512x512 PNG!
 //   - openai/whisper-tiny (`FP16` Metal ASR via `gpu_nn.tn` Sequential) -> Exact BPE Transcription!
+//   - hexgrad/Kokoro-82M (`FP32` + MMA Dilated Conv1d Metal TTS) -> 24 kHz PCM16 WAV!
+//   - HuggingFaceTB/SmolVLM2-500M-Video-Instruct (`FP16` Metal SigLIP ViT + 4x4 PixelShuffle + SmolLM2-360M VLM)!
 //
 // Usage:
 //   PURE_BENCH_MODE=llama      /tmp/pure_tenon_ai
@@ -11,6 +13,8 @@
 //   PURE_BENCH_MODE=vllm_serve /tmp/pure_tenon_ai
 //   PURE_BENCH_MODE=sd         /tmp/pure_tenon_ai
 //   PURE_BENCH_MODE=whisper    /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=kokoro     /tmp/pure_tenon_ai
+//   PURE_BENCH_MODE=vlm        /tmp/pure_tenon_ai
 //   PURE_BENCH_MODE=all        /tmp/pure_tenon_ai
 
 import "std/core/types.tn"
@@ -20,6 +24,7 @@ import "pure_vllm.tn"
 import "pure_sd_turbo.tn"
 import "pure_whisper.tn"
 import "pure_kokoro.tn"
+import "pure_vlm.tn"
 
 pub fn main() Int {
     let mode = sys_env("PURE_BENCH_MODE")
@@ -40,6 +45,9 @@ pub fn main() Int {
     }
     if mode == "kokoro" {
         return run_pure_kokoro_bench()
+    }
+    if mode == "vlm" {
+        return run_pure_vlm_bench()
     }
     let rc1 = run_pure_llama_bench()
     if rc1 != 0 { return rc1 }
