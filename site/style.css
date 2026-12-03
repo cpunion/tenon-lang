@@ -900,6 +900,31 @@ pre { margin: 0; overflow-x: auto; tab-size: 4; }
 }
 .ai-textarea { min-height: 4.8rem; resize: vertical; line-height: 1.5; }
 .ai-select:focus-visible, .ai-textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ai-select:disabled, .ai-textarea:disabled, .button:disabled, .chip:disabled {
+  opacity: .46;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.ai-cache-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  flex-wrap: wrap;
+  margin-top: .2rem;
+}
+.ai-cache-clear {
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: .35rem;
+  padding: .16rem .5rem;
+  font-size: .75rem;
+  font-weight: 650;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ai-cache-clear:hover:not(:disabled) { background: var(--paper-alt); color: var(--ink); }
+.ai-cache-clear:disabled { opacity: .45; cursor: not-allowed; }
 .ai-progress {
   margin-top: .85rem;
   display: grid;

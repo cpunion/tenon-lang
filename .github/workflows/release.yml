@@ -30,6 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # macOS (64-bit ARM64 & AMD64)
           - target: aarch64-apple-darwin
             os: macos-15
             ext: tar.gz
@@ -40,6 +41,7 @@ jobs:
             ext: tar.gz
             cross: true
             linux_pkg: false
+          # Linux (64-bit AMD64 & ARM64, 32-bit x86 & ARMv7)
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             ext: tar.gz
@@ -54,7 +56,38 @@ jobs:
             linux_pkg: true
             deb_arch: arm64
             rpm_arch: aarch64
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-24.04
+            ext: tar.gz
+            cross: true
+            cross_cc: i686-linux-gnu-gcc
+            cross_ar: i686-linux-gnu-ar
+            cross_pkg: gcc-i686-linux-gnu
+            linux_pkg: true
+            deb_arch: i386
+            rpm_arch: i686
+          - target: armv7-unknown-linux-gnueabihf
+            os: ubuntu-24.04
+            ext: tar.gz
+            cross: true
+            cross_cc: arm-linux-gnueabihf-gcc
+            cross_ar: arm-linux-gnueabihf-ar
+            cross_pkg: gcc-arm-linux-gnueabihf
+            linux_pkg: true
+            deb_arch: armhf
+            rpm_arch: armv7hl
+          # Windows (64-bit AMD64 & ARM64, 32-bit x86)
           - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            cross: false
+            linux_pkg: false
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            ext: zip
+            cross: false
+            linux_pkg: false
+          - target: i686-pc-windows-msvc
             os: windows-latest
             ext: zip
             cross: false
@@ -92,11 +125,22 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libcurl4-openssl-dev libssl-dev pkg-config
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            sudo apt-get install -y -qq "${{ matrix.cross_pkg }}"
+          else
+            sudo apt-get install -y -qq libcurl4-openssl-dev libssl-dev pkg-config
+          fi
 
       - name: Build release binaries (${{ matrix.target }})
         shell: bash
         run: |
+          if [ "${{ runner.os }}" = "Linux" ] && [ "${{ matrix.cross }}" = "true" ]; then
+            TARGET_UNDER="$(echo "${{ matrix.target }}" | tr '-' '_')"
+            TARGET_UPPER="$(echo "${TARGET_UNDER}" | tr '[:lower:]' '[:upper:]')"
+            export "CARGO_TARGET_${TARGET_UPPER}_LINKER=${{ matrix.cross_cc }}"
+            export "CC_${TARGET_UNDER}=${{ matrix.cross_cc }}"
+            export "AR_${TARGET_UNDER}=${{ matrix.cross_ar }}"
+          fi
           cargo build --release --target "${{ matrix.target }}" --bin taut --bin taut-llm --bin taut-dist
 
       - name: Package archive (Unix)
@@ -246,27 +290,27 @@ jobs:
           TAUT_VERSION=${TAG} TAUT_REPO=${REPO} curl -fsSL https://raw.githubusercontent.com/${REPO}/main/packaging/install.sh | sh
           \`\`\`
 
-          **Windows PowerShell (x86_64 MSVC):**
+          **Windows PowerShell (x64, ARM64 & 32-bit x86 MSVC):**
           \`\`\`powershell
           \$env:TAUT_VERSION="${TAG}"; \$env:TAUT_REPO="${REPO}"; irm https://raw.githubusercontent.com/${REPO}/main/packaging/install.ps1 | iex
           \`\`\`
 
           **GitHub Actions (\`setup-taut\`):**
           \`\`\`yaml
-          - uses: ${REPO}/.github/actions/setup-taut@main
+          - uses: taut-lang/setup-taut@v1
             with:
               version: ${TAG}
-              repo: ${REPO}
               install-z3: "true"
           \`\`\`
 
-          ### Included Platforms & Packages
-          - macOS Apple Silicon (\`aarch64-apple-darwin\`) & Intel (\`x86_64-apple-darwin\`) — \`.tar.gz\`
-          - Linux x86_64 (\`x86_64-unknown-linux-gnu\`) & ARM64 (\`aarch64-unknown-linux-gnu\`) — \`.tar.gz\`, \`.deb\`, \`.rpm\`
-          - Windows x86_64 (\`x86_64-pc-windows-msvc\`) — \`.zip\`
-          - Generated Homebrew formula (\`taut.rb\`), WinGet manifests bundle, and \`SHA256SUMS.txt\`
+          ### Included Platforms & Packages (9 Targets)
+          - **macOS (64-bit)**: Apple Silicon (\`aarch64-apple-darwin\`) & Intel (\`x86_64-apple-darwin\`) — \`.tar.gz\`, Homebrew
+          - **Linux (64-bit)**: AMD64 (\`x86_64-unknown-linux-gnu\`) & ARM64 (\`aarch64-unknown-linux-gnu\`) — \`.tar.gz\`, \`.deb\`, \`.rpm\`
+          - **Linux (32-bit)**: x86 (\`i686-unknown-linux-gnu\`) & ARMv7 (\`armv7-unknown-linux-gnueabihf\`) — \`.tar.gz\`, \`.deb\`, \`.rpm\`
+          - **Windows (64-bit & 32-bit)**: AMD64 (\`x86_64-pc-windows-msvc\`), ARM64 (\`aarch64-pc-windows-msvc\`) & x86 (\`i686-pc-windows-msvc\`) — \`.zip\`, multi-arch WinGet
+          - Generated Homebrew formula (\`taut.rb\`), WinGet manifests bundle (\`x64\` / \`arm64\` / \`x86\`), and \`SHA256SUMS.txt\`
 
-          Try Taut instantly in the **[Taut Playground](https://taut-lang.github.io/taut/playground/)**.
+          Try Taut instantly in the **[Taut Playground](https://taut-lang.github.io/playground/)**.
           EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
@@ -279,12 +323,16 @@ jobs:
               ${PRE_FLAG}
           fi
 
-      - name: Push Linux packages to Gemfury (fury.io) when configured
-        if: env.FURY_TOKEN != ''
+      - name: Push Linux packages to Gemfury (fury.io) on stable releases
+        if: steps.meta.outputs.prerelease == 'false'
         env:
           FURY_TOKEN: ${{ secrets.FURY_TOKEN }}
           FURY_ACCOUNT: ${{ vars.FURY_ACCOUNT }}
         shell: bash
         run: |
+          if [ -z "${FURY_TOKEN:-}" ]; then
+            echo "FURY_TOKEN not configured; skipping Gemfury upload."
+            exit 0
+          fi
           chmod +x packaging/fury/push_fury.sh
           packaging/fury/push_fury.sh dist

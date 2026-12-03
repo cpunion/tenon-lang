@@ -35,15 +35,24 @@ case "$OS" in
 esac
 
 case "$ARCH" in
-  arm64|aarch64) ARCH_PART="aarch64" ;;
-  x86_64|amd64)  ARCH_PART="x86_64" ;;
+  arm64|aarch64)       ARCH_PART="aarch64" ;;
+  x86_64|amd64)        ARCH_PART="x86_64" ;;
+  i386|i686|x86)       ARCH_PART="i686" ;;
+  armv7l|armv7|armhf)  ARCH_PART="armv7" ;;
   *)
     echo "error: unsupported architecture '$ARCH'" >&2
     exit 1
     ;;
 esac
 
-TARGET="${ARCH_PART}-${OS_PART}"
+if [ "$OS_PART" = "unknown-linux-gnu" ] && [ "$ARCH_PART" = "armv7" ]; then
+  TARGET="armv7-unknown-linux-gnueabihf"
+elif [ "$OS_PART" = "apple-darwin" ] && [ "$ARCH_PART" != "aarch64" ] && [ "$ARCH_PART" != "x86_64" ]; then
+  echo "error: unsupported macOS architecture '$ARCH'" >&2
+  exit 1
+else
+  TARGET="${ARCH_PART}-${OS_PART}"
+fi
 
 if [ -z "$VERSION" ]; then
   echo "Resolving latest Taut release from ${REPO}..."

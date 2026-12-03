@@ -1,17 +1,27 @@
-# Taut SHA-256 verified installer for Windows (x86_64 MSVC).
+# Taut SHA-256 verified installer for Windows (x64, ARM64, and 32-bit x86 MSVC).
 # Usage:
 #   irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 # Optional env vars:
-#   $env:TAUT_VERSION = "v0.1.0-alpha.1"
+#   $env:TAUT_VERSION = "v0.1.0"
 #   $env:TAUT_REPO = "taut-lang/taut"
 #   $env:TAUT_INSTALL_DIR = "$HOME\.taut"
+#   $env:TAUT_TARGET = "x86_64-pc-windows-msvc" # or aarch64-pc-windows-msvc / i686-pc-windows-msvc
 
 $ErrorActionPreference = "Stop"
 
 $Repo = if ($env:TAUT_REPO) { $env:TAUT_REPO } else { "taut-lang/taut" }
 $InstallDir = if ($env:TAUT_INSTALL_DIR) { $env:TAUT_INSTALL_DIR } else { Join-Path $HOME ".taut" }
 $Version = $env:TAUT_VERSION
-$Target = "x86_64-pc-windows-msvc"
+if ($env:TAUT_TARGET) {
+    $Target = $env:TAUT_TARGET
+} else {
+    $Arch = try { [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant() } catch { $env:PROCESSOR_ARCHITECTURE.ToLowerInvariant() }
+    switch ($Arch) {
+        "arm64" { $Target = "aarch64-pc-windows-msvc" }
+        "x86"   { $Target = "i686-pc-windows-msvc" }
+        default { $Target = "x86_64-pc-windows-msvc" }
+    }
+}
 
 if (-not $Version) {
     Write-Host "Resolving latest Taut release from $Repo..."

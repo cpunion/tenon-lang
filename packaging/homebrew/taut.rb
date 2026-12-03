@@ -1,6 +1,6 @@
 class Taut < Formula
   desc "Zero-GC systems, GPU, and AI programming language with progressive formal verification"
-  homepage "https://taut-lang.github.io/taut/"
+  homepage "https://taut-lang.github.io/"
   version "0.1.0-alpha.1"
   license "MIT"
 

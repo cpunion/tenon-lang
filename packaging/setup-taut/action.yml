@@ -62,10 +62,16 @@ runs:
         case "${RUNNER_ARCH}" in
           ARM64) ARCH_PART="aarch64" ;;
           X64)   ARCH_PART="x86_64" ;;
+          X86)   ARCH_PART="i686" ;;
+          ARM)   ARCH_PART="armv7" ;;
           *) echo "::error::Unsupported architecture ${RUNNER_ARCH}"; exit 1 ;;
         esac
 
-        TARGET="${ARCH_PART}-${OS_PART}"
+        if [ "${OS_PART}" = "unknown-linux-gnu" ] && [ "${ARCH_PART}" = "armv7" ]; then
+          TARGET="armv7-unknown-linux-gnueabihf"
+        else
+          TARGET="${ARCH_PART}-${OS_PART}"
+        fi
         AUTH_HEADER=()
         if [ -n "${GH_TOKEN}" ]; then
           AUTH_HEADER=(-H "Authorization: Bearer ${GH_TOKEN}")
@@ -131,7 +137,11 @@ runs:
         GH_TOKEN: ${{ inputs.token }}
       run: |
         $ErrorActionPreference = "Stop"
-        $Target = "x86_64-pc-windows-msvc"
+        switch ($env:RUNNER_ARCH) {
+            "ARM64" { $Target = "aarch64-pc-windows-msvc" }
+            "X86"   { $Target = "i686-pc-windows-msvc" }
+            default { $Target = "x86_64-pc-windows-msvc" }
+        }
         $Headers = @{}
         if ($env:GH_TOKEN) { $Headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
 
