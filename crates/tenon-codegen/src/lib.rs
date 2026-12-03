@@ -8731,38 +8731,127 @@ pub fn fuzz_case_{idx}() Int {{
 
         let src = "pub fn main() Int { 42 }\n";
         let prog = tenon_syntax::parse(src).unwrap();
-        // Warm up 2 compile/run/drop cycles so allocator caches settle.
-        for _ in 0..2 {
-            let jit = JitProgram::compile(&prog).expect("warmup JIT compile");
-            assert_eq!(jit.call_0("main").unwrap(), 42);
-            drop(jit);
-        }
+
         #[cfg(unix)]
-        let read_vsz_kib = || -> Option<u64> {
+        let read_vsz_rss_kib = || -> Option<(u64, u64)> {
             let out = std::process::Command::new("ps")
-                .args(["-o", "vsz=", "-p", &std::process::id().to_string()])
+                .args(["-o", "vsz=,rss=", "-p", &std::process::id().to_string()])
                 .output()
                 .ok()?;
-            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            let vsz = parts.next()?.parse::<u64>().ok()?;
+            let rss = parts.next()?.parse::<u64>().ok()?;
+            Some((vsz, rss))
         };
+
         #[cfg(unix)]
-        let vsz_before = read_vsz_kib();
-        // 16 compile/run/drop cycles would leak 16 * 64 MiB = 1024 MiB of virtual memory
-        // if `JitProgram::drop` did not call `JITModule::free_memory()`.
-        for _ in 0..16 {
-            let jit = JitProgram::compile(&prog).expect("loop JIT compile");
-            assert_eq!(jit.call_0("main").unwrap(), 42);
-            drop(jit);
+        unsafe extern "C" {
+            fn getpagesize() -> i32;
+            fn msync(addr: *mut std::ffi::c_void, len: usize, flags: i32) -> i32;
         }
         #[cfg(unix)]
-        if let (Some(before), Some(after)) = (vsz_before, read_vsz_kib()) {
-            let delta_kib = after.saturating_sub(before);
+        const UNIX_MS_ASYNC: i32 = 1;
+        #[cfg(unix)]
+        const UNIX_ENOMEM: i32 = 12;
+
+        // 1. Direct OS-kernel proof that `JitProgram::drop` synchronously releases the
+        //    `Arc<JitModuleArena>` and unmaps its 64 MiB `ArenaMemoryProvider` (`munmap`):
+        //    on POSIX (macOS + Linux), `msync(page, page_size, MS_ASYNC)` succeeds while mapped
+        //    and fails with `ENOMEM` immediately after `munmap`!
+        {
+            let jit = JitProgram::compile(&prog).expect("direct unmap check JIT compile");
+            assert_eq!(jit.call_0("main").unwrap(), 42);
+            let arena_weak = std::sync::Arc::downgrade(&jit.arena);
+            #[cfg(unix)]
+            let (page_ptr, page_size) = {
+                let fn_addr = *jit.func_ptrs.get("main").expect("main func_ptr");
+                let ps = unsafe { getpagesize() } as usize;
+                let aligned = (fn_addr & !(ps - 1)) as *mut std::ffi::c_void;
+                let rc_live = unsafe { msync(aligned, ps, UNIX_MS_ASYNC) };
+                assert_eq!(
+                    rc_live, 0,
+                    "expected live JIT code page {:p} to be mapped before drop",
+                    aligned
+                );
+                (aligned, ps)
+            };
+            drop(jit);
+            assert_eq!(
+                arena_weak.strong_count(),
+                0,
+                "JitProgram::drop left a live Arc<JitModuleArena> reference!"
+            );
+            #[cfg(unix)]
+            {
+                let rc_dead = unsafe { msync(page_ptr, page_size, UNIX_MS_ASYNC) };
+                let err = std::io::Error::last_os_error();
+                assert!(
+                    rc_dead != 0 && err.raw_os_error() == Some(UNIX_ENOMEM),
+                    "expected JIT arena page {:p} to be unmapped (ENOMEM) immediately after drop, got rc={} err={:?}",
+                    page_ptr,
+                    rc_dead,
+                    err
+                );
+            }
+        }
+
+        #[cfg(unix)]
+        let before_all = read_vsz_rss_kib();
+
+        // 2. Two-phase bounded VSZ + RSS verification across 48 full compile/run/drop cycles:
+        //    - Phase 1 (16 cycles): warms Cranelift + OS allocator lazy virtual regions
+        //      (notably macOS 15 `libmalloc` lazily reserves a one-time 256 MiB MALLOC_MEDIUM +
+        //       16 MiB MALLOC_SMALL + 2 MiB MALLOC_TINY = 274 MiB virtual zone on first burst).
+        //    - Phase 2 (32 cycles): would leak `32 * 64 MiB = 2,048 MiB` of VSZ if
+        //      `JitProgram::drop` did not call `JITModule::free_memory()`; steady-state VSZ
+        //      growth must stay `< 128 MiB` (< 2 arenas) and steady-state RSS growth `< 64 MiB`.
+        for _ in 0..16 {
+            let jit = JitProgram::compile(&prog).expect("phase1 warmup JIT compile");
+            assert_eq!(jit.call_0("main").unwrap(), 42);
+            let arena_weak = std::sync::Arc::downgrade(&jit.arena);
+            drop(jit);
+            assert_eq!(arena_weak.strong_count(), 0);
+        }
+
+        #[cfg(unix)]
+        let after_phase1 = read_vsz_rss_kib();
+
+        for _ in 0..32 {
+            let jit = JitProgram::compile(&prog).expect("phase2 steady-state JIT compile");
+            assert_eq!(jit.call_0("main").unwrap(), 42);
+            let arena_weak = std::sync::Arc::downgrade(&jit.arena);
+            drop(jit);
+            assert_eq!(arena_weak.strong_count(), 0);
+        }
+
+        #[cfg(unix)]
+        if let (Some((vsz0, _)), Some((vsz1, rss1)), Some((vsz2, rss2))) =
+            (before_all, after_phase1, read_vsz_rss_kib())
+        {
+            let steady_vsz_kib = vsz2.saturating_sub(vsz1);
+            let steady_rss_kib = rss2.saturating_sub(rss1);
+            let total_vsz_kib = vsz2.saturating_sub(vsz0);
             assert!(
-                delta_kib < 192 * 1024,
-                "dropping 16 JitProgram instances grew virtual memory by {} KiB (before={} KiB, after={} KiB); ArenaMemoryProvider leaked!",
-                delta_kib,
-                before,
-                after
+                steady_vsz_kib < 128 * 1024,
+                "steady-state 32 JitProgram drop cycles grew virtual memory by {} KiB (phase1={} KiB, phase2={} KiB); ArenaMemoryProvider leaked!",
+                steady_vsz_kib,
+                vsz1,
+                vsz2
+            );
+            assert!(
+                steady_rss_kib < 64 * 1024,
+                "steady-state 32 JitProgram drop cycles grew RSS by {} KiB (phase1={} KiB, phase2={} KiB)",
+                steady_rss_kib,
+                rss1,
+                rss2
+            );
+            assert!(
+                total_vsz_kib < 512 * 1024,
+                "total 48 JitProgram drop cycles grew virtual memory by {} KiB (init={} KiB, final={} KiB; expected < 512 MiB vs 3072 MiB if leaked)",
+                total_vsz_kib,
+                vsz0,
+                vsz2
             );
         }
     }

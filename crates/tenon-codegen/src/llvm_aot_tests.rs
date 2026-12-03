@@ -8647,6 +8647,11 @@ fn lease_fence_mir_modelcheck_and_compiled_counterexample_replay() {
         no_epoch_case.violated_invariant.as_deref(),
         Some("no_stale_commit")
     );
+    assert_eq!(
+        no_epoch_case.fault_traversed,
+        Some(true),
+        "paired baseline + mutation replay must confirm fault_traversed=Some(true)"
+    );
     assert!(
         !no_epoch_case.counterexample_events.is_empty(),
         "must emit concrete replayable counterexample events"
@@ -8664,6 +8669,20 @@ fn lease_fence_mir_modelcheck_and_compiled_counterexample_replay() {
     assert_eq!(
         no_run_case.violated_invariant.as_deref(),
         Some("no_terminal_resurrection")
+    );
+    assert_eq!(
+        no_run_case.fault_traversed,
+        Some(true),
+        "paired baseline + mutation replay must confirm fault_traversed=Some(true)"
+    );
+    let unfair_case = mrep
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_lease_fence_unfair_liveness_fails")
+        .expect("unfair liveness case");
+    assert_eq!(
+        unfair_case.fault_traversed, None,
+        "standalone expect_violation without paired baseline must report fault_traversed=None"
     );
     assert!(
         !no_run_case.counterexample_events.is_empty(),
@@ -8903,6 +8922,7 @@ fn barrier_and_effect_budget_mir_modelcheck_and_compiled_replay() {
         bar_bug.violated_invariant.as_deref(),
         Some("no_partial_tool_results_to_llm")
     );
+    assert_eq!(bar_bug.fault_traversed, Some(true));
     assert!(!bar_bug.counterexample_events.is_empty());
 
     let bar_unfair = bar_mc
@@ -8915,6 +8935,7 @@ fn barrier_and_effect_budget_mir_modelcheck_and_compiled_replay() {
         bar_unfair.violated_invariant.as_deref(),
         Some("eventually::eventually_resolved")
     );
+    assert_eq!(bar_unfair.fault_traversed, None);
 
     // Replay actual BarrierProtocol counterexample through Cranelift JIT and LLVM AOT!
     let bar_ce_lit = format!("[{}]", bar_bug.counterexample_events.join(", "));
@@ -8997,6 +9018,7 @@ pub fn main() Int {{
         eb_reopen.violated_invariant.as_deref(),
         Some("settled_reservation_never_reopens")
     );
+    assert_eq!(eb_reopen.fault_traversed, Some(true));
     assert!(!eb_reopen.counterexample_events.is_empty());
 
     let eb_dup = eb_mc
@@ -9006,6 +9028,7 @@ pub fn main() Int {{
         .unwrap();
     assert_eq!(eb_dup.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
     assert_eq!(eb_dup.violated_invariant.as_deref(), Some("ledger_sum_exact"));
+    assert_eq!(eb_dup.fault_traversed, Some(true));
     assert!(
         eb_dup
             .counterexample_events
@@ -9025,6 +9048,7 @@ pub fn main() Int {{
         eb_wf_fail.violated_invariant.as_deref(),
         Some("leads_to::effect_started~>terminal_and_settled")
     );
+    assert_eq!(eb_wf_fail.fault_traversed, None);
     assert!(
         eb_wf_fail
             .counterexample_cycle_events

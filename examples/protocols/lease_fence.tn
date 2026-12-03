@@ -284,6 +284,7 @@ pub pure fn verify_lease_fence_safe() Bool { true }
 pub pure fn verify_lease_fence_unfair_liveness_fails() Bool { true }
 
 @model_check(
+    baseline = verify_lease_fence_safe,
     init = init_no_epoch,
     events = all_events,
     invariants = [no_stale_commit, no_terminal_resurrection],
@@ -293,6 +294,7 @@ pub pure fn verify_lease_fence_unfair_liveness_fails() Bool { true }
 pub pure fn verify_lease_fence_no_epoch_fence() Bool { true }
 
 @model_check(
+    baseline = verify_lease_fence_safe,
     init = init_no_run,
     events = all_events,
     invariants = [no_stale_commit, no_terminal_resurrection],
