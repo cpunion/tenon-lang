@@ -195,6 +195,22 @@ pub record AiPipelines {
     adain_var_reduce_f32    Int
     conv1d_tiled_f32        Int
     convt1d_tiled_f32       Int
+    // Part E: SmolVLM2-500M-Video-Instruct (FP16 SigLIP ViT + 4x4 PixelShuffle + SmolLM2-360M)
+    vlm_rgb_to_patches_f16  Int
+    vlm_chw_to_patches_f16  Int
+    vlm_pixel_shuffle_f16   Int
+    vlm_embed_scatter_f16   Int
+    rmsnorm_f16_io          Int
+    rope_split_kv_f16       Int
+    gqa_prefill_f16         Int
+    gqa_decode_f16          Int
+    swiglu_f16_io           Int
+    f16_to_f32              Int
+    gemv_f16_fast           Int
+    gemv_f16_f32_fast       Int
+    gemv_qkv_f16            Int
+    gemv_swiglu_f16         Int
+    vlm_embed_step_f16      Int
 }
 
 /// Compiles ALL pure-Tenon `@kernel` compute shaders emitted by Tenon's own `gpu_embedded_msl()`!
@@ -310,8 +326,23 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
         adain_var_reduce_f32    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_var_reduce_f32")) },
         conv1d_tiled_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv1d_tiled_f32")) },
         convt1d_tiled_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv_transpose1d_tiled_f32")) },
+        vlm_rgb_to_patches_f16  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_vlm_rgb_to_patches_f16")) },
+        vlm_chw_to_patches_f16  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_vlm_chw_to_patches_f16")) },
+        vlm_pixel_shuffle_f16   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_vlm_pixel_shuffle_f16")) },
+        vlm_embed_scatter_f16   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_vlm_embed_scatter_f16")) },
+        rmsnorm_f16_io          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm_f16_io")) },
+        rope_split_kv_f16       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rope_split_kv_f16")) },
+        gqa_prefill_f16         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_prefill_f16")) },
+        gqa_decode_f16          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gqa_decode_f16")) },
+        swiglu_f16_io           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_swiglu_f16_io")) },
+        f16_to_f32              = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_f16_to_f32")) },
+        gemv_f16_fast           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f16_fast")) },
+        gemv_f16_f32_fast       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f16_f32_fast")) },
+        gemv_qkv_f16            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_qkv_f16")) },
+        gemv_swiglu_f16         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_swiglu_f16")) },
+        vlm_embed_step_f16      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_vlm_embed_step_f16")) },
     }
-    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 || p.albert_embed_f32 == 0 || p.gemm_f32 == 0 || p.bilstm_recur_f32 == 0 || p.conv1d_dilated_mma == 0 || p.kokoro_istft_f32 == 0 || p.adain_stats_p1_f32 == 0 || p.conv1d_tiled_f32 == 0 || p.convt1d_tiled_f32 == 0 {
+    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 || p.albert_embed_f32 == 0 || p.gemm_f32 == 0 || p.bilstm_recur_f32 == 0 || p.conv1d_dilated_mma == 0 || p.kokoro_istft_f32 == 0 || p.adain_stats_p1_f32 == 0 || p.conv1d_tiled_f32 == 0 || p.convt1d_tiled_f32 == 0 || p.vlm_rgb_to_patches_f16 == 0 || p.vlm_pixel_shuffle_f16 == 0 || p.rmsnorm_f16_io == 0 || p.rope_split_kv_f16 == 0 || p.gqa_prefill_f16 == 0 || p.gqa_decode_f16 == 0 || p.swiglu_f16_io == 0 || p.gemv_f16_fast == 0 || p.gemv_f16_f32_fast == 0 || p.gemv_qkv_f16 == 0 || p.gemv_swiglu_f16 == 0 || p.vlm_embed_step_f16 == 0 {
         return Err("One or more Tenon @kernel Metal pipelines failed to build")
     }
     Ok(p)

@@ -90,6 +90,47 @@ impl GpuContext {
         }
     }
 
+    /// Multi-slab GPU context rotating allocations across distinct MTLBuffers to avoid false
+    /// per-buffer Metal hazard barriers between parallel Q/K/V and Gate/Up projections!
+    pub fn new_multi_slab(
+        pipes AiPipelines,
+        n_slabs Int,
+        slab_bytes Int,
+        split_bytes Int,
+        max_batch Int,
+    ) GpuContext {
+        let count = if n_slabs > 0 { n_slabs } else { 1 }
+        let cap = if slab_bytes > 0 { slab_bytes } else { 8 * 1024 * 1024 }
+        var slabs List[Int] = []
+        var i = 0
+        while i < count {
+            slabs = push(slabs, gpu_buf_alloc(cap))
+            i += 1
+        }
+        GpuContext {
+            pipes = pipes,
+            arena = ArenaAlloc.new_slabs(slabs, cap),
+            b_split = gpu_buf_alloc(split_bytes),
+            exec_mode = EXEC_DECODE_B1,
+            b_kpool = 0,
+            b_vpool = 0,
+            kv_layer_bytes = 0,
+            rope_freqs_buf = 0,
+            rope_freqs_off = 0,
+            has_rope_freqs = 0,
+            rope_theta = 500000.0,
+            b_pos = 0,
+            b_slots = 0,
+            b_bt = 0,
+            b_slens = 0,
+            max_blks_per_seq = 64,
+            prefill_start = 0,
+            b_pv = gpu_buf_alloc(max_batch * 256 * 4),
+            b_pi = gpu_buf_alloc(max_batch * 256 * 4),
+            b_tok = gpu_buf_alloc(max_batch * 4),
+        }
+    }
+
     pub fn free(self) {
         var i = 0
         while i < len(self.arena.slabs) {
@@ -243,6 +284,41 @@ impl GpuModule for RMSNorm {
         } else {
             self.forward_f16(ctx, x)
         }
+    }
+}
+
+pub record RMSNormF16 {
+    weight  GpuTensor
+    d_model Int
+    eps     Float
+}
+
+impl RMSNormF16 {
+    pub pure fn load(vb VarBuilder, d_model Int, eps Float) Result[RMSNormF16, Text] {
+        match vb.tensor_1d("weight", DTYPE_F16, d_model) {
+            Ok(w) => Ok(RMSNormF16 { weight = w, d_model = d_model, eps = eps })
+            Err(e) => Err(e)
+        }
+    }
+
+    pub fn forward_into(self, ctx GpuContext, x GpuTensor, out GpuTensor) GpuTensor {
+        let rows = x.d0
+        let _ = unsafe {
+            tn_gpu_dispatch(
+                ctx.pipes.rmsnorm_f16_io,
+                x.buf, x.off, self.weight.buf, self.weight.off, out.buf, out.off, 0, 0, 0, 0, 0, 0, 3,
+                self.d_model, 0, 0, 0, 0, 0, 0, 0, self.eps, 0.0, 0.0, 0.0,
+                rows, 1, 1, 256, 1, 1,
+            )
+        }
+        out
+    }
+}
+
+impl GpuModule for RMSNormF16 {
+    fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor {
+        let out = ctx.arena.alloc_2d(DTYPE_F16, x.d0, self.d_model)
+        self.forward_into(ctx, x, out)
     }
 }
 
@@ -520,17 +596,28 @@ impl Linear {
             None => (0, self.weight.buf, 0)
         }
         if m_dim == 1 {
-            let _ = unsafe {
-                tn_gpu_dispatch(
-                    ctx.pipes.gemv_f16,
-                    x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
-                    n_dim, k_dim, has_b, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                    ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
-                )
+            if (k_dim % 2) == 0 && (self.weight.off % 4) == 0 && (x.off % 4) == 0 {
+                let _ = unsafe {
+                    tn_gpu_dispatch(
+                        ctx.pipes.gemv_f16_fast,
+                        x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
+                        n_dim, k_dim, has_b, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                        ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
+                    )
+                }
+            } else {
+                let _ = unsafe {
+                    tn_gpu_dispatch(
+                        ctx.pipes.gemv_f16,
+                        x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, out.buf, out.off, 0, 0, 0, 0, 4,
+                        n_dim, k_dim, has_b, add_out, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                        ceil_div(n_dim, 4), 1, 1, 128, 1, 1,
+                    )
+                }
             }
             return
         }
-        let use_tiled = m_dim >= 64 && (n_dim % 64) == 0 && (k_dim % 8) == 0
+        let use_tiled = m_dim >= 256 && (n_dim % 64) == 0 && (k_dim % 8) == 0
         if use_tiled {
             let _ = unsafe {
                 tn_gpu_dispatch(
@@ -570,13 +657,24 @@ impl Linear {
             Some(bt) => (1, bt.buf, bt.off)
             None => (0, self.weight.buf, 0)
         }
-        let _ = unsafe {
-            tn_gpu_dispatch(
-                ctx.pipes.gemv_f16_f32,
-                x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, dst.buf, dst.off, 0, 0, 0, 0, 4,
-                self.out_features, self.in_features, has_b, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ceil_div(self.out_features, 4), 1, 1, 128, 1, 1,
-            )
+        if (self.in_features % 2) == 0 && (self.weight.off % 4) == 0 && (x.off % 4) == 0 {
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    ctx.pipes.gemv_f16_f32_fast,
+                    x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, dst.buf, dst.off, 0, 0, 0, 0, 4,
+                    self.out_features, self.in_features, has_b, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                    ceil_div(self.out_features, 8), 1, 1, 128, 1, 1,
+                )
+            }
+        } else {
+            let _ = unsafe {
+                tn_gpu_dispatch(
+                    ctx.pipes.gemv_f16_f32,
+                    x.buf, x.off, self.weight.buf, self.weight.off, b_buf, b_off, dst.buf, dst.off, 0, 0, 0, 0, 4,
+                    self.out_features, self.in_features, has_b, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
+                    ceil_div(self.out_features, 4), 1, 1, 128, 1, 1,
+                )
+            }
         }
         dst
     }

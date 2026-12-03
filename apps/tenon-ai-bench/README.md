@@ -4,15 +4,16 @@ Apples-to-apples performance, concurrency, and memory benchmark running **real m
 
 1. **100% Pure-Tenon Edition (`pure_tenon/` + `kernels/` + `formats/`)**:
    - **Zero** `MPSGraph`, **zero** `MPSMatrixMultiplication`, **zero** `llama.cpp`, **zero** `whisper.cpp`, **zero** Python/PyTorch/diffusers/transformers.
-   - Generic 288-line Metal compute driver (`pure_tenon/metal_compute.m` — zero AI/math/shader code) plus **101 formally verified GPU compute shaders written in pure Tenon `@kernel`** (`kernels/ai_kernels.tn`), compiled by Tenon's own `gpu_shader.rs` into Apple Metal MSL with hardware `simdgroup_matrix` MMA intrinsics (`gpu_mma_*`, `gpu_simd_barrier`, `gpu_u16_bits_to_f16`).
+   - Generic 288-line Metal compute driver (`pure_tenon/metal_compute.m` — zero AI/math/shader code) plus **116 formally verified GPU compute shaders written in pure Tenon `@kernel`** (`kernels/ai_kernels.tn`), compiled by Tenon's own `gpu_shader.rs` into Apple Metal MSL with hardware `simdgroup_matrix` MMA intrinsics (`gpu_mma_*`, `gpu_simd_barrier`, `gpu_u16_bits_to_f16`).
    - **PyTorch / Candle-Style Composable GPU Module Framework (`formats/tensor_nn.tn` + `pure_tenon/gpu_nn.tn`)**:
-     - `GpuTensor` (typed strided Metal buffer view), `ArenaAlloc` (O(1) 256B-aligned bump scratch allocator with `mark()`/`rewind()`), `VarBuilder` (hierarchical `.pp("blk").pp("0")` unifying GGUF v3 & `.safetensors`).
-     - `pub interface GpuModule` + heterogeneous `Sequential { layers List[dyn GpuModule] }` + `Residual`, `RMSNorm`, `LayerNorm`, `LayerNormF32`, `Conv1d`, `Conv1dF32`, `SiLU`, `GELU`, `GELUExact`, `GELUTanhF32`, `LeakyReLUF32`, `Q8Linear`, `Linear` (auto-dispatches `M=1` FP16 GEMV vs `64×64`/`32×32` hardware MMA), `LinearF32`, `LoRALinear`, `EmbeddingQ8`, `SwiGLUMLP`, `PagedGQAAttn`, `LlamaBlock`, `LlamaModel`, `WhisperEncoderBlock`, `WhisperDecoderBlock`, and Kokoro-82M modules (`KokoroAlbert`, `KokoroPredictor`, `KokoroTextEnc`, `KokoroDecoderPre`, `KokoroGenerator`).
+     - `GpuTensor` (typed strided Metal buffer view), `ArenaAlloc` (O(1) 256B-aligned multi-slab bump scratch allocator with `mark()`/`rewind()`), `VarBuilder` (hierarchical `.pp("blk").pp("0")` unifying GGUF v3 & `.safetensors`).
+     - `pub interface GpuModule` + heterogeneous `Sequential { layers List[dyn GpuModule] }` + `Residual`, `RMSNorm`, `RMSNormF16`, `LayerNorm`, `LayerNormF32`, `Conv1d`, `Conv1dF32`, `SiLU`, `GELU`, `GELUExact`, `GELUTanhF32`, `LeakyReLUF32`, `Q8Linear`, `Linear` (auto-dispatches `M=1` 128B-coalesced packed-U32 FP16 GEMV vs `32×32`/`64×64` hardware MMA), `LinearF32`, `LoRALinear`, `EmbeddingQ8`, `SwiGLUMLP`, `PagedGQAAttn`, `LlamaBlock`, `LlamaModel`, `WhisperEncoderBlock`, `WhisperDecoderBlock`, Kokoro-82M modules (`KokoroAlbert`, `KokoroPredictor`, `KokoroTextEnc`, `KokoroDecoderPre`, `KokoroGenerator`), and SmolVLM2-500M modules (`VlmPatchEmbed`, `SiglipEncoderBlock`, `VlmPixelShuffle`, `SmolLm2Block`).
    - **Pure-Tenon vLLM-Grade Serving Engine (`formats/vllm_scheduler.tn` + `pure_tenon/pure_vllm.tn`)**:
-     - Block-level **PagedAttention** (`KV_BLOCK_SIZE = 16`, 384 blocks = 6,144 tokens) with flipped `BM=16, BN=64` hardware MMA (`k_q8_0_gemm_batch_mma`), 64-bit chain-hashed **Radix Prefix KV Cache** with refcounting & LRU eviction, **Iteration-Level Continuous Batching**, and a non-blocking `kqueue`/`epoll` OpenAI HTTP/1.1 + SSE server — all compiled with LLM + SD-Turbo + Whisper ASR + Kokoro-82M TTS into a single **993 KiB** native binary linking only Apple's 4 OS frameworks (`libSystem`, `Metal`, `Foundation`, `libobjc`).
+     - Block-level **PagedAttention** (`KV_BLOCK_SIZE = 16`, 384 blocks = 6,144 tokens) with flipped `BM=16, BN=64` hardware MMA (`k_q8_0_gemm_batch_mma`), 64-bit chain-hashed **Radix Prefix KV Cache** with refcounting & LRU eviction, **Iteration-Level Continuous Batching**, and a non-blocking `kqueue`/`epoll` OpenAI HTTP/1.1 + SSE server — all compiled with LLM + SD-Turbo + Whisper ASR + Kokoro-82M TTS + SmolVLM2-500M VLM into a single **1,156.7 KiB** native binary linking only Apple's 4 OS frameworks (`libSystem`, `Metal`, `Foundation`, `libobjc`).
    - **SD-Turbo (`stabilityai/sd-turbo`, 100% FP16 NHWC)**: Direct-device zero-barrier `simdgroup_load` FP16 GEMM, stripped Winograd F(2×2, 3×3), 360-TG Split-Tap MMA (`H=8`), Direct-L1 3×3 Conv2D, Direct FlashAttention-2 (`k_flash_attn_d64_mma`), 3-stage MMA VAE mid-attention, and pure-Tenon RFC 2083 PNG encoder.
    - **Whisper ASR (`openai/whisper-tiny`, 100% FP16 Metal, `pure_tenon/pure_whisper.tn` + `formats/whisper_audio.tn`)**: Pure-Tenon RIFF/WAVE PCM16 parser, GPU STFT + Slaney 80-bin Log-Mel Spectrogram (`99.94%` bit-exact FP16 vs HuggingFace `WhisperFeatureExtractor`), 10-layer Encoder composed in ONE `Sequential` (`Conv1d -> GELUExact -> Conv1d -> GELUExact -> WhisperPosAdd -> 4× WhisperEncoderBlock -> LayerNorm`), 4-layer Decoder `Sequential` with zero-copy self-attn KV cache & precomputed cross-attn K/V cache, tied `embed_tokens` FP16→FP32 GEMV + 2-stage GPU Argmax, and pure-Tenon GPT-2 byte-level BPE decoder (`Perceus live_objects=0`).
    - **Kokoro-82M TTS (`hexgrad/Kokoro-82M`, `af_heart`, 24 kHz mono PCM16 WAV, `pure_tenon/pure_kokoro.tn` + `formats/kokoro_g2p.tn`)**: 100% Pure-Tenon English G2P frontend (zero Python/espeak at inference; 183,561-entry zero-copy byte-slice lexicon + punctuation/contractions/numbers/acronyms/morphology/LTS), exact FP32 ALBERT + BiLSTMs + TextEncoder + Predictor + 2-stage parallel AdaIN1d + Snake1D + GPU SineGen/SourceModuleHnNSF + 20-pt periodic Hann STFT/ISTFT paired with 64×64 zero-barrier `simdgroup_half8x8` MMA dilated `Conv1d` across all 48 Generator `AdaINResBlock1` convolutions, and pure-Tenon RIFF/WAVE PCM16 encoder (`Perceus live_objects=0`).
+   - **SmolVLM2-500M Multimodal VLM (`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`, 100% FP16 Metal, `pure_tenon/pure_vlm.tn` + `formats/vlm_io.tn`)**: Zero-Python PPM (P6) / BMP (24/32-bit) image decoder + center-aligned bilinear resizer, pure-Tenon HuggingFace `tokenizer.json` BPE encoder (`Digits` + GPT-2 `ByteLevel` + integer-hashed rank-ordered merges + 64-slot `<image>` chat template) & UTF-8 decoder, zero-copy FP16 `.safetensors` mmap, 12-layer SigLIP ViT (`k_gemm_f16_tiled` + hardware MMA `k_flash_attn_d64_mma`), 4×4 PixelShuffle connector (`[1024, 768] → [64, 960]`), and 32-layer SmolLM2-360M GQA (15:5) Llama-arch decoder with split-half RoPE, fused zero-barrier packed-U32 QKV/SwiGLU GEMVs, untied 49,280-vocab LM head, and 8-step GPU-pipelined CommandBuffers (`Perceus live_objects=0`).
 2. **Python PyTorch MPS Interop Edition (`python_interop/`)**:
    - Tenon HTTP/1.1 client (`tenon_py_client.tn`, 69 KiB) calling Python PyTorch 2.15 MPS workers (`py_llm_worker.py` and `py_sd_worker.py`).
 3. **7-Engine OpenAI HTTP/1.1 SSE Serving Arena (`bench_llm_arena.py`)**:
@@ -123,7 +124,36 @@ Exact same 82M-parameter `KModel` weights (89 `weight_norm` layers folded offlin
 - **Pure-Tenon GPU Stage Profile**:
   - Short: `albert=9.01 | dur=7.25 | txt_enc=4.74 | f0n=6.51 | dec_res=11.00 | sine_stft=0.36 | gen_s0=15.00 | gen_s1=22.69 | istft=1.81 ms`
   - Long: `albert=20.91 | dur=23.93 | txt_enc=14.17 | f0n=25.24 | dec_res=30.81 | sine_stft=8.87 | gen_s0=56.77 | gen_s1=81.60 | istft=5.99 ms`
-- **Perceus Deterministic Zero-Leak Proof**: `TENON_PRINT_STATS=1` verifies `live_objects=0` on both Short and Long passages, plus all 17 unit tests in `apps/tenon-ai-bench/formats` (`live=0`).
+- **Perceus Deterministic Zero-Leak Proof**: `TENON_PRINT_STATS=1` verifies `live_objects=0` on both Short and Long passages, plus all 20 unit tests in `apps/tenon-ai-bench/formats` (`live=0`).
+
+### 6. Multimodal Vision-Language Model — `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` (FP16 Metal, 4-Engine Benchmark)
+
+Exact same 500M-parameter model (489 FP16 tensors, 1,015.0 MiB `.safetensors`), fixed single-tile 512×512 input (`do_image_splitting=False`, `size={"longest_edge": 512}` → 64 visual tokens), fixed greedy decoding (`do_sample=False`, `temperature=0.0`, `max_new_tokens=64`), warm median of 5 runs (`--cpu-runs 2`), Peak RSS via `/usr/bin/time -l` (measured under concurrent host CPU load `load avg ~11–19`):
+
+#### Stage A & B — Layer-by-Layer Tensor Parity & Pure-Tenon Frontend vs PyTorch MPS (FP16) & CPU (FP32)
+| Test Image | Prompt Token Match | `vision_embeds` Cos / MAE | `vision_hidden` Cos / MAE | `image_embeds` Cos / MAE | `prefill_logits` Cos / MAE / Top-5 | Greedy 64-Tok Match |
+|---|---:|---:|---:|---:|---:|---:|
+| **`scene_bee`** (natural photo) | **85/85 (100%)** | **1.000000** / `4.27e-8` | **0.999995** / `1.52e-3` | **0.999999** / `4.98e-3` | **0.999998** / `8.20e-3` / **5/5** | **64/64 (100%)** |
+| **`chart_metrics`** (bar chart OCR) | **84/84 (100%)** | **1.000000** / `2.46e-8` | **0.999995** / `1.35e-3` | **0.999999** / `4.81e-3` | **0.999997** / `6.34e-3` / **5/5** | **64/64 (100%)** |
+
+#### Stage C — 4-Engine End-to-End Benchmark (`scene_bee.ppm/.png`, `"Describe what you see in this image in detail."`)
+| Engine | Token Match (vs PyTorch MPS) | Cold-Start Wall (ms) | Warm Vision (ms) | Warm TTFT (ms) | Warm Decode (`tok/s`) | Warm E2E (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Pure-Tenon Metal (`gpu_nn.tn`, 1,156.7 KiB)** | **64/64 (100%)** | **556.2** | 28.02 *(23.3 quiet)* | **48.29** *(39.5 quiet)* | **244.74** *(260.0 quiet)* | **305.70** *(285.8 quiet)* | **103.4** *(phys 251)* |
+| **Apple MLX (`mlx_vlm`, FP16)** | 64/64 (100%) | 4,725.1 | **21.61** | 118.90 *(42.4 quiet)* | 135.56 *(383 quiet)* | 628.49 *(221 quiet)* | 1,464.2 |
+| **PyTorch MPS (FP16)** | 64/64 (ref) | 6,917.4 | 52.97 | 99.13 | 47.71 | 1,445.74 | 3,323.2 |
+| **PyTorch CPU (FP32)** | 64/64 (100%) | 11,187.0 | 397.32 | 787.12 | 17.64 | 4,429.33 | 2,260.7 |
+
+#### Stage C — 4-Engine End-to-End Benchmark (`chart_metrics.ppm/.png`, `"Read the chart and describe the values shown."`)
+| Engine | Token Match (vs PyTorch MPS) | Cold-Start Wall (ms) | Warm Vision (ms) | Warm TTFT (ms) | Warm Decode (`tok/s`) | Warm E2E (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Pure-Tenon Metal (`gpu_nn.tn`, 1,156.7 KiB)** | **64/64 (100%)** | **1,559.9** *(701–839 warm cache)* | **33.28** *(23.3 quiet)* | **59.82** *(39.8 quiet)* | **195.45** *(250.9 quiet)* | **382.23** *(290.8 quiet)* | **99.8** *(phys 250)* |
+| **Apple MLX (`mlx_vlm`, FP16)** | 64/64 (100%) | 9,843.0 | 34.07 | 97.73 | 94.13 | 780.31 | 1,463.9 |
+| **PyTorch MPS (FP16)** | 64/64 (ref) | 8,150.7 | 46.87 | 85.58 | 48.07 | 1,396.04 | 3,323.5 |
+| **PyTorch CPU (FP32)** | 64/64 (100%) | 7,679.4 | 330.16 | 514.59 | 27.52 | 2,809.59 | 2,255.6 |
+
+- **Pure-Tenon GPU Stage Profile (quiet GPU)**: `vision_embed=0.30 | vision_blocks=22.39 (FlashAttention-2 MMA vs 36.98 ms MHA) | connector=0.63 | prefill=13.98 | decode=245.07 ms`.
+- **Perceus Deterministic Zero-Leak Proof**: `TENON_PRINT_STATS=1` verifies `live_objects=0` on both `scene_bee` and `chart_metrics`, plus all 20 unit tests in `apps/tenon-ai-bench/formats` (`live=0`).
 
 ## Running
 
@@ -132,7 +162,7 @@ Exact same 82M-parameter `KModel` weights (89 `weight_norm` layers folded offlin
 ./target/release/tenon check --mir-verify apps/tenon-ai-bench/kernels/ai_kernels.tn
 ./target/release/tenon test apps/tenon-ai-bench/formats
 
-# Build & run pure-Tenon unified native binary (Llama / vLLM / SD-Turbo / Whisper ASR / Kokoro-82M TTS)
+# Build & run pure-Tenon unified native binary (Llama / vLLM / SD-Turbo / Whisper ASR / Kokoro-82M TTS / SmolVLM2-500M VLM)
 ./target/release/tenon build --opt O3 -o /tmp/pure_tenon_ai apps/tenon-ai-bench/pure_tenon/main.tn
 PURE_BENCH_MODE=vllm /tmp/pure_tenon_ai
 PURE_BENCH_MODE=vllm_serve TENON_VLLM_ADDR=127.0.0.1:18910 /tmp/pure_tenon_ai
@@ -141,6 +171,13 @@ TENON_PRINT_STATS=1 PURE_BENCH_MODE=whisper PURE_WHISPER_MODEL=/tmp/models/whisp
 # Export Kokoro-82M weights (folded FP32 weight_norm + af_heart + Misaki US lexicon) & run Pure-Tenon TTS
 apps/tenon-ai-bench/.venv/bin/python apps/tenon-ai-bench/export_kokoro.py --out-dir /tmp/models/kokoro-82m
 TENON_PRINT_STATS=1 PURE_BENCH_MODE=kokoro PURE_KOKORO_MODEL=/tmp/models/kokoro-82m PURE_KOKORO_TEXT="Hello from Tenon on Apple Silicon." PURE_KOKORO_OUT=/tmp/hello.wav /tmp/pure_tenon_ai
+
+# Export SmolVLM2-500M FP16 weights, deterministic 512x512 test images & PyTorch parity dumps, then run Pure-Tenon VLM
+apps/tenon-ai-bench/.venv/bin/python apps/tenon-ai-bench/export_vlm.py --model-dir /tmp/models/smolvlm2-500m
+TENON_PRINT_STATS=1 PURE_BENCH_MODE=vlm PURE_VLM_MODEL=/tmp/models/smolvlm2-500m PURE_VLM_IMAGE=/tmp/models/smolvlm2-500m/samples/scene_bee.ppm PURE_VLM_PROMPT="Describe what you see in this image in detail." /tmp/pure_tenon_ai
+
+# 4-engine SmolVLM2-500M VLM Benchmark (Pure-Tenon Metal vs Apple MLX vs PyTorch MPS vs PyTorch CPU)
+apps/tenon-ai-bench/.venv/bin/python apps/tenon-ai-bench/bench_vlm.py --runs 5
 
 # 3-engine Kokoro-82M TTS Staged Acceptance & Benchmark (Pure-Tenon Metal vs PyTorch MPS vs PyTorch CPU)
 apps/tenon-ai-bench/.venv/bin/python apps/tenon-ai-bench/bench_kokoro_tts.py --runs 5
