@@ -224,7 +224,7 @@ typedef struct {
     pfn_cublasLtMatmul cublasLtMatmul;
 } TnCudaState;
 
-/* Shared across cuda_shim.c and cuda_ultra_shim.c */
+/* Global CUDA driver/NVRTC runtime state */
 TnCudaState g_tn_cuda = {0};
 
 typedef struct {

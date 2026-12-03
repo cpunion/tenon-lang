@@ -12743,8 +12743,10 @@ impl CheckerCtx {
                 q.declare_bool(bv.clone());
             }
         }
-        if let Some(lpath) = expr_simple_path(list_expr) {
-            q.declare_int(format!("__len__{}", lpath.replace('.', "__")));
+        let len_sym = expr_simple_path(list_expr)
+            .map(|lpath| crate::smt::smt_ident(&format!("__len__{}", lpath.replace('.', "__"))));
+        if let Some(ls) = &len_sym {
+            q.declare_int(ls.clone());
         }
         // Stage 1: prove index bounds using quantifier-free length/coordinate/loop premises first.
         // Adding unrelated `forall` array-element value constraints (e.g. `List[PosInt]`) forces
@@ -12758,14 +12760,27 @@ impl CheckerCtx {
                 let _ = q.add_premise_expr(&pair.0, &pair.1);
             }
         }
+        // Sound fast-reject: if the list's length symbol `__len__<list>` does not appear in any
+        // quantifier-free premise, no upper bound on the list length is known (so `idx < len(list)`
+        // cannot be proved from length facts). Skip invoking Z3 on speculative bounds-elision.
+        if let Some(ls) = &len_sym {
+            let has_len_fact = q.premises.iter().any(|p| p.contains(ls.as_str()));
+            if !has_len_fact {
+                return None;
+            }
+        }
         if q.set_goal_expr(&goal, &BTreeMap::new()).is_err() {
             return None;
         }
         if q.solve() == SmtOutcome::Proved {
             return Some(ProofTier::L1Smt);
         }
-        // Stage 2: fallback with quantified element premises for indices derived from array elements.
-        if !quantified_premises.is_empty() {
+        // Stage 2: fallback with quantified element premises ONLY when the query actually
+        // reads an array element (`__arr__`), since otherwise element-value `forall` axioms
+        // cannot constrain any symbol in the bounds obligation.
+        let query_reads_arr = q.goal.contains("__arr__")
+            || q.premises.iter().any(|p| p.contains("__arr__"));
+        if query_reads_arr && !quantified_premises.is_empty() {
             for (p, s) in quantified_premises {
                 let _ = q.add_premise_expr(p, s);
             }

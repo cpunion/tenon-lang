@@ -18,11 +18,11 @@ class Taut < Formula
   depends_on "rust" => :build
   depends_on "z3"
 
-  uses_from_macos "llvm"
+  uses_from_macos "curl"
   uses_from_macos "sqlite"
 
   on_linux do
-    depends_on "curl"
+    depends_on "llvm"
     depends_on "openssl@3"
   end
 
