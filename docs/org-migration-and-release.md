@@ -4,25 +4,29 @@ This guide documents how Taut's multi-platform pre-releases work today under `ta
 
 ---
 
-## 1. Cutting a Multi-Platform Pre-Release (Automated)
+## 1. Cutting a Multi-Platform Release (Automated)
 
-Pushing any tag matching `v*` (e.g. `v0.1.0-alpha.1`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml):
+Pushing any tag matching `v*` (e.g. `v0.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
 ```bash
-git tag -a v0.1.0-alpha.1 -m "Taut v0.1.0-alpha.1 pre-release"
-git push origin v0.1.0-alpha.1
+git tag -a v0.1.0 -m "Taut v0.1.0 release"
+git push origin v0.1.0
 ```
 
-The workflow automatically builds and attaches:
+The workflow automatically builds and attaches all **9 targets**:
 1. `taut-<tag>-aarch64-apple-darwin.tar.gz` (macOS Apple Silicon)
 2. `taut-<tag>-x86_64-apple-darwin.tar.gz` (macOS Intel)
 3. `taut-<tag>-x86_64-unknown-linux-gnu.tar.gz`, `taut_<ver>_amd64.deb`, `taut-<ver>-x86_64.rpm`
 4. `taut-<tag>-aarch64-unknown-linux-gnu.tar.gz`, `taut_<ver>_arm64.deb`, `taut-<ver>-aarch64.rpm`
-5. `taut-<tag>-x86_64-pc-windows-msvc.zip` (Windows x64)
-6. `SHA256SUMS.txt` (SHA-256 checksums for every artifact)
-7. Pre-populated `taut.rb` (Homebrew formula) and `taut-<tag>-winget-manifests.tar.gz`
+5. `taut-<tag>-i686-unknown-linux-gnu.tar.gz`, `taut_<ver>_i386.deb`, `taut-<ver>-i686.rpm`
+6. `taut-<tag>-armv7-unknown-linux-gnueabihf.tar.gz`, `taut_<ver>_armhf.deb`, `taut-<ver>-armv7hl.rpm`
+7. `taut-<tag>-x86_64-pc-windows-msvc.zip` (Windows x64)
+8. `taut-<tag>-aarch64-pc-windows-msvc.zip` (Windows ARM64)
+9. `taut-<tag>-i686-pc-windows-msvc.zip` (Windows x86)
+10. `SHA256SUMS.txt` (SHA-256 checksums for every artifact)
+11. Pre-populated `taut.rb` (Homebrew formula) and `taut-<tag>-winget-manifests.tar.gz` (multi-arch x64/arm64/x86)
 
-Tags containing `-` (`-alpha.1`, `-beta.1`, `-rc.1`) are automatically marked **`prerelease: true`** on GitHub.
+Tags containing `-` (`-alpha.2`, `-beta.1`, `-rc.1`) are automatically marked **`prerelease: true`** on GitHub; stable tags (e.g. `v0.1.0`) also auto-push all 8 Linux `.deb`/`.rpm` packages to Gemfury (`taut-lang`).
 
 ---
 

@@ -3,7 +3,7 @@
 **Write ordinary systems code. Prove the invariants that matter — before runtime.**
 
 [![CI](https://github.com/taut-lang/taut/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/taut/actions/workflows/ci.yml)
-[![Pre-Release](https://img.shields.io/github/v/release/taut-lang/taut?include_prereleases&label=release&color=a9441d)](https://github.com/taut-lang/taut/releases/tag/v0.1.0-alpha.1)
+[![Release](https://img.shields.io/github/v/release/taut-lang/taut?label=release&color=a9441d)](https://github.com/taut-lang/taut/releases/tag/v0.1.0)
 [![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://taut-lang.github.io/playground/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-50574a)](LICENSE)
 
@@ -430,24 +430,30 @@ pub fn main() Int {
 ### Option 1: Try Instantly in Your Browser (Zero Install)
 Open the **[Taut Playground](https://taut-lang.github.io/playground/)** — checks, executes, and model-checks Taut code right in your browser with no setup required.
 
-### Option 2: Install Pre-Built Release (`v0.1.0-alpha.1`)
+### Option 2: Install Release (`v0.1.0`)
 
-Pre-built binaries with `std/` included are published for **macOS (Apple Silicon & Intel)**, **Linux (x86_64 & ARM64, plus `.deb`/`.rpm`)**, and **Windows (x86_64 MSVC)**:
+Pre-built binaries with `std/` included are published across **9 targets**: **macOS (Apple Silicon & Intel)**, **Linux (x86_64, ARM64, i686, ARMv7 + `.deb`/`.rpm` via Gemfury)**, and **Windows (x64, ARM64, x86 MSVC)**:
 
 ```bash
 # macOS & Linux (SHA-256 verified -> ~/.taut/bin)
 curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
+
+# Homebrew (macOS & Linux)
+brew tap taut-lang/tap && brew install taut
 ```
 
 ```powershell
-# Windows PowerShell (x86_64 MSVC, SHA-256 verified)
+# Windows PowerShell (x64 / ARM64 / x86 MSVC, SHA-256 verified)
 irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
+
+# WinGet
+winget install TautLang.Taut
 ```
 
 Optional system tools for full L1 SMT solving and LLVM AOT builds:
 - **macOS**: `brew install z3 llvm`
 - **Ubuntu / Debian**: `sudo apt-get install -y z3 clang llvm`
-- **Package managers**: `.deb` / `.rpm` packages, Homebrew `taut.rb`, and WinGet manifests are attached to every [GitHub Release](https://github.com/taut-lang/taut/releases/tag/v0.1.0-alpha.1) (setup details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
+- **APT / YUM (Gemfury)**: `https://apt.fury.io/taut-lang/` (`.deb`) and `https://yum.fury.io/taut-lang/` (`.rpm`) — plus all 9 release archives, `SHA256SUMS.txt`, Homebrew `taut.rb`, and WinGet manifests on [GitHub Releases (`v0.1.0`)](https://github.com/taut-lang/taut/releases/tag/v0.1.0) (details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
 
 ### First Commands
 
@@ -467,9 +473,9 @@ taut lsp                                                   # Start Language Serv
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: taut-lang/taut/.github/actions/setup-taut@main
+  - uses: taut-lang/setup-taut@v1
     with:
-      version: v0.1.0-alpha.1
+      version: v0.1.0
       install-z3: "true"
   - run: taut check src/main.taut
   - run: taut test .
@@ -481,7 +487,7 @@ Requires Rust 1.85+ (Edition 2024), `z3`, and LLVM/Clang:
 
 ```bash
 git clone https://github.com/taut-lang/taut.git
-cd taut-lang
+cd taut
 cargo build --release --bin taut
 ./target/release/taut check examples/refinements/percent.taut
 ```
