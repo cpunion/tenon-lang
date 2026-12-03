@@ -97,25 +97,35 @@
       <div class="container">
         <div class="section-intro">
           <h2>Five orthogonal capabilities, one unified core</h2>
-          <p>Every feature in Tenon is designed to compose cleanly without forcing proof boilerplate onto everyday code — and every syntax construct maps to one shared typed SSA MIR.</p>
+          <p>Adopt each capability independently — everyday code stays clean, and every layer compiles through one shared typed MIR.</p>
         </div>
         <div class="pillars-grid">
           <article class="pillar-card">
             <span class="language-token">where · requires · ensures</span>
-            <h3>1. Progressive Refinement Contracts</h3>
-            <p>Attach domain predicates directly to types, records, and function signatures. Fast algebraic proofs discharge in microseconds in <strong>L0</strong>; non-linear or dependent obligations escalate automatically to <strong>L1 Z3/cvc5</strong> with independent replayable <code>.smt2</code> proof certificates.</p>
+            <h3>1. Refinement Contracts</h3>
+            <p class="pillar-lead">Encode domain rules directly in types and catch violations before runtime.</p>
+            <ul class="pillar-points">
+              <li>Instant <strong>L0</strong> algebraic proofs in milliseconds</li>
+              <li>Fail-closed <strong>L1 Z3 / cvc5</strong> with replayable <code>.smt2</code> certificates</li>
+              <li>Automatically eliminates runtime bounds &amp; overflow checks</li>
+            </ul>
             <div class="card-foot">
-              <a href="./cookbook/#refinements">See recipe</a>
+              <a href="./cookbook/#refinements">Recipe</a>
               <a href="./playground/#preset=date-record">Try Date in WASM &rarr;</a>
             </div>
           </article>
 
           <article class="pillar-card">
             <span class="language-token">StateMachine · @model_check · ghost</span>
-            <h3>2. Code-as-Verification (Zero TLA+ Drift)</h3>
-            <p>Exhaustively model-check the exact <code>impl StateMachine</code> MIR that runs in production — safety BFS, Tarjan-SCC <code>WF</code>/<code>SF</code> temporal liveness, paired negative controls (<code>fault_traversed</code>), and <code>ghost</code> history fields enforced by <code>E0703</code> and erased to <strong>0 bytes</strong> at runtime.</p>
+            <h3>2. Code-as-Verification</h3>
+            <p class="pillar-lead">Model-check the exact production MIR — zero TLA+ drift.</p>
+            <ul class="pillar-points">
+              <li>Exhaustive BFS safety &amp; Tarjan-SCC <code>WF</code>/<code>SF</code> liveness</li>
+              <li>Paired negative controls verify <code>fault_traversed</code></li>
+              <li>Erased <code>ghost</code> fields: <code>0 B</code> at runtime, enforced by <code>E0703</code></li>
+            </ul>
             <div class="card-foot">
-              <a href="./cookbook/#state-machine">See recipe</a>
+              <a href="./cookbook/#state-machine">Recipe</a>
               <a href="./playground/#preset=state-machine">Model-check in WASM &rarr;</a>
             </div>
           </article>
@@ -123,27 +133,42 @@
           <article class="pillar-card">
             <span class="language-token">Perceus RC · @fip · @repr(C)</span>
             <h3>3. Zero-GC Systems &amp; Self-Hosting</h3>
-            <p>Deterministic Perceus reference counting with compile-time reuse (<code>@fip</code>), escape-analyzed stack promotion, <code>@no_heap_alloc</code>, <code>@arena</code>, C-ABI <code>@repr(C)</code>/<code>bitfield</code>, Cranelift JIT + LLVM AOT, and a bit-exact <strong>Stage-3 &rarr; Stage-4 self-hosted compiler</strong> (0% Rust).</p>
+            <p class="pillar-lead">C-class speed and 33 KB binaries without GC pauses or lifetime syntax.</p>
+            <ul class="pillar-points">
+              <li>Deterministic Perceus RC with <code>@fip</code> in-place reuse</li>
+              <li><code>@no_heap_alloc</code>, <code>@arena</code>, C-ABI <code>@repr(C)</code> &amp; SIMD</li>
+              <li>Cranelift JIT, LLVM AOT, Wasm32 &amp; Stage-3/4 self-hosted (0% Rust)</li>
+            </ul>
             <div class="card-foot">
-              <a href="./spec/#systems">Systems spec</a>
+              <a href="./spec/#values">Systems spec</a>
               <a href="./playground/#preset=zero-gc-systems">Run in WASM &rarr;</a>
             </div>
           </article>
 
           <article class="pillar-card">
             <span class="language-token">@kernel · @gpu_graph · GpuModule</span>
-            <h3>4. Verified Single-Source GPU &amp; Multimodal AI</h3>
-            <p>Write GPU kernels once in Tenon (verified for bounds and write-disjointness) and compile to <strong>Metal, CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP</strong>. Powers a 1.15 MiB unified native binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with zero Python runtime.</p>
+            <h3>4. Single-Source GPU &amp; Multimodal AI</h3>
+            <p class="pillar-lead">Write compute kernels once and target five GPU backends natively.</p>
+            <ul class="pillar-points">
+              <li>Static bounds &amp; cross-thread write-disjointness proofs</li>
+              <li>Emits Metal, CUDA, Vulkan SPIR-V, WGSL &amp; ROCm HIP</li>
+              <li>1.16 MiB Pure-Tenon binary runs LLM, ASR, TTS &amp; VLM</li>
+            </ul>
             <div class="card-foot">
-              <a href="#benchmarks">See benchmarks</a>
+              <a href="#benchmarks">Benchmarks</a>
               <a href="./cookbook/#gpu">GPU recipe &rarr;</a>
             </div>
           </article>
 
           <article class="pillar-card">
-            <span class="language-token">evolution · DLPack · C++17 · Rust</span>
-            <h3>5. Schema Evolution Lenses &amp; Polyglot FFI</h3>
-            <p>Prove lossless bidirectional record migrations across schema versions (<code>evolution</code> lenses + expand/contract SQL), prevent deadlocks statically via <code>lock_lattice</code>, and export zero-copy N-D DLPack Python, C++17, Safe Rust, and ABI JSON bindings.</p>
+            <span class="language-token">evolution · lock_lattice · FFI</span>
+            <h3>5. Schema Lenses &amp; Polyglot FFI</h3>
+            <p class="pillar-lead">Safe upgrades across services, databases, and host languages.</p>
+            <ul class="pillar-points">
+              <li>SMT-proved bidirectional <code>evolution</code> migrations &amp; SQL</li>
+              <li>Static deadlock freedom via <code>lock_lattice</code></li>
+              <li>Zero-copy Python N-D DLPack, C++17, Safe Rust &amp; ABI JSON</li>
+            </ul>
             <div class="card-foot">
               <a href="./cookbook/#evolution">Evolution recipe</a>
               <a href="./playground/#preset=protocol-desugar">Try lock_lattice &rarr;</a>
@@ -163,62 +188,146 @@
     <section class="section section-bordered" id="benchmarks">
       <div class="container">
         <div class="section-intro">
-          <h2>Proven on real multimodal AI &amp; distributed systems</h2>
-          <p>All AI workloads below run inside one 100% Pure-Tenon Metal native binary (<code>1,156.7 KiB</code>, <code>Perceus live_objects = 0</code>, zero Python/PyTorch/ONNX runtime) with staged parity verified against PyTorch and Apple MLX on Apple M4 Max.</p>
+          <h2>Systems &amp; AI Performance Benchmarks</h2>
+          <p>Measured on Apple M4 Max: <strong>1.00&times; C (<code>clang -O3</code>)</strong> geometric mean across 9 CPU/stdlib workloads with 33&ndash;51 KB binaries, and one <strong>1.16 MiB</strong> Pure-Tenon Metal binary running LLM, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM with <code>Perceus live_objects = 0</code>.</p>
         </div>
 
-        <div class="table-wrapper" tabindex="0" role="region" aria-label="Multimodal AI benchmarks on Apple M4 Max">
-          <table class="data-table stack-mobile">
-            <thead>
-              <tr>
-                <th>Workload</th>
-                <th>Model</th>
-                <th>Parity vs Reference</th>
-                <th class="num-col">Cold Start</th>
-                <th class="num-col">Warm Speed</th>
-                <th class="num-col">Peak RSS</th>
-                <th>Comparison</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr class="highlight-row">
-                <td data-label="Workload"><strong>Multimodal VLM</strong></td>
-                <td data-label="Model"><code>SmolVLM2-500M</code></td>
-                <td data-label="Parity">64/64 exact tokens (100%), cos 0.999998</td>
-                <td data-label="Cold Start" class="num-col">556 ms</td>
-                <td data-label="Warm Speed" class="num-col">260 tok/s (39.5 ms TTFT)</td>
-                <td data-label="Peak RSS" class="num-col">103.4 MiB</td>
-                <td data-label="Comparison"><strong>14&times; lower RSS</strong> than MLX, <strong>32&times; lower</strong> &amp; <strong>5.1&times; faster</strong> than PyTorch MPS</td>
-              </tr>
-              <tr>
-                <td data-label="Workload"><strong>Speech Synthesis (TTS)</strong></td>
-                <td data-label="Model"><code>Kokoro-82M</code> (24 kHz)</td>
-                <td data-label="Parity">100% duration match, Mel cos 0.999981</td>
-                <td data-label="Cold Start" class="num-col">286.5 ms</td>
-                <td data-label="Warm Speed" class="num-col">87.6&times; RT (70.8 ms)</td>
-                <td data-label="Peak RSS" class="num-col">485.9 MiB</td>
-                <td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS; Pure-Tenon G2P (0.04 ms, 0 espeak)</td>
-              </tr>
-              <tr>
-                <td data-label="Workload"><strong>Speech Recognition (ASR)</strong></td>
-                <td data-label="Model"><code>Whisper-Tiny</code></td>
-                <td data-label="Parity">28/28 &amp; 91/91 exact tokens (0% WER)</td>
-                <td data-label="Cold Start" class="num-col">~190 ms</td>
-                <td data-label="Warm Speed" class="num-col">123.4&times; RT (89.1 ms)</td>
-                <td data-label="Peak RSS" class="num-col">147.6 MiB</td>
-                <td data-label="Comparison">Pure-Tenon WAV + STFT + Mel + 116 verified <code>@kernel</code> shaders</td>
-              </tr>
-              <tr>
-                <td data-label="Workload"><strong>Formal Protocol</strong></td>
-                <td data-label="Model"><code>EffectBudgetProtocol</code></td>
-                <td data-label="Parity">1,846/1,846 states vs TLC 2.19 + 3 neg controls</td>
-                <td data-label="Cold Start" class="num-col">&lt; 50 ms</td>
-                <td data-label="Warm Speed" class="num-col">Shared-MIR BFS + SCC</td>
-                <td data-label="Peak RSS" class="num-col">0 B ghost</td>
-                <td data-label="Comparison">Same MIR runs in Cranelift JIT, LLVM AOT, &amp; model checker</td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="tabs-shell" data-tabs>
+          <div class="tab-bar" role="tablist" aria-label="Benchmark categories">
+            <button type="button" role="tab" aria-selected="true" aria-controls="bench-cpu">CPU vs C / Rust / Go</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="bench-ai">Multimodal AI &amp; LLM Arena</button>
+            <button type="button" role="tab" aria-selected="false" tabindex="-1" aria-controls="bench-table">Full Data Table</button>
+          </div>
+
+          <div id="bench-cpu" class="tab-panel" role="tabpanel">
+            <div class="chart-figure">
+              <img src="./charts/bench_cpu_languages.svg" alt="Tenon vs C, Rust, and Go CPU execution time relative to C and native binary sizes on Apple M4 Max" width="980" height="455" loading="lazy">
+            </div>
+            <div class="chart-grid">
+              <div class="chart-card">
+                <h3>JSON Parse + Mutate + Serialize (<code>05_json</code>)</h3>
+                <p class="chart-sub">5,000 nested objects · ms (lower is faster)</p>
+                <div class="bar-list">
+                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Tenon (-O3 ThinLTO)</strong><span class="val">6.31 ms (0.98&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:40%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">6.47 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">6.49 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:41.1%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">15.78 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                </div>
+              </div>
+              <div class="chart-card">
+                <h3>4-Thread MPMC Channel (<code>09_mpmc_threads</code>)</h3>
+                <p class="chart-sub">100M SplitMix64 iterations · ms (lower is faster)</p>
+                <div class="bar-list">
+                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Tenon (-O3 ThinLTO)</strong><span class="val">66.08 ms (1.00&times; C)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.5%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>Rust (-O3)</span><span class="val">66.25 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.7%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>C (clang -O3)</span><span class="val">66.41 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:70.9%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>Go 1.27</span><span class="val">93.70 ms</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="bench-ai" class="tab-panel" role="tabpanel" hidden>
+            <div class="chart-figure">
+              <img src="./charts/bench_ai_multimodal.svg" alt="100% Pure-Tenon Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM on Apple M4 Max" width="980" height="520" loading="lazy">
+            </div>
+            <div class="chart-grid">
+              <div class="chart-card">
+                <h3>LLM Serving Cold Ready Time (<code>Llama-3.2-1B</code>)</h3>
+                <p class="chart-sub">Seconds from process launch to ready HTTP/SSE server (lower is faster)</p>
+                <div class="bar-list">
+                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Pure-Tenon vLLM (520 KiB)</strong><span class="val">0.57 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:2.5%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>llama.cpp Metal (41 MiB)</span><span class="val">6.44 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:12.2%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>mistral.rs 0.9 (155 MiB)</span><span class="val">29.79 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:56.2%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>vllm-mlx 0.5 (1.5 GiB)</span><span class="val">52.96 s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                </div>
+              </div>
+              <div class="chart-card">
+                <h3>SmolVLM2-500M Decode Speed (<code>scene_bee</code>)</h3>
+                <p class="chart-sub">Warm decode tokens/sec (higher is faster · 64/64 exact tokens)</p>
+                <div class="bar-list">
+                  <div class="bar-row is-tenon"><div class="bar-meta"><strong>Pure-Tenon Metal (103 MiB RSS)</strong><span class="val">244.7 tok/s (260 quiet)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:100%;"></div></div></div>
+                  <div class="bar-row is-c"><div class="bar-meta"><span>Apple MLX mlx_vlm (1,464 MiB)</span><span class="val">135.6 tok/s (383 quiet)</span></div><div class="bar-track"><div class="bar-fill" style="--pct:55.4%;"></div></div></div>
+                  <div class="bar-row"><div class="bar-meta"><span>PyTorch MPS FP16 (3,323 MiB)</span><span class="val">47.7 tok/s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:19.5%;"></div></div></div>
+                  <div class="bar-row is-go"><div class="bar-meta"><span>PyTorch CPU FP32 (2,261 MiB)</span><span class="val">17.6 tok/s</span></div><div class="bar-track"><div class="bar-fill" style="--pct:7.2%;"></div></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="bench-table" class="tab-panel" role="tabpanel" hidden>
+            <div class="table-wrapper" tabindex="0" role="region" aria-label="Multimodal AI and systems benchmarks on Apple M4 Max">
+              <table class="data-table stack-mobile">
+                <thead>
+                  <tr>
+                    <th>Workload</th>
+                    <th>Model / Suite</th>
+                    <th>Parity / Verification</th>
+                    <th class="num-col">Cold Start</th>
+                    <th class="num-col">Warm Speed</th>
+                    <th class="num-col">Peak RSS / Size</th>
+                    <th>Comparison</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr class="highlight-row">
+                    <td data-label="Workload"><strong>CPU Systems (9x)</strong></td>
+                    <td data-label="Model"><code>benchmarks/</code></td>
+                    <td data-label="Parity">Exact checksums + <code>live=0</code></td>
+                    <td data-label="Cold Start" class="num-col">&lt; 1 ms</td>
+                    <td data-label="Warm Speed" class="num-col"><strong>1.00&times; C</strong> geo-mean</td>
+                    <td data-label="Peak RSS" class="num-col">33&ndash;51 KB bin</td>
+                    <td data-label="Comparison">Matches <code>clang -O3</code>; <strong>10&times; smaller</strong> than Rust, <strong>60&times;</strong> than Go</td>
+                  </tr>
+                  <tr>
+                    <td data-label="Workload"><strong>LLM Serving (B=16)</strong></td>
+                    <td data-label="Model"><code>Llama-3.2-1B-Q8</code></td>
+                    <td data-label="Parity">100% char-identical SSE</td>
+                    <td data-label="Cold Start" class="num-col">574 ms</td>
+                    <td data-label="Warm Speed" class="num-col">612.9 tok/s</td>
+                    <td data-label="Peak RSS" class="num-col">315 MiB</td>
+                    <td data-label="Comparison"><strong>1.47&times; faster</strong> &amp; <strong>5.5&times; lower RSS</strong> than <code>llama.cpp</code></td>
+                  </tr>
+                  <tr class="highlight-row">
+                    <td data-label="Workload"><strong>Multimodal VLM</strong></td>
+                    <td data-label="Model"><code>SmolVLM2-500M</code></td>
+                    <td data-label="Parity">64/64 exact tokens, cos 0.999998</td>
+                    <td data-label="Cold Start" class="num-col">556 ms</td>
+                    <td data-label="Warm Speed" class="num-col">260 tok/s (39.5 ms TTFT)</td>
+                    <td data-label="Peak RSS" class="num-col">103.4 MiB</td>
+                    <td data-label="Comparison"><strong>14&times; lower RSS</strong> than MLX, <strong>32&times; lower</strong> &amp; <strong>5.1&times; faster</strong> than PyTorch MPS</td>
+                  </tr>
+                  <tr>
+                    <td data-label="Workload"><strong>Speech Synthesis (TTS)</strong></td>
+                    <td data-label="Model"><code>Kokoro-82M</code> (24 kHz)</td>
+                    <td data-label="Parity">100% duration, Mel cos 0.999981</td>
+                    <td data-label="Cold Start" class="num-col">286.5 ms</td>
+                    <td data-label="Warm Speed" class="num-col">87.6&times; RT (70.8 ms)</td>
+                    <td data-label="Peak RSS" class="num-col">485.9 MiB</td>
+                    <td data-label="Comparison"><strong>4.0&times; faster</strong> than PyTorch MPS; Pure-Tenon G2P (0.04 ms)</td>
+                  </tr>
+                  <tr>
+                    <td data-label="Workload"><strong>Speech Recognition (ASR)</strong></td>
+                    <td data-label="Model"><code>Whisper-Tiny</code></td>
+                    <td data-label="Parity">28/28 &amp; 91/91 exact (0% WER)</td>
+                    <td data-label="Cold Start" class="num-col">275 ms</td>
+                    <td data-label="Warm Speed" class="num-col">102.4&times; RT (107.4 ms)</td>
+                    <td data-label="Peak RSS" class="num-col">147.6 MiB</td>
+                    <td data-label="Comparison"><strong>3.2&times; faster</strong> than <code>whisper.cpp</code>, <strong>3.6&times;</strong> than PyTorch MPS</td>
+                  </tr>
+                  <tr>
+                    <td data-label="Workload"><strong>Formal Protocol</strong></td>
+                    <td data-label="Model"><code>EffectBudgetProtocol</code></td>
+                    <td data-label="Parity">1,846/1,846 states vs TLC 2.19</td>
+                    <td data-label="Cold Start" class="num-col">&lt; 50 ms</td>
+                    <td data-label="Warm Speed" class="num-col">Shared-MIR BFS + SCC</td>
+                    <td data-label="Peak RSS" class="num-col">0 B ghost</td>
+                    <td data-label="Comparison">7 invariants + SF liveness + 3 negative controls on prod MIR</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -227,28 +336,47 @@
       <div class="container">
         <div class="section-intro">
           <h2>Progressive formalism: pay only for what you prove</h2>
-          <p>Ordinary developers never fight a theorem prover. Formal specialists unlock full TLA+-class state-machine safety, liveness, and erased ghost history without leaving the language.</p>
+          <p>Start with clean everyday code. Add stronger static guarantees only on the modules that need them.</p>
         </div>
-        <div class="pillars-grid">
-          <article class="pillar-card">
-            <span class="badge badge-neutral">Level 0 · Everyday Code</span>
-            <h3>Zero Extra Syntax</h3>
-            <p>Write clean records, enums, exhaustive <code>match</code>, value-semantic collections, and <code>mutate</code> blocks. Automatic Perceus memory safety, overflow-aware checks, and exhaustive matching work out of the box.</p>
+        <div class="ladder-list">
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-neutral">Level 0</span><span style="font-size:.82rem;color:var(--muted);">Everyday Code</span></div>
+            <div>
+              <h3>Zero Extra Syntax</h3>
+              <p>Ordinary records, enums, exhaustive <code>match</code>, and <code>mutate</code> — with automatic zero-GC Perceus memory safety.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">var next = cart
+mutate next { next.total = total }</code></pre>
           </article>
-          <article class="pillar-card">
-            <span class="badge badge-ok">Level 1 · Local Contracts</span>
-            <h3><code>where</code>, <code>requires</code>, <code>ensures</code></h3>
-            <p>Add domain invariants like <code>Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100</code>. Discharged automatically via L0 algebra + L1 Z3/cvc5; also eliminates runtime bounds checks in Cranelift and LLVM.</p>
+
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-ok">Level 1</span><span style="font-size:.82rem;color:var(--muted);">Local Contracts</span></div>
+            <div>
+              <h3>Types That Enforce Invariants</h3>
+              <p>Add <code>where</code>, <code>requires</code>, and <code>ensures</code> to prove bounds and ranges in L0 / Z3 before runtime.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">type Percent = Int where 0 &lt;= self &amp;&amp; self &lt;= 100
+pure fn remaining(used Percent) Percent { 100 - used }</code></pre>
           </article>
-          <article class="pillar-card">
-            <span class="badge badge-info">Level 2 · Protocol &amp; Ghost</span>
-            <h3><code>StateMachine</code> + <code>@model_check</code></h3>
-            <p>Exhaustively check multi-worker interleavings, crash cutpoints, <code>WF</code>/<code>SF</code> liveness, and <code>ghost</code> history invariants on the exact production MIR — with paired negative controls proving invariants aren't vacuous.</p>
+
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-info">Level 2</span><span style="font-size:.82rem;color:var(--muted);">Protocols &amp; Ghost</span></div>
+            <div>
+              <h3>Executable Model Checking</h3>
+              <p>Exhaustively verify concurrency, crashes, <code>WF</code>/<code>SF</code> liveness, and erased <code>ghost</code> history on production MIR.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">ghost ever_settled Bool  // 0 B runtime, checked by E0703
+@model_check(init = init_safe, invariants = [safe_inv])</code></pre>
           </article>
-          <article class="pillar-card">
-            <span class="badge badge-warn">Level 3 · Hardware &amp; Proof Audit</span>
-            <h3><code>@kernel</code>, <code>@fip</code>, <code>verify-proofs</code></h3>
-            <p>Compile verified GPU kernels to 5 backends, enforce constant-space functional-in-place reuse (<code>@fip</code>), and independently replay exported <code>.smt2</code> proof certificates with Z3 or cvc5.</p>
+
+          <article class="ladder-step">
+            <div class="ladder-level"><span class="badge badge-warn">Level 3</span><span style="font-size:.82rem;color:var(--muted);">Hardware &amp; Audit</span></div>
+            <div>
+              <h3>Verified Kernels &amp; Proof Certificates</h3>
+              <p>Prove GPU write-disjointness, constant-space <code>@fip</code> reuse, and independently replay <code>.smt2</code> proofs.</p>
+            </div>
+            <pre class="ladder-snippet"><code data-lang="tenon">@kernel(grid_x = 8, group_x = 4)
+pub fn saxpy(x List[Float32], inout out List[Float32])</code></pre>
           </article>
         </div>
       </div>
@@ -387,7 +515,12 @@
           t.tabIndex = active ? 0 : -1;
         });
         fileEl.textContent = `${preset.id}.tn`;
-        codeEl.textContent = previewSnippet(preset.source);
+        const snippet = previewSnippet(preset.source);
+        if (window.TenonHighlight) {
+          codeEl.innerHTML = window.TenonHighlight.highlight(snippet, "tenon");
+        } else {
+          codeEl.textContent = snippet;
+        }
         const cmdWord = preset.defaultAction === "run" ? "run" : (preset.defaultAction === "modelcheck" ? "modelcheck" : "check");
         cmdEl.innerHTML = `<span class="prompt" aria-hidden="true">$</span> tenon ${cmdWord} ${esc(preset.id)}.tn`;
         openPg.href = `./playground/#preset=${encodeURIComponent(preset.id)}`;

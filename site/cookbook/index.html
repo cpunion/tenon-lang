@@ -245,18 +245,15 @@ pub pure fn checksum_series(n Int where 0 &lt;= self &amp;&amp; self &lt;= 1000)
             <span>saxpy_kernel.tn (see <code>apps/tenon-ai-bench/kernels/ai_kernels.tn</code>)</span>
             <button class="copy-button" type="button" data-copy="cb-6" hidden>Copy</button>
           </div>
-          <pre><code id="cb-6">@kernel(grid = (256, 1, 1), group = (64, 1, 1))
+          <pre><code id="cb-6" data-lang="tenon">@kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn k_saxpy_f32(
     x List[Float32],
     y List[Float32],
-    out List[Float32],
-    alpha Float32,
-    n Int
+    inout out List[Float32],
+    alpha Float32
 ) {
-    let tid = gpu_global_id_x()
-    if tid &lt; n {
-        out[tid] = alpha * x[tid] + y[tid]
-    }
+    let i = gpu_global_id_x()
+    out[i] = alpha * x[i] + y[i]
 }
 
 // Compile to Metal, CUDA, SPIR-V, WGSL, or HIP:
