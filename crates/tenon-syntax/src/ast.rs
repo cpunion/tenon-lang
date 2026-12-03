@@ -388,8 +388,12 @@ pub struct ProtocolVarDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProtocolActionDecl {
+    #[serde(default)]
+    pub attrs: Vec<Attr>,
     pub name: String,
     pub is_fault: bool,
+    #[serde(default)]
+    pub expected_invariant: Option<String>,
     pub guard: Option<Expr>,
     pub updates: Vec<(String, Expr)>,
     pub span: Span,

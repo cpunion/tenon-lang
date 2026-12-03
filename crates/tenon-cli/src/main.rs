@@ -1073,9 +1073,19 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
             "safety-proof"
         };
         println!(
-            "  [{}] {} :: {} ({}) — {} states explored",
-            status, c.protocol, c.case_name, kind, c.states_explored
+            "  [{} | {}] {} :: {} ({}) — {} states explored",
+            status,
+            c.verdict.as_str(),
+            c.protocol,
+            c.case_name,
+            kind,
+            c.states_explored
         );
+        if let Some(reason) = &c.reason {
+            if !c.passed {
+                println!("         reason: {}", reason);
+            }
+        }
         if let Some(inv) = &c.violated_invariant {
             println!(
                 "         {} `{}` via trace: {}",

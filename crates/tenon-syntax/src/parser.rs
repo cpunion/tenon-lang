@@ -1670,6 +1670,11 @@ impl Parser {
                         self.eat_sep();
                         continue;
                     }
+                    let action_attrs = if self.peek().kind == TokenKind::At {
+                        self.parse_attrs()?
+                    } else {
+                        Vec::new()
+                    };
                     if let TokenKind::Ident(kw) = self.peek().kind.clone() {
                         if kw == "state" && self.peek_ahead_non_nl(1).kind == TokenKind::LBrace {
                             self.bump();
@@ -1699,6 +1704,16 @@ impl Parser {
                             let is_fault = kw == "fault";
                             let astart = self.bump().span;
                             let (aname, _) = self.expect_ident()?;
+                            let expected_invariant = action_attrs.iter().find_map(|a| {
+                                if a.name == "expects" || a.name == "violates" {
+                                    a.args.first().and_then(|arg| match &arg.value.kind {
+                                        ExprKind::Str(s) | ExprKind::Ident(s) => Some(s.clone()),
+                                        _ => None,
+                                    })
+                                } else {
+                                    None
+                                }
+                            });
                             let guard = if matches!(&self.peek_non_nl().kind, TokenKind::Ident(w) if w == "when")
                             {
                                 self.skip_newlines();
@@ -1721,8 +1736,10 @@ impl Parser {
                                 self.eat_sep();
                             };
                             let act = ProtocolActionDecl {
+                                attrs: action_attrs,
                                 name: aname,
                                 is_fault,
+                                expected_invariant,
                                 guard,
                                 updates,
                                 span: astart.merge(aend),

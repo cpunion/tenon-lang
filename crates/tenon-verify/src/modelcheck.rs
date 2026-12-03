@@ -4,15 +4,48 @@ use std::fs;
 use std::path::Path;
 use tenon_syntax::*;
 
+/// Explicit 4-state verification verdict (ADR-0004):
+/// callers can always distinguish exhaustive bounded exploration, unbounded inductive proof,
+/// concrete counterexample refutation, and fail-closed `Unknown` (resource cap / unsupported expr).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelCheckVerdict {
+    ExhaustiveInModel,
+    InductivelyProved,
+    CounterexampleFound,
+    Unknown,
+}
+
+impl ModelCheckVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelCheckVerdict::ExhaustiveInModel => "ExhaustiveInModel",
+            ModelCheckVerdict::InductivelyProved => "InductivelyProved",
+            ModelCheckVerdict::CounterexampleFound => "CounterexampleFound",
+            ModelCheckVerdict::Unknown => "Unknown",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCheckCaseResult {
     pub protocol: String,
     pub case_name: String,
     pub expect_violation: bool,
     pub passed: bool,
+    pub verdict: ModelCheckVerdict,
     pub states_explored: usize,
     pub violated_invariant: Option<String>,
+    #[serde(default)]
+    pub expected_invariant: Option<String>,
+    #[serde(default)]
+    pub fault_traversed: Option<bool>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub diagnostic_span: Option<Span>,
     pub counterexample_trace: Vec<String>,
+    #[serde(default)]
+    pub counterexample_states: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,11 +282,23 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                 case_name: "strict_partial_order".into(),
                 expect_violation: false,
                 passed: cycle_level.is_none(),
+                verdict: if cycle_level.is_none() {
+                    ModelCheckVerdict::ExhaustiveInModel
+                } else {
+                    ModelCheckVerdict::CounterexampleFound
+                },
                 states_explored: ll.levels.len(),
                 violated_invariant: cycle_level.as_ref().map(|_| "AcyclicLockLattice".into()),
+                expected_invariant: None,
+                fault_traversed: None,
+                reason: cycle_level
+                    .as_ref()
+                    .map(|c| format!("cycle detected on lock level `{}` in `{}`", c, ll.name)),
+                diagnostic_span: cycle_level.as_ref().map(|_| ll.span),
                 counterexample_trace: cycle_level
                     .map(|c| vec![format!("cycle detected on lock level `{}`", c)])
                     .unwrap_or_default(),
+                counterexample_states: Vec::new(),
             });
         }
     }
@@ -301,9 +346,19 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                     case_name: format!("acquires({})", locks.join(" -> ")),
                     expect_violation: false,
                     passed: violation.is_none(),
+                    verdict: if violation.is_none() {
+                        ModelCheckVerdict::ExhaustiveInModel
+                    } else {
+                        ModelCheckVerdict::CounterexampleFound
+                    },
                     states_explored: locks.len(),
                     violated_invariant: violation.as_ref().map(|_| "DeadlockFreeLockOrder".into()),
+                    expected_invariant: None,
+                    fault_traversed: None,
+                    reason: violation.clone(),
+                    diagnostic_span: violation.as_ref().map(|_| attr.span),
                     counterexample_trace: violation.into_iter().collect(),
+                    counterexample_states: Vec::new(),
                 });
             }
         }
@@ -316,14 +371,32 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                 continue;
             }
             // Normal safety proof (only legitimate `action`s)
-            cases.push(explore_ast_protocol(
-                proto,
-                None,
-                "safety_proof",
-                false,
-            ));
+            let safety_res = explore_ast_protocol(proto, None, "safety_proof", false);
+            let baseline_ok = safety_res.passed && safety_res.verdict == ModelCheckVerdict::ExhaustiveInModel;
+            cases.push(safety_res);
             // Automatic negative control for EVERY `fault` declared in the protocol!
             for fault in &proto.fault_actions {
+                if !baseline_ok {
+                    cases.push(ModelCheckCaseResult {
+                        protocol: proto.name.clone(),
+                        case_name: format!("negative_fault_{}", fault.name),
+                        expect_violation: true,
+                        passed: false,
+                        verdict: ModelCheckVerdict::Unknown,
+                        states_explored: 0,
+                        violated_invariant: None,
+                        expected_invariant: fault.expected_invariant.clone(),
+                        fault_traversed: Some(false),
+                        reason: Some(format!(
+                            "baseline `safety_proof` for `{}` did not pass exhaustively; negative-control fault `{}` cannot be validated on a broken or incomplete baseline",
+                            proto.name, fault.name
+                        )),
+                        diagnostic_span: Some(fault.span),
+                        counterexample_trace: Vec::new(),
+                        counterexample_states: Vec::new(),
+                    });
+                    continue;
+                }
                 cases.push(explore_ast_protocol(
                     proto,
                     Some(fault),
@@ -338,16 +411,130 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
     ModelCheckSuiteReport { ok, cases }
 }
 
+#[derive(Debug, Clone)]
+struct ProtoEvalError {
+    span: Span,
+    message: String,
+}
+
+fn format_proto_state(state: &BTreeMap<String, i64>) -> String {
+    let parts: Vec<String> = state.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+    format!("{{{}}}", parts.join(", "))
+}
+
+fn protocol_max_states(proto: &ProtocolDecl) -> Result<usize, ProtoEvalError> {
+    const DEFAULT_MAX_STATES: usize = 50_000;
+    for attr in &proto.attrs {
+        if attr.name == "max_states" {
+            if let Some(arg) = attr.args.first() {
+                if let ExprKind::Int(n) = arg.value.kind {
+                    if n >= 1 {
+                        return Ok(n as usize);
+                    }
+                    return Err(ProtoEvalError {
+                        span: arg.value.span,
+                        message: format!("@max_states must be >= 1, got {}", n),
+                    });
+                }
+            }
+            return Err(ProtoEvalError {
+                span: attr.span,
+                message: "@max_states expects a positive integer literal".into(),
+            });
+        }
+    }
+    Ok(DEFAULT_MAX_STATES)
+}
+
+fn unknown_case(
+    proto_name: &str,
+    case_name: &str,
+    expect_violation: bool,
+    expected_invariant: Option<String>,
+    states_explored: usize,
+    span: Span,
+    reason: String,
+) -> ModelCheckCaseResult {
+    ModelCheckCaseResult {
+        protocol: proto_name.to_string(),
+        case_name: case_name.to_string(),
+        expect_violation,
+        passed: false,
+        verdict: ModelCheckVerdict::Unknown,
+        states_explored,
+        violated_invariant: None,
+        expected_invariant,
+        fault_traversed: if expect_violation { Some(false) } else { None },
+        reason: Some(reason),
+        diagnostic_span: Some(span),
+        counterexample_trace: Vec::new(),
+        counterexample_states: Vec::new(),
+    }
+}
+
 fn explore_ast_protocol(
     proto: &ProtocolDecl,
     injected_fault: Option<&ProtocolActionDecl>,
     case_name: &str,
     expect_violation: bool,
 ) -> ModelCheckCaseResult {
+    let expected_inv = injected_fault.and_then(|f| f.expected_invariant.clone());
+    let max_states = match protocol_max_states(proto) {
+        Ok(m) => m,
+        Err(err) => {
+            return unknown_case(
+                &proto.name,
+                case_name,
+                expect_violation,
+                expected_inv,
+                0,
+                err.span,
+                err.message,
+            );
+        }
+    };
+
+    // Validate expected invariant name if declared on a fault!
+    if let Some(exp) = &expected_inv {
+        if !proto.invariants.iter().any(|inv| &inv.name == exp) {
+            return unknown_case(
+                &proto.name,
+                case_name,
+                expect_violation,
+                expected_inv.clone(),
+                0,
+                injected_fault.map(|f| f.span).unwrap_or(proto.span),
+                format!(
+                    "fault `{}` expects unknown invariant `{}` not declared in `{}`",
+                    injected_fault.map(|f| f.name.as_str()).unwrap_or(""),
+                    exp,
+                    proto.name
+                ),
+            );
+        }
+    }
+
     let mut init_state: BTreeMap<String, i64> = BTreeMap::new();
     for sv in &proto.state_vars {
-        let v = eval_proto_expr(&sv.init, &init_state).unwrap_or(0);
-        init_state.insert(sv.name.clone(), v);
+        match eval_proto_expr(&sv.init, &init_state) {
+            Ok(v) => {
+                init_state.insert(sv.name.clone(), v);
+            }
+            Err(err) => {
+                return unknown_case(
+                    &proto.name,
+                    case_name,
+                    expect_violation,
+                    expected_inv,
+                    0,
+                    err.span,
+                    format!(
+                        "protocol `{}` init variable `{}` failed evaluation: {}",
+                        proto.name, sv.name, err.message
+                    ),
+                );
+            }
+        }
     }
 
     let mut active_actions: Vec<&ProtocolActionDecl> = proto.actions.iter().collect();
@@ -355,33 +542,130 @@ fn explore_ast_protocol(
         active_actions.push(f);
     }
 
+    // Validate every action update target refers to a declared state variable.
+    for act in &active_actions {
+        for (var, rhs) in &act.updates {
+            if !init_state.contains_key(var) {
+                return unknown_case(
+                    &proto.name,
+                    case_name,
+                    expect_violation,
+                    expected_inv,
+                    0,
+                    rhs.span,
+                    format!(
+                        "protocol `{}` action `{}` assigns undeclared state variable `{}`",
+                        proto.name, act.name, var
+                    ),
+                );
+            }
+        }
+    }
+
     let mut visited: BTreeSet<BTreeMap<String, i64>> = BTreeSet::new();
-    let mut queue: VecDeque<(BTreeMap<String, i64>, Vec<String>)> = VecDeque::new();
+    let mut queue: VecDeque<(BTreeMap<String, i64>, Vec<String>, Vec<String>)> = VecDeque::new();
+    let init_snap = format_proto_state(&init_state);
     visited.insert(init_state.clone());
-    queue.push_back((init_state, vec!["Init".into()]));
+    queue.push_back((init_state, vec!["Init".into()], vec![init_snap]));
 
-    const MAX_STATES: usize = 50_000;
+    let mut truncated = false;
+    let mut dropped_successors = 0usize;
 
-    while let Some((state, trace)) = queue.pop_front() {
+    while let Some((state, trace, state_snaps)) = queue.pop_front() {
         for inv in &proto.invariants {
-            if eval_proto_expr(&inv.expr, &state).unwrap_or(0) == 0 {
+            let val = match eval_proto_expr(&inv.expr, &state) {
+                Ok(v) => v,
+                Err(err) => {
+                    return unknown_case(
+                        &proto.name,
+                        case_name,
+                        expect_violation,
+                        expected_inv,
+                        visited.len(),
+                        err.span,
+                        format!(
+                            "protocol `{}` invariant `{}` failed evaluation: {}",
+                            proto.name, inv.name, err.message
+                        ),
+                    );
+                }
+            };
+            if val == 0 {
+                let (passed, fault_traversed, reason) = if let Some(fault) = injected_fault {
+                    let traversed = trace.iter().any(|s| s == &fault.name);
+                    let target_ok = match &expected_inv {
+                        Some(exp) => &inv.name == exp,
+                        None => true,
+                    };
+                    if !traversed {
+                        (
+                            false,
+                            Some(false),
+                            Some(format!(
+                                "violation of `{}` occurred without traversing injected fault `{}`",
+                                inv.name, fault.name
+                            )),
+                        )
+                    } else if !target_ok {
+                        (
+                            false,
+                            Some(true),
+                            Some(format!(
+                                "injected fault `{}` violated `{}`, but expected `{}`",
+                                fault.name,
+                                inv.name,
+                                expected_inv.as_deref().unwrap_or("")
+                            )),
+                        )
+                    } else {
+                        (true, Some(true), None)
+                    }
+                } else {
+                    (
+                        false,
+                        None,
+                        Some(format!(
+                            "safety invariant `{}` violated in `{}`",
+                            inv.name, proto.name
+                        )),
+                    )
+                };
                 return ModelCheckCaseResult {
                     protocol: proto.name.clone(),
                     case_name: case_name.into(),
                     expect_violation,
-                    passed: expect_violation,
+                    passed,
+                    verdict: ModelCheckVerdict::CounterexampleFound,
                     states_explored: visited.len(),
                     violated_invariant: Some(inv.name.clone()),
+                    expected_invariant: expected_inv,
+                    fault_traversed,
+                    reason,
+                    diagnostic_span: Some(inv.span),
                     counterexample_trace: trace,
+                    counterexample_states: state_snaps,
                 };
             }
         }
-        if visited.len() >= MAX_STATES {
-            break;
-        }
         for act in &active_actions {
             let enabled = match &act.guard {
-                Some(g) => eval_proto_expr(g, &state).unwrap_or(0) != 0,
+                Some(g) => match eval_proto_expr(g, &state) {
+                    Ok(v) => v != 0,
+                    Err(err) => {
+                        return unknown_case(
+                            &proto.name,
+                            case_name,
+                            expect_violation,
+                            expected_inv,
+                            visited.len(),
+                            err.span,
+                            format!(
+                                "protocol `{}` action `{}` guard failed evaluation: {}",
+                                proto.name, act.name, err.message
+                            ),
+                        );
+                    }
+                },
                 None => true,
             };
             if !enabled {
@@ -389,62 +673,182 @@ fn explore_ast_protocol(
             }
             let mut next = state.clone();
             for (var, rhs) in &act.updates {
-                if let Some(val) = eval_proto_expr(rhs, &state) {
-                    next.insert(var.clone(), val);
+                match eval_proto_expr(rhs, &state) {
+                    Ok(val) => {
+                        next.insert(var.clone(), val);
+                    }
+                    Err(err) => {
+                        return unknown_case(
+                            &proto.name,
+                            case_name,
+                            expect_violation,
+                            expected_inv,
+                            visited.len(),
+                            err.span,
+                            format!(
+                                "protocol `{}` action `{}` update `{}` failed evaluation: {}",
+                                proto.name, act.name, var, err.message
+                            ),
+                        );
+                    }
                 }
             }
-            if visited.insert(next.clone()) {
+            if !visited.contains(&next) {
+                if visited.len() >= max_states {
+                    // Fail-closed: record truncation so we NEVER report ExhaustiveInModel/PASS!
+                    truncated = true;
+                    dropped_successors += 1;
+                    continue;
+                }
+                let snap = format_proto_state(&next);
+                visited.insert(next.clone());
                 let mut t = trace.clone();
                 t.push(act.name.clone());
-                queue.push_back((next, t));
+                let mut ss = state_snaps.clone();
+                ss.push(snap);
+                queue.push_back((next, t, ss));
             }
         }
     }
+
+    if truncated {
+        return unknown_case(
+            &proto.name,
+            case_name,
+            expect_violation,
+            expected_inv,
+            visited.len(),
+            injected_fault.map(|f| f.span).unwrap_or(proto.span),
+            format!(
+                "state space budget exhausted at {} states ({} unexplored successor edge(s) truncated); verdict is Unknown, NOT proved",
+                max_states, dropped_successors
+            ),
+        );
+    }
+
+    let (passed, reason, span) = if expect_violation {
+        let fname = injected_fault.map(|f| f.name.as_str()).unwrap_or(case_name);
+        (
+            false,
+            Some(format!(
+                "negative-control fault `{}` did not violate any invariant across all {} reachable states",
+                fname,
+                visited.len()
+            )),
+            Some(injected_fault.map(|f| f.span).unwrap_or(proto.span)),
+        )
+    } else {
+        (true, None, None)
+    };
 
     ModelCheckCaseResult {
         protocol: proto.name.clone(),
         case_name: case_name.into(),
         expect_violation,
-        passed: !expect_violation,
+        passed,
+        verdict: ModelCheckVerdict::ExhaustiveInModel,
         states_explored: visited.len(),
         violated_invariant: None,
+        expected_invariant: expected_inv,
+        fault_traversed: if expect_violation { Some(false) } else { None },
+        reason,
+        diagnostic_span: span,
         counterexample_trace: Vec::new(),
+        counterexample_states: Vec::new(),
     }
 }
 
-fn eval_proto_expr(expr: &Expr, state: &BTreeMap<String, i64>) -> Option<i64> {
+fn eval_proto_expr(expr: &Expr, state: &BTreeMap<String, i64>) -> Result<i64, ProtoEvalError> {
     match &expr.kind {
-        ExprKind::Int(n) => Some(*n),
-        ExprKind::Bool(b) => Some(if *b { 1 } else { 0 }),
-        ExprKind::Ident(s) => state.get(s).copied(),
-        ExprKind::Unary { op, expr } => {
-            let v = eval_proto_expr(expr, state)?;
+        ExprKind::Int(n) => Ok(*n),
+        ExprKind::Bool(b) => Ok(if *b { 1 } else { 0 }),
+        ExprKind::Ident(s) => state.get(s).copied().ok_or_else(|| ProtoEvalError {
+            span: expr.span,
+            message: format!("unknown state identifier `{}` in protocol expression", s),
+        }),
+        ExprKind::Unary { op, expr: inner } => {
+            let v = eval_proto_expr(inner, state)?;
             match op {
-                UnOp::Neg => Some(-v),
-                UnOp::Not => Some(if v == 0 { 1 } else { 0 }),
-                UnOp::BitNot => Some(!v),
+                UnOp::Neg => Ok(v.wrapping_neg()),
+                UnOp::Not => Ok(if v == 0 { 1 } else { 0 }),
+                UnOp::BitNot => Ok(!v),
             }
         }
         ExprKind::Binary { op, left, right } => {
+            // Short-circuit boolean operators so guarded RHS (e.g. `d != 0 && x / d > 0`) behaves like MIR!
+            match op {
+                BinOp::And => {
+                    let l = eval_proto_expr(left, state)?;
+                    if l == 0 {
+                        return Ok(0);
+                    }
+                    let r = eval_proto_expr(right, state)?;
+                    return Ok(i64::from(r != 0));
+                }
+                BinOp::Or => {
+                    let l = eval_proto_expr(left, state)?;
+                    if l != 0 {
+                        return Ok(1);
+                    }
+                    let r = eval_proto_expr(right, state)?;
+                    return Ok(i64::from(r != 0));
+                }
+                BinOp::Implies => {
+                    let l = eval_proto_expr(left, state)?;
+                    if l == 0 {
+                        return Ok(1);
+                    }
+                    let r = eval_proto_expr(right, state)?;
+                    return Ok(i64::from(r != 0));
+                }
+                _ => {}
+            }
             let l = eval_proto_expr(left, state)?;
             let r = eval_proto_expr(right, state)?;
-            Some(match op {
-                BinOp::Add => l.saturating_add(r),
-                BinOp::Sub => l.saturating_sub(r),
-                BinOp::Mul => l.saturating_mul(r),
-                BinOp::Div => l.checked_div(r)?,
-                BinOp::Mod => l.checked_rem(r)?,
-                BinOp::Eq => i64::from(l == r),
-                BinOp::Ne => i64::from(l != r),
-                BinOp::Lt => i64::from(l < r),
-                BinOp::Le => i64::from(l <= r),
-                BinOp::Gt => i64::from(l > r),
-                BinOp::Ge => i64::from(l >= r),
-                BinOp::And => i64::from(l != 0 && r != 0),
-                BinOp::Or => i64::from(l != 0 || r != 0),
-                BinOp::Implies => i64::from(l == 0 || r != 0),
-                _ => return None,
-            })
+            match op {
+                // Aligned with MIR/Cranelift/LLVM two's-complement wrapping arithmetic (NOT saturating!).
+                BinOp::Add => Ok(l.wrapping_add(r)),
+                BinOp::Sub => Ok(l.wrapping_sub(r)),
+                BinOp::Mul => Ok(l.wrapping_mul(r)),
+                BinOp::Div => {
+                    if r == 0 || (l == i64::MIN && r == -1) {
+                        Err(ProtoEvalError {
+                            span: expr.span,
+                            message: format!("invalid integer division {} / {}", l, r),
+                        })
+                    } else {
+                        Ok(l.wrapping_div(r))
+                    }
+                }
+                BinOp::Mod => {
+                    if r == 0 || (l == i64::MIN && r == -1) {
+                        Err(ProtoEvalError {
+                            span: expr.span,
+                            message: format!("invalid integer remainder {} % {}", l, r),
+                        })
+                    } else {
+                        Ok(l.wrapping_rem(r))
+                    }
+                }
+                BinOp::BitAnd => Ok(l & r),
+                BinOp::BitOr => Ok(l | r),
+                BinOp::BitXor => Ok(l ^ r),
+                BinOp::Shl => Ok(l.wrapping_shl(r as u32)),
+                BinOp::Shr => Ok(l.wrapping_shr(r as u32)),
+                BinOp::Eq => Ok(i64::from(l == r)),
+                BinOp::Ne => Ok(i64::from(l != r)),
+                BinOp::Lt => Ok(i64::from(l < r)),
+                BinOp::Le => Ok(i64::from(l <= r)),
+                BinOp::Gt => Ok(i64::from(l > r)),
+                BinOp::Ge => Ok(i64::from(l >= r)),
+                other => Err(ProtoEvalError {
+                    span: expr.span,
+                    message: format!(
+                        "unsupported binary operator `{:?}` in protocol expression",
+                        other
+                    ),
+                }),
+            }
         }
         ExprKind::If {
             cond,
@@ -453,18 +857,52 @@ fn eval_proto_expr(expr: &Expr, state: &BTreeMap<String, i64>) -> Option<i64> {
         } => {
             let c = eval_proto_expr(cond, state)?;
             if c != 0 {
-                then_block
-                    .tail
-                    .as_deref()
-                    .and_then(|e| eval_proto_expr(e, state))
+                if !then_block.stmts.is_empty() {
+                    return Err(ProtoEvalError {
+                        span: then_block.span,
+                        message: "statements inside `if` branch are not supported in scalar protocol expressions; use an executable `impl StateMachine` with `@model_check`".into(),
+                    });
+                }
+                let tail = then_block.tail.as_deref().ok_or_else(|| ProtoEvalError {
+                    span: then_block.span,
+                    message: "missing tail expression in `if` then-branch".into(),
+                })?;
+                eval_proto_expr(tail, state)
             } else {
-                else_branch
-                    .as_deref()
-                    .and_then(|e| eval_proto_expr(e, state))
+                let eb = else_branch.as_deref().ok_or_else(|| ProtoEvalError {
+                    span: expr.span,
+                    message: "`if` expression in protocol requires an `else` branch".into(),
+                })?;
+                eval_proto_expr(eb, state)
             }
         }
-        ExprKind::Block(b) => b.tail.as_deref().and_then(|e| eval_proto_expr(e, state)),
-        _ => None,
+        ExprKind::Block(b) => {
+            if !b.stmts.is_empty() {
+                return Err(ProtoEvalError {
+                    span: b.span,
+                    message: "block statements are not supported in scalar protocol expressions; use an executable `impl StateMachine` with `@model_check`".into(),
+                });
+            }
+            let tail = b.tail.as_deref().ok_or_else(|| ProtoEvalError {
+                span: b.span,
+                message: "empty block expression in protocol".into(),
+            })?;
+            eval_proto_expr(tail, state)
+        }
+        ExprKind::Call { callee, .. } => Err(ProtoEvalError {
+            span: expr.span,
+            message: format!(
+                "unsupported function call `{:?}` in scalar `protocol` expression (fail-closed Unknown; use an executable `impl StateMachine` with `@model_check` to verify real Tenon functions)",
+                callee.kind
+            ),
+        }),
+        other => Err(ProtoEvalError {
+            span: expr.span,
+            message: format!(
+                "unsupported expression `{:?}` in scalar `protocol` expression (fail-closed Unknown)",
+                other
+            ),
+        }),
     }
 }
 
@@ -934,9 +1372,15 @@ where
                 case_name: case_name.into(),
                 expect_violation,
                 passed: expect_violation,
+                verdict: ModelCheckVerdict::CounterexampleFound,
                 states_explored: visited.len(),
                 violated_invariant: Some(violated),
+                expected_invariant: None,
+                fault_traversed: if expect_violation { Some(true) } else { None },
+                reason: None,
+                diagnostic_span: None,
                 counterexample_trace: trace,
+                counterexample_states: Vec::new(),
             };
         }
         for (label, nxt) in transitions(&state) {
@@ -953,9 +1397,19 @@ where
         case_name: case_name.into(),
         expect_violation,
         passed: !expect_violation,
+        verdict: ModelCheckVerdict::ExhaustiveInModel,
         states_explored: visited.len(),
         violated_invariant: None,
+        expected_invariant: None,
+        fault_traversed: if expect_violation { Some(false) } else { None },
+        reason: if expect_violation {
+            Some("negative control did not violate any invariant".into())
+        } else {
+            None
+        },
+        diagnostic_span: None,
         counterexample_trace: Vec::new(),
+        counterexample_states: Vec::new(),
     }
 }
 

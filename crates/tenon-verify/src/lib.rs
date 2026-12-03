@@ -35,10 +35,10 @@ pub use smt::{
     export_proof_certificates, solve_batch_parallel, verify_proof_certificates_dir,
 };
 pub use modelcheck::{
-    LivenessCheckResult, ModelCheckSuiteReport, TraceEvent, TraceRefinementReport,
-    check_builtin_liveness, check_liveness_leads_to, check_program_protocols,
-    export_program_tla_specs, export_tla_specs, replay_trace_jsonl_file, run_all_protocol_checks,
-    verify_runtime_trace,
+    LivenessCheckResult, ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict,
+    TraceEvent, TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
+    check_program_protocols, export_program_tla_specs, export_tla_specs, replay_trace_jsonl_file,
+    run_all_protocol_checks, verify_runtime_trace,
 };
 pub use sync_solver::{
     DistributedAppManifest, ResolvedStreamSpec, ResolvedSubscriberSpec, ResolvedViewSpec,
@@ -300,6 +300,143 @@ pub fn bad_fn(x Int) Int { x }
         let bad_tr = verify_runtime_trace(&bad_trace);
         assert!(!bad_tr.ok);
         assert!(bad_tr.violations[0].contains("NoStaleProxyCall"));
+    }
+
+    #[test]
+    fn p0_modelcheck_soundness_state_cap_unsupported_init_and_fault_targeting() {
+        // 1. State cap exhaustion MUST return Unknown (NEVER false PASS!), even when violating state is just past the cap.
+        let cap_src = r#"
+@max_states(50)
+pub protocol state_machine ReachPastCap {
+    state {
+        x Int = 0
+    }
+    action Inc when x < 100 {
+        x = x + 1
+    }
+    laws {
+        invariant BelowCap: x < 50
+    }
+}
+"#;
+        let cap_prog = parse(cap_src).unwrap();
+        let cap_rep = check_program_protocols(&cap_prog);
+        assert!(!cap_rep.ok, "state cap exhaustion must fail closed, got: {:?}", cap_rep);
+        assert_eq!(cap_rep.cases[0].verdict, ModelCheckVerdict::Unknown);
+        assert!(cap_rep.cases[0].diagnostic_span.is_some());
+        let cap_check = check_program(&cap_prog);
+        assert!(!cap_check.ok, "`tenon check` must reject Unknown state-cap protocol");
+        assert!(cap_check.diagnostics.iter().any(|d| d.code == "E0951"));
+
+        // 2. Unsupported RHS call `x = increment(x)` MUST NOT silently no-op to PASS!
+        let call_src = r#"
+pub pure fn increment(v Int) Int { v + 1 }
+pub protocol state_machine UnsupportedCallProto {
+    state {
+        x Int = 0
+    }
+    action Step when x < 5 {
+        x = increment(x)
+    }
+    laws {
+        invariant Bounded: x < 2
+    }
+}
+"#;
+        let call_prog = parse(call_src).unwrap();
+        let call_rep = check_program_protocols(&call_prog);
+        assert!(!call_rep.ok, "unsupported call in protocol must fail closed: {:?}", call_rep);
+        assert_eq!(call_rep.cases[0].verdict, ModelCheckVerdict::Unknown);
+        assert!(call_rep.cases[0].diagnostic_span.is_some());
+        let call_check = check_program(&call_prog);
+        assert!(!call_check.ok, "`tenon check` must fail on unsupported protocol expression");
+        assert!(call_check.diagnostics.iter().any(|d| d.code == "E0951"));
+
+        // 3. Init-state invariant violation MUST fail BOTH `tenon modelcheck` AND `tenon check`,
+        //    and MUST NOT let a declared `fault` pass vacuously!
+        let init_bad_src = r#"
+pub protocol state_machine BrokenInit {
+    state {
+        x Int = 10
+    }
+    action Reset when x > 0 {
+        x = 0
+    }
+    fault Bump when x >= 0 {
+        x = x + 1
+    }
+    laws {
+        invariant Small: x < 5
+    }
+}
+"#;
+        let init_prog = parse(init_bad_src).unwrap();
+        let init_rep = check_program_protocols(&init_prog);
+        assert!(!init_rep.ok);
+        assert_eq!(init_rep.cases[0].verdict, ModelCheckVerdict::CounterexampleFound);
+        assert_eq!(init_rep.cases[0].violated_invariant.as_deref(), Some("Small"));
+        // Fault case must NOT pass when baseline is already broken!
+        let fault_case = init_rep.cases.iter().find(|c| c.case_name == "negative_fault_Bump").unwrap();
+        assert!(!fault_case.passed, "fault cannot pass on broken baseline: {:?}", fault_case);
+        assert_eq!(fault_case.verdict, ModelCheckVerdict::Unknown);
+        let init_check = check_program(&init_prog);
+        assert!(!init_check.ok, "`tenon check` must fail on Init-violating protocol");
+        assert!(init_check.diagnostics.iter().any(|d| d.code == "E0950"));
+
+        // 4. Fault targeting via `@expects("InvName")`: wrong invariant fails (`E0952`), exact target passes!
+        let wrong_target_src = r#"
+pub protocol state_machine TargetedFaults {
+    state {
+        a Int = 0
+        b Int = 0
+    }
+    action Tick when a < 1 {
+        a = 1
+    }
+    @expects("InvB")
+    fault BreakA when a == 1 {
+        a = 2
+    }
+    laws {
+        invariant InvA: a <= 1
+        invariant InvB: b == 0
+    }
+}
+"#;
+        let wt_prog = parse(wrong_target_src).unwrap();
+        let wt_rep = check_program_protocols(&wt_prog);
+        assert!(!wt_rep.ok, "fault violating InvA while expecting InvB must fail: {:?}", wt_rep);
+        let wt_check = check_program(&wt_prog);
+        assert!(!wt_check.ok);
+        assert!(wt_check.diagnostics.iter().any(|d| d.code == "E0952"));
+
+        let right_target_src = wrong_target_src.replace("@expects(\"InvB\")", "@expects(\"InvA\")");
+        let rt_prog = parse(&right_target_src).unwrap();
+        let rt_rep = check_program_protocols(&rt_prog);
+        assert!(rt_rep.ok, "fault violating expected InvA must pass: {:?}", rt_rep);
+        assert_eq!(rt_rep.cases[0].verdict, ModelCheckVerdict::ExhaustiveInModel);
+        assert_eq!(rt_rep.cases[1].verdict, ModelCheckVerdict::CounterexampleFound);
+        assert_eq!(rt_rep.cases[1].fault_traversed, Some(true));
+        assert!(check_program(&rt_prog).ok);
+
+        // 5. MIR-aligned wrapping integer arithmetic (NOT saturating!): i64::MAX + 1 wraps to negative!
+        let wrap_src = r#"
+pub protocol state_machine WrappingArith {
+    state {
+        x Int = 9223372036854775807
+    }
+    action Wrap when x > 0 {
+        x = x + 1
+    }
+    laws {
+        invariant NonNeg: x >= 0
+    }
+}
+"#;
+        let wrap_prog = parse(wrap_src).unwrap();
+        let wrap_rep = check_program_protocols(&wrap_prog);
+        assert!(!wrap_rep.ok, "wrapping overflow to i64::MIN must violate NonNeg");
+        assert_eq!(wrap_rep.cases[0].verdict, ModelCheckVerdict::CounterexampleFound);
     }
 
     #[test]
