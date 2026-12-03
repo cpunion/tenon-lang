@@ -40,7 +40,7 @@ Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Taut Maintainers <maintainers@taut-lang.org>
 Recommends: z3, clang, llvm
-Homepage: https://taut-lang.github.io/taut/
+Homepage: https://taut-lang.github.io/
 Description: Taut systems, GPU, and AI programming language with formal verification
  Zero-GC systems language featuring refinement types, executable StateMachine
  model checking, erased ghost fields, Perceus RC, and single-source GPU kernels.
@@ -56,12 +56,14 @@ mkdir -p "${RPM_TOP}/BUILD" "${RPM_TOP}/RPMS" "${RPM_TOP}/SOURCES" "${RPM_TOP}/S
 
 cat > "${RPM_TOP}/SPECS/taut.spec" <<EOF
 %global debug_package %{nil}
+%global __strip /bin/true
 Name:           taut
 Version:        ${RPM_VER}
 Release:        ${RPM_REL}
 Summary:        Taut systems, GPU, and AI programming language with formal verification
 License:        MIT
-URL:            https://taut-lang.github.io/taut/
+URL:            https://taut-lang.github.io/
+AutoReqProv:    no
 Recommends:     z3 clang llvm
 
 %description

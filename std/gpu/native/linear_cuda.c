@@ -2,7 +2,7 @@
 // usable without the CUDA toolkit or a link-time dependency on libcuda.
 #include <stdint.h>
 #include <stdlib.h>
-#if defined(__linux__)
+#if defined(__linux__) && defined(__LP64__)
 #include <dlfcn.h>
 #include <pthread.h>
 #include <string.h>
@@ -110,7 +110,7 @@ static int launch(DevicePtr a, DevicePtr w, DevicePtr bias, DevicePtr output,
 #endif
 
 int64_t tn_linear_cuda_status(void) {
-#if defined(__linux__)
+#if defined(__linux__) && defined(__LP64__)
   pthread_once(&once, init_cuda);
   return status;
 #else
@@ -122,7 +122,7 @@ int64_t tn_linear_cuda_status(void) {
 int64_t tn_linear_cuda_graph(const double *a, const double *w, const double *b,
                              const double *w2, const double *b2, double *output,
                              const int64_t *s) {
-#if defined(__linux__)
+#if defined(__linux__) && defined(__LP64__)
   if (tn_linear_cuda_status() != 2 || cuCtxPushCurrent_v2(context))
     return -6;
   const unsigned m = s[0], k = s[1], n = s[2], br = s[3], o = s[4], br2 = s[5];

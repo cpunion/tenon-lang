@@ -625,7 +625,7 @@ pub extern "C" fn taut_sys_http_open(method: i64, url: i64, headers: i64, body: 
     spawn_http_line_stream(method_s, url_s, headers_s, body_bytes)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 #[link(name = "curl")]
 unsafe extern "C" {
     fn curl_easy_init() -> *mut c_void;
@@ -638,28 +638,28 @@ unsafe extern "C" {
     fn curl_slist_free_all(list: *mut c_void);
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_WRITEDATA: c_int = 10001;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_URL: c_int = 10002;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_TIMEOUT: c_int = 13;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_POSTFIELDS: c_int = 10015;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_HTTPHEADER: c_int = 10023;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_CUSTOMREQUEST: c_int = 10036;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLOPT_POSTFIELDSIZE: c_int = 60;
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 struct CurlStreamCtx {
     tx: mpsc::Sender<String>,
     buf: Vec<u8>,
@@ -667,7 +667,7 @@ struct CurlStreamCtx {
     closed: bool,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, target_pointer_width = "64"))]
 unsafe extern "C" fn curl_write_cb(
     ptr: *const c_char,
     size: usize,
@@ -712,7 +712,7 @@ fn spawn_http_line_stream(
     let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let err_bg = err_slot.clone();
 
-    #[cfg(unix)]
+    #[cfg(all(unix, target_pointer_width = "64"))]
     std::thread::spawn(move || {
         let Ok(c_url) = CString::new(url_s) else {
             *err_bg.lock().unwrap() = Some("invalid URL (interior NUL)".into());
@@ -790,13 +790,14 @@ fn spawn_http_line_stream(
         }
     });
 
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, target_pointer_width = "64")))]
     std::thread::spawn(move || {
         use std::io::BufReader;
         use std::process::Stdio;
 
         let method = if method_s.is_empty() { "POST".to_string() } else { method_s };
-        let mut cmd = Command::new("curl.exe");
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let mut cmd = Command::new(curl_bin);
         cmd.args(["-sS", "-N", "-L", "--max-time", "300", "-X", &method]);
         for line in headers_s.lines() {
             let trimmed = line.trim();

@@ -22,7 +22,7 @@ SHA_LIN_X64="$(sha_for "taut-${TAG}-x86_64-unknown-linux-gnu.tar.gz")"
 cat > "${OUT}" <<EOF
 class Taut < Formula
   desc "Zero-GC systems, GPU, and AI programming language with progressive formal verification"
-  homepage "https://github.com/${REPO}"
+  homepage "https://taut-lang.github.io/"
   version "${VER}"
   license "MIT"
 

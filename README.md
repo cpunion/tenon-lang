@@ -4,14 +4,14 @@
 
 [![CI](https://github.com/taut-lang/taut/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/taut/actions/workflows/ci.yml)
 [![Pre-Release](https://img.shields.io/github/v/release/taut-lang/taut?include_prereleases&label=release&color=a9441d)](https://github.com/taut-lang/taut/releases/tag/v0.1.0-alpha.1)
-[![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://taut-lang.github.io/taut/playground/)
+[![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://taut-lang.github.io/playground/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-50574a)](LICENSE)
 
 Taut is a compiled, zero-GC systems, GPU, and AI programming language. Everyday code looks clean and familiar with **no garbage collector, no lifetime annotations, and no proof ceremony**. When correctness matters, you add refinement types, executable state-machine model checking, erased `ghost` fields, or verified GPU kernels directly in the same file — checked and compiled from one shared IR.
 
 > **Why *Taut*?** **Taut** means *tight, with zero slack* (zero GC, 33 KB binaries, C-class speed) — and echoes **tautology** (invariants proved true in every reachable state).
 
-**[Try Playground](https://taut-lang.github.io/taut/playground/)** · **[Live AI Demo](https://taut-lang.github.io/taut/ai-demo/)** · **[Guide](https://taut-lang.github.io/taut/guide/)** · **[Spec](https://taut-lang.github.io/taut/spec/)** · **[Cookbook](https://taut-lang.github.io/taut/cookbook/)** · **[Stdlib](https://taut-lang.github.io/taut/stdlib/)** · **[References](https://taut-lang.github.io/taut/references/)**
+**[Try Playground](https://taut-lang.github.io/playground/)** · **[Live AI Demo](https://taut-lang.github.io/ai-demo/)** · **[Guide](https://taut-lang.github.io/guide/)** · **[Spec](https://taut-lang.github.io/spec/)** · **[Cookbook](https://taut-lang.github.io/cookbook/)** · **[Stdlib](https://taut-lang.github.io/stdlib/)** · **[References](https://taut-lang.github.io/references/)**
 
 ---
 
@@ -64,7 +64,7 @@ pub fn main() Int {
 }
 ```
 
-[Run this in the browser Playground →](https://taut-lang.github.io/taut/playground/#preset=ordinary-taut)
+[Run this in the browser Playground →](https://taut-lang.github.io/playground/#preset=ordinary-taut)
 
 ---
 
@@ -107,7 +107,7 @@ pub record Date {
 // Date { year = 2023, month = 2, day = 29 }  -> REJECTED at compile time
 ```
 
-[Try `Percent` in Playground →](https://taut-lang.github.io/taut/playground/#preset=refinements) · [Try `Date` in Playground →](https://taut-lang.github.io/taut/playground/#preset=date-record)
+[Try `Percent` in Playground →](https://taut-lang.github.io/playground/#preset=refinements) · [Try `Date` in Playground →](https://taut-lang.github.io/playground/#preset=date-record)
 
 ---
 
@@ -167,7 +167,7 @@ pub pure fn verify_lease() Bool { true }
 
 If production code ever branches on `s.ever_revoked` (e.g. `if s.ever_revoked { ... }`), `taut check` rejects it with **`E0703`**. You can also verify temporal liveness (`leads_to` under Weak / Strong Fairness via Tarjan SCC) and attach paired negative controls (`baseline = ...`, `expect_violation = ...`) to prove invariants catch real faults.
 
-[Model-check in browser Playground →](https://taut-lang.github.io/taut/playground/#preset=state-machine) · [Trigger `E0703` →](https://taut-lang.github.io/taut/playground/#preset=ghost-leak) · [WF vs SF Liveness →](https://taut-lang.github.io/taut/playground/#preset=liveness-fairness)
+[Model-check in browser Playground →](https://taut-lang.github.io/playground/#preset=state-machine) · [Trigger `E0703` →](https://taut-lang.github.io/playground/#preset=ghost-leak) · [WF vs SF Liveness →](https://taut-lang.github.io/playground/#preset=liveness-fairness)
 
 ---
 
@@ -198,7 +198,7 @@ pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
 }
 ```
 
-[Run Zero-GC example in Playground →](https://taut-lang.github.io/taut/playground/#preset=zero-gc-systems)
+[Run Zero-GC example in Playground →](https://taut-lang.github.io/playground/#preset=zero-gc-systems)
 
 ---
 
@@ -340,7 +340,7 @@ pub pure fn run_rmsnorm_train_step() Result[TrainStepReceipt, Text] {
 }
 ```
 
-Want to try a real multilingual quantized small LLM right in your browser? Open the **[Live AI Demo →](https://taut-lang.github.io/taut/ai-demo/)**.
+Want to try a real multilingual quantized small LLM right in your browser? Open the **[Live AI Demo →](https://taut-lang.github.io/ai-demo/)**.
 
 ---
 
@@ -388,7 +388,7 @@ pub fn main() Int {
 }
 ```
 
-[See all PyTorch, Llama & Python interop recipes in the Cookbook →](https://taut-lang.github.io/taut/cookbook/#pytorch-nn)
+[See all PyTorch, Llama & Python interop recipes in the Cookbook →](https://taut-lang.github.io/cookbook/#pytorch-nn)
 
 ---
 
@@ -428,7 +428,7 @@ pub fn main() Int {
 ## Install & Use
 
 ### Option 1: Try Instantly in Your Browser (Zero Install)
-Open the **[Taut Playground](https://taut-lang.github.io/taut/playground/)** — checks, executes, and model-checks Taut code right in your browser with no setup required.
+Open the **[Taut Playground](https://taut-lang.github.io/playground/)** — checks, executes, and model-checks Taut code right in your browser with no setup required.
 
 ### Option 2: Install Pre-Built Release (`v0.1.0-alpha.1`)
 
@@ -490,7 +490,7 @@ cargo build --release --bin taut
 
 ## Documentation & Links
 
-- **Website**: [Overview](https://taut-lang.github.io/taut/) · [Getting Started Guide](https://taut-lang.github.io/taut/guide/) · [Language Specification](https://taut-lang.github.io/taut/spec/) · [Cookbook](https://taut-lang.github.io/taut/cookbook/) · [Stdlib Reference](https://taut-lang.github.io/taut/stdlib/) · [References (CLI / Errors / Attributes / ADRs)](https://taut-lang.github.io/taut/references/)
+- **Website**: [Overview](https://taut-lang.github.io/) · [Getting Started Guide](https://taut-lang.github.io/guide/) · [Language Specification](https://taut-lang.github.io/spec/) · [Cookbook](https://taut-lang.github.io/cookbook/) · [Stdlib Reference](https://taut-lang.github.io/stdlib/) · [References (CLI / Errors / Attributes / ADRs)](https://taut-lang.github.io/references/)
 - **Design & Architecture**: [`docs/`](docs/) & [`docs/adr/`](docs/adr/) (`ADR-0001`–`ADR-0008`)
 - **Releases & Org Migration**: [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md) · [`packaging/`](packaging/)
 

@@ -22,7 +22,7 @@ fi
 
 for pkg in "${PKGS[@]}"; do
   echo "Uploading $(basename "${pkg}") to Gemfury (${ACCOUNT})..."
-  curl -fsSL -F "package=@${pkg}" "https://${FURY_TOKEN}@push.fury.io/${ACCOUNT}/"
+  curl -fsSL -u "${FURY_TOKEN}:" -F "package=@${pkg}" "https://push.fury.io/${ACCOUNT}/"
   echo ""
 done
 echo "Gemfury upload complete."

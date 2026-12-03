@@ -12,8 +12,9 @@ VER="${TAG#v}"
 
 mkdir -p "${OUT_DIR}"
 
-ZIP_NAME="taut-${TAG}-x86_64-pc-windows-msvc.zip"
-SHA_WIN="$(awk -v f="${ZIP_NAME}" '$2 == f || $2 == ("*" f) { print toupper($1); exit }' "${SUMS}")"
+sha_for() {
+  awk -v f="$1" '$2 == f || $2 == ("*" f) { print toupper($1); exit }' "${SUMS}"
+}
 
 cat > "${OUT_DIR}/TautLang.Taut.yaml" <<EOF
 PackageIdentifier: TautLang.Taut
@@ -23,7 +24,8 @@ ManifestType: version
 ManifestVersion: 1.6.0
 EOF
 
-cat > "${OUT_DIR}/TautLang.Taut.installer.yaml" <<EOF
+{
+  cat <<EOF
 PackageIdentifier: TautLang.Taut
 PackageVersion: ${VER}
 InstallerType: zip
@@ -36,22 +38,38 @@ NestedInstallerFiles:
   - RelativeFilePath: bin\\taut-dist.exe
     PortableCommandAlias: taut-dist
 Installers:
-  - Architecture: x64
+EOF
+  for pair in \
+    "x64:x86_64-pc-windows-msvc" \
+    "arm64:aarch64-pc-windows-msvc" \
+    "x86:i686-pc-windows-msvc"; do
+    ARCH="${pair%%:*}"
+    TRIPLE="${pair#*:}"
+    ZIP_NAME="taut-${TAG}-${TRIPLE}.zip"
+    SHA="$(sha_for "${ZIP_NAME}")"
+    if [ -n "${SHA}" ]; then
+      cat <<EOF
+  - Architecture: ${ARCH}
     InstallerUrl: https://github.com/${REPO}/releases/download/${TAG}/${ZIP_NAME}
-    InstallerSha256: ${SHA_WIN}
+    InstallerSha256: ${SHA}
+EOF
+    fi
+  done
+  cat <<EOF
 ManifestType: installer
 ManifestVersion: 1.6.0
 EOF
+} > "${OUT_DIR}/TautLang.Taut.installer.yaml"
 
 cat > "${OUT_DIR}/TautLang.Taut.locale.en-US.yaml" <<EOF
 PackageIdentifier: TautLang.Taut
 PackageVersion: ${VER}
 PackageLocale: en-US
 Publisher: Taut Language
-PublisherUrl: https://github.com/${REPO}
+PublisherUrl: https://taut-lang.github.io/
 PublisherSupportUrl: https://github.com/${REPO}/issues
 PackageName: Taut
-PackageUrl: https://github.com/${REPO}
+PackageUrl: https://taut-lang.github.io/
 License: MIT
 LicenseUrl: https://github.com/${REPO}/blob/main/LICENSE
 ShortDescription: Zero-GC systems, GPU, and AI programming language with progressive formal verification
