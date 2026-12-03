@@ -20,6 +20,7 @@
 import "std/core/types.taut"
 import "std/os/io.taut"
 import "pure_llama.taut"
+import "pure_moe.taut"
 import "pure_vllm.taut"
 import "pure_sd_turbo.taut"
 import "pure_whisper.taut"
@@ -30,6 +31,9 @@ pub fn main() Int {
     let mode = sys_env("PURE_BENCH_MODE")
     if mode == "llama" {
         return run_pure_llama_bench()
+    }
+    if mode == "moe" {
+        return run_pure_moe_bench()
     }
     if mode == "vllm" {
         return run_pure_vllm_bench()

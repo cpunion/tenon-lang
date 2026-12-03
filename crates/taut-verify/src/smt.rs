@@ -583,15 +583,55 @@ impl SmtQuery {
         self.vars.insert(name.into(), SmtSort::Float32);
     }
 
+    fn collect_query_tokens(&self) -> BTreeSet<String> {
+        let mut tokens = BTreeSet::new();
+        for s in self.premises.iter().chain(std::iter::once(&self.goal)) {
+            collect_smt_tokens(s, &mut tokens);
+        }
+        tokens
+    }
+
+    fn referenced_pure_fns_from_tokens(&self, tokens: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut needed = BTreeSet::new();
+        let mut stack: Vec<String> = Vec::new();
+        for name in self.pure_fns.keys() {
+            if tokens.contains(&smt_ident(name)) {
+                if needed.insert(name.clone()) {
+                    stack.push(name.clone());
+                }
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            if let Some(f) = self.pure_fns.get(&cur) {
+                let mut deps = Vec::new();
+                collect_calls_in_block(&f.body, &mut deps);
+                for d in deps {
+                    if self.pure_fns.contains_key(&d) && needed.insert(d.clone()) {
+                        stack.push(d);
+                    }
+                }
+            }
+        }
+        needed
+    }
+
     pub fn uses_ieee_fp(&self) -> bool {
-        self.vars.values().any(|s| s.is_fp())
-            || self
-                .premises
-                .iter()
-                .any(|p| p.contains("(fp ") || p.contains("fp."))
-            || self.goal.contains("(fp ")
-            || self.goal.contains("fp.")
-            || self.pure_fns.values().any(|f| {
+        for s in self.premises.iter().chain(std::iter::once(&self.goal)) {
+            if s.contains("(fp ") || s.contains("fp.") || s.contains("to_fp") {
+                return true;
+            }
+        }
+        let tokens = self.collect_query_tokens();
+        if self
+            .vars
+            .iter()
+            .any(|(name, s)| s.is_fp() && tokens.contains(&smt_ident(name)))
+        {
+            return true;
+        }
+        let ref_fns = self.referenced_pure_fns_from_tokens(&tokens);
+        ref_fns.iter().any(|name| {
+            self.pure_fns.get(name).is_some_and(|f| {
                 f.ret_ty
                     .as_ref()
                     .and_then(|t| type_to_smt_sort_enum_with_aliases(t, &self.type_aliases).ok())
@@ -602,6 +642,7 @@ impl SmtQuery {
                             .is_some_and(|s| s.is_fp())
                     })
             })
+        })
     }
 
     pub fn float_var_sorts(&self) -> BTreeMap<String, SmtSort> {
@@ -1099,12 +1140,18 @@ impl SmtQuery {
         out.push_str(&format!("(set-option :rlimit {})\n", eff_rlimit));
         out.push_str("(set-option :smt.random_seed 42)\n");
 
-        // Topologically emit pure functions; recursive pure functions get sound bounded fuel unrolling (k=4).
+        // Topologically emit ONLY pure functions referenced by premises or goal;
+        // recursive pure functions get sound bounded fuel unrolling (k=4).
+        let query_tokens = self.collect_query_tokens();
+        let ref_pure_fns = self.referenced_pure_fns_from_tokens(&query_tokens);
         let ordered = order_pure_fns(&self.pure_fns);
         let float_fns = self.float_fn_sorts();
         let fn_param_sorts = self.fn_param_sorts();
         let mut emitted = BTreeSet::new();
         for f in ordered {
+            if !ref_pure_fns.contains(&f.name) {
+                continue;
+            }
             let mut deps = Vec::new();
             collect_calls_in_block(&f.body, &mut deps);
             let is_rec = deps.iter().any(|d| d == &f.name);
@@ -1175,6 +1222,9 @@ impl SmtQuery {
         let mut emitted_consts: BTreeSet<String> = BTreeSet::new();
         for (name, sort) in &all_vars {
             let sym = smt_ident(name);
+            if sort.is_fp() && !query_tokens.contains(&sym) {
+                continue;
+            }
             if emitted_consts.insert(sym.clone()) {
                 out.push_str(&format!("(declare-const {} {})\n", sym, sort.as_str()));
             }

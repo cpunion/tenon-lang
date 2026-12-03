@@ -8870,4 +8870,49 @@ pub protocol state_machine GhostBadWrite {
             pbw_rep.diagnostics
         );
     }
+
+    #[test]
+    fn smt_prunes_unreferenced_pure_fns_and_avoids_spurious_fp_rlimit() {
+        let prog = parse(
+            r#"
+pub pure fn float_helper(x Float) Float {
+    x + 1.0
+}
+pub pure fn int_helper(n Int) Int {
+    n + 1
+}
+"#,
+        )
+        .unwrap();
+        let mut pure_fns = std::collections::BTreeMap::new();
+        for item in &prog.items {
+            if let taut_syntax::Item::Fn(f) = item {
+                pure_fns.insert(f.name.clone(), f.clone());
+            }
+        }
+        // Pure integer query should NOT emit `float_helper`, should NOT emit unused float var `unused_f`,
+        // and should stay at `:rlimit 500000` (`uses_ieee_fp() == false`).
+        let mut q_int = smt::SmtQuery::new(pure_fns.clone());
+        q_int.declare_int("n");
+        q_int.declare_f64("unused_f");
+        q_int.premises.push("(>= n 0)".into());
+        q_int.goal = "(>= (int_helper n) 1)".into();
+        assert!(!q_int.uses_ieee_fp(), "integer query with unreferenced float helpers must not enable IEEE FP mode");
+        let rendered_int = q_int.render_smtlib().unwrap();
+        assert!(rendered_int.contains("(set-option :rlimit 500000)"), "got:\n{}", rendered_int);
+        assert!(rendered_int.contains("(define-fun int_helper"), "got:\n{}", rendered_int);
+        assert!(!rendered_int.contains("(define-fun float_helper"), "got:\n{}", rendered_int);
+        assert!(!rendered_int.contains("(declare-const unused_f"), "got:\n{}", rendered_int);
+        assert_eq!(q_int.solve(), smt::SmtOutcome::Proved);
+
+        // Query actually calling `float_helper` MUST enable IEEE FP mode and emit `float_helper`.
+        let mut q_fp = smt::SmtQuery::new(pure_fns);
+        q_fp.declare_f64("x");
+        q_fp.goal = "(= (float_helper x) (float_helper x))".into();
+        assert!(q_fp.uses_ieee_fp(), "query referencing float pure fn must enable IEEE FP mode");
+        let rendered_fp = q_fp.render_smtlib().unwrap();
+        assert!(rendered_fp.contains("(set-option :rlimit 5000000)"), "got:\n{}", rendered_fp);
+        assert!(rendered_fp.contains("(define-fun float_helper"), "got:\n{}", rendered_fp);
+        assert!(!rendered_fp.contains("(define-fun int_helper"), "got:\n{}", rendered_fp);
+    }
 }

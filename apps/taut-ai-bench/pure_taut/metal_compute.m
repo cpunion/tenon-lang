@@ -286,3 +286,34 @@ int64_t tn_gpu_file_write(int64_t path_cstr, int64_t ptr, int64_t len) {
     fclose(f);
     return (w == (size_t)len) ? 1 : 0;
 }
+
+// Generic POSIX uncached SSD pread directly into a GPU shared buffer (for Pure-Taut streaming MoE)
+int64_t tn_gpu_fd_open(int64_t path_cstr, int64_t nocache) {
+    if (!path_cstr) return -1;
+    int fd = open((const char*)(uintptr_t)path_cstr, O_RDONLY);
+    if (fd < 0) return -1;
+#ifdef F_NOCACHE
+    if (nocache) (void)fcntl(fd, F_NOCACHE, 1);
+#else
+    (void)nocache;
+#endif
+    return (int64_t)fd;
+}
+
+int64_t tn_gpu_fd_pread_buf(int64_t fd, int64_t file_off, int64_t buf_h, int64_t buf_off, int64_t byte_len) {
+    if (fd < 0 || buf_h <= 0 || buf_h >= MAX_BUFS || !g_bufs[buf_h].used || byte_len <= 0 || file_off < 0 || buf_off < 0) return -1;
+    uint8_t* dst = (uint8_t*)[g_bufs[buf_h].buf contents];
+    if (!dst || (size_t)(buf_off + byte_len) > (size_t)g_bufs[buf_h].buf.length) return -1;
+    size_t done = 0;
+    while (done < (size_t)byte_len) {
+        ssize_t r = pread((int)fd, dst + buf_off + done, (size_t)byte_len - done, (off_t)(file_off + (int64_t)done));
+        if (r <= 0) return -1;
+        done += (size_t)r;
+    }
+    return (int64_t)done;
+}
+
+int64_t tn_gpu_fd_close(int64_t fd) {
+    if (fd < 0) return 0;
+    return close((int)fd) == 0 ? 1 : 0;
+}

@@ -647,12 +647,74 @@ int64_t taut_bytes_new(int64_t cap_bytes) {
     int64_t words = (cap_bytes + 7) / 8; if (words < 1) words = 1;
     return (int64_t)(uintptr_t)taut_rc_alloc_raw(10, 0, words);
 }
+int64_t taut_bytes_filled(int64_t len_bytes, int64_t fill_byte) {
+    if (len_bytes < 0) len_bytes = 0;
+    int64_t words = (len_bytes + 7) / 8; if (words < 1) words = 1;
+    TautObj* obj = taut_rc_alloc_raw(10, len_bytes, words);
+    if (len_bytes > 0) memset(obj->fields, (int)(fill_byte & 0xFF), (size_t)len_bytes);
+    return (int64_t)(uintptr_t)obj;
+}
 int64_t taut_bytes_len(int64_t b) { return b == 0 ? 0 : ((TautObj*)(uintptr_t)b)->len; }
+int64_t taut_bytes_ptr(int64_t b) { return b == 0 ? 0 : (int64_t)(uintptr_t)((TautObj*)(uintptr_t)b)->fields; }
 int64_t taut_bytes_get(int64_t b, int64_t idx) {
     if (b == 0 || idx < 0) return 0;
     TautObj* hdr = (TautObj*)(uintptr_t)b;
     if (idx >= hdr->len) return 0;
     return (int64_t)((const uint8_t*)hdr->fields)[idx];
+}
+int64_t taut_bytes_set(int64_t b, int64_t idx, int64_t bv) {
+    if (b == 0 || idx < 0) return b;
+    TautObj* hdr = (TautObj*)(uintptr_t)b;
+    if (idx >= hdr->len) return b;
+    if (hdr->rc > 1) {
+        int64_t words = (hdr->len + 7) / 8; if (words < 1) words = 1;
+        TautObj* fresh = taut_rc_alloc_raw(10, hdr->len, words);
+        memcpy(fresh->fields, hdr->fields, (size_t)hdr->len);
+        taut_rc_dec(b);
+        hdr = fresh;
+    }
+    ((uint8_t*)hdr->fields)[idx] = (uint8_t)(bv & 0xFF);
+    return (int64_t)(uintptr_t)hdr;
+}
+int64_t taut_bytes_read_u16_le(int64_t b, int64_t off) {
+    if (b == 0 || off < 0) return 0;
+    TautObj* hdr = (TautObj*)(uintptr_t)b;
+    if (off + 2 > hdr->len) return 0;
+    const uint8_t* p = (const uint8_t*)hdr->fields + off;
+    return (int64_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8));
+}
+int64_t taut_bytes_read_u32_le(int64_t b, int64_t off) {
+    if (b == 0 || off < 0) return 0;
+    TautObj* hdr = (TautObj*)(uintptr_t)b;
+    if (off + 4 > hdr->len) return 0;
+    const uint8_t* p = (const uint8_t*)hdr->fields + off;
+    uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    return (int64_t)(uint64_t)v;
+}
+int64_t taut_bytes_read_u64_le(int64_t b, int64_t off) {
+    if (b == 0 || off < 0) return 0;
+    TautObj* hdr = (TautObj*)(uintptr_t)b;
+    if (off + 8 > hdr->len) return 0;
+    const uint8_t* p = (const uint8_t*)hdr->fields + off;
+    uint64_t lo = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24);
+    uint64_t hi = (uint64_t)p[4] | ((uint64_t)p[5] << 8) | ((uint64_t)p[6] << 16) | ((uint64_t)p[7] << 24);
+    return (int64_t)(lo | (hi << 32));
+}
+int64_t taut_bytes_slice(int64_t b, int64_t start, int64_t end) {
+    if (b == 0) return taut_bytes_new(0);
+    TautObj* hdr = (TautObj*)(uintptr_t)b;
+    if (start < 0) start = 0;
+    if (end > hdr->len) end = hdr->len;
+    if (end <= start) return taut_bytes_new(0);
+    int64_t n = end - start;
+    int64_t words = (n + 7) / 8; if (words < 1) words = 1;
+    TautObj* fresh = taut_rc_alloc_raw(10, n, words);
+    memcpy(fresh->fields, (const uint8_t*)hdr->fields + start, (size_t)n);
+    return (int64_t)(uintptr_t)fresh;
+}
+int64_t taut_text_cstr_ptr(int64_t s) {
+    if (s == 0) return (int64_t)(uintptr_t)"";
+    return (int64_t)(uintptr_t)((TautObj*)(uintptr_t)s)->fields;
 }
 int64_t taut_bytes_push(int64_t b, int64_t bv) {
     if (b == 0) b = taut_bytes_new(16);
@@ -779,6 +841,15 @@ int32_t taut_wasm_alloc_bytes(int32_t n) { return (int32_t)(uintptr_t)wasm_alloc
 
 __attribute__((export_name("taut_wasm_text_from_mem")))
 int64_t taut_wasm_text_from_mem(int32_t ptr, int32_t len) { return taut_text_new((int64_t)(uint32_t)ptr, (int64_t)len); }
+
+__attribute__((export_name("taut_wasm_bytes_from_mem")))
+int64_t taut_wasm_bytes_from_mem(int32_t ptr, int32_t len) {
+    if (len < 0) len = 0;
+    int64_t words = ((int64_t)len + 7) / 8; if (words < 1) words = 1;
+    TautObj* obj = taut_rc_alloc_raw(10, (int64_t)len, words);
+    if (len > 0 && ptr != 0) memcpy(obj->fields, (const void*)(uintptr_t)(uint32_t)ptr, (size_t)len);
+    return (int64_t)(uintptr_t)obj;
+}
 
 __attribute__((export_name("taut_wasm_text_ptr")))
 int32_t taut_wasm_text_ptr(int64_t handle) {

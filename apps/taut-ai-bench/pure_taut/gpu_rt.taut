@@ -35,6 +35,9 @@ extern "C" {
     fn tn_gpu_now_ms() Float
     fn tn_gpu_rss_mb() Int
     fn tn_gpu_file_write(path_cstr Ptr[UInt8], ptr Ptr[UInt8], len Int) Int
+    fn tn_gpu_fd_open(path_cstr Ptr[UInt8], nocache Int) Int
+    fn tn_gpu_fd_pread_buf(fd Int, file_off Int, buf_h Int, buf_off Int, byte_len Int) Int
+    fn tn_gpu_fd_close(fd Int) Int
 }
 
 pub fn gpu_init() Bool { unsafe { tn_gpu_init() != 0 } }
@@ -47,6 +50,9 @@ pub fn gpu_buf_alloc(byte_len Int) Int { unsafe { tn_gpu_buf_alloc(byte_len) } }
 pub fn gpu_buf_free(h Int) { let _ = unsafe { tn_gpu_buf_free(h) } }
 pub fn gpu_cmd_begin() Bool { unsafe { tn_gpu_cmd_begin() != 0 } }
 pub fn gpu_cmd_commit_wait() Bool { unsafe { tn_gpu_cmd_commit_wait() != 0 } }
+pub fn gpu_fd_open(path Text, nocache Bool) Int { unsafe { tn_gpu_fd_open(text_cstr_ptr(path), if nocache { 1 } else { 0 }) } }
+pub fn gpu_fd_pread_buf(fd Int, file_off Int, buf_h Int, buf_off Int, byte_len Int) Int { unsafe { tn_gpu_fd_pread_buf(fd, file_off, buf_h, buf_off, byte_len) } }
+pub fn gpu_fd_close(fd Int) { let _ = unsafe { tn_gpu_fd_close(fd) } }
 
 pub fn gpu_mmap_read_bytes(h Int, byte_off Int, byte_len Int) Bytes {
     let out = bytes_filled(byte_len, 0)
@@ -90,12 +96,19 @@ pub fn gpu_write_file_bytes(path Text, data Bytes) Bool {
 
 pub record AiPipelines {
     lib                Int
-    // Part A: Llama-3.2-1B-Instruct Q8_0
+    // Part A: Llama-3.2-1B-Instruct (Q8_0 / Q4_0 / Q4_1 / Q6_K) & Pure-Taut MoE
     embed_q8_0         Int
+    embed_q4_0         Int
+    embed_q6_k         Int
     embed_q8_0_batch   Int
     rmsnorm            Int
     rmsnorm_f16        Int
-    q8_0_gemv            Int
+    q8_0_gemv          Int
+    q4_0_gemv          Int
+    q4_1_gemv          Int
+    q6_k_gemv          Int
+    moe_topk_router    Int
+    moe_expert_accum   Int
     q8_0_gemm_mma        Int
     q8_0_gemm_batch_mma  Int
     splitk_reduce        Int
@@ -226,10 +239,17 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
     let p = AiPipelines {
         lib = lib,
         embed_q8_0         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0")) },
+        embed_q4_0         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q4_0")) },
+        embed_q6_k         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q6_k")) },
         embed_q8_0_batch   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_q8_0_batch")) },
         rmsnorm            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm")) },
         rmsnorm_f16        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_rmsnorm_f16")) },
-        q8_0_gemv            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
+        q8_0_gemv          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemv")) },
+        q4_0_gemv          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q4_0_gemv")) },
+        q4_1_gemv          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q4_1_gemv")) },
+        q6_k_gemv          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q6_k_gemv")) },
+        moe_topk_router    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_moe_topk_router")) },
+        moe_expert_accum   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_moe_expert_accum")) },
         q8_0_gemm_mma        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemm_mma")) },
         q8_0_gemm_batch_mma  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_q8_0_gemm_batch_mma")) },
         splitk_reduce        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_splitk_reduce")) },
@@ -342,7 +362,7 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
         gemv_swiglu_f16         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_swiglu_f16")) },
         vlm_embed_step_f16      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_vlm_embed_step_f16")) },
     }
-    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 || p.albert_embed_f32 == 0 || p.gemm_f32 == 0 || p.bilstm_recur_f32 == 0 || p.conv1d_dilated_mma == 0 || p.kokoro_istft_f32 == 0 || p.adain_stats_p1_f32 == 0 || p.conv1d_tiled_f32 == 0 || p.convt1d_tiled_f32 == 0 || p.vlm_rgb_to_patches_f16 == 0 || p.vlm_pixel_shuffle_f16 == 0 || p.rmsnorm_f16_io == 0 || p.rope_split_kv_f16 == 0 || p.gqa_prefill_f16 == 0 || p.gqa_decode_f16 == 0 || p.swiglu_f16_io == 0 || p.gemv_f16_fast == 0 || p.gemv_f16_f32_fast == 0 || p.gemv_qkv_f16 == 0 || p.gemv_swiglu_f16 == 0 || p.vlm_embed_step_f16 == 0 {
+    if p.q8_0_gemv == 0 || p.q4_0_gemv == 0 || p.q4_1_gemv == 0 || p.q6_k_gemv == 0 || p.embed_q4_0 == 0 || p.embed_q6_k == 0 || p.moe_topk_router == 0 || p.moe_expert_accum == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 || p.albert_embed_f32 == 0 || p.gemm_f32 == 0 || p.bilstm_recur_f32 == 0 || p.conv1d_dilated_mma == 0 || p.kokoro_istft_f32 == 0 || p.adain_stats_p1_f32 == 0 || p.conv1d_tiled_f32 == 0 || p.convt1d_tiled_f32 == 0 || p.vlm_rgb_to_patches_f16 == 0 || p.vlm_pixel_shuffle_f16 == 0 || p.rmsnorm_f16_io == 0 || p.rope_split_kv_f16 == 0 || p.gqa_prefill_f16 == 0 || p.gqa_decode_f16 == 0 || p.swiglu_f16_io == 0 || p.gemv_f16_fast == 0 || p.gemv_f16_f32_fast == 0 || p.gemv_qkv_f16 == 0 || p.gemv_swiglu_f16 == 0 || p.vlm_embed_step_f16 == 0 {
         return Err("One or more Taut @kernel Metal pipelines failed to build")
     }
     Ok(p)
