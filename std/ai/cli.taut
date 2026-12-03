@@ -1,0 +1,44 @@
+// std/ai/cli.taut — Pure-Taut Cross-Platform GPU LLM CLI (powered by `std/ai/llm.taut`)
+// Used directly by `taut-llm <model.gguf> --prompt "..."` on macOS Metal & Linux/Windows CUDA!
+
+import std.os.io
+import std.text.text
+import std.ai.llm as ai
+
+fn main() Int {
+    let model_env = sys_env("TAUT_MODEL")
+    let model_path = if len(model_env) > 0 {
+        model_env
+    } else {
+        "/tmp/models/v6/Llama-3.2-1B-Instruct-Q4_0.gguf"
+    }
+    let prompt_env = sys_env("TAUT_PROMPT")
+    let prompt = if len(prompt_env) > 0 {
+        prompt_env
+    } else {
+        "The capital of France is"
+    }
+    let max_env = sys_env("TAUT_MAX_TOKENS")
+    let max_toks = match max_env.parse_int() {
+        Ok(k) => if k >= 1 && k <= 2048 { k } else { 48 }
+        Err(_) => 48
+    }
+
+    let t0 = ai.now_ms()
+    let model = ai.LLM(model_path, max_ctx=2048)
+    let load_ms = ai.now_ms() - t0
+    if !model.is_ready() {
+        eprintln("[taut-llm] Failed to load model: " ++ model.error())
+        return 1
+    }
+
+    let out = model.generate(prompt, max_tokens=max_toks, temperature=0.0)
+    println("[taut-llm] Device: " ++ model.device_name() ++ " | Arch: " ++ model.arch()
+        ++ " | Layers: " ++ int_to_text(model.n_layers()) ++ " | Load: " ++ float_to_text(load_ms) ++ " ms")
+    println(prompt ++ out.text)
+    println("TTFT: " ++ float_to_text(out.ttft_ms) ++ " ms | Decode: " ++ float_to_text(out.tok_per_sec)
+        ++ " tok/s | Tokens: " ++ int_to_text(len(out.tokens))
+        ++ " | RSS: " ++ int_to_text(model.rss_mb()) ++ " MiB")
+    model.free()
+    0
+}

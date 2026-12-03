@@ -1266,7 +1266,7 @@ fn cmd_targets(_args: &[String]) -> ExitCode {
     }
     println!("\nUsage examples:");
     println!("  taut build app.taut --target linux-x86_64 --lib obj -o app_linux_x64.o");
-    println!("  taut build examples/showcase/taut_llm_server_cuda.taut --target linux-x86_64-cuda -o taut_llm_server_cuda");
+    println!("  taut build examples/showcase/taut_llm_server.taut --target linux-x86_64-cuda -o taut_llm_server_cuda");
     println!("  taut build fw.taut  --target esp32c3 --lib static -o libfw_esp32c3.a");
     println!("  taut build fw.taut  --target rp2040 --lib static -o libfw_rp2040.a");
     println!("  taut build mod.taut --target targets/custom_board.json --lib obj -o mod.o");

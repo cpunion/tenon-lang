@@ -1,10 +1,10 @@
-// apps/taut-ai-bench/pure_taut/metal_compute.m
-// Minimal Generic Apple Silicon Metal Compute Driver (~195 lines)
-// Contains ZERO AI/model/math/shader code:
+// std/gpu/metal/metal_hal.m — Minimal Generic Apple Silicon Metal Compute HAL (~325 lines)
+// Contains ZERO AI/model/math/shader/tokenizer code:
 //   - Page-aligned zero-copy mmap -> MTLBuffer
 //   - Generic MTLBuffer alloc / read / write / free
 //   - Compiles MSL source emitted by Taut's own `@kernel` compiler (`gpu_embedded_msl()`)
 //   - Single-Command-Buffer batched dispatch with (buffer, byte_offset) bindings & uniform bytes
+//   - Generic POSIX `F_NOCACHE` uncached SSD `pread` directly into unified `MTLBuffer`
 //   - Mach `phys_footprint` RSS telemetry & monotonic wall-clock timer
 
 #import <Foundation/Foundation.h>
@@ -47,6 +47,11 @@ static id<MTLLibrary> g_libs[MAX_LIBS];
 static id<MTLComputePipelineState> g_pipes[MAX_PIPES];
 static char g_dev_name[256] = "Apple Metal GPU";
 
+// Backend kind: 1 = Apple Metal, 2 = NVIDIA CUDA
+int64_t tn_gpu_backend_kind(void) {
+    return 1;
+}
+
 int64_t tn_gpu_init(void) {
     @autoreleasepool {
         if (g_dev != nil) return 1;
@@ -65,6 +70,11 @@ int64_t tn_gpu_init(void) {
 
 int64_t tn_gpu_device_name(void) {
     return (int64_t)(uintptr_t)g_dev_name;
+}
+
+int64_t tn_gpu_total_vram_mb(void) {
+    if (!g_dev) return 0;
+    return (int64_t)([g_dev recommendedMaxWorkingSetSize] / (1024ULL * 1024ULL));
 }
 
 static int alloc_buf_slot(void) {
@@ -170,7 +180,7 @@ int64_t tn_gpu_lib_compile(int64_t msl_cstr) {
         NSError* err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) {
-            fprintf(stderr, "[metal_compute] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "[metal_hal] MSL compile error: %s\n", [[err localizedDescription] UTF8String]);
             return 0;
         }
         for (int i = 1; i < MAX_LIBS; i++) {
@@ -186,13 +196,13 @@ int64_t tn_gpu_pipe_get(int64_t lib_h, int64_t fn_cstr) {
         NSString* name = [NSString stringWithUTF8String:(const char*)(uintptr_t)fn_cstr];
         id<MTLFunction> fn = [g_libs[lib_h] newFunctionWithName:name];
         if (!fn) {
-            fprintf(stderr, "[metal_compute] Missing kernel function: %s\n", [name UTF8String]);
+            fprintf(stderr, "[metal_hal] Missing kernel function: %s\n", [name UTF8String]);
             return 0;
         }
         NSError* err = nil;
         id<MTLComputePipelineState> pso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
         if (!pso) {
-            fprintf(stderr, "[metal_compute] Pipeline error (%s): %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
+            fprintf(stderr, "[metal_hal] Pipeline error (%s): %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
             return 0;
         }
         for (int i = 1; i < MAX_PIPES; i++) {
@@ -230,7 +240,7 @@ int64_t tn_gpu_dispatch(
     for (int i = 0; i < n_bufs && i < 6; i++) {
         int64_t bh = bs[i];
         if (os[i] < 0) {
-            fprintf(stderr, "[metal_compute] ERROR: negative offset %lld on pipe %lld slot %d\n", (long long)os[i], (long long)pipe_h, i);
+            fprintf(stderr, "[metal_hal] ERROR: negative offset %lld on pipe %lld slot %d\n", (long long)os[i], (long long)pipe_h, i);
             return 0;
         }
         if (bh > 0 && bh < MAX_BUFS && g_bufs[bh].used) {
@@ -256,7 +266,7 @@ int64_t tn_gpu_cmd_commit_wait(void) {
         [g_cb waitUntilCompleted];
         int ok = (g_cb.status == MTLCommandBufferStatusCompleted) ? 1 : 0;
         if (!ok) {
-            fprintf(stderr, "[metal_compute] CommandBuffer failed: %s\n", [[g_cb.error localizedDescription] UTF8String]);
+            fprintf(stderr, "[metal_hal] CommandBuffer failed: %s\n", [[g_cb.error localizedDescription] UTF8String]);
         }
         g_cb = nil;
         return ok;
@@ -287,7 +297,6 @@ int64_t tn_gpu_file_write(int64_t path_cstr, int64_t ptr, int64_t len) {
     return (w == (size_t)len) ? 1 : 0;
 }
 
-// Generic POSIX uncached SSD pread directly into a GPU shared buffer (for Pure-Taut streaming MoE)
 int64_t tn_gpu_fd_open(int64_t path_cstr, int64_t nocache) {
     if (!path_cstr) return -1;
     int fd = open((const char*)(uintptr_t)path_cstr, O_RDONLY);

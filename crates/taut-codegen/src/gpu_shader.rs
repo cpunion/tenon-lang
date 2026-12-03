@@ -2110,7 +2110,8 @@ pub fn emit_msl(program: &Program, verified: &VerifiedMir) -> String {
 }
 
 /// Emits NVIDIA CUDA C++ / PTX-ready compute kernels (`.cu`) with native `__half` / `__nv_bfloat16`,
-/// `__shared__` memory, `__syncthreads()`, and optional Tensor Core `nvcuda::wmma::mma_sync`!
+/// warp shuffle reductions (`__shfl_xor_sync`), `__dp4a`, `__shared__` memory, `__syncthreads()`,
+/// and Tensor Core `mma.sync.aligned.m16n8k16` / `nvcuda::wmma::mma_sync`!
 pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
     let msl = emit_msl(program, verified);
     let tgraphs = crate::tensor_graph::compile_tensor_graphs(program);
@@ -2120,6 +2121,69 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
         out.push_str("#include <cuda_fp16.h>\n");
     }
     out.push_str("#if !defined(__CUDACC_RTC__)\n#include <cuda_runtime.h>\n#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n#include <stdint.h>\n#include <math.h>\n#else\ntypedef unsigned int uint32_t;\ntypedef int int32_t;\ntypedef unsigned long long uint64_t;\ntypedef long long int64_t;\ntypedef unsigned short uint16_t;\ntypedef unsigned char uint8_t;\n#endif\n");
+    // Standalone NVRTC-safe device helpers (zero external CUDA header dependencies required):
+    // - IEEE-754 FP16 bits -> FP32 (`taut_u16_bits_to_f32`)
+    // - Full-warp butterfly reductions (`taut_simd_sum`, `taut_simd_max`) via `__shfl_xor_sync`
+    // - Hardware INT8x4 dot-product accumulate (`taut_dp4a`) via `__dp4a`
+    out.push_str(
+        "#if defined(__CUDACC_RTC__)\n\
+         struct __align__(2) __half {\n\
+             uint16_t raw;\n\
+             __device__ __forceinline__ __half() {}\n\
+             __device__ __forceinline__ explicit __half(uint16_t bits) : raw(bits) {}\n\
+             __device__ __forceinline__ operator float() const {\n\
+                 float out;\n\
+                 asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(out) : \"h\"(raw));\n\
+                 return out;\n\
+             }\n\
+         };\n\
+         __device__ __forceinline__ __half __float2half(float f) {\n\
+             uint16_t out;\n\
+             asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(out) : \"f\"(f));\n\
+             return __half(out);\n\
+         }\n\
+         __device__ __forceinline__ __half __ushort_as_half(uint16_t u) { return __half(u); }\n\
+         __device__ __forceinline__ float clamp(float x, float lo, float hi) { return fminf(fmaxf(x, lo), hi); }\n\
+         __device__ __forceinline__ int32_t clamp(int32_t x, int32_t lo, int32_t hi) { return x < lo ? lo : (x > hi ? hi : x); }\n\
+         #endif\n\
+         __device__ __forceinline__ float taut_u16_bits_to_f32(uint16_t h) {\n\
+         #if !defined(__CUDACC_RTC__)\n\
+             return __half2float(__ushort_as_half(h));\n\
+         #else\n\
+             float out;\n\
+             asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(out) : \"h\"(h));\n\
+             return out;\n\
+         #endif\n\
+         }\n\
+         __device__ __forceinline__ float taut_simd_sum(float v) {\n\
+             v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);\n\
+             v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);\n\
+             v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);\n\
+             v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);\n\
+             v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);\n\
+             return v;\n\
+         }\n\
+         __device__ __forceinline__ float taut_simd_max(float v) {\n\
+             v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));\n\
+             v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));\n\
+             v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));\n\
+             v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));\n\
+             v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));\n\
+             return v;\n\
+         }\n\
+         __device__ __forceinline__ int32_t taut_dp4a(int32_t a, int32_t b, int32_t c) {\n\
+         #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610\n\
+             return __dp4a(a, b, c);\n\
+         #else\n\
+             int32_t s = c;\n\
+             s += (int32_t)(signed char)(a & 0xFF) * (int32_t)(signed char)(b & 0xFF);\n\
+             s += (int32_t)(signed char)((a >> 8) & 0xFF) * (int32_t)(signed char)((b >> 8) & 0xFF);\n\
+             s += (int32_t)(signed char)((a >> 16) & 0xFF) * (int32_t)(signed char)((b >> 16) & 0xFF);\n\
+             s += (int32_t)(signed char)((a >> 24) & 0xFF) * (int32_t)(signed char)((b >> 24) & 0xFF);\n\
+             return s;\n\
+         #endif\n\
+         }\n",
+    );
     if msl.contains("metal_simdgroup_matrix") {
         out.push_str("#if !defined(__CUDACC_RTC__)\n#include <mma.h>\nusing namespace nvcuda;\n");
         out.push_str("__device__ inline void taut_wmma_mma_16x16_f16(const half* a, int lda, const half* b, int ldb, float* c, int ldc) {\n");
@@ -2127,7 +2191,23 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
         out.push_str("    wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> fb;\n");
         out.push_str("    wmma::fragment<wmma::accumulator, 16, 16, 16, float> fc;\n");
         out.push_str("    wmma::fill_fragment(fc, 0.0f);\n    wmma::load_matrix_sync(fa, a, lda);\n    wmma::load_matrix_sync(fb, b, ldb);\n");
-        out.push_str("    wmma::mma_sync(fc, fa, fb, fc);\n    wmma::store_matrix_sync(fc, c, ldc, wmma::mem_row_major);\n}\n#endif\n\n");
+        out.push_str("    wmma::mma_sync(fc, fa, fb, fc);\n    wmma::store_matrix_sync(fc, c, ldc, wmma::mem_row_major);\n}\n#endif\n");
+        out.push_str(
+            "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n\
+             __device__ __forceinline__ void taut_ptx_mma_m16n8k16_f16(\n\
+                 float& d0, float& d1, float& d2, float& d3,\n\
+                 uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,\n\
+                 uint32_t b0, uint32_t b1,\n\
+                 float c0, float c1, float c2, float c3) {\n\
+                 asm volatile(\n\
+                     \"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 \"\n\
+                     \"{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\"\n\
+                     : \"=f\"(d0), \"=f\"(d1), \"=f\"(d2), \"=f\"(d3)\n\
+                     : \"r\"(a0), \"r\"(a1), \"r\"(a2), \"r\"(a3), \"r\"(b0), \"r\"(b1),\n\
+                       \"f\"(c0), \"f\"(c1), \"f\"(c2), \"f\"(c3));\n\
+             }\n\
+             #endif\n\n",
+        );
     } else {
         out.push('\n');
     }
@@ -2141,6 +2221,8 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
                     let ct = match map_type_name(&f.ty, ShaderTarget::Msl).as_str() {
                         "half" => "__half",
                         "bfloat" => "__nv_bfloat16",
+                        "uchar" => "uint8_t",
+                        "ushort" => "uint16_t",
                         "uint" => "uint32_t",
                         "int" => "int32_t",
                         "float" => "float",
@@ -2162,6 +2244,25 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
             if !f.attrs.iter().any(|a| a.name == "kernel") {
                 continue;
             }
+            // Metal `simdgroup_half8x8` AMX kernels are Apple-Silicon-specific; skip cleanly in portable NVRTC output.
+            let uses_metal_mma = block_uses_builtin(
+                &f.body,
+                &[
+                    "gpu_mma_zero",
+                    "gpu_mma_load_a",
+                    "gpu_mma_load_b",
+                    "gpu_mma_load_c",
+                    "gpu_mma_mad",
+                    "gpu_mma_store_sh",
+                ],
+            );
+            if uses_metal_mma {
+                out.push_str(&format!(
+                    "// Skipped Metal simdgroup_half8x8 kernel `{}` in NVRTC CUDA output\n\n",
+                    f.name
+                ));
+                continue;
+            }
             out.push_str(&format!("extern \"C\" __global__ void {}(\n", f.name));
             let mut pstrs = Vec::new();
             for p in &f.params {
@@ -2169,6 +2270,8 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
                 let bt = match mt.as_str() {
                     "half" => "__half",
                     "bfloat" => "__nv_bfloat16",
+                    "uchar" => "uint8_t",
+                    "ushort" => "uint16_t",
                     "uint" => "uint32_t",
                     "int" => "int32_t",
                     other => other,
@@ -2185,6 +2288,12 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
             out.push_str("    const uint3 gid = make_uint3(blockIdx.x * blockDim.x + threadIdx.x, blockIdx.y * blockDim.y + threadIdx.y, blockIdx.z * blockDim.z + threadIdx.z);\n");
             out.push_str("    const uint3 lid = make_uint3(threadIdx.x, threadIdx.y, threadIdx.z);\n");
             out.push_str("    const uint3 tgid = make_uint3(blockIdx.x, blockIdx.y, blockIdx.z);\n");
+            if block_uses_builtin(&f.body, &["gpu_lane_id"]) {
+                out.push_str("    const uint32_t lane_id = threadIdx.x & 31u;\n");
+            }
+            if block_uses_builtin(&f.body, &["gpu_simdgroup_id"]) {
+                out.push_str("    const uint32_t sg_id = threadIdx.x >> 5;\n");
+            }
             let mut body_s = String::new();
             let mut ctx = ShaderEmitCtx::new(
                 ShaderTarget::Msl,
@@ -2198,6 +2307,15 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
                 .replace("threadgroup half ", "__shared__ __half ")
                 .replace("threadgroup float ", "__shared__ float ")
                 .replace("threadgroup_barrier(mem_flags::mem_threadgroup);", "__syncthreads();")
+                .replace("threadgroup_barrier(mem_flags::mem_threadgroup)", "__syncthreads()")
+                .replace("simdgroup_barrier(mem_flags::mem_threadgroup);", "__syncwarp();")
+                .replace("simdgroup_barrier(mem_flags::mem_threadgroup)", "__syncwarp()")
+                .replace("simd_sum(", "taut_simd_sum(")
+                .replace("simd_max(", "taut_simd_max(")
+                .replace("((float)as_type<half>((ushort)(", "(taut_u16_bits_to_f32((uint16_t)(")
+                .replace("as_type<half>((ushort)(", "__ushort_as_half((uint16_t)(")
+                .replace("((float)(char)(", "((float)(signed char)(")
+                .replace("fma(", "fmaf(")
                 .replace("rsqrt(", "rsqrtf(")
                 .replace("exp(", "expf(")
                 .replace("sqrt(", "sqrtf(")
@@ -3866,5 +3984,31 @@ pub fn k_subword_subgroup_demo(
             "expected WGSL reserved word `patch` to be escaped:\n{}",
             wgsl
         );
+    }
+
+    #[test]
+    fn std_ai_single_source_kernels_emit_valid_msl_cuda_and_wgsl() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let kpath = repo_root.join("std/ai/kernels.taut");
+        let prog = taut_syntax::load_program_with_imports(&kpath).expect("load std/ai/kernels.taut");
+        let rep = taut_verify::check_program(&prog);
+        assert!(rep.ok, "std/ai/kernels.taut verify failed: {:?}", rep.diagnostics);
+
+        let msl = emit_msl(&prog, &rep.mir);
+        assert!(msl.contains("kernel void k_q4_0_gemv(") && msl.contains("kernel void k_moe_topk_router("));
+        assert!(msl.contains("simdgroup_multiply_accumulate"));
+
+        let cuda = emit_cuda(&prog, &rep.mir);
+        assert!(cuda.contains("extern \"C\" __global__ void k_q4_0_gemv("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_moe_topk_router("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_gqa_attn("));
+        assert!(cuda.contains("extern \"C\" __global__ void k_rope_kv_write("));
+        assert!(cuda.contains("taut_simd_sum(") && cuda.contains("taut_u16_bits_to_f32(") && cuda.contains("taut_dp4a("));
+        assert!(cuda.contains("cvt.f32.f16") && cuda.contains("cvt.rn.f16.f32"));
+        assert!(!cuda.contains("threadgroup_barrier") && !cuda.contains("as_type<half>"), "leaked Metal token in CUDA output");
+
+        let wgsl = emit_wgsl(&prog, &rep.mir).expect("emit wgsl for std/ai/kernels.taut");
+        assert!(wgsl.contains("enable subgroups;"));
+        assert!(wgsl.contains("fn k_q4_0_gemv(") && wgsl.contains("fn k_moe_topk_router("));
     }
 }

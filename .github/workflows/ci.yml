@@ -303,6 +303,10 @@ jobs:
           ./target/release/taut check --mir-verify apps/taut-ai-bench/kernels/ai_kernels.taut
           ./target/release/taut test apps/taut-ai-bench/formats
           ./target/release/taut check apps/taut-ai-bench/webgpu/webgpu_llama.taut
+          clang -O2 -Wall -Wextra -Werror -c std/gpu/cuda/cuda_hal.c -o "$RUNNER_TEMP/cuda_hal.o"
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_llm_cli" examples/showcase/taut_llm_cli.taut
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_llm_server" examples/showcase/taut_llm_server.taut
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/llm_moe_bench" examples/showcase/llm_moe_bench.taut
           ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_py_client" apps/taut-ai-bench/python_interop/taut_py_client.taut
           python3 -m py_compile apps/taut-ai-bench/python_interop/py_llm_worker.py apps/taut-ai-bench/python_interop/py_sd_worker.py
           bash apps/prism-tempo/build_web.sh
@@ -493,12 +497,16 @@ jobs:
           ./target/release/taut check --mir-verify apps/taut-ai-bench/kernels/ai_kernels.taut
           ./target/release/taut test apps/taut-ai-bench/formats
           ./target/release/taut check apps/taut-ai-bench/webgpu/webgpu_llama.taut
+          clang -O2 -Wall -Wextra -Werror -c std/gpu/cuda/cuda_hal.c -o "$RUNNER_TEMP/cuda_hal.o"
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_llm_cli" examples/showcase/taut_llm_cli.taut
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_llm_server" examples/showcase/taut_llm_server.taut
+          ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/llm_moe_bench" examples/showcase/llm_moe_bench.taut
           ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_py_client" apps/taut-ai-bench/python_interop/taut_py_client.taut
           python3 -m py_compile apps/taut-ai-bench/python_interop/py_llm_worker.py apps/taut-ai-bench/python_interop/py_sd_worker.py
           clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/prism-tempo/desktop/metal_3d_engine.m -o "$RUNNER_TEMP/metal_3d_engine.o"
           ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/prism_tempo_desktop" apps/prism-tempo/desktop/desktop_main.taut
+          clang -O2 -fobjc-arc -Wall -Wextra -Werror -c std/gpu/metal/metal_hal.m -o "$RUNNER_TEMP/metal_hal.o"
           ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/taut_ai_studio" apps/taut-ai-studio/metal_server/main.taut
-          clang -O2 -fobjc-arc -Wall -Wextra -Werror -c apps/taut-ai-bench/pure_taut/metal_compute.m -o "$RUNNER_TEMP/metal_compute.o"
           ./target/release/taut build --opt O2 -o "$RUNNER_TEMP/pure_taut_ai" apps/taut-ai-bench/pure_taut/main.taut
 
           ./target/release/taut build packages/taut-ai/kernels.taut --export python --export-dir "$RUNNER_TEMP/export_kernels" --emit-abi-json "$RUNNER_TEMP/ai_abi.json"

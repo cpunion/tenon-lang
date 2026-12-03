@@ -1,0 +1,259 @@
+// examples/showcase/taut_llm_server.taut
+// Cross-Platform 100% Pure-Taut OpenAI-Compatible HTTP + SSE Streaming LLM Server!
+//
+// Runs identically on Apple Silicon Metal (`metal_hal.m`) and NVIDIA CUDA (`cuda_hal.c`)
+// from ONE single Pure-Taut source file — zero 45k C/ObjC LLM shims, zero Python/Rust runtime!
+//
+// Endpoints:
+//   GET  /health               Live GPU & model telemetry JSON
+//   GET  /v1/models            OpenAI model list
+//   GET  /metrics              Prometheus counters & throughput gauges
+//   POST /v1/chat/completions  OpenAI Chat Completions (stream: true SSE & stream: false JSON)
+//
+// Build & Run:
+//   taut build --opt O2 examples/showcase/taut_llm_server.taut -o /tmp/taut_llm_server
+//   TAUT_MODEL=/tmp/models/v6/Llama-3.2-1B-Instruct-Q4_0.gguf TAUT_ADDR=127.0.0.1:8080 /tmp/taut_llm_server
+
+import std.core.types
+import std.os.io
+import std.text.text
+import std.text.builder
+import std.encoding.json
+import std.net.http
+import std.ai.llm as ai
+
+fn write_all(fd Int, s Text) Bool {
+    let total = len(s)
+    var off = 0
+    while off < total {
+        let slice = if off == 0 { s } else { str_slice(s, off, total) }
+        let n = net_write_text(fd, slice)
+        if n <= 0 { return false }
+        off += n
+    }
+    true
+}
+
+fn send_http(fd Int, status Int, reason Text, ctype Text, body Text) {
+    let hdr = "HTTP/1.1 " ++ int_to_text(status) ++ " " ++ reason ++
+        "\r\nContent-Type: " ++ ctype ++
+        "\r\nAccess-Control-Allow-Origin: *" ++
+        "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS" ++
+        "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization" ++
+        "\r\nContent-Length: " ++ int_to_text(len(body)) ++
+        "\r\nConnection: close\r\n\r\n"
+    let _ = write_all(fd, hdr)
+    if len(body) > 0 {
+        let _ = write_all(fd, body)
+    }
+}
+
+fn read_http_req(fd Int) Option[HttpRequest] {
+    var buf = ""
+    var guard = 0
+    while guard < 128 {
+        match parse_http_request(buf) {
+            Some((req, _)) => { return Some(req) }
+            None => {
+                let chunk = net_read_text(fd, 8192)
+                if len(chunk) == 0 { return None }
+                buf = buf ++ chunk
+                guard += 1
+            }
+        }
+    }
+    None
+}
+
+pure fn json_esc(s Text) Text {
+    var tb = TextBuilder.new()
+    let n = len(s)
+    var i = 0
+    while i < n {
+        let b = byte_at(s, i)
+        if b == 34 { tb.push("\\\"") }
+        else if b == 92 { tb.push("\\\\") }
+        else if b == 10 { tb.push("\\n") }
+        else if b == 13 { tb.push("\\r") }
+        else if b == 9 { tb.push("\\t") }
+        else if b >= 32 { tb.push(str_slice(s, i, i + 1)) }
+        i += 1
+    }
+    tb.finish()
+}
+
+pure fn extract_prompt_and_opts(body Text) (Text, Int, Bool) {
+    var prompt = "Hello"
+    var max_toks = 64
+    var stream = false
+    match json_parse(body) {
+        Ok(root) => {
+            match json_get(root, "stream") {
+                Some(sv) => {
+                    match sv {
+                        JsonValue.JBool(b) => { stream = b }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            match json_get(root, "max_tokens") {
+                Some(mv) => {
+                    match mv {
+                        JsonValue.JInt(k) => {
+                            if k >= 1 && k <= 1024 { max_toks = k }
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            match json_get(root, "prompt") {
+                Some(pv) => {
+                    match pv {
+                        JsonValue.JStr(s) => { prompt = s }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+            match json_get(root, "messages") {
+                Some(mval) => {
+                    match mval {
+                        JsonValue.JArr(arr) => {
+                            if len(arr) > 0 {
+                                let last = arr[len(arr) - 1]
+                                match json_get(last, "content") {
+                                    Some(cv) => {
+                                        match cv {
+                                            JsonValue.JStr(s) => { prompt = s }
+                                            _ => {}
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        Err(_) => {}
+    }
+    (prompt, max_toks, stream)
+}
+
+pub fn main() Int {
+    let model_env = sys_env("TAUT_MODEL")
+    let model_path = if len(model_env) > 0 {
+        model_env
+    } else {
+        "/tmp/models/v6/Llama-3.2-1B-Instruct-Q4_0.gguf"
+    }
+    let addr_env = sys_env("TAUT_ADDR")
+    let addr = if len(addr_env) > 0 { addr_env } else { "127.0.0.1:8080" }
+
+    let model = ai.LLM(model_path, max_ctx=2048)
+    if !model.is_ready() {
+        eprintln("[taut-llm-server] Failed to load model: " ++ model.error())
+        return 1
+    }
+
+    let lfd = net_tcp_listen(addr)
+    if lfd < 0 {
+        eprintln("[taut-llm-server] Failed to bind " ++ addr)
+        model.free()
+        return 1
+    }
+    let port = net_tcp_local_port(lfd)
+    println("[taut-llm-server] Pure-Taut GPU Server ready on http://127.0.0.1:" ++ int_to_text(port)
+        ++ " | device=" ++ model.device_name() ++ " | arch=" ++ model.arch()
+        ++ " | layers=" ++ int_to_text(model.n_layers()))
+
+    var req_count = 0
+    var total_toks = 0
+    var last_tps = 0.0
+
+    while true {
+        let cfd = net_tcp_accept(lfd)
+        if cfd < 0 { continue }
+        let _ = net_set_nodelay(cfd, true)
+        match read_http_req(cfd) {
+            None => { let _ = net_close(cfd) }
+            Some(req) => {
+                req_count += 1
+                if req.method == "OPTIONS" {
+                    send_http(cfd, 204, "No Content", "text/plain", "")
+                } else if req.method == "GET" && req.path == "/health" {
+                    let body = "{\"status\":\"ok\",\"engine\":\"pure-taut-std-ai\",\"device\":\""
+                        ++ json_esc(model.device_name()) ++ "\",\"arch\":\"" ++ json_esc(model.arch())
+                        ++ "\",\"layers\":" ++ int_to_text(model.n_layers())
+                        ++ ",\"rss_mb\":" ++ int_to_text(model.rss_mb()) ++ "}"
+                    send_http(cfd, 200, "OK", "application/json", body)
+                } else if req.method == "GET" && req.path == "/v1/models" {
+                    let body = "{\"object\":\"list\",\"data\":[{\"id\":\"" ++ json_esc(model_path)
+                        ++ "\",\"object\":\"model\",\"owned_by\":\"taut-pure-ai\"}]}"
+                    send_http(cfd, 200, "OK", "application/json", body)
+                } else if req.method == "GET" && req.path == "/metrics" {
+                    let body = "taut_llm_requests_total " ++ int_to_text(req_count)
+                        ++ "\ntaut_llm_tokens_total " ++ int_to_text(total_toks)
+                        ++ "\ntaut_llm_last_tok_per_sec " ++ float_to_text(last_tps) ++ "\n"
+                    send_http(cfd, 200, "OK", "text/plain; charset=utf-8", body)
+                } else if req.method == "POST" && (req.path == "/v1/chat/completions" || req.path == "/v1/completions") {
+                    let (prompt, raw_max, stream) = extract_prompt_and_opts(req.body)
+                    let max_toks = if raw_max >= 1 { raw_max } else { 64 }
+                    let cid = "chatcmpl-" ++ int_to_text(req_count)
+                    if stream {
+                        let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+                        let _ = write_all(cfd, sse_hdr)
+                        let ptoks = model.tokenize(prompt, add_bos=true)
+                        let t0 = ai.now_ms()
+                        var tok = model.prefill(ptoks)
+                        let t1 = ai.now_ms()
+                        var pos = len(ptoks)
+                        var g = 0
+                        while g < max_toks && pos < model.max_ctx {
+                            if tok == model.eos_id() || tok == 128009 {
+                                g = max_toks
+                            } else {
+                                let piece = model.detokenize(tok)
+                                let chunk = "data: {\"id\":\"" ++ cid ++ "\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\""
+                                    ++ json_esc(piece) ++ "\"},\"finish_reason\":null}]}\n\n"
+                                if !write_all(cfd, chunk) { g = max_toks }
+                                else {
+                                    total_toks += 1
+                                    tok = model.step(tok, pos)
+                                    pos += 1
+                                    g += 1
+                                }
+                            }
+                        }
+                        let dec_ms = ai.now_ms() - t1
+                        if dec_ms > 0.0 && g > 1 {
+                            last_tps = ((g - 1) as Float) * 1000.0 / dec_ms
+                        }
+                        let _ = write_all(cfd, "data: [DONE]\n\n")
+                        let _ = t0
+                    } else {
+                        let out = model.generate(prompt, max_tokens=max_toks, temperature=0.0)
+                        total_toks += len(out.tokens)
+                        last_tps = out.tok_per_sec
+                        let resp = "{\"id\":\"" ++ cid ++ "\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
+                            ++ json_esc(out.text) ++ "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
+                            ++ int_to_text(out.prompt_tokens) ++ ",\"completion_tokens\":" ++ int_to_text(len(out.tokens))
+                            ++ "},\"taut_metrics\":{\"ttft_ms\":" ++ float_to_text(out.ttft_ms)
+                            ++ ",\"tok_per_sec\":" ++ float_to_text(out.tok_per_sec) ++ "}}"
+                        send_http(cfd, 200, "OK", "application/json", resp)
+                    }
+                } else {
+                    send_http(cfd, 404, "Not Found", "application/json", "{\"error\":\"not found\"}")
+                }
+                let _ = net_close(cfd)
+            }
+        }
+    }
+    model.free()
+    0
+}

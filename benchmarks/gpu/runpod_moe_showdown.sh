@@ -52,8 +52,8 @@ cd "$REPO"
 if [ ! -x target/release/taut ]; then
     cargo build --release --bin taut
 fi
-./target/release/taut build examples/showcase/taut_cuda_moe_stream_bench.taut -o /tmp/taut_cuda_moe_bench
-TAUT_GLM_PATH="$GLM1" TAUT_LLAMA_PATH="$L70" /tmp/taut_cuda_moe_bench
+./target/release/taut build --opt O2 examples/showcase/llm_moe_bench.taut -o /tmp/taut_llm_moe_bench
+TAUT_MODEL="$L70" /tmp/taut_llm_moe_bench
 
 echo "=== [3] Competitor 1: BigMoeOnEdge v0.50.1 (Prebuilt Linux x86_64 + CUDA pack) ==="
 mkdir -p "$COMP/bmoe"
