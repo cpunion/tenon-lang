@@ -8863,3 +8863,241 @@ pub fn main() Int {
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(out.contains("main() => 42"), "AOT wrap mismatch: {out}");
 }
+
+#[test]
+fn barrier_and_effect_budget_mir_modelcheck_and_compiled_replay() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // --- Part A: BarrierProtocol (245 distinct states, exact TLC match) ---
+    let bar_path = repo_root.join("examples/protocols/barrier_protocol.tn");
+    let bar_prog = tenon_syntax::load_package(&bar_path, tenon_syntax::LoadMode::Production)
+        .expect("load barrier_protocol.tn");
+    let bar_vrep = tenon_verify::check_program(&bar_prog);
+    assert!(
+        bar_vrep.ok,
+        "barrier_protocol.tn verification failed: {:?}",
+        bar_vrep.diagnostics
+    );
+    let bar_mc = tenon_verify::check_program_protocols(&bar_prog);
+    assert!(bar_mc.ok, "barrier modelcheck failed: {:?}", bar_mc.cases);
+
+    let bar_safe = bar_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_barrier_safe")
+        .unwrap();
+    assert_eq!(bar_safe.verdict, tenon_verify::ModelCheckVerdict::ExhaustiveInModel);
+    assert_eq!(bar_safe.states_explored, 245, "must match TLC distinct state count (245)");
+
+    let bar_bug = bar_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_barrier_partial_emit_bug_caught")
+        .unwrap();
+    assert_eq!(bar_bug.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
+    assert_eq!(
+        bar_bug.violated_invariant.as_deref(),
+        Some("no_partial_tool_results_to_llm")
+    );
+    assert!(!bar_bug.counterexample_events.is_empty());
+
+    let bar_unfair = bar_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_barrier_missing_handler_fairness_fails_liveness")
+        .unwrap();
+    assert_eq!(bar_unfair.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
+    assert_eq!(
+        bar_unfair.violated_invariant.as_deref(),
+        Some("eventually::eventually_resolved")
+    );
+
+    // Replay actual BarrierProtocol counterexample through Cranelift JIT and LLVM AOT!
+    let bar_ce_lit = format!("[{}]", bar_bug.counterexample_events.join(", "));
+    let bar_src = fs::read_to_string(&bar_path).unwrap();
+    let bar_base = bar_src.split("pub fn main() Int {").next().unwrap();
+    let bar_replay_src = format!(
+        "{bar_base}
+pub fn main() Int {{
+    let bad = replay(init_barrier_buggy_partial(), {bar_ce_lit})
+    let reproduced = match bad {{
+        Ok(st) => if !no_partial_tool_results_to_llm(st) && is_llm_emitted(st.agent_state) && st.llm_result_count < 3 {{ 10 }} else {{ 1 }}
+        Err(_) => 2
+    }}
+    let safe = replay(init_barrier_safe(), {bar_ce_lit})
+    let protected = match safe {{
+        Ok(st) => if is_waiting(st.agent_state) && no_partial_tool_results_to_llm(st) && barrier_tracks_unrecorded(st) {{ 100 }} else {{ 3 }}
+        Err(_) => 4
+    }}
+    protected + reproduced
+}}
+"
+    );
+    let bar_tmp = repo_root.join(format!(
+        "examples/protocols/.tmp_barrier_replay_{}.tn",
+        std::process::id()
+    ));
+    fs::write(&bar_tmp, &bar_replay_src).unwrap();
+    let bar_rprog = tenon_syntax::load_package(&bar_tmp, tenon_syntax::LoadMode::Production)
+        .expect("load barrier replay");
+    let _ = fs::remove_file(&bar_tmp);
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&bar_rprog).expect("JIT barrier replay");
+        assert_eq!(jit.call_0("main").unwrap(), 110);
+    }
+    let bar_bin = std::env::temp_dir().join(format!("tenon_barrier_replay_{}", std::process::id()));
+    let opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    let (_, run) = compile_and_run_for_test(&bar_rprog, &bar_bin, &opts).expect("AOT barrier replay");
+    let _ = fs::remove_file(&bar_bin);
+    assert!(run.status.success());
+    let bar_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        bar_out.contains("main() => 110") && bar_out.contains("live_objects=0"),
+        "AOT barrier replay mismatch or leak: {bar_out}"
+    );
+
+    // --- Part B: EffectBudgetProtocol (1,846 distinct states, exact TLC match, mixed WF + SF!) ---
+    let eb_path = repo_root.join("examples/protocols/effect_budget_protocol.tn");
+    let eb_prog = tenon_syntax::load_package(&eb_path, tenon_syntax::LoadMode::Production)
+        .expect("load effect_budget_protocol.tn");
+    let eb_vrep = tenon_verify::check_program(&eb_prog);
+    assert!(
+        eb_vrep.ok,
+        "effect_budget_protocol.tn verification failed: {:?}",
+        eb_vrep.diagnostics
+    );
+    let eb_mc = tenon_verify::check_program_protocols(&eb_prog);
+    assert!(eb_mc.ok, "effect_budget modelcheck failed: {:?}", eb_mc.cases);
+
+    let eb_safe = eb_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_effect_budget_safe")
+        .unwrap();
+    assert_eq!(eb_safe.verdict, tenon_verify::ModelCheckVerdict::ExhaustiveInModel);
+    assert_eq!(eb_safe.states_explored, 1846, "must match TLC distinct state count (1846)");
+
+    let eb_reopen = eb_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_effect_budget_reopen_settled_bug_caught")
+        .unwrap();
+    assert_eq!(eb_reopen.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
+    assert_eq!(
+        eb_reopen.violated_invariant.as_deref(),
+        Some("settled_reservation_never_reopens")
+    );
+    assert!(!eb_reopen.counterexample_events.is_empty());
+
+    let eb_dup = eb_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_effect_budget_duplicate_settle_bug_caught")
+        .unwrap();
+    assert_eq!(eb_dup.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
+    assert_eq!(eb_dup.violated_invariant.as_deref(), Some("ledger_sum_exact"));
+    assert!(
+        eb_dup
+            .counterexample_events
+            .iter()
+            .any(|e| e.starts_with("CrashAfterSettleBeforeMark(")),
+        "duplicate settle counterexample must traverse SIGKILL cutpoint: {:?}",
+        eb_dup.counterexample_events
+    );
+
+    let eb_wf_fail = eb_mc
+        .cases
+        .iter()
+        .find(|c| c.case_name == "verify_effect_budget_wf_insufficient_without_sf")
+        .unwrap();
+    assert_eq!(eb_wf_fail.verdict, tenon_verify::ModelCheckVerdict::CounterexampleFound);
+    assert_eq!(
+        eb_wf_fail.violated_invariant.as_deref(),
+        Some("leads_to::effect_started~>terminal_and_settled")
+    );
+    assert!(
+        eb_wf_fail
+            .counterexample_cycle_events
+            .iter()
+            .any(|e| e.starts_with("CrashAfterSettleBeforeMark("))
+            && eb_wf_fail
+                .counterexample_cycle_events
+                .iter()
+                .any(|e| e.starts_with("FlushSettle(")),
+        "WF-without-SF lasso cycle must exhibit CrashAfterSettleBeforeMark <-> FlushSettle loop: {:?}",
+        eb_wf_fail.counterexample_cycle_events
+    );
+
+    // Splice ALL THREE EffectBudget counterexamples (reopen bug, double-charge crash redelivery,
+    // AND WF-without-SF lasso stem+2*cycle) into production `replay(...)` and run on JIT + LLVM AOT!
+    let ce_reopen_lit = format!("[{}]", eb_reopen.counterexample_events.join(", "));
+    let ce_dup_lit = format!("[{}]", eb_dup.counterexample_events.join(", "));
+    let mut lasso_2x = eb_wf_fail.counterexample_events.clone();
+    lasso_2x.extend(eb_wf_fail.counterexample_cycle_events.iter().cloned());
+    lasso_2x.extend(eb_wf_fail.counterexample_cycle_events.iter().cloned());
+    let ce_lasso_lit = format!("[{}]", lasso_2x.join(", "));
+
+    let eb_src = fs::read_to_string(&eb_path).unwrap();
+    let eb_base = eb_src.split("pub fn main() Int {").next().unwrap();
+    let eb_replay_src = format!(
+        "{eb_base}
+pub fn main() Int {{
+    let r1 = replay(init_eb_reopen_bug(), {ce_reopen_lit})
+    let hit_reopen = match r1 {{
+        Ok(st) => if !settled_reservation_never_reopens(st) && st.ever_settled && st.rsv_hold == 20 {{ 1 }} else {{ 0 }}
+        Err(_) => 0
+    }}
+    let r2 = replay(init_eb_dup_settle_bug(), {ce_dup_lit})
+    let hit_dup = match r2 {{
+        Ok(st) => if !ledger_sum_exact(st) && st.ledger_sum == 14 {{ 10 }} else {{ 0 }}
+        Err(_) => 0
+    }}
+    let r3 = replay(init_eb_safe(), {ce_dup_lit})
+    let safe_idemp = match r3 {{
+        Ok(st) => if ledger_sum_exact(st) && balance_conservation(st) && st.ledger_sum == 7 {{ 100 }} else {{ 0 }}
+        Err(_) => 0
+    }}
+    let r4 = replay(init_eb_safe(), {ce_lasso_lit})
+    let hit_lasso_non_terminal = match r4 {{
+        Ok(st) => if effect_started(st) && !terminal_and_settled(st) && balance_conservation(st) {{ 1000 }} else {{ 0 }}
+        Err(_) => 0
+    }}
+    hit_lasso_non_terminal + safe_idemp + hit_dup + hit_reopen
+}}
+"
+    );
+    let eb_tmp = repo_root.join(format!(
+        "examples/protocols/.tmp_eb_replay_{}.tn",
+        std::process::id()
+    ));
+    fs::write(&eb_tmp, &eb_replay_src).unwrap();
+    let eb_rprog = tenon_syntax::load_package(&eb_tmp, tenon_syntax::LoadMode::Production)
+        .expect("load eb replay");
+    let _ = fs::remove_file(&eb_tmp);
+    {
+        let _guard = crate::tests::PERCEUS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let jit = crate::JitProgram::compile(&eb_rprog).expect("JIT eb replay");
+        assert_eq!(jit.call_0("main").unwrap(), 1111);
+    }
+    let eb_bin = std::env::temp_dir().join(format!("tenon_eb_replay_{}", std::process::id()));
+    let (_, run) = compile_and_run_for_test(&eb_rprog, &eb_bin, &opts).expect("AOT eb replay");
+    let _ = fs::remove_file(&eb_bin);
+    assert!(run.status.success());
+    let eb_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        eb_out.contains("main() => 1111") && eb_out.contains("live_objects=0"),
+        "AOT effect_budget replay mismatch or leak: {eb_out}"
+    );
+}
