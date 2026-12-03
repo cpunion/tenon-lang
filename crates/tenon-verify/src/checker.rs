@@ -118,6 +118,96 @@ pub fn check_program(program: &Program) -> CheckReport {
         }
     };
 
+    // Run Protocol / Lock-Lattice / Executable StateMachine Model Checks (Fail-Closed!)
+    // Ensures `tenon check`, `tenon build`, `tenon test`, and `tenon lsp` NEVER silently exit 0
+    // on violated protocol invariants, invalid negative controls, or fail-closed `Unknown` outcomes.
+    let proto_report = crate::modelcheck::check_program_protocols(program);
+    for c in &proto_report.cases {
+        let span = c.diagnostic_span.unwrap_or(Span::new(0, 0, 1, 1));
+        if c.passed {
+            ctx.proofs.push(ProofRecord {
+                obligation: format!(
+                    "modelcheck({:?}, {} states): {} :: {}",
+                    c.verdict, c.states_explored, c.protocol, c.case_name
+                ),
+                tier: ProofTier::L1Smt,
+                span,
+            });
+        } else {
+            let (code, headline) = match c.verdict {
+                crate::modelcheck::ModelCheckVerdict::Unknown => (
+                    "E0951",
+                    format!(
+                        "model check `{}` :: `{}` returned Unknown (fail-closed): {}",
+                        c.protocol,
+                        c.case_name,
+                        c.reason.as_deref().unwrap_or("exploration incomplete or unsupported construct")
+                    ),
+                ),
+                crate::modelcheck::ModelCheckVerdict::CounterexampleFound if c.protocol.starts_with("Lock") => (
+                    "E0953",
+                    format!(
+                        "lock ordering violation in `{}` :: `{}`: {}",
+                        c.protocol,
+                        c.case_name,
+                        c.reason
+                            .as_deref()
+                            .or(c.violated_invariant.as_deref())
+                            .unwrap_or("lock lattice violated")
+                    ),
+                ),
+                crate::modelcheck::ModelCheckVerdict::CounterexampleFound if c.expect_violation => (
+                    "E0952",
+                    format!(
+                        "negative-control fault `{}` :: `{}` failed validation: {}",
+                        c.protocol,
+                        c.case_name,
+                        c.reason.as_deref().unwrap_or("fault did not trigger expected invariant")
+                    ),
+                ),
+                crate::modelcheck::ModelCheckVerdict::CounterexampleFound => (
+                    "E0950",
+                    format!(
+                        "protocol invariant `{}` violated in `{}` :: `{}` ({} states explored)",
+                        c.violated_invariant.as_deref().unwrap_or("<unknown>"),
+                        c.protocol,
+                        c.case_name,
+                        c.states_explored
+                    ),
+                ),
+                _ => (
+                    "E0952",
+                    format!(
+                        "negative-control fault `{}` :: `{}` did not violate any invariant ({} states explored)",
+                        c.protocol, c.case_name, c.states_explored
+                    ),
+                ),
+            };
+            let mut notes = Vec::new();
+            if let Some(r) = &c.reason {
+                if !headline.contains(r.as_str()) {
+                    notes.push(r.clone());
+                }
+            }
+            if !c.counterexample_trace.is_empty() {
+                notes.push(format!(
+                    "counterexample trace: {}",
+                    c.counterexample_trace.join(" -> ")
+                ));
+            }
+            if let Some(last_state) = c.counterexample_states.last() {
+                notes.push(format!("violating state: {}", last_state));
+            }
+            ctx.diagnostics.push(Diagnostic {
+                code: code.into(),
+                message: headline,
+                span,
+                notes,
+                counterexample: BTreeMap::new(),
+            });
+        }
+    }
+
     // Polish verification diagnostics: sanitize counterexample models to business-level
     // variables (stripping internal SSA/temp symbols & unrelated global constants, formatting
     // flattened fields as `order.qty`) and explicitly classify concrete refutation vs

@@ -6769,9 +6769,12 @@ impl<'a> LlvmFnGen<'a> {
             }
         }
 
+        let rec_field_names: BTreeSet<String> =
+            layout.fields.iter().map(|f| f.name.clone()).collect();
         for wc in &layout.where_clauses {
+            let rewritten_wc = crate::rewrite_self_fields_to_idents(wc, &rec_field_names);
             let mut temps = Vec::new();
-            let cv = self.lower_expr_borrowed(wc, &mut temps)?;
+            let cv = self.lower_expr_borrowed(&rewritten_wc, &mut temps)?;
             self.flush_temps(&temps);
             let cond = self.fresh_tmp();
             let fail_l = self.fresh_lbl("wfail");

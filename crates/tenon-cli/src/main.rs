@@ -1073,9 +1073,19 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
             "safety-proof"
         };
         println!(
-            "  [{}] {} :: {} ({}) — {} states explored",
-            status, c.protocol, c.case_name, kind, c.states_explored
+            "  [{} | {}] {} :: {} ({}) — {} states explored",
+            status,
+            c.verdict.as_str(),
+            c.protocol,
+            c.case_name,
+            kind,
+            c.states_explored
         );
+        if let Some(reason) = &c.reason {
+            if !c.passed {
+                println!("         reason: {}", reason);
+            }
+        }
         if let Some(inv) = &c.violated_invariant {
             println!(
                 "         {} `{}` via trace: {}",
@@ -1083,6 +1093,30 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
                 inv,
                 c.counterexample_trace.join(" -> ")
             );
+            if !c.counterexample_events.is_empty() {
+                if !c.counterexample_cycle_events.is_empty()
+                    || inv.starts_with("eventually::")
+                    || inv.starts_with("leads_to::")
+                {
+                    println!(
+                        "         replay stem: [{}]",
+                        c.counterexample_events.join(", ")
+                    );
+                } else {
+                    println!(
+                        "         replay events: [{}]",
+                        c.counterexample_events.join(", ")
+                    );
+                }
+            }
+            if !c.counterexample_cycle_events.is_empty() {
+                println!(
+                    "         replay cycle: [{}]",
+                    c.counterexample_cycle_events.join(", ")
+                );
+            } else if inv.starts_with("eventually::") || inv.starts_with("leads_to::") {
+                println!("         replay cycle: <STUTTER>");
+            }
         }
     }
     if !exported.is_empty() {

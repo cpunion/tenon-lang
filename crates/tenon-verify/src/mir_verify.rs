@@ -2236,6 +2236,7 @@ fn format_mir_value(v: &MirValue) -> String {
             format!("{} {{ {} }}", name, fs.join(", "))
         }
         MirValue::Unit => "()".to_string(),
+        other => other.format_tenon_expr(),
     }
 }
 

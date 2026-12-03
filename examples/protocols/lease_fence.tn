@@ -1,0 +1,325 @@
+// Executable Code-as-Verification: LeaseFence (`impl StateMachine`)
+//
+// Directly mirrors `dast-os-kernel/formal/tla/LeaseFence.tla` — with ZERO spec-code drift:
+// the exact same production `LeaseFence::step(self, event)` function is:
+//   1. Typechecked & contract-verified by `tenon check` (including `record where` invariants)
+//   2. Exhaustively model-checked over shared `tenon-mir` semantics by `@model_check`
+//   3. Compiled natively by Cranelift JIT and LLVM AOT (`replay(...)`) to replay any counterexample!
+
+import "std/core/types.tn"
+import "std/core/ops.tn"
+import "std/collections/map.tn"
+import "std/collections/set.tn"
+
+const MAX_EPOCH Int = 3
+const RUN_ID Int = 1
+
+pub enum LeaseTerminal {
+    Running
+    Stopped
+    Done
+}
+
+pub enum LeaseEvent {
+    Expire
+    Renew
+    Takeover(Int)
+    Stop
+    Commit(Int)
+}
+
+pub enum LeaseReject {
+    NotRunning
+    LeaseAlreadyExpired
+    LeaseNotExpired
+    EpochExhausted
+    SameOwner
+    WorkerAlreadyUsed
+    WorkerNeverOwned
+    WorkerAlreadyFinished
+    StaleEpochFence
+    TerminalRunFence
+}
+
+pub pure fn is_running(t LeaseTerminal) Bool {
+    match t {
+        Running => true
+        Stopped => false
+        Done => false
+    }
+}
+
+pub pure fn is_done(t LeaseTerminal) Bool {
+    match t {
+        Running => false
+        Stopped => false
+        Done => true
+    }
+}
+
+pub pure fn is_stopped(t LeaseTerminal) Bool {
+    match t {
+        Running => false
+        Stopped => true
+        Done => false
+    }
+}
+
+pub record LeaseFence {
+    check_epoch Bool
+    check_run Bool
+    epoch Int
+    owner Int
+    lease_expired Bool
+    cur_run Int
+    terminal LeaseTerminal
+    local_epoch Map[Int, Int]
+    finished Set[Int]
+    stale_write Bool
+    terminal_write Bool
+    where self.epoch >= 1 && self.epoch <= 3
+    where self.owner == 1 || self.owner == 2
+    where self.cur_run == 0 || self.cur_run == 1
+}
+
+pub pure fn make_lease_fence(check_epoch Bool, check_run Bool) LeaseFence {
+    var le = Map[Int, Int].new()
+    le.set(1, 1)
+    le.set(2, 0)
+    LeaseFence {
+        check_epoch = check_epoch,
+        check_run = check_run,
+        epoch = 1,
+        owner = 1,
+        lease_expired = false,
+        cur_run = RUN_ID,
+        terminal = Running,
+        local_epoch = le,
+        finished = Set[Int].new(),
+        stale_write = false,
+        terminal_write = false
+    }
+}
+
+pub pure fn init_safe() LeaseFence {
+    make_lease_fence(true, true)
+}
+
+pub pure fn init_no_epoch() LeaseFence {
+    make_lease_fence(false, true)
+}
+
+pub pure fn init_no_run() LeaseFence {
+    make_lease_fence(true, false)
+}
+
+pub pure fn all_events() List[LeaseEvent] {
+    [Expire, Renew, Takeover(1), Takeover(2), Stop, Commit(1), Commit(2)]
+}
+
+impl StateMachine for LeaseFence {
+    type Event = LeaseEvent
+    type Rejection = LeaseReject
+
+    @strict_match
+    pub pure fn step(self, event LeaseEvent) Result[LeaseFence, LeaseReject] {
+        match event {
+            Expire => {
+                if self.cur_run != RUN_ID {
+                    return Err(NotRunning)
+                }
+                if self.lease_expired {
+                    return Err(LeaseAlreadyExpired)
+                }
+                var next = self
+                mutate next {
+                    next.lease_expired = true
+                }
+                Ok(next)
+            }
+            Renew => {
+                if self.cur_run != RUN_ID {
+                    return Err(NotRunning)
+                }
+                if !self.lease_expired {
+                    return Err(LeaseNotExpired)
+                }
+                var next = self
+                mutate next {
+                    next.lease_expired = false
+                }
+                Ok(next)
+            }
+            Takeover(w) => {
+                if self.cur_run != RUN_ID {
+                    return Err(NotRunning)
+                }
+                if !self.lease_expired {
+                    return Err(LeaseNotExpired)
+                }
+                if self.epoch >= MAX_EPOCH {
+                    return Err(EpochExhausted)
+                }
+                if w == self.owner {
+                    return Err(SameOwner)
+                }
+                if w != 1 && w != 2 {
+                    return Err(WorkerNeverOwned)
+                }
+                if self.local_epoch.get_or(w, 0) != 0 {
+                    return Err(WorkerAlreadyUsed)
+                }
+                let next_epoch = self.epoch + 1
+                var le = self.local_epoch
+                le.set(w, next_epoch)
+                var next = self
+                mutate next {
+                    next.epoch = next_epoch
+                    next.owner = w
+                    next.lease_expired = false
+                    next.local_epoch = le
+                }
+                Ok(next)
+            }
+            Stop => {
+                if self.cur_run != RUN_ID || !is_running(self.terminal) {
+                    return Err(NotRunning)
+                }
+                var next = self
+                mutate next {
+                    next.cur_run = 0
+                    next.terminal = Stopped
+                }
+                Ok(next)
+            }
+            Commit(w) => {
+                let w_epoch = self.local_epoch.get_or(w, 0)
+                if w_epoch <= 0 {
+                    return Err(WorkerNeverOwned)
+                }
+                if self.finished.contains(w) {
+                    return Err(WorkerAlreadyFinished)
+                }
+                if self.check_epoch && w_epoch != self.epoch {
+                    return Err(StaleEpochFence)
+                }
+                if self.check_run && (self.cur_run != RUN_ID || !is_running(self.terminal)) {
+                    return Err(TerminalRunFence)
+                }
+                var fin = self.finished
+                let _ = fin.insert(w)
+                let is_stale = w_epoch != self.epoch
+                let is_term = !is_running(self.terminal)
+                var next = self
+                mutate next {
+                    next.cur_run = 0
+                    next.terminal = Done
+                    next.finished = fin
+                    next.stale_write = self.stale_write || is_stale
+                    next.terminal_write = self.terminal_write || is_term
+                }
+                Ok(next)
+            }
+        }
+    }
+}
+
+// --- Safety Invariants (Single-State & Two-State Action Properties) ---
+
+pub pure fn no_stale_commit(s LeaseFence) Bool {
+    !s.stale_write
+}
+
+pub pure fn no_terminal_resurrection(s LeaseFence) Bool {
+    !s.terminal_write
+}
+
+pub pure fn epoch_monotonic(prev LeaseFence, _ev LeaseEvent, next LeaseFence) Bool {
+    next.epoch >= prev.epoch
+}
+
+pub pure fn finished_within_workers(s LeaseFence) Bool {
+    s.finished.len() <= 2
+}
+
+// --- Non-Vacuous Reachability Witnesses ---
+
+pub pure fn witness_takeover_and_commit(s LeaseFence) Bool {
+    s.owner == 2 && s.epoch == 2 && is_done(s.terminal) && s.finished.contains(2)
+}
+
+pub pure fn witness_stopped_terminal(s LeaseFence) Bool {
+    is_stopped(s.terminal) && s.cur_run == 0
+}
+
+pub pure fn witness_owner1_commit(s LeaseFence) Bool {
+    s.owner == 1 && is_done(s.terminal) && s.finished.contains(1)
+}
+
+pub pure fn eventual_terminal(s LeaseFence) Bool {
+    s.cur_run == 0
+}
+
+// --- Exhaustive Shared-MIR Model Checking Registrations ---
+
+@model_check(
+    init = init_safe,
+    events = all_events,
+    invariants = [no_stale_commit, no_terminal_resurrection, epoch_monotonic, finished_within_workers],
+    witnesses = [witness_takeover_and_commit, witness_stopped_terminal, witness_owner1_commit],
+    eventually = [eventual_terminal],
+    weak_fair = [Commit],
+    max_states = 5000
+)
+pub pure fn verify_lease_fence_safe() Bool { true }
+
+@model_check(
+    init = init_safe,
+    events = all_events,
+    invariants = [no_stale_commit, no_terminal_resurrection],
+    eventually = [eventual_terminal],
+    expect_violation = "eventually::eventual_terminal",
+    max_states = 5000
+)
+pub pure fn verify_lease_fence_unfair_liveness_fails() Bool { true }
+
+@model_check(
+    init = init_no_epoch,
+    events = all_events,
+    invariants = [no_stale_commit, no_terminal_resurrection],
+    expect_violation = "no_stale_commit",
+    max_states = 5000
+)
+pub pure fn verify_lease_fence_no_epoch_fence() Bool { true }
+
+@model_check(
+    init = init_no_run,
+    events = all_events,
+    invariants = [no_stale_commit, no_terminal_resurrection],
+    expect_violation = "no_terminal_resurrection",
+    max_states = 5000
+)
+pub pure fn verify_lease_fence_no_run_fence() Bool { true }
+
+pub fn main() Int {
+    // Demonstrate production execution via generic `std/core/ops.tn::replay`:
+    // 1. Safe fence rejects stale Commit(1) after Takeover(2)
+    let safe_res = replay(init_safe(), [Expire, Takeover(2), Commit(1)])
+    let safe_blocked = match safe_res {
+        Err(StaleEpochFence) => 1
+        _ => 0
+    }
+    // 2. Safe fence accepts legitimate Takeover(2) -> Commit(2)
+    let ok_res = replay(init_safe(), [Expire, Takeover(2), Commit(2)])
+    let ok_done = match ok_res {
+        Ok(st) => if is_done(st.terminal) && !st.stale_write && !st.terminal_write { 10 } else { 0 }
+        Err(_) => 0
+    }
+    // 3. Safe fence rejects Commit(1) after Stop
+    let stop_res = replay(init_safe(), [Stop, Commit(1)])
+    let stop_blocked = match stop_res {
+        Err(TerminalRunFence) => 100
+        _ => 0
+    }
+    safe_blocked + ok_done + stop_blocked
+}

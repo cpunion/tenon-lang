@@ -1499,6 +1499,12 @@ pub(crate) fn verify_single_fn_via_mir_ext(
                 MirInst::Unsupported { reason, .. } => {
                     return MirVerifyOutcome::Unsupported(reason.clone());
                 }
+                other => {
+                    return MirVerifyOutcome::Unsupported(format!(
+                        "MIR instruction `{:?}` outside extended QF_LIA contract verifier subset",
+                        other
+                    ));
+                }
             }
         }
 
