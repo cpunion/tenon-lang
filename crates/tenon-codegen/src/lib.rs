@@ -8755,12 +8755,14 @@ pub fn fuzz_case_{idx}() Int {{
         #[cfg(unix)]
         const UNIX_ENOMEM: i32 = 12;
 
-        // 1. Direct OS-kernel proof that `JitProgram::drop` synchronously releases the
-        //    `Arc<JitModuleArena>` and unmaps its 64 MiB `ArenaMemoryProvider` (`munmap`):
-        //    on POSIX (macOS + Linux), `msync(page, page_size, MS_ASYNC)` succeeds while mapped
-        //    and fails with `ENOMEM` immediately after `munmap`!
-        {
-            let jit = JitProgram::compile(&prog).expect("direct unmap check JIT compile");
+        // 1. Direct OS-kernel proof on EVERY single compile/run/drop cycle that
+        //    `JitProgram::drop` synchronously releases the `Arc<JitModuleArena>` and unmaps its
+        //    64 MiB `ArenaMemoryProvider` (`munmap`): on POSIX (macOS + Linux),
+        //    `msync(page, page_size, MS_ASYNC)` succeeds while mapped and fails with `ENOMEM`
+        //    immediately after `munmap`!
+        let compile_run_drop_and_verify_unmap = |phase: &str, iter: usize| {
+            let jit = JitProgram::compile(&prog)
+                .unwrap_or_else(|e| panic!("{} iter {} JIT compile failed: {:?}", phase, iter, e));
             assert_eq!(jit.call_0("main").unwrap(), 42);
             let arena_weak = std::sync::Arc::downgrade(&jit.arena);
             #[cfg(unix)]
@@ -8771,8 +8773,8 @@ pub fn fuzz_case_{idx}() Int {{
                 let rc_live = unsafe { msync(aligned, ps, UNIX_MS_ASYNC) };
                 assert_eq!(
                     rc_live, 0,
-                    "expected live JIT code page {:p} to be mapped before drop",
-                    aligned
+                    "{} iter {}: expected live JIT code page {:p} to be mapped before drop",
+                    phase, iter, aligned
                 );
                 (aligned, ps)
             };
@@ -8780,7 +8782,9 @@ pub fn fuzz_case_{idx}() Int {{
             assert_eq!(
                 arena_weak.strong_count(),
                 0,
-                "JitProgram::drop left a live Arc<JitModuleArena> reference!"
+                "{} iter {}: JitProgram::drop left a live Arc<JitModuleArena> reference!",
+                phase,
+                iter
             );
             #[cfg(unix)]
             {
@@ -8788,41 +8792,38 @@ pub fn fuzz_case_{idx}() Int {{
                 let err = std::io::Error::last_os_error();
                 assert!(
                     rc_dead != 0 && err.raw_os_error() == Some(UNIX_ENOMEM),
-                    "expected JIT arena page {:p} to be unmapped (ENOMEM) immediately after drop, got rc={} err={:?}",
+                    "{} iter {}: expected JIT arena page {:p} to be unmapped (ENOMEM) immediately after drop, got rc={} err={:?}",
+                    phase,
+                    iter,
                     page_ptr,
                     rc_dead,
                     err
                 );
             }
-        }
+        };
 
         #[cfg(unix)]
         let before_all = read_vsz_rss_kib();
 
-        // 2. Two-phase bounded VSZ + RSS verification across 48 full compile/run/drop cycles:
-        //    - Phase 1 (16 cycles): warms Cranelift + OS allocator lazy virtual regions
-        //      (notably macOS 15 `libmalloc` lazily reserves a one-time 256 MiB MALLOC_MEDIUM +
-        //       16 MiB MALLOC_SMALL + 2 MiB MALLOC_TINY = 274 MiB virtual zone on first burst).
+        // 2. Two-phase bounded VSZ + RSS verification across 48 full compile/run/drop cycles
+        //    (each individually verified unmapped via `msync == ENOMEM` above):
+        //    - Phase 1 (16 cycles): warms Cranelift + OS allocator lazy virtual regions.
         //    - Phase 2 (32 cycles): would leak `32 * 64 MiB = 2,048 MiB` of VSZ if
-        //      `JitProgram::drop` did not call `JITModule::free_memory()`; steady-state VSZ
-        //      growth must stay `< 128 MiB` (< 2 arenas) and steady-state RSS growth `< 64 MiB`.
-        for _ in 0..16 {
-            let jit = JitProgram::compile(&prog).expect("phase1 warmup JIT compile");
-            assert_eq!(jit.call_0("main").unwrap(), 42);
-            let arena_weak = std::sync::Arc::downgrade(&jit.arena);
-            drop(jit);
-            assert_eq!(arena_weak.strong_count(), 0);
+        //      `JitProgram::drop` did not call `JITModule::free_memory()`.
+        //      On macOS 15 ARM64, `libmalloc` lazily reserves `MALLOC_MEDIUM` virtual regions in
+        //      exact `128 MiB` (`131,072 KiB`) steps up to a fixed ~274 MiB ceiling, so Phase 2
+        //      can trigger one final `128 MiB` allocator reservation (`131,072 KiB` exact).
+        //      A `< 256 MiB` steady-state VSZ bound leaves an 8x safety factor against a real
+        //      2,048 MiB arena leak while staying immune to `libmalloc`'s 128 MiB step size.
+        for i in 0..16 {
+            compile_run_drop_and_verify_unmap("phase1", i);
         }
 
         #[cfg(unix)]
         let after_phase1 = read_vsz_rss_kib();
 
-        for _ in 0..32 {
-            let jit = JitProgram::compile(&prog).expect("phase2 steady-state JIT compile");
-            assert_eq!(jit.call_0("main").unwrap(), 42);
-            let arena_weak = std::sync::Arc::downgrade(&jit.arena);
-            drop(jit);
-            assert_eq!(arena_weak.strong_count(), 0);
+        for i in 0..32 {
+            compile_run_drop_and_verify_unmap("phase2", i);
         }
 
         #[cfg(unix)]
@@ -8833,8 +8834,8 @@ pub fn fuzz_case_{idx}() Int {{
             let steady_rss_kib = rss2.saturating_sub(rss1);
             let total_vsz_kib = vsz2.saturating_sub(vsz0);
             assert!(
-                steady_vsz_kib < 128 * 1024,
-                "steady-state 32 JitProgram drop cycles grew virtual memory by {} KiB (phase1={} KiB, phase2={} KiB); ArenaMemoryProvider leaked!",
+                steady_vsz_kib < 256 * 1024,
+                "steady-state 32 JitProgram drop cycles grew virtual memory by {} KiB (phase1={} KiB, phase2={} KiB; expected < 256 MiB vs 2048 MiB if leaked)",
                 steady_vsz_kib,
                 vsz1,
                 vsz2
