@@ -1094,10 +1094,28 @@ fn cmd_modelcheck(args: &[String]) -> ExitCode {
                 c.counterexample_trace.join(" -> ")
             );
             if !c.counterexample_events.is_empty() {
+                if !c.counterexample_cycle_events.is_empty()
+                    || inv.starts_with("eventually::")
+                    || inv.starts_with("leads_to::")
+                {
+                    println!(
+                        "         replay stem: [{}]",
+                        c.counterexample_events.join(", ")
+                    );
+                } else {
+                    println!(
+                        "         replay events: [{}]",
+                        c.counterexample_events.join(", ")
+                    );
+                }
+            }
+            if !c.counterexample_cycle_events.is_empty() {
                 println!(
-                    "         replay events: [{}]",
-                    c.counterexample_events.join(", ")
+                    "         replay cycle: [{}]",
+                    c.counterexample_cycle_events.join(", ")
                 );
+            } else if inv.starts_with("eventually::") || inv.starts_with("leads_to::") {
+                println!("         replay cycle: <STUTTER>");
             }
         }
     }

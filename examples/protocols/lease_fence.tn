@@ -256,6 +256,10 @@ pub pure fn witness_owner1_commit(s LeaseFence) Bool {
     s.owner == 1 && is_done(s.terminal) && s.finished.contains(1)
 }
 
+pub pure fn eventual_terminal(s LeaseFence) Bool {
+    s.cur_run == 0
+}
+
 // --- Exhaustive Shared-MIR Model Checking Registrations ---
 
 @model_check(
@@ -263,9 +267,21 @@ pub pure fn witness_owner1_commit(s LeaseFence) Bool {
     events = all_events,
     invariants = [no_stale_commit, no_terminal_resurrection, epoch_monotonic, finished_within_workers],
     witnesses = [witness_takeover_and_commit, witness_stopped_terminal, witness_owner1_commit],
+    eventually = [eventual_terminal],
+    weak_fair = [Commit],
     max_states = 5000
 )
 pub pure fn verify_lease_fence_safe() Bool { true }
+
+@model_check(
+    init = init_safe,
+    events = all_events,
+    invariants = [no_stale_commit, no_terminal_resurrection],
+    eventually = [eventual_terminal],
+    expect_violation = "eventually::eventual_terminal",
+    max_states = 5000
+)
+pub pure fn verify_lease_fence_unfair_liveness_fails() Bool { true }
 
 @model_check(
     init = init_no_epoch,

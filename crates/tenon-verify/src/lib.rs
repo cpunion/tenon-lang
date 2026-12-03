@@ -35,10 +35,12 @@ pub use smt::{
     export_proof_certificates, solve_batch_parallel, verify_proof_certificates_dir,
 };
 pub use modelcheck::{
-    LivenessCheckResult, ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict,
-    TraceEvent, TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
-    check_program_protocols, export_program_tla_specs, export_tla_specs, replay_trace_jsonl_file,
-    run_all_protocol_checks, verify_runtime_trace,
+    FairnessConstraint, FairnessKind, LabeledEdge, LassoCounterexample, LivenessCheckResult,
+    ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict, TraceEvent,
+    TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
+    check_program_protocols, export_program_tla_specs, export_tla_specs,
+    find_fair_liveness_counterexample, replay_trace_jsonl_file, run_all_protocol_checks,
+    verify_runtime_trace,
 };
 pub use sync_solver::{
     DistributedAppManifest, ResolvedStreamSpec, ResolvedSubscriberSpec, ResolvedViewSpec,
@@ -7902,6 +7904,231 @@ pub pure fn wrong_len(x List[Float]) List[Float]
             !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "V1004" || d.code == "V1005"),
             "false `len(result) == len(x) + 1` postcondition MUST be rejected, got {:?}",
             bad_rep.diagnostics
+        );
+    }
+
+    #[test]
+    fn p1_fairness_liveness_none_wf_sf_parameter_scope_and_self_loop_soundness() {
+        // 1. Direct regression for `check_liveness_leads_to` on an infinite self-loop in ¬goal
+        //    (previously falsely passed under reverse-BFS `AG EF Q`!).
+        let self_loop_res = check_liveness_leads_to(
+            "SelfLoopInPending",
+            0i64,
+            |&s| s == 0,
+            |&s| s == 1,
+            |&s| {
+                if s == 0 {
+                    vec![("RetrySelf".into(), 0), ("Finish".into(), 1)]
+                } else {
+                    vec![]
+                }
+            },
+        );
+        assert!(
+            !self_loop_res.passed,
+            "infinite self-loop `0 -> 0` in ¬goal MUST fail liveness: {:?}",
+            self_loop_res
+        );
+        assert!(
+            self_loop_res.counterexample_trace.iter().any(|x| x == "RetrySelf"),
+            "counterexample must exhibit the self-loop edge: {:?}",
+            self_loop_res.counterexample_trace
+        );
+
+        // 2. 3-way `None` vs `WF` vs `SF` separation on a Crash/Recover/Finish StateMachine
+        //    (exact match to TLA+ `Pending <-> Crashed`, `Finish` enabled only in `Pending`):
+        //    - None: fails with `<STUTTER>`
+        //    - WF(Recover) + WF(Finish): fails with cycle `[Crash, Recover]` (Finish not continuously enabled!)
+        //    - WF(Recover) + SF(Finish): PROVED ExhaustiveInModel!
+        let wf_sf_src = r#"
+enum Phase { Pending, Crashed, Done }
+enum Ev { Crash, Recover, Finish }
+enum Rej { Disabled }
+
+record RetryJob {
+    phase Phase
+}
+
+pure fn is_pending(p Phase) Bool {
+    match p { Pending => true, _ => false }
+}
+
+pure fn is_crashed(p Phase) Bool {
+    match p { Crashed => true, _ => false }
+}
+
+pure fn is_done(s RetryJob) Bool {
+    match s.phase { Done => true, _ => false }
+}
+
+impl RetryJob {
+    pure fn step(self, ev Ev) Result[RetryJob, Rej] {
+        match ev {
+            Crash => if is_pending(self.phase) { Ok(RetryJob { phase = Crashed }) } else { Err(Disabled) }
+            Recover => if is_crashed(self.phase) { Ok(RetryJob { phase = Pending }) } else { Err(Disabled) }
+            Finish => if is_pending(self.phase) { Ok(RetryJob { phase = Done }) } else { Err(Disabled) }
+        }
+    }
+}
+
+pure fn init_job() RetryJob { RetryJob { phase = Pending } }
+pure fn job_events() List[Ev] { [Crash, Recover, Finish] }
+
+@model_check(
+    init = init_job,
+    events = job_events,
+    eventually = [is_done],
+    expect_violation = "eventually::is_done"
+)
+pure fn check_unfair_fails_stutter() Bool { true }
+
+@model_check(
+    init = init_job,
+    events = job_events,
+    eventually = [is_done],
+    weak_fair = [Recover, Finish],
+    expect_violation = "eventually::is_done"
+)
+pure fn check_wf_still_starves_finish_via_crash_cycle() Bool { true }
+
+@model_check(
+    init = init_job,
+    events = job_events,
+    eventually = [is_done],
+    weak_fair = [Recover],
+    strong_fair = [Finish]
+)
+pure fn check_sf_proves_liveness() Bool { true }
+"#;
+        let wf_sf_prog = parse(wf_sf_src).expect("parse wf_sf_src");
+        let wf_sf_rep = check_program(&wf_sf_prog);
+        assert!(
+            wf_sf_rep.ok,
+            "3-way None/WF/SF program must verify cleanly: {:?}",
+            wf_sf_rep.diagnostics
+        );
+        let mc = check_program_protocols(&wf_sf_prog);
+        assert!(mc.ok, "3-way None/WF/SF modelcheck failed: {:?}", mc.cases);
+        let c_unfair = mc.cases.iter().find(|c| c.case_name == "check_unfair_fails_stutter").unwrap();
+        assert_eq!(c_unfair.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert!(c_unfair.counterexample_cycle_events.is_empty(), "unfair must fail via stuttering");
+        assert!(c_unfair.counterexample_trace.contains(&"<STUTTER>".to_string()));
+
+        let c_wf = mc.cases.iter().find(|c| c.case_name == "check_wf_still_starves_finish_via_crash_cycle").unwrap();
+        assert_eq!(c_wf.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert!(
+            c_wf.counterexample_cycle_events.contains(&"Crash".to_string())
+                && c_wf.counterexample_cycle_events.contains(&"Recover".to_string()),
+            "WF must find concrete [Crash, Recover] lasso cycle, got {:?}",
+            c_wf.counterexample_cycle_events
+        );
+
+        let c_sf = mc.cases.iter().find(|c| c.case_name == "check_sf_proves_liveness").unwrap();
+        assert_eq!(c_sf.verdict, ModelCheckVerdict::ExhaustiveInModel);
+        assert!(c_sf.passed);
+
+        // 3. Existential `WF(∃ x: Step(x))` (`weak_fair = [Step]`) vs
+        //    Universal `∀ x: WF(Step(x))` (`weak_fair = [each(Step)]`) parameter-scope separation!
+        let param_src = r#"
+enum TaskEv { Step(Int), Reset1 }
+enum TaskRej { Nope }
+
+record TwoTasks {
+    t1 Bool
+    t2 Bool
+}
+
+impl TwoTasks {
+    pure fn step(self, ev TaskEv) Result[TwoTasks, TaskRej] {
+        match ev {
+            Step(id) => {
+                if id == 1 && !self.t1 && !self.t2 {
+                    Ok(TwoTasks { t1 = true, t2 = self.t2 })
+                } else if id == 2 && !self.t2 {
+                    Ok(TwoTasks { t1 = self.t1, t2 = true })
+                } else {
+                    Err(Nope)
+                }
+            }
+            Reset1 => {
+                if self.t1 && !self.t2 {
+                    Ok(TwoTasks { t1 = false, t2 = self.t2 })
+                } else {
+                    Err(Nope)
+                }
+            }
+        }
+    }
+}
+
+pure fn init_tasks() TwoTasks { TwoTasks { t1 = false, t2 = false } }
+pure fn task_events() List[TaskEv] { [Step(1), Step(2), Reset1] }
+pure fn task2_done(s TwoTasks) Bool { s.t2 }
+
+@model_check(
+    init = init_tasks,
+    events = task_events,
+    eventually = [task2_done],
+    weak_fair = [Step, Reset1],
+    expect_violation = "eventually::task2_done"
+)
+pure fn existential_wf_allows_task2_starvation() Bool { true }
+
+@model_check(
+    init = init_tasks,
+    events = task_events,
+    eventually = [task2_done],
+    weak_fair = [each(Step)]
+)
+pure fn universal_wf_proves_task2_progress() Bool { true }
+"#;
+        let param_prog = parse(param_src).expect("parse param_src");
+        let param_rep = check_program(&param_prog);
+        assert!(
+            param_rep.ok,
+            "existential vs universal WF program failed: {:?}",
+            param_rep.diagnostics
+        );
+        let pmc = check_program_protocols(&param_prog);
+        assert!(pmc.ok, "existential vs universal WF modelcheck failed: {:?}", pmc.cases);
+        let c_ex = pmc.cases.iter().find(|c| c.case_name == "existential_wf_allows_task2_starvation").unwrap();
+        assert_eq!(c_ex.verdict, ModelCheckVerdict::CounterexampleFound);
+        assert!(
+            c_ex.counterexample_cycle_events.contains(&"Step(1)".to_string())
+                && c_ex.counterexample_cycle_events.contains(&"Reset1".to_string()),
+            "existential WF must starve Step(2) via [Step(1), Reset1] cycle: {:?}",
+            c_ex.counterexample_cycle_events
+        );
+        let c_univ = pmc.cases.iter().find(|c| c.case_name == "universal_wf_proves_task2_progress").unwrap();
+        assert_eq!(c_univ.verdict, ModelCheckVerdict::ExhaustiveInModel);
+        assert!(c_univ.passed);
+
+        // 4. Fail-closed on typo / unknown fairness target -> Unknown + E0951!
+        let bad_fair_src = r#"
+enum MiniEv { Go }
+enum MiniRej { No }
+record Mini { done Bool }
+impl Mini {
+    pure fn step(self, ev MiniEv) Result[Mini, MiniRej] {
+        match ev { Go => if !self.done { Ok(Mini { done = true }) } else { Err(No) } }
+    }
+}
+pure fn mini_init() Mini { Mini { done = false } }
+pure fn mini_evs() List[MiniEv] { [Go] }
+pure fn mini_done(m Mini) Bool { m.done }
+
+@model_check(init = mini_init, events = mini_evs, eventually = [mini_done], weak_fair = [TypoAction])
+pure fn bad_fair_check() Bool { true }
+"#;
+        let bad_fair_prog = parse(bad_fair_src).expect("parse bad_fair_src");
+        let bad_fair_mc = check_program_protocols(&bad_fair_prog);
+        assert!(!bad_fair_mc.ok);
+        assert_eq!(bad_fair_mc.cases[0].verdict, ModelCheckVerdict::Unknown);
+        let bad_fair_v = check_program(&bad_fair_prog);
+        assert!(
+            !bad_fair_v.ok && bad_fair_v.diagnostics.iter().any(|d| d.code == "E0951"),
+            "unknown fairness target must fail closed with E0951: {:?}",
+            bad_fair_v.diagnostics
         );
     }
 }

@@ -47,6 +47,8 @@ pub struct ModelCheckCaseResult {
     #[serde(default)]
     pub counterexample_events: Vec<String>,
     #[serde(default)]
+    pub counterexample_cycle_events: Vec<String>,
+    #[serde(default)]
     pub counterexample_states: Vec<String>,
 }
 
@@ -301,6 +303,7 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                     .map(|c| vec![format!("cycle detected on lock level `{}`", c)])
                     .unwrap_or_default(),
                 counterexample_events: Vec::new(),
+                counterexample_cycle_events: Vec::new(),
                 counterexample_states: Vec::new(),
             });
         }
@@ -362,6 +365,7 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                     diagnostic_span: violation.as_ref().map(|_| attr.span),
                     counterexample_trace: violation.into_iter().collect(),
                     counterexample_events: Vec::new(),
+                    counterexample_cycle_events: Vec::new(),
                     counterexample_states: Vec::new(),
                 });
             }
@@ -398,6 +402,7 @@ pub fn check_program_protocols(program: &Program) -> ModelCheckSuiteReport {
                         diagnostic_span: Some(fault.span),
                         counterexample_trace: Vec::new(),
                         counterexample_events: Vec::new(),
+                        counterexample_cycle_events: Vec::new(),
                         counterexample_states: Vec::new(),
                     });
                     continue;
@@ -479,6 +484,7 @@ fn unknown_case(
         diagnostic_span: Some(span),
         counterexample_trace: Vec::new(),
         counterexample_events: Vec::new(),
+        counterexample_cycle_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }
@@ -655,6 +661,7 @@ fn explore_ast_protocol(
                     diagnostic_span: Some(inv.span),
                     counterexample_trace: trace,
                     counterexample_events: Vec::new(),
+                    counterexample_cycle_events: Vec::new(),
                     counterexample_states: state_snaps,
                 };
             }
@@ -767,13 +774,505 @@ fn explore_ast_protocol(
         diagnostic_span: span,
         counterexample_trace: Vec::new(),
         counterexample_events: Vec::new(),
+        counterexample_cycle_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }
 
 // =========================================================================
+// True Tarjan-SCC / Emerson-Lei Fair-Cycle Liveness Checker (None / WF / SF)
+// =========================================================================
+
+#[derive(Debug, Clone)]
+pub struct LabeledEdge {
+    pub to: usize,
+    pub label: String,
+    pub action_id: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FairnessKind {
+    /// TLA+ `WF_vars(A)`: `[]<> (~Enabled(<<A>>_vars) \/ <<A>>_vars)`
+    Weak,
+    /// TLA+ `SF_vars(A)`: `[]<> Enabled(<<A>>_vars) => []<> <<A>>_vars`
+    Strong,
+}
+
+/// One atomic fairness obligation over a set of concrete action IDs.
+/// - Existential (`WF(∃ x: A(x))`): one constraint containing all matching `action_id`s.
+/// - Universal (`∀ x: WF(A(x))`): one constraint per distinct matching `action_id`.
+#[derive(Debug, Clone)]
+pub struct FairnessConstraint {
+    pub name: String,
+    pub kind: FairnessKind,
+    pub matching_actions: BTreeSet<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LassoCounterexample {
+    pub stem_states: Vec<usize>,
+    pub stem_edges: Vec<String>,
+    pub cycle_states: Vec<usize>,
+    pub cycle_edges: Vec<String>,
+    pub is_stuttering: bool,
+}
+
+fn tarjan_nontrivial_sccs(
+    subset: &BTreeSet<usize>,
+    edges: &[Vec<LabeledEdge>],
+    non_stuttering_only: bool,
+) -> Vec<BTreeSet<usize>> {
+    let mut index_counter = 0usize;
+    let mut indices: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut lowlink: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut on_stack: BTreeSet<usize> = BTreeSet::new();
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+    let mut sccs: Vec<BTreeSet<usize>> = Vec::new();
+
+    for &start in subset {
+        if indices.contains_key(&start) {
+            continue;
+        }
+        indices.insert(start, index_counter);
+        lowlink.insert(start, index_counter);
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack.insert(start);
+        call_stack.push((start, 0));
+
+        while let Some((u_val, pos_ref)) = call_stack.last_mut() {
+            let u = *u_val;
+            let adj = &edges[u];
+            let mut found_next = None;
+            while *pos_ref < adj.len() {
+                let e = &adj[*pos_ref];
+                *pos_ref += 1;
+                if subset.contains(&e.to) && (!non_stuttering_only || e.to != u) {
+                    found_next = Some(e.to);
+                    break;
+                }
+            }
+            if let Some(v) = found_next {
+                if !indices.contains_key(&v) {
+                    indices.insert(v, index_counter);
+                    lowlink.insert(v, index_counter);
+                    index_counter += 1;
+                    tarjan_stack.push(v);
+                    on_stack.insert(v);
+                    call_stack.push((v, 0));
+                } else if on_stack.contains(&v) {
+                    let lu = lowlink[&u];
+                    let iv = indices[&v];
+                    if iv < lu {
+                        lowlink.insert(u, iv);
+                    }
+                }
+            } else {
+                call_stack.pop();
+                if lowlink[&u] == indices[&u] {
+                    let mut scc = BTreeSet::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack.remove(&w);
+                        scc.insert(w);
+                        if w == u {
+                            break;
+                        }
+                    }
+                    let nontrivial = if scc.len() >= 2 {
+                        true
+                    } else if !non_stuttering_only {
+                        edges[u].iter().any(|e| e.to == u)
+                    } else {
+                        false
+                    };
+                    if nontrivial {
+                        sccs.push(scc);
+                    }
+                }
+                if let Some(&(parent, _)) = call_stack.last() {
+                    let lp = lowlink[&parent];
+                    let lu = lowlink[&u];
+                    if lu < lp {
+                        lowlink.insert(parent, lu);
+                    }
+                }
+            }
+        }
+    }
+    sccs
+}
+
+fn shortest_path_in_subset(
+    from: usize,
+    to: usize,
+    subset: &BTreeSet<usize>,
+    edges: &[Vec<LabeledEdge>],
+    non_stuttering_only: bool,
+) -> Vec<(String, usize)> {
+    if from == to {
+        return Vec::new();
+    }
+    let mut parent: BTreeMap<usize, (usize, String)> = BTreeMap::new();
+    let mut q = VecDeque::new();
+    q.push_back(from);
+    let mut visited = BTreeSet::new();
+    visited.insert(from);
+    while let Some(u) = q.pop_front() {
+        for e in &edges[u] {
+            if !subset.contains(&e.to) || (non_stuttering_only && e.to == u) {
+                continue;
+            }
+            if visited.insert(e.to) {
+                parent.insert(e.to, (u, e.label.clone()));
+                if e.to == to {
+                    let mut rev = Vec::new();
+                    let mut cur = to;
+                    while cur != from {
+                        let (p, lbl) = parent[&cur].clone();
+                        rev.push((lbl, cur));
+                        cur = p;
+                    }
+                    rev.reverse();
+                    return rev;
+                }
+                q.push_back(e.to);
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Exact Emerson-Lei / Tarjan-SCC fair-cycle liveness checker for `start_states ~> goal_mask`.
+///
+/// When `allow_stuttering` is `true`, implements exact TLA+ `[][Next]_vars` + `WF_vars` + `SF_vars`
+/// semantics (matching TLC):
+/// - Enabledness of `<<A>>_vars` requires a non-stuttering outgoing edge (`to != u`) in the full graph.
+/// - Pure stuttering `u^ω` is a fair behavior iff no WF or SF constraint is enabled at `u`.
+/// - Non-trivial SCCs (`len >= 2`) in `¬goal` are filtered against every WF (discard whole SCC if
+///   continuously enabled and never taken) and iteratively pruned against every SF (remove states
+///   where SF is enabled without any matching edge inside the SCC, then re-decompose with Tarjan SCC).
+pub fn find_fair_liveness_counterexample(
+    num_states: usize,
+    init: usize,
+    edges: &[Vec<LabeledEdge>],
+    start_states: &[usize],
+    goal_mask: &[bool],
+    fairness: &[FairnessConstraint],
+    allow_stuttering: bool,
+) -> Option<LassoCounterexample> {
+    if num_states == 0 || start_states.is_empty() {
+        return None;
+    }
+
+    // 1. Precompute shortest path from `init` to every reachable state in the full graph.
+    let mut init_parent: Vec<Option<(usize, String)>> = vec![None; num_states];
+    let mut init_dist: Vec<usize> = vec![usize::MAX; num_states];
+    {
+        let mut q = VecDeque::new();
+        init_dist[init] = 0;
+        q.push_back(init);
+        while let Some(u) = q.pop_front() {
+            let d = init_dist[u];
+            for e in &edges[u] {
+                if init_dist[e.to] == usize::MAX {
+                    init_dist[e.to] = d + 1;
+                    init_parent[e.to] = Some((u, e.label.clone()));
+                    q.push_back(e.to);
+                }
+            }
+        }
+    }
+
+    // 2. Precompute `fc_enabled[fi][u]` in the FULL graph (not restricted to ¬goal!).
+    let mut fc_enabled: Vec<Vec<bool>> = vec![vec![false; num_states]; fairness.len()];
+    for (fi, fc) in fairness.iter().enumerate() {
+        for u in 0..num_states {
+            fc_enabled[fi][u] = edges[u].iter().any(|e| {
+                (!allow_stuttering || e.to != u) && fc.matching_actions.contains(&e.action_id)
+            });
+        }
+    }
+
+    // 3. BFS inside `¬goal` starting from `{u in start_states : !goal_mask[u]}`.
+    let mut bad_reach: BTreeSet<usize> = BTreeSet::new();
+    let mut bad_order: Vec<usize> = Vec::new();
+    let mut bad_parent: BTreeMap<usize, (usize, String)> = BTreeMap::new();
+    let mut bad_origin: BTreeMap<usize, usize> = BTreeMap::new();
+    {
+        let mut q = VecDeque::new();
+        for &s in start_states {
+            if s < num_states && !goal_mask[s] && init_dist[s] != usize::MAX && bad_reach.insert(s) {
+                bad_origin.insert(s, s);
+                bad_order.push(s);
+                q.push_back(s);
+            }
+        }
+        while let Some(u) = q.pop_front() {
+            let orig = bad_origin[&u];
+            for e in &edges[u] {
+                if !goal_mask[e.to] && bad_reach.insert(e.to) {
+                    bad_parent.insert(e.to, (u, e.label.clone()));
+                    bad_origin.insert(e.to, orig);
+                    bad_order.push(e.to);
+                    q.push_back(e.to);
+                }
+            }
+        }
+    }
+
+    if bad_reach.is_empty() {
+        return None;
+    }
+
+    let build_stem = |target: usize| -> (Vec<usize>, Vec<String>) {
+        let orig = bad_origin[&target];
+        // Init ->* orig
+        let mut s_states = Vec::new();
+        let mut s_edges = Vec::new();
+        {
+            let mut rev_e = Vec::new();
+            let mut rev_s = Vec::new();
+            let mut cur = orig;
+            while cur != init {
+                if let Some((p, lbl)) = &init_parent[cur] {
+                    rev_s.push(cur);
+                    rev_e.push(lbl.clone());
+                    cur = *p;
+                } else {
+                    break;
+                }
+            }
+            s_states.push(init);
+            rev_s.reverse();
+            rev_e.reverse();
+            s_states.extend(rev_s);
+            s_edges.extend(rev_e);
+        }
+        // orig ->* target inside ¬goal
+        {
+            let mut rev_e = Vec::new();
+            let mut rev_s = Vec::new();
+            let mut cur = target;
+            while cur != orig {
+                if let Some((p, lbl)) = bad_parent.get(&cur) {
+                    rev_s.push(cur);
+                    rev_e.push(lbl.clone());
+                    cur = *p;
+                } else {
+                    break;
+                }
+            }
+            rev_s.reverse();
+            rev_e.reverse();
+            s_states.extend(rev_s);
+            s_edges.extend(rev_e);
+        }
+        (s_states, s_edges)
+    };
+
+    // 4. Case A: Fair stuttering / deadlock suffix at any `u in bad_reach`.
+    for &u in &bad_order {
+        let is_fair_terminal = if allow_stuttering {
+            // Valid TLA+ stuttering suffix u^ω iff NO WF/SF action is enabled at u.
+            !(0..fairness.len()).any(|fi| fc_enabled[fi][u])
+        } else {
+            // Strict non-stuttering deadlock iff u has no outgoing edges at all.
+            edges[u].is_empty()
+        };
+        if is_fair_terminal {
+            let (stem_states, stem_edges) = build_stem(u);
+            return Some(LassoCounterexample {
+                stem_states,
+                stem_edges,
+                cycle_states: vec![u],
+                cycle_edges: Vec::new(),
+                is_stuttering: true,
+            });
+        }
+    }
+
+    // 5. Case B: Emerson-Lei SCC fixed-point search for a fair non-trivial cycle inside `bad_reach`.
+    let mut work: VecDeque<BTreeSet<usize>> = VecDeque::new();
+    work.push_back(bad_reach);
+
+    while let Some(subset) = work.pop_front() {
+        let sccs = tarjan_nontrivial_sccs(&subset, edges, allow_stuttering);
+        for scc in sccs {
+            let mut taken_actions: BTreeSet<usize> = BTreeSet::new();
+            for &u in &scc {
+                for e in &edges[u] {
+                    if scc.contains(&e.to) && (!allow_stuttering || e.to != u) {
+                        taken_actions.insert(e.action_id);
+                    }
+                }
+            }
+
+            // Weak fairness check: if WF is enabled at ALL states in `scc` and never taken in `scc`,
+            // no subgraph of `scc` can satisfy this WF -> discard whole SCC.
+            let mut wf_rejected = false;
+            for (fi, fc) in fairness.iter().enumerate() {
+                if fc.kind == FairnessKind::Weak
+                    && taken_actions.is_disjoint(&fc.matching_actions)
+                    && scc.iter().all(|&u| fc_enabled[fi][u])
+                {
+                    wf_rejected = true;
+                    break;
+                }
+            }
+            if wf_rejected {
+                continue;
+            }
+
+            // Strong fairness check: if SF is never taken in `scc`, prune all states in `scc`
+            // where SF is enabled (visiting any of them infinitely often violates SF).
+            let mut sf_prune: BTreeSet<usize> = BTreeSet::new();
+            for (fi, fc) in fairness.iter().enumerate() {
+                if fc.kind == FairnessKind::Strong && taken_actions.is_disjoint(&fc.matching_actions)
+                {
+                    for &u in &scc {
+                        if fc_enabled[fi][u] {
+                            sf_prune.insert(u);
+                        }
+                    }
+                }
+            }
+            if !sf_prune.is_empty() {
+                let remaining: BTreeSet<usize> = scc.difference(&sf_prune).copied().collect();
+                let min_size = if allow_stuttering { 2 } else { 1 };
+                if remaining.len() >= min_size {
+                    work.push_back(remaining);
+                }
+                continue;
+            }
+
+            // Surviving SCC! Construct a concrete fair lasso counterexample!
+            let root = *scc
+                .iter()
+                .min_by_key(|&&u| init_dist[u])
+                .expect("non-empty scc");
+            let (stem_states, stem_edges) = build_stem(root);
+
+            enum Target {
+                State(usize),
+                Edge(usize, usize, String),
+            }
+            let mut targets: Vec<Target> = Vec::new();
+            for (fi, fc) in fairness.iter().enumerate() {
+                match fc.kind {
+                    FairnessKind::Weak => {
+                        if let Some(&w) = scc.iter().find(|&&u| !fc_enabled[fi][u]) {
+                            targets.push(Target::State(w));
+                        } else if let Some((a, b, lbl)) = scc.iter().find_map(|&u| {
+                            edges[u].iter().find_map(|e| {
+                                if scc.contains(&e.to)
+                                    && (!allow_stuttering || e.to != u)
+                                    && fc.matching_actions.contains(&e.action_id)
+                                {
+                                    Some((u, e.to, e.label.clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                        }) {
+                            targets.push(Target::Edge(a, b, lbl));
+                        }
+                    }
+                    FairnessKind::Strong => {
+                        if scc.iter().any(|&u| fc_enabled[fi][u]) {
+                            if let Some((a, b, lbl)) = scc.iter().find_map(|&u| {
+                                edges[u].iter().find_map(|e| {
+                                    if scc.contains(&e.to)
+                                        && (!allow_stuttering || e.to != u)
+                                        && fc.matching_actions.contains(&e.action_id)
+                                    {
+                                        Some((u, e.to, e.label.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }) {
+                                targets.push(Target::Edge(a, b, lbl));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut cycle_states = vec![root];
+            let mut cycle_edges = Vec::new();
+            let mut cur = root;
+            for tgt in targets {
+                match tgt {
+                    Target::State(w) => {
+                        for (lbl, nxt) in
+                            shortest_path_in_subset(cur, w, &scc, edges, allow_stuttering)
+                        {
+                            cycle_edges.push(lbl);
+                            cycle_states.push(nxt);
+                            cur = nxt;
+                        }
+                    }
+                    Target::Edge(a, b, lbl) => {
+                        for (plbl, nxt) in
+                            shortest_path_in_subset(cur, a, &scc, edges, allow_stuttering)
+                        {
+                            cycle_edges.push(plbl);
+                            cycle_states.push(nxt);
+                        }
+                        cycle_edges.push(lbl);
+                        cycle_states.push(b);
+                        cur = b;
+                    }
+                }
+            }
+            if cycle_edges.is_empty() {
+                if let Some(e) = edges[root]
+                    .iter()
+                    .find(|e| scc.contains(&e.to) && (!allow_stuttering || e.to != root))
+                {
+                    cycle_edges.push(e.label.clone());
+                    cycle_states.push(e.to);
+                    cur = e.to;
+                }
+            }
+            if cur != root {
+                for (lbl, nxt) in shortest_path_in_subset(cur, root, &scc, edges, allow_stuttering)
+                {
+                    cycle_edges.push(lbl);
+                    cycle_states.push(nxt);
+                }
+            }
+            return Some(LassoCounterexample {
+                stem_states,
+                stem_edges,
+                cycle_states,
+                cycle_edges,
+                is_stuttering: false,
+            });
+        }
+    }
+
+    None
+}
+
+// =========================================================================
 // Shared-MIR Executable `StateMachine` Model Checker (`@model_check(...)`)
 // =========================================================================
+
+#[derive(Debug, Clone)]
+enum FairnessTarget {
+    NameOrPred(String),
+    ExactEvent(String),
+}
+
+#[derive(Debug, Clone)]
+struct FairnessSpecItem {
+    kind: FairnessKind,
+    per_event: bool,
+    target: FairnessTarget,
+    span: Span,
+}
 
 struct ExecutableModelSpec {
     machine_name: String,
@@ -783,6 +1282,9 @@ struct ExecutableModelSpec {
     step_fn: String,
     invariants: Vec<String>,
     witnesses: Vec<String>,
+    eventually: Vec<String>,
+    leads_to: Vec<(String, String)>,
+    fairness: Vec<FairnessSpecItem>,
     max_states: usize,
     expect_violation: Option<String>,
     span: Span,
@@ -826,6 +1328,139 @@ fn attr_arg_name_list(expr: &Expr) -> Result<Vec<String>, (Span, String)> {
     }
 }
 
+fn format_attr_event_expr(expr: &Expr) -> Result<String, (Span, String)> {
+    match &expr.kind {
+        ExprKind::Int(n) => Ok(n.to_string()),
+        ExprKind::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
+        ExprKind::Str(s) => Ok(format!("{:?}", s)),
+        ExprKind::Ident(s) => Ok(s.clone()),
+        ExprKind::Unary { op: UnOp::Neg, expr: inner } => match &inner.kind {
+            ExprKind::Int(n) => Ok((-n).to_string()),
+            _ => Err((expr.span, "unsupported unary expr in `@model_check` event literal".into())),
+        },
+        ExprKind::Call { callee, args } => {
+            let cname = attr_arg_name(callee).ok_or_else(|| {
+                (callee.span, "expected variant name in `@model_check` event literal".into())
+            })?;
+            let short = cname.rsplit('.').next().unwrap_or(&cname);
+            let mut parts = Vec::with_capacity(args.len());
+            for a in args {
+                parts.push(format_attr_event_expr(&a.value)?);
+            }
+            Ok(format!("{}({})", short, parts.join(", ")))
+        }
+        ExprKind::Tuple(es) => {
+            let mut parts = Vec::with_capacity(es.len());
+            for e in es {
+                parts.push(format_attr_event_expr(e)?);
+            }
+            Ok(format!("({})", parts.join(", ")))
+        }
+        _ => Err((
+            expr.span,
+            "unsupported expression in `@model_check` fairness target".into(),
+        )),
+    }
+}
+
+fn parse_fairness_item(expr: &Expr, kind: FairnessKind) -> Result<FairnessSpecItem, (Span, String)> {
+    if let ExprKind::Call { callee, args } = &expr.kind {
+        if let ExprKind::Ident(cname) = &callee.kind {
+            if cname == "each" || cname == "forall" {
+                if args.len() != 1 {
+                    return Err((
+                        expr.span,
+                        format!("`{}(...)` in `@model_check` expects exactly 1 argument", cname),
+                    ));
+                }
+                let inner = &args[0].value;
+                if let Some(n) = attr_arg_name(inner) {
+                    return Ok(FairnessSpecItem {
+                        kind,
+                        per_event: true,
+                        target: FairnessTarget::NameOrPred(n),
+                        span: expr.span,
+                    });
+                }
+                let ev_str = format_attr_event_expr(inner)?;
+                return Ok(FairnessSpecItem {
+                    kind,
+                    per_event: true,
+                    target: FairnessTarget::ExactEvent(ev_str),
+                    span: expr.span,
+                });
+            }
+        }
+        let ev_str = format_attr_event_expr(expr)?;
+        return Ok(FairnessSpecItem {
+            kind,
+            per_event: false,
+            target: FairnessTarget::ExactEvent(ev_str),
+            span: expr.span,
+        });
+    }
+    if let Some(n) = attr_arg_name(expr) {
+        return Ok(FairnessSpecItem {
+            kind,
+            per_event: false,
+            target: FairnessTarget::NameOrPred(n),
+            span: expr.span,
+        });
+    }
+    Err((
+        expr.span,
+        "expected variant name, `each(Variant)`, `pred_fn`, or event literal in `weak_fair`/`strong_fair`".into(),
+    ))
+}
+
+fn parse_fairness_list(expr: &Expr, kind: FairnessKind) -> Result<Vec<FairnessSpecItem>, (Span, String)> {
+    match &expr.kind {
+        ExprKind::List(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(parse_fairness_item(e, kind)?);
+            }
+            Ok(out)
+        }
+        _ => Ok(vec![parse_fairness_item(expr, kind)?]),
+    }
+}
+
+fn parse_leads_to_pair(expr: &Expr) -> Result<(String, String), (Span, String)> {
+    match &expr.kind {
+        ExprKind::Tuple(es) if es.len() == 2 => {
+            let p = attr_arg_name(&es[0]).ok_or_else(|| {
+                (es[0].span, "`leads_to` trigger must be a 1-arg pure fn name".into())
+            })?;
+            let q = attr_arg_name(&es[1]).ok_or_else(|| {
+                (es[1].span, "`leads_to` goal must be a 1-arg pure fn name".into())
+            })?;
+            Ok((p, q))
+        }
+        _ => Err((
+            expr.span,
+            "`leads_to` entries must be 2-tuples `(trigger_fn, goal_fn)`".into(),
+        )),
+    }
+}
+
+fn parse_leads_to_list(expr: &Expr) -> Result<Vec<(String, String)>, (Span, String)> {
+    match &expr.kind {
+        ExprKind::List(elems) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for e in elems {
+                out.push(parse_leads_to_pair(e)?);
+            }
+            Ok(out)
+        }
+        ExprKind::Tuple(_) => Ok(vec![parse_leads_to_pair(expr)?]),
+        _ => Err((
+            expr.span,
+            "`leads_to` must be `[(trigger_fn, goal_fn), ...]`".into(),
+        )),
+    }
+}
+
 fn parse_model_check_attr(
     attr: &Attr,
     default_machine: Option<String>,
@@ -839,6 +1474,9 @@ fn parse_model_check_attr(
     let mut step_fn: Option<String> = None;
     let mut invariants: Vec<String> = Vec::new();
     let mut witnesses: Vec<String> = Vec::new();
+    let mut eventually: Vec<String> = Vec::new();
+    let mut leads_to: Vec<(String, String)> = Vec::new();
+    let mut fairness: Vec<FairnessSpecItem> = Vec::new();
     let mut max_states: usize = 50_000;
     let mut expect_violation: Option<String> = None;
 
@@ -881,6 +1519,18 @@ fn parse_model_check_attr(
             "witnesses" => {
                 witnesses = attr_arg_name_list(&arg.value)?;
             }
+            "eventually" => {
+                eventually = attr_arg_name_list(&arg.value)?;
+            }
+            "leads_to" => {
+                leads_to = parse_leads_to_list(&arg.value)?;
+            }
+            "weak_fair" | "wf" => {
+                fairness.extend(parse_fairness_list(&arg.value, FairnessKind::Weak)?);
+            }
+            "strong_fair" | "sf" => {
+                fairness.extend(parse_fairness_list(&arg.value, FairnessKind::Strong)?);
+            }
             "max_states" => {
                 if let ExprKind::Int(n) = arg.value.kind {
                     if n >= 1 {
@@ -902,7 +1552,7 @@ fn parse_model_check_attr(
                 expect_violation = Some(attr_arg_name(&arg.value).ok_or_else(|| {
                     (
                         arg.value.span,
-                        "`expect_violation` must be an invariant name or string".into(),
+                        "`expect_violation` must be an invariant/liveness property name or string".into(),
                     )
                 })?);
             }
@@ -948,6 +1598,9 @@ fn parse_model_check_attr(
         step_fn: resolved_step,
         invariants,
         witnesses,
+        eventually,
+        leads_to,
+        fairness,
         max_states,
         expect_violation,
         span: attr.span,
@@ -1043,6 +1696,7 @@ fn synthesize_record_where_helpers(program: &Program, target_records: &BTreeSet<
 fn check_executable_state_machines(program: &Program) -> Vec<ModelCheckCaseResult> {
     let mut fn_ret_names: BTreeMap<String, String> = BTreeMap::new();
     let mut fn_meta: BTreeMap<String, (bool, usize, Span)> = BTreeMap::new();
+    let mut known_enum_variants: BTreeSet<String> = BTreeSet::new();
     for item in &program.items {
         match item {
             Item::Fn(f) => {
@@ -1064,6 +1718,12 @@ fn check_executable_state_machines(program: &Program) -> Vec<ModelCheckCaseResul
                         };
                         fn_ret_names.insert(qname, rdisp);
                     }
+                }
+            }
+            Item::Enum(en) => {
+                for v in &en.variants {
+                    known_enum_variants.insert(v.name.clone());
+                    known_enum_variants.insert(format!("{}.{}", en.name, v.name));
                 }
             }
             _ => {}
@@ -1136,6 +1796,7 @@ fn check_executable_state_machines(program: &Program) -> Vec<ModelCheckCaseResul
                     &mir,
                     &spec,
                     &fn_meta,
+                    &known_enum_variants,
                     record_where_fns.get(&spec.machine_name).map(|v| v.as_slice()).unwrap_or(&[]),
                 ));
             }
@@ -1203,10 +1864,17 @@ fn check_mir_fn_ready(
     Ok((arity, span))
 }
 
+enum ResolvedFairnessMatcher {
+    Variant(String),
+    PredFn(String),
+    ExactEvent(String),
+}
+
 fn explore_mir_state_machine(
     mir: &tenon_mir::MirProgram,
     spec: &ExecutableModelSpec,
     fn_meta: &BTreeMap<String, (bool, usize, Span)>,
+    known_enum_variants: &BTreeSet<String>,
     record_where_fns: &[(String, String, Span)],
 ) -> ModelCheckCaseResult {
     let expect_violation = spec.expect_violation.is_some();
@@ -1265,6 +1933,110 @@ fn explore_mir_state_machine(
         }
     }
 
+    let mut eventually_fns: Vec<(String, Span)> = Vec::new();
+    for g in &spec.eventually {
+        match check_mir_fn_ready(mir, fn_meta, g, &[1], spec.span, "eventually") {
+            Ok((_, sp)) => eventually_fns.push((g.clone(), sp)),
+            Err((sp, msg)) => {
+                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+            }
+        }
+    }
+
+    let mut leads_to_fns: Vec<(String, String, Span)> = Vec::new();
+    for (p, q) in &spec.leads_to {
+        if let Err((sp, msg)) = check_mir_fn_ready(mir, fn_meta, p, &[1], spec.span, "leads_to trigger") {
+            return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+        }
+        let q_span = match check_mir_fn_ready(mir, fn_meta, q, &[1], spec.span, "leads_to goal") {
+            Ok((_, sp)) => sp,
+            Err((sp, msg)) => {
+                return unknown_case(&spec.machine_name, &spec.case_name, expect_violation, exp_inv, 0, sp, msg);
+            }
+        };
+        leads_to_fns.push((p.clone(), q.clone(), q_span));
+    }
+
+    // Fail-closed validation of all fairness targets BEFORE exploration!
+    let mut resolved_fairness: Vec<(FairnessKind, bool, String, ResolvedFairnessMatcher, Span)> =
+        Vec::new();
+    for fi in &spec.fairness {
+        match &fi.target {
+            FairnessTarget::NameOrPred(name) => {
+                if let Some((true, 1, _)) = fn_meta.get(name) {
+                    if let Err((sp, msg)) =
+                        check_mir_fn_ready(mir, fn_meta, name, &[1], fi.span, "fairness predicate")
+                    {
+                        return unknown_case(
+                            &spec.machine_name,
+                            &spec.case_name,
+                            expect_violation,
+                            exp_inv,
+                            0,
+                            sp,
+                            msg,
+                        );
+                    }
+                    resolved_fairness.push((
+                        fi.kind,
+                        fi.per_event,
+                        name.clone(),
+                        ResolvedFairnessMatcher::PredFn(name.clone()),
+                        fi.span,
+                    ));
+                } else if known_enum_variants.contains(name) {
+                    let short = name.rsplit('.').next().unwrap_or(name).to_string();
+                    resolved_fairness.push((
+                        fi.kind,
+                        fi.per_event,
+                        name.clone(),
+                        ResolvedFairnessMatcher::Variant(short),
+                        fi.span,
+                    ));
+                } else {
+                    return unknown_case(
+                        &spec.machine_name,
+                        &spec.case_name,
+                        expect_violation,
+                        exp_inv,
+                        0,
+                        fi.span,
+                        format!(
+                            "unknown fairness target `{}` in `@model_check` (expected declared enum variant or 1-arg `pure fn(Event) -> Bool`)",
+                            name
+                        ),
+                    );
+                }
+            }
+            FairnessTarget::ExactEvent(ev_str) => {
+                let vname = ev_str.split('(').next().unwrap_or(ev_str).trim();
+                if !known_enum_variants.contains(vname) {
+                    return unknown_case(
+                        &spec.machine_name,
+                        &spec.case_name,
+                        expect_violation,
+                        exp_inv,
+                        0,
+                        fi.span,
+                        format!(
+                            "unknown event variant `{}` in `@model_check` fairness literal `{}`",
+                            vname, ev_str
+                        ),
+                    );
+                }
+                resolved_fairness.push((
+                    fi.kind,
+                    fi.per_event,
+                    ev_str.clone(),
+                    ResolvedFairnessMatcher::ExactEvent(ev_str.clone()),
+                    fi.span,
+                ));
+            }
+        }
+    }
+
+    let has_liveness = !eventually_fns.is_empty() || !leads_to_fns.is_empty();
+
     let init_state = match tenon_mir::eval_mir_fn(mir, &spec.init_fn, &[]) {
         Ok(v) => v,
         Err(e) => {
@@ -1280,38 +2052,63 @@ fn explore_mir_state_machine(
         }
     };
 
-    let mut visited: BTreeSet<tenon_mir::MirValue> = BTreeSet::new();
-    let mut queue: VecDeque<(tenon_mir::MirValue, Vec<String>, Vec<String>, Vec<String>)> =
-        VecDeque::new();
-    let init_snap = init_state.format_tenon_expr();
-    visited.insert(init_state.clone());
-    queue.push_back((
-        init_state,
-        vec!["Init".into()],
-        Vec::new(),
-        vec![init_snap],
-    ));
+    // Indexed state graph with parent pointers (fast, zero per-edge trace cloning!)
+    let mut states: Vec<tenon_mir::MirValue> = vec![init_state.clone()];
+    let mut state_ids: BTreeMap<tenon_mir::MirValue, usize> = BTreeMap::new();
+    state_ids.insert(init_state, 0);
+    let mut parents: Vec<Option<(usize, String)>> = vec![None];
+    let mut edges: Vec<Vec<LabeledEdge>> = vec![Vec::new()];
+    let mut actions: Vec<tenon_mir::MirValue> = Vec::new();
+    let mut action_ids: BTreeMap<tenon_mir::MirValue, usize> = BTreeMap::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    queue.push_back(0);
 
     let mut witnesses_hit: BTreeSet<String> = BTreeSet::new();
     let mut truncated = false;
     let mut dropped_successors = 0usize;
 
+    let reconstruct_path =
+        |target_id: usize,
+         parents: &[Option<(usize, String)>],
+         states: &[tenon_mir::MirValue]|
+         -> (Vec<String>, Vec<String>, Vec<String>) {
+            let mut rev_ev = Vec::new();
+            let mut rev_st = Vec::new();
+            let mut cur = target_id;
+            while let Some((p, lbl)) = &parents[cur] {
+                rev_ev.push(lbl.clone());
+                rev_st.push(states[cur].format_tenon_expr());
+                cur = *p;
+            }
+            rev_ev.reverse();
+            rev_st.reverse();
+            let mut trace = Vec::with_capacity(rev_ev.len() + 1);
+            trace.push("Init".into());
+            trace.extend(rev_ev.iter().cloned());
+            let mut snaps = Vec::with_capacity(rev_st.len() + 1);
+            snaps.push(states[0].format_tenon_expr());
+            snaps.extend(rev_st);
+            (trace, rev_ev, snaps)
+        };
+
     let make_ce = |inv_name: String,
+                   aliases: &[String],
                    inv_span: Span,
                    trace: Vec<String>,
                    ev_exprs: Vec<String>,
+                   cycle_ev_exprs: Vec<String>,
                    snaps: Vec<String>,
                    explored: usize|
      -> ModelCheckCaseResult {
         let (passed, reason) = match &exp_inv {
             Some(expected) => {
-                if &inv_name == expected {
+                if &inv_name == expected || aliases.iter().any(|a| a == expected) {
                     (true, None)
                 } else {
                     (
                         false,
                         Some(format!(
-                            "violated invariant `{}`, but negative control expected `{}`",
+                            "violated property `{}`, but negative control expected `{}`",
                             inv_name, expected
                         )),
                     )
@@ -1320,7 +2117,7 @@ fn explore_mir_state_machine(
             None => (
                 false,
                 Some(format!(
-                    "executable state-machine invariant `{}` violated in `{}`",
+                    "executable state-machine property `{}` violated in `{}`",
                     inv_name, spec.machine_name
                 )),
             ),
@@ -1339,23 +2136,29 @@ fn explore_mir_state_machine(
             diagnostic_span: Some(inv_span),
             counterexample_trace: trace,
             counterexample_events: ev_exprs,
+            counterexample_cycle_events: cycle_ev_exprs,
             counterexample_states: snaps,
         }
     };
 
-    while let Some((state, trace, ev_exprs, snaps)) = queue.pop_front() {
+    while let Some(u) = queue.pop_front() {
+        let state = states[u].clone();
+
         // 1. Check all single-state invariants & record `where` clauses
         for (inv_disp, inv_fn, inv_span) in &state_invs {
             match tenon_mir::eval_mir_fn(mir, inv_fn, std::slice::from_ref(&state)) {
                 Ok(tenon_mir::MirValue::Bool(true)) => {}
                 Ok(tenon_mir::MirValue::Bool(false)) => {
+                    let (trace, ev_exprs, snaps) = reconstruct_path(u, &parents, &states);
                     return make_ce(
                         inv_disp.clone(),
+                        &[],
                         *inv_span,
                         trace,
                         ev_exprs,
+                        Vec::new(),
                         snaps,
-                        visited.len(),
+                        states.len(),
                     );
                 }
                 Ok(other) => {
@@ -1364,7 +2167,7 @@ fn explore_mir_state_machine(
                         &spec.case_name,
                         expect_violation,
                         exp_inv,
-                        visited.len(),
+                        states.len(),
                         *inv_span,
                         format!(
                             "invariant `{}` returned non-Bool `{}`",
@@ -1379,7 +2182,7 @@ fn explore_mir_state_machine(
                         &spec.case_name,
                         expect_violation,
                         exp_inv,
-                        visited.len(),
+                        states.len(),
                         *inv_span,
                         format!("MIR evaluation failed in invariant `{}`: {}", inv_disp, e),
                     );
@@ -1401,7 +2204,7 @@ fn explore_mir_state_machine(
                             &spec.case_name,
                             expect_violation,
                             exp_inv,
-                            visited.len(),
+                            states.len(),
                             *w_span,
                             format!(
                                 "witness `{}` returned non-Bool `{}`",
@@ -1416,7 +2219,7 @@ fn explore_mir_state_machine(
                             &spec.case_name,
                             expect_violation,
                             exp_inv,
-                            visited.len(),
+                            states.len(),
                             *w_span,
                             format!("MIR evaluation failed in witness `{}`: {}", w_fn, e),
                         );
@@ -1439,7 +2242,7 @@ fn explore_mir_state_machine(
                     &spec.case_name,
                     expect_violation,
                     exp_inv,
-                    visited.len(),
+                    states.len(),
                     spec.span,
                     format!(
                         "`events` function `{}` returned non-List `{}`",
@@ -1454,7 +2257,7 @@ fn explore_mir_state_machine(
                     &spec.case_name,
                     expect_violation,
                     exp_inv,
-                    visited.len(),
+                    states.len(),
                     spec.span,
                     format!("MIR evaluation failed in events `{}`: {}", spec.events_fn, e),
                 );
@@ -1476,7 +2279,7 @@ fn explore_mir_state_machine(
                         &spec.case_name,
                         expect_violation,
                         exp_inv,
-                        visited.len(),
+                        states.len(),
                         spec.span,
                         format!(
                             "MIR evaluation failed in `{}` on event `{}`: {}",
@@ -1492,13 +2295,6 @@ fn explore_mir_state_machine(
                     ..
                 } if variant == "Ok" && fields.len() == 1 => {
                     let next = fields.remove(0);
-                    let next_snap = next.format_tenon_expr();
-                    let mut next_trace = trace.clone();
-                    next_trace.push(ev_expr.clone());
-                    let mut next_evs = ev_exprs.clone();
-                    next_evs.push(ev_expr.clone());
-                    let mut next_snaps = snaps.clone();
-                    next_snaps.push(next_snap);
 
                     // Check all two-state action invariants `(prev, ev, next) -> Bool`
                     for (ainv_disp, ainv_fn, ainv_span) in &action_invs {
@@ -1509,13 +2305,20 @@ fn explore_mir_state_machine(
                         ) {
                             Ok(tenon_mir::MirValue::Bool(true)) => {}
                             Ok(tenon_mir::MirValue::Bool(false)) => {
+                                let (mut trace, mut evs, mut snaps) =
+                                    reconstruct_path(u, &parents, &states);
+                                trace.push(ev_expr.clone());
+                                evs.push(ev_expr.clone());
+                                snaps.push(next.format_tenon_expr());
                                 return make_ce(
                                     ainv_disp.clone(),
+                                    &[],
                                     *ainv_span,
-                                    next_trace,
-                                    next_evs,
-                                    next_snaps,
-                                    visited.len(),
+                                    trace,
+                                    evs,
+                                    Vec::new(),
+                                    snaps,
+                                    states.len(),
                                 );
                             }
                             Ok(other) => {
@@ -1524,7 +2327,7 @@ fn explore_mir_state_machine(
                                     &spec.case_name,
                                     expect_violation,
                                     exp_inv,
-                                    visited.len(),
+                                    states.len(),
                                     *ainv_span,
                                     format!(
                                         "action invariant `{}` returned non-Bool `{}`",
@@ -1539,7 +2342,7 @@ fn explore_mir_state_machine(
                                     &spec.case_name,
                                     expect_violation,
                                     exp_inv,
-                                    visited.len(),
+                                    states.len(),
                                     *ainv_span,
                                     format!(
                                         "MIR evaluation failed in action invariant `{}`: {}",
@@ -1550,14 +2353,37 @@ fn explore_mir_state_machine(
                         }
                     }
 
-                    if !visited.contains(&next) {
-                        if visited.len() >= spec.max_states {
+                    let v_id = if let Some(&existing) = state_ids.get(&next) {
+                        existing
+                    } else {
+                        if states.len() >= spec.max_states {
                             truncated = true;
                             dropped_successors += 1;
                             continue;
                         }
-                        visited.insert(next.clone());
-                        queue.push_back((next, next_trace, next_evs, next_snaps));
+                        let nid = states.len();
+                        state_ids.insert(next.clone(), nid);
+                        states.push(next);
+                        parents.push(Some((u, ev_expr.clone())));
+                        edges.push(Vec::new());
+                        queue.push_back(nid);
+                        nid
+                    };
+
+                    if has_liveness {
+                        let aid = if let Some(&a) = action_ids.get(&ev) {
+                            a
+                        } else {
+                            let na = actions.len();
+                            action_ids.insert(ev.clone(), na);
+                            actions.push(ev);
+                            na
+                        };
+                        edges[u].push(LabeledEdge {
+                            to: v_id,
+                            label: ev_expr,
+                            action_id: aid,
+                        });
                     }
                 }
                 tenon_mir::MirValue::Enum { variant, .. } if variant == "Err" => {
@@ -1569,7 +2395,7 @@ fn explore_mir_state_machine(
                         &spec.case_name,
                         expect_violation,
                         exp_inv,
-                        visited.len(),
+                        states.len(),
                         spec.span,
                         format!(
                             "`{}` must return `Result[Self, Rejection]` (`Ok`/`Err`), got `{}`",
@@ -1588,7 +2414,7 @@ fn explore_mir_state_machine(
             &spec.case_name,
             expect_violation,
             exp_inv,
-            visited.len(),
+            states.len(),
             spec.span,
             format!(
                 "executable StateMachine budget exhausted at {} states ({} unexplored successor edge(s) truncated); verdict is Unknown",
@@ -1597,7 +2423,204 @@ fn explore_mir_state_machine(
         );
     }
 
-    // Check reachability witnesses on safe exhaustive runs
+    // 5. True Tarjan-SCC / Emerson-Lei Fair-Cycle Liveness Verification (`eventually` & `leads_to`)
+    if has_liveness {
+        // Expand each fairness spec item into concrete existential or universal constraints.
+        let mut constraints: Vec<FairnessConstraint> = Vec::new();
+        for (kind, per_event, name, matcher, fspan) in &resolved_fairness {
+            let mut matching: BTreeSet<usize> = BTreeSet::new();
+            for (aid, act_val) in actions.iter().enumerate() {
+                let matched = match matcher {
+                    ResolvedFairnessMatcher::Variant(v) => matches!(
+                        act_val,
+                        tenon_mir::MirValue::Enum { variant, .. } if variant == v
+                    ),
+                    ResolvedFairnessMatcher::ExactEvent(s) => act_val.format_tenon_expr() == *s,
+                    ResolvedFairnessMatcher::PredFn(pfn) => {
+                        match tenon_mir::eval_mir_fn(mir, pfn, std::slice::from_ref(act_val)) {
+                            Ok(tenon_mir::MirValue::Bool(b)) => b,
+                            Ok(other) => {
+                                return unknown_case(
+                                    &spec.machine_name,
+                                    &spec.case_name,
+                                    expect_violation,
+                                    exp_inv,
+                                    states.len(),
+                                    *fspan,
+                                    format!(
+                                        "fairness predicate `{}` returned non-Bool `{}`",
+                                        pfn,
+                                        other.format_tenon_expr()
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                return unknown_case(
+                                    &spec.machine_name,
+                                    &spec.case_name,
+                                    expect_violation,
+                                    exp_inv,
+                                    states.len(),
+                                    *fspan,
+                                    format!(
+                                        "MIR evaluation failed in fairness predicate `{}`: {}",
+                                        pfn, e
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                };
+                if matched {
+                    matching.insert(aid);
+                }
+            }
+            if *per_event {
+                for aid in matching {
+                    constraints.push(FairnessConstraint {
+                        name: format!("{}:{}", name, actions[aid].format_tenon_expr()),
+                        kind: *kind,
+                        matching_actions: BTreeSet::from([aid]),
+                    });
+                }
+            } else {
+                constraints.push(FairnessConstraint {
+                    name: name.clone(),
+                    kind: *kind,
+                    matching_actions: matching,
+                });
+            }
+        }
+
+        let eval_state_mask = |fn_name: &str, fspan: Span| -> Result<Vec<bool>, ModelCheckCaseResult> {
+            let mut mask = Vec::with_capacity(states.len());
+            for st in &states {
+                match tenon_mir::eval_mir_fn(mir, fn_name, std::slice::from_ref(st)) {
+                    Ok(tenon_mir::MirValue::Bool(b)) => mask.push(b),
+                    Ok(other) => {
+                        return Err(unknown_case(
+                            &spec.machine_name,
+                            &spec.case_name,
+                            expect_violation,
+                            exp_inv.clone(),
+                            states.len(),
+                            fspan,
+                            format!(
+                                "liveness predicate `{}` returned non-Bool `{}`",
+                                fn_name,
+                                other.format_tenon_expr()
+                            ),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(unknown_case(
+                            &spec.machine_name,
+                            &spec.case_name,
+                            expect_violation,
+                            exp_inv.clone(),
+                            states.len(),
+                            fspan,
+                            format!("MIR evaluation failed in liveness predicate `{}`: {}", fn_name, e),
+                        ));
+                    }
+                }
+            }
+            Ok(mask)
+        };
+
+        let format_lasso = |lasso: LassoCounterexample| -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
+            let mut trace = vec!["Init".to_string()];
+            trace.extend(lasso.stem_edges.iter().cloned());
+            if lasso.is_stuttering {
+                trace.push("<STUTTER>".to_string());
+            } else {
+                trace.push("<CYCLE_START>".to_string());
+                trace.extend(lasso.cycle_edges.iter().cloned());
+                trace.push("<CYCLE_END>".to_string());
+            }
+            let mut snaps: Vec<String> = lasso
+                .stem_states
+                .iter()
+                .map(|&id| states[id].format_tenon_expr())
+                .collect();
+            if !lasso.is_stuttering {
+                for &id in lasso.cycle_states.iter().skip(1) {
+                    snaps.push(states[id].format_tenon_expr());
+                }
+            }
+            (trace, lasso.stem_edges, lasso.cycle_edges, snaps)
+        };
+
+        // 5a. Check `eventually = [goal_fn]` (`<> goal`)
+        for (goal_fn, gspan) in &eventually_fns {
+            let goal_mask = match eval_state_mask(goal_fn, *gspan) {
+                Ok(m) => m,
+                Err(res) => return res,
+            };
+            if let Some(lasso) = find_fair_liveness_counterexample(
+                states.len(),
+                0,
+                &edges,
+                &[0],
+                &goal_mask,
+                &constraints,
+                true,
+            ) {
+                let (trace, stem_evs, cycle_evs, snaps) = format_lasso(lasso);
+                let prop_name = format!("eventually::{}", goal_fn);
+                return make_ce(
+                    prop_name,
+                    &[goal_fn.clone()],
+                    *gspan,
+                    trace,
+                    stem_evs,
+                    cycle_evs,
+                    snaps,
+                    states.len(),
+                );
+            }
+        }
+
+        // 5b. Check `leads_to = [(trig_fn, goal_fn)]` (`trig ~> goal`)
+        for (trig_fn, goal_fn, gspan) in &leads_to_fns {
+            let trig_mask = match eval_state_mask(trig_fn, *gspan) {
+                Ok(m) => m,
+                Err(res) => return res,
+            };
+            let goal_mask = match eval_state_mask(goal_fn, *gspan) {
+                Ok(m) => m,
+                Err(res) => return res,
+            };
+            let start_states: Vec<usize> = (0..states.len())
+                .filter(|&u| trig_mask[u] && !goal_mask[u])
+                .collect();
+            if let Some(lasso) = find_fair_liveness_counterexample(
+                states.len(),
+                0,
+                &edges,
+                &start_states,
+                &goal_mask,
+                &constraints,
+                true,
+            ) {
+                let (trace, stem_evs, cycle_evs, snaps) = format_lasso(lasso);
+                let short_pair = format!("{}~>{}", trig_fn, goal_fn);
+                let prop_name = format!("leads_to::{}", short_pair);
+                return make_ce(
+                    prop_name,
+                    &[short_pair, goal_fn.clone()],
+                    *gspan,
+                    trace,
+                    stem_evs,
+                    cycle_evs,
+                    snaps,
+                    states.len(),
+                );
+            }
+        }
+    }
+
+    // 6. Check reachability witnesses on safe exhaustive runs
     if !expect_violation {
         for (w_fn, w_span) in &witness_fns {
             if !witnesses_hit.contains(w_fn) {
@@ -1607,18 +2630,19 @@ fn explore_mir_state_machine(
                     expect_violation: false,
                     passed: false,
                     verdict: ModelCheckVerdict::CounterexampleFound,
-                    states_explored: visited.len(),
+                    states_explored: states.len(),
                     violated_invariant: Some(format!("witness::{}", w_fn)),
                     expected_invariant: None,
                     fault_traversed: None,
                     reason: Some(format!(
                         "reachability witness `{}` was NEVER satisfied across all {} reachable states",
                         w_fn,
-                        visited.len()
+                        states.len()
                     )),
                     diagnostic_span: Some(*w_span),
                     counterexample_trace: Vec::new(),
                     counterexample_events: Vec::new(),
+                    counterexample_cycle_events: Vec::new(),
                     counterexample_states: Vec::new(),
                 };
             }
@@ -1629,9 +2653,9 @@ fn explore_mir_state_machine(
         (
             false,
             Some(format!(
-                "negative control expected violation of `{}`, but all {} reachable states satisfied every invariant",
+                "negative control expected violation of `{}`, but all {} reachable states satisfied every safety and liveness property",
                 expected,
-                visited.len()
+                states.len()
             )),
             Some(spec.span),
         )
@@ -1645,7 +2669,7 @@ fn explore_mir_state_machine(
         expect_violation,
         passed,
         verdict: ModelCheckVerdict::ExhaustiveInModel,
-        states_explored: visited.len(),
+        states_explored: states.len(),
         violated_invariant: None,
         expected_invariant: exp_inv,
         fault_traversed: if expect_violation { Some(false) } else { None },
@@ -1653,6 +2677,7 @@ fn explore_mir_state_machine(
         diagnostic_span: span,
         counterexample_trace: Vec::new(),
         counterexample_events: Vec::new(),
+        counterexample_cycle_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }
@@ -2280,6 +3305,7 @@ where
                 diagnostic_span: None,
                 counterexample_trace: trace,
                 counterexample_events: Vec::new(),
+                counterexample_cycle_events: Vec::new(),
                 counterexample_states: Vec::new(),
             };
         }
@@ -2310,6 +3336,7 @@ where
         diagnostic_span: None,
         counterexample_trace: Vec::new(),
         counterexample_events: Vec::new(),
+        counterexample_cycle_events: Vec::new(),
         counterexample_states: Vec::new(),
     }
 }
@@ -2379,9 +3406,8 @@ pub struct LivenessCheckResult {
     pub counterexample_trace: Vec<String>,
 }
 
-/// Checks temporal liveness `P ~> Q` (`leads_to` / `eventually`):
-/// From every reachable state satisfying `trigger(s)`, there MUST exist a finite path
-/// reaching a state satisfying `goal(s)` (no deadlock or inescapable livelock trap!).
+/// Checks temporal liveness `P ~> Q` (`leads_to` / `eventually`) using true Tarjan-SCC cycle
+/// and deadlock detection (never falsely passing on infinite self-loops or cycles in `¬Q`!).
 pub fn check_liveness_leads_to<S, Trig, Goal, Trans>(
     property: &str,
     init: S,
@@ -2395,68 +3421,77 @@ where
     Goal: Fn(&S) -> bool,
     Trans: Fn(&S) -> Vec<(String, S)>,
 {
-    let mut visited: BTreeSet<S> = BTreeSet::new();
-    let mut traces: BTreeMap<S, Vec<String>> = BTreeMap::new();
-    let mut edges: BTreeMap<S, Vec<S>> = BTreeMap::new();
-    let mut queue: VecDeque<S> = VecDeque::new();
-    visited.insert(init.clone());
-    traces.insert(init.clone(), vec!["Init".into()]);
-    queue.push_back(init);
+    let mut states: Vec<S> = vec![init.clone()];
+    let mut state_ids: BTreeMap<S, usize> = BTreeMap::new();
+    state_ids.insert(init, 0);
+    let mut edges: Vec<Vec<LabeledEdge>> = vec![Vec::new()];
+    let mut action_ids: BTreeMap<String, usize> = BTreeMap::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    queue.push_back(0);
 
-    while let Some(st) = queue.pop_front() {
-        let mut outs = Vec::new();
-        let tr = traces.get(&st).cloned().unwrap_or_default();
+    while let Some(u) = queue.pop_front() {
+        let st = states[u].clone();
         for (lbl, nxt) in transitions(&st) {
-            outs.push(nxt.clone());
-            if visited.insert(nxt.clone()) {
-                let mut nt = tr.clone();
-                nt.push(lbl);
-                traces.insert(nxt.clone(), nt);
-                queue.push_back(nxt);
-            }
-        }
-        edges.insert(st, outs);
-    }
-
-    // Reverse-BFS from all goal states to find every state that can eventually reach `goal`.
-    let mut rev: BTreeMap<S, Vec<S>> = BTreeMap::new();
-    for (u, vs) in &edges {
-        for v in vs {
-            rev.entry(v.clone()).or_default().push(u.clone());
-        }
-    }
-    let mut can_reach_goal: BTreeSet<S> = BTreeSet::new();
-    let mut rq: VecDeque<S> = VecDeque::new();
-    for st in &visited {
-        if goal(st) {
-            can_reach_goal.insert(st.clone());
-            rq.push_back(st.clone());
-        }
-    }
-    while let Some(cur) = rq.pop_front() {
-        if let Some(preds) = rev.get(&cur) {
-            for p in preds {
-                if can_reach_goal.insert(p.clone()) {
-                    rq.push_back(p.clone());
-                }
-            }
-        }
-    }
-
-    for st in &visited {
-        if trigger(st) && !can_reach_goal.contains(st) {
-            return LivenessCheckResult {
-                property: property.to_string(),
-                passed: false,
-                states_checked: visited.len(),
-                counterexample_trace: traces.get(st).cloned().unwrap_or_default(),
+            let v = if let Some(&id) = state_ids.get(&nxt) {
+                id
+            } else {
+                let nid = states.len();
+                state_ids.insert(nxt.clone(), nid);
+                states.push(nxt);
+                edges.push(Vec::new());
+                queue.push_back(nid);
+                nid
             };
+            let aid = if let Some(&a) = action_ids.get(&lbl) {
+                a
+            } else {
+                let na = action_ids.len();
+                action_ids.insert(lbl.clone(), na);
+                na
+            };
+            edges[u].push(LabeledEdge {
+                to: v,
+                label: lbl,
+                action_id: aid,
+            });
         }
     }
+
+    let goal_mask: Vec<bool> = states.iter().map(&goal).collect();
+    let start_states: Vec<usize> = (0..states.len())
+        .filter(|&u| trigger(&states[u]) && !goal_mask[u])
+        .collect();
+
+    if let Some(lasso) = find_fair_liveness_counterexample(
+        states.len(),
+        0,
+        &edges,
+        &start_states,
+        &goal_mask,
+        &[],
+        false,
+    ) {
+        let mut trace = vec!["Init".to_string()];
+        trace.extend(lasso.stem_edges);
+        if lasso.is_stuttering {
+            trace.push("<DEADLOCK>".to_string());
+        } else {
+            trace.push("<CYCLE_START>".to_string());
+            trace.extend(lasso.cycle_edges);
+            trace.push("<CYCLE_END>".to_string());
+        }
+        return LivenessCheckResult {
+            property: property.to_string(),
+            passed: false,
+            states_checked: states.len(),
+            counterexample_trace: trace,
+        };
+    }
+
     LivenessCheckResult {
         property: property.to_string(),
         passed: true,
-        states_checked: visited.len(),
+        states_checked: states.len(),
         counterexample_trace: Vec::new(),
     }
 }
