@@ -80,6 +80,10 @@ pub fn gpu_buf_read_bytes(h Int, byte_off Int, count Int) Bytes {
     out
 }
 
+pub fn gpu_buf_write_bytes(h Int, byte_off Int, data Bytes) {
+    let _ = unsafe { tn_gpu_buf_write(h, byte_off, bytes_ptr(data), bytes_len(data)) }
+}
+
 pub fn gpu_write_file_bytes(path Text, data Bytes) Bool {
     unsafe { tn_gpu_file_write(text_cstr_ptr(path), bytes_ptr(data), bytes_len(data)) != 0 }
 }
@@ -151,6 +155,46 @@ pub record AiPipelines {
     whisper_embed_f16  Int
     gemv_f16           Int
     gemv_f16_f32       Int
+    // Part D: Kokoro-82M TTS (FP32 + Hardware MMA Dilated Conv1d)
+    albert_embed_f32       Int
+    embed_f32              Int
+    layernorm_f32          Int
+    adalayernorm_f32       Int
+    gelu_tanh_f32          Int
+    leaky_relu_f32         Int
+    concat_style_f32       Int
+    concat4_f32            Int
+    gather_rows_f32        Int
+    dur_sigmoid_sum_f32    Int
+    add3_scale_f32         Int
+    reflect_pad_left1_f32  Int
+    gemm_f32               Int
+    gemv_f32               Int
+    mha_d64_f32            Int
+    transpose_2d_f32       Int
+    bilstm_recur_f32       Int
+    adain_stats_f32        Int
+    adain_lrelu_f32        Int
+    adain_snake_pad_f16    Int
+    adain_snake_f32        Int
+    conv1d_f32             Int
+    transpose_conv1d_w_f16 Int
+    conv1d_dilated_mma     Int
+    dw_convt1d_k3_s2_f32   Int
+    upsample2x_1d_f32      Int
+    transpose_convt1d_w_f32 Int
+    conv_transpose1d_f32   Int
+    sinegen_phase_f32      Int
+    sinegen_source_f32     Int
+    kokoro_stft_f32         Int
+    kokoro_istft_f32        Int
+    kokoro_spec_phase_f32   Int
+    adain_stats_p1_f32      Int
+    adain_mean_reduce_f32   Int
+    adain_stats_p2_f32      Int
+    adain_var_reduce_f32    Int
+    conv1d_tiled_f32        Int
+    convt1d_tiled_f32       Int
 }
 
 /// Compiles ALL pure-Tenon `@kernel` compute shaders emitted by Tenon's own `gpu_embedded_msl()`!
@@ -227,8 +271,47 @@ pub fn ai_compile_pipelines() Result[AiPipelines, Text] {
         whisper_embed_f16  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_whisper_embed_f16")) },
         gemv_f16           = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f16")) },
         gemv_f16_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f16_f32")) },
+        albert_embed_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_albert_embed_f32")) },
+        embed_f32              = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_embed_f32")) },
+        layernorm_f32          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_layernorm_f32")) },
+        adalayernorm_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adalayernorm_f32")) },
+        gelu_tanh_f32          = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gelu_tanh_f32")) },
+        leaky_relu_f32         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_leaky_relu_f32")) },
+        concat_style_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_concat_style_f32")) },
+        concat4_f32            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_concat4_f32")) },
+        gather_rows_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gather_rows_f32")) },
+        dur_sigmoid_sum_f32    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_dur_sigmoid_sum_f32")) },
+        add3_scale_f32         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_add3_scale_f32")) },
+        reflect_pad_left1_f32  = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_reflect_pad_left1_f32")) },
+        gemm_f32               = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemm_f32")) },
+        gemv_f32               = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_gemv_f32")) },
+        mha_d64_f32            = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_mha_d64_f32")) },
+        transpose_2d_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_2d_f32")) },
+        bilstm_recur_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_bilstm_recur_f32")) },
+        adain_stats_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_stats_f32")) },
+        adain_lrelu_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_lrelu_f32")) },
+        adain_snake_pad_f16    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_snake_pad_f16")) },
+        adain_snake_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_snake_f32")) },
+        conv1d_f32             = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv1d_f32")) },
+        transpose_conv1d_w_f16 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_conv1d_w_f16")) },
+        conv1d_dilated_mma     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv1d_dilated_mma")) },
+        dw_convt1d_k3_s2_f32   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_dw_conv_transpose1d_k3_s2_f32")) },
+        upsample2x_1d_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_upsample2x_1d_f32")) },
+        transpose_convt1d_w_f32 = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_transpose_convt1d_w_f32")) },
+        conv_transpose1d_f32   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv_transpose1d_f32")) },
+        sinegen_phase_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_sinegen_phase_f32")) },
+        sinegen_source_f32     = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_sinegen_source_f32")) },
+        kokoro_stft_f32         = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_kokoro_stft_f32")) },
+        kokoro_istft_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_kokoro_istft_f32")) },
+        kokoro_spec_phase_f32   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_kokoro_spec_phase_f32")) },
+        adain_stats_p1_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_stats_p1_f32")) },
+        adain_mean_reduce_f32   = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_mean_reduce_f32")) },
+        adain_stats_p2_f32      = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_stats_p2_f32")) },
+        adain_var_reduce_f32    = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_adain_var_reduce_f32")) },
+        conv1d_tiled_f32        = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv1d_tiled_f32")) },
+        convt1d_tiled_f32       = unsafe { tn_gpu_pipe_get(lib, text_cstr_ptr("k_conv_transpose1d_tiled_f32")) },
     }
-    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 {
+    if p.q8_0_gemv == 0 || p.q8_0_gemm_mma == 0 || p.q8_0_gemm_batch_mma == 0 || p.paged_gqa_decode == 0 || p.paged_gqa_prefill == 0 || p.gemm_f16 == 0 || p.gemm_f16_small == 0 || p.wino_w_trans == 0 || p.conv2d_nhwc_direct == 0 || p.flash_attn_d64 == 0 || p.gn_nhwc_stats == 0 || p.whisper_mel_s1 == 0 || p.conv1d_f16 == 0 || p.gelu_exact_f16 == 0 || p.gemv_f16 == 0 || p.gemv_f16_f32 == 0 || p.albert_embed_f32 == 0 || p.gemm_f32 == 0 || p.bilstm_recur_f32 == 0 || p.conv1d_dilated_mma == 0 || p.kokoro_istft_f32 == 0 || p.adain_stats_p1_f32 == 0 || p.conv1d_tiled_f32 == 0 || p.convt1d_tiled_f32 == 0 {
         return Err("One or more Tenon @kernel Metal pipelines failed to build")
     }
     Ok(p)
