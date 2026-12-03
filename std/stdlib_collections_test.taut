@@ -21,13 +21,18 @@ import "std/os/path.taut"
 import "std/time/time.taut"
 
 pub fn test_core_and_list() Int {
-    assert clamp_int(-5, 0, 10) == 0
-    assert clamp_int(25, 0, 10) == 10
-    assert clamp_int(7, 0, 10) == 7
+    assert clamp(-5, 0, 10) == 0
+    assert clamp(25, 0, 10) == 10
+    assert clamp(7, 0, 10) == 7
     assert signum_int(-42) == -1
     assert signum_int(0) == 0
     assert signum_int(99) == 1
-    assert abs_int(-17) == 17
+    assert abs(-17) == 17
+    assert abs(-3.5) == 3.5
+    assert min(3, 9) == 3 && max(3, 9) == 9
+    assert min(1.5, 4.5) == 1.5 && max(1.5, 4.5) == 4.5
+    assert sum([1, 2, 3, 4]) == 10
+    assert approx_eq(sum([1.5, 2.5, 3.0]), 7.0, 0.000001)
 
     // Ord & Option/Result helpers
     assert (3).cmp(5) < 0
@@ -374,20 +379,22 @@ pub fn test_math_text_path_time() Int {
     assert mod_euclid(-7, 3) == 2
     assert midpoint(10, 20) == 15
     assert bit_count(255) == 8
-    assert approx_eq(sqrt_float(2.0), SQRT2, 0.000000000001)
-    assert approx_eq(sqrt_float(1000000.0), 1000.0, 0.000000001)
-    assert floor_float(-2.3) == -3.0 && ceil_float(-2.3) == -2.0
-    assert round_float(2.6) == 3.0 && round_float(-2.6) == -3.0
-    assert floor_float(1.0e20) == 1.0e20 && floor_float(-1.0e20) == -1.0e20
-    assert ceil_float(1.0e20) == 1.0e20 && ceil_float(-1.0e20) == -1.0e20
-    assert round_float(1.0e20) == 1.0e20 && round_float(-1.0e20) == -1.0e20
-    assert floor_float(4503599627370496.0) == 4503599627370496.0
-    assert round_float(4503599627370495.5) == 4503599627370496.0
-    assert round_float(0.49999999999999994) == 0.0
-    assert round_float(-0.49999999999999994) == 0.0
-    assert round_float(0.5) == 1.0 && round_float(-0.5) == -1.0
-    assert approx_eq(mean_float([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
-    assert approx_eq(variance_float([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
+    assert approx_eq(sqrt(2.0), SQRT2, 0.000000000001)
+    assert approx_eq(sqrt(1000000.0), 1000.0, 0.000000001)
+    assert approx_eq(sqrt(9), 3.0, 0.000000001)
+    assert floor(-2.3) == -3.0 && ceil(-2.3) == -2.0
+    assert round(2.6) == 3.0 && round(-2.6) == -3.0
+    assert floor(1.0e20) == 1.0e20 && floor(-1.0e20) == -1.0e20
+    assert ceil(1.0e20) == 1.0e20 && ceil(-1.0e20) == -1.0e20
+    assert round(1.0e20) == 1.0e20 && round(-1.0e20) == -1.0e20
+    assert floor(4503599627370496.0) == 4503599627370496.0
+    assert round(4503599627370495.5) == 4503599627370496.0
+    assert round(0.49999999999999994) == 0.0
+    assert round(-0.49999999999999994) == 0.0
+    assert round(0.5) == 1.0 && round(-0.5) == -1.0
+    assert approx_eq(mean([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
+    assert approx_eq(mean([2, 4, 6, 8]).unwrap_or(0.0), 5.0, 0.000001)
+    assert approx_eq(variance([2.0, 4.0, 6.0, 8.0]).unwrap_or(0.0), 5.0, 0.000001)
 
     // Text
     assert "  hello  ".trim_start() == "hello  "
@@ -443,6 +450,6 @@ pub fn main() Int {
     ok += test_algo_and_rng()
     ok += test_ordered_map_lru_store_bytes()
     ok += test_math_text_path_time()
-    let _ = print_int(ok)
+    print(ok)
     ok
 }

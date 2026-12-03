@@ -214,7 +214,7 @@ pub pure fn dp_allreduce_train_step(
         while rr < world_size {
             let idx = rr * dw_count + chk
             if idx >= 0 && idx < len(synced_dw) {
-                let diff = abs_float(synced_dw[idx] - base_g)
+                let diff = abs(synced_dw[idx] - base_g)
                 if diff > max_skew { max_skew = diff }
             }
             rr += 1

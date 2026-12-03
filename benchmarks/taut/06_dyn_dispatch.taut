@@ -46,6 +46,6 @@ pub fn main() Int {
         acc = ops[i & 3].apply(acc)
         i += 1
     }
-    let _ = print_int(acc)
+    print(acc)
     0
 }

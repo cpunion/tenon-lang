@@ -416,7 +416,7 @@ fn mark_escapes_expr(
                 ExprKind::Ident(n)
                     if matches!(
                         n.as_str(),
-                        "len" | "bytes_len" | "bytes_get" | "byte_at" | "print_int"
+                        "len" | "bytes_len" | "bytes_get" | "byte_at" | "print" | "print_int"
                     )
             );
             if is_borrowing_builtin {

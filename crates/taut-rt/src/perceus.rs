@@ -654,6 +654,31 @@ pub extern "C" fn taut_rt_print_int(val: i64) -> i64 {
     val
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_float(bits: i64) -> i64 {
+    let v = f64::from_bits(bits as u64);
+    let clean = if v == 0.0 { 0.0 } else { v };
+    println!("{}", clean);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_bool(val: i64) -> i64 {
+    println!("{}", if val != 0 { "true" } else { "false" });
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_text(ptr: i64) -> i64 {
+    use std::io::Write;
+    let bytes = read_text_bytes(ptr);
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
+    0
+}
+
 #[repr(C)]
 pub(crate) struct ObjHeader {
     pub(crate) rc: AtomicUsize,

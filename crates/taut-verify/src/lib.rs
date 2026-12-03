@@ -9065,4 +9065,217 @@ pub pure fn driver() Int {
             );
         }
     }
+
+    #[test]
+    fn static_function_and_method_overloading_and_polymorphic_print() {
+        // 1. Free function overloads by parameter type + arity, method overloads in `impl`,
+        //    named + default args with overloads, L0/SMT contracts on resolved overloads,
+        //    and built-in polymorphic `print(...)` on Int/Float/Bool/Text.
+        let ok_prog = parse(r#"
+pub pure fn abs(n Int) Int
+    ensures result >= 0
+{
+    if n < 0 { -n } else { n }
+}
+
+pub pure fn abs(x Float) Float {
+    if x < 0.0 { -x } else { x }
+}
+
+pub pure fn min(a Int, b Int) Int
+    ensures result <= a && result <= b
+{
+    if a <= b { a } else { b }
+}
+
+pub pure fn min(a Float, b Float) Float {
+    if a <= b { a } else { b }
+}
+
+pub pure fn max(a Int, b Int) Int
+    ensures result >= a && result >= b
+{
+    if a >= b { a } else { b }
+}
+
+pub pure fn max(a Float, b Float) Float {
+    if a >= b { a } else { b }
+}
+
+pub pure fn clamp(x Int, lo Int, hi Int) Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub pure fn clamp(x Float, lo Float, hi Float) Float
+    requires lo <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub pure fn sum(xs List[Int]) Int {
+    var acc = 0
+    var i = 0
+    while i < len(xs) {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+pub pure fn sum(xs List[Float]) Float {
+    var acc = 0.0
+    var i = 0
+    while i < len(xs) {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+pub record TensorBox {
+    rows Int
+    cols Int
+    vals List[Float]
+}
+
+pub pure fn tensor(data List[Float]) TensorBox {
+    TensorBox { rows = 1, cols = len(data), vals = data }
+}
+
+pub pure fn tensor(rows Int, cols Int, data List[Float]) TensorBox {
+    TensorBox { rows = rows, cols = cols, vals = data }
+}
+
+pub record Scaler {
+    factor Int
+}
+
+impl Scaler {
+    pub pure fn scale(self, x Int, offset Int = 0) Int {
+        self.factor * x + offset
+    }
+
+    pub pure fn scale(self, x Float, offset Float = 0.0) Float {
+        int_to_float(self.factor) * x + offset
+    }
+
+    pub pure fn make(x Int) Scaler {
+        Scaler { factor = x }
+    }
+
+    pub pure fn make(a Int, b Int) Scaler {
+        Scaler { factor = a + b }
+    }
+}
+
+pub type NonNeg = Int where self >= 0
+pub type Clamped010 = Int where 0 <= self && self <= 10
+
+pub fn driver() Int {
+    let a NonNeg = abs(-7)
+    let af Float = abs(-2.5)
+    let m1 = min(10, 4)
+    let m2 = max(10, 4)
+    let mf = min(1.5, 2.5) + max(1.5, 2.5)
+    let c Clamped010 = clamp(99, 0, 10)
+    let cf = clamp(3.5, 0.0, 2.0)
+    let si = sum([1, 2, 3, 4])
+    let sf = sum([1.0, 2.5, 3.5])
+    let t1 = tensor([1.0, 2.0, 3.0])
+    let t2 = tensor(2, 2, [1.0, 2.0, 3.0, 4.0])
+    let s1 = Scaler.make(3)
+    let s2 = Scaler.make(1, 2)
+    let v1 = s1.scale(5, offset=2)
+    let v2 = s2.scale(2.5)
+    print(a)
+    print(af + mf + cf + sf + v2)
+    print(true)
+    print("hello taut")
+    a + m1 + m2 + c + si + t1.cols + t2.rows + v1
+}
+"#).unwrap();
+        let rep = check_program(&ok_prog);
+        assert!(rep.ok, "overloading + polymorphic print must verify: {:?}", rep.diagnostics);
+
+        // 2. Contract violation on resolved overload (`clamp(5, 10, 2)` violates `lo <= hi`) MUST emit E0440
+        let bad_contract = parse(r#"
+pub pure fn clamp(x Int, lo Int, hi Int) Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+pub pure fn clamp(x Float, lo Float, hi Float) Float
+    requires lo <= hi
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+pub pure fn bad() Int {
+    clamp(5, 10, 2)
+}
+"#).unwrap();
+        let bc_rep = check_program(&bad_contract);
+        assert!(
+            !bc_rep.ok && bc_rep.diagnostics.iter().any(|d| d.code == "E0440"),
+            "contract violation on resolved overload MUST emit E0440, got: {:?}",
+            bc_rep.diagnostics
+        );
+
+        // 3. Negative controls: duplicate signature, no matching overload, ambiguous overload, bad print type/arity
+        for (label, bad_src, expected_code) in [
+            (
+                "exact duplicate free fn signature",
+                "pub pure fn dup(x Int) Int { x }\npub pure fn dup(y Int) Int { y + 1 }\n",
+                "E0202",
+            ),
+            (
+                "exact duplicate refinement-erased signature",
+                "pub type Pos = Int where self >= 1\npub pure fn dup(x Int) Int { x }\npub pure fn dup(x Pos) Int { x }\n",
+                "E0202",
+            ),
+            (
+                "exact duplicate impl method signature",
+                "pub record Boxed { v Int }\nimpl Boxed { pub pure fn f(self, x Int) Int { x }\npub pure fn f(self, y Int) Int { y } }\n",
+                "E0202",
+            ),
+            (
+                "no matching overload",
+                "pub pure fn pick(x Int) Int { x }\npub pure fn pick(x Float) Float { x }\npub pure fn bad() Int { pick(true); 0 }\n",
+                "E0202",
+            ),
+            (
+                "ambiguous overload with default args",
+                "pub pure fn amb(a Int, b Int = 1) Int { a + b }\npub pure fn amb(a Int, c Float = 1.0) Int { a }\npub pure fn bad() Int { amb(5) }\n",
+                "E0202",
+            ),
+            (
+                "ambiguous generic vs specialized overload",
+                "pub pure fn pick[T](a T, b Int) Int { b }\npub pure fn pick[T](a Int, b T) Int { a }\npub pure fn bad() Int { pick(1, 2) }\n",
+                "E0202",
+            ),
+            (
+                "builtin print rejects unsupported record type",
+                "pub record Foo { x Int }\npub fn bad() { print(Foo { x = 1 }) }\n",
+                "E0205",
+            ),
+            (
+                "builtin print rejects wrong arity",
+                "pub fn bad() { print(1, 2) }\n",
+                "E0202",
+            ),
+        ] {
+            let p = parse(bad_src).unwrap();
+            let r = check_program(&p);
+            assert!(
+                !r.ok && r.diagnostics.iter().any(|d| d.code == expected_code),
+                "case `{}` must fail with {}, got: {:?}",
+                label,
+                expected_code,
+                r.diagnostics
+            );
+        }
+    }
 }

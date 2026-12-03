@@ -428,6 +428,8 @@ pub struct L0Env {
     pub proved_calls: BTreeSet<String>,
     /// Pure function declarations available for bounded CTFE and ensures summaries.
     pub pure_fns: BTreeMap<String, FnDecl>,
+    /// Overloaded pure function declarations (`name -> [overloads]`) for L0 CTFE & summaries.
+    pub pure_fn_overloads: BTreeMap<String, Vec<FnDecl>>,
     /// Refined type alias predicates available for callee return-type summaries.
     pub type_aliases: BTreeMap<String, TypeAliasDecl>,
     /// Higher-order function parameter/local return types (`f -> RetTy`) for L0 refinement summaries.
@@ -442,6 +444,139 @@ pub enum L0Result {
 }
 
 impl L0Env {
+    fn is_bool_type(&self, ty: &TypeExpr) -> bool {
+        let mut cur = ty;
+        for _ in 0..8 {
+            if let TypeExpr::Named { name, args, .. } = cur {
+                if args.is_empty() && name == "Bool" {
+                    return true;
+                }
+                if let Some(a) = self.type_aliases.get(name) {
+                    cur = &a.base;
+                    continue;
+                }
+            }
+            break;
+        }
+        false
+    }
+
+    fn expr_is_bool_like(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Bool(_) => true,
+            ExprKind::Ident(v) => self.bools.contains_key(v),
+            ExprKind::Unary { op: UnOp::Not, .. } => true,
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or | BinOp::Implies
+            ),
+            _ => false,
+        }
+    }
+
+    fn expr_is_float_like(&self, expr: &Expr, self_var: Option<&str>) -> bool {
+        if self.expr_float_prec(expr, self_var).is_some() {
+            return true;
+        }
+        match &expr.kind {
+            ExprKind::Float(_) => true,
+            ExprKind::Ident(v) => {
+                let key = if v == "self" {
+                    self_var.unwrap_or("self")
+                } else {
+                    v.as_str()
+                };
+                self.floats.contains_key(key)
+                    || self.finite_floats.contains(key)
+                    || self.float_precisions.contains_key(key)
+            }
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => self.expr_is_float_like(inner, self_var),
+            ExprKind::Binary { op, left, right }
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) =>
+            {
+                self.expr_is_float_like(left, self_var) || self.expr_is_float_like(right, self_var)
+            }
+            ExprKind::Cast { ty, .. } => self.resolve_base_scalar(ty).is_some_and(|k| k.is_float()),
+            _ => false,
+        }
+    }
+
+    pub fn resolve_pure_fn<'a>(
+        &'a self,
+        fname: &str,
+        args: &[CallArg],
+        self_var: Option<&str>,
+    ) -> Option<&'a FnDecl> {
+        if let Some(cands) = self.pure_fn_overloads.get(fname) {
+            if cands.len() == 1 {
+                return Some(&cands[0]);
+            }
+            let mut matched: Option<&FnDecl> = None;
+            for c in cands {
+                let Ok(slots) = resolve_call_args(&c.params, args, Span::default()) else {
+                    continue;
+                };
+                let mut ok = true;
+                for (p, s) in c.params.iter().zip(slots.iter()) {
+                    if s.is_default {
+                        continue;
+                    }
+                    let p_float = self.resolve_base_scalar(&p.ty).is_some_and(|k| k.is_float());
+                    let p_int = self.resolve_base_scalar(&p.ty).is_some_and(|k| k.is_int());
+                    let p_bool = self.is_bool_type(&p.ty);
+                    let a_float = self.expr_is_float_like(&s.arg.value, self_var);
+                    let a_bool = self.expr_is_bool_like(&s.arg.value);
+                    let a_list = matches!(&s.arg.value.kind, ExprKind::List(_));
+                    let a_str = matches!(&s.arg.value.kind, ExprKind::Str(_));
+                    if p_float && (!a_float || a_bool || a_list || a_str) {
+                        ok = false;
+                        break;
+                    }
+                    if p_int && (a_float || a_bool || a_list || a_str) {
+                        ok = false;
+                        break;
+                    }
+                    if p_bool && !a_bool {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(c);
+                }
+            }
+            return matched;
+        }
+        self.pure_fns.get(fname)
+    }
+
+    fn resolve_pure_fn_ctfe<'a>(&'a self, name: &str, vals: &[CtfeVal]) -> Option<&'a FnDecl> {
+        if let Some(cands) = self.pure_fn_overloads.get(name) {
+            let mut matched: Option<&FnDecl> = None;
+            for f in cands {
+                if !f.is_pure || f.params.len() != vals.len() {
+                    continue;
+                }
+                let ok = f.params.iter().zip(vals.iter()).all(|(p, v)| match v {
+                    CtfeVal::Int(_) => self.resolve_base_scalar(&p.ty).is_some_and(|k| k.is_int()),
+                    CtfeVal::Bool(_) => self.is_bool_type(&p.ty),
+                    CtfeVal::Unit => false,
+                });
+                if ok {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(f);
+                }
+            }
+            return matched;
+        }
+        self.pure_fns.get(name)
+    }
+
     pub fn set_int(&mut self, name: impl Into<String>, val: AbsInt) {
         self.ints.insert(name.into(), val);
     }
@@ -846,12 +981,12 @@ impl L0Env {
                 let rp = self.expr_float_prec(right, self_var);
                 Self::combine_float_prec(lp, rp)
             }
-            ExprKind::Call { callee, .. } => {
+            ExprKind::Call { callee, args } => {
                 if let ExprKind::Ident(fname) = &callee.kind {
                     if fname == "int_to_float" {
                         return Some(FloatPrec::F64);
                     }
-                    if let Some(rt) = self.pure_fns.get(fname).and_then(|f| f.ret_ty.as_ref()) {
+                    if let Some(rt) = self.resolve_pure_fn(fname, args, self_var).and_then(|f| f.ret_ty.as_ref()) {
                         return self
                             .resolve_base_scalar(rt)
                             .and_then(Self::scalar_to_float_prec);
@@ -933,6 +1068,7 @@ impl L0Env {
                 let callee_pure = match &callee.kind {
                     ExprKind::Ident(fname) => {
                         self.pure_fns.contains_key(fname)
+                            || self.pure_fn_overloads.contains_key(fname)
                             || matches!(fname.as_str(), "len" | "is_finite" | "int_to_float" | "byte_at")
                     }
                     ExprKind::GenericInst { expr: inner, .. } => {
@@ -1177,12 +1313,13 @@ impl L0Env {
                     if fname == "int_to_float" && args.len() == 1 {
                         return true;
                     }
-                    if let Some(fdecl) = self.pure_fns.get(fname) {
+                    if let Some(fdecl) = self.resolve_pure_fn(fname, args, self_var) {
                         if let Some(TypeExpr::Named { name: rty, args: rargs, .. }) = &fdecl.ret_ty {
                             if let Some(alias) = self.type_aliases.get(rty) {
                                 if let Some(pred) = instantiate_alias_predicate(alias, rargs) {
                                     let mut senv = L0Env {
                                         pure_fns: self.pure_fns.clone(),
+                                        pure_fn_overloads: self.pure_fn_overloads.clone(),
                                         type_aliases: self.type_aliases.clone(),
                                         ..Default::default()
                                     };
@@ -1462,12 +1599,13 @@ impl L0Env {
                         let hi = if a.interval.max >= i64::MAX as i128 { f64::INFINITY } else { a.interval.max as f64 };
                         return Some((lo, hi));
                     }
-                    if let Some(fdecl) = self.pure_fns.get(fname) {
+                    if let Some(fdecl) = self.resolve_pure_fn(fname, args, self_var) {
                         if let Some(TypeExpr::Named { name: rty, args: rargs, .. }) = &fdecl.ret_ty {
                             if let Some(alias) = self.type_aliases.get(rty) {
                                 if let Some(pred) = instantiate_alias_predicate(alias, rargs) {
                                     let mut senv = L0Env {
                                         pure_fns: self.pure_fns.clone(),
+                                        pure_fn_overloads: self.pure_fn_overloads.clone(),
                                         type_aliases: self.type_aliases.clone(),
                                         ..Default::default()
                                     };
@@ -2136,9 +2274,10 @@ impl L0Env {
                         }
                     }
                     // 2. Otherwise use callee return-type refinement & `ensures` summary bounds on `result`!
-                    if let Some(fdecl) = self.pure_fns.get(fname) {
+                    if let Some(fdecl) = self.resolve_pure_fn(fname, args, self_var) {
                         let mut summary_env = L0Env {
                             pure_fns: self.pure_fns.clone(),
+                            pure_fn_overloads: self.pure_fn_overloads.clone(),
                             type_aliases: self.type_aliases.clone(),
                             ..Default::default()
                         };
@@ -2162,6 +2301,7 @@ impl L0Env {
                             if let Some(pred) = instantiate_alias_predicate(alias, rargs) {
                                 let mut summary_env = L0Env {
                                     pure_fns: self.pure_fns.clone(),
+                                    pure_fn_overloads: self.pure_fn_overloads.clone(),
                                     type_aliases: self.type_aliases.clone(),
                                     ..Default::default()
                                 };
@@ -2563,7 +2703,7 @@ impl L0Env {
         if budget == 0 {
             return None;
         }
-        let f = self.pure_fns.get(name)?;
+        let f = self.resolve_pure_fn_ctfe(name, args)?;
         if !f.is_pure || f.params.len() != args.len() {
             return None;
         }
@@ -2800,14 +2940,15 @@ impl L0Env {
                     }
                 }
                 if let ExprKind::Ident(fname) = &callee.kind {
-                    let resolved_args: Vec<CallArg> = if let Some(fdecl) = self.pure_fns.get(fname) {
-                        match resolve_call_args(&fdecl.params, args, expr.span) {
-                            Ok(res) => res.into_iter().map(|r| r.arg).collect(),
-                            Err(_) => return None,
-                        }
-                    } else {
-                        args.clone()
-                    };
+                    let resolved_args: Vec<CallArg> =
+                        if let Some(fdecl) = self.resolve_pure_fn(fname, args, None) {
+                            match resolve_call_args(&fdecl.params, args, expr.span) {
+                                Ok(res) => res.into_iter().map(|r| r.arg).collect(),
+                                Err(_) => return None,
+                            }
+                        } else {
+                            args.clone()
+                        };
                     let mut vals = Vec::new();
                     for a in &resolved_args {
                         match self.ctfe_expr(&a.value, locals, budget - 1)? {

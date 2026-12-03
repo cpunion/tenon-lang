@@ -36,7 +36,7 @@ pub pure fn sphere_sphere_penetration(
     if d2 >= rsum * rsum {
         0.0
     } else {
-        rsum - sqrt_float(d2)
+        rsum - sqrt(clamp_non_neg(d2))
     }
 }
 

@@ -5,7 +5,7 @@ pure fn remaining(used Percent) Percent {
 }
 
 pub fn main() Int {
-    let _ = print_int(remaining(42))
+    print(remaining(42))
     0
 }
 

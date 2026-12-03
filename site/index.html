@@ -231,38 +231,32 @@ for _ in range(25):
 
               <div class="command-card">
                 <div class="command-header">
-                  <span>Taut <code>std/nn</code> &mdash; static shape proofs + value-semantic autograd</span>
+                  <span>Taut <code>std/nn</code> &mdash; static shape proofs + PyTorch-style autograd</span>
                   <span class="badge badge-ok">Verified L0/L1</span>
                 </div>
-                <pre><code data-lang="taut">import std.nn.tensor
-import std.nn.module
-import std.nn.optim
+                <pre><code data-lang="taut">import std.nn as nn
 
 // Changing Matrix[8, 2] -&gt; Matrix[6, 2] fails AT COMPILE TIME (E0440)!
-pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Tensor2D {
-    nn_matmul_verified(x, w)
+pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
+    x @ w
 }
 
-var blk    = TransformerBlock.new(4, 8, 17)
-var head   = Linear.new(4, 2, 71)
-var st_blk = transformer_adam_new(blk)
-var st_h   = linear_adam_new(head)
+let seq     = nn.tensor(3, 4, data)
+let blk     = nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
+let head    = nn.Linear(4, 2, seed=71)   // nn.Linear(6, 2) fails statically (E0440)!
+var opt     = nn.AdamW(blk.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
 
 while ep &lt; 25 {
-    var tape = tape_new()
-    let x_id = tape_leaf(tape, 3, 4, seq)
-    let tids = blk.forward(tape, x_id)
-    let hids = head.forward(tape, tids.out_id)
-    let loss = tape_cross_entropy(tape, hids.out_id, targets)
-    tape_backward(tape, loss)
-    transformer_adam_step(blk, st_blk, tape, tids, 0.05, 0.001)
-    linear_adam_step(head, st_h, tape, hids, 0.05, 0.001)
+    opt.zero_grad()
+    let loss = nn.cross_entropy(head(blk(seq)), targets)
+    loss.backward()
+    opt.step()
     ep += 1
 }</code></pre>
               </div>
             </div>
             <div class="compare-foot">
-              <span>Negative control: passing <code>Matrix[6, 2]</code> fails statically with <code>error[E0440]: disjoint intervals [8..=8] == [6..=6]</code>.</span>
+              <span>Negative control: passing <code>Matrix[6, 2]</code> to <code>x @ w</code> or wiring <code>nn.Linear(6, 2)</code> after <code>d_model=4</code> fails statically with <code>error[E0440]</code>.</span>
               <a href="./cookbook/#pytorch-nn">Full PyTorch &rarr; std/nn recipe &rarr;</a>
             </div>
           </div>

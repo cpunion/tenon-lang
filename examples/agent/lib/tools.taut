@@ -11,7 +11,7 @@ import "std/text/builder.taut"
 import "std/encoding/json.taut"
 import "std/os/io.taut"
 import "std/os/path.taut"
-import "std/os/fs.taut"
+import "std/os/fs.taut" as fs
 import "std/os/process.taut"
 
 pub interface Tool {
@@ -121,7 +121,7 @@ impl Tool for ReadFileTool {
         }
         println("  [tool:read_file] " ++ parsed.path)
         let full = Path.join(workspace, parsed.path)
-        match OsFs.read(full) {
+        match fs.read(full) {
             Err(err) => Err("cannot read `" ++ parsed.path ++ "`: " ++ err.message())
             Ok(raw) => {
                 let n = raw.len()
@@ -166,7 +166,7 @@ impl Tool for WriteFileTool {
         }
         println("  [tool:write_file] " ++ parsed.path ++ " (" ++ parsed.content.len().to_text() ++ " bytes)")
         let full = Path.join(workspace, parsed.path)
-        match OsFs.write(full, parsed.content) {
+        match fs.write(full, parsed.content) {
             Ok(bytes) => Ok("wrote " ++ bytes.to_text() ++ " bytes to " ++ parsed.path)
             Err(err) => Err(err.message())
         }
@@ -192,14 +192,14 @@ impl Tool for EditFileTool {
         }
         println("  [tool:edit_file] " ++ parsed.path)
         let full = Path.join(workspace, parsed.path)
-        match OsFs.read(full) {
+        match fs.read(full) {
             Err(err) => Err("cannot read `" ++ parsed.path ++ "`: " ++ err.message())
             Ok(raw) => {
                 if !raw.contains(parsed.target) {
                     return Err("target snippet not found in " ++ parsed.path)
                 }
                 let updated = raw.replace_first(parsed.target, parsed.replacement)
-                match OsFs.write(full, updated) {
+                match fs.write(full, updated) {
                     Ok(bytes) => Ok("edited " ++ parsed.path ++ " (" ++ bytes.to_text() ++ " bytes)")
                     Err(err) => Err(err.message())
                 }

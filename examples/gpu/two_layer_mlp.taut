@@ -28,7 +28,7 @@ pub fn main() Int {
             CudaBackend => if trace.fused_passes == 2 { 2 } else { -1 }
         }
     }
-    let _ = print_int(backend)
+    print(backend)
     let expected List[Float32] = [4.0 as Float32,0.0 as Float32,3.0 as Float32,9.0 as Float32,2.0 as Float32,0.0 as Float32]
     let cpu_ok = match gpu_run_mlp(a,w,bias,w2,bias2,CpuOnly) {
         Ok(cpu) => {

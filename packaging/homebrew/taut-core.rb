@@ -48,7 +48,7 @@ class Taut < Formula
       }
 
       pub fn main() Int {
-          print_int(remaining(42))
+          print(remaining(42))
           0
       }
     TAUT

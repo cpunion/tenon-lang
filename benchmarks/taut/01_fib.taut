@@ -9,6 +9,6 @@ pub pure fn fib(n Int) Int {
 
 pub fn main() Int {
     let ans = fib(40)
-    let _ = print_int(ans)
+    print(ans)
     0
 }

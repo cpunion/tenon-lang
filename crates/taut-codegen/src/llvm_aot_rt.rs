@@ -241,7 +241,35 @@ int64_t taut_tg_host_unsupported(int64_t op_name_obj) {
 
 int64_t taut_rt_print_int(int64_t v) {
     printf("%lld\n", (long long)v);
+    fflush(stdout);
     return v;
+}
+
+int64_t taut_rt_print_float(int64_t bits) {
+    union { double d; int64_t i; } u;
+    u.i = bits;
+    double d = (u.d == 0.0) ? 0.0 : u.d;
+    printf("%.15g\n", d);
+    fflush(stdout);
+    return 0;
+}
+
+int64_t taut_rt_print_bool(int64_t v) {
+    fputs(v ? "true\n" : "false\n", stdout);
+    fflush(stdout);
+    return 0;
+}
+
+int64_t taut_rt_print_text(int64_t s) {
+    if (s != 0) {
+        TautObj* hdr = (TautObj*)(uintptr_t)s;
+        if (hdr->len > 0) {
+            fwrite((const void*)hdr->fields, 1, (size_t)hdr->len, stdout);
+        }
+    }
+    fputc('\n', stdout);
+    fflush(stdout);
+    return 0;
 }
 
 #define TAUT_FREELIST_MAX_CAP 8

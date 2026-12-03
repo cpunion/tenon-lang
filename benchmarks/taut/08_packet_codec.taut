@@ -37,6 +37,6 @@ pub fn run_codec(iters Int) Int {
 
 pub fn main() Int {
     let ans = run_codec(20000000)
-    let _ = print_int(ans)
+    print(ans)
     0
 }

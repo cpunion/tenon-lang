@@ -1,8 +1,13 @@
 // Taut Standard Library — Layer 3: std/os/io.taut
-// Console I/O (`Stdout` implementing `Writer` + `Console` static helpers + `print`/`println`/`read_line`).
+// Console I/O (`Stdout` implementing `Writer` + `Console` + overloaded `print`/`println`/`eprint`/`eprintln`/`read_line`).
 
 import "std/core/types.taut"
 import "std/core/ops.taut"
+import "std/text/text.taut"
+
+pure fn io_bool_text(b Bool) Text {
+    if b { "true" } else { "false" }
+}
 
 pub record Stdout {
     fd Int
@@ -53,16 +58,64 @@ impl Console {
         let _ = sys_write_stdout(s)
     }
 
+    pub fn print(n Int) {
+        let _ = sys_write_stdout(int_to_text(n))
+    }
+
+    pub fn print(x Float) {
+        let _ = sys_write_stdout(float_to_text(x))
+    }
+
+    pub fn print(b Bool) {
+        let _ = sys_write_stdout(io_bool_text(b))
+    }
+
     pub fn println(s Text) {
         let _ = sys_write_stdout(s ++ "\n")
+    }
+
+    pub fn println(n Int) {
+        let _ = sys_write_stdout(int_to_text(n) ++ "\n")
+    }
+
+    pub fn println(x Float) {
+        let _ = sys_write_stdout(float_to_text(x) ++ "\n")
+    }
+
+    pub fn println(b Bool) {
+        let _ = sys_write_stdout(io_bool_text(b) ++ "\n")
     }
 
     pub fn eprint(s Text) {
         let _ = sys_write_stderr(s)
     }
 
+    pub fn eprint(n Int) {
+        let _ = sys_write_stderr(int_to_text(n))
+    }
+
+    pub fn eprint(x Float) {
+        let _ = sys_write_stderr(float_to_text(x))
+    }
+
+    pub fn eprint(b Bool) {
+        let _ = sys_write_stderr(io_bool_text(b))
+    }
+
     pub fn eprintln(s Text) {
         let _ = sys_write_stderr(s ++ "\n")
+    }
+
+    pub fn eprintln(n Int) {
+        let _ = sys_write_stderr(int_to_text(n) ++ "\n")
+    }
+
+    pub fn eprintln(x Float) {
+        let _ = sys_write_stderr(float_to_text(x) ++ "\n")
+    }
+
+    pub fn eprintln(b Bool) {
+        let _ = sys_write_stderr(io_bool_text(b) ++ "\n")
     }
 
     pub fn read_line() Option[Text] {
@@ -78,16 +131,64 @@ pub fn print(s Text) {
     Console.print(s)
 }
 
+pub fn print(n Int) {
+    Console.print(n)
+}
+
+pub fn print(x Float) {
+    Console.print(x)
+}
+
+pub fn print(b Bool) {
+    Console.print(b)
+}
+
 pub fn println(s Text) {
     Console.println(s)
+}
+
+pub fn println(n Int) {
+    Console.println(n)
+}
+
+pub fn println(x Float) {
+    Console.println(x)
+}
+
+pub fn println(b Bool) {
+    Console.println(b)
 }
 
 pub fn eprint(s Text) {
     Console.eprint(s)
 }
 
+pub fn eprint(n Int) {
+    Console.eprint(n)
+}
+
+pub fn eprint(x Float) {
+    Console.eprint(x)
+}
+
+pub fn eprint(b Bool) {
+    Console.eprint(b)
+}
+
 pub fn eprintln(s Text) {
     Console.eprintln(s)
+}
+
+pub fn eprintln(n Int) {
+    Console.eprintln(n)
+}
+
+pub fn eprintln(x Float) {
+    Console.eprintln(x)
+}
+
+pub fn eprintln(b Bool) {
+    Console.eprintln(b)
 }
 
 pub fn read_line() Option[Text] {

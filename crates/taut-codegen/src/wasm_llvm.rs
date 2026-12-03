@@ -93,6 +93,9 @@ void taut_trace_pop(void) {}
 int64_t taut_rt_panic(int64_t m, int64_t fi, int64_t l) { (void)m; (void)fi; (void)l; __builtin_trap(); }
 void taut_rt_overflow_trap(int64_t line) { (void)line; __builtin_trap(); }
 int64_t taut_rt_print_int(int64_t v) { return v; }
+int64_t taut_rt_print_float(int64_t bits) { (void)bits; return 0; }
+int64_t taut_rt_print_bool(int64_t v) { (void)v; return 0; }
+int64_t taut_rt_print_text(int64_t s) { (void)s; return 0; }
 
 static int g_arena_depth = 0;
 static uintptr_t g_arena_marks[32];

@@ -42,6 +42,6 @@ pub fn main() Int {
         q += 1
     }
     checksum += m.len()
-    let _ = print_int(checksum)
+    print(checksum)
     0
 }

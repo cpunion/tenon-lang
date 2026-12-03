@@ -45,6 +45,6 @@ pub fn main() Int {
         checksum = wrapping_add(checksum, o.id + o.price + o.qty + o.side)
         k += 1
     }
-    let _ = print_int(checksum)
+    print(checksum)
     0
 }

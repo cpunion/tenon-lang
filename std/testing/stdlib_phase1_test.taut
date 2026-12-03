@@ -316,6 +316,6 @@ pub fn main() Int {
         test_toml() +
         test_args_and_log() +
         test_hashdos_and_dense_store()
-    let _ = print_int(total)
+    print(total)
     if total == 7 { 0 } else { 1 }
 }

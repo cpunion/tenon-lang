@@ -464,9 +464,14 @@ struct ProjectLoader {
     file_packages: Vec<u32>,
     test_file_ids: Vec<u32>,
     next_package_id: u32,
-    /// Tracks already-claimed global item names in `out_items` so two distinct packages defining
-    /// the same top-level `fn`/`const` name don't collide at codegen time.
-    global_fn_const_names: BTreeSet<String>,
+    /// Tracks already-claimed global function overload signatures in `out_items` so distinct
+    /// packages defining identical `(fn_name, erased_param_sig)` don't collide at codegen time,
+    /// while intra-package and complementary cross-package overloads (e.g. `abs(Int)` + `abs(Float)`)
+    /// merge cleanly without mangling!
+    global_fn_sigs: BTreeMap<String, BTreeSet<String>>,
+    global_const_names: BTreeSet<String>,
+    global_type_aliases: BTreeMap<String, TypeAliasDecl>,
+    global_type_alias_names: BTreeSet<String>,
     out_items: Vec<Item>,
     build_config: BTreeMap<String, String>,
     file_overlays: BTreeMap<PathBuf, String>,
@@ -541,7 +546,10 @@ pub fn load_package_with_overlays(
         file_packages: vec![0],
         test_file_ids: Vec::new(),
         next_package_id: 1,
-        global_fn_const_names: BTreeSet::new(),
+        global_fn_sigs: BTreeMap::new(),
+        global_const_names: BTreeSet::new(),
+        global_type_aliases: BTreeMap::new(),
+        global_type_alias_names: BTreeSet::new(),
         out_items: Vec::new(),
         build_config,
         file_overlays: canon_overlays,
@@ -957,10 +965,12 @@ impl ProjectLoader {
             file_bindings.push(bindings);
         }
 
-        // Phase 3: check for function/const name collisions against already-loaded packages.
-        // If a non-root dependency defines a `fn` or `const` whose name is already claimed in
-        // `global_fn_const_names` (e.g. `codec.answer` vs `other.answer`, or two private `helper`s),
-        // cleanly alpha-rename it inside this package to `__p{pkg_id}__{name}`!
+        // Phase 3: check for function/const/type-alias name collisions against already-loaded packages.
+        // - Intra-package overloads (same `fn` name, distinct signatures in this package) NEVER collide.
+        // - Complementary cross-package overloads (e.g. `abs(Int)` in `std/core/types` + `abs(Float)`
+        //   in `std/math/math`) have disjoint erased signatures and merge cleanly under one name.
+        // - Only a non-root dependency defining the SAME `(fn_name, erased_param_sig)` (or colliding
+        //   with a `const`) gets alpha-renamed inside its package to `__p{pkg_id}__{name}`.
         let mut pkg_renames: BTreeMap<String, String> = BTreeMap::new();
         let mut exports = PackageExports {
             package_id: pkg_id,
@@ -977,37 +987,71 @@ impl ProjectLoader {
             }
         }
 
+        // Snapshot type aliases visible to this package so `overload_sig_key` expands local aliases.
+        let mut pkg_type_aliases = self.global_type_aliases.clone();
+        for pf in &parsed_files {
+            for item in &pf.items {
+                if let Item::TypeAlias(t) = item {
+                    pkg_type_aliases.insert(t.name.clone(), t.clone());
+                }
+            }
+        }
+
+        // Pre-detect which function names in this package collide with an ALREADY-loaded package's
+        // identical `(name, sig_key)` or const name (never colliding with sibling overloads in this pkg).
+        let mut colliding_fn_names: BTreeSet<String> = BTreeSet::new();
+        for pf in &parsed_files {
+            for item in &pf.items {
+                if let Item::Fn(f) = item {
+                    if !is_root && f.name != "main" && !f.is_test {
+                        let sig = overload_sig_key(&f.params, &f.type_params, &pkg_type_aliases);
+                        let collides_const = self.global_const_names.contains(&f.name);
+                        let collides_fn = self
+                            .global_fn_sigs
+                            .get(&f.name)
+                            .is_some_and(|sigs| sigs.contains(&sig));
+                        if collides_const || collides_fn {
+                            colliding_fn_names.insert(f.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut newly_claimed_fns: Vec<(String, String)> = Vec::new();
+        let mut newly_claimed_consts: Vec<String> = Vec::new();
+        let mut newly_claimed_type_aliases: Vec<(String, TypeAliasDecl)> = Vec::new();
+
         for pf in &parsed_files {
             for item in &pf.items {
                 match item {
                     Item::Fn(f) => {
                         exports.all_symbols.insert(f.name.clone());
-                        let actual = if !is_root
-                            && f.name != "main"
-                            && !f.is_test
-                            && self.global_fn_const_names.contains(&f.name)
-                        {
+                        let actual = if colliding_fn_names.contains(&f.name) {
                             let mangled = format!("__p{}__{}", pkg_id, f.name);
                             pkg_renames.insert(f.name.clone(), mangled.clone());
                             mangled
                         } else {
                             f.name.clone()
                         };
-                        self.global_fn_const_names.insert(actual.clone());
+                        let sig = overload_sig_key(&f.params, &f.type_params, &pkg_type_aliases);
+                        newly_claimed_fns.push((actual.clone(), sig));
                         if f.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(f.name.clone(), actual);
                         }
                     }
                     Item::Const(c) => {
                         exports.all_symbols.insert(c.name.clone());
-                        let actual = if !is_root && self.global_fn_const_names.contains(&c.name) {
+                        let collides = self.global_const_names.contains(&c.name)
+                            || self.global_fn_sigs.contains_key(&c.name);
+                        let actual = if !is_root && collides {
                             let mangled = format!("__p{}__{}", pkg_id, c.name);
                             pkg_renames.insert(c.name.clone(), mangled.clone());
                             mangled
                         } else {
                             c.name.clone()
                         };
-                        self.global_fn_const_names.insert(actual.clone());
+                        newly_claimed_consts.push(actual.clone());
                         if c.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(c.name.clone(), actual);
                         }
@@ -1044,8 +1088,18 @@ impl ProjectLoader {
                     }
                     Item::TypeAlias(t) => {
                         exports.all_symbols.insert(t.name.clone());
+                        let actual = if self.global_type_alias_names.contains(&t.name) {
+                            let mangled = format!("__p{}__{}", pkg_id, t.name);
+                            pkg_renames.insert(t.name.clone(), mangled.clone());
+                            mangled
+                        } else {
+                            t.name.clone()
+                        };
+                        let mut ta_reg = t.clone();
+                        ta_reg.name = actual.clone();
+                        newly_claimed_type_aliases.push((actual.clone(), ta_reg));
                         if t.is_pub && !pf.is_test {
-                            exports.pub_symbols.insert(t.name.clone(), t.name.clone());
+                            exports.pub_symbols.insert(t.name.clone(), actual);
                         }
                     }
                     Item::Interface(i) => {
@@ -1071,6 +1125,17 @@ impl ProjectLoader {
             }
         }
 
+        for (fname, sig) in newly_claimed_fns {
+            self.global_fn_sigs.entry(fname).or_default().insert(sig);
+        }
+        for cname in newly_claimed_consts {
+            self.global_const_names.insert(cname);
+        }
+        for (tname, ta) in newly_claimed_type_aliases {
+            self.global_type_alias_names.insert(tname.clone());
+            self.global_type_aliases.insert(tname, ta);
+        }
+
         // Phase 4: rewrite namespace qualifiers & local/collision aliases inside each file's items.
         for (mut pf, mut bindings) in parsed_files.into_iter().zip(file_bindings.into_iter()) {
             for (orig, mangled) in &pkg_renames {
@@ -1087,6 +1152,10 @@ impl ProjectLoader {
                 } else if let Item::Const(c) = item {
                     if let Some(mangled) = pkg_renames.get(&c.name) {
                         c.name = mangled.clone();
+                    }
+                } else if let Item::TypeAlias(t) = item {
+                    if let Some(mangled) = pkg_renames.get(&t.name) {
+                        t.name = mangled.clone();
                     }
                 }
                 if !bindings.namespaces.is_empty() || !bindings.direct_aliases.is_empty() {

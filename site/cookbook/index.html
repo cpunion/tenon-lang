@@ -326,7 +326,7 @@ pub fn commit_turn_safely(epoch Int) Int {
 
       <section class="guide-section" id="pytorch-nn">
         <h2>9. PyTorch-Style ML &amp; Transformer Training (<code>std/nn</code>)</h2>
-        <p>Taut's <code>std/nn</code> mirrors PyTorch's <code>nn.Linear</code>, <code>nn.TransformerEncoderLayer</code>, callable layers (<code>head(blk(seq))</code>), operator-overloaded <code>x @ w</code>, <code>loss.backward()</code>, and <code>opt.step()</code> — plus <strong>compile-time shape proofs</strong> on <code>Matrix[R, C]</code> and zero-GC Perceus memory management (<code>live_objects = 0</code>). Full tests including FP16 AMP (<code>MixedPrecisionLinear</code> + <code>GradScaler</code>) live in <a href="https://github.com/taut-lang/taut/blob/main/std/nn/nn_test.taut"><code>std/nn/nn_test.taut</code></a>.</p>
+        <p>Taut's <code>std/nn</code> mirrors PyTorch's <code>nn.Linear</code>, <code>nn.TransformerEncoderLayer</code>, callable layers (<code>head(blk(seq))</code>), operator-overloaded <code>x @ w</code>, <code>loss.backward()</code>, and <code>opt.step()</code> — plus <strong>compile-time shape proofs</strong> on <code>Matrix[R, C]</code>, <code>nn.Tensor[R, C]</code>, and layer composition (<code>head(blk(seq))</code>), with zero-GC Perceus memory management (<code>live_objects = 0</code>). Full tests including FP16 AMP (<code>MixedPrecisionLinear</code> + <code>GradScaler</code>) live in <a href="https://github.com/taut-lang/taut/blob/main/std/nn/nn_test.taut"><code>std/nn/nn_test.taut</code></a>.</p>
         <div class="compare-grid">
           <div class="command-card">
             <div class="command-header">
@@ -361,7 +361,7 @@ pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
 }
 
 pub fn train_transformer() Float {
-    let seq = nn.tensor2d(3, 4, [
+    let seq = nn.tensor(3, 4, [
         1.0,  0.2, -0.5,  0.3,
        -0.4,  1.1,  0.2, -0.8,
         0.5, -0.6,  1.2,  0.4,
@@ -387,7 +387,7 @@ pub fn train_transformer() Float {
         </div>
         <div class="callout">
           <strong>Compile-time shape failure (<code>examples/showcase/bad_nn_shape.taut</code>)</strong>
-          <p>Change <code>Matrix[8, 2]</code> to <code>Matrix[6, 2]</code> in <code>x @ w</code> and <code>taut check</code> rejects it statically in L0: <code>error[E0440]: precondition requires of Matrix[4, 8].matmul violated — disjoint intervals [8..=8] == [6..=6]</code>.</p>
+          <p>Change <code>Matrix[8, 2]</code> to <code>Matrix[6, 2]</code> in <code>x @ w</code>, or plug <code>nn.Linear(6, 2)</code> after a <code>d_model=4</code> <code>TransformerEncoderLayer</code>, and <code>taut check</code> rejects both statically before runtime: <code>error[E0440]</code>.</p>
         </div>
       </section>
 
@@ -444,7 +444,6 @@ pub record LoRALinear {
           <pre><code id="cb-10b" data-lang="taut">import std.core.types
 import std.gpu.tensor
 import std.nn.tensor
-import std.nn.optim
 import std.nn.train
 
 // Declarative GPU training op: master-weight-free FP16 AdamW with Philox stochastic rounding

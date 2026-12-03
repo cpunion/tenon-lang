@@ -22,7 +22,7 @@ pub pure fn remaining(used Percent) Percent {
 pub fn main() Int {
     let used Percent = clamp_percent(42)
     let left Percent = remaining(used)
-    let _ = print_int(left)
+    print(left)
     left
 }
 `
@@ -70,8 +70,8 @@ pub fn valid_leap() Date {
 pub fn main() Int {
     let d Date = valid_leap()
     let sum Even = add_odds(3, 5)
-    let _ = print_int(d.day)
-    let _ = print_int(sum)
+    print(d.day)
+    print(sum)
     d.day + sum
 }
 `
@@ -387,7 +387,7 @@ pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
 pub fn main() Int {
     let c = checksum_series(10)
     let hdr = PacketHeader { magic = 2026, length = 64, checksum = c }
-    let _ = print_int(hdr.checksum)
+    print(hdr.checksum)
     hdr.checksum
 }
 `
@@ -443,7 +443,7 @@ pub fn main() Int {
     c = apply_event(c, ApplyCoupon(25))
     c = apply_event(c, Close)
     let total = c.subtotal - c.discount
-    let _ = print_int(total)
+    print(total)
     total
 }
 `

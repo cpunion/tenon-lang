@@ -502,6 +502,7 @@ pub fn solve_batch_parallel(queries: &[SmtQuery]) -> Vec<SmtOutcome> {
 
 pub struct SmtQuery {
     pub pure_fns: BTreeMap<String, FnDecl>,
+    pub pure_fn_overloads: BTreeMap<String, Vec<String>>,
     pub type_aliases: BTreeMap<String, TypeAliasDecl>,
     pub vars: BTreeMap<String, SmtSort>,
     pub premises: Vec<String>,
@@ -550,6 +551,7 @@ impl SmtQuery {
     pub fn new(pure_fns: BTreeMap<String, FnDecl>) -> Self {
         Self {
             pure_fns,
+            pure_fn_overloads: BTreeMap::new(),
             type_aliases: BTreeMap::new(),
             vars: BTreeMap::new(),
             premises: Vec::new(),
@@ -560,6 +562,14 @@ impl SmtQuery {
 
     pub fn with_type_aliases(mut self, type_aliases: BTreeMap<String, TypeAliasDecl>) -> Self {
         self.type_aliases = type_aliases;
+        self
+    }
+
+    pub fn with_pure_fn_overloads(
+        mut self,
+        pure_fn_overloads: BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.pure_fn_overloads = pure_fn_overloads;
         self
     }
 
@@ -782,31 +792,221 @@ impl SmtQuery {
             .and_then(|e| self.find_undefined_callee(e))
     }
 
-    fn canonicalize_expr_calls(&self, expr: &Expr) -> Expr {
+    fn guess_expr_smt_sort(
+        &self,
+        expr: &Expr,
+        subst: &BTreeMap<String, String>,
+        local_sorts: &BTreeMap<String, SmtSort>,
+    ) -> Option<SmtSort> {
+        match &expr.kind {
+            ExprKind::Int(_) => Some(SmtSort::Int),
+            ExprKind::Float(_) => Some(SmtSort::Float64),
+            ExprKind::Bool(_) => Some(SmtSort::Bool),
+            ExprKind::Ident(v) => {
+                if let Some(s) = local_sorts.get(v) {
+                    return Some(*s);
+                }
+                let mapped = subst.get(v).unwrap_or(v);
+                local_sorts
+                    .get(mapped)
+                    .or_else(|| self.vars.get(mapped))
+                    .or_else(|| self.vars.get(v))
+                    .copied()
+            }
+            ExprKind::Field { target, field } => {
+                if let Some((key, _)) = resolve_smt_field_path(
+                    &Expr {
+                        kind: ExprKind::Field {
+                            target: target.clone(),
+                            field: field.clone(),
+                        },
+                        span: expr.span,
+                    },
+                    subst,
+                ) {
+                    if let Some(s) = local_sorts.get(&key).or_else(|| self.vars.get(&key)) {
+                        return Some(*s);
+                    }
+                }
+                None
+            }
+            ExprKind::Cast { ty, .. } => {
+                type_to_smt_sort_enum_with_aliases(ty, &self.type_aliases).ok()
+            }
+            ExprKind::Unary { op: UnOp::Not, .. } => Some(SmtSort::Bool),
+            ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
+                self.guess_expr_smt_sort(inner, subst, local_sorts)
+            }
+            ExprKind::Binary { op, left, right } => match op {
+                BinOp::Eq
+                | BinOp::Ne
+                | BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::And
+                | BinOp::Or
+                | BinOp::Implies => Some(SmtSort::Bool),
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
+                    let ls = self.guess_expr_smt_sort(left, subst, local_sorts);
+                    let rs = self.guess_expr_smt_sort(right, subst, local_sorts);
+                    if ls.is_some_and(|s| s.is_float_like()) {
+                        ls
+                    } else if rs.is_some_and(|s| s.is_float_like()) {
+                        rs
+                    } else if ls == Some(SmtSort::Int) || rs == Some(SmtSort::Int) {
+                        Some(SmtSort::Int)
+                    } else {
+                        None
+                    }
+                }
+                _ => Some(SmtSort::Int),
+            },
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::Ident(fnm) = &callee.kind {
+                    match fnm.as_str() {
+                        "int_to_float" => Some(SmtSort::Float64),
+                        "float_to_int" | "len" | "popcnt" | "clz" | "ctz"
+                        | "wrapping_add" | "wrapping_sub" | "wrapping_mul" => Some(SmtSort::Int),
+                        "is_finite" | "float_is_nan" => Some(SmtSort::Bool),
+                        _ => self
+                            .pure_fns
+                            .get(fnm)
+                            .and_then(|f| {
+                                f.ret_ty
+                                    .as_ref()
+                                    .and_then(|rt| type_to_smt_sort_enum_with_aliases(rt, &self.type_aliases).ok())
+                            })
+                            .or_else(|| {
+                                let (mangled, _) =
+                                    self.resolve_smt_overload(fnm, args, subst, local_sorts, expr.span)?;
+                                self.pure_fns.get(&mangled).and_then(|f| {
+                                    f.ret_ty
+                                        .as_ref()
+                                        .and_then(|rt| type_to_smt_sort_enum_with_aliases(rt, &self.type_aliases).ok())
+                                })
+                            }),
+                    }
+                } else {
+                    None
+                }
+            }
+            ExprKind::If { then_block, else_branch, .. } => then_block
+                .tail
+                .as_deref()
+                .and_then(|e| self.guess_expr_smt_sort(e, subst, local_sorts))
+                .or_else(|| {
+                    else_branch
+                        .as_deref()
+                        .and_then(|e| self.guess_expr_smt_sort(e, subst, local_sorts))
+                }),
+            ExprKind::Block(b) => b
+                .tail
+                .as_deref()
+                .and_then(|e| self.guess_expr_smt_sort(e, subst, local_sorts)),
+            _ => None,
+        }
+    }
+
+    fn resolve_smt_overload(
+        &self,
+        fname: &str,
+        raw_args: &[CallArg],
+        subst: &BTreeMap<String, String>,
+        local_sorts: &BTreeMap<String, SmtSort>,
+        sp: Span,
+    ) -> Option<(String, Vec<ResolvedCallArg>)> {
+        let cands = self.pure_fn_overloads.get(fname)?;
+        let mut matched: Option<(String, Vec<ResolvedCallArg>)> = None;
+        for mangled in cands {
+            let Some(fdecl) = self.pure_fns.get(mangled) else {
+                continue;
+            };
+            let Ok(resolved) = resolve_call_args(&fdecl.params, raw_args, sp) else {
+                continue;
+            };
+            let mut ok = true;
+            for (p, r) in fdecl.params.iter().zip(resolved.iter()) {
+                if r.is_default {
+                    continue;
+                }
+                let Ok(psort) = type_to_smt_sort_enum_with_aliases(&p.ty, &self.type_aliases) else {
+                    ok = false;
+                    break;
+                };
+                if let Some(asort) = self.guess_expr_smt_sort(&r.arg.value, subst, local_sorts) {
+                    let compat = (psort == SmtSort::Int && asort == SmtSort::Int)
+                        || (psort == SmtSort::Bool && asort == SmtSort::Bool)
+                        || (psort.is_float_like() && asort.is_float_like());
+                    if !compat {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((mangled.clone(), resolved));
+            }
+        }
+        matched
+    }
+
+    pub fn canonicalize_expr_calls_with_subst(
+        &self,
+        expr: &Expr,
+        subst: &BTreeMap<String, String>,
+    ) -> Expr {
+        let locals = BTreeMap::new();
+        self.canonicalize_expr_calls_inner(expr, subst, &locals)
+    }
+
+    fn canonicalize_expr_calls_inner(
+        &self,
+        expr: &Expr,
+        subst: &BTreeMap<String, String>,
+        local_sorts: &BTreeMap<String, SmtSort>,
+    ) -> Expr {
         let sp = expr.span;
         let kind = match &expr.kind {
             ExprKind::Call { callee, args } => {
-                let nc = self.canonicalize_expr_calls(callee);
+                let mut nc = self.canonicalize_expr_calls_inner(callee, subst, local_sorts);
                 let raw_args: Vec<CallArg> = args
                     .iter()
                     .map(|a| CallArg {
                         name: a.name.clone(),
-                        value: self.canonicalize_expr_calls(&a.value),
+                        value: self.canonicalize_expr_calls_inner(&a.value, subst, local_sorts),
                     })
                     .collect();
-                let final_args = if let ExprKind::Ident(fname) = &nc.kind {
-                    if let Some(fdecl) = self.pure_fns.get(fname) {
+                let final_args = if let ExprKind::Ident(fname) = nc.kind.clone() {
+                    if let Some(fdecl) = self.pure_fns.get(&fname) {
                         if let Ok(resolved) = resolve_call_args(&fdecl.params, &raw_args, sp) {
                             resolved
                                 .into_iter()
                                 .map(|r| CallArg {
                                     name: None,
-                                    value: self.canonicalize_expr_calls(&r.arg.value),
+                                    value: self.canonicalize_expr_calls_inner(&r.arg.value, subst, local_sorts),
                                 })
                                 .collect()
                         } else {
                             raw_args
                         }
+                    } else if let Some((mangled, resolved)) =
+                        self.resolve_smt_overload(&fname, &raw_args, subst, local_sorts, sp)
+                    {
+                        nc = Expr {
+                            kind: ExprKind::Ident(mangled),
+                            span: nc.span,
+                        };
+                        resolved
+                            .into_iter()
+                            .map(|r| CallArg {
+                                name: None,
+                                value: self.canonicalize_expr_calls_inner(&r.arg.value, subst, local_sorts),
+                            })
+                            .collect()
                     } else {
                         raw_args
                     }
@@ -820,90 +1020,128 @@ impl SmtQuery {
             }
             ExprKind::Binary { op, left, right } => ExprKind::Binary {
                 op: *op,
-                left: Box::new(self.canonicalize_expr_calls(left)),
-                right: Box::new(self.canonicalize_expr_calls(right)),
+                left: Box::new(self.canonicalize_expr_calls_inner(left, subst, local_sorts)),
+                right: Box::new(self.canonicalize_expr_calls_inner(right, subst, local_sorts)),
             },
             ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
                 op: *op,
-                expr: Box::new(self.canonicalize_expr_calls(inner)),
+                expr: Box::new(self.canonicalize_expr_calls_inner(inner, subst, local_sorts)),
             },
             ExprKind::Cast { expr: inner, ty } => ExprKind::Cast {
-                expr: Box::new(self.canonicalize_expr_calls(inner)),
+                expr: Box::new(self.canonicalize_expr_calls_inner(inner, subst, local_sorts)),
                 ty: ty.clone(),
             },
-            ExprKind::Old(inner) => ExprKind::Old(Box::new(self.canonicalize_expr_calls(inner))),
+            ExprKind::Old(inner) => {
+                ExprKind::Old(Box::new(self.canonicalize_expr_calls_inner(inner, subst, local_sorts)))
+            }
             ExprKind::Field { target, field } => ExprKind::Field {
-                target: Box::new(self.canonicalize_expr_calls(target)),
+                target: Box::new(self.canonicalize_expr_calls_inner(target, subst, local_sorts)),
                 field: field.clone(),
             },
             ExprKind::Index { target, index } => ExprKind::Index {
-                target: Box::new(self.canonicalize_expr_calls(target)),
-                index: Box::new(self.canonicalize_expr_calls(index)),
+                target: Box::new(self.canonicalize_expr_calls_inner(target, subst, local_sorts)),
+                index: Box::new(self.canonicalize_expr_calls_inner(index, subst, local_sorts)),
             },
             ExprKind::If { cond, then_block, else_branch } => ExprKind::If {
-                cond: Box::new(self.canonicalize_expr_calls(cond)),
-                then_block: self.canonicalize_block_calls(then_block),
+                cond: Box::new(self.canonicalize_expr_calls_inner(cond, subst, local_sorts)),
+                then_block: self.canonicalize_block_calls_inner(then_block, subst, local_sorts),
                 else_branch: else_branch
                     .as_deref()
-                    .map(|e| Box::new(self.canonicalize_expr_calls(e))),
+                    .map(|e| Box::new(self.canonicalize_expr_calls_inner(e, subst, local_sorts))),
             },
             ExprKind::Match { scrutinee, arms } => ExprKind::Match {
-                scrutinee: Box::new(self.canonicalize_expr_calls(scrutinee)),
+                scrutinee: Box::new(self.canonicalize_expr_calls_inner(scrutinee, subst, local_sorts)),
                 arms: arms
                     .iter()
                     .map(|a| MatchArm {
                         patterns: a.patterns.clone(),
-                        guard: a.guard.as_ref().map(|g| self.canonicalize_expr_calls(g)),
-                        body: self.canonicalize_expr_calls(&a.body),
+                        guard: a
+                            .guard
+                            .as_ref()
+                            .map(|g| self.canonicalize_expr_calls_inner(g, subst, local_sorts)),
+                        body: self.canonicalize_expr_calls_inner(&a.body, subst, local_sorts),
                         span: a.span,
                     })
                     .collect(),
             },
-            ExprKind::Block(blk) => ExprKind::Block(self.canonicalize_block_calls(blk)),
-            ExprKind::Quantifier { is_forall, var, lo, hi, body } => ExprKind::Quantifier {
-                is_forall: *is_forall,
-                var: var.clone(),
-                lo: Box::new(self.canonicalize_expr_calls(lo)),
-                hi: Box::new(self.canonicalize_expr_calls(hi)),
-                body: Box::new(self.canonicalize_expr_calls(body)),
-            },
+            ExprKind::Block(blk) => {
+                ExprKind::Block(self.canonicalize_block_calls_inner(blk, subst, local_sorts))
+            }
+            ExprKind::Quantifier { is_forall, var, lo, hi, body } => {
+                let mut q_locals = local_sorts.clone();
+                q_locals.insert(var.clone(), SmtSort::Int);
+                ExprKind::Quantifier {
+                    is_forall: *is_forall,
+                    var: var.clone(),
+                    lo: Box::new(self.canonicalize_expr_calls_inner(lo, subst, local_sorts)),
+                    hi: Box::new(self.canonicalize_expr_calls_inner(hi, subst, local_sorts)),
+                    body: Box::new(self.canonicalize_expr_calls_inner(body, subst, &q_locals)),
+                }
+            }
             other => other.clone(),
         };
         Expr { kind, span: sp }
     }
 
-    fn canonicalize_block_calls(&self, blk: &Block) -> Block {
-        Block {
-            stmts: blk
-                .stmts
-                .iter()
-                .map(|s| match s {
-                    Stmt::Let { name, ty, value, is_mut, span } => Stmt::Let {
+    pub fn canonicalize_block_calls_with_subst(
+        &self,
+        blk: &Block,
+        subst: &BTreeMap<String, String>,
+    ) -> Block {
+        let locals = BTreeMap::new();
+        self.canonicalize_block_calls_inner(blk, subst, &locals)
+    }
+
+    fn canonicalize_block_calls_inner(
+        &self,
+        blk: &Block,
+        subst: &BTreeMap<String, String>,
+        outer_locals: &BTreeMap<String, SmtSort>,
+    ) -> Block {
+        let mut locals = outer_locals.clone();
+        let mut stmts = Vec::with_capacity(blk.stmts.len());
+        for s in &blk.stmts {
+            match s {
+                Stmt::Let { name, ty, value, is_mut, span } => {
+                    let cval = self.canonicalize_expr_calls_inner(value, subst, &locals);
+                    let lsort = ty
+                        .as_ref()
+                        .and_then(|t| type_to_smt_sort_enum_with_aliases(t, &self.type_aliases).ok())
+                        .or_else(|| self.guess_expr_smt_sort(&cval, subst, &locals));
+                    if let Some(sr) = lsort {
+                        locals.insert(name.clone(), sr);
+                    }
+                    stmts.push(Stmt::Let {
                         name: name.clone(),
                         ty: ty.clone(),
-                        value: self.canonicalize_expr_calls(value),
+                        value: cval,
                         is_mut: *is_mut,
                         span: *span,
-                    },
-                    Stmt::Return { value, span } => Stmt::Return {
-                        value: value.as_ref().map(|v| self.canonicalize_expr_calls(v)),
-                        span: *span,
-                    },
-                    Stmt::Expr { expr, span } => Stmt::Expr {
-                        expr: self.canonicalize_expr_calls(expr),
-                        span: *span,
-                    },
-                    Stmt::Assert { cond, span } => Stmt::Assert {
-                        cond: self.canonicalize_expr_calls(cond),
-                        span: *span,
-                    },
-                    other => other.clone(),
-                })
-                .collect(),
+                    });
+                }
+                Stmt::Return { value, span } => stmts.push(Stmt::Return {
+                    value: value
+                        .as_ref()
+                        .map(|v| self.canonicalize_expr_calls_inner(v, subst, &locals)),
+                    span: *span,
+                }),
+                Stmt::Expr { expr, span } => stmts.push(Stmt::Expr {
+                    expr: self.canonicalize_expr_calls_inner(expr, subst, &locals),
+                    span: *span,
+                }),
+                Stmt::Assert { cond, span } => stmts.push(Stmt::Assert {
+                    cond: self.canonicalize_expr_calls_inner(cond, subst, &locals),
+                    span: *span,
+                }),
+                other => stmts.push(other.clone()),
+            }
+        }
+        Block {
+            stmts,
             tail: blk
                 .tail
                 .as_deref()
-                .map(|t| Box::new(self.canonicalize_expr_calls(t))),
+                .map(|t| Box::new(self.canonicalize_expr_calls_inner(t, subst, &locals))),
             span: blk.span,
         }
     }
@@ -922,7 +1160,7 @@ impl SmtQuery {
         subst: &BTreeMap<String, String>,
         default_fp: Option<SmtSort>,
     ) -> Result<String, String> {
-        let canon_expr = self.canonicalize_expr_calls(expr);
+        let canon_expr = self.canonicalize_expr_calls_with_subst(expr, subst);
         let expr = &canon_expr;
         if let Some(missing) = self.find_undefined_callee(expr) {
             return Err(format!(
@@ -978,7 +1216,7 @@ impl SmtQuery {
         subst: &BTreeMap<String, String>,
         default_fp: Option<SmtSort>,
     ) -> Result<String, String> {
-        let canon_blk = self.canonicalize_block_calls(blk);
+        let canon_blk = self.canonicalize_block_calls_with_subst(blk, subst);
         let blk = &canon_blk;
         if let Some(missing) = self.find_undefined_callee_block(blk) {
             return Err(format!(
@@ -1172,6 +1410,28 @@ impl SmtQuery {
                         }
                         return self.vars.contains_key(field);
                     }
+                    if let Some(prefix) = subst.get(base) {
+                        if !prefix.starts_with('(') {
+                            let resolved = format!("{}.{}", prefix, field);
+                            return subst.contains_key(&resolved)
+                                || self.vars.contains_key(&resolved);
+                        }
+                    }
+                    return false;
+                }
+                if let Some((full, is_raw)) = resolve_smt_field_path(
+                    &Expr {
+                        kind: ExprKind::Field {
+                            target: target.clone(),
+                            field: field.clone(),
+                        },
+                        span: expr.span,
+                    },
+                    subst,
+                ) {
+                    if is_raw || subst.contains_key(&full) || self.vars.contains_key(&full) {
+                        return true;
+                    }
                 }
                 false
             }
@@ -1230,6 +1490,7 @@ impl SmtQuery {
                             | "map_get"
                             | "map_contains"
                     ) || self.pure_fns.contains_key(fname)
+                        || self.pure_fn_overloads.contains_key(fname)
                     {
                         return args
                             .iter()
@@ -1249,13 +1510,14 @@ impl SmtQuery {
     }
 
     pub fn set_goal_expr(&mut self, expr: &Expr, subst: &BTreeMap<String, String>) -> Result<(), String> {
-        if let Some(missing) = self.find_undefined_callee(expr) {
+        let canon = self.canonicalize_expr_calls_with_subst(expr, subst);
+        if let Some(missing) = self.find_undefined_callee(&canon) {
             return Err(format!(
                 "goal references function `{}` which has no SMT definition",
                 missing
             ));
         }
-        self.goal = self.encode_expr(expr, subst)?;
+        self.goal = self.encode_expr(&canon, subst)?;
         Ok(())
     }
 
@@ -1781,6 +2043,46 @@ fn parse_z3_model(stdout: &str, vars: &BTreeMap<String, SmtSort>) -> BTreeMap<St
         }
     }
     result
+}
+
+pub(crate) fn raw_smt_field_path(expr: &Expr) -> Option<String> {
+    match &expr.kind {
+        ExprKind::Ident(base) => Some(base.clone()),
+        ExprKind::Field { target, field } => {
+            Some(format!("{}.{}", raw_smt_field_path(target)?, field))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_smt_field_path(
+    expr: &Expr,
+    subst: &BTreeMap<String, String>,
+) -> Option<(String, bool)> {
+    if let Some(raw) = raw_smt_field_path(expr) {
+        if let Some(rep) = subst.get(&raw) {
+            return Some((rep.clone(), true));
+        }
+    }
+    match &expr.kind {
+        ExprKind::Ident(base) => {
+            if let Some(rep) = subst.get(base) {
+                Some((rep.clone(), true))
+            } else {
+                Some((base.clone(), false))
+            }
+        }
+        ExprKind::Field { target, field } => {
+            let (prefix, _) = resolve_smt_field_path(target, subst)?;
+            let full = format!("{}.{}", prefix, field);
+            if let Some(rep) = subst.get(&full) {
+                Some((rep.clone(), true))
+            } else {
+                Some((full, false))
+            }
+        }
+        _ => None,
+    }
 }
 
 pub fn smt_ident(name: &str) -> String {
@@ -2988,6 +3290,33 @@ fn expr_float_sort_core(
                         .or_else(|| float_vars.get(&smt_ident(field)))
                         .copied();
                 }
+                if let Some(prefix) = subst.get(base) {
+                    if !prefix.starts_with('(') {
+                        let resolved = format!("{}.{}", prefix, field);
+                        return float_vars
+                            .get(&resolved)
+                            .or_else(|| float_vars.get(&smt_ident(&resolved)))
+                            .copied();
+                    }
+                }
+                return float_vars
+                    .get(&full)
+                    .or_else(|| float_vars.get(&smt_ident(&full)))
+                    .copied();
+            }
+            if let Some((full, is_raw)) = resolve_smt_field_path(
+                &Expr {
+                    kind: ExprKind::Field {
+                        target: target.clone(),
+                        field: field.clone(),
+                    },
+                    span: expr.span,
+                },
+                subst,
+            ) {
+                if is_raw {
+                    return smt_term_float_sort(&full, float_vars, float_fns);
+                }
                 return float_vars
                     .get(&full)
                     .or_else(|| float_vars.get(&smt_ident(&full)))
@@ -3444,6 +3773,17 @@ fn encode_expr_with_mode(
                         return Ok(smt_ident(&format!("{}.{}", prefix, field)));
                     }
                     return Ok(smt_ident(field));
+                }
+                if let Some(prefix) = subst.get(base) {
+                    if !prefix.starts_with('(') {
+                        return Ok(smt_ident(&format!("{}.{}", prefix, field)));
+                    }
+                }
+                return Ok(smt_ident(&full));
+            }
+            if let Some((full, is_raw)) = resolve_smt_field_path(expr, subst) {
+                if is_raw {
+                    return Ok(full);
                 }
                 return Ok(smt_ident(&full));
             }
