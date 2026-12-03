@@ -1002,8 +1002,8 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
                 .join("../..")
                 .canonicalize()
                 .unwrap();
-            let srv_src = repo_root.join("examples/showcase/taut_llm_server_cuda.taut");
-            let prog = taut_syntax::load_program_with_imports(&srv_src).expect("load cuda server");
+            let srv_src = repo_root.join("examples/showcase/taut_llm_server.taut");
+            let prog = taut_syntax::load_program_with_imports(&srv_src).expect("load pure-taut cross-platform llm server");
             let tmp_dir = std::env::temp_dir().join(format!("taut_bundle_test_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_dir);
             std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -1041,8 +1041,8 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
                 );
                 let src_dir = tmp_dir.join(format!("srv_{}_src", target_name));
                 assert!(
-                    src_dir.join("cuda/moe_stream_cuda_shim.c").exists(),
-                    "bundled CUDA shim missing in {:?}",
+                    src_dir.join("cuda/cuda_hal.c").exists(),
+                    "bundled thin CUDA HAL missing in {:?}",
                     src_dir
                 );
                 assert!(
@@ -1050,7 +1050,7 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
                     "bundled local header taut_io_hal.h missing in {:?}",
                     src_dir
                 );
-                // Verify the generated runtime C file (`*_rt.c`), bundled CUDA shim, and target `.obj`/`.o`
+                // Verify the generated runtime C file (`*_rt.c`), bundled thin CUDA HAL, and target `.obj`/`.o`
                 // full-link into a real Windows PE32+ `.exe` / Linux ELF binary when `zig` is installed.
                 if let Ok(zig_ver) = Command::new("zig").arg("version").output() {
                     if zig_ver.status.success() {
@@ -1066,7 +1066,7 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
                             if is_win { "obj" } else { "o" }
                         ));
                         let rt_c_path = tmp_dir.join(format!("srv_{}_rt.c", target_name));
-                        let shim_c_path = src_dir.join("cuda/moe_stream_cuda_shim.c");
+                        let shim_c_path = src_dir.join("cuda/cuda_hal.c");
                         let linked_out = tmp_dir.join(format!(
                             "srv_{}_linked{}",
                             target_name,

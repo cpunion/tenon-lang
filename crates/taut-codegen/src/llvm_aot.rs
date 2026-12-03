@@ -555,6 +555,18 @@ pub fn compile_with_options(
         && (opts.optimize_size || (!opts.debug_info && opt_flag != "-O0"));
     let do_strip = opts.strip_symbols || (opts.optimize_size && !opts.debug_info);
 
+    let apple_target = opts.resolved_target.as_ref().map(|t| t.is_apple()).unwrap_or_else(||
+        opts.target_triple.as_deref().map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")));
+    let windows_target = opts.resolved_target.as_ref().map(|t| t.is_windows()).unwrap_or_else(||
+        opts.target_triple.as_deref().map_or(cfg!(target_os = "windows"), |t| t.contains("windows")));
+    let target_os_tag = if apple_target {
+        "macos"
+    } else if windows_target {
+        "windows"
+    } else {
+        "linux"
+    };
+
     // Collect `@link("lib")`, `@link(framework = "Metal")`, and `@c_src("companion.m")` attributes
     let mut all_link_libs: Vec<String> = Vec::new();
     let mut all_link_frameworks: Vec<String> = Vec::new();
@@ -566,12 +578,12 @@ pub fn compile_with_options(
             _ => (None, 0),
         };
         if let Some(attrs) = attrs_opt {
-            for lib in extract_link_libs(attrs) {
+            for lib in taut_syntax::layout::extract_link_libs_for_os(attrs, target_os_tag) {
                 if !all_link_libs.contains(&lib) {
                     all_link_libs.push(lib);
                 }
             }
-            for fw in extract_link_frameworks(attrs) {
+            for fw in taut_syntax::layout::extract_link_frameworks_for_os(attrs, target_os_tag) {
                 if !all_link_frameworks.contains(&fw) {
                     all_link_frameworks.push(fw);
                 }
@@ -580,7 +592,7 @@ pub fn compile_with_options(
                 .source_files
                 .get(span_fid as usize)
                 .and_then(|sf| Path::new(sf).parent().map(|p| p.to_path_buf()));
-            for rel in extract_c_sources(attrs) {
+            for rel in taut_syntax::layout::extract_c_sources_for_os(attrs, target_os_tag) {
                 let candidate = if let Some(dir) = &src_dir {
                     let p = dir.join(&rel);
                     if p.exists() { p } else { PathBuf::from(&rel) }
@@ -606,8 +618,6 @@ pub fn compile_with_options(
         }
     }
 
-    let apple_target = opts.resolved_target.as_ref().map(|t| t.is_apple()).unwrap_or_else(||
-        opts.target_triple.as_deref().map_or(cfg!(target_vendor = "apple"), |t| t.contains("-apple-")));
     let has_objc_sources = all_c_sources.iter().any(|p| {
         p.extension()
             .and_then(|e| e.to_str())

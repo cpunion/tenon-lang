@@ -22,7 +22,7 @@ import "std/encoding/json.taut"
 import "std/crypto/crypto.taut"
 import "std/net/http.taut"
 import "std/net/reactor.taut"
-import "std/gpu/metal/moe_stream.taut"
+import std.ai.llm as ai
 import "../native_image.taut"
 import "../studio_core.taut"
 
@@ -105,28 +105,26 @@ pub fn main() Int {
     let has_diff = len(img_worker) > 0
     let llm_name = model_basename(model_path)
 
-    println("[taut-ai-studio] Loading local Apple Silicon Metal GGUF: " ++ model_path)
-    var llm = StreamingMoeModel.open_gguf(model_path, -1, false, true)
-    if !llm.is_valid() {
-        println("[taut-ai-studio] ERROR: Failed to load Metal GGUF model at " ++ model_path)
-        llm.destroy()
+    println("[taut-ai-studio] Loading local Pure-Taut GPU GGUF: " ++ model_path)
+    let llm = ai.LLM(model_path, max_ctx=2048)
+    if !llm.is_ready() {
+        println("[taut-ai-studio] ERROR: Failed to load GGUF model at " ++ model_path ++ ": " ++ llm.error())
         return 1
     }
-    let arch = llm.arch_name()
+    let arch = llm.arch()
     let n_layers = llm.n_layers()
     let d_model = llm.d_model()
     let vocab = llm.vocab_size()
-    let bos = llm.bos_id()
     let eos = llm.eos_id()
-    let vram_mb = (llm.core_vram_bytes() + llm.cache_vram_bytes()) / (1024 * 1024)
-    println("[taut-ai-studio] Metal LLM READY: " ++ llm_name ++ " (arch=" ++ arch ++
+    let vram_mb = llm.rss_mb()
+    println("[taut-ai-studio] Pure-Taut LLM READY (" ++ llm.device_name() ++ "): " ++ llm_name ++ " (arch=" ++ arch ++
         ", layers=" ++ int_to_text(n_layers) ++ ", d=" ++ int_to_text(d_model) ++
-        ", vocab=" ++ int_to_text(vocab) ++ ", vram=" ++ int_to_text(vram_mb) ++ " MiB)")
+        ", vocab=" ++ int_to_text(vocab) ++ ", rss=" ++ int_to_text(vram_mb) ++ " MiB)")
 
     let lfd = net_tcp_listen(addr)
     if lfd < 0 {
         println("[taut-ai-studio] ERROR: Failed to bind " ++ addr)
-        llm.destroy()
+        llm.free()
         return 1
     }
     let port = net_tcp_local_port(lfd)
@@ -206,24 +204,13 @@ pub fn main() Int {
                         let cid = "chatcmpl-" ++ int_to_text(req_seq)
                         let use_model = if len(req_model) > 0 { req_model } else { llm_name }
 
-                        llm.reset()
-                        let raw_toks = llm.tokenize(prompt_txt, 512)
-                        var ptoks List[Int] = []
-                        if bos >= 0 && (len(raw_toks) == 0 || raw_toks[0] != bos) {
-                            ptoks = push(ptoks, bos)
-                        }
-                        var ti = 0
-                        while ti < len(raw_toks) {
-                            ptoks = push(ptoks, raw_toks[ti])
-                            ti += 1
-                        }
+                        let ptoks = llm.tokenize(prompt_txt, add_bos=true)
                         let n_prompt = len(ptoks)
 
-                        let t_start = moe_now_ms()
-                        let _ = llm.prefill(ptoks, 0)
-                        var recent List[Int] = []
-                        var next_tok = llm.sample_next(-1, n_prompt - 1, 0.35, 40, 0.92, 0.05, 1.12, recent, 2026 + req_seq)
-                        let t_first = moe_now_ms()
+                        let t_start = ai.now_ms()
+                        let _first_raw = llm.prefill(ptoks)
+                        var next_tok = llm.sample(temperature=0.35, top_k=40, top_p=0.92, seed=2026 + req_seq)
+                        let t_first = ai.now_ms()
                         let ttft = float_to_int(t_first - t_start + 0.5)
                         let safe_ttft = if ttft < 1 { 1 } else { ttft }
 
@@ -237,12 +224,11 @@ pub fn main() Int {
                         var pos = n_prompt
                         var alive = true
                         while n_gen < max_toks && alive {
-                            let piece = llm.token_text(next_tok)
+                            let piece = llm.detokenize(next_tok)
                             if is_stop_piece(next_tok, eos, piece) {
                                 alive = false
                             } else {
                                 n_gen += 1
-                                recent = push(recent, next_tok)
                                 if is_stream {
                                     let chunk = format_sse_delta_chunk(cid, use_model, piece)
                                     if !write_all(cfd, chunk) {
@@ -252,13 +238,14 @@ pub fn main() Int {
                                     gen_tb.push(piece)
                                 }
                                 if alive && n_gen < max_toks {
-                                    next_tok = llm.sample_next(next_tok, pos, 0.35, 40, 0.92, 0.05, 1.12, recent, 2026 + req_seq + n_gen)
+                                    let _step_raw = llm.step(next_tok, pos)
+                                    next_tok = llm.sample(temperature=0.35, top_k=40, top_p=0.92, seed=2026 + req_seq + n_gen)
                                     pos += 1
                                 }
                             }
                         }
 
-                        let t_end = moe_now_ms()
+                        let t_end = ai.now_ms()
                         let decode_ms = t_end - t_first
                         let tps_f = if decode_ms > 0.5 && n_gen > 1 {
                             (int_to_float(n_gen - 1) * 1000.0) / decode_ms
@@ -331,9 +318,9 @@ pub fn main() Int {
                         }
 
                         if !handled {
-                            let t0 = moe_now_ms()
+                            let t0 = ai.now_ms()
                             let (png, resp_json) = generate_native_image_json(prompt, iw, ih, img_url)
-                            let dt_ms = float_to_int(moe_now_ms() - t0 + 0.5)
+                            let dt_ms = float_to_int(ai.now_ms() - t0 + 0.5)
                             png_gallery = push(png_gallery, bytes_to_text(png))
                             send_http(cfd, 200, "OK", "application/json", resp_json)
                             println("[taut-ai-studio] image #" ++ int_to_text(img_id) ++ " via taut-native-pbr " ++
@@ -350,6 +337,6 @@ pub fn main() Int {
     }
 
     let _ = net_close(lfd)
-    llm.destroy()
+    llm.free()
     0
 }

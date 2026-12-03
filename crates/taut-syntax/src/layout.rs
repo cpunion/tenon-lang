@@ -362,12 +362,44 @@ pub fn extract_export_name(attrs: &[Attr], default_name: &str) -> Option<String>
     None
 }
 
+fn host_target_os() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn attr_matches_target_os(attr: &Attr, target_os: &str) -> bool {
+    for arg in &attr.args {
+        if arg.key.as_deref() == Some("os") {
+            if let ExprKind::Str(want) = &arg.value.kind {
+                return match want.as_str() {
+                    "macos" | "darwin" | "apple" => target_os == "macos",
+                    "linux" => target_os == "linux",
+                    "windows" | "win32" => target_os == "windows",
+                    "unix" => target_os == "macos" || target_os == "linux",
+                    "non_macos" | "non_apple" => target_os != "macos",
+                    other => other == target_os,
+                };
+            }
+        }
+    }
+    true
+}
+
 pub fn extract_link_libs(attrs: &[Attr]) -> Vec<String> {
+    extract_link_libs_for_os(attrs, host_target_os())
+}
+
+pub fn extract_link_libs_for_os(attrs: &[Attr], target_os: &str) -> Vec<String> {
     let mut libs = Vec::new();
     for a in attrs {
-        if a.name == "link" {
+        if a.name == "link" && attr_matches_target_os(a, target_os) {
             for arg in &a.args {
-                if arg.key.as_deref() == Some("framework") {
+                if matches!(arg.key.as_deref(), Some("framework") | Some("os")) {
                     continue;
                 }
                 if let ExprKind::Str(s) = &arg.value.kind {
@@ -380,9 +412,13 @@ pub fn extract_link_libs(attrs: &[Attr]) -> Vec<String> {
 }
 
 pub fn extract_link_frameworks(attrs: &[Attr]) -> Vec<String> {
+    extract_link_frameworks_for_os(attrs, host_target_os())
+}
+
+pub fn extract_link_frameworks_for_os(attrs: &[Attr], target_os: &str) -> Vec<String> {
     let mut fws = Vec::new();
     for a in attrs {
-        if a.name == "link" {
+        if a.name == "link" && attr_matches_target_os(a, target_os) {
             for arg in &a.args {
                 if arg.key.as_deref() == Some("framework") {
                     if let ExprKind::Str(s) = &arg.value.kind {
@@ -396,11 +432,19 @@ pub fn extract_link_frameworks(attrs: &[Attr]) -> Vec<String> {
 }
 
 /// Extracts `@c_src("relative/or/repo/path.c|.m")` companion native sources attached to extern/fn items.
+/// Supports optional OS scoping: `@c_src(os = "macos", path = "metal_hal.m")`.
 pub fn extract_c_sources(attrs: &[Attr]) -> Vec<String> {
+    extract_c_sources_for_os(attrs, host_target_os())
+}
+
+pub fn extract_c_sources_for_os(attrs: &[Attr], target_os: &str) -> Vec<String> {
     let mut srcs = Vec::new();
     for a in attrs {
-        if a.name == "c_src" {
+        if a.name == "c_src" && attr_matches_target_os(a, target_os) {
             for arg in &a.args {
+                if arg.key.as_deref() == Some("os") {
+                    continue;
+                }
                 if let ExprKind::Str(s) = &arg.value.kind {
                     if !srcs.contains(s) {
                         srcs.push(s.clone());
