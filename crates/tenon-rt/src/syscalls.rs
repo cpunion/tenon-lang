@@ -12,6 +12,7 @@ use crate::perceus::{
     read_text, read_text_bytes, tenon_rc_alloc, tenon_rc_set_rc_mask,
 };
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::ffi::{CString, c_char, c_int, c_long, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
@@ -624,6 +625,7 @@ pub extern "C" fn tenon_sys_http_open(method: i64, url: i64, headers: i64, body:
     spawn_http_line_stream(method_s, url_s, headers_s, body_bytes)
 }
 
+#[cfg(unix)]
 #[link(name = "curl")]
 unsafe extern "C" {
     fn curl_easy_init() -> *mut c_void;
@@ -636,17 +638,28 @@ unsafe extern "C" {
     fn curl_slist_free_all(list: *mut c_void);
 }
 
+#[cfg(unix)]
 const CURLOPT_WRITEDATA: c_int = 10001;
+#[cfg(unix)]
 const CURLOPT_URL: c_int = 10002;
+#[cfg(unix)]
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
+#[cfg(unix)]
 const CURLOPT_TIMEOUT: c_int = 13;
+#[cfg(unix)]
 const CURLOPT_POSTFIELDS: c_int = 10015;
+#[cfg(unix)]
 const CURLOPT_HTTPHEADER: c_int = 10023;
+#[cfg(unix)]
 const CURLOPT_CUSTOMREQUEST: c_int = 10036;
+#[cfg(unix)]
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
+#[cfg(unix)]
 const CURLOPT_POSTFIELDSIZE: c_int = 60;
+#[cfg(unix)]
 const CURLINFO_RESPONSE_CODE: c_int = 0x200002;
 
+#[cfg(unix)]
 struct CurlStreamCtx {
     tx: mpsc::Sender<String>,
     buf: Vec<u8>,
@@ -654,6 +667,7 @@ struct CurlStreamCtx {
     closed: bool,
 }
 
+#[cfg(unix)]
 unsafe extern "C" fn curl_write_cb(
     ptr: *const c_char,
     size: usize,
@@ -698,6 +712,7 @@ fn spawn_http_line_stream(
     let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let err_bg = err_slot.clone();
 
+    #[cfg(unix)]
     std::thread::spawn(move || {
         let Ok(c_url) = CString::new(url_s) else {
             *err_bg.lock().unwrap() = Some("invalid URL (interior NUL)".into());
@@ -772,6 +787,67 @@ fn spawn_http_line_stream(
             }
             drop(header_cstrs);
             curl_easy_cleanup(curl);
+        }
+    });
+
+    #[cfg(not(unix))]
+    std::thread::spawn(move || {
+        use std::io::BufReader;
+        use std::process::Stdio;
+
+        let method = if method_s.is_empty() { "POST".to_string() } else { method_s };
+        let mut cmd = Command::new("curl.exe");
+        cmd.args(["-sS", "-N", "-L", "--max-time", "300", "-X", &method]);
+        for line in headers_s.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && trimmed.contains(':') {
+                cmd.args(["-H", trimmed]);
+            }
+        }
+        if !body_bytes.is_empty() {
+            cmd.args(["--data-binary", "@-"]);
+        }
+        cmd.arg(&url_s)
+            .stdin(if body_bytes.is_empty() { Stdio::null() } else { Stdio::piped() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                *err_bg.lock().unwrap() = Some(format!("failed to invoke curl.exe: {}", e));
+                return;
+            }
+        };
+        if !body_bytes.is_empty() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&body_bytes);
+            }
+        }
+        if let Some(stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        while line.ends_with('\n') || line.ends_with('\r') {
+                            line.pop();
+                        }
+                        if tx.send(line.clone()).is_err() {
+                            let _ = child.kill();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(out) = child.wait_with_output() {
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                *err_bg.lock().unwrap() = Some(format!("http request failed: {}", stderr));
+            }
         }
     });
 

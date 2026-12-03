@@ -87,6 +87,13 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libcurl4-openssl-dev libssl-dev pkg-config
+
       - name: Build release binaries (${{ matrix.target }})
         shell: bash
         run: |
