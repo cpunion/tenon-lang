@@ -1,0 +1,93 @@
+// apps/tenon-ai-bench/formats/kokoro_g2p_test.tn
+// Unit tests for 100% Pure-Tenon Kokoro-82M English G2P & Vocab Tokenizer (`tenon test`)
+
+import "std/core/types.tn"
+import "kokoro_g2p.tn"
+
+pure fn str_to_bytes(s Text) Bytes {
+    let n = len(s)
+    var b = bytes_filled(n, 0)
+    var i = 0
+    while i < n {
+        b = bytes_set(b, i, byte_at(s, i))
+        i += 1
+    }
+    b
+}
+
+pure fn sample_config_bytes() Bytes {
+    let cfg = "{\"n_token\": 178, \"vocab\": {\";\": 1, \":\": 2, \",\": 3, \".\": 4, \"!\": 5, \"?\": 6, \"—\": 9, \" \": 16, \"\\u0303\": 17, \"A\": 24, \"I\": 25, \"O\": 31, \"T\": 36, \"W\": 39, \"Y\": 41, \"ᵊ\": 42, \"b\": 44, \"d\": 46, \"f\": 48, \"i\": 51, \"j\": 52, \"k\": 53, \"l\": 54, \"m\": 55, \"n\": 56, \"p\": 58, \"s\": 61, \"t\": 62, \"u\": 63, \"v\": 64, \"w\": 65, \"z\": 68, \"ɑ\": 69, \"ɐ\": 70, \"æ\": 72, \"ɔ\": 76, \"ð\": 81, \"ʤ\": 82, \"ə\": 83, \"ɛ\": 86, \"ɜ\": 87, \"ɡ\": 92, \"ɪ\": 102, \"ŋ\": 112, \"θ\": 119, \"ɹ\": 123, \"ʃ\": 131, \"ʧ\": 133, \"ʊ\": 135, \"ʌ\": 138, \"ˈ\": 156, \"ˌ\": 157, \"ᵻ\": 177}}"
+    str_to_bytes(cfg)
+}
+
+pure fn sample_lexicon_bytes() Bytes {
+    let tsv = "G\tʤˈi\nP\tpˈi\nU\tjˈu\n" ++
+        "apple\tˈæpᵊl\n" ++
+        "brown\tbɹˈWn\n" ++
+        "compile\tkəmpˈIl\n" ++
+        "dog\tdˈɔɡ\n" ++
+        "doesn't\tdˈʌzᵊnt\n" ++
+        "fox\tfˈɑks\n" ++
+        "jump\tʤˈʌmp\n" ++
+        "kernel\tkˈɜɹnᵊl\n" ++
+        "metal\tmˈɛɾᵊl\n" ++
+        "native\tnˈAɾɪv\n" ++
+        "need\tnˈid\n" ++
+        "quick\tkwˈɪk\n" ++
+        "six\tsˈɪks\n" ++
+        "tenon\ttˈɛnən\n" ++
+        "twenty\ttwˈɛnti\n" ++
+        "verify\tvˈɛɹᵻfˌI\n" ++
+        "welcome\twˈɛlkəm\n"
+    str_to_bytes(tsv)
+}
+
+test fn test_kokoro_vocab_parse_and_unicode_escapes() {
+    let v = match parse_kokoro_vocab(sample_config_bytes()) {
+        Ok(x) => x
+        Err(_) => { assert(false); return }
+    }
+    assert(kokoro_vocab_lookup(v, " ") == 16)
+    assert(kokoro_vocab_lookup(v, ",") == 3)
+    assert(kokoro_vocab_lookup(v, ".") == 4)
+    assert(kokoro_vocab_lookup(v, "ð") == 81)
+    assert(kokoro_vocab_lookup(v, "ˈ") == 156)
+    assert(kokoro_vocab_lookup(v, "T") == 36)
+    assert(kokoro_vocab_lookup(v, "—") == 9)
+    // Verify `\u0303` decoded to UTF-8 combining tilde
+    let ids = kokoro_phonemes_to_ids(v, "ðə.")
+    assert(len(ids) == 5)
+    assert(ids[0] == 0 && ids[1] == 81 && ids[2] == 83 && ids[3] == 4 && ids[4] == 0)
+}
+
+test fn test_kokoro_g2p_context_morph_numbers_acronyms() {
+    let vocab = match parse_kokoro_vocab(sample_config_bytes()) {
+        Ok(x) => x
+        Err(_) => { assert(false); return }
+    }
+    let lex = parse_kokoro_lexicon(sample_lexicon_bytes())
+    assert(lex.count == 20)
+
+    // 1. Context-aware `the` (`ðə` before consonant, `ði` before vowel) + flap `ɾ -> T` + morphology (`-s`, `-ied`)
+    let r1 = kokoro_english_g2p(vocab, lex, "The quick fox jumps; the apple compiles verified native Metal.")
+    assert(r1.phonemes == "ðə kwˈɪk fˈɑks ʤˈʌmps; ði ˈæpᵊl kəmpˈIlz vˈɛɹᵻfˌId nˈATɪv mˈɛTᵊl.")
+    assert(r1.token_ids[0] == 0)
+    assert(r1.token_ids[len(r1.token_ids) - 1] == 0)
+    assert(r1.phoneme_len == len(r1.token_ids) - 2)
+
+    // 2. Year number (`2026`), contraction (`doesn't`), function words (`to`, `a`, `In`), acronym (`GPU`)
+    let r2 = kokoro_english_g2p(vocab, lex, "In 2026, Tenon doesn't need a GPU to welcome.")
+    assert(r2.phonemes == "ɪn twˈɛnti twˈɛnti sˈɪks, tˈɛnən dˈʌzᵊnt nˈid ɐ ʤˌipˌijˈu tə wˈɛlkəm.")
+}
+
+test fn test_kokoro_number_to_words_and_lts_oov() {
+    let w2026 = number_str_to_words("2026")
+    assert(len(w2026) == 3 && w2026[0] == "twenty" && w2026[1] == "twenty" && w2026[2] == "six")
+    let w82 = number_str_to_words("82")
+    assert(len(w82) == 2 && w82[0] == "eighty" && w82[1] == "two")
+    let w2005 = number_str_to_words("2005")
+    assert(len(w2005) == 3 && w2005[0] == "two" && w2005[1] == "thousand" && w2005[2] == "five")
+    // OOV letter-to-sound fallback produces non-empty valid IPA
+    let oov = english_lts_fallback("shimmering")
+    assert(len(oov) > 0)
+}

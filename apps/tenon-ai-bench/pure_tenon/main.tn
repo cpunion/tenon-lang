@@ -19,6 +19,7 @@ import "pure_llama.tn"
 import "pure_vllm.tn"
 import "pure_sd_turbo.tn"
 import "pure_whisper.tn"
+import "pure_kokoro.tn"
 
 pub fn main() Int {
     let mode = sys_env("PURE_BENCH_MODE")
@@ -36,6 +37,9 @@ pub fn main() Int {
     }
     if mode == "whisper" {
         return run_pure_whisper_bench()
+    }
+    if mode == "kokoro" {
+        return run_pure_kokoro_bench()
     }
     let rc1 = run_pure_llama_bench()
     if rc1 != 0 { return rc1 }
