@@ -4473,6 +4473,93 @@ impl<'a, 'b> FnLower<'a, 'b> {
                                     );
                                 }
                             }
+                        } else {
+                            // Arbitrary-depth nested field assignment (`a.b.c = val`, `a.b.c += val`)
+                            let mut rev_steps: Vec<(&Expr, &str)> = vec![(obj, field.as_str())];
+                            let mut cur_e: &Expr = obj;
+                            let root_var: Option<String> = loop {
+                                match &cur_e.kind {
+                                    ExprKind::Ident(vn) => break Some(vn.clone()),
+                                    ExprKind::Field { target: parent, field: pf } => {
+                                        rev_steps.push((parent, pf.as_str()));
+                                        cur_e = parent;
+                                    }
+                                    _ => break None,
+                                }
+                            };
+                            let Some(vname) = root_var else {
+                                return Err("unsupported nested field assignment target in codegen".into());
+                            };
+                            rev_steps.reverse();
+                            let mut resolved: Vec<(usize, Option<FieldLayout>)> =
+                                Vec::with_capacity(rev_steps.len());
+                            for (step_obj, step_field) in rev_steps {
+                                resolved.push(self.resolve_field_layout(step_obj, step_field)?);
+                            }
+                            let (leaf_fidx, leaf_fl) = resolved.pop().unwrap();
+                            let leaf_is_rc = leaf_fl.as_ref().is_some_and(|f| f.is_rc);
+                            let leaf_ty = leaf_fl.as_ref().map(|f| f.ty.clone());
+                            let rhs = if leaf_is_rc && *op == AssignOp::Set {
+                                self.lower_expr_owned(value, leaf_ty.as_ref())?
+                            } else {
+                                let mut temps = Vec::new();
+                                let v = self.lower_expr_borrowed(value, &mut temps)?;
+                                if !self.terminated {
+                                    self.flush_temps(&temps);
+                                }
+                                v
+                            };
+                            if self.terminated {
+                                break;
+                            }
+                            let cur_root = self.load_ident_val(&vname)?;
+                            let mut cur_h = self.call_rt_1(self.rt.rc_ensure_unique, cur_root);
+                            let rvar = self.vars[&vname];
+                            if self.inout_vars.contains(&vname) {
+                                let slot_ptr = self.builder.use_var(rvar);
+                                self.builder.ins().store(MemFlags::new(), cur_h, slot_ptr, 0);
+                            } else {
+                                self.builder.def_var(rvar, cur_h);
+                            }
+                            for (mid_fidx, _) in resolved {
+                                let idx_v = self.builder.ins().iconst(types::I64, mid_fidx as i64);
+                                let child = self.call_rt_2_vals(self.rt.rc_get_field, cur_h, idx_v);
+                                let uniq_child = self.call_rt_1(self.rt.rc_ensure_unique, child);
+                                self.call_rt_3_void(
+                                    self.rt.rc_set_field_raw,
+                                    cur_h,
+                                    mid_fidx as i64,
+                                    uniq_child,
+                                );
+                                cur_h = uniq_child;
+                            }
+                            let sk = leaf_ty.as_ref().and_then(|t| scalar_kind_of_ty(t, self.alias_bases));
+                            let is_flt = leaf_ty
+                                .as_ref()
+                                .is_some_and(|t| is_float_type_expr(t, self.alias_bases))
+                                || self.is_float_expr(value);
+                            let new_fv = if *op == AssignOp::Set {
+                                rhs
+                            } else {
+                                let idx_v = self.builder.ins().iconst(types::I64, leaf_fidx as i64);
+                                let cur_f = self.call_rt_2_vals(self.rt.rc_get_field, cur_h, idx_v);
+                                self.emit_compound_op(cur_f, rhs, *op, is_flt, sk)
+                            };
+                            if *op != AssignOp::Set || !leaf_is_rc {
+                                self.call_rt_3_void(
+                                    self.rt.rc_set_field_raw,
+                                    cur_h,
+                                    leaf_fidx as i64,
+                                    new_fv,
+                                );
+                            } else {
+                                self.call_rt_3_void(
+                                    self.rt.rc_set_field,
+                                    cur_h,
+                                    leaf_fidx as i64,
+                                    new_fv,
+                                );
+                            }
                         }
                     }
                     ExprKind::Index {
@@ -6320,15 +6407,72 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             call_args.push(data_val);
                         }
 
-                        for a in args {
-                            let mut atemps = Vec::new();
-                            let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
-                            if self.terminated {
-                                self.temp_rc_scopes.pop();
-                                return Ok(av);
+                        let mut inout_writebacks: Vec<(String, cranelift_codegen::ir::StackSlot)> =
+                            Vec::new();
+                        let mut inout_field_writebacks: Vec<(
+                            Value,
+                            usize,
+                            cranelift_codegen::ir::StackSlot,
+                        )> = Vec::new();
+                        for (idx, a) in args.iter().enumerate() {
+                            let is_inout = dm.params_inout.get(idx).copied().unwrap_or(false);
+                            if is_inout {
+                                match &a.value.kind {
+                                    ExprKind::Ident(vname) => {
+                                        let cur_val = self.load_ident_val(vname)?;
+                                        let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                                            StackSlotKind::ExplicitSlot,
+                                            8,
+                                            3,
+                                        ));
+                                        self.builder.ins().stack_store(cur_val, ss, 0);
+                                        let addr = self.builder.ins().stack_addr(types::I64, ss, 0);
+                                        call_args.push(addr);
+                                        inout_writebacks.push((vname.clone(), ss));
+                                    }
+                                    ExprKind::Field { target: obj, field }
+                                        if matches!(&obj.kind, ExprKind::Ident(_)) =>
+                                    {
+                                        let ExprKind::Ident(vname) = &obj.kind else {
+                                            unreachable!()
+                                        };
+                                        let (fidx, _) = self.resolve_field_layout(obj, field)?;
+                                        let cur_obj = self.load_ident_val(vname)?;
+                                        let uniq_obj = self.call_rt_1(self.rt.rc_ensure_unique, cur_obj);
+                                        let var = self.vars[vname];
+                                        if self.inout_vars.contains(vname) {
+                                            let slot_ptr = self.builder.use_var(var);
+                                            self.builder.ins().store(MemFlags::new(), uniq_obj, slot_ptr, 0);
+                                        } else {
+                                            self.builder.def_var(var, uniq_obj);
+                                        }
+                                        let idx_v = self.builder.ins().iconst(types::I64, fidx as i64);
+                                        let cur_fv = self.call_rt_2_vals(self.rt.rc_get_field, uniq_obj, idx_v);
+                                        let ss = self.builder.create_sized_stack_slot(StackSlotData::new(
+                                            StackSlotKind::ExplicitSlot,
+                                            8,
+                                            3,
+                                        ));
+                                        self.builder.ins().stack_store(cur_fv, ss, 0);
+                                        let addr = self.builder.ins().stack_addr(types::I64, ss, 0);
+                                        call_args.push(addr);
+                                        inout_field_writebacks.push((uniq_obj, fidx, ss));
+                                    }
+                                    _ => {
+                                        self.temp_rc_scopes.pop();
+                                        return Err("dyn method inout arg must be variable or record field".into());
+                                    }
+                                }
+                            } else {
+                                let mut atemps = Vec::new();
+                                let av = self.lower_expr_borrowed(&a.value, &mut atemps)?;
+                                if self.terminated {
+                                    self.temp_rc_scopes.pop();
+                                    return Ok(av);
+                                }
+                                self.temp_rc_scopes[tscope].extend(atemps);
+                                call_args.push(av);
                             }
-                            self.temp_rc_scopes[tscope].extend(atemps);
-                            call_args.push(av);
                         }
                         let temps = self.temp_rc_scopes.pop().unwrap();
 
@@ -6354,6 +6498,22 @@ impl<'a, 'b> FnLower<'a, 'b> {
                             self.call_rt_3_void(self.rt.rc_set_field_raw, d_uniq, 0, updated);
                         }
                         self.flush_temps(&temps);
+                        for (vname, ss) in inout_writebacks {
+                            let updated = self.builder.ins().stack_load(types::I64, ss, 0);
+                            let var = self.vars[&vname];
+                            if self.inout_vars.contains(&vname) {
+                                let slot_ptr = self.builder.use_var(var);
+                                self.builder
+                                    .ins()
+                                    .store(MemFlags::new(), updated, slot_ptr, 0);
+                            } else {
+                                self.builder.def_var(var, updated);
+                            }
+                        }
+                        for (uniq_obj, fidx, ss) in inout_field_writebacks {
+                            let updated = self.builder.ins().stack_load(types::I64, ss, 0);
+                            self.call_rt_3_void(self.rt.rc_set_field_raw, uniq_obj, fidx as i64, updated);
+                        }
                         self.emit_check_host_error_abort(ret, dm.returns_rc);
                         return Ok(ret);
                     }
@@ -7585,6 +7745,154 @@ pub fn main() Int {
             st.live_objects, 0,
             "interfaces + default methods + static monomorph + dyn vtable + COW must leave 0 leaks, got {:?}",
             st
+        );
+    }
+
+    #[test]
+    fn dyn_interface_inout_params_and_sequential_composition_zero_leaks() {
+        let src = r#"
+pub record Ctx { ops Int }
+pub record Tens { val Int }
+pub record Holder { ctx Ctx }
+
+pub interface Module {
+    fn forward(self, inout ctx Ctx, x Tens) Tens
+}
+
+pub record AddLayer { delta Int }
+pub record MulLayer { factor Int }
+pub record Sequential { layers List[dyn Module] }
+
+impl Module for AddLayer {
+    fn forward(self, inout ctx Ctx, x Tens) Tens {
+        ctx.ops += 1
+        Tens { val = x.val + self.delta }
+    }
+}
+
+impl Module for MulLayer {
+    fn forward(self, inout ctx Ctx, x Tens) Tens {
+        ctx.ops += 1
+        Tens { val = x.val * self.factor }
+    }
+}
+
+impl Module for Sequential {
+    fn forward(self, inout ctx Ctx, x Tens) Tens {
+        var cur = x
+        var i = 0
+        while i < len(self.layers) {
+            cur = self.layers[i].forward(ctx, cur)
+            i += 1
+        }
+        cur
+    }
+}
+
+pub fn apply_static[M Module](m M, inout ctx Ctx, x Tens) Tens {
+    m.forward(ctx, x)
+}
+
+pub fn main() Int {
+    var ctx = Ctx { ops = 0 }
+    var layers List[dyn Module] = []
+    layers = push(layers, AddLayer { delta = 5 })
+    layers = push(layers, MulLayer { factor = 3 })
+    layers = push(layers, AddLayer { delta = 1 })
+    let seq = Sequential { layers = layers }
+    let y = apply_static(seq, ctx, Tens { val = 4 })
+    assert y.val == 28
+    assert ctx.ops == 3
+
+    var holder = Holder { ctx = Ctx { ops = 10 } }
+    let d dyn Module = AddLayer { delta = 7 }
+    let z = d.forward(holder.ctx, y)
+    assert z.val == 35
+    assert holder.ctx.ops == 11
+    0
+}
+"#;
+        let _perceus_guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        perceus::reset_stats();
+        let prog = parse(src).unwrap();
+        let jit = JitProgram::compile(&prog).unwrap();
+        assert_eq!(jit.call_0("main").unwrap(), 0);
+        let st = perceus::snapshot_stats();
+        assert_eq!(
+            st.live_objects, 0,
+            "dyn interface inout params (var + field projection) must leave 0 leaks, got {:?}",
+            st
+        );
+
+        // Also verify LLVM AOT native codegen parity!
+        let tmp = std::env::temp_dir().join("tenon_dyn_inout_aot_test");
+        let opts = crate::llvm_aot::BuildOptions::default();
+        let (_, output) = crate::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "LLVM AOT dyn interface inout executable failed: {:?}",
+            output
+        );
+    }
+
+    #[test]
+    fn nested_field_assign_cow_cascade_zero_leaks() {
+        let src = r#"
+pub record Leaf {
+    mode Int
+    tag  Text
+}
+pub record Mid {
+    leaf Leaf
+}
+pub record Top {
+    mid Mid
+}
+
+pub fn set_through_inout(inout t Top, m Int, s Text) {
+    t.mid.leaf.mode = m
+    t.mid.leaf.tag = s
+}
+
+pub fn main() Int {
+    var a = Top { mid = Mid { leaf = Leaf { mode = 0, tag = "init" } } }
+    let snap = a
+    a.mid.leaf.mode = 2
+    a.mid.leaf.mode += 5
+    a.mid.leaf.tag = "updated"
+    assert snap.mid.leaf.mode == 0
+    assert snap.mid.leaf.tag == "init"
+    assert a.mid.leaf.mode == 7
+    assert a.mid.leaf.tag == "updated"
+
+    set_through_inout(a, 42, "inout_ok")
+    assert a.mid.leaf.mode == 42
+    assert a.mid.leaf.tag == "inout_ok"
+    assert snap.mid.leaf.mode == 0
+    0
+}
+"#;
+        let _perceus_guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        perceus::reset_stats();
+        let prog = parse(src).unwrap();
+        let jit = JitProgram::compile(&prog).unwrap();
+        assert_eq!(jit.call_0("main").unwrap(), 0);
+        let st = perceus::snapshot_stats();
+        assert_eq!(
+            st.live_objects, 0,
+            "nested field assignment + COW cascade must leave 0 leaks, got {:?}",
+            st
+        );
+
+        let tmp = std::env::temp_dir().join("tenon_nested_field_assign_aot");
+        let opts = crate::llvm_aot::BuildOptions::default();
+        let (_, output) = crate::llvm_aot::compile_and_run_for_test(&prog, &tmp, &opts).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            output.status.success(),
+            "LLVM AOT nested field assign failed: {:?}",
+            output
         );
     }
 

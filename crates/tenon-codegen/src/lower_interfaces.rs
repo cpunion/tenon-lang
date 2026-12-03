@@ -23,6 +23,7 @@ pub struct DynMethodLayout {
     pub name: String,
     pub slot_idx: usize,
     pub is_inout_self: bool,
+    pub params_inout: Vec<bool>,  // excludes `self`
     pub param_tys: Vec<TypeExpr>, // excludes `self`
     pub ret_ty: Option<TypeExpr>,
     pub returns_rc: bool,
@@ -6352,12 +6353,14 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
             let mut dmethods = Vec::new();
             for (slot_idx, m) in idecl.methods.iter().enumerate() {
                 let is_inout_self = m.params.first().is_some_and(|p| p.is_inout);
+                let params_inout: Vec<bool> = m.params.iter().skip(1).map(|p| p.is_inout).collect();
                 let param_tys: Vec<TypeExpr> = m.params.iter().skip(1).map(|p| p.ty.clone()).collect();
                 let returns_rc = m.ret_ty.as_ref().is_some_and(|t| ctx.type_is_rc(t));
                 dmethods.push(DynMethodLayout {
                     name: m.name.clone(),
                     slot_idx,
                     is_inout_self,
+                    params_inout,
                     param_tys,
                     ret_ty: m.ret_ty.clone(),
                     returns_rc,

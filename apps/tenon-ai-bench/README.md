@@ -1,20 +1,24 @@
-# Tenon AI Bench — 100% Pure-Tenon Metal vs. Python PyTorch MPS
+# Tenon AI Bench — 100% Pure-Tenon Metal vs. PyTorch MPS & 7-Engine LLM Serving Arena
 
-Apples-to-apples performance & memory benchmark comparing two architectures running the **exact same real weights** on Apple Silicon:
+Apples-to-apples performance, concurrency, and memory benchmark running **real model weights** on Apple Silicon (`Apple M4 Max`, macOS ARM64):
 
 1. **100% Pure-Tenon Edition (`pure_tenon/` + `kernels/` + `formats/`)**:
-   - **Zero** `MPSGraph`, **zero** `MPSMatrixMultiplication`, **zero** `moe_stream_shim.m`, **zero** `llama.cpp`, **zero** Python/PyTorch/diffusers.
-   - Only a generic 288-line Metal compute driver (`pure_tenon/metal_compute.m` — zero AI/math/shader code) plus **48 formally verified GPU compute shaders written in pure Tenon `@kernel`** (`kernels/ai_kernels.tn`) compiled by Tenon's own `gpu_shader.rs` into Apple Metal MSL using hardware `simdgroup_matrix` MMA intrinsics (`gpu_mma_*`, `gpu_simd_barrier`, `gpu_u16_bits_to_f16`).
-   - Key pure-Tenon GPU algorithms:
-     - **LLM Prefill (`Llama-3.2-1B-Instruct-Q8_0`)**: Split-K hardware `simdgroup_float8x8` MMA (`k_q8_0_gemm_mma` + `k_splitk_reduce`) reading 2-byte-aligned `UInt16` Q8_0 blocks directly with FP16 activation pipeline (`k_rmsnorm_f16`, `k_gqa_prefill_attn`, `k_swiglu_mul_f16`).
-     - **SD-Turbo (`stabilityai/sd-turbo`, 100% FP16 NHWC)**: Direct-device zero-barrier `simdgroup_load` FP16 GEMM (`k_gemm_f16_tiled` / `k_gemm_f16_small`, single & batched), stripped **Winograd F(2×2, 3×3)** (`H=32..512`, 20–23 eff. TFLOPS, `<= 32 MiB` strip buffers), 360-TG **Split-Tap MMA** (`k_conv2d_h8_splittap` + `k_conv2d_h8_reduce9` for UNet `H=8`), Direct-L1 3×3 Conv2D (`H=16` & stride-2), **Direct FlashAttention-2** (`k_flash_attn_d64_mma`), 3-stage MMA VAE mid-attention, and 2-pass coalesced NHWC GroupNorm with fused SiLU & 1px zero-padding.
-   - Pure-Tenon GGUF v3 & `.safetensors` parsers (`formats/`), pure-Tenon Llama-3 & CLIP BPE tokenizers, pure-Tenon Llama-3.2-1B-Instruct engine, pure-Tenon `stabilityai/sd-turbo` (CLIP ViT-H/14 + SD-2.1 UNet + AutoencoderKL VAE + Euler Discrete Scheduler), and pure-Tenon RFC 2083 PNG encoder — all compiled into a single **282 KiB** native binary!
+   - **Zero** `MPSGraph`, **zero** `MPSMatrixMultiplication`, **zero** `llama.cpp`, **zero** Python/PyTorch/diffusers.
+   - Generic 288-line Metal compute driver (`pure_tenon/metal_compute.m` — zero AI/math/shader code) plus **54 formally verified GPU compute shaders written in pure Tenon `@kernel`** (`kernels/ai_kernels.tn`), compiled by Tenon's own `gpu_shader.rs` into Apple Metal MSL with hardware `simdgroup_matrix` MMA intrinsics (`gpu_mma_*`, `gpu_simd_barrier`, `gpu_u16_bits_to_f16`).
+   - **PyTorch / Candle-Style Composable GPU Module Framework (`formats/tensor_nn.tn` + `pure_tenon/gpu_nn.tn`)**:
+     - `GpuTensor` (typed strided Metal buffer view), `ArenaAlloc` (O(1) 256B-aligned bump scratch allocator with `mark()`/`rewind()`), `VarBuilder` (hierarchical `.pp("blk").pp("0")` unifying GGUF v3 & `.safetensors`).
+     - `pub interface GpuModule` + heterogeneous `Sequential { layers List[dyn GpuModule] }` + `Residual`, `RMSNorm`, `LayerNorm`, `SiLU`, `GELU`, `Q8Linear`, `Linear`, `LoRALinear`, `EmbeddingQ8`, `SwiGLUMLP`, `PagedGQAAttn`, `LlamaBlock`, and `LlamaModel` (zero CPU overhead: `0.20 ms` total encode across 16 dynamic `LlamaBlock` layers).
+   - **Pure-Tenon vLLM-Grade Serving Engine (`formats/vllm_scheduler.tn` + `pure_tenon/pure_vllm.tn`)**:
+     - Block-level **PagedAttention** (`KV_BLOCK_SIZE = 16`, 384 blocks = 6,144 tokens) with flipped `BM=16, BN=64` hardware MMA (`k_q8_0_gemm_batch_mma`), 64-bit chain-hashed **Radix Prefix KV Cache** with refcounting & LRU eviction, **Iteration-Level Continuous Batching**, and a non-blocking `kqueue`/`epoll` OpenAI HTTP/1.1 + SSE server — all compiled with LLM + SD-Turbo into a single **520 KiB** native binary linking only Apple's 4 OS frameworks (`libSystem`, `Metal`, `Foundation`, `libobjc`).
+   - **SD-Turbo (`stabilityai/sd-turbo`, 100% FP16 NHWC)**: Direct-device zero-barrier `simdgroup_load` FP16 GEMM, stripped Winograd F(2×2, 3×3), 360-TG Split-Tap MMA (`H=8`), Direct-L1 3×3 Conv2D, Direct FlashAttention-2 (`k_flash_attn_d64_mma`), 3-stage MMA VAE mid-attention, and pure-Tenon RFC 2083 PNG encoder.
 2. **Python PyTorch MPS Interop Edition (`python_interop/`)**:
-   - Tenon HTTP/1.1 client (`tenon_py_client.tn`, 69 KiB) calling Python PyTorch 2.15 MPS workers (`py_llm_worker.py` loading the exact same GGUF into FP16 MPS, and `py_sd_worker.py` running `diffusers` `AutoPipelineForText2Image` on MPS).
+   - Tenon HTTP/1.1 client (`tenon_py_client.tn`, 69 KiB) calling Python PyTorch 2.15 MPS workers (`py_llm_worker.py` and `py_sd_worker.py`).
+3. **7-Engine OpenAI HTTP/1.1 SSE Serving Arena (`bench_llm_arena.py`)**:
+   - Benchmarks `pure-tenon-vllm`, `llama.cpp` (`llama-server`), `Ollama 0.19.0`, `mistral.rs 0.9.5`, `vllm-mlx 0.5.0`, `mlx-lm 0.32.2`, and `Modular MAX 26.7 / Mojo 1.2` sequentially on identical prompts (`temperature=0.0`, `max_tokens=64`, streaming SSE).
 
 ## Measured Results (Apple M4 Max, macOS ARM64)
 
-### 1. LLM — `Llama-3.2-1B-Instruct-Q8_0.gguf` (1.24B, 16L, 128k vocab, 39-tok prompt, 62 generated tokens, 100% char-identical output)
+### 1. Single-Stream LLM — `Llama-3.2-1B-Instruct-Q8_0.gguf` (1.24B, 16L, 128k vocab, 39-tok prompt, 62 generated tokens, 100% char-identical output)
 
 | Metric | Pure-Tenon Baseline (PR #19) | **Pure-Tenon MMA (`@kernel` MSL)** | Python PyTorch 2.15 MPS (same GGUF → FP16) | Pure-Tenon MMA vs. Python |
 |---|---:|---:|---:|---|
@@ -23,9 +27,33 @@ Apples-to-apples performance & memory benchmark comparing two architectures runn
 | Warm Prefill TTFT (39 tok) | 116.7 ms | **13.0 ms** (**9.0× speedup**) | 18.6 ms | **Pure-Tenon 1.43× faster** |
 | Warm Decode Throughput | 224.3 tok/s | **253.6 tok/s** | 105.7 tok/s | **Pure-Tenon 2.40× faster** |
 | End-to-End 62-tok Latency | ~389 ms | **~258 ms** | ~605 ms (656.1 ms via HTTP IPC) | **Pure-Tenon 2.35× faster (2.55× vs IPC)** |
-| Deployment Footprint | 217 KiB | **282 KiB** (LLM + SD + 48 shaders + PNG) | 870 MiB Python venv | **~3,160× smaller** |
+| Deployment Footprint | 217 KiB | **282 KiB** (520 KiB w/ vLLM) | 870 MiB Python venv | **~1,700–3,160× smaller** |
 
-### 2. Image Generation — `stabilityai/sd-turbo` (FP16 `.safetensors`, 512×512 PNG)
+### 2. Multi-Concurrency LLM Serving Arena (OpenAI HTTP/1.1 + SSE, `Llama-3.2-1B-Instruct`)
+
+All HTTP E2E throughput columns measure end-to-end streaming completion throughput over localhost HTTP/1.1 SSE (`bench_llm_arena.py`). In-process kernel throughput for `pure-tenon-vllm` (`PURE_BENCH_MODE=vllm`, zero HTTP framing) is reported separately below to avoid mixing HTTP E2E and kernel-only metrics.
+
+> **Token counting note**: `bench_llm_arena.py` requests `stream_options: {"include_usage": true}` and records `tok_source` (`"usage"` when the server returns `usage.completion_tokens`, or `"sse_chunks"` fallback when a server omits streaming `usage`). Earlier 5-engine baseline rows (`pure-tenon-vllm`, `llama.cpp`, `ollama`, `mistral.rs`, `vllm-mlx`) were collected prior to `include_usage`, where `pure-tenon-vllm` and `llama.cpp` emitted `usage` while `ollama`/`mistral.rs`/`vllm-mlx` used 1-token-per-SSE-chunk fallback; re-running `bench_llm_arena.py` now records `tok_source` per engine in `JSON_ARENA`.
+
+| Engine | Weights / Backend | Footprint | Ready (ms) | `B=1` HTTP TTFT | `B=1` HTTP Dec | `B=4` HTTP Agg | `B=8` HTTP Agg | `B=16` HTTP Agg | Prefix Cache (`Cold → Warm`) | RSS (MiB) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Pure-Tenon vLLM (`gpu_nn.tn`)** | Q8_0 GGUF · Metal (`@kernel` MSL) | **520 KiB** (OS libs only) | **573.8** | **13.5 ms** | **230.5 tok/s** | 390–484† | **671–835**† | **612.9** | **184.3 → 47.6 ms** *(3.87×, high-load run)* | **315** *(337 pre-compact)* |
+| **llama.cpp (`llama-server -np 16 -fa on`)** | Q8_0 GGUF · Metal GGML | 41 MiB | 6,443.7 | 39.8 ms | 219.4 tok/s | **539.6** | 671.2 | 416.8 | 29.8 → 14.8 ms | 1,743 |
+| **Ollama 0.19.0** | Q8_0 GGUF · Metal | 73 MiB | — *(daemon)* | 125.4 ms | 183.4 tok/s | 116–122 | 116–122 | 116–122 | — | 2,064 |
+| **mistral.rs 0.9.5** | Q8_0 GGUF · Rust+Candle Metal | 155 MiB | 29,789 | 40.8 ms | 130.7 tok/s | 124.4 | 140.6 | 190.6 | — | 2,843 |
+| **vllm-mlx 0.5.0** | MLX 8-bit · Metal | 1.5 GiB venv | 52,962 | 100.0 ms | 104.7 tok/s | 155.1 | 261.2 | 364.7 | — | 1,857 |
+| **mlx-lm 0.32.2** *(high host load)* | MLX 8-bit · Metal | 1.5 GiB venv | 46,654 | 263.4 ms | 77.1 tok/s | 98.5 | 172.8 | `503` | 617.9 → 106.8 ms | 1,737 |
+| **Modular MAX 26.7 / Mojo 1.2** *(Metal GPU)* | BF16 · KGEN→Metal | 1.4 GiB + 839 MB MetalToolchain | **>480 s timeout** *(1st compile)* | — | — | — | — | — | — | — |
+| **Modular MAX 26.7 / Mojo 1.2** *(CPU fallback)* | FP32 · CPU | 1.4 GiB venv | 158,646 | 1,158.8 ms | 1.9 tok/s | 1.7 | — *(skipped)* | — *(skipped)* | 1,111.6 → 526.4 ms | 10,648 |
+
+† *In-process kernel-only throughput (`PURE_BENCH_MODE=vllm`, zero HTTP framing, quiet host): `B=1` **245.6 tok/s**, `B=4` **617.8 tok/s**, `B=8` **1,276.9 tok/s**, `B=16` **1,798–1,992 tok/s** (`0.20 ms` CPU encode + `8.90 ms` GPU step across 16 `Sequential(dyn LlamaBlock)` layers), Radix Prefix Cache Cold **28.1 ms → Warm 10.7 ms** (96 tokens saved).*
+
+#### Mojo 1.2 Native AOT & Python Interop Microbenchmark (Apple M4 Max)
+- **Mojo 1.2 → Python in-process C-API (`std.python.Python`)**: `numpy` import `733.1 ms`, `sum(1M float32)` `0.845 ms` (zero IPC serialization overhead).
+- **Mojo 1.2 native Metal kernel (`max.gpu.host.DeviceContext`, 10-line `vec_add`)**: AOT compile time **`46.80 s`**, binary `216 KiB` dynamically linking `@rpath/libKGENCompilerRTShared.dylib` + `@rpath/libAsyncRTMojoBindings.dylib` (1.4 GiB Modular runtime + 839 MB Xcode `MetalToolchain`), Metal init `750.2 ms`, cold kernel `19.26 ms`, warm 4M-float add `0.559 ms`.
+- **Contrast with Tenon**: Tenon compiles 54 formally verified `@kernel` MSL shaders via Apple's built-in `MTLDevice newLibraryWithSource:` (zero Xcode `MetalToolchain` dependency) in ~110 ms and produces a 520 KiB binary linking only OS frameworks.
+
+### 3. Image Generation — `stabilityai/sd-turbo` (FP16 `.safetensors`, 512×512 PNG)
 
 | Metric | Pure-Tenon Baseline (PR #19) | **Pure-Tenon MMA (`@kernel` MSL)** | Python PyTorch 2.15 MPS (`diffusers`) | Pure-Tenon MMA vs. Python |
 |---|---:|---:|---:|---|
@@ -43,6 +71,11 @@ Apples-to-apples performance & memory benchmark comparing two architectures runn
 ./target/release/tenon check --mir-verify apps/tenon-ai-bench/kernels/ai_kernels.tn
 ./target/release/tenon test apps/tenon-ai-bench/formats
 
-# Full Apple Silicon head-to-head benchmark (requires local GGUF + cached sd-turbo + .venv)
-./apps/tenon-ai-bench/bench_compare.sh
+# Build & run pure-Tenon vLLM built-in benchmark or live OpenAI HTTP/1.1 SSE server
+./target/release/tenon build --opt O3 -o /tmp/pure_tenon_ai apps/tenon-ai-bench/pure_tenon/main.tn
+PURE_BENCH_MODE=vllm /tmp/pure_tenon_ai
+PURE_BENCH_MODE=vllm_serve TENON_VLLM_ADDR=127.0.0.1:18910 /tmp/pure_tenon_ai
+
+# Multi-engine HTTP/1.1 SSE Arena (requires local GGUF + engine binaries / venvs)
+apps/tenon-ai-bench/.venv/bin/python apps/tenon-ai-bench/bench_llm_arena.py
 ```
