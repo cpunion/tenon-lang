@@ -10287,4 +10287,91 @@ pub fn bad_seq(n Int where self >= 1 && self <= 10) Int {
             bad_rep.diagnostics
         );
     }
+
+    #[test]
+    fn split_repo_exported_workspace_packages_are_independently_consumable_and_verifiable() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let members = taut_syntax::resolve_workspace_member_dirs(repo_root)
+            .expect("resolve workspace members");
+        assert!(members.len() >= 4);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "taut_split_consumer_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let exported = tmp.join("exported");
+        for m in &members {
+            let folder = m.file_name().unwrap();
+            let dst = exported.join(folder);
+            let (pkg_name, locked, digest) =
+                taut_syntax::export_standalone_package_repo(m, &dst)
+                    .expect("standalone repo export must succeed");
+            assert!(!pkg_name.is_empty() && locked >= 1 && digest.len() == 64);
+            let verified = taut_syntax::verify_lockfile(&dst)
+                .expect("exported standalone repo lockfile must verify");
+            assert!(verified >= 1);
+            let audit = taut_syntax::audit_package(&dst).expect("audit_package must succeed");
+            assert!(
+                audit.errors.is_empty(),
+                "exported standalone repo `{}` failed publish audit: {:?}",
+                pkg_name,
+                audit.errors
+            );
+        }
+
+        // Build an outside consumer application importing ALL 4 exported standalone repos via path deps!
+        let consumer = tmp.join("outside_consumer");
+        std::fs::create_dir_all(&consumer).unwrap();
+        std::fs::write(
+            consumer.join("taut.toml"),
+            format!(
+                "[package]\nname = \"outside_consumer\"\nversion = \"0.2.0\"\n\n\
+                 [dependencies.taut_ai]\npath = \"{}\"\n\n\
+                 [dependencies.taut_web]\npath = \"{}\"\n\n\
+                 [dependencies.taut_desktop]\npath = \"{}\"\n\n\
+                 [dependencies.taut_game]\npath = \"{}\"\n",
+                exported.join("taut-ai").display(),
+                exported.join("taut-web").display(),
+                exported.join("taut-desktop").display(),
+                exported.join("taut-game").display(),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            consumer.join("main.taut"),
+            r#"
+import taut_ai
+import taut_web
+import taut_desktop
+import taut_game
+
+pub fn main() Int {
+    let smem = taut_ai.tile_shared_bytes(16, 16, 16, 4)
+    let ep = taut_web.endpoint_health()
+    let sess = taut_desktop.desktop_app_session_new("Demo")
+    let cell = taut_game.spatial_cell_index(2, 3, 8)
+    smem + cell + ep.status + len(sess.config.title)
+}
+"#,
+        )
+        .unwrap();
+
+        let prog = taut_syntax::load_package(
+            &consumer.join("main.taut"),
+            taut_syntax::LoadMode::Production,
+        )
+        .expect("outside consumer importing all 4 exported standalone repos must load");
+        let rep = check_program(&prog);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(
+            rep.ok,
+            "outside consumer importing exported taut-ai/web/desktop/game must verify cleanly, got: {:?}",
+            rep.diagnostics
+        );
+    }
 }
