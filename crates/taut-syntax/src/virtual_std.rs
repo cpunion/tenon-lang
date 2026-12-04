@@ -17,8 +17,11 @@ fn virtual_std_module(dotted: &str) -> Option<(&'static str, &'static str)> {
             "std.sync.topology",
             include_str!("../../../std/sync/topology.taut"),
         )),
-        "std.gpu" | "std.gpu.attr" | "std.nn.gpu" => {
-            Some(("std.gpu", include_str!("../../../std/nn/gpu.taut")))
+        "std.gpu" | "std.gpu.attr" => {
+            Some(("std.gpu.attr", include_str!("../../../std/gpu/attr.taut")))
+        }
+        "std.nn.gpu" => {
+            Some(("std.nn.gpu", include_str!("../../../std/nn/gpu.taut")))
         }
         "std.mem" | "std.mem.mem" => {
             Some(("std.mem.mem", include_str!("../../../std/mem/mem.taut")))
@@ -303,6 +306,97 @@ fn rewrite_item_attrs_map(
     }
 }
 
+fn load_virtual_mod_table(
+    dotted: &str,
+    loaded_mods: &mut BTreeMap<&'static str, BTreeMap<String, String>>,
+    extra_items: &mut Vec<Item>,
+    next_fid: &mut u32,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some((mod_prefix, src)) = virtual_std_module(dotted) else {
+        return Ok(None);
+    };
+    if let Some(existing) = loaded_mods.get(mod_prefix) {
+        return Ok(Some(existing.clone()));
+    }
+    // Insert an empty sentinel first to guard against cyclic `pub import`s.
+    loaded_mods.insert(mod_prefix, BTreeMap::new());
+    let fid = *next_fid;
+    *next_fid += 1;
+    let mprog = parse_with_file_id(src, fid)
+        .map_err(|e| format!("virtual std module `{}` parse error: {}", mod_prefix, e))?;
+    let mut tbl = BTreeMap::new();
+    let mut all_tbl = BTreeMap::new();
+    let mut kept_mod_items = Vec::with_capacity(mprog.items.len());
+    for mut mi in mprog.items {
+        if let Item::Import {
+            is_pub, kind, ..
+        } = &mi
+        {
+            let target_segs = match kind {
+                Some(ImportKind::Package(s))
+                | Some(ImportKind::Glob(s))
+                | Some(ImportKind::Selective { segments: s, .. }) => Some(s.as_slice()),
+                _ => None,
+            };
+            if let Some(s) = target_segs {
+                let dep_dotted = s.join(".");
+                if let Some(dep_tbl) =
+                    load_virtual_mod_table(&dep_dotted, loaded_mods, extra_items, next_fid)?
+                {
+                    if *is_pub {
+                        match kind {
+                            Some(ImportKind::Package(_)) | Some(ImportKind::Glob(_)) => {
+                                for (k, v) in dep_tbl {
+                                    tbl.entry(k).or_insert(v);
+                                }
+                            }
+                            Some(ImportKind::Selective { names, .. }) => {
+                                for nm in names {
+                                    if let Some(v) = dep_tbl.get(&nm.name) {
+                                        let local =
+                                            nm.alias.clone().unwrap_or_else(|| nm.name.clone());
+                                        tbl.entry(local).or_insert_with(|| v.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Item::AttrDecl(ref mut a) = mi {
+            let short = a.name.clone();
+            let builtin = a.attrs.iter().find_map(|ma| {
+                if ma.name == "builtin_attr" {
+                    ma.args.first().and_then(|arg| match &arg.value.kind {
+                        ExprKind::Str(sv) => Some(sv.clone()),
+                        _ => None,
+                    })
+                } else {
+                    None
+                }
+            });
+            let canon = builtin.unwrap_or_else(|| format!("{}.{}", mod_prefix, short));
+            a.canonical_name = Some(canon.clone());
+            a.name = canon.clone();
+            all_tbl.insert(short.clone(), canon.clone());
+            if a.is_pub {
+                tbl.insert(short, canon);
+            }
+        }
+        kept_mod_items.push(mi);
+    }
+    let empty_ns = BTreeMap::new();
+    for mi in &mut kept_mod_items {
+        rewrite_attr_ids_in_item(mi, &empty_ns, &all_tbl);
+    }
+    extra_items.extend(kept_mod_items);
+    loaded_mods.insert(mod_prefix, tbl.clone());
+    Ok(Some(tbl))
+}
+
 /// Resolves explicit `import std.<domain>` statements in a single-file `Program` parsed by `parse()`.
 pub fn resolve_virtual_std_imports(prog: &mut Program) -> Result<(), String> {
     let mut ns_attrs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
@@ -329,48 +423,9 @@ pub fn resolve_virtual_std_imports(prog: &mut Program) -> Result<(), String> {
             };
             if let Some(s) = segs {
                 let dotted = s.join(".");
-                if let Some((mod_prefix, src)) = virtual_std_module(&dotted) {
-                    let mod_table = if let Some(existing) = loaded_mods.get(mod_prefix) {
-                        existing.clone()
-                    } else {
-                        let fid = next_fid;
-                        next_fid += 1;
-                        let mut mprog = parse_with_file_id(src, fid).map_err(|e| {
-                            format!("virtual std module `{}` parse error: {}", mod_prefix, e)
-                        })?;
-                        let mut tbl = BTreeMap::new();
-                        let mut all_tbl = BTreeMap::new();
-                        for mi in &mut mprog.items {
-                            if let Item::AttrDecl(a) = mi {
-                                let short = a.name.clone();
-                                let builtin = a.attrs.iter().find_map(|ma| {
-                                    if ma.name == "builtin_attr" {
-                                        ma.args.first().and_then(|arg| match &arg.value.kind {
-                                            ExprKind::Str(sv) => Some(sv.clone()),
-                                            _ => None,
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                });
-                                let canon =
-                                    builtin.unwrap_or_else(|| format!("{}.{}", mod_prefix, short));
-                                a.canonical_name = Some(canon.clone());
-                                a.name = canon.clone();
-                                all_tbl.insert(short.clone(), canon.clone());
-                                if a.is_pub {
-                                    tbl.insert(short, canon);
-                                }
-                            }
-                        }
-                        let empty_ns = BTreeMap::new();
-                        for mi in &mut mprog.items {
-                            rewrite_attr_ids_in_item(mi, &empty_ns, &all_tbl);
-                        }
-                        extra_items.extend(mprog.items);
-                        loaded_mods.insert(mod_prefix, tbl.clone());
-                        tbl
-                    };
+                if let Some(mod_table) =
+                    load_virtual_mod_table(&dotted, &mut loaded_mods, &mut extra_items, &mut next_fid)?
+                {
                     match mode {
                         0 => {
                             let ns = alias

@@ -828,7 +828,7 @@ impl ProjectLoader {
             file_id: u32,
             path: PathBuf,
             is_test: bool,
-            imports: Vec<(String, Option<String>, ImportKind, crate::span::Span)>,
+            imports: Vec<(String, Option<String>, ImportKind, crate::span::Span, bool)>,
             items: Vec<Item>,
         }
         let mut parsed_files = Vec::new();
@@ -877,13 +877,14 @@ impl ProjectLoader {
             for item in prog.items {
                 match item {
                     Item::Import {
+                        is_pub,
                         path,
                         alias,
                         kind,
                         span,
                     } => {
                         let k = kind.unwrap_or_else(|| ImportKind::FilePath(path.clone()));
-                        imports.push((path, alias, k, span));
+                        imports.push((path, alias, k, span, is_pub));
                     }
                     Item::Fn(ref f) if f.is_test && mode != LoadMode::Test => {
                         // Production build strips inline `test fn` declarations!
@@ -943,17 +944,189 @@ impl ProjectLoader {
                 self.file_exports.insert(pf.path.clone(), sexp.clone());
                 sibling_file_exports.insert(pf.path.clone(), sexp);
             }
+            // Phase 1b: resolve every non-test file's `pub import` re-exports into both
+            // `self.file_exports` and `sibling_file_exports` BEFORE Phase 2 resolves regular
+            // imports, so any sibling or transitive dependency importing `pkg.facade_file` sees
+            // all re-exported symbols and `pub attr`s regardless of file alphabetical order.
+            for pf in &parsed_files {
+                if pf.is_test || !pf.imports.iter().any(|(_, _, _, _, is_pub)| *is_pub) {
+                    continue;
+                }
+                let mut f_pkgs = BTreeSet::new();
+                let mut f_syms: BTreeMap<String, (String, BTreeSet<u32>)> = BTreeMap::new();
+                let mut f_attrs: BTreeMap<String, String> = BTreeMap::new();
+                for (raw_path, alias, kind, _span, is_pub_imp) in &pf.imports {
+                    if !*is_pub_imp {
+                        continue;
+                    }
+                    match kind {
+                        ImportKind::Package(segments) => {
+                            if let Ok(resolved) = resolve_dotted_import(
+                                &pf.path,
+                                pkg_dir,
+                                segments,
+                                manifest,
+                                &self.root_patches,
+                                &self.workspace_members_map,
+                                true,
+                            ) {
+                                match resolved {
+                                    ResolvedImportTarget::Dir(d) => {
+                                        if let Ok(dep_exp) = self.load_dir_package(&d, LoadMode::Production, manifest, false) {
+                                            f_pkgs.extend(&dep_exp.included_pkgs);
+                                            for (orig, actual) in &dep_exp.pub_symbols {
+                                                let entry = f_syms.entry(orig.clone()).or_insert_with(|| (actual.clone(), BTreeSet::new()));
+                                                entry.1.extend(dep_exp.pkgs_for_symbol(orig));
+                                            }
+                                            for (orig, canon) in &dep_exp.pub_attrs {
+                                                f_attrs.insert(orig.clone(), canon.clone());
+                                            }
+                                        }
+                                    }
+                                    ResolvedImportTarget::File(f) => {
+                                        let dep_opt = if let Some(sib) = sibling_file_exports.get(&f) {
+                                            Some(sib.clone())
+                                        } else {
+                                            self.load_single_file(&f, LoadMode::Production, manifest, false).ok()
+                                        };
+                                        if let Some(dep_exp) = dep_opt {
+                                            f_pkgs.extend(&dep_exp.included_pkgs);
+                                            for (orig, actual) in &dep_exp.pub_symbols {
+                                                let entry = f_syms.entry(orig.clone()).or_insert_with(|| (actual.clone(), BTreeSet::new()));
+                                                entry.1.extend(dep_exp.pkgs_for_symbol(orig));
+                                            }
+                                            for (orig, canon) in &dep_exp.pub_attrs {
+                                                f_attrs.insert(orig.clone(), canon.clone());
+                                            }
+                                        }
+                                    }
+                                    ResolvedImportTarget::ItemInDir { dir: d, item } => {
+                                        if let Ok(dep_exp) = self.load_dir_package(&d, LoadMode::Production, manifest, false) {
+                                            if let Ok(target_sym) = resolve_imported_item(&dep_exp, &item, raw_path) {
+                                                let pkgs = dep_exp.pkgs_for_symbol(&item);
+                                                let local_name = alias.clone().unwrap_or_else(|| item.clone());
+                                                f_pkgs.extend(&pkgs);
+                                                let entry = f_syms.entry(local_name.clone()).or_insert_with(|| (target_sym, BTreeSet::new()));
+                                                entry.1.extend(&pkgs);
+                                                if let Some(canon) = dep_exp.pub_attrs.get(&item) {
+                                                    f_attrs.insert(local_name, canon.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ResolvedImportTarget::ItemInFile { file: f, item } => {
+                                        let dep_opt = if let Some(sib) = sibling_file_exports.get(&f) {
+                                            Some(sib.clone())
+                                        } else {
+                                            self.load_single_file(&f, LoadMode::Production, manifest, false).ok()
+                                        };
+                                        if let Some(dep_exp) = dep_opt {
+                                            if let Ok(target_sym) = resolve_imported_item(&dep_exp, &item, raw_path) {
+                                                let pkgs = dep_exp.pkgs_for_symbol(&item);
+                                                let local_name = alias.clone().unwrap_or_else(|| item.clone());
+                                                f_pkgs.extend(&pkgs);
+                                                let entry = f_syms.entry(local_name.clone()).or_insert_with(|| (target_sym, BTreeSet::new()));
+                                                entry.1.extend(&pkgs);
+                                                if let Some(canon) = dep_exp.pub_attrs.get(&item) {
+                                                    f_attrs.insert(local_name, canon.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ImportKind::Glob(segments) => {
+                            if let Ok(resolved) = resolve_dotted_import(
+                                &pf.path,
+                                pkg_dir,
+                                segments,
+                                manifest,
+                                &self.root_patches,
+                                &self.workspace_members_map,
+                                false,
+                            ) {
+                                let dep_opt = match resolved {
+                                    ResolvedImportTarget::Dir(d) => self.load_dir_package(&d, LoadMode::Production, manifest, false).ok(),
+                                    ResolvedImportTarget::File(f) => sibling_file_exports.get(&f).cloned().or_else(|| self.load_single_file(&f, LoadMode::Production, manifest, false).ok()),
+                                    _ => None,
+                                };
+                                if let Some(dep_exp) = dep_opt {
+                                    f_pkgs.extend(&dep_exp.included_pkgs);
+                                    for (orig, actual) in &dep_exp.pub_symbols {
+                                        let entry = f_syms.entry(orig.clone()).or_insert_with(|| (actual.clone(), BTreeSet::new()));
+                                        entry.1.extend(dep_exp.pkgs_for_symbol(orig));
+                                    }
+                                    for (orig, canon) in &dep_exp.pub_attrs {
+                                        f_attrs.insert(orig.clone(), canon.clone());
+                                    }
+                                }
+                            }
+                        }
+                        ImportKind::Selective { segments, names } => {
+                            if let Ok(resolved) = resolve_dotted_import(
+                                &pf.path,
+                                pkg_dir,
+                                segments,
+                                manifest,
+                                &self.root_patches,
+                                &self.workspace_members_map,
+                                false,
+                            ) {
+                                let dep_opt = match resolved {
+                                    ResolvedImportTarget::Dir(d) => self.load_dir_package(&d, LoadMode::Production, manifest, false).ok(),
+                                    ResolvedImportTarget::File(f) => sibling_file_exports.get(&f).cloned().or_else(|| self.load_single_file(&f, LoadMode::Production, manifest, false).ok()),
+                                    _ => None,
+                                };
+                                if let Some(dep_exp) = dep_opt {
+                                    for named in names {
+                                        if let Ok(target_sym) = resolve_imported_item(&dep_exp, &named.name, raw_path) {
+                                            let pkgs = dep_exp.pkgs_for_symbol(&named.name);
+                                            let local_name = named.alias.clone().unwrap_or_else(|| named.name.clone());
+                                            f_pkgs.extend(&pkgs);
+                                            let entry = f_syms.entry(local_name.clone()).or_insert_with(|| (target_sym, BTreeSet::new()));
+                                            entry.1.extend(&pkgs);
+                                            if let Some(canon) = dep_exp.pub_attrs.get(&named.name) {
+                                                f_attrs.insert(local_name, canon.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ImportKind::FilePath(_) => {}
+                    }
+                }
+                for map in [&mut self.file_exports, &mut sibling_file_exports] {
+                    if let Some(sexp) = map.get_mut(&pf.path) {
+                        sexp.included_pkgs.extend(&f_pkgs);
+                        for (sym, (actual, pkgs)) in &f_syms {
+                            sexp.all_symbols.insert(sym.clone());
+                            sexp.pub_symbols.entry(sym.clone()).or_insert_with(|| actual.clone());
+                            sexp.pub_symbol_pkgs.entry(sym.clone()).or_default().extend(pkgs);
+                        }
+                        for (attr_name, canon) in &f_attrs {
+                            sexp.all_attrs.insert(attr_name.clone());
+                            sexp.pub_attrs.entry(attr_name.clone()).or_insert_with(|| canon.clone());
+                        }
+                    }
+                }
+            }
         }
 
         // Phase 2: resolve & load all imported dependency packages (ALWAYS in Production mode!)
         let mut file_bindings: Vec<LocalBindings> = Vec::with_capacity(parsed_files.len());
+        let mut reexport_symbols: BTreeMap<String, (String, BTreeSet<u32>)> = BTreeMap::new();
+        let mut reexport_attrs: BTreeMap<String, String> = BTreeMap::new();
+        let mut reexport_pkgs: BTreeSet<u32> = BTreeSet::new();
         for pf in &parsed_files {
             let mut bindings = LocalBindings::default();
             let mut glob_pkgs: Vec<u32> = Vec::new();
             let mut direct_items: BTreeMap<String, Vec<u32>> = BTreeMap::new();
             let mut imported_namespaces: BTreeMap<String, (Vec<u32>, String)> = BTreeMap::new();
 
-            for (raw_path, alias, kind, _span) in &pf.imports {
+            for (raw_path, alias, kind, _span, is_pub_imp) in &pf.imports {
+                let do_reexport = *is_pub_imp && !pf.is_test;
                 match kind {
                     ImportKind::FilePath(rel) => {
                         let suggested = rel
@@ -988,6 +1161,18 @@ impl ProjectLoader {
                                     manifest,
                                     false,
                                 )?;
+                                if do_reexport {
+                                    reexport_pkgs.extend(&dep_exp.included_pkgs);
+                                    for (orig, actual) in &dep_exp.pub_symbols {
+                                        let entry = reexport_symbols
+                                            .entry(orig.clone())
+                                            .or_insert_with(|| (actual.clone(), BTreeSet::new()));
+                                        entry.1.extend(dep_exp.pkgs_for_symbol(orig));
+                                    }
+                                    for (orig, canon) in &dep_exp.pub_attrs {
+                                        reexport_attrs.insert(orig.clone(), canon.clone());
+                                    }
+                                }
                                 let imp_path = segments.join(".");
                                 let ns = alias
                                     .clone()
@@ -1012,6 +1197,18 @@ impl ProjectLoader {
                                         false,
                                     )?
                                 };
+                                if do_reexport {
+                                    reexport_pkgs.extend(&dep_exp.included_pkgs);
+                                    for (orig, actual) in &dep_exp.pub_symbols {
+                                        let entry = reexport_symbols
+                                            .entry(orig.clone())
+                                            .or_insert_with(|| (actual.clone(), BTreeSet::new()));
+                                        entry.1.extend(dep_exp.pkgs_for_symbol(orig));
+                                    }
+                                    for (orig, canon) in &dep_exp.pub_attrs {
+                                        reexport_attrs.insert(orig.clone(), canon.clone());
+                                    }
+                                }
                                 let imp_path = segments.join(".");
                                 let ns = alias
                                     .clone()
@@ -1035,6 +1232,16 @@ impl ProjectLoader {
                                 let target_sym = resolve_imported_item(&dep_exp, &item, raw_path)?;
                                 let pkgs = dep_exp.pkgs_for_symbol(&item);
                                 let local_name = alias.clone().unwrap_or_else(|| item.clone());
+                                if do_reexport {
+                                    reexport_pkgs.extend(&pkgs);
+                                    let entry = reexport_symbols
+                                        .entry(local_name.clone())
+                                        .or_insert_with(|| (target_sym.clone(), BTreeSet::new()));
+                                    entry.1.extend(&pkgs);
+                                    if let Some(canon_attr) = dep_exp.pub_attrs.get(&item) {
+                                        reexport_attrs.insert(local_name.clone(), canon_attr.clone());
+                                    }
+                                }
                                 if let Some(canon_attr) = dep_exp.pub_attrs.get(&item) {
                                     bindings
                                         .direct_attrs
@@ -1062,6 +1269,16 @@ impl ProjectLoader {
                                 let target_sym = resolve_imported_item(&dep_exp, &item, raw_path)?;
                                 let pkgs = dep_exp.pkgs_for_symbol(&item);
                                 let local_name = alias.clone().unwrap_or_else(|| item.clone());
+                                if do_reexport {
+                                    reexport_pkgs.extend(&pkgs);
+                                    let entry = reexport_symbols
+                                        .entry(local_name.clone())
+                                        .or_insert_with(|| (target_sym.clone(), BTreeSet::new()));
+                                    entry.1.extend(&pkgs);
+                                    if let Some(canon_attr) = dep_exp.pub_attrs.get(&item) {
+                                        reexport_attrs.insert(local_name.clone(), canon_attr.clone());
+                                    }
+                                }
                                 if let Some(canon_attr) = dep_exp.pub_attrs.get(&item) {
                                     bindings
                                         .direct_attrs
@@ -1113,6 +1330,18 @@ impl ProjectLoader {
                                 ));
                             }
                         };
+                        if do_reexport {
+                            reexport_pkgs.extend(&dep_exp.included_pkgs);
+                            for (orig, actual) in &dep_exp.pub_symbols {
+                                let entry = reexport_symbols
+                                    .entry(orig.clone())
+                                    .or_insert_with(|| (actual.clone(), BTreeSet::new()));
+                                entry.1.extend(dep_exp.pkgs_for_symbol(orig));
+                            }
+                            for (orig, canon) in &dep_exp.pub_attrs {
+                                reexport_attrs.insert(orig.clone(), canon.clone());
+                            }
+                        }
                         for pid in dep_exp.included_pkgs_vec() {
                             if !glob_pkgs.contains(&pid) {
                                 glob_pkgs.push(pid);
@@ -1174,6 +1403,16 @@ impl ProjectLoader {
                                 .alias
                                 .clone()
                                 .unwrap_or_else(|| named.name.clone());
+                            if do_reexport {
+                                reexport_pkgs.extend(&pkgs);
+                                let entry = reexport_symbols
+                                    .entry(local_name.clone())
+                                    .or_insert_with(|| (target_sym.clone(), BTreeSet::new()));
+                                entry.1.extend(&pkgs);
+                                if let Some(canon_attr) = dep_exp.pub_attrs.get(&named.name) {
+                                    reexport_attrs.insert(local_name.clone(), canon_attr.clone());
+                                }
+                            }
                             if let Some(canon_attr) = dep_exp.pub_attrs.get(&named.name) {
                                 bindings
                                     .direct_attrs
@@ -1398,6 +1637,22 @@ impl ProjectLoader {
         for (tname, ta) in newly_claimed_type_aliases {
             self.global_type_alias_names.insert(tname.clone());
             self.global_type_aliases.insert(tname, ta);
+        }
+
+        // Merge `pub import` re-exports into this package's public exports (local items win on conflict).
+        exports.included_pkgs.extend(reexport_pkgs);
+        for (sym, (actual, pkgs)) in reexport_symbols {
+            exports.all_symbols.insert(sym.clone());
+            exports.pub_symbols.entry(sym.clone()).or_insert(actual);
+            exports
+                .pub_symbol_pkgs
+                .entry(sym)
+                .or_default()
+                .extend(pkgs);
+        }
+        for (attr_name, canon) in reexport_attrs {
+            exports.all_attrs.insert(attr_name.clone());
+            exports.pub_attrs.entry(attr_name).or_insert(canon);
         }
 
         // Phase 4: rewrite namespace qualifiers & local/collision aliases inside each file's items,

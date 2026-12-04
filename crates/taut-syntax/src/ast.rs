@@ -137,6 +137,8 @@ pub struct AttrArg {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     Import {
+        #[serde(default)]
+        is_pub: bool,
         path: String,
         #[serde(default)]
         alias: Option<String>,
