@@ -1,6 +1,6 @@
 # Maintainer: Taut Language Team <maintainers@taut-lang.org>
 pkgname=taut-bin
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Zero-GC systems, GPU, and AI programming language with progressive formal verification"
 arch=('x86_64' 'aarch64')

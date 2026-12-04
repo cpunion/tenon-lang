@@ -1,19 +1,19 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-GC systems, GPU, and AI programming language with progressive formal verification",
   "homepage": "https://taut-lang.github.io/",
   "license": "MIT",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/taut-lang/taut/releases/download/v0.2.0/taut-v0.2.0-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/taut-lang/taut/releases/download/v0.3.0/taut-v0.3.0-x86_64-pc-windows-msvc.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     "arm64": {
-      "url": "https://github.com/taut-lang/taut/releases/download/v0.2.0/taut-v0.2.0-aarch64-pc-windows-msvc.zip",
+      "url": "https://github.com/taut-lang/taut/releases/download/v0.3.0/taut-v0.3.0-aarch64-pc-windows-msvc.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     "32bit": {
-      "url": "https://github.com/taut-lang/taut/releases/download/v0.2.0/taut-v0.2.0-i686-pc-windows-msvc.zip",
+      "url": "https://github.com/taut-lang/taut/releases/download/v0.3.0/taut-v0.3.0-i686-pc-windows-msvc.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },

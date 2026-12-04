@@ -2,6 +2,34 @@
 
 All notable changes to **Taut** are documented in this file.
 
+## [v0.3.0] — 2026-12-05
+
+Major compiler throughput, multi-core async structured concurrency, unlimited >64-field overflow Perceus RC, LSP IDE ergonomics, and standalone ecosystem repository launch.
+
+### Highlights
+- **Compiler Architecture Split & Build Acceleration (PR #56, #58, #59)**:
+  - Split `crates/taut-evolve` (19.3k LOC), `crates/taut-gpu` (16k LOC + `naga`), `crates/taut-llvm` (36k LOC, zero Cranelift deps), and `crates/taut-wasm-client` (zero external deps, decoupling `taut-dist` from `taut-codegen`/`cranelift-*`).
+  - Modularized `taut-verify` (`checker/`, `evolve/`), `taut-codegen` (`jit/`), `taut-llvm` (`llvm_aot/`, `lower_interfaces/`), and externalized `verifier_suite.rs` and `llvm_aot_suite.rs`.
+  - Added `[profile.dev]` (`line-tables-only`, unpacked split-debuginfo) and `[profile.dev-opt]` for ~2–7s incremental compiler rebuilds.
+- **Verification Scalability: LPT Parallelism, `fn_v2` Transitive Dep-Graph Cache & L0 Float Propagation (PR #54, #61)**:
+  - Multi-core LPT parallel per-function verification, sound COI + non-FP SMT fast path (`8.1×–12.8×` cold speedup), and `fastbin_v1` whole-build AOT cache (`18.1×–29.2×` warm O2 rebuilds).
+  - Upgraded per-function early-cutoff cache to `fn_v2` transitive call-graph dependency tracking so editing a `pure fn` only invalidates its transitive callers (`10,675 LOC` / 642 fns / 4,118 proofs: `368.8ms` cold parallel, `173.2ms` 1-`pure fn` edit, `81.0ms` warm).
+  - Added L0 float `pure fn` summary & bounded non-recursive body unfolding (discharging finite float pipelines with 0 L1 Z3 FP proofs while remaining Fail-Closed on unproved `NaN`).
+- **Multi-Core Work-Stealing Async & Unlimited `>64`-Field Overflow RC (PR #55, #60)**:
+  - Implemented `RC_MASK_OVERFLOW` (`u64::MAX - 1`) overflow RC bitmap descriptors across both Cranelift JIT and LLVM AOT with zero header bloat (`ObjHeader` stays 40B) and zero overhead for `<=64`-field objects; verified 70-field COW clone + overwrite with `live_objects=0` on both JIT & LLVM AOT.
+  - Added static `Send`/`Cell[T]`/`E0611`/`E0810` checks across `thread_spawn`, `task_spawn`, `TaskScope.spawn`, and `AsyncScope.spawn_async`.
+  - Added bounded backpressure `Channel[T]`, O(1) persistent-registration `AsyncExecutor`, hierarchical `CancelToken.child()`, `async_sleep_cancellable`, `AsyncExecutor.run_all_cancellable`, multi-core work-stealing `AsyncScope`, `run_all_parallel`, and `TaskScope.cancel_and_join`.
+- **Self-Hosting Stage-3, Pure-Taut Comptime, LSP & Debuggers (PR #57, #61, #62)**:
+  - Expanded Stage-3 self-hosting compiler (`examples/bootstrap/stage3/taut_selfhost.taut`) with `for ..`/`..=`, `while invariant decreases`, `impl` record methods, and mutable field assignment (`p.field = val`) with bit-exact SHA-256 Stage-3 == Stage-4 `.ll` & `.o` fixed point.
+  - Added pure-Taut `@comptime.check` frontends in `std/mem/mem.taut` and `std/ffi/ffi.taut`.
+  - Added cross-file LSP Rename/References/Implementation/Call Hierarchy, inferred `let`/`var` type inlay hints, `Debug` & `Emit @test Repro` Code Lenses, `documentHighlight`, and `foldingRange`.
+  - Upgraded `editors/lldb_taut.py` and `editors/gdb_taut.py` for `RC_MASK_OVERFLOW` (>64-field bitmaps) and LLDB `TautObjChildrenProvider` synthetic children.
+- **Standalone Ecosystem Repos & Packaging (PR #53, #58, #62)**:
+  - Published and CI-verified standalone repos [`taut-lang/taut-ai`](https://github.com/taut-lang/taut-ai), [`taut-lang/taut-web`](https://github.com/taut-lang/taut-web), [`taut-lang/taut-desktop`](https://github.com/taut-lang/taut-desktop), and [`taut-lang/taut-game`](https://github.com/taut-lang/taut-game) with portable `taut.lock` (`source = "path:."`).
+  - Added Windows Scoop manifest (`packaging/scoop/taut.json`), Arch AUR `PKGBUILD` (`packaging/aur/PKGBUILD`), Git-backed Package Registry index (`packaging/registry/index.json`), and Homebrew tap [`taut-lang/homebrew-tap`](https://github.com/taut-lang/homebrew-tap).
+
+---
+
 ## [v0.2.0] — 2026-12-04
 
 Major language convergence, extensible pure-Taut metaprogramming, zero-shim AI/GPU cleanup, and IDE/LSP polish release.

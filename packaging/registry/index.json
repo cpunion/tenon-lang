@@ -5,7 +5,7 @@
     {
       "name": "taut_ai",
       "repo": "https://github.com/taut-lang/taut-ai.git",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "license": "MIT",
       "min_taut": "0.3.0",
       "description": "Formally verified AI operators, multi-backend autograd, kernel auto-tuning, and distributed collective training for Taut."
@@ -13,7 +13,7 @@
     {
       "name": "taut_web",
       "repo": "https://github.com/taut-lang/taut-web.git",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "license": "MIT",
       "min_taut": "0.3.0",
       "description": "Formally verified web service contracts, rate limiters, SQLite schema migrations, and pure-Taut Redis RESP2/RESP3 codec."
@@ -21,7 +21,7 @@
     {
       "name": "taut_desktop",
       "repo": "https://github.com/taut-lang/taut-desktop.git",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "license": "MIT",
       "min_taut": "0.3.0",
       "description": "Verified native GUI + WebView hybrid desktop shell with typed JSON-RPC IPC and cross-platform C/ObjC shims."
@@ -29,7 +29,7 @@
     {
       "name": "taut_game",
       "repo": "https://github.com/taut-lang/taut-game.git",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "license": "MIT",
       "min_taut": "0.3.0",
       "description": "Zero-GC generational SoA ECS, @mem.no_heap 3D physics & math, PBR Cook-Torrance rendering, and glTF 2.0 scene graph for Taut."
