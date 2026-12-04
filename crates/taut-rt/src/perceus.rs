@@ -1,6 +1,5 @@
-use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -31,12 +30,6 @@ pub const RC_MASK_ALL: u64 = u64::MAX;
 /// Sentinel `rc_mask` meaning `fields[len]` holds a static `*const u64` bitmap pointer for `>64`-field objects.
 pub const RC_MASK_OVERFLOW: u64 = u64::MAX - 1;
 
-static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
-static TOTAL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static REUSE_HITS: AtomicUsize = AtomicUsize::new(0);
-static COW_CLONES: AtomicUsize = AtomicUsize::new(0);
-static ASYNC_POLLS: AtomicUsize = AtomicUsize::new(0);
-static ASYNC_SUSPENDS: AtomicUsize = AtomicUsize::new(0);
 static LAST_ASSERT_FAILED: AtomicI64 = AtomicI64::new(0);
 static LAST_PRINTED: AtomicI64 = AtomicI64::new(0);
 static ABORT_ON_HOST_ERROR: AtomicBool = AtomicBool::new(false);
@@ -140,172 +133,70 @@ pub extern "C" fn taut_rc_register_drop(tag: i64, fn_ptr: i64, is_inout: i64) {
     }
 }
 
-struct DroppingStack {
-    ptrs: [i64; 64],
-    depth: usize,
-}
 
-impl DroppingStack {
-    const fn new() -> Self {
-        Self {
-            ptrs: [0; 64],
-            depth: 0,
-        }
-    }
-}
-
-struct WeakControlBlock {
-    target: i64,
-    alive: bool,
-    weak_count: usize,
-}
-
-static ACTIVE_WEAK_COUNT: AtomicUsize = AtomicUsize::new(0);
-static WEAK_REGISTRY: OnceLock<Mutex<HashMap<i64, usize>>> = OnceLock::new();
-
-fn weak_registry() -> &'static Mutex<HashMap<i64, usize>> {
-    WEAK_REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn weak_invalidate_target(ptr: i64) {
-    if ACTIVE_WEAK_COUNT.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    if let Ok(mut map) = weak_registry().lock() {
-        if let Some(cb_addr) = map.remove(&ptr) {
-            ACTIVE_WEAK_COUNT.fetch_sub(1, Ordering::Release);
-            let cb_ptr = cb_addr as *mut WeakControlBlock;
-            unsafe {
-                (*cb_ptr).alive = false;
-                (*cb_ptr).target = 0;
-                if (*cb_ptr).weak_count == 0 {
-                    drop(Box::from_raw(cb_ptr));
-                }
-            }
-        }
-    }
-}
-
-fn weak_release_cb(cb_addr: i64) {
-    if cb_addr == 0 {
-        return;
-    }
-    if let Ok(mut map) = weak_registry().lock() {
-        let cb_ptr = cb_addr as usize as *mut WeakControlBlock;
-        unsafe {
-            if (*cb_ptr).weak_count > 0 {
-                (*cb_ptr).weak_count -= 1;
-            }
-            if (*cb_ptr).weak_count == 0 {
-                if (*cb_ptr).alive && (*cb_ptr).target != 0 {
-                    if map.remove(&(*cb_ptr).target).is_some() {
-                        ACTIVE_WEAK_COUNT.fetch_sub(1, Ordering::Release);
-                    }
-                }
-                drop(Box::from_raw(cb_ptr));
-            }
-        }
-    }
-}
-
-fn weak_retain_cb(cb_addr: i64) {
-    if cb_addr == 0 {
-        return;
-    }
-    if let Ok(_map) = weak_registry().lock() {
-        let cb_ptr = cb_addr as usize as *mut WeakControlBlock;
-        unsafe {
-            (*cb_ptr).weak_count += 1;
-        }
-    }
-}
-
+/// JIT callback invoked by `crates/taut-rt/c/taut_perceus_core.c` during `taut_rc_free_slow`.
 #[unsafe(no_mangle)]
-pub extern "C" fn taut_weak_new(target: i64) -> i64 {
-    let w = taut_rc_alloc(TAG_WEAK, 1) as *mut ObjHeader;
-    if target == 0 {
-        return w as i64;
-    }
-    let cb_addr = if let Ok(mut map) = weak_registry().lock() {
-        if let Some(&existing) = map.get(&target) {
-            let cb_ptr = existing as *mut WeakControlBlock;
+pub extern "C" fn taut_jit_lookup_drop(tag: i64, out_is_inout: *mut i64) -> i64 {
+    if let Some((fn_ptr, is_inout)) = lookup_active_drop(tag) {
+        if !out_is_inout.is_null() {
             unsafe {
-                (*cb_ptr).weak_count += 1;
+                *out_is_inout = if is_inout { 1 } else { 0 };
             }
-            existing
-        } else {
-            let cb_ptr = Box::into_raw(Box::new(WeakControlBlock {
-                target,
-                alive: true,
-                weak_count: 1,
-            }));
-            let addr = cb_ptr as usize;
-            map.insert(target, addr);
-            ACTIVE_WEAK_COUNT.fetch_add(1, Ordering::Release);
-            addr
         }
+        fn_ptr
     } else {
         0
-    };
-    unsafe {
-        *fields_ptr(w) = cb_addr as i64;
-    }
-    w as i64
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_weak_upgrade(weak_obj: i64) -> i64 {
-    if weak_obj == 0 {
-        return taut_rc_alloc(TAG_NONE, 0);
-    }
-    let cb_addr = unsafe { *fields_ptr(weak_obj as *mut ObjHeader) };
-    if cb_addr == 0 {
-        return taut_rc_alloc(TAG_NONE, 0);
-    }
-    let target = if let Ok(_map) = weak_registry().lock() {
-        let cb_ptr = cb_addr as usize as *const WeakControlBlock;
-        unsafe {
-            if (*cb_ptr).alive && (*cb_ptr).target != 0 {
-                let t = (*cb_ptr).target;
-                taut_rc_inc(t);
-                Some(t)
-            } else {
-                None
-            }
-        }
-    } else {
-        None
-    };
-    if let Some(t) = target {
-        let opt = taut_rc_alloc(TAG_SOME, 1) as *mut ObjHeader;
-        taut_rc_set_rc_mask(opt as i64, 1);
-        unsafe {
-            *fields_ptr(opt) = t;
-        }
-        opt as i64
-    } else {
-        taut_rc_alloc(TAG_NONE, 0)
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn taut_weak_is_alive(weak_obj: i64) -> i64 {
-    if weak_obj == 0 {
-        return 0;
-    }
-    let cb_addr = unsafe { *fields_ptr(weak_obj as *mut ObjHeader) };
-    if cb_addr == 0 {
-        return 0;
-    }
-    if let Ok(_map) = weak_registry().lock() {
-        let cb_ptr = cb_addr as usize as *const WeakControlBlock;
-        unsafe {
-            if (*cb_ptr).alive && (*cb_ptr).target != 0 {
-                return 1;
-            }
-        }
-    }
-    0
+pub extern "C" fn taut_jit_drop_mutex(raw: i64) {
+    crate::systems::drop_mutex_handle(raw);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_jit_drop_channel(raw: i64, is_rc: i64) {
+    crate::systems::drop_channel_handle(raw, is_rc != 0);
+}
+
+// Core Perceus RC, Weak, Text, List, Cell, and AsyncFrame ABI implemented once in
+// `crates/taut-rt/c/taut_perceus_core.c` (shared bit-for-bit with LLVM AOT).
+unsafe extern "C" {
+    pub safe fn taut_rc_alloc(tag: i64, len: i64) -> i64;
+    pub safe fn taut_rc_alloc_overflow(tag: i64, len: i64, bitmap_ptr: i64) -> i64;
+    pub safe fn taut_rc_set_rc_mask(ptr: i64, mask: i64);
+    pub safe fn taut_rc_inc(ptr: i64) -> i64;
+    pub safe fn taut_rc_dec(ptr: i64);
+    pub safe fn taut_rc_ensure_unique(ptr: i64) -> i64;
+    pub safe fn taut_rc_get_field(ptr: i64, idx: i64) -> i64;
+    pub safe fn taut_rc_set_field(ptr: i64, idx: i64, val: i64);
+    pub safe fn taut_rc_set_field_raw(ptr: i64, idx: i64, val: i64);
+    pub safe fn taut_rc_get_tag(ptr: i64) -> i64;
+    pub safe fn taut_rc_get_len(ptr: i64) -> i64;
+    pub safe fn taut_weak_new(target: i64) -> i64;
+    pub safe fn taut_weak_upgrade(weak_obj: i64) -> i64;
+    pub safe fn taut_weak_is_alive(weak_obj: i64) -> i64;
+    pub safe fn taut_text_new(data_ptr: i64, byte_len: i64) -> i64;
+    pub safe fn taut_text_eq(a: i64, b: i64) -> i64;
+    pub safe fn taut_list_push(ptr: i64, val: i64) -> i64;
+    pub safe fn taut_list_filled(len: i64, init_val: i64, elem_is_rc: i64) -> i64;
+    pub safe fn taut_list_pop_shrink(ptr: i64) -> i64;
+    pub safe fn taut_cell_new(init_val: i64, elem_is_rc: i64) -> i64;
+    pub safe fn taut_cell_get(cell: i64) -> i64;
+    pub safe fn taut_cell_set(cell: i64, val: i64) -> i64;
+    pub safe fn taut_async_frame_alloc(total_slots: i64, poll_fn_ptr: i64) -> i64;
+    pub safe fn taut_async_frame_alloc_overflow(
+        total_slots: i64,
+        poll_fn_ptr: i64,
+        bitmap_ptr: i64,
+    ) -> i64;
+    pub safe fn taut_async_yield_create(val: i64) -> i64;
+    pub safe fn taut_async_poll_frame(frame: i64) -> i64;
+    pub safe fn taut_async_block_on(frame: i64) -> i64;
+    pub safe fn taut_async_take_result(frame: i64) -> i64;
+    pub safe fn taut_async_wait_hint(frame: i64) -> i64;
+    fn taut_perceus_reset_stats();
+    fn taut_perceus_snapshot_stats(out: *mut i64);
 }
 
 pub type JitExecToken = Arc<JitExecState>;
@@ -340,40 +231,6 @@ thread_local! {
     static LAST_BACKTRACE: RefCell<Option<String>> = const { RefCell::new(None) };
     static ACTIVE_JIT_EXEC: RefCell<Option<JitExecToken>> = const { RefCell::new(None) };
     static TRACE_STACK: RefCell<TraceStack> = const { RefCell::new(TraceStack::new()) };
-    static DROPPING_STACK: RefCell<DroppingStack> = const { RefCell::new(DroppingStack::new()) };
-}
-
-fn is_currently_dropping(ptr: i64) -> bool {
-    DROPPING_STACK.with(|st| {
-        let s = st.borrow();
-        let n = s.depth.min(64);
-        for i in 0..n {
-            if s.ptrs[i] == ptr {
-                return true;
-            }
-        }
-        false
-    })
-}
-
-fn push_dropping(ptr: i64) {
-    DROPPING_STACK.with(|st| {
-        let mut s = st.borrow_mut();
-        if s.depth < 64 {
-            let idx = s.depth;
-            s.ptrs[idx] = ptr;
-        }
-        s.depth += 1;
-    });
-}
-
-fn pop_dropping() {
-    DROPPING_STACK.with(|st| {
-        let mut s = st.borrow_mut();
-        if s.depth > 0 {
-            s.depth -= 1;
-        }
-    });
 }
 
 pub struct ActiveJitExecGuard {
@@ -542,22 +399,23 @@ pub struct PerceusStats {
 }
 
 pub fn reset_stats() {
-    LIVE_OBJECTS.store(0, Ordering::SeqCst);
-    TOTAL_ALLOCS.store(0, Ordering::SeqCst);
-    REUSE_HITS.store(0, Ordering::SeqCst);
-    COW_CLONES.store(0, Ordering::SeqCst);
-    ASYNC_POLLS.store(0, Ordering::SeqCst);
-    ASYNC_SUSPENDS.store(0, Ordering::SeqCst);
+    unsafe {
+        taut_perceus_reset_stats();
+    }
 }
 
 pub fn snapshot_stats() -> PerceusStats {
+    let mut raw = [0i64; 6];
+    unsafe {
+        taut_perceus_snapshot_stats(raw.as_mut_ptr());
+    }
     PerceusStats {
-        live_objects: LIVE_OBJECTS.load(Ordering::SeqCst),
-        total_allocs: TOTAL_ALLOCS.load(Ordering::SeqCst),
-        reuse_hits: REUSE_HITS.load(Ordering::SeqCst),
-        cow_clones: COW_CLONES.load(Ordering::SeqCst),
-        async_polls: ASYNC_POLLS.load(Ordering::SeqCst),
-        async_suspends: ASYNC_SUSPENDS.load(Ordering::SeqCst),
+        live_objects: raw[0].max(0) as usize,
+        total_allocs: raw[1].max(0) as usize,
+        reuse_hits: raw[2].max(0) as usize,
+        cow_clones: raw[3].max(0) as usize,
+        async_polls: raw[4].max(0) as usize,
+        async_suspends: raw[5].max(0) as usize,
     }
 }
 
@@ -727,18 +585,10 @@ pub(crate) struct ObjHeader {
     pub(crate) rc_mask: u64,
 }
 
-pub(crate) fn obj_layout(cap: usize) -> Layout {
-    let header_size = std::mem::size_of::<ObjHeader>();
-    let fields_size = cap * std::mem::size_of::<i64>();
-    Layout::from_size_align(header_size + fields_size, std::mem::align_of::<ObjHeader>()).unwrap()
-}
+const _: () = assert!(std::mem::size_of::<ObjHeader>() == 40);
 
 pub(crate) unsafe fn fields_ptr(hdr: *mut ObjHeader) -> *mut i64 {
     unsafe { (hdr as *mut u8).add(std::mem::size_of::<ObjHeader>()) as *mut i64 }
-}
-
-pub(crate) fn is_byte_payload_tag(tag: i64) -> bool {
-    matches!(tag, TAG_TEXT | TAG_BYTES | TAG_CSTRUCT | TAG_SIMD)
 }
 
 pub fn read_text_bytes<'a>(ptr: i64) -> &'a [u8] {
@@ -764,602 +614,3 @@ pub fn make_text(s: &str) -> i64 {
     make_text_bytes(s.as_bytes())
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_alloc(tag: i64, len: i64) -> i64 {
-    let len_u = len.max(0) as usize;
-    let cap = len_u.max(1);
-    let layout = obj_layout(cap);
-    unsafe {
-        let raw = alloc(layout) as *mut ObjHeader;
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        raw.write(ObjHeader {
-            rc: AtomicUsize::new(1),
-            tag,
-            len: len_u,
-            cap,
-            rc_mask: 0,
-        });
-        let fp = fields_ptr(raw);
-        for i in 0..cap {
-            *fp.add(i) = 0;
-        }
-        LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
-        TOTAL_ALLOCS.fetch_add(1, Ordering::SeqCst);
-        raw as i64
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_alloc_overflow(tag: i64, len: i64, bitmap_ptr: i64) -> i64 {
-    let len_u = len.max(0) as usize;
-    let cap = len_u + 1;
-    let layout = obj_layout(cap);
-    unsafe {
-        let raw = alloc(layout) as *mut ObjHeader;
-        if raw.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        raw.write(ObjHeader {
-            rc: AtomicUsize::new(1),
-            tag,
-            len: len_u,
-            cap,
-            rc_mask: RC_MASK_OVERFLOW,
-        });
-        let fp = fields_ptr(raw);
-        for i in 0..len_u {
-            *fp.add(i) = 0;
-        }
-        *fp.add(len_u) = bitmap_ptr;
-        LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
-        TOTAL_ALLOCS.fetch_add(1, Ordering::SeqCst);
-        raw as i64
-    }
-}
-
-#[inline]
-unsafe fn rc_slot_is_rc(hdr: *mut ObjHeader, idx: usize) -> bool {
-    unsafe {
-        let mask = (*hdr).rc_mask;
-        if mask == 0 {
-            false
-        } else if mask == RC_MASK_ALL {
-            true
-        } else if mask == RC_MASK_OVERFLOW {
-            let len = (*hdr).len;
-            let bm = *fields_ptr(hdr).add(len) as usize as *const u64;
-            if bm.is_null() {
-                false
-            } else {
-                ((*bm.add(idx >> 6)) >> (idx & 63)) & 1 != 0
-            }
-        } else {
-            idx < 64 && (mask & (1u64 << idx)) != 0
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_set_rc_mask(ptr: i64, mask: i64) {
-    if ptr == 0 {
-        return;
-    }
-    unsafe {
-        (*(ptr as *mut ObjHeader)).rc_mask = mask as u64;
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_inc(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return 0;
-    }
-    unsafe {
-        let hdr = ptr as *const ObjHeader;
-        (*hdr).rc.fetch_add(1, Ordering::SeqCst);
-    }
-    ptr
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_dec(ptr: i64) {
-    if ptr == 0 {
-        return;
-    }
-    unsafe {
-        let hdr = ptr as *mut ObjHeader;
-        let prev = (*hdr).rc.fetch_sub(1, Ordering::SeqCst);
-        if prev == 1 {
-            if is_currently_dropping(ptr) {
-                return;
-            }
-            weak_invalidate_target(ptr);
-            let tag = (*hdr).tag;
-            if let Some((drop_fn_ptr, is_inout)) = lookup_active_drop(tag) {
-                push_dropping(ptr);
-                (*hdr).rc.store(1, Ordering::SeqCst);
-                let drop_fn: extern "C" fn(i64) -> i64 =
-                    std::mem::transmute(drop_fn_ptr as usize);
-                if is_inout {
-                    let mut slot: i64 = ptr;
-                    let slot_addr = (&mut slot as *mut i64) as usize as i64;
-                    let _ = drop_fn(slot_addr);
-                    if slot != ptr && slot != 0 {
-                        taut_rc_dec(slot);
-                    }
-                } else {
-                    let _ = drop_fn(ptr);
-                }
-                pop_dropping();
-                let post_rc = (*hdr).rc.load(Ordering::SeqCst);
-                if post_rc > 1 {
-                    (*hdr).rc.fetch_sub(1, Ordering::SeqCst);
-                    return;
-                }
-                (*hdr).rc.store(0, Ordering::SeqCst);
-            }
-            let rc_mask = (*hdr).rc_mask;
-            if rc_mask == RC_MASK_ALL {
-                let len = (*hdr).len;
-                let fp = fields_ptr(hdr);
-                for i in 0..len {
-                    let child = *fp.add(i);
-                    if child != 0 {
-                        taut_rc_dec(child);
-                    }
-                }
-            } else if rc_mask == RC_MASK_OVERFLOW {
-                let len = (*hdr).len;
-                let fp = fields_ptr(hdr);
-                let bm = *fp.add(len) as usize as *const u64;
-                if !bm.is_null() {
-                    for i in 0..len {
-                        if ((*bm.add(i >> 6)) >> (i & 63)) & 1 != 0 {
-                            let child = *fp.add(i);
-                            if child != 0 {
-                                taut_rc_dec(child);
-                            }
-                        }
-                    }
-                }
-            } else if rc_mask != 0 {
-                let len = (*hdr).len.min(64);
-                let fp = fields_ptr(hdr);
-                for i in 0..len {
-                    if (rc_mask & (1u64 << i)) != 0 {
-                        let child = *fp.add(i);
-                        if child != 0 {
-                            taut_rc_dec(child);
-                        }
-                    }
-                }
-            }
-            if tag == TAG_WEAK {
-                let cb_addr = *fields_ptr(hdr);
-                weak_release_cb(cb_addr);
-            } else if tag == TAG_MUTEX {
-                let raw_mu = *fields_ptr(hdr);
-                crate::systems::drop_mutex_handle(raw_mu);
-            } else if tag == TAG_CHANNEL {
-                let raw_ch = *fields_ptr(hdr);
-                let is_rc = *fields_ptr(hdr).add(1) != 0;
-                crate::systems::drop_channel_handle(raw_ch, is_rc);
-            }
-            let cap = (*hdr).cap;
-            LIVE_OBJECTS.fetch_sub(1, Ordering::SeqCst);
-            dealloc(hdr as *mut u8, obj_layout(cap));
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_ensure_unique(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return 0;
-    }
-    unsafe {
-        let hdr = ptr as *mut ObjHeader;
-        if (*hdr).rc.load(Ordering::SeqCst) == 1 {
-            REUSE_HITS.fetch_add(1, Ordering::SeqCst);
-            return ptr;
-        }
-        COW_CLONES.fetch_add(1, Ordering::SeqCst);
-        let tag = (*hdr).tag;
-        let len = (*hdr).len;
-        let rc_mask = (*hdr).rc_mask;
-        if is_byte_payload_tag(tag) {
-            let extra = if tag == TAG_TEXT { 1 } else { 0 };
-            let words = (len + extra).div_ceil(8).max(1);
-            let fresh = taut_rc_alloc(tag, words as i64) as *mut ObjHeader;
-            (*fresh).len = len;
-            (*fresh).rc_mask = 0;
-            let src_b = fields_ptr(hdr) as *const u8;
-            let dst_b = fields_ptr(fresh) as *mut u8;
-            if len > 0 {
-                std::ptr::copy_nonoverlapping(src_b, dst_b, len);
-            }
-            if tag == TAG_TEXT {
-                *dst_b.add(len) = 0;
-            }
-            taut_rc_dec(ptr);
-            return fresh as i64;
-        }
-        let src_f = fields_ptr(hdr);
-        let fresh = if rc_mask == RC_MASK_OVERFLOW {
-            let bm_ptr = *src_f.add(len);
-            taut_rc_alloc_overflow(tag, len as i64, bm_ptr) as *mut ObjHeader
-        } else {
-            let f = taut_rc_alloc(tag, len as i64) as *mut ObjHeader;
-            (*f).rc_mask = rc_mask;
-            f
-        };
-        let dst_f = fields_ptr(fresh);
-        for i in 0..len {
-            let v = *src_f.add(i);
-            *dst_f.add(i) = v;
-            if rc_slot_is_rc(hdr, i) && v != 0 {
-                taut_rc_inc(v);
-            }
-        }
-        if tag == TAG_WEAK {
-            weak_retain_cb(*dst_f);
-        }
-        taut_rc_dec(ptr);
-        fresh as i64
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_get_field(ptr: i64, idx: i64) -> i64 {
-    if ptr == 0 || idx < 0 {
-        return 0;
-    }
-    unsafe {
-        let hdr = ptr as *mut ObjHeader;
-        let i = idx as usize;
-        if i >= (*hdr).len {
-            return 0;
-        }
-        *fields_ptr(hdr).add(i)
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_set_field(ptr: i64, idx: i64, val: i64) {
-    if ptr == 0 || idx < 0 {
-        return;
-    }
-    unsafe {
-        let hdr = ptr as *mut ObjHeader;
-        let i = idx as usize;
-        if i < (*hdr).len {
-            let fp = fields_ptr(hdr);
-            let old = *fp.add(i);
-            *fp.add(i) = val;
-            if rc_slot_is_rc(hdr, i) && old != 0 {
-                taut_rc_dec(old);
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_set_field_raw(ptr: i64, idx: i64, val: i64) {
-    if ptr == 0 || idx < 0 {
-        return;
-    }
-    unsafe {
-        let hdr = ptr as *mut ObjHeader;
-        let i = idx as usize;
-        if i < (*hdr).len {
-            *fields_ptr(hdr).add(i) = val;
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_get_tag(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return -1;
-    }
-    unsafe { (*(ptr as *const ObjHeader)).tag }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_rc_get_len(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return 0;
-    }
-    unsafe { (*(ptr as *const ObjHeader)).len as i64 }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_text_new(data_ptr: i64, byte_len: i64) -> i64 {
-    let blen = byte_len.max(0) as usize;
-    let words = (blen + 1).div_ceil(8).max(1);
-    let obj = taut_rc_alloc(TAG_TEXT, words as i64) as *mut ObjHeader;
-    unsafe {
-        (*obj).len = blen;
-        let dst = fields_ptr(obj) as *mut u8;
-        if blen > 0 && data_ptr != 0 {
-            let src = data_ptr as *const u8;
-            std::ptr::copy_nonoverlapping(src, dst, blen);
-        }
-        *dst.add(blen) = 0;
-    }
-    obj as i64
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_text_eq(a: i64, b: i64) -> i64 {
-    if a == b {
-        return 1;
-    }
-    if a == 0 || b == 0 {
-        return 0;
-    }
-    unsafe {
-        let ha = a as *mut ObjHeader;
-        let hb = b as *mut ObjHeader;
-        if (*ha).len != (*hb).len {
-            return 0;
-        }
-        let sa = std::slice::from_raw_parts(fields_ptr(ha) as *const u8, (*ha).len);
-        let sb = std::slice::from_raw_parts(fields_ptr(hb) as *const u8, (*hb).len);
-        if sa == sb { 1 } else { 0 }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_list_push(ptr: i64, val: i64) -> i64 {
-    if ptr == 0 {
-        let fresh = taut_rc_alloc(TAG_LIST, 1);
-        taut_rc_set_field(fresh, 0, val);
-        return fresh;
-    }
-    unsafe {
-        let hdr = ptr as *mut ObjHeader;
-        let old_len = (*hdr).len;
-        let rc_mask = (*hdr).rc_mask;
-        let shared = (*hdr).rc.load(Ordering::SeqCst) > 1;
-        if !shared && old_len < (*hdr).cap {
-            REUSE_HITS.fetch_add(1, Ordering::SeqCst);
-            *fields_ptr(hdr).add(old_len) = val;
-            (*hdr).len = old_len + 1;
-            return ptr;
-        }
-        let new_cap = if old_len >= (*hdr).cap {
-            (old_len + 1).max((*hdr).cap * 2).max(4)
-        } else {
-            (old_len + 4).max(4)
-        };
-        let fresh = taut_rc_alloc(TAG_LIST, new_cap as i64) as *mut ObjHeader;
-        (*fresh).len = old_len + 1;
-        (*fresh).rc_mask = rc_mask;
-        let src_f = fields_ptr(hdr);
-        let dst_f = fields_ptr(fresh);
-        for i in 0..old_len {
-            let elem = *src_f.add(i);
-            *dst_f.add(i) = elem;
-            if shared && rc_mask == RC_MASK_ALL && elem != 0 {
-                taut_rc_inc(elem);
-            }
-        }
-        *dst_f.add(old_len) = val;
-        if shared {
-            COW_CLONES.fetch_add(1, Ordering::SeqCst);
-        } else {
-            REUSE_HITS.fetch_add(1, Ordering::SeqCst);
-            // Elements were moved into `fresh`; prevent `taut_rc_dec(ptr)` from freeing them!
-            (*hdr).rc_mask = 0;
-        }
-        taut_rc_dec(ptr);
-        fresh as i64
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_list_filled(len: i64, init_val: i64, elem_is_rc: i64) -> i64 {
-    let n = len.max(0) as usize;
-    let fresh = taut_rc_alloc(TAG_LIST, n as i64) as *mut ObjHeader;
-    unsafe {
-        (*fresh).len = n;
-        if elem_is_rc != 0 {
-            (*fresh).rc_mask = RC_MASK_ALL;
-        }
-        let fp = fields_ptr(fresh);
-        for i in 0..n {
-            *fp.add(i) = init_val;
-            if elem_is_rc != 0 && init_val != 0 {
-                taut_rc_inc(init_val);
-            }
-        }
-    }
-    fresh as i64
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_list_pop_shrink(ptr: i64) -> i64 {
-    if ptr == 0 {
-        return 0;
-    }
-    let uniq = taut_rc_ensure_unique(ptr);
-    unsafe {
-        let hdr = uniq as *mut ObjHeader;
-        if (*hdr).len > 0 {
-            let last_idx = (*hdr).len - 1;
-            let fp = fields_ptr(hdr);
-            let old = *fp.add(last_idx);
-            *fp.add(last_idx) = 0;
-            (*hdr).len = last_idx;
-            if (*hdr).rc_mask == RC_MASK_ALL && old != 0 {
-                taut_rc_dec(old);
-            }
-        }
-    }
-    uniq
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_frame_alloc(total_slots: i64, poll_fn_ptr: i64) -> i64 {
-    let slots = total_slots.max(4);
-    let frame = taut_rc_alloc(TAG_ASYNC_FRAME, slots);
-    taut_rc_set_field(frame, 0, 0);
-    taut_rc_set_field(frame, 1, poll_fn_ptr);
-    taut_rc_set_field(frame, 2, 0);
-    taut_rc_set_field(frame, 3, 0);
-    frame
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_frame_alloc_overflow(
-    total_slots: i64,
-    poll_fn_ptr: i64,
-    bitmap_ptr: i64,
-) -> i64 {
-    let slots = total_slots.max(4);
-    let frame = taut_rc_alloc_overflow(TAG_ASYNC_FRAME, slots, bitmap_ptr);
-    taut_rc_set_field_raw(frame, 0, 0);
-    taut_rc_set_field_raw(frame, 1, poll_fn_ptr);
-    taut_rc_set_field_raw(frame, 2, 0);
-    taut_rc_set_field_raw(frame, 3, 0);
-    frame
-}
-
-extern "C" fn taut_async_yield_poll(frame: i64) -> i64 {
-    let st = taut_rc_get_field(frame, 0);
-    if st == 0 {
-        taut_rc_set_field(frame, 0, 1);
-        ASYNC_SUSPENDS.fetch_add(1, Ordering::SeqCst);
-        0
-    } else {
-        let val = taut_rc_get_field(frame, 4);
-        taut_rc_set_field(frame, 2, val);
-        taut_rc_set_field(frame, 0, -1);
-        1
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_yield_create(val: i64) -> i64 {
-    let frame = taut_async_frame_alloc(5, taut_async_yield_poll as *const u8 as usize as i64);
-    taut_rc_set_field(frame, 4, val);
-    frame
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_poll_frame(frame: i64) -> i64 {
-    if frame == 0 {
-        return 1;
-    }
-    ASYNC_POLLS.fetch_add(1, Ordering::SeqCst);
-    let poll_ptr = taut_rc_get_field(frame, 1);
-    if poll_ptr == 0 {
-        return 1;
-    }
-    let poll_fn: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(poll_ptr as usize) };
-    poll_fn(frame)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_cell_new(init_val: i64, elem_is_rc: i64) -> i64 {
-    let obj = taut_rc_alloc(TAG_CELL, 1) as *mut ObjHeader;
-    if elem_is_rc != 0 {
-        taut_rc_set_rc_mask(obj as i64, 1);
-        if init_val != 0 {
-            taut_rc_inc(init_val);
-        }
-    }
-    unsafe {
-        *fields_ptr(obj) = init_val;
-    }
-    obj as i64
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_cell_get(cell: i64) -> i64 {
-    if cell == 0 {
-        return 0;
-    }
-    unsafe {
-        let hdr = cell as *mut ObjHeader;
-        let v = *fields_ptr(hdr);
-        if ((*hdr).rc_mask & 1) != 0 && v != 0 {
-            taut_rc_inc(v);
-        }
-        v
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_cell_set(cell: i64, val: i64) -> i64 {
-    if cell == 0 {
-        return 0;
-    }
-    unsafe {
-        let hdr = cell as *mut ObjHeader;
-        let is_rc = ((*hdr).rc_mask & 1) != 0;
-        let fp = fields_ptr(hdr);
-        let old = *fp;
-        if is_rc && val != 0 {
-            taut_rc_inc(val);
-        }
-        *fp = val;
-        if is_rc && old != 0 {
-            taut_rc_dec(old);
-        }
-    }
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_block_on(frame: i64) -> i64 {
-    loop {
-        if taut_async_poll_frame(frame) != 0 {
-            let res = taut_rc_get_field(frame, 2);
-            taut_rc_dec(frame);
-            return res;
-        }
-        if taut_rt_has_host_error() != 0 {
-            taut_rc_dec(frame);
-            return 0;
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_take_result(frame: i64) -> i64 {
-    if frame == 0 {
-        return 0;
-    }
-    let res = taut_rc_get_field(frame, 2);
-    taut_rc_set_field_raw(frame, 2, 0);
-    res
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_async_wait_hint(frame: i64) -> i64 {
-    let yield_ptr = taut_async_yield_poll as *const u8 as usize as i64;
-    let mut cur = frame;
-    for _ in 0..64 {
-        if cur == 0 {
-            return 0;
-        }
-        let tag = taut_rc_get_tag(cur);
-        if tag != TAG_ASYNC_FRAME as i64 {
-            return 0;
-        }
-        let pp = taut_rc_get_field(cur, 1);
-        if pp == yield_ptr {
-            return taut_rc_get_field(cur, 4);
-        }
-        let child = taut_rc_get_field(cur, 3);
-        if child == 0 || child == cur {
-            return 0;
-        }
-        cur = child;
-    }
-    0
-}

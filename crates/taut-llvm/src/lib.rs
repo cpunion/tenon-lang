@@ -17,14 +17,20 @@ mod rt_asan_tests {
     use std::path::PathBuf;
     use std::process::Command;
 
-    fn run_c_rt_harness(thread_safe: bool) {
+    fn run_c_rt_harness(thread_safe: bool, jit_mode: bool) {
         let clang = Command::new("clang").arg("--version").output();
         if !matches!(clang, Ok(ref o) if o.status.success()) {
             return;
         }
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let test_c = manifest_dir.join("runtime/c/test_rt_asan.c");
-        let suffix = if thread_safe { "mt" } else { "st" };
+        let suffix = if jit_mode {
+            "jit"
+        } else if thread_safe {
+            "mt"
+        } else {
+            "st"
+        };
         let out_bin = std::env::temp_dir().join(format!(
             "taut_rt_asan_{}_{}",
             suffix,
@@ -41,6 +47,9 @@ mod rt_asan_tests {
             .arg("-o")
             .arg(&out_bin)
             .arg("-lm");
+        if jit_mode {
+            cmd.arg("-DTAUT_JIT_RUNTIME");
+        }
         if thread_safe {
             cmd.arg("-DTAUT_THREAD_SAFE").arg("-lpthread");
         }
@@ -56,7 +65,7 @@ mod rt_asan_tests {
                 return;
             }
             panic!(
-                "clang ASan/UBSan compile failed (thread_safe={thread_safe}):\n{stderr}"
+                "clang ASan/UBSan compile failed (thread_safe={thread_safe}, jit_mode={jit_mode}):\n{stderr}"
             );
         }
 
@@ -68,7 +77,7 @@ mod rt_asan_tests {
         let _ = std::fs::remove_file(&out_bin);
         assert!(
             res.status.success(),
-            "ASan/UBSan C runtime test failed (thread_safe={thread_safe}):\nstdout: {}\nstderr: {}",
+            "ASan/UBSan C runtime test failed (thread_safe={thread_safe}, jit_mode={jit_mode}):\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&res.stdout),
             String::from_utf8_lossy(&res.stderr)
         );
@@ -76,11 +85,16 @@ mod rt_asan_tests {
 
     #[test]
     fn c_runtime_asan_ubsan_single_threaded() {
-        run_c_rt_harness(false);
+        run_c_rt_harness(false, false);
     }
 
     #[test]
     fn c_runtime_asan_ubsan_thread_safe() {
-        run_c_rt_harness(true);
+        run_c_rt_harness(true, false);
+    }
+
+    #[test]
+    fn c_runtime_asan_ubsan_jit_mode() {
+        run_c_rt_harness(true, true);
     }
 }

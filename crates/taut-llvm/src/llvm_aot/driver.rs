@@ -122,7 +122,8 @@ pub fn compile_with_options(
         Vec::new()
     };
 
-    let mut rt_c = String::with_capacity(TAUT_AOT_RUNTIME_C.len() + 16384);
+    let aot_rt = taut_aot_runtime_c();
+    let mut rt_c = String::with_capacity(aot_rt.len() + 16384);
     if is_freestanding {
         rt_c.push_str(TAUT_AOT_FREESTANDING_RT_C);
     } else {
@@ -132,7 +133,7 @@ pub fn compile_with_options(
         if uses_sync {
             rt_c.push_str("#define TAUT_THREAD_SAFE 1\n#define TAUT_USE_SYNC 1\n");
         }
-        rt_c.push_str(TAUT_AOT_RUNTIME_C);
+        rt_c.push_str(aot_rt);
         if uses_sys_core {
             rt_c.push_str(TAUT_AOT_SYSTEMS_CORE_C);
         }
@@ -1070,7 +1071,7 @@ pub fn run_c_driver_against_taut_lib_for_test(
             String::from_utf8_lossy(&cc.stderr)
         ));
     }
-    let mut rt_src = String::from(TAUT_AOT_RUNTIME_C);
+    let mut rt_src = String::from(taut_aot_runtime_c());
     if ir_uses_systems_core(&ir) {
         rt_src.push_str(TAUT_AOT_SYSTEMS_CORE_C);
     }
@@ -1145,11 +1146,12 @@ pub fn compile_and_run_for_test(
         return Ok((art, out));
     }
 
-    let mut rt_c = String::with_capacity(TAUT_AOT_RUNTIME_C.len() + 16384);
+    let aot_rt = taut_aot_runtime_c();
+    let mut rt_c = String::with_capacity(aot_rt.len() + 16384);
     if uses_sync {
         rt_c.push_str("#define TAUT_THREAD_SAFE 1\n#define TAUT_USE_SYNC 1\n");
     }
-    rt_c.push_str(TAUT_AOT_RUNTIME_C);
+    rt_c.push_str(aot_rt);
     if uses_sys_core {
         rt_c.push_str(TAUT_AOT_SYSTEMS_CORE_C);
     }

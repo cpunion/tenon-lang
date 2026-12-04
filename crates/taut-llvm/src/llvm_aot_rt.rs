@@ -1,4 +1,18 @@
-pub(crate) const TAUT_AOT_RUNTIME_C: &str = include_str!("../runtime/c/taut_aot_core.c");
+const TAUT_AOT_CORE_EXT_C: &str = include_str!("../runtime/c/taut_aot_core.c");
+
+/// Composes the complete LLVM AOT core C runtime by prepending the single shared
+/// C11 Perceus core (`taut_rt::PERCEUS_CORE_C_SRC`) before AOT-specific extensions.
+pub(crate) fn taut_aot_runtime_c() -> &'static str {
+    static COMBINED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    COMBINED.get_or_init(|| {
+        let core = taut_rt::PERCEUS_CORE_C_SRC;
+        let mut s = String::with_capacity(core.len() + TAUT_AOT_CORE_EXT_C.len() + 2);
+        s.push_str(core);
+        s.push('\n');
+        s.push_str(TAUT_AOT_CORE_EXT_C);
+        s
+    })
+}
 
 pub(crate) const TAUT_AOT_MAIN_STATS_C: &str = r#"
 int main(void) {
