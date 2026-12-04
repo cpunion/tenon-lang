@@ -19,37 +19,7 @@ mod compile;
 mod exprs;
 mod stmts;
 
-#[derive(Debug, Clone)]
-struct FieldLayout {
-    name: String,
-    ty: TypeExpr,
-    preds: Vec<Expr>,
-    is_rc: bool,
-}
-
-#[derive(Debug, Clone)]
-struct RecordLayout {
-    tag: i64,
-    fields: Vec<FieldLayout>,
-    rc_mask: i64,
-    rc_mask_ptr: i64,
-    where_clauses: Vec<Expr>,
-    c_layout: Option<StructByteLayout>,
-}
-
-#[derive(Debug, Clone)]
-struct EnumVariantLayout {
-    enum_name: String,
-    payload_tys: Vec<TypeExpr>,
-}
-
-#[derive(Debug, Clone)]
-struct FnMeta {
-    params_inout: Vec<bool>,
-    param_tys: Vec<TypeExpr>,
-    ret_ty: Option<TypeExpr>,
-    returns_rc: bool,
-}
+use taut_lower::layout::{EnumVariantLayout, FieldLayout, FnMeta, LayoutTable, RecordLayout};
 
 #[derive(Clone, Copy)]
 struct RtFuncs {

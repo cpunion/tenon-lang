@@ -46,10 +46,11 @@ impl<'a, 'b> FnLower<'a, 'b> {
                     self.temp_rc_scopes.pop();
                     return Ok(obj);
                 }
-                let obj = if layout.rc_mask_ptr != 0 {
+                let obj = if !layout.rc_mask_words.is_empty() {
+                    let bm_ptr = self.intern_overflow_rc_mask(&layout.rc_mask_words);
                     let tv = self.builder.ins().iconst(types::I64, layout.tag);
                     let lv = self.builder.ins().iconst(types::I64, layout.fields.len() as i64);
-                    let bv = self.builder.ins().iconst(types::I64, layout.rc_mask_ptr);
+                    let bv = self.builder.ins().iconst(types::I64, bm_ptr);
                     self.call_rt_3(self.rt.rc_alloc_overflow, tv, lv, bv)
                 } else {
                     let o = self.call_rt_2(self.rt.rc_alloc, layout.tag, layout.fields.len() as i64);
