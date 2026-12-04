@@ -627,6 +627,3 @@ enum DirectCallMode<'a> {
 }
 
 
-#[cfg(test)]
-#[path = "../llvm_aot_tests.rs"]
-mod tests;

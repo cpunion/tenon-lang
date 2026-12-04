@@ -11,7 +11,7 @@ use taut_syntax::*;
 use crate::{generic_ty, is_rc_type_expr, named_ty, resolve_alias_ty};
 
 #[derive(Debug, Clone)]
-pub(crate) struct AsyncCfg {
+pub struct AsyncCfg {
     pub frame_slots: BTreeMap<String, i64>,
     pub var_types: BTreeMap<String, TypeExpr>,
     pub rc_vars: BTreeSet<String>,
@@ -22,13 +22,13 @@ pub(crate) struct AsyncCfg {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AsyncCfgBlock {
+pub struct AsyncCfgBlock {
     pub stmts: Vec<Stmt>,
     pub term: AsyncCfgTerm,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum AsyncCfgTerm {
+pub enum AsyncCfgTerm {
     Goto(usize),
     Branch {
         cond: Expr,
@@ -43,12 +43,12 @@ pub(crate) enum AsyncCfgTerm {
     Return(Option<Expr>),
 }
 
-pub(crate) fn block_contains_await(blk: &Block) -> bool {
+pub fn block_contains_await(blk: &Block) -> bool {
     blk.stmts.iter().any(stmt_contains_await)
         || blk.tail.as_deref().is_some_and(expr_contains_await)
 }
 
-pub(crate) fn stmt_contains_await(stmt: &Stmt) -> bool {
+pub fn stmt_contains_await(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Let { value, .. }
         | Stmt::LetTuple { value, .. }
@@ -71,7 +71,7 @@ pub(crate) fn stmt_contains_await(stmt: &Stmt) -> bool {
     }
 }
 
-pub(crate) fn expr_contains_await(expr: &Expr) -> bool {
+pub fn expr_contains_await(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Await(_) => true,
         ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
@@ -1395,7 +1395,7 @@ fn remove_pat_names(pat: &Pattern, rename: &mut BTreeMap<String, String>) {
     }
 }
 
-pub(crate) fn build_async_cfg(
+pub fn build_async_cfg(
     f: &FnDecl,
     alias_bases: &BTreeMap<String, TypeExpr>,
     record_names: &BTreeSet<String>,

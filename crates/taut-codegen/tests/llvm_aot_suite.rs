@@ -1,4 +1,11 @@
-use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use taut_codegen::llvm_aot::*;
+use taut_syntax::*;
+
+static PERCEUS_TEST_LOCK: Mutex<()> = Mutex::new(());
 use taut_syntax::parse;
 
 #[test]
@@ -1014,7 +1021,7 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
 
             for (target_name, ext) in [("windows-x86_64-cuda", "bat"), ("linux-x86_64-cuda", "sh")] {
                 let out_path = tmp_dir.join(format!("srv_{}", target_name));
-                let target = crate::targets::resolve_target(target_name).expect("resolve target");
+                let target = taut_codegen::targets::resolve_target(target_name).expect("resolve target");
                 let is_native_host = target.is_host();
                 let opts = BuildOptions {
                     opt_level: "O2".into(),
@@ -1107,7 +1114,7 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
             // (`mn_preempt_sched_demo.taut`) compiles and full-links cleanly under `zig cc -target x86_64-windows-gnu`!
             let sched_src = repo_root.join("examples/dogfood/mn_preempt_sched_demo.taut");
             let sched_prog = taut_syntax::load_program_with_imports(&sched_src).expect("load sched demo");
-            let sched_target = crate::targets::resolve_target("windows-x86_64-cuda").expect("resolve win target");
+            let sched_target = taut_codegen::targets::resolve_target("windows-x86_64-cuda").expect("resolve win target");
             if !sched_target.is_host() {
                 let sched_out = tmp_dir.join("sched_win");
                 let sched_opts = BuildOptions {
@@ -1417,7 +1424,7 @@ pub fn main() Int {
     taut_mir::verify_mir_program(&opt_mir).expect("optimized MIR must pass static IR verifier");
 
     // 2. Compile with Cranelift JIT
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
 
     // 3. Compile & run with LLVM AOT (-O2)
     let pid = std::process::id();
@@ -1829,7 +1836,7 @@ pub fn main() Int {
              printf(\"fs_main() => %lld, live=%lld\\n\", (long long)r, (long long)g_tn_live);\n\
              return (r == 111111 && g_tn_live == 0) ? 0 : 1;\n\
          }}\n",
-        crate::targets::TAUT_AOT_FREESTANDING_RT_C
+        taut_codegen::targets::TAUT_AOT_FREESTANDING_RT_C
     );
     fs::write(&fs_c, fs_driver).expect("write freestanding test C driver");
     let link = Command::new("clang")
@@ -1933,7 +1940,7 @@ pub fn main() Int {
 
     // Expected: spin_pair(5)=(10,5) -> 15, spin_opt(4)=8, make()=(1,2) -> 3,
     // make__sret()=4, pick()=5, pick__opt_unboxed()=9 => 15 + 8 + 3 + 4 + 5 + 9 = 44.
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
     assert_eq!(jit.call_0("main").expect("JIT main"), 44);
 
     let pid = std::process::id();
@@ -2089,7 +2096,7 @@ pub fn main() Int {
                  (long long)r_main, (long long)g_tn_live, g_tn_heap_off);\n\
              return (r_main == 33024 && g_tn_live == 0 && g_tn_heap_off <= 32768) ? 0 : 1;\n\
          }}\n",
-        crate::targets::TAUT_AOT_FREESTANDING_RT_C
+        taut_codegen::targets::TAUT_AOT_FREESTANDING_RT_C
     );
     fs::write(&fs_c, fs_driver).expect("write freestanding narrow-cow C driver");
     let link = Command::new("clang")
@@ -2218,7 +2225,7 @@ pub fn main() Int {
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
     // 1. Cranelift JIT parity (also exercises Cranelift consuming field push/pop!)
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
     assert_eq!(jit.call_0("main").expect("JIT main"), 99002231);
 
     // 2. LLVM AOT: verify `.opt_unboxed` calls + zero leaks + minimal COW (ONLY from `snap`!)
@@ -2329,7 +2336,7 @@ pub fn main() Int {
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
     // 1. Cranelift JIT: 1*1000 + 2*100 + 7*10 + 5 = 1275
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
     assert_eq!(jit.call_0("main").expect("JIT main"), 1275);
 
     // 2. LLVM AOT: exact parity + zero memory leaks
@@ -2385,7 +2392,7 @@ pub fn main() Int {
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
     // Expected: a=1 (custom is_some -> false), b=20 (custom is_none -> true), c=99 (custom unwrap_or -> fallback) => 120.
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
     assert_eq!(jit.call_0("main").expect("JIT main"), 120);
 
     let pid = std::process::id();
@@ -2592,7 +2599,7 @@ pub fn main() Int {
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
     // 1. Cranelift JIT: must compile cleanly and return 570
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
     assert_eq!(jit.call_0("main").expect("JIT main"), 570);
 
     // 2. LLVM AOT: must emit valid IR, compile at -O2, return 570, and leak 0 RC objects!
@@ -2859,7 +2866,7 @@ pub fn main() Int {
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
     // Verify Cranelift JIT matches!
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
     assert_eq!(jit.call_0("main").expect("JIT main"), 1);
 
     // Verify LLVM AOT matches with zero leaks!
@@ -3017,7 +3024,7 @@ pub fn main() Int {
     let opt_mir = taut_mir::lower_program_to_ssa_mir(&prog, &rep.mir.to_mir_hints());
     taut_mir::verify_mir_program(&opt_mir).expect("opt MIR invalid");
 
-    let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile");
 
     let pid = std::process::id();
     let bin = std::env::temp_dir().join(format!("taut_mir_m3_diff_{}", pid));
@@ -3256,11 +3263,11 @@ pub fn main() Int {
 
     // Cranelift JIT check (zero leaks)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog_ok).expect("JIT compile tg_matmul ok");
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        taut_codegen::perceus::reset_stats();
+        let jit = taut_codegen::JitProgram::compile(&prog_ok).expect("JIT compile tg_matmul ok");
         assert_eq!(jit.call_0("main").expect("JIT run tg_matmul ok"), 6);
-        let st = crate::perceus::snapshot_stats();
+        let st = taut_codegen::perceus::snapshot_stats();
         assert_eq!(st.live_objects, 0, "JIT tg_matmul leaked objects: {:?}", st);
     }
 
@@ -3409,9 +3416,9 @@ pub fn main() Int {
 
         // Cranelift JIT MUST return Err naming the primitive
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            crate::perceus::reset_stats();
-            let jit = crate::JitProgram::compile(&prog).expect("JIT compile tg fail test");
+            let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            taut_codegen::perceus::reset_stats();
+            let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile tg fail test");
             let err = jit
                 .call_0("main")
                 .expect_err(&format!("JIT host call to `{}` MUST fail explicitly", op_name));
@@ -3421,7 +3428,7 @@ pub fn main() Int {
                 op_name,
                 err
             );
-            let st = crate::perceus::snapshot_stats();
+            let st = taut_codegen::perceus::snapshot_stats();
             assert_eq!(st.live_objects, 0, "JIT fail path for `{}` leaked: {:?}", op_name, st);
         }
 
@@ -3470,10 +3477,10 @@ pub fn main() Int {
     let rep_st = taut_verify::check_program(&prog_st);
     assert!(rep_st.ok, "same-thread stop verify failed: {:?}", rep_st.diagnostics);
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::perceus::reset_stats();
-        let _ = crate::perceus::taut_rt_print_int(0);
-        let jit = crate::JitProgram::compile(&prog_st).expect("JIT compile same-thread stop");
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        taut_codegen::perceus::reset_stats();
+        let _ = taut_codegen::perceus::taut_rt_print_int(0);
+        let jit = taut_codegen::JitProgram::compile(&prog_st).expect("JIT compile same-thread stop");
         let err = jit
             .call_0("main")
             .expect_err("same-thread tg_rmsnorm MUST fail");
@@ -3483,11 +3490,11 @@ pub fn main() Int {
             err
         );
         assert_eq!(
-            crate::JitProgram::last_printed(),
+            taut_codegen::JitProgram::last_printed(),
             0,
             "same-thread JIT MUST abort immediately before printing placeholder value"
         );
-        let st = crate::perceus::snapshot_stats();
+        let st = taut_codegen::perceus::snapshot_stats();
         assert_eq!(st.live_objects, 0, "same-thread JIT abort leaked objects: {:?}", st);
     }
 
@@ -3550,10 +3557,10 @@ pub fn main() Int {
         // Cranelift JIT: worker error MUST propagate to caller, neither worker nor parent prints
         // post-error markers, and `live_objects == 0`!
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            crate::perceus::reset_stats();
-            let _ = crate::perceus::taut_rt_print_int(0);
-            let jit = crate::JitProgram::compile(&prog).expect("JIT compile worker fail test");
+            let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            taut_codegen::perceus::reset_stats();
+            let _ = taut_codegen::perceus::taut_rt_print_int(0);
+            let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile worker fail test");
             let err = jit
                 .call_0("main")
                 .expect_err(&format!("JIT `{}` worker calling tg_rmsnorm MUST fail", kind));
@@ -3564,12 +3571,12 @@ pub fn main() Int {
                 err
             );
             assert_eq!(
-                crate::JitProgram::last_printed(),
+                taut_codegen::JitProgram::last_printed(),
                 0,
                 "JIT `{}` MUST NOT execute print after tg_rmsnorm in worker or parent",
                 kind
             );
-            let st = crate::perceus::snapshot_stats();
+            let st = taut_codegen::perceus::snapshot_stats();
             assert_eq!(st.live_objects, 0, "JIT `{}` worker abort leaked: {:?}", kind, st);
         }
 
@@ -3615,8 +3622,8 @@ pub fn main() Int {
 }
 "#).unwrap();
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&program).unwrap();
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = taut_codegen::JitProgram::compile(&program).unwrap();
         assert_eq!(jit.call_0("main").unwrap(), 34);
     }
     let bin = std::env::temp_dir().join(format!("taut_range_order_{}", std::process::id()));
@@ -3720,10 +3727,10 @@ pub record Box {
 
         // 1. Cranelift JIT execution
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&exec_prog)
+            let jit = taut_codegen::JitProgram::compile(&exec_prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             let jit_val = jit
                 .call_0("main")
@@ -3872,10 +3879,10 @@ pub record Box {
 
         // 1. Cranelift JIT
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&exec_prog)
+            let jit = taut_codegen::JitProgram::compile(&exec_prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
         }
@@ -4058,10 +4065,10 @@ pub record Box {
 
         // 1. Cranelift JIT
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&exec_prog)
+            let jit = taut_codegen::JitProgram::compile(&exec_prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
         }
@@ -4293,10 +4300,10 @@ pub record Box {
 
         // 1. Cranelift JIT
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&exec_prog)
+            let jit = taut_codegen::JitProgram::compile(&exec_prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(jit.call_0("main").unwrap(), expected, "JIT mismatch for {label}");
         }
@@ -4550,10 +4557,10 @@ pub pure fn compute() Int {
         );
         // 1. Cranelift JIT
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&prog)
+            let jit = taut_codegen::JitProgram::compile(&prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(
                 jit.call_0("main").unwrap(),
@@ -4811,10 +4818,10 @@ pub pure fn compute() Int {
             vrep.diagnostics
         );
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&prog)
+            let jit = taut_codegen::JitProgram::compile(&prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(
                 jit.call_0("main").unwrap(),
@@ -5093,10 +5100,10 @@ pub pure fn compute() Int {
             vrep.diagnostics
         );
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&prog)
+            let jit = taut_codegen::JitProgram::compile(&prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(
                 jit.call_0("main").unwrap(),
@@ -5408,10 +5415,10 @@ pub pure fn compute() Int { pick(None) }
             vrep.diagnostics
         );
         if *run_inproc_jit {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&prog)
+            let jit = taut_codegen::JitProgram::compile(&prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(
                 jit.call_0("main").unwrap(),
@@ -5587,10 +5594,10 @@ pub pure fn compute() Int {
             vrep.diagnostics
         );
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&prog)
+            let jit = taut_codegen::JitProgram::compile(&prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(
                 jit.call_0("main").unwrap(),
@@ -5836,10 +5843,10 @@ pub pure fn compute() Int {
             vrep.diagnostics
         );
         {
-            let _guard = crate::tests::PERCEUS_TEST_LOCK
+            let _guard = PERCEUS_TEST_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let jit = crate::JitProgram::compile(&prog)
+            let jit = taut_codegen::JitProgram::compile(&prog)
                 .unwrap_or_else(|e| panic!("JIT compile failed for {label}: {e}"));
             assert_eq!(
                 jit.call_0("main").unwrap(),
@@ -6045,10 +6052,10 @@ pub fn main() Int {
     );
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&prog)
+        let jit = taut_codegen::JitProgram::compile(&prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for ADR-0004: {e}"));
         assert_eq!(jit.call_0("main").unwrap(), 1115);
     }
@@ -6327,10 +6334,10 @@ pub fn main() Int {
 
     // Expected: a=41 + b=42 + doubled=22 (bump called once -> 11, 11+11=22) + c=42 + d=1000 = 1147
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&prog)
+        let jit = taut_codegen::JitProgram::compile(&prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for ADR-0004/0005: {e}"));
         assert_eq!(jit.call_0("main").unwrap(), 1147);
     }
@@ -6536,10 +6543,10 @@ pub fn main() Int {
     assert!(rep.ok, "step8 verify failed: {:?}", rep.diagnostics);
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&prog)
+        let jit = taut_codegen::JitProgram::compile(&prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for step8: {e}"));
         assert_eq!(jit.call_0("main").unwrap(), 1754);
     }
@@ -6891,10 +6898,10 @@ pub fn main() Int {
 
     // Expected: 1000 (Stage 1) + 200 (Stage 2) + 30 (Stage 3) + 4 (Stage 4) = 1234
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&prog)
+        let jit = taut_codegen::JitProgram::compile(&prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for phase3: {e}"));
         assert_eq!(jit.call_0("main").unwrap(), 1234);
     }
@@ -7110,11 +7117,11 @@ pub fn main() Int {
     assert!(rep.ok, "step1 verify failed: {:?}", rep.diagnostics);
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog)
+        let jit = taut_codegen::JitProgram::compile(&prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for step1: {e}"));
         assert_eq!(jit.call_0("main").unwrap(), 123);
         let stats = taut_rt::perceus::snapshot_stats();
@@ -7325,11 +7332,11 @@ pub fn main() Int {{
     assert!(rep.ok, "step2 verify failed: {:?}", rep.diagnostics);
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog)
+        let jit = taut_codegen::JitProgram::compile(&prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for step2: {e}"));
         assert_eq!(jit.call_0("main").unwrap(), 0);
         let stats = taut_rt::perceus::snapshot_stats();
@@ -7379,11 +7386,11 @@ pub fn main() Int {
 
     // 1. Cranelift JIT unwinds cleanly with full stack backtrace & ZERO leaked Perceus objects!
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step3");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile step3");
         let err = jit.call_0("main").expect_err("panic must return Err in JIT");
         assert!(
             err.contains("TAUT PANIC: boom:depth3")
@@ -7493,11 +7500,11 @@ pub fn main() Int {
     assert!(rep.ok, "step4 verify failed: {:?}", rep.diagnostics);
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step4");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile step4");
         assert_eq!(jit.call_0("main").unwrap(), 420);
         let stats = taut_rt::perceus::snapshot_stats();
         assert_eq!(stats.live_objects, 0, "step4 JIT leaked Perceus objects: {:?}", stats);
@@ -7718,11 +7725,11 @@ pub fn main() Int {
     assert!(rep.ok, "step5 verify failed: {:?}", rep.diagnostics);
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile step5");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile step5");
         let jit_res = jit.call_0("main").expect("JIT call main step5");
         assert_eq!(jit_res, 555, "step5 JIT result mismatch");
         let stats = taut_rt::perceus::snapshot_stats();
@@ -7779,11 +7786,11 @@ pub fn main() Int {
     assert!(qrep.ok, "step6 qsort verify failed: {:?}", qrep.diagnostics);
 
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&qprog).expect("JIT compile step6 qsort");
+        let jit = taut_codegen::JitProgram::compile(&qprog).expect("JIT compile step6 qsort");
         assert_eq!(jit.call_0("main").unwrap(), 777);
         let stats = taut_rt::perceus::snapshot_stats();
         assert_eq!(stats.live_objects, 0, "step6 JIT qsort leaked objects: {:?}", stats);
@@ -8190,9 +8197,9 @@ pub fn main() Int {{
 
     // 1. Cranelift JIT verification (zero leaks)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT failed");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT failed");
         let jit_res = jit.call_0("main").expect("JIT call main failed");
         assert_eq!(jit_res, 0, "JIT unexpected result");
         let stats = taut_rt::perceus::snapshot_stats();
@@ -8339,9 +8346,9 @@ pub fn main() Int {
 
     // 1. Cranelift JIT verification (zero leaks including cancelled slow futures!)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT async executor");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT async executor");
         let r = jit.call_0("main").expect("JIT call main async executor");
         assert_eq!(r, 0, "JIT async executor returned error code {}", r);
         let stats = taut_rt::perceus::snapshot_stats();
@@ -8477,9 +8484,9 @@ pub fn main() Int {{
     let rep = taut_verify::check_program(&prog);
     assert!(rep.ok, "JIT repr(C) verify failed: {:?}", rep.diagnostics);
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PERCEUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile repr(C) FFI");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile repr(C) FFI");
         let r = jit.call_0("main").expect("JIT call main repr(C) FFI");
         // 4*100 + 6*10 + 14 + 110 = 584
         assert_eq!(r, 584, "JIT by-value @ffi.repr(C) struct FFI mismatch");
@@ -8790,10 +8797,10 @@ pub fn main() Int {{
 
     // 3a. Cranelift JIT replay
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&replay_prog)
+        let jit = taut_codegen::JitProgram::compile(&replay_prog)
             .unwrap_or_else(|e| panic!("JIT compile failed for LeaseFence replay: {e}"));
         assert_eq!(
             jit.call_0("main").unwrap(),
@@ -8912,10 +8919,10 @@ pub fn main() Int {
     let replay_src = src.replace("[IncU, IncU, IncS, IncS]", &ce_lit);
     let rprog = taut_syntax::parse(&replay_src).unwrap();
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&rprog).expect("JIT wrap replay");
+        let jit = taut_codegen::JitProgram::compile(&rprog).expect("JIT wrap replay");
         assert_eq!(jit.call_0("main").unwrap(), 42);
     }
     let bin = std::env::temp_dir().join(format!("taut_wrap_parity_{}", std::process::id()));
@@ -9014,10 +9021,10 @@ pub fn main() Int {{
         .expect("load barrier replay");
     let _ = fs::remove_file(&bar_tmp);
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&bar_rprog).expect("JIT barrier replay");
+        let jit = taut_codegen::JitProgram::compile(&bar_rprog).expect("JIT barrier replay");
         assert_eq!(jit.call_0("main").unwrap(), 110);
     }
     let bar_bin = std::env::temp_dir().join(format!("taut_barrier_replay_{}", std::process::id()));
@@ -9162,10 +9169,10 @@ pub fn main() Int {{
         .expect("load eb replay");
     let _ = fs::remove_file(&eb_tmp);
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&eb_rprog).expect("JIT eb replay");
+        let jit = taut_codegen::JitProgram::compile(&eb_rprog).expect("JIT eb replay");
         assert_eq!(jit.call_0("main").unwrap(), 1111);
     }
     let eb_bin = std::env::temp_dir().join(format!("taut_eb_replay_{}", std::process::id()));
@@ -9356,10 +9363,10 @@ pub fn main() Int {{
     //    - `size_of[EffectBudget]() == 128` (16 * 8 bytes, not 17 * 8 = 136)!
     //    - Replayed business state matches Shared-MIR bit-for-bit!
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let jit = crate::JitProgram::compile(&prog).expect("Cranelift JIT compile with ghost field");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("Cranelift JIT compile with ghost field");
         let jit_fields = jit
             .runtime_record_fields("EffectBudget")
             .expect("EffectBudget runtime layout");
@@ -9451,7 +9458,7 @@ pub fn main() Int {{
         .expect("load illegal ghost read");
     let _ = fs::remove_file(&bad_tmp);
     assert!(
-        crate::JitProgram::compile(&bad_prog).is_err(),
+        taut_codegen::JitProgram::compile(&bad_prog).is_err(),
         "Cranelift JIT must fail-closed on illegal production read of ghost field"
     );
     assert!(
@@ -9571,11 +9578,11 @@ pub fn main() Int {
 
     // Cranelift JIT + Perceus leak check (`live_objects == 0`)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile pythonic nn");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile pythonic nn");
         let rv = jit.call_0("main").expect("JIT run pythonic nn");
         assert_eq!(rv, 42, "JIT pythonic nn result mismatch");
         let stats = taut_rt::perceus::snapshot_stats();
@@ -9743,11 +9750,11 @@ pub fn main() Int {
 
     // Cranelift JIT + Perceus leak check (`live_objects == 0`)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile overload + print");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile overload + print");
         let rv = jit.call_0("main").expect("JIT run overload + print");
         assert_eq!(rv, 77);
         let stats = taut_rt::perceus::snapshot_stats();
@@ -9796,11 +9803,11 @@ pub fn main() Int {
     let urep = taut_verify::check_program(&up);
     assert!(urep.ok, "user overloaded print failed verify: {:?}", urep.diagnostics);
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let ujit = crate::JitProgram::compile(&up).expect("JIT compile user print");
+        let ujit = taut_codegen::JitProgram::compile(&up).expect("JIT compile user print");
         assert_eq!(ujit.call_0("main").expect("JIT run user print"), 0);
         assert_eq!(taut_rt::perceus::snapshot_stats().live_objects, 0);
     }
@@ -9900,11 +9907,11 @@ pub fn main() Int / io {
 
     // 1. Cranelift JIT + Perceus leak check (`live_objects == 0` including packed Text/Int lists!)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile variadics");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile variadics");
         let rv = jit.call_0("main").expect("JIT run variadics");
         assert_eq!(rv, 88);
         let stats = taut_rt::perceus::snapshot_stats();
@@ -10011,11 +10018,11 @@ pub fn main() Int / io {
 
     // 1. Cranelift JIT + Perceus leak check (`live_objects == 0` when dropping heap Text/List/Result!)
     {
-        let _guard = crate::tests::PERCEUS_TEST_LOCK
+        let _guard = PERCEUS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         taut_rt::perceus::reset_stats();
-        let jit = crate::JitProgram::compile(&prog).expect("JIT compile implicit discard");
+        let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile implicit discard");
         let rv = jit.call_0("main").expect("JIT run implicit discard");
         assert_eq!(rv, 77);
         let stats = taut_rt::perceus::snapshot_stats();
@@ -10099,7 +10106,7 @@ pub fn main() Int {
     assert!(rep.ok, "verify failed: {:?}", rep.diagnostics);
 
     // 1. Cranelift JIT
-    let jit = crate::JitProgram::compile(&prog).expect("JIT compile bounded channel");
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT compile bounded channel");
     assert_eq!(jit.call_0("main").expect("JIT main"), 100);
 
     // 2. LLVM AOT -O2 + zero leaks

@@ -1402,15 +1402,15 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
- "serde",
  "serde_json",
- "sha2",
  "taut-evolve",
  "taut-gpu",
+ "taut-llvm",
  "taut-mir",
  "taut-rt",
  "taut-syntax",
  "taut-verify",
+ "taut-wasm-client",
 ]
 
 [[package]]
@@ -1422,9 +1422,9 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "taut-codegen",
  "taut-syntax",
  "taut-verify",
+ "taut-wasm-client",
  "tokio",
 ]
 
@@ -1456,6 +1456,20 @@ version = "0.2.0"
 dependencies = [
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "taut-llvm"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "taut-gpu",
+ "taut-mir",
+ "taut-rt",
+ "taut-syntax",
+ "taut-verify",
 ]
 
 [[package]]
@@ -1492,6 +1506,10 @@ dependencies = [
  "taut-mir",
  "taut-syntax",
 ]
+
+[[package]]
+name = "taut-wasm-client"
+version = "0.2.0"
 
 [[package]]
 name = "taut-wasm-playground"

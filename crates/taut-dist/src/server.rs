@@ -90,8 +90,8 @@ async fn handle_conn(
     }
 
     if method == "GET" && path == "/taut_client_store.wasm" {
-        let wasm_bytes = taut_codegen::wasm_client::compile_wasm_client_store(
-            taut_codegen::wasm_client::WasmClientConfig {
+        let wasm_bytes = taut_wasm_client::compile_wasm_client_store(
+            taut_wasm_client::WasmClientConfig {
                 coalesce_ms: kernel.web_coalesce_ms() as u32,
                 anti_join: kernel.uses_anti_join(),
                 debounce_cards_ms: kernel.web_debounce_cards_ms() as u32,
