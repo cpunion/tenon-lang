@@ -1,6 +1,7 @@
 import std.sync.sync
 
-test fn task_scope_structured_concurrency_and_cancel() {
+@test
+fn task_scope_structured_concurrency_and_cancel() {
     let acc = atomic_new(0)
     var scope = sync.task_scope_new()
     assert !scope.is_cancelled()

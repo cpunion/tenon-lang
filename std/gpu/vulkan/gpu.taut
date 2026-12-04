@@ -5,7 +5,7 @@
 
 import std.core.types
 
-@c_src("vulkan_shim.c")
+@ffi.c_src("vulkan_shim.c")
 
 extern "C" {
     fn tn_vk_init() Int

@@ -12,14 +12,15 @@ fn sqlite_retains_note_and_v1_edit_through_online_rollback() {
     let report = check_evolution(&v1, &v2);
     assert!(report.safe_to_release, "{report:?}");
     let ddl = emit_expand_contract_sql(&v1, &v2, &report);
-    let lens = v2
-        .items
-        .iter()
-        .find_map(|item| match item {
-            Item::Evolution(lens) => Some(lens),
-            _ => None,
-        })
-        .unwrap();
+    let find_fn = |name: &str| {
+        v2.items
+            .iter()
+            .find_map(|item| match item {
+                Item::Fn(f) if f.name == name => Some(f),
+                _ => None,
+            })
+            .unwrap()
+    };
 
     // Compile the very same bodies the evolution verifier saw, using ordinary
     // record names so the JIT can call them. The archive travels through SQLite.
@@ -39,9 +40,9 @@ pure fn up(old OldOrder) (NewOrder, Option[LegacyZero]) {}
 pure fn down(new NewOrder, arch Option[LegacyZero]) OldOrder {}
 pure fn reup(current OldOrder, retained_note Option[Text], prev_arch Option[LegacyZero]) (NewOrder, Option[LegacyZero]) {}
 "#,
-        body(lens.up.as_ref().unwrap()),
-        body(lens.down.as_ref().unwrap()),
-        body(lens.reup.as_ref().unwrap())
+        body(find_fn("upgrade_order")),
+        body(find_fn("downgrade_order")),
+        body(find_fn("reupgrade_order"))
     );
     let plain = verify_pure_migration_fns(
         &parse(&functions).unwrap(),
@@ -50,8 +51,8 @@ pure fn reup(current OldOrder, retained_note Option[Text], prev_arch Option[Lega
         "up",
         "down",
         Some("reup"),
-        &lens.retain_fields,
-        &lens.allow_loss_fields,
+        &["note".to_string()],
+        &[],
     )
     .unwrap();
     assert!(

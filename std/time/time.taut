@@ -194,27 +194,27 @@ impl Duration {
         Duration { nanos = types.clamp_non_neg(secs * 1000000000) }
     }
 
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn as_nanos(self) types.NonNegative {
         self.nanos
     }
 
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn as_micros(self) types.NonNegative {
         types.clamp_non_neg(self.nanos / 1000)
     }
 
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn as_millis(self) types.NonNegative {
         types.clamp_non_neg(self.nanos / 1000000)
     }
 
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn as_secs(self) types.NonNegative {
         types.clamp_non_neg(self.nanos / 1000000000)
     }
 
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn is_zero(self) Bool {
         self.nanos == 0
     }

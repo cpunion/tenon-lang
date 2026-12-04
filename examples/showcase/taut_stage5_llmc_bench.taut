@@ -16,11 +16,11 @@ import std.gpu.tensor
 import std.gpu.metal.gpu
 
 // =========================================================================
-// 5 Pure Declarative `@gpu_graph` Workloads (ZERO GPU code, exact logical dims!)
+// 5 Pure Declarative `@gpu.graph` Workloads (ZERO GPU code, exact logical dims!)
 // =========================================================================
 
 // #10A: Odd/Unaligned Dimension MatMul (1003 and 2003 are primes/non-multiples of 8!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn odd_gemm_1003(
     a tensor.Matrix[512, 1003, DType = Float16],
     b tensor.Matrix[1003, 2003, DType = Float16],
@@ -29,7 +29,7 @@ pub pure fn odd_gemm_1003(
 }
 
 // #10B: GPT-2 Exact Odd Vocabulary Cross-Entropy (`V = 50257` -> auto-padded to `50304`!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn gpt2_xent_50257(
     logits  tensor.Matrix[128, 50257, DType = Float32],
     targets tensor.Matrix[128, 1, DType = Float32],
@@ -38,7 +38,7 @@ pub pure fn gpt2_xent_50257(
 }
 
 // #11A: Master-Weight-Free FP16 AdamW (`8 B/param` total vs `16 B/param` FP32 -> -50% VRAM, needs Philox SR!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn adamw_f16_sr(
     p tensor.Matrix[1024, 4096, DType = Float16],
     g tensor.Matrix[1024, 4096, DType = Float16],
@@ -49,7 +49,7 @@ pub pure fn adamw_f16_sr(
 }
 
 // #11B & #13: FP32 AdamW (for FP32-vs-SR-FP16 speed comparison AND ZeRO-1 `spmd=4` sharding ablation!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn adamw_f32_4m(
     p tensor.Matrix[1024, 4096, DType = Float32],
     g tensor.Matrix[1024, 4096, DType = Float32],
@@ -60,7 +60,7 @@ pub pure fn adamw_f32_4m(
 }
 
 // #12: Large 64MB Single-Use Streaming Elementwise Add (`16.77M` FP32 elems = `64 MB` per tensor!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn stream_add_64mb(
     a tensor.Matrix[4096, 4096, DType = Float32],
     b tensor.Matrix[4096, 4096, DType = Float32],

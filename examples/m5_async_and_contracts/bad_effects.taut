@@ -1,6 +1,6 @@
 // Negative Control:
 // 1) Using `await` inside a synchronous function MUST fail with E0601!
-// 2) Allocating a Record/List inside `@no_heap_alloc` MUST fail with E0701!
+// 2) Allocating a Record/List inside `@mem.no_heap` MUST fail with E0701!
 
 pub record Point {
     x Int
@@ -15,7 +15,7 @@ pub fn illegal_sync_await(v Int) Int {
     await step_async(v)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub fn illegal_alloc_hotpath(v Int) Point {
     Point { x = v, y = v }
 }

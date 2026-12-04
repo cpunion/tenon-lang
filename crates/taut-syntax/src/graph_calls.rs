@@ -4,7 +4,7 @@ use crate::*;
 use std::collections::BTreeSet;
 
 pub fn named_graph_calls(f: &FnDecl, pure: impl Fn(&str) -> bool) -> Option<FnDecl> {
-    if !f.attrs.iter().any(|a| a.name == "gpu_graph") {
+    if !f.attrs.iter().any(|a| a.name == "gpu.graph") {
         return None;
     }
     let mut names: BTreeSet<_> = f.params.iter().map(|p| p.name.clone()).collect();

@@ -1,7 +1,7 @@
 # 06 — 调和状态机形式化、分布式同步协议推导与通用微内核演化
 
 > **定位（依据 [ADR-0001 (D02, D06, D07, D10, D12)](adr/0001-architecture-decisions.md) 定稿）**：  
-> 语言核心保持极简通用（仅内建精化、MVS/线性令牌、显式效应、协议公理钩子、`comptime` 特化与 `@evolve`）；本章所有三轴调和、锁序格、双围栏 Attempt、通用同步微内核（`SyncArchetype`）均作为**标准库一等可验证协议模板（`std.reconcile` / `std.sync`）**实现，采用统一 `loom/Go` 简洁语法，直接对接 [`dast-os-kernel`](../../../dast.ai/dast-os-kernel/README.md) 级分布式系统需求。
+> 语言核心保持极简通用（仅内建精化、MVS/线性令牌、显式效应、协议公理钩子、`comptime` 特化与 `@evolve.schema`）；本章所有三轴调和、锁序格、双围栏 Attempt、通用同步微内核（`SyncArchetype`）均作为**标准库一等可验证协议模板（`std.reconcile` / `std.sync`）**实现，采用统一 `loom/Go` 简洁语法，直接对接 [`dast-os-kernel`](../../../dast.ai/dast-os-kernel/README.md) 级分布式系统需求。
 
 ---
 
@@ -22,29 +22,32 @@
 ## 2. 标准库调和原语：三轴实体、锁序格、防 ABA 令牌与线性 Attempt
 
 ```taut,ignore
-// 1. 声明全局物理锁序格（利用语言核心的序约束与精化，编译期强制全序）
-pub lock_lattice KernelLocks {
-    L1_ConnectorSession < L2_Payer < L2_BudgetPermit
-                        < L3_Control   // Session / Task / Matter
-                        < L4_Authority // Connection / Grant / Source / Subscription / Runtime / Wait
-                        < L5_Conflict  // ConflictControl -> Attempt -> Receipt
-                        < L6_Index     // Dirty -> Due -> Outbox -> ProjectionHead
+// 1. 声明全局物理锁序格（@lock.lattice 枚举变体顺序即编译期全序）
+@lock.lattice
+pub enum KernelLocks {
+    L1_ConnectorSession
+    L2_Payer
+    L2_BudgetPermit
+    L3_Control   // Session / Task / Matter
+    L4_Authority // Connection / Grant / Source / Subscription / Runtime / Wait
+    L5_Conflict  // ConflictControl -> Attempt -> Receipt
+    L6_Index     // Dirty -> Due -> Outbox -> ProjectionHead
 }
 
 // 2. 三轴正交受管实体（name Type，无冒号）
-@reconciled(lock_class = KernelLocks.L4_Authority.Source,
+@sync.reconciled(lock_class = KernelLocks.L4_Authority.Source,
             conflict_key = (self.provider, self.external_resource_id))
 pub record EventSource {
-    @axis(Intent) {
+    @sync.axis(Intent) {
         lifecycle    Lifecycle             // Active | Paused | Cancelled | Retired
         desired_mode AcquisitionMode
         rev          MonotonicU64          // 严格单调递增，禁止回退或归零
     }
-    @axis(Authority) {
+    @sync.axis(Authority) {
         auth_gen     NonZeroMonotonicU64   // 类型级永不归零（消灭解绑归零 ABA！）
         grant        GrantProof
     }
-    @axis(Observed) {
+    @sync.axis(Observed) {
         remote_watch Option[RemoteWatchHandle]
         last_error   Option[StructuredError]
     }
@@ -93,7 +96,7 @@ Taut 的架构是 **“1 套极简通用参数化同步微内核（`SyncKernel` 
 
 ```mermaid
 flowchart TD
-    M["业务模块声明 @sync_view\n(语义 + 延迟/帧大小/日志/离线硬预算)"] --> SOLVER["编译期 Protocol Constraint Solver\n• 匹配最小成本合法 SyncArchetype\n• 静态检测矛盾约束 (如 有界日志 vs 永不 Reset)\n• 强制区分 UI 缓存 GC vs 业务证据 GC\n• 校验 DTO 上界与单连接控制帧防饿死"]
+    M["业务模块声明 @sync.view\n(语义 + 延迟/帧大小/日志/离线硬预算)"] --> SOLVER["编译期 Protocol Constraint Solver\n• 匹配最小成本合法 SyncArchetype\n• 静态检测矛盾约束 (如 有界日志 vs 永不 Reset)\n• 强制区分 UI 缓存 GC vs 业务证据 GC\n• 校验 DTO 上界与单连接控制帧防饿死"]
     SOLVER -->|"约束矛盾"| ERR["编译期给出反例报错"]
     SOLVER -->|"校验通过 → 仅生成极小路由/适配描述符表\n(0 份重复协议状态机代码!)"| CORE["唯一 Universal Sync Kernel\n• 1 条 MuxStream (Hello/Head/Control/Snapshot/Delta/Heartbeat)\n• 4 套通用参数化画像: SnapshotReplace | FencedIncremental | VolatilePrefixDelta | DigestRefBlob\n• 1 套单源 Wasm/Native SyncCoordinator"]
 ```
@@ -102,7 +105,7 @@ flowchart TD
 
 ```taut,ignore
 // 1. 小型时间敏感投影 → 编译器自动推导绑定 SnapshotReplace (ETag + validUntil)
-@sync_view("device.surface")
+@sync.view("device.surface")
 view DeviceSurfaceView from DeviceStateAuthority {
     scope      = (deploy_id, principal, env, device_id)
     authority  = ReadOnlyProjection
@@ -118,7 +121,7 @@ view DeviceSurfaceView from DeviceStateAuthority {
 }
 
 // 2. 有界大型列表 → max_payload > max_frame 自动推导绑定 FencedIncremental (首分页 fence + changes + 410 reset)
-@sync_view("tasks.list")
+@sync.view("tasks.list")
 view TasksListView from TaskAuthority {
     scope      = (deploy_id, principal, view_profile)
     authority  = ReadOnlyProjection
@@ -135,7 +138,7 @@ view TasksListView from TaskAuthority {
 }
 
 // 3. 极高频易失 Token 流 → 自动绑定 VolatilePrefixDelta (0 次 DB 写 + 慢端丢帧 + 丢尾 high-water 自愈)
-@sync_view("session.active_stream")
+@sync.view("session.active_stream")
 view ActiveTokenStream from EffectStreamProducer {
     scope      = (deploy_id, principal, session_id, stream_id)
     authority  = VolatileOverlay(heal_from = SessionTranscriptView)

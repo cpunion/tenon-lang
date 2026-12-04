@@ -4,8 +4,8 @@
 // allocation counters (`allocs`, `unique_reuse_hits`, `cow_clones`, `live_objects`).
 //
 // Modes via `TAUT_LOB_MODE` env var (all 3 produce the IDENTICAL trade checksum):
-//   - "record" (default): idiomatic `List[Order]` + verified `apply_partial_fill` -> `FillResult` + `@fip adjust_order_qty`
-//   - "flat"            : flat SoA `List[Int]` arrays + `@no_heap_alloc` scalar partial fill (zero per-order boxing)
+//   - "record" (default): idiomatic `List[Order]` + verified `apply_partial_fill` -> `FillResult` + `@mem.fip adjust_order_qty`
+//   - "flat"            : flat SoA `List[Int]` arrays + `@mem.no_heap` scalar partial fill (zero per-order boxing)
 //   - "map"             : `record` mode + `Map[Int, Int]` order-ID index (insert/lookup/remove per order lifecycle)
 
 import std.core.types
@@ -30,13 +30,13 @@ pub record FillResult {
     remaining_qty Int where self >= 0 && self <= 100000
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn calc_fee_notional(px Price, qty Qty, bps FeeBps) Int {
     let notional = px * qty
     (notional * bps) / 10000
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn calc_partial_fill_rem(order_qty Int where self >= 1 && self <= 100000, fill_qty Qty) Int
     requires fill_qty <= order_qty
     ensures result == order_qty - fill_qty && result >= 0
@@ -55,14 +55,14 @@ pub pure fn apply_partial_fill(o Order, fill_qty Qty) FillResult
     }
 }
 
-@fip
+@mem.fip
 pub pure fn adjust_order_qty(o Order, new_qty Int where self >= 0 && self <= 100000) Order
     ensures result.id == o.id && result.price == o.price && result.qty == new_qty && result.side == o.side
 {
     Order { id = o.id, price = o.price, qty = new_qty, side = o.side }
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn next_rng(s Int) Int {
     // 61-bit positive LCG step (overflow-safe modulo)
     let x = (s * 1103515245 + 12345) & 2147483647

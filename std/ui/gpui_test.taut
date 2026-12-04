@@ -4,7 +4,8 @@ import std.ui.openui as oui
 import std.ui.layout
 import std.ui.scene as scn
 
-test fn test_flexbox_layout_and_batched_scene_graph() {
+@test
+fn test_flexbox_layout_and_batched_scene_graph() {
     let openui = "root = Card([hdr, kpis, chart, btn])\nhdr = Header(\"Taut GPUI\", \"Pure Taut Flexbox + Metal\")\nkpis = Row([m1, m2])\nm1 = Metric(\"FPS\", \"120\", \"+0%\")\nm2 = Metric(\"Leaks\", \"0\", \"Perceus\")\nchart = BarChart([\"CPU\", \"GPU\", \"VDOM\"], [40, 120, 90])\nbtn = Button(\"Render\", @render)\n"
     let doc = oui.openui_parse_stream(openui, true)
     let tree = oui.openui_to_vdom(doc, vdom.ui_store_new())

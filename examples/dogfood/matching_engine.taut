@@ -5,7 +5,7 @@
 //  - Subtype-dependent `refine_cast[T](x)` (infallible widening & fallible narrowing)
 //  - Closed-loop `while` (`invariant` + `forall` Z3 Array proof + `decreases`)
 //  - Proved-safe unchecked LLVM list indexing + overflow-free `nsw` arithmetic
-//  - `@fip` zero-net-alloc in-place order fill + `@no_heap_alloc` risk fee math
+//  - `@mem.fip` zero-net-alloc in-place order fill + `@mem.no_heap` risk fee math
 //  - Real SQLite3 trade ledger (`std/db/sqlite.taut`) with refinement-derived `CHECK(...)` constraints
 
 import std.core.ops
@@ -43,15 +43,15 @@ pub pure fn apply_partial_fill(o Order, fill_qty Qty) FillResult
     }
 }
 
-// `@no_heap_alloc`: strictly register-only fee computation (proved overflow-free `nsw`!)
-@no_heap_alloc
+// `@mem.no_heap`: strictly register-only fee computation (proved overflow-free `nsw`!)
+@mem.no_heap
 pub pure fn calc_fee_notional(px Price, qty Qty, bps FeeBps) Int {
     let notional = px * qty
     (notional * bps) / 10000
 }
 
-// `@fip`: zero net heap allocation by reusing owned `Order` Perceus cell in-place!
-@fip
+// `@mem.fip`: zero net heap allocation by reusing owned `Order` Perceus cell in-place!
+@mem.fip
 pub pure fn adjust_order_qty(o Order, new_qty Qty) Order
     ensures result.id == o.id && result.price == o.price && result.qty == new_qty
 {
@@ -99,7 +99,7 @@ pub fn build_and_score_book(n Int where self >= 1 && self <= 32, base_px Range[1
 }
 
 pub fn main() Int {
-    // 1. Order adjustment via `@fip` + verified partial-fill rule + risk check via `refine_cast`
+    // 1. Order adjustment via `@mem.fip` + verified partial-fill rule + risk check via `refine_cast`
     let o0 = Order { id = 1, price = 42000, qty = 10 }
     let o1 = adjust_order_qty(o0, 15)
     let partial = apply_partial_fill(o1, 6)

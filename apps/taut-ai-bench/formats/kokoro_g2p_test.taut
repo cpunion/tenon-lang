@@ -42,7 +42,8 @@ pure fn sample_lexicon_bytes() Bytes {
     str_to_bytes(tsv)
 }
 
-test fn test_kokoro_vocab_parse_and_unicode_escapes() {
+@test
+fn test_kokoro_vocab_parse_and_unicode_escapes() {
     let v = match kokoro_g2p.parse_kokoro_vocab(sample_config_bytes()) {
         Ok(x) => x
         Err(_) => { assert(false); return }
@@ -60,7 +61,8 @@ test fn test_kokoro_vocab_parse_and_unicode_escapes() {
     assert(ids[0] == 0 && ids[1] == 81 && ids[2] == 83 && ids[3] == 4 && ids[4] == 0)
 }
 
-test fn test_kokoro_g2p_context_morph_numbers_acronyms() {
+@test
+fn test_kokoro_g2p_context_morph_numbers_acronyms() {
     let vocab = match kokoro_g2p.parse_kokoro_vocab(sample_config_bytes()) {
         Ok(x) => x
         Err(_) => { assert(false); return }
@@ -80,7 +82,8 @@ test fn test_kokoro_g2p_context_morph_numbers_acronyms() {
     assert(r2.phonemes == "ɪn twˈɛnti twˈɛnti sˈɪks, tˈɛnən dˈʌzᵊnt nˈid ɐ ʤˌipˌijˈu tə wˈɛlkəm.")
 }
 
-test fn test_kokoro_number_to_words_and_lts_oov() {
+@test
+fn test_kokoro_number_to_words_and_lts_oov() {
     let w2026 = kokoro_g2p.number_str_to_words("2026")
     assert(len(w2026) == 3 && w2026[0] == "twenty" && w2026[1] == "twenty" && w2026[2] == "six")
     let w82 = kokoro_g2p.number_str_to_words("82")

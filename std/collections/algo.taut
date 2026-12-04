@@ -12,7 +12,7 @@
 import std.core.types
 import std.core.ops
 
-@no_heap_alloc
+@mem.no_heap
 pure fn algo_max_depth(n Int) Int {
     var d = 0
     var x = n

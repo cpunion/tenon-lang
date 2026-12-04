@@ -9,35 +9,35 @@ import std.db.ddl
 import std.math
 import std.text.text
 
-pub attr api_endpoint(spec Text)
+pub attr web.api_endpoint(spec Text)
 
 /// Verified database entity demonstrating pure-Taut `@derive(SqlDdl, Eq, Display)`!
 /// Generates BOTH SQLite and PostgreSQL `CREATE TABLE ... CHECK (...)` DDL at compile time
 /// directly from refinement types (`where`) with ZERO compiler SQL hardcoding!
-@sql_table("service_accounts")
+@db.table("service_accounts")
 @derive(SqlDdl, Eq, Display)
 pub record AccountEntity {
-    @primary_key
+    @db.primary_key
     id          types.Positive
-    @unique
-    @sql_col("account_email")
+    @db.unique
+    @db.col("account_email")
     email       Text
     credit_cents Int where self >= 0 && self <= 100000000
 }
 
-@api_endpoint("GET /health")
+@web.api_endpoint("GET /health")
 pub pure fn endpoint_health() ApiEnvelope {
     ApiEnvelope { status = 200, code = "OK", message = "healthy" }
 }
 
-@api_endpoint("POST /v1/orders")
+@web.api_endpoint("POST /v1/orders")
 pub pure fn endpoint_create_order() ApiEnvelope {
     ApiEnvelope { status = 201, code = "CREATED", message = "order accepted" }
 }
 
 /// Pure-Taut compile-time OpenAPI 3.1 catalog built from generic `fns_with_attr("api_endpoint")`!
 pub comptime fn build_openapi_31_catalog() Text {
-    let eps = fns_with_attr("api_endpoint")
+    let eps = fns_with_attr("web.api_endpoint")
     var paths = ""
     var i = 0
     while i < len(eps) {
@@ -54,7 +54,7 @@ pub comptime fn build_openapi_31_catalog() Text {
 
 /// Pure-Taut compile-time zero-overhead static route dispatcher generated from `@api_endpoint`.
 pub comptime fn build_static_endpoint_dispatcher() Text {
-    let eps = fns_with_attr("api_endpoint")
+    let eps = fns_with_attr("web.api_endpoint")
     var body = ""
     var i = 0
     while i < len(eps) {

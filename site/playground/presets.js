@@ -78,13 +78,13 @@ pub fn main() Int {
   },
   {
     id: "state-machine",
-    title: "Code-as-Verification + ghost",
+    title: "Code-as-Verification + @ghost",
     pillar: "Code-as-Verification",
     defaultAction: "modelcheck",
-    description: "Executable `impl StateMachine` with `ghost` history field, exhaustive Shared-MIR BFS, paired negative control (`fault_traversed`), and zero runtime overhead.",
-    source: `// Pillar 2: Code-as-Verification (impl StateMachine + @model_check + ghost)
+    description: "Executable `impl StateMachine` with `@ghost` history field, exhaustive Shared-MIR BFS, paired negative control (`fault_traversed`), and zero runtime overhead.",
+    source: `// Pillar 2: Code-as-Verification (impl StateMachine + @verify.model_check + @ghost)
 // The EXACT SAME step MIR runs in production AND in the exhaustive model checker.
-// ghost ever_revoked Bool exists only for proof invariants and is ERASED in Cranelift & LLVM!
+// @ghost ever_revoked Bool exists only for proof invariants and is ERASED in Cranelift & LLVM!
 
 pub enum LeaseEvent {
     Acquire
@@ -99,7 +99,7 @@ pub record Lease {
     owner Int
     epoch Int
     allow_reopen_bug Bool
-    ghost ever_revoked Bool
+    @ghost ever_revoked Bool
 }
 
 pub pure fn init_safe() Lease {
@@ -153,7 +153,7 @@ pub pure fn revoked_never_reacquires(s Lease) Bool {
 }
 
 // Safe baseline: exhaustively explores every reachable state
-@model_check(
+@verify.model_check(
     init = init_safe,
     events = lease_events,
     invariants = [revoked_never_reacquires],
@@ -162,7 +162,7 @@ pub pure fn revoked_never_reacquires(s Lease) Bool {
 pub pure fn verify_lease_safe() Bool { true }
 
 // Paired negative control: proves the invariant is NOT vacuous (fault_traversed = true)
-@model_check(
+@verify.model_check(
     baseline = verify_lease_safe,
     init = init_buggy,
     events = lease_events,
@@ -178,15 +178,15 @@ pub pure fn verify_lease_reopen_bug_caught() Bool { true }
     title: "Ghost Non-Interference (E0703)",
     pillar: "Code-as-Verification",
     defaultAction: "check",
-    description: "Compile-time non-interference rejects any production branch or write depending on a `ghost` field before runtime layout erasure.",
+    description: "Compile-time non-interference rejects any production branch or write depending on a `@ghost` field before runtime layout erasure.",
     source: `// Ghost Non-Interference (E0703):
-// ghost fields are erased from runtime structs (notice the Ghost Erasure panel!).
-// Therefore production code may UPDATE ghost fields, but may NEVER branch on or return them.
+// @ghost fields are erased from runtime structs (notice the Ghost Erasure panel!).
+// Therefore production code may UPDATE @ghost fields, but may NEVER branch on or return them.
 // Click Check to see E0703 reject bad_branch, then fix it to return l.balance!
 
 pub record Ledger {
     balance Int
-    ghost ever_overdrawn Bool
+    @ghost ever_overdrawn Bool
 }
 
 // Valid: production update can maintain ghost history
@@ -285,7 +285,7 @@ pub pure fn is_done(s Outbox) Bool { s.done }
 pub pure fn consistent(s Outbox) Bool { !(s.done && s.pending) }
 
 // PASS: Strong fairness on MarkSettled proves pending ~> done
-@model_check(
+@verify.model_check(
     init = init_outbox,
     events = outbox_events,
     invariants = [consistent],
@@ -297,7 +297,7 @@ pub pure fn consistent(s Outbox) Bool { !(s.done && s.pending) }
 pub pure fn verify_liveness_with_sf() Bool { true }
 
 // NEGATIVE CONTROL: Weak fairness alone fails via Settle -> CrashBeforeMark lasso!
-@model_check(
+@verify.model_check(
     init = init_outbox,
     events = outbox_events,
     invariants = [consistent],
@@ -311,69 +311,111 @@ pub pure fn verify_wf_catches_crash_loop() Bool { true }
   },
   {
     id: "protocol-desugar",
-    title: "Protocol & Lock Lattice + TLA+",
+    title: "Lock Lattice & Fenced Lease + TLA+",
     pillar: "Code-as-Verification",
     defaultAction: "modelcheck",
-    description: "Declarative `protocol state_machine` (desugared onto Shared-MIR) + deadlock-free `lock_lattice` + instant TLA+ export.",
-    source: `// Declarative Protocol Sugar + Deadlock-Free Lock Lattice + TLA+ Export
+    description: "Deadlock-free `@lock.lattice` enum + executable `impl StateMachine` with `@verify.model_check` + instant TLA+ export.",
+    source: `// Deadlock-Free @lock.lattice + Executable StateMachine + TLA+ Export
 // Click "Model Check" to run Shared-MIR BFS, or click "TLA+" to view generated TLA+!
 
-pub lock_lattice KernelLocks {
-    SessionLock < StorageTxnLock < ReceiptLock
+@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
+    ReceiptLock
 }
 
-@acquires("SessionLock", "StorageTxnLock", "ReceiptLock")
+@lock.acquires(KernelLocks.SessionLock, KernelLocks.StorageTxnLock, KernelLocks.ReceiptLock)
 pub fn commit_turn_safely(epoch Int) Int {
     epoch + 1
 }
 
-pub protocol state_machine FencedLease {
-    state {
-        auth_epoch   Int  = 1
-        w1_epoch     Int  = 1
-        w2_epoch     Int  = 0
-        stale_commit Bool = false
-        ghost ever_fenced Bool = false
-    }
+pub enum FenceEvent {
+    Worker2Takeover
+    Worker1FencedCommit
+    DropStorageFence
+}
 
-    action Worker2Takeover when auth_epoch < 3 {
-        auth_epoch = auth_epoch + 1
-        w2_epoch = auth_epoch + 1
-        ever_fenced = true
-    }
+pub enum FenceReject { Disabled }
 
-    action Worker1FencedCommit when w1_epoch == auth_epoch {
-        stale_commit = false
-    }
+pub record FencedLease {
+    auth_epoch   Int
+    w1_epoch     Int
+    w2_epoch     Int
+    stale_commit Bool
+    @ghost ever_fenced Bool
+}
 
-    fault DropStorageFence when w1_epoch < auth_epoch {
-        stale_commit = true
-    }
+pub pure fn init_fence() FencedLease {
+    FencedLease { auth_epoch = 1, w1_epoch = 1, w2_epoch = 0, stale_commit = false, ever_fenced = false }
+}
 
-    laws {
-        invariant NoStaleCommit: !stale_commit
-        invariant EpochPositive: auth_epoch >= 1
+pub pure fn fence_safe_events(s FencedLease) List[FenceEvent] {
+    [Worker2Takeover, Worker1FencedCommit]
+}
+
+pub pure fn fence_fault_events(s FencedLease) List[FenceEvent] {
+    [Worker2Takeover, Worker1FencedCommit, DropStorageFence]
+}
+
+pub pure fn no_stale_commit(s FencedLease) Bool { !s.stale_commit }
+pub pure fn epoch_positive(s FencedLease) Bool { s.auth_epoch >= 1 }
+
+@verify.model_check(
+    name = "safe_fence",
+    init = init_fence,
+    events = fence_safe_events,
+    invariants = [no_stale_commit, epoch_positive],
+    max_states = 128
+)
+@verify.model_check(
+    name = "fault_drop_fence",
+    baseline = safe_fence,
+    fault_action = DropStorageFence,
+    init = init_fence,
+    events = fence_fault_events,
+    invariants = [no_stale_commit, epoch_positive],
+    expect_violation = "no_stale_commit",
+    max_states = 128
+)
+impl StateMachine for FencedLease {
+    type Event = FenceEvent
+    type Rejection = FenceReject
+
+    pub pure fn step(self, ev FenceEvent) Result[FencedLease, FenceReject] {
+        match ev {
+            Worker2Takeover => if self.auth_epoch < 3 {
+                let ne = self.auth_epoch + 1
+                Ok(FencedLease { auth_epoch = ne, w1_epoch = self.w1_epoch, w2_epoch = ne + 1, stale_commit = self.stale_commit, ever_fenced = true })
+            } else { Err(Disabled) }
+            Worker1FencedCommit => if self.w1_epoch == self.auth_epoch {
+                Ok(FencedLease { auth_epoch = self.auth_epoch, w1_epoch = self.w1_epoch, w2_epoch = self.w2_epoch, stale_commit = false, ever_fenced = self.ever_fenced })
+            } else { Err(Disabled) }
+            DropStorageFence => if self.w1_epoch < self.auth_epoch {
+                Ok(FencedLease { auth_epoch = self.auth_epoch, w1_epoch = self.w1_epoch, w2_epoch = self.w2_epoch, stale_commit = true, ever_fenced = self.ever_fenced })
+            } else { Err(Disabled) }
+        }
     }
 }
 `
   },
   {
     id: "zero-gc-systems",
-    title: "Zero-GC Systems (@repr(C))",
+    title: "Zero-GC Systems (@ffi.repr(C))",
     pillar: "Systems & Perceus",
     defaultAction: "run",
-    description: "Deterministic `@repr(C)` layout, `@no_heap_alloc` zero-GC numeric loop, and value semantics verified and executed in Shared-MIR.",
+    description: "Deterministic `@ffi.repr(C)` layout, `@mem.no_heap` zero-GC numeric loop, and value semantics verified and executed in Shared-MIR.",
     source: `// Pillar 3: Zero-GC Perceus Systems & Deterministic C-ABI Layout
 // Click "Run" to execute in Shared-MIR, or "MIR" to inspect typed SSA blocks!
 
-@repr(C)
+@ffi.repr(C)
 pub record PacketHeader {
     magic Int
     length Int
     checksum Int
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
     var acc Int = 0
     var i Int = 1
@@ -399,7 +441,7 @@ pub fn main() Int {
     defaultAction: "run",
     description: "Everyday Taut requires ZERO proof annotations: clean records, enums, exhaustive `match`, `mutate`, and collections.",
     source: `// Progressive Formalism: Zero Extra Syntax for Everyday Code
-// Write ordinary, readable code — add \`where\`, \`ghost\`, or \`@model_check\` only where invariants matter.
+// Write ordinary, readable code — add \`where\`, \`@ghost\`, or \`@verify.model_check\` only where invariants matter.
 
 pub enum OrderEvent {
     AddItem(Int)

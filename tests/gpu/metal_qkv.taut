@@ -1,6 +1,6 @@
 import std.gpu.tensor
 
-@gpu_graph
+@gpu.graph
 pub fn project_qkv(x tensor.Matrix[3, 67], nw tensor.Matrix[1, 67], wq tensor.Matrix[67, 2],
                    wk tensor.Matrix[67, 1], wv tensor.Matrix[67, 1]) tensor.Matrix[3, 2] {
     let h = tensor.tg_rmsnorm(x, nw)

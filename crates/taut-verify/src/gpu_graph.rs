@@ -1,13 +1,13 @@
-//! Declarative `@gpu_graph` Static Compiler Reconciler (`taut-verify`).
+//! Declarative `@gpu.graph` Static Compiler Reconciler (`taut-verify`).
 //!
-//! Uses ZERO new keywords — analyzes ordinary `@gpu_graph` functions using Taut's
+//! Uses ZERO new keywords — analyzes ordinary `@gpu.graph` functions using Taut's
 //! orthogonal core (`let` SSA def-use edges + `inout` writes + escape analysis) to:
 //! 1. Build a verified compute/render pass DAG and reject cycles (`E0840`) or RAW/WAW
 //!    aliasing hazards (`E0841`).
 //! 2. Synthesize minimal pipeline synchronization barriers between producer/consumer nodes.
 //! 3. Compute transient VRAM aliasing slots so non-escaping intermediates with disjoint
 //!    lifetimes share the same VRAM allocation offset (zero wasted GPU memory).
-//! 4. Detect consecutive pure elementwise `@kernel` dispatches (`a -> b`) where the
+//! 4. Detect consecutive pure elementwise `@gpu.kernel` dispatches (`a -> b`) where the
 //!    intermediate is single-use and non-escaping, emitting an automatic Kernel Fusion plan!
 
 use crate::{Diagnostic, ProofRecord, ProofTier};
@@ -51,20 +51,20 @@ pub struct GpuGraphPlan {
 }
 
 pub fn has_kernel_attr(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| a.name == "kernel")
+    attrs.iter().any(|a| a.name == "gpu.kernel")
 }
 
 pub fn has_gpu_graph_attr(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| a.name == "gpu_graph")
+    attrs.iter().any(|a| a.name == "gpu.graph")
 }
 
 fn is_elementwise_kernel(f: &FnDecl) -> bool {
     if !has_kernel_attr(&f.attrs) {
         return false;
     }
-    // Check explicit `@kernel("elementwise")` or heuristic: pure/no nested loop over K
+    // Check explicit `@gpu.kernel("elementwise")` or heuristic: pure/no nested loop over K
     for a in &f.attrs {
-        if a.name == "kernel" {
+        if a.name == "gpu.kernel" {
             for arg in &a.args {
                 if matches!(&arg.value.kind, ExprKind::Str(s) | ExprKind::Ident(s) if s == "elementwise" || s == "fuse") {
                     return true;
@@ -136,7 +136,7 @@ fn collect_ident_refs(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-/// Analyzes a `@gpu_graph` function, verifying DAG acyclicity, RAW/WAW hazard safety,
+/// Analyzes a `@gpu.graph` function, verifying DAG acyclicity, RAW/WAW hazard safety,
 /// synthesizing minimal barriers, aliasing transient VRAM buffers, and fusing pure elementwise chains.
 pub fn analyze_gpu_graph_fn(
     f: &FnDecl,
@@ -178,7 +178,7 @@ pub fn analyze_gpu_graph_fn(
                             diags.push(Diagnostic {
                                 code: "E0840".into(),
                                 message: format!(
-                                    "`@gpu_graph` cycle detected in `{}`: `{}` depends on itself via `{}`",
+                                    "`@gpu.graph` cycle detected in `{}`: `{}` depends on itself via `{}`",
                                     f.name, name, kname
                                 ),
                                 span: *span,
@@ -197,7 +197,7 @@ pub fn analyze_gpu_graph_fn(
                                             diags.push(Diagnostic {
                                                 code: "E0841".into(),
                                                 message: format!(
-                                                    "`@gpu_graph` data hazard in `{}`: buffer `{}` aliases multiple arguments of `{}`",
+                                                    "`@gpu.graph` data hazard in `{}`: buffer `{}` aliases multiple arguments of `{}`",
                                                     f.name, v, kname
                                                 ),
                                                 span: a.value.span,
@@ -210,7 +210,7 @@ pub fn analyze_gpu_graph_fn(
                                             diags.push(Diagnostic {
                                                 code: "E0841".into(),
                                                 message: format!(
-                                                    "`@gpu_graph` RAW hazard in `{}`: buffer `{}` is both written (`inout`) and read in `{}`",
+                                                    "`@gpu.graph` RAW hazard in `{}`: buffer `{}` is both written (`inout`) and read in `{}`",
                                                     f.name, v, kname
                                                 ),
                                                 span: a.value.span,
@@ -271,7 +271,7 @@ pub fn analyze_gpu_graph_fn(
                                             diags.push(Diagnostic {
                                                 code: "E0841".into(),
                                                 message: format!(
-                                                    "`@gpu_graph` data hazard in `{}`: buffer `{}` aliases multiple arguments of `{}`",
+                                                    "`@gpu.graph` data hazard in `{}`: buffer `{}` aliases multiple arguments of `{}`",
                                                     f.name, v, kname
                                                 ),
                                                 span: a.value.span,
@@ -285,7 +285,7 @@ pub fn analyze_gpu_graph_fn(
                                             diags.push(Diagnostic {
                                                 code: "E0841".into(),
                                                 message: format!(
-                                                    "`@gpu_graph` RAW hazard in `{}`: buffer `{}` is both written and read in `{}`",
+                                                    "`@gpu.graph` RAW hazard in `{}`: buffer `{}` is both written and read in `{}`",
                                                     f.name, v, kname
                                                 ),
                                                 span: a.value.span,
@@ -443,7 +443,7 @@ pub fn analyze_gpu_graph_fn(
     if diags.is_empty() {
         proofs.push(ProofRecord {
             obligation: format!(
-                "@gpu_graph DAG proof for `{}` ({} pass(es), {} barrier(s), {} fused, {} VRAM slot(s))",
+                "@gpu.graph DAG proof for `{}` ({} pass(es), {} barrier(s), {} fused, {} VRAM slot(s))",
                 f.name,
                 plan.nodes.len(),
                 plan.barriers,
@@ -970,7 +970,7 @@ impl<'a> KernelCheckState<'a> {
         self.barrier_diags.push(Diagnostic {
             code: "E0842".into(),
             message: format!(
-                "divergent `gpu_barrier()` {} in `@kernel` `{}`",
+                "divergent `gpu_barrier()` {} in `@gpu.kernel` `{}`",
                 reason, self.fn_name
             ),
             span,
@@ -1240,7 +1240,7 @@ impl<'a> KernelCheckState<'a> {
                     if arm.patterns.iter().any(|p|
                         !shader_pattern_supported(p, scrutinee, arm.patterns.len() > 1))
                     {
-                        self.unsupported_shader_value(arm.span, "unsupported shader match pattern or scrutinee in @kernel");
+                        self.unsupported_shader_value(arm.span, "unsupported shader match pattern or scrutinee in @gpu.kernel");
                     }
                     self.env = saved_env.clone();
                     self.wg_varying = fall_wg.clone();
@@ -1423,7 +1423,7 @@ impl<'a> KernelCheckState<'a> {
                 (tv, sym)
             }
             ExprKind::TupleIndex { target, .. } => {
-                self.unsupported_shader_value(expr.span, "tuple projection in @kernel requires a materialized tuple");
+                self.unsupported_shader_value(expr.span, "tuple projection in @gpu.kernel requires a materialized tuple");
                 let (tv, ts) = self.check_expr(target, in_divergent);
                 let (hg, hl) = sym_coord_presence(&ts);
                 (
@@ -1476,7 +1476,7 @@ impl<'a> KernelCheckState<'a> {
                 )
             }
             ExprKind::Tuple(_) => {
-                self.unsupported_shader_value(expr.span, "materializing a tuple in @kernel is unsupported");
+                self.unsupported_shader_value(expr.span, "materializing a tuple in @gpu.kernel is unsupported");
                 self.check_match_value(expr, in_divergent)
             }
             ExprKind::List(es) => {
@@ -1522,7 +1522,7 @@ impl<'a> KernelCheckState<'a> {
             | ExprKind::ComptimeIf { .. }
             | ExprKind::ComptimeFor { .. } => {
                 self.mark_barrier_unproved(format!(
-                    "unsupported expression in `@kernel` barrier analysis at line {}",
+                    "unsupported expression in `@gpu.kernel` barrier analysis at line {}",
                     expr.span.line
                 ));
                 (true, opaque_none())
@@ -1540,7 +1540,7 @@ impl<'a> KernelCheckState<'a> {
             self.push_write_diag(
                 span,
                 format!(
-                    "potential GPU data race in `@kernel` `{}`: output buffer `{}` written at thread-invariant index",
+                    "potential GPU data race in `@gpu.kernel` `{}`: output buffer `{}` written at thread-invariant index",
                     self.fn_name, buf_name
                 ),
                 vec![
@@ -1553,7 +1553,7 @@ impl<'a> KernelCheckState<'a> {
             self.push_write_diag(
                 span,
                 format!(
-                    "potential GPU data race in `@kernel` `{}`: output buffer `{}` indexed only by workgroup-local thread id (`gpu_local_id_*`), which collides across workgroups",
+                    "potential GPU data race in `@gpu.kernel` `{}`: output buffer `{}` indexed only by workgroup-local thread id (`gpu_local_id_*`), which collides across workgroups",
                     self.fn_name, buf_name
                 ),
                 vec![
@@ -1566,7 +1566,7 @@ impl<'a> KernelCheckState<'a> {
             self.push_write_diag(
                 span,
                 format!(
-                    "potential GPU data race in `@kernel` `{}`: output buffer `{}` written via non-injective index projection",
+                    "potential GPU data race in `@gpu.kernel` `{}`: output buffer `{}` written via non-injective index projection",
                     self.fn_name, buf_name
                 ),
                 vec![
@@ -1609,7 +1609,7 @@ impl<'a> KernelCheckState<'a> {
                     self.sym_store.insert(id, sym_v);
                 }
                 Stmt::LetTuple { names, value, span, .. } => {
-                    self.unsupported_shader_value(*span, "tuple destructuring outside match is unsupported in @kernel");
+                    self.unsupported_shader_value(*span, "tuple destructuring outside match is unsupported in @gpu.kernel");
                     let (rhs_varies, _) = self.check_expr(value, in_divergent);
                     let eff_div_after =
                         eff_div || self.divergent_return || self.divergent_loop_exit;
@@ -1984,7 +1984,7 @@ impl<'a> KernelCheckState<'a> {
                 }
                 Stmt::Defer { body, span } => {
                     self.mark_barrier_unproved(format!(
-                        "`defer` in `@kernel` at line {} is not analyzed for barrier uniformity",
+                        "`defer` in `@gpu.kernel` at line {} is not analyzed for barrier uniformity",
                         span.line
                     ));
                     let _ = self.check_block(body, in_divergent);
@@ -2031,7 +2031,7 @@ impl<'a> KernelCheckState<'a> {
                     self.push_write_diag(
                         sites[j].span,
                         format!(
-                            "potential cross-site GPU data race in `@kernel` `{}`: output buffer `{}` written at overlapping unit-stride indices (offset delta {})",
+                            "potential cross-site GPU data race in `@gpu.kernel` `{}`: output buffer `{}` written at overlapping unit-stride indices (offset delta {})",
                             self.fn_name, sites[j].buf_name, diff
                         ),
                         vec![
@@ -2053,7 +2053,7 @@ impl<'a> KernelCheckState<'a> {
                     self.push_write_diag(
                         sites[j].span,
                         format!(
-                            "potential cross-site GPU data race in `@kernel` `{}`: output buffer `{}` written at distinct index expressions where one covers unit-stride global thread coordinates",
+                            "potential cross-site GPU data race in `@gpu.kernel` `{}`: output buffer `{}` written at distinct index expressions where one covers unit-stride global thread coordinates",
                             self.fn_name, sites[j].buf_name
                         ),
                         vec![
@@ -2069,7 +2069,7 @@ impl<'a> KernelCheckState<'a> {
     }
 }
 
-/// Statically checks `@kernel` safety properties with separate barrier and write reporting:
+/// Statically checks `@gpu.kernel` safety properties with separate barrier and write reporting:
 /// 1. `E0842`: Workgroup barrier uniformity (`gpu_barrier()` must be reached uniformly by all
 ///    threads in a workgroup, covering `if`/`else if`, `match`, nested expressions, loops, and
 ///    divergent early exits).
@@ -2121,7 +2121,7 @@ pub fn verify_gpu_kernel_safety(f: &FnDecl) -> (Vec<Diagnostic>, Vec<ProofRecord
     if st.barrier_diags.is_empty() && st.barrier_unproved_reasons.is_empty() {
         proofs.push(ProofRecord {
             obligation: format!(
-                "@kernel barrier-uniformity check for `{}` (E0842: workgroup-uniform barriers)",
+                "@gpu.kernel barrier-uniformity check for `{}` (E0842: workgroup-uniform barriers)",
                 f.name
             ),
             tier: ProofTier::L0Fast,

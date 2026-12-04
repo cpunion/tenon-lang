@@ -312,7 +312,7 @@ jobs:
           bash apps/prism-tempo/build_web.sh
           ./target/release/taut build --target wasm32 --opt O2 -o "$RUNNER_TEMP/webgpu_llama.wasm" apps/taut-ai-bench/webgpu/webgpu_llama.taut
           test -s "$RUNNER_TEMP/webgpu_llama.wasm"
-      - name: Verify Polyglot Python N-D DLPack, C++17, Safe Rust, @repr(C) structs & --emit-abi-json
+      - name: Verify Polyglot Python N-D DLPack, C++17, Safe Rust, @ffi.repr(C) structs & --emit-abi-json
         run: |
           set -euo pipefail
           python3 -c "import sysconfig; print(sysconfig.get_path('include'))"

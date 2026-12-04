@@ -1,5 +1,5 @@
 import std.gpu.tensor
-@gpu_graph
+@gpu.graph
 pub fn wide(a tensor.Matrix[1,1,Float64], b tensor.Matrix[1,1,Float64]) tensor.Matrix[1,1,Float64] { tensor.tg_matmul(a,b) }
 pub fn main() Int {
     let a tensor.Matrix[1,1,Float64] = tensor.tensor2d_of(1,1,[16777217.0])

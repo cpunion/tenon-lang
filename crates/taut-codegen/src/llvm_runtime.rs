@@ -2454,8 +2454,8 @@ ret0:
 }
 "#;
 
-/// Emit a clean C99 header (`.h`) for all `@repr(C)`/`@packed`/`@align` records,
-/// `union`s, `bitfield`s, and `@export` functions in `program`.
+/// Emit a clean C99 header (`.h`) for all `@ffi.repr(C)`/`@ffi.packed`/`@ffi.align` records,
+/// `union`s, `bitfield`s, and `@ffi.export` functions in `program`.
 pub fn emit_c_header(program: &Program) -> String {
     let mut aliases: BTreeMap<String, TypeExpr> = BTreeMap::new();
     let mut bitfield_backing: BTreeMap<String, ScalarKind> = BTreeMap::new();
@@ -2491,7 +2491,7 @@ pub fn emit_c_header(program: &Program) -> String {
         }
     }
 
-    // 2. `@repr(C)` / `@packed` / `@align` records & `union`s
+    // 2. `@ffi.repr(C)` / `@ffi.packed` / `@ffi.align` records & `union`s
     for item in &program.items {
         match item {
             Item::Record(r) if r.type_params.is_empty() && is_c_layout_attrs(&r.attrs) => {
@@ -2532,7 +2532,7 @@ pub fn emit_c_header(program: &Program) -> String {
         }
     }
 
-    // 3. `@export` functions
+    // 3. `@ffi.export` functions
     for item in &program.items {
         if let Item::Fn(f) = item {
             if let Some(cname) = extract_export_name(&f.attrs, &f.name) {

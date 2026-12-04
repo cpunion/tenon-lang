@@ -50,15 +50,9 @@ pub fn eval_cfg_attrs(program: &mut Program) {
             Item::Bitfield(d) => &d.attrs,
             Item::Union(d) => &d.attrs,
             Item::Const(d) => &d.attrs,
-            Item::Evolution(d) => &d.attrs,
-            Item::Protocol(d) => &d.attrs,
-            Item::Stream(d) => &d.attrs,
-            Item::View(d) => &d.attrs,
-            Item::Subscriber(d) => &d.attrs,
             Item::Macro(d) => &d.attrs,
             Item::AttrDecl(d) => &d.attrs,
             Item::Import { .. }
-            | Item::LockLattice(_)
             | Item::ComptimeBlock(_)
             | Item::MacroCall { .. } => return true,
         };
@@ -208,45 +202,38 @@ pub record Date {
     #[test]
     fn parses_evolution_and_distributed_views() {
         let src = r#"
-@evolve("billing.Order", storage = "orders")
+@evolve.schema("billing.Order", storage = "orders")
 pub record Order {
-    @field(1) id Int64
-    @field(2) amount Int64 where self > 0
+    @evolve.field(1) id Int64
+    @evolve.field(2) amount Int64 where self > 0
 }
 
-evolution Order: v1 <-> v2 {
-    archive ZeroOrder {
-        order_id Int64
-        amount Int64 where self == 0
-    }
-    up(old Order@v1) (Order@v2, Option[ZeroOrder]) {
-        if old.amount == 0 {
-            (Order@v2 { id = old.id, amount = 1 }, Some(ZeroOrder { order_id = old.id, amount = 0 }))
-        } else {
-            (Order@v2 { id = old.id, amount = old.amount }, None)
-        }
-    }
-    down(new Order@v2, arch Option[ZeroOrder]) Order@v1
-        retain(new.note)
-    {
-        Order@v1 { id = new.id, amount = new.amount }
+@evolve.archive
+pub record ZeroOrder {
+    order_id Int64
+    amount Int64 where self == 0
+}
+
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
+pub pure fn upgrade_order(old Order@v1) (Order@v2, Option[ZeroOrder]) {
+    if old.amount == 0 {
+        (Order@v2 { id = old.id, amount = 1 }, Some(ZeroOrder { order_id = old.id, amount = 0 }))
+    } else {
+        (Order@v2 { id = old.id, amount = old.amount }, None)
     }
 }
 
-@sync_view("tasks.list")
-view TasksListView from TaskAuthority {
-    durability = Reconstructible
-    bounds {
-        max_items = 1000
-        max_payload = 16 MiB
-        max_frame = 4 MiB
-        journal_budget = 16 MiB
-        offline_recovery = BoundedReset
-    }
+pub pure fn downgrade_order(new Order@v2, arch Option[ZeroOrder]) Order@v1 {
+    Order@v1 { id = new.id, amount = new.amount }
+}
+
+@sync.view("tasks.list", durability = "Reconstructible", max_items = 1000, max_payload = 16 MiB, max_frame = 4 MiB, journal_budget = 16 MiB, offline_recovery = "BoundedReset")
+pub record TasksListView {
+    task_id Text
 }
 "#;
-        let prog = parse(src).expect("should parse evolution and sync view");
-        assert_eq!(prog.items.len(), 3);
+        let prog = parse(src).expect("should parse @evolve.* and @sync.view");
+        assert_eq!(prog.items.len(), 5);
     }
 
     #[test]
@@ -292,39 +279,40 @@ view TasksListView from TaskAuthority {
         let src = r#"
 pub const MAGIC UInt32 = 0xDEAD_BEEF
 
-@repr(C)
+@ffi.repr(C)
 pub record PacketHdr {
     ver  UInt8
     len  UInt32
     tag  UInt16
 }
 
-@packed
+@ffi.packed
 pub record PackedHdr {
     ver  UInt8
     len  UInt32
     tag  UInt16
 }
 
-@align(64)
+@ffi.align(64)
 pub record CacheAligned {
     val Int64
 }
 
-@repr(C)
+@ffi.repr(C)
 pub union FloatBits {
     f Float32
     u UInt32
 }
 
-pub bitfield TcpFlags : UInt16 {
-    data_offset : 4
-    reserved    : 3
-    syn         : 1
-    ack         : 1
+@bitfield(UInt16)
+pub record TcpFlags {
+    @bits(4) data_offset UInt16
+    @bits(3) reserved    UInt16
+    @bits(1) syn         UInt16
+    @bits(1) ack         UInt16
 }
 
-@link("m")
+@ffi.link("m")
 extern "C" {
     fn sin(x Float64) Float64
     fn printf(fmt Ptr[UInt8], ...) Int32
@@ -395,7 +383,7 @@ comptime {
     "pub pure fn comptime_generated() Int { " ++ int_to_text(field_count[User]()) ++ " }"
 }
 
-@get("/ping")
+@web.get("/ping")
 pub fn ping() Int { 200 }
 
 pub fn main() Int {
@@ -484,9 +472,12 @@ pub record Metrics {
     fault_model   Int
     reactive      Int
     subscriber    Int
+    test          Int
+    bitfield      Int
+    lemma         Int
 }
 
-pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, distinct Int) Int
+pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, distinct Int, test Int, bitfield Int) Int
     requires old >= 0
     ensures result >= old(old)
 {
@@ -496,13 +487,14 @@ pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, disti
     let ensures = 2
     let invariant = 3
     let decreases = 4
-    old + policy + archive + requires + ensures + invariant + decreases
+    let lemma = test + bitfield
+    old + policy + archive + requires + ensures + invariant + decreases + lemma
 }
 "#;
         let prog = parse(ok_src).expect("former domain/contract keywords must parse as ordinary idents");
         assert_eq!(prog.items.len(), 2);
 
-        // 2. Removed redundant/dead syntax must be rejected cleanly!
+        // 2. Removed redundant/dead & legacy DSL syntax must be rejected cleanly!
         for (label, bad_src) in [
             ("dead distinct keyword", "pub distinct type Id = Int\n"),
             ("dead move keyword", "pub fn f(x Int) Int { (move x) }\n"),
@@ -513,6 +505,17 @@ pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, disti
             ("dead record invariant clause", "pub record R { x Int\n invariant pos: x > 0 }\n"),
             ("dead non-range forall binder", "pub pure fn f(x Int) Bool { (forall y Int => y == x) }\n"),
             ("dead @axis block sugar", "pub record R { @axis(Intent) { x Int } }\n"),
+            ("removed evolution DSL", "evolution Order: v1 <-> v2 { }\n"),
+            ("removed protocol DSL", "pub protocol state_machine P { state { x Int = 0 } }\n"),
+            ("removed lock_lattice DSL", "pub lock_lattice L { A < B }\n"),
+            ("removed stream DSL", "pub stream S(id Text) Text { }\n"),
+            ("removed reactive view DSL", "pub reactive view V(id Text) { }\n"),
+            ("removed subscriber DSL", "pub subscriber Sub(id Text) { }\n"),
+            ("removed lemma keyword", "lemma add_comm(a Int, b Int) ensures a + b == b + a {}\n"),
+            ("removed bitfield keyword", "pub bitfield F : UInt16 { syn : 1 }\n"),
+            ("removed test fn keyword", "test fn t() { assert true }\n"),
+            ("removed bare ghost fn", "ghost pure fn g() Int { 0 }\n"),
+            ("removed bare ghost field", "pub record R { ghost g Bool }\n"),
         ] {
             assert!(
                 parse(bad_src).is_err(),
@@ -524,13 +527,13 @@ pub pure fn use_names(old Int, output Int, view Int, stream Int, move Int, disti
     #[test]
     fn generic_comptime_reflection_layout_and_derive_impl_precedence() {
         let src = r#"
-pub attr my_tag(label Text)
-pub attr my_cmd(name Text, mode Text)
+pub attr my_domain.tag(label Text)
+pub attr my_domain.cmd(name Text, mode Text)
 
 pub type Port = Int where self >= 1 && self <= 65535
 
-@repr(C)
-@my_tag("gpu_ubo")
+@ffi.repr(C)
+@my_domain.tag("gpu_ubo")
 @derive(Eq)
 pub record Vec4Ubo {
     x Float32
@@ -539,14 +542,14 @@ pub record Vec4Ubo {
     w Float32
 }
 
-@my_tag("entity")
+@my_domain.tag("entity")
 pub record ServerCfg {
-    @sql_col("listen_port")
+    @db.col("listen_port")
     port Port
     max_conns Int where self > 0
 }
 
-@my_cmd("ping", mode = "fast")
+@my_domain.cmd("ping", mode = "fast")
 pub fn handle_ping(x Int) Int { x }
 
 @derive_impl(Eq)
@@ -560,19 +563,19 @@ comptime {
     comptime_assert(offset_of(Vec4Ubo, "w") == 12, "w offset must be 12")
     comptime_assert(offset_of[Vec4Ubo]("z") == 8, "z offset must be 8")
 
-    let cmds = fns_with_attr("my_cmd")
-    comptime_assert(len(cmds) == 1, "expected 1 my_cmd fn")
+    let cmds = fns_with_attr("my_domain.cmd")
+    comptime_assert(len(cmds) == 1, "expected 1 my_domain.cmd fn")
     comptime_assert(cmds[0].name == "handle_ping", "cmd fn name")
     comptime_assert(cmds[0].arg == "ping", "cmd arg0")
-    comptime_assert(attr_named_arg(cmds[0], "my_cmd", "mode") == "fast", "named arg mode")
+    comptime_assert(attr_named_arg(cmds[0], "my_domain.cmd", "mode") == "fast", "named arg mode")
 
-    let recs = records_with_attr("my_tag")
-    comptime_assert(len(recs) == 2, "expected 2 my_tag records")
+    let recs = records_with_attr("my_domain.tag")
+    comptime_assert(len(recs) == 2, "expected 2 my_domain.tag records")
 
     let cfg = type_info[ServerCfg]()
     comptime_assert(cfg.fields[0].base_ty == "Int", "Port base_ty must be Int")
     comptime_assert(contains(cfg.fields[0].refinement, "65535"), "Port refinement exposed")
-    comptime_assert(attr_arg(cfg.fields[0], "sql_col") == "listen_port", "field attr_arg")
+    comptime_assert(attr_arg(cfg.fields[0], "db.col") == "listen_port", "field attr_arg")
     comptime_assert(contains(cfg.fields[1].refinement, "self > 0"), "inline refinement exposed")
     ""
 }

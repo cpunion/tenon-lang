@@ -4,7 +4,8 @@ import std.math
 import std.gpu.tensor
 import std.core.types
 
-test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
+@test
+fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     assert AI_TILE_K == 4
 
     // 1. Dot product

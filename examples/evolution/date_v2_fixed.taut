@@ -14,9 +14,9 @@ pub pure fn days_in_month(y Int, m Int) Int {
     }
 }
 
-@evolve("calendar.Date")
+@evolve.schema("calendar.Date")
 pub record Date {
-    @field(1) year  Int where 1 <= self && self <= 9999
-    @field(2) month Int where 1 <= self && self <= 12
-    @field(3) day   Int where 1 <= self && self <= days_in_month(year, month)
+    @evolve.field(1) year  Int where 1 <= self && self <= 9999
+    @evolve.field(2) month Int where 1 <= self && self <= 12
+    @evolve.field(3) day   Int where 1 <= self && self <= days_in_month(year, month)
 }

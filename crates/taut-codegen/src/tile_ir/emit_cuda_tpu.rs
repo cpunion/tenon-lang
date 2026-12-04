@@ -19,7 +19,7 @@ pub fn emit_universal_cuda(cg: &CompiledUniversalGraph) -> String {
     let r = &cg.roofline;
     let mut out = format!(
         "// =========================================================================\n\
-         // Taut Universal Tile-IR NVIDIA CUDA/PTX Emitter (`@gpu_graph {}` | opts={})\n\
+         // Taut Universal Tile-IR NVIDIA CUDA/PTX Emitter (`@gpu.graph {}` | opts={})\n\
          // FLOPs: {:.3}G -> {:.3}G (E-Graph saved {:.1}%) | Bytes: {:.2}MB -> {:.2}MB (Fusion saved {:.1}%)\n\
          // Arena: {}B (saved {:.1}%) | RTX4090 T_min={:.4}ms | AD_bwd={} | SPMD_devs={} collectives={}\n\
          // =========================================================================\n",
@@ -520,12 +520,12 @@ pub fn emit_universal_cuda(cg: &CompiledUniversalGraph) -> String {
 ///   - Tiled Online-Softmax FlashAttention (`stablehlo.while`, ZERO O(S^2) HBM!)
 ///   - `tf.aliasing_output` Buffer Donation (`arena_async = true`)
 ///   - Declarative SPMD `mhlo.sharding` + `stablehlo.all_reduce` (`spmd_devices > 1`)
-///   - Reverse-Mode AD joint Forward+Backward MLIR (`@gpu_graph("autograd")`)!
+///   - Reverse-Mode AD joint Forward+Backward MLIR (`@gpu.graph("autograd")`)!
 pub fn emit_universal_stablehlo(cg: &CompiledUniversalGraph) -> String {
     let r = &cg.roofline;
     let mut out = format!(
         "// =========================================================================\n\
-         // Taut Universal Tile-IR Google TPU StableHLO Emitter (`@gpu_graph {}` | opts={})\n\
+         // Taut Universal Tile-IR Google TPU StableHLO Emitter (`@gpu.graph {}` | opts={})\n\
          // FLOPs: {:.3}G -> {:.3}G (E-Graph saved {:.1}%) | Bytes: {:.2}MB -> {:.2}MB (Fusion saved {:.1}%)\n\
          // TPU v5e-1 T_min={:.4}ms | AD_bwd={} | SPMD_devs={} collectives={}\n\
          // =========================================================================\n",

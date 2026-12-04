@@ -4,7 +4,7 @@
 //   1. Seamless Python 3 stdlib/ecosystem calls (`math`, `json`, `collections`) with ZERO build flags
 //   2. Zero-copy `memoryview` sharing of Taut `List[Float32]` buffers directly with Python
 //   3. BEYOND MOJO: Dynamically subclassing a Python class in Taut & injecting native LLVM-compiled
-//      `@export` Taut methods that read Python `self` attributes and execute at native machine speed!
+//      `@ffi.export` Taut methods that read Python `self` attributes and execute at native machine speed!
 //   4. Apple Foundation Objective-C / Swift `@objc` object calls AND dynamic ObjC subclassing!
 
 import std.core.types
@@ -14,7 +14,7 @@ import std.interop.python
 import std.interop.objc
 
 // Native LLVM-compiled Taut methods injected directly onto a Python subclass!
-@export
+@ffi.export
 pub fn taut_py_fast_score(py_self Int, x Int, y Int) Int {
     let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
@@ -23,7 +23,7 @@ pub fn taut_py_fast_score(py_self Int, x Int, y Int) Int {
     mult * (x * x + y * y)
 }
 
-@export
+@ffi.export
 pub fn taut_py_fast_alpha(py_self Int, price Float, vol Float) Float {
     let self_obj = python.PyObj { handle = py_self }
     let scale_obj = self_obj.attr("risk_scale")
@@ -33,7 +33,7 @@ pub fn taut_py_fast_alpha(py_self Int, price Float, vol Float) Float {
 }
 
 // Native LLVM-compiled Taut method injected directly onto a dynamic Objective-C NSObject subclass!
-@export
+@ffi.export
 pub fn taut_objc_compute_risk(objc_self Int, exposure Int) Int {
     objc_self
     exposure * 7 + 42

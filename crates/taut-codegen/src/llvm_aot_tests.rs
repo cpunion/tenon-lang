@@ -360,7 +360,7 @@ fn llvm_aot_bidirectional_c_ffi_and_header_gen() {
     let pid = std::process::id();
     let tmp = std::env::temp_dir();
 
-    // Direction 1: Taut calls real C code (`--c-src`) passing `@packed` and `@repr(C)` struct pointers!
+    // Direction 1: Taut calls real C code (`--c-src`) passing `@ffi.packed` and `@ffi.repr(C)` struct pointers!
     let c_helper = tmp.join(format!("taut_ffi_helper_{}.c", pid));
     fs::write(
         &c_helper,
@@ -392,14 +392,14 @@ return (int64_t)h->ver * 10000 + (int64_t)h->port + (int64_t)p->tag;
 
     let taut_caller = parse(
         r#"
-@packed
+@ffi.packed
 pub record PackedHdr {
 ver  UInt8
 port UInt16
 seq  UInt32
 }
 
-@repr(C)
+@ffi.repr(C)
 pub record CPoint {
 tag UInt8
 x   Int32
@@ -442,17 +442,17 @@ assert pt.x == 123
     assert!(out1.contains("main() => 48210"), "unexpected Taut->C output: {}", out1);
     assert!(out1.contains("live_objects=0"), "Taut->C leaked objects: {}", out1);
 
-    // Direction 2: C calls Taut static library (`--lib static` + `--emit-header`) via `@export`!
+    // Direction 2: C calls Taut static library (`--lib static` + `--emit-header`) via `@ffi.export`!
     let taut_lib = parse(
         r#"
-@repr(C)
+@ffi.repr(C)
 pub record CPoint {
 tag UInt8
 x   Int32
 y   Float32
 }
 
-@export("tn_compute_point")
+@ffi.export("tn_compute_point")
 pub fn compute_point(p Ptr[CPoint], scale Int32) Int32 {
 unsafe {
     let pt = ptr_read(p)
@@ -946,7 +946,7 @@ fn llvm_aot_dogfood_matching_engine_and_taut_docgen_zero_leaks() {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let pid = std::process::id();
 
-    // 1. Dogfood #1: Verified Limit-Order-Book Matching Engine + Const Range[LO,HI] + forall Array + @fip + SQLite3
+    // 1. Dogfood #1: Verified Limit-Order-Book Matching Engine + Const Range[LO,HI] + forall Array + @mem.fip + SQLite3
     let me_prog = taut_syntax::load_program_with_imports(
         &repo_root.join("examples/dogfood/matching_engine.taut"),
     )
@@ -2719,7 +2719,7 @@ pub record Int32Box {
     xs List[Int32]
 }
 
-@arena
+@mem.arena
 fn test_arena_push_never_reallocs() Int {
     var xs List[Int] = []
     var i = 0
@@ -3174,17 +3174,17 @@ fn p0_tg_matmul_exact_and_unimplemented_tg_host_fail_closed_jit_and_aot() {
     let pid = std::process::id();
 
     // 1. Exact `tg_matmul([2], [3]) => 6` across Float32, Float, Float16, BFloat16 + 2x3 @ 3x2,
-    //    AND coexist with an unexecuted `@gpu_graph` using `tg_rmsnorm`/`tg_add` for shader export!
+    //    AND coexist with an unexecuted `@gpu.graph` using `tg_rmsnorm`/`tg_add` for shader export!
     let ok_src = r#"
 import std.core.types
 import std.gpu.tensor
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn mm_1x1(a tensor.Matrix[1, 1, Float32], b tensor.Matrix[1, 1, Float32]) tensor.Matrix[1, 1, Float32] {
     tensor.tg_matmul(a, b)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn gpu_only_norm_add(
     x  tensor.Matrix[4, 4, Float16],
     nw tensor.Matrix[1, 4, Float16],
@@ -3396,7 +3396,7 @@ pub fn main() Int {
         let rep = taut_verify::check_program(&prog);
         assert!(
             rep.ok,
-            "static verification for `{}` should pass so @gpu_graph shape proofs stay intact: {:?}",
+            "static verification for `{}` should pass so @gpu.graph shape proofs stay intact: {:?}",
             op_name,
             rep.diagnostics
         );
@@ -3697,9 +3697,9 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
-@evolve("parity.Box")
+@evolve.schema("parity.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -3757,22 +3757,20 @@ pub record Box {
                 r#"
 {shared_defs}
 
-@evolve("parity.Box")
+@evolve.schema("parity.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -3849,9 +3847,9 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
-@evolve("parity8.Box")
+@evolve.schema("parity8.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -3898,15 +3896,15 @@ pub record Box {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity8.Box")
+@evolve.schema("parity8.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -3946,15 +3944,15 @@ pub pure fn compute() Int {
     let b Int8 = 3
     (a + b) as Int
 }
-@evolve("parity8.Box")
+@evolve.schema("parity8.Box")
 pub record Box {
-    @field(1) v Int
-    @field(2) flag Int where self == 7
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == 7
 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
-}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
     )
     .unwrap();
@@ -4032,9 +4030,9 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
-@evolve("parity9.Box")
+@evolve.schema("parity9.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -4081,15 +4079,15 @@ pub record Box {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity9.Box")
+@evolve.schema("parity9.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -4135,15 +4133,15 @@ pub pure fn compute() Int {
     let c Int64 = 3
     if a.eq(c) { 7 } else { 0 }
 }
-@evolve("parity9.Box")
+@evolve.schema("parity9.Box")
 pub record Box {
-    @field(1) v Int
-    @field(2) flag Int where self == 7
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == 7
 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
-}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
     )
     .unwrap();
@@ -4264,9 +4262,9 @@ pub pure fn compute() Int {
 
     let v1 = parse(
         r#"
-@evolve("parity10.Box")
+@evolve.schema("parity10.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -4313,15 +4311,15 @@ pub record Box {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity10.Box")
+@evolve.schema("parity10.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -4363,12 +4361,12 @@ pub pure fn compute() Int { let t (Int64, Int) = (1, 2); take_tup(t) }
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity10.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity10.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -4385,9 +4383,9 @@ fn evolve_round11_jit_aot_verifier_parity_for_if_sign_nested_match_two_ifaces_an
 
     let v1 = parse(
         r#"
-@evolve("parity11.Box")
+@evolve.schema("parity11.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -4573,15 +4571,15 @@ pub pure fn compute() Int {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity11.Box")
+@evolve.schema("parity11.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -4656,12 +4654,12 @@ pub pure fn compute() Int {
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity11.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity11.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -4678,9 +4676,9 @@ fn evolve_round12_jit_aot_verifier_parity_for_tuple_match_if_none_let_tuple_ret_
 
     let v1 = parse(
         r#"
-@evolve("parity12.Box")
+@evolve.schema("parity12.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -4828,15 +4826,15 @@ pub pure fn compute() Int {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity12.Box")
+@evolve.schema("parity12.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -4908,12 +4906,12 @@ pub pure fn compute() Int {
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity12.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity12.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -4930,9 +4928,9 @@ fn evolve_round13_jit_aot_verifier_parity_for_some_first_let_tuple_ann_arity_and
 
     let v1 = parse(
         r#"
-@evolve("parity13.Box")
+@evolve.schema("parity13.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -5107,15 +5105,15 @@ pub pure fn compute() Int {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity13.Box")
+@evolve.schema("parity13.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -5170,12 +5168,12 @@ pub pure fn compute() Int {
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity13.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity13.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -5192,9 +5190,9 @@ fn evolve_round14_jit_aot_verifier_parity_for_u64_pat_result_any_bitwise_arm_and
 
     let v1 = parse(
         r#"
-@evolve("parity14.Box")
+@evolve.schema("parity14.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -5419,15 +5417,15 @@ pub pure fn compute() Int { pick(None) }
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity14.Box")
+@evolve.schema("parity14.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -5475,12 +5473,12 @@ pub pure fn compute() Int {
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity14.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity14.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -5497,9 +5495,9 @@ fn evolve_round15_jit_aot_verifier_parity_for_nested_any_dead_none_and_user_fn_n
 
     let v1 = parse(
         r#"
-@evolve("parity15.Box")
+@evolve.schema("parity15.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -5595,15 +5593,15 @@ pub pure fn compute() Int {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity15.Box")
+@evolve.schema("parity15.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -5645,12 +5643,12 @@ pub pure fn compute() Int {{
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity15.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self >= 0 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity15.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self >= 0 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -5668,9 +5666,9 @@ fn evolve_round16_jit_aot_verifier_parity_for_tuple_any_if_true_any_user_some_ok
 
     let v1 = parse(
         r#"
-@evolve("parity16.Box")
+@evolve.schema("parity16.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
     )
@@ -5841,15 +5839,15 @@ pub pure fn compute() Int {
             parse(&format!(
                 r#"
 {shared_defs}
-@evolve("parity16.Box")
+@evolve.schema("parity16.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -5894,12 +5892,12 @@ pub pure fn compute() Int {{
         let v2 = parse(&format!(
             r#"
 {body}
-@evolve("parity16.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("parity16.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
         ))
         .unwrap();
@@ -5961,7 +5959,7 @@ impl StateMachine for Door {
     type Event = DoorEvent
     type Rejection = DoorError
 
-    @strict_match
+    @verify.strict_match
     pure fn step(self, event DoorEvent) Result[Door, DoorError] {
         match (self, event) {
             (Closed, Push) => Ok(Open)
@@ -6102,11 +6100,11 @@ pure fn handle(c Cmd) Int {
         rep_guard.diagnostics
     );
 
-    // 5. Negative control: `@strict_match` rejects catch-all `_` -> E0302!
+    // 5. Negative control: `@verify.strict_match` rejects catch-all `_` -> E0302!
     let bad_strict = parse(
         r#"
 enum Door { Closed, Open }
-@strict_match
+@verify.strict_match
 pure fn f(d Door) Int {
     match d {
         Closed => 1
@@ -6119,7 +6117,7 @@ pure fn f(d Door) Int {
     let rep_strict = taut_verify::check_program(&bad_strict);
     assert!(
         !rep_strict.ok && rep_strict.diagnostics.iter().any(|d| d.code == "E0302"),
-        "@strict_match must reject catch-all wildcard with E0302: {:?}",
+        "@verify.strict_match must reject catch-all wildcard with E0302: {:?}",
         rep_strict.diagnostics
     );
 
@@ -6359,7 +6357,7 @@ import std.collections.ordered_set
 import std.text.unicode
 import std.core.types
 
-@no_heap_alloc
+@mem.no_heap
 pure fn embedded_crc_test() Int {
     // IEEE 802.3 CRC-32 of ASCII "123456789" MUST equal 0xCBF43926 (3421780262)
     var c = 4294967295
@@ -6375,7 +6373,7 @@ pure fn embedded_crc_test() Int {
     (c ^ 4294967295) & 4294967295
 }
 
-@no_heap_alloc
+@mem.no_heap
 pure fn embedded_arena_and_q16_test() Int {
     var cursor types.NonNegative = 0
     let o1 = freestanding.arena_alloc_offset(cursor, 64, 5, 4)
@@ -6469,7 +6467,7 @@ pub fn main() Int {
     let g_flag = unicode.utf8_grapheme_count("🇺🇸🇨🇳").unwrap_or(0)
     let uax_ok = g_comb == 1 && g_crlf == 3 && g_zwj == 1 && g_flag == 2
 
-    // 4. Freestanding @no_heap_alloc CRC-32 + bump arena + Q16.16 + raw-pointer ring buffer
+    // 4. Freestanding @mem.no_heap CRC-32 + bump arena + Q16.16 + raw-pointer ring buffer
     let crc_ok = embedded_crc_test() == 3421780262
     let arena_score = embedded_arena_and_q16_test()
     var raw = bytes_filled(8, 0)
@@ -6524,10 +6522,10 @@ pub fn main() Int {
         "LLVM AOT step8 output mismatch: {aot_out}"
     );
 
-    // Negative control: violating `@no_heap_alloc` inside a freestanding embedded function must fail with E0701!
+    // Negative control: violating `@mem.no_heap` inside a freestanding embedded function must fail with E0701!
     let bad_embed = taut_syntax::parse(
         r#"
-@no_heap_alloc
+@mem.no_heap
 pure fn bad_embedded(x Int) Int {
     let heap_list = [x, x + 1]
     heap_list[0]
@@ -6538,7 +6536,7 @@ pure fn bad_embedded(x Int) Int {
     let bad_rep = taut_verify::check_program(&bad_embed);
     assert!(
         !bad_rep.ok && bad_rep.diagnostics.iter().any(|d| d.code == "E0701"),
-        "expected E0701 @no_heap_alloc violation, got {:?}",
+        "expected E0701 @mem.no_heap violation, got {:?}",
         bad_rep.diagnostics
     );
 }
@@ -7770,8 +7768,8 @@ pub fn main() Int {
         String::from_utf8_lossy(&qrun.stderr)
     );
 
-    // Part B: Full C ABI by-value @repr(C) structs (8B int, 16B HFA, 16B int, 16B mixed, 32B sret/byval),
-    // C->Taut callbacks taking/returning by-value structs, and @export by-value structs!
+    // Part B: Full C ABI by-value @ffi.repr(C) structs (8B int, 16B HFA, 16B int, 16B mixed, 32B sret/byval),
+    // C->Taut callbacks taking/returning by-value structs, and @ffi.export by-value structs!
     let c_helper = r#"
 #include <stdint.h>
 
@@ -7833,19 +7831,19 @@ int64_t c_call_taut_exports(void) {
     fs::write(&c_path, c_helper).expect("write step6 C helper");
 
     let abi_src = r#"
-@repr(C)
+@ffi.repr(C)
 record Vec2 { x Int32, y Int32 }
 
-@repr(C)
+@ffi.repr(C)
 record Point2D { x Float64, y Float64 }
 
-@repr(C)
+@ffi.repr(C)
 record Pair64 { a Int64, b Int64 }
 
-@repr(C)
+@ffi.repr(C)
 record Mixed { tag Int32, val Float64 }
 
-@repr(C)
+@ffi.repr(C)
 record Big4 { a Int64, b Int64, c Int64, d Int64 }
 
 extern "C" fn c_add_vec2(a Vec2, b Vec2) Vec2
@@ -7870,12 +7868,12 @@ fn cb_inc_big4(b Big4) Big4 {
     Big4 { a = b.a + 10, b = b.b + 20, c = b.c + 30, d = b.d + 40 }
 }
 
-@export("taut_export_vec2")
+@ffi.export("taut_export_vec2")
 pub fn exp_vec2(v Vec2) Vec2 {
     Vec2 { x = v.x + (1 as Int32), y = v.y + (2 as Int32) }
 }
 
-@export("taut_export_big4")
+@ffi.export("taut_export_big4")
 pub fn exp_big4(b Big4) Big4 {
     Big4 { a = b.a * 10, b = b.b * 10, c = b.c * 10, d = b.d * 10 }
 }
@@ -7912,7 +7910,7 @@ pub fn main() Int {
     let b_cb = unsafe { c_map_big4(Big4 { a = 1, b = 2, c = 3, d = 4 }, c_fn_ptr(cb_inc_big4)) }
     if b_cb.a != 11 || b_cb.b != 22 || b_cb.c != 33 || b_cb.d != 44 { return -8 }
 
-    // C calling @export Taut functions with by-value Vec2 & Big4:
+    // C calling @ffi.export Taut functions with by-value Vec2 & Big4:
     // (11 + 22) + (10 + 20 + 30 + 40) = 133
     let exp_sum = unsafe { c_call_taut_exports() }
     if exp_sum != 133 { return -9 }
@@ -8337,7 +8335,7 @@ pub fn main() Int {
 #[test]
 fn step4_jit_repr_c_byval_structs_and_debug_multi_unit_cache() {
     // Part A: Real `clang -shared` C library with by-value HFA (`Vec2`), 16B (`Pair16`), and >16B (`Big32` sret/indirect)
-    // invoked directly from Cranelift JIT via `@link("<dylib>") extern "C"` (`live_objects == 0`)!
+    // invoked directly from Cranelift JIT via `@ffi.link("<dylib>") extern "C"` (`live_objects == 0`)!
     let ws = std::env::temp_dir().join(format!(
         "taut_step4_jit_ffi_dbg_{}",
         std::process::id()
@@ -8382,20 +8380,20 @@ Big32 c_jit_shift_big32(Big32 x, int64_t delta) {
     );
 
     let tn_src = format!(
-        r#"@repr(C)
+        r#"@ffi.repr(C)
 pub record Vec2 {{
     x Float32
     y Float32
 }}
 
-@repr(C)
+@ffi.repr(C)
 pub record Pair16 {{
     a Int64
     b Int32
     c Int32
 }}
 
-@repr(C)
+@ffi.repr(C)
 pub record Big32 {{
     a Int64
     b Int64
@@ -8403,7 +8401,7 @@ pub record Big32 {{
     d Int64
 }}
 
-@link("{dylib}")
+@ffi.link("{dylib}")
 extern "C" {{
     fn c_jit_add_vec2(u Vec2, v Vec2) Vec2
     fn c_jit_mix_pair16(p Pair16, k Int32) Pair16
@@ -8443,7 +8441,7 @@ pub fn main() Int {{
         let jit = crate::JitProgram::compile(&prog).expect("JIT compile repr(C) FFI");
         let r = jit.call_0("main").expect("JIT call main repr(C) FFI");
         // 4*100 + 6*10 + 14 + 110 = 584
-        assert_eq!(r, 584, "JIT by-value @repr(C) struct FFI mismatch");
+        assert_eq!(r, 584, "JIT by-value @ffi.repr(C) struct FFI mismatch");
         let stats = taut_rt::perceus::snapshot_stats();
         assert_eq!(stats.live_objects, 0, "JIT repr(C) FFI leaked objects: {:?}", stats);
     }
@@ -8619,7 +8617,7 @@ fn lease_fence_mir_modelcheck_and_compiled_counterexample_replay() {
     let prog = taut_syntax::load_package(&lease_path, taut_syntax::LoadMode::Production)
         .expect("load lease_fence.taut");
 
-    // 1. Full static verification + embedded `@model_check` must pass!
+    // 1. Full static verification + embedded `@verify.model_check` must pass!
     let rep = taut_verify::check_program(&prog);
     assert!(
         rep.ok,
@@ -8817,7 +8815,7 @@ impl StateMachine for WrapCounter {
     type Event = WrapEv
     type Rejection = WrapErr
 
-    @strict_match
+    @verify.strict_match
     pure fn step(self, event WrapEv) Result[WrapCounter, WrapErr] {
         match event {
             IncU => Ok(WrapCounter { u = wrapping_add(self.u as Int, 1) as UInt8, s = self.s })
@@ -8839,7 +8837,7 @@ pure fn never_wraps_both(c WrapCounter) Bool {
     !((c.u as Int) == 0 && (c.s as Int) == -128)
 }
 
-@model_check(
+@verify.model_check(
     init = init_wrap,
     events = wrap_events,
     invariants = [never_wraps_both],

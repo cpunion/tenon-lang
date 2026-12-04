@@ -21,7 +21,8 @@ fn borrow_and_auto_return(pool dbpool.ConnPool[Int]) Int {
     }
 }
 
-test fn test_rate_limiter_sql_safety_json_and_workflow() {
+@test
+fn test_rate_limiter_sql_safety_json_and_workflow() {
     // 1. Formally verified RateLimiter invariants
     let rl0 = RateLimiter.new(10, 3)
     let (rl1, ok1) = rl0.try_acquire(7)

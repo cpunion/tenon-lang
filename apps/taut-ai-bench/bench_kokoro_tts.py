@@ -5,7 +5,7 @@ apps/taut-ai-bench/bench_kokoro_tts.py
 (`hexgrad/Kokoro-82M`, voice `af_heart`, 24 kHz mono PCM16 WAV, Apple Silicon Metal)
 
 Compares on IDENTICAL English texts & weights (`af_heart`, speed=1.0):
-  1. 100% Pure-Taut Metal (`pure_kokoro.taut` + `kokoro_g2p.taut` + `gpu_nn.taut` + `@kernel` MSL)
+  1. 100% Pure-Taut Metal (`pure_kokoro.taut` + `kokoro_g2p.taut` + `gpu_nn.taut` + `@gpu.kernel` MSL)
   2. PyTorch MPS (`kokoro.KModel` FP32 on Apple MPS with `PYTORCH_ENABLE_MPS_FALLBACK=1`)
   3. PyTorch CPU (`kokoro.KModel` FP32 on Apple Silicon CPU)
 

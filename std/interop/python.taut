@@ -9,7 +9,7 @@
 
 import std.core.types
 
-@c_src("python_shim.c")
+@ffi.c_src("python_shim.c")
 extern "C" {
     fn tn_py_init() Int
     fn tn_py_decref(h Int)

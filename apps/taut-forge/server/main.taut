@@ -27,27 +27,27 @@ pub const FORGE_JWT_SECRET Text = "taut-forge-hs256-prod-secret-2026"
 // Declarative Compile-Time Annotated Routes (`@get`, `@post`, `@sse`, `@ws`)
 // =========================================================================
 
-@get("/")
+@web.get("/")
 pub fn dashboard_handler(ctx router.Context) http.HttpResponse {
     http.http_response(200, "text/html; charset=utf-8", forge.forge_dashboard_html())
 }
 
-@get("/docs")
+@web.get("/docs")
 pub fn docs_handler(ctx router.Context) http.HttpResponse {
     http.http_response(200, "text/html; charset=utf-8", forge.forge_docs_html())
 }
 
-@get("/health")
+@web.get("/health")
 pub fn health_handler(ctx router.Context) http.HttpResponse {
     ctx.json_raw(200, "{\"status\":\"ok\",\"framework\":\"taut-forge\",\"engine\":\"kqueue/epoll\",\"sqlite\":\"enabled\",\"verified\":true}")
 }
 
-@get("/api/h2-probe")
+@web.get("/api/h2-probe")
 pub fn h2_probe_handler(ctx router.Context) http.HttpResponse {
     ctx.json_raw(200, forge.forge_h2_probe_json())
 }
 
-@sse("/api/events")
+@web.sse("/api/events")
 pub fn events_sse_handler(ctx router.Context) http.HttpResponse {
     forge.forge_sse_response("telemetry", [
         "{\"type\":\"boot\",\"framework\":\"taut-forge\",\"status\":\"ready\"}",
@@ -56,12 +56,12 @@ pub fn events_sse_handler(ctx router.Context) http.HttpResponse {
     ])
 }
 
-@ws("/ws")
+@web.ws("/ws")
 pub fn ws_handler(ctx router.Context) http.HttpResponse {
     forge.forge_ws_upgrade(ctx)
 }
 
-@post("/auth/login")
+@web.post("/auth/login")
 pub fn login_handler(ctx router.Context) http.HttpResponse {
     match ctx.json_body[forge.LoginReq]() {
         Ok(req) => {

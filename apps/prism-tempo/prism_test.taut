@@ -2,7 +2,8 @@
 
 import std.core.types
 
-test fn test_prism_tempo_3d_core_shatter_slowmo_and_bot_campaign() {
+@test
+fn test_prism_tempo_3d_core_shatter_slowmo_and_bot_campaign() {
     // 1. Verify portable zero-libm math precision
     assert pt_abs(pt_sqrt(25.0) - 5.0) < 0.0001
     assert pt_abs(pt_sin(HALF_PI_F) - 1.0) < 0.001

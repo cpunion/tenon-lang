@@ -433,7 +433,7 @@ pub pure fn utf8_to_upper(s Text) Result[Text, Text] {
 // Grapheme_Cluster_Break classes:
 // 0=Other, 1=CR, 2=LF, 3=Control, 4=Extend, 5=ZWJ, 6=Regional_Indicator,
 // 7=Prepend, 8=SpacingMark, 9=L, 10=V, 11=T, 12=LV, 13=LVT, 14=ExtPict
-@no_heap_alloc
+@mem.no_heap
 pure fn uax29_class(cp Int) Int {
     if cp == 13 { return 1 }   // CR
     if cp == 10 { return 2 }   // LF

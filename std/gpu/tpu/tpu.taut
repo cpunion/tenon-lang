@@ -14,7 +14,7 @@ pub const TPU_S32  Int = 3
 pub const TPU_S8   Int = 4
 pub const TPU_S4   Int = 5
 
-@c_src("pjrt_tpu_shim.c")
+@ffi.c_src("pjrt_tpu_shim.c")
 extern "C" {
     fn tn_tpu_init() Int
     fn tn_tpu_platform_name_cstr() Ptr[UInt8]

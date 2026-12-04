@@ -51,8 +51,8 @@
         <a href="#state-machine">2. StateMachine + ghost Proof</a>
         <a href="#ghost-e0703">3. Enforcing Ghost Non-Interference</a>
         <a href="#liveness">4. WF vs SF Crash-Loop Liveness</a>
-        <a href="#zero-gc">5. Zero-GC @repr(C) &amp; @no_heap_alloc</a>
-        <a href="#gpu">6. Single-Source @kernel GPU</a>
+        <a href="#zero-gc">5. Zero-GC @ffi.repr(C) &amp; @mem.no_heap</a>
+        <a href="#gpu">6. Single-Source @gpu.kernel GPU</a>
         <a href="#evolution">7. Lossless Schema Evolution Lens</a>
         <a href="#locks-ffi">8. Lock Lattice &amp; Polyglot FFI</a>
         <a href="#pytorch-nn">9. PyTorch-Style Transformer (std/nn)</a>
@@ -118,14 +118,14 @@ pub fn valid_leap() Date { Date { year = 2024, month = 2, day = 29 } }</code></p
     owner Int
     epoch Int
     allow_reopen_bug Bool
-    ghost ever_revoked Bool   // erased in Cranelift &amp; LLVM (0 runtime bytes)
+    @ghost ever_revoked Bool   // erased in Cranelift &amp; LLVM (0 runtime bytes)
 }
 
 pub pure fn revoked_never_reacquires(s Lease) Bool {
     !(s.ever_revoked &amp;&amp; s.owner == 1)
 }
 
-@model_check(
+@verify.model_check(
     init = init_safe,
     events = lease_events,
     invariants = [revoked_never_reacquires],
@@ -133,7 +133,7 @@ pub pure fn revoked_never_reacquires(s Lease) Bool {
 )
 pub pure fn verify_lease_safe() Bool { true }
 
-@model_check(
+@verify.model_check(
     baseline = verify_lease_safe,
     init = init_buggy,
     events = lease_events,
@@ -158,7 +158,7 @@ pub pure fn verify_lease_reopen_bug_caught() Bool { true }</code></pre>
           </div>
           <pre><code id="cb-3" data-lang="taut" data-taut="compile_fail=E0703">pub record Ledger {
     balance Int
-    ghost ever_overdrawn Bool
+    @ghost ever_overdrawn Bool
 }
 
 // OK: production code may update ghost history
@@ -186,7 +186,7 @@ pub pure fn bad_branch(l Ledger) Int {
             </div>
           </div>
           <pre><code id="cb-4">// Proved under Strong Fairness: MarkSettled eventually succeeds despite crash cutpoints
-@model_check(
+@verify.model_check(
     init = init_outbox,
     events = outbox_events,
     invariants = [consistent],
@@ -198,7 +198,7 @@ pub pure fn bad_branch(l Ledger) Int {
 pub pure fn verify_liveness_with_sf() Bool { true }
 
 // Negative control: downgrading SF -&gt; WF catches Settle -&gt; CrashBeforeMark lasso!
-@model_check(
+@verify.model_check(
     init = init_outbox,
     events = outbox_events,
     invariants = [consistent],
@@ -212,7 +212,7 @@ pub pure fn verify_wf_catches_crash_loop() Bool { true }</code></pre>
       </section>
 
       <section class="guide-section" id="zero-gc">
-        <h2>5. Zero-GC Systems: <code>@repr(C)</code>, <code>@no_heap_alloc</code> &amp; <code>@fip</code></h2>
+        <h2>5. Zero-GC Systems: <code>@ffi.repr(C)</code>, <code>@mem.no_heap</code> &amp; <code>@mem.fip</code></h2>
         <p>Combine deterministic C-ABI struct layouts with statically checked zero-allocation functions for kernels, network parsers, and real-time audio/DSP loops.</p>
         <div class="command-card">
           <div class="command-header">
@@ -222,14 +222,14 @@ pub pure fn verify_wf_catches_crash_loop() Bool { true }</code></pre>
               <button class="copy-button" type="button" data-copy="cb-5" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-5" data-lang="taut">@repr(C)
+          <pre><code id="cb-5" data-lang="taut">@ffi.repr(C)
 pub record PacketHeader {
     magic Int
     length Int
     checksum Int
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn checksum_series(n Int where 0 &lt;= self &amp;&amp; self &lt;= 1000) Int {
     var acc Int = 0
     var i Int = 1
@@ -243,14 +243,14 @@ pub pure fn checksum_series(n Int where 0 &lt;= self &amp;&amp; self &lt;= 1000)
       </section>
 
       <section class="guide-section" id="gpu">
-        <h2>6. Single-Source Verified <code>@kernel</code> GPU Compute</h2>
+        <h2>6. Single-Source Verified <code>@gpu.kernel</code> GPU Compute</h2>
         <p>Write a GPU compute kernel once in Taut. The compiler checks thread-indexed memory safety and emits Metal (MSL), CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP from the exact same source — the foundation powering Taut's 116-kernel LLM/Whisper/Kokoro/SmolVLM2 engine.</p>
         <div class="command-card">
           <div class="command-header">
             <span>saxpy_kernel.taut (see <code>apps/taut-ai-bench/kernels/ai_kernels.taut</code>)</span>
             <button class="copy-button" type="button" data-copy="cb-6" hidden>Copy</button>
           </div>
-          <pre><code id="cb-6" data-lang="taut">@kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
+          <pre><code id="cb-6" data-lang="taut">@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn k_saxpy_f32(
     x List[Float32],
     y List[Float32],
@@ -275,28 +275,29 @@ pub fn k_saxpy_f32(
             <span>account_evolution.taut</span>
             <button class="copy-button" type="button" data-copy="cb-7" hidden>Copy</button>
           </div>
-          <pre><code id="cb-7" data-lang="taut" data-taut="no_run">@evolve("acme.Account")
+          <pre><code id="cb-7" data-lang="taut" data-taut="no_run">@evolve.schema.schema("acme.Account")
 pub record Account {
-    @field(1) id Int
-    @field(2) cents Int where self &gt;= 0
-    @field(3) currency_code Int where self &gt;= 0 = 840
+    @evolve.schema.field(1) id Int
+    @evolve.schema.field(2) cents Int where self &gt;= 0
+    @evolve.schema.field(3) currency_code Int where self &gt;= 0 = 840
 }
 
-evolution Account: v1 &lt;-&gt; v2 {
-    up(a Account@v1) Account@v2 {
-        Account@v2 { id = a.id, cents = a.cents, currency_code = 840 }
-    }
-    down(b Account@v2) Account@v1 allow_loss(b.currency_code) {
-        Account@v1 { id = b.id, cents = b.cents }
-    }
+@evolve.schema.migration(entity = "Account", from = "v1", to = "v2", down = downgrade_account)
+pub pure fn upgrade_account(a Account@v1) Account@v2 {
+    Account@v2 { id = a.id, cents = a.cents, currency_code = 840 }
+}
+
+@evolve.schema.allow_loss(b.currency_code)
+pub pure fn downgrade_account(b Account@v2) Account@v1 {
+    Account@v1 { id = b.id, cents = b.cents }
 }
 // taut evolve check account_v1.taut account_v2.taut --emit-migration migration.sql</code></pre>
         </div>
       </section>
 
       <section class="guide-section" id="locks-ffi">
-        <h2>8. Deadlock-Free <code>lock_lattice</code> &amp; Polyglot FFI</h2>
-        <p>Eliminate lock-order inversions statically at compile time with <code>lock_lattice</code>, and export verified functions cleanly to Python (N-D DLPack), C++17, or Safe Rust.</p>
+        <h2>8. Deadlock-Free <code>@lock.lattice</code> &amp; Polyglot FFI</h2>
+        <p>Eliminate lock-order inversions statically at compile time with <code>@lock.lattice</code>, and export verified functions cleanly to Python (N-D DLPack), C++17, or Safe Rust.</p>
         <div class="command-card">
           <div class="command-header">
             <span>locks_and_export.taut</span>
@@ -305,12 +306,15 @@ evolution Account: v1 &lt;-&gt; v2 {
               <button class="copy-button" type="button" data-copy="cb-8" hidden>Copy</button>
             </div>
           </div>
-          <pre><code id="cb-8" data-lang="taut" data-taut="no_run">pub lock_lattice KernelLocks {
-    SessionLock &lt; StorageTxnLock &lt; ReceiptLock
+          <pre><code id="cb-8" data-lang="taut" data-taut="no_run">@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
+    ReceiptLock
 }
 
-@acquires("SessionLock", "StorageTxnLock", "ReceiptLock")
-@export("taut_commit_turn")
+@lock.acquires(KernelLocks.SessionLock, KernelLocks.StorageTxnLock, KernelLocks.ReceiptLock)
+@ffi.export("taut_commit_turn")
 pub fn commit_turn_safely(epoch Int) Int {
     epoch + 1
 }
@@ -390,7 +394,7 @@ pub fn train_transformer() Float {
 
       <section class="guide-section" id="llama-llm">
         <h2>10. Llama-3 Inference, LoRA &amp; LLM Training (<code>gpu_nn</code>, <code>std/nn/train</code>)</h2>
-        <p>Compose PyTorch/Candle-style GPU modules (<code>GpuModule</code>, <code>Sequential</code>, <code>VarBuilder</code>, <code>RMSNorm</code>, <code>PagedGQAAttn</code>, <code>SwiGLUMLP</code>, <code>LoRALinear</code>, <code>LlamaModel</code>) over zero-copy mmap'd GGUF weights (<a href="https://github.com/taut-lang/taut/blob/main/apps/taut-ai-bench/pure_taut/gpu_nn.taut"><code>gpu_nn.taut</code></a>, <a href="https://github.com/taut-lang/taut/blob/main/apps/taut-ai-bench/pure_taut/pure_vllm.taut"><code>pure_vllm.taut</code></a>) — and pair them with declarative <code>@gpu_graph</code> FP16 AdamW and verified reverse-mode VJP training (<a href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut"><code>std/nn/train.taut</code></a>).</p>
+        <p>Compose PyTorch/Candle-style GPU modules (<code>GpuModule</code>, <code>Sequential</code>, <code>VarBuilder</code>, <code>RMSNorm</code>, <code>PagedGQAAttn</code>, <code>SwiGLUMLP</code>, <code>LoRALinear</code>, <code>LlamaModel</code>) over zero-copy mmap'd GGUF weights (<a href="https://github.com/taut-lang/taut/blob/main/apps/taut-ai-bench/pure_taut/gpu_nn.taut"><code>gpu_nn.taut</code></a>, <a href="https://github.com/taut-lang/taut/blob/main/apps/taut-ai-bench/pure_taut/pure_vllm.taut"><code>pure_vllm.taut</code></a>) — and pair them with declarative <code>@gpu.graph</code> FP16 AdamW and verified reverse-mode VJP training (<a href="https://github.com/taut-lang/taut/blob/main/std/nn/train.taut"><code>std/nn/train.taut</code></a>).</p>
         <div class="command-card">
           <div class="command-header">
             <span>pure_taut_llm.taut (<code>std/ai/llm.taut</code> — 100% Pure-Taut Metal / CUDA GGUF inference)</span>
@@ -414,7 +418,7 @@ pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
 
         <div class="command-card">
           <div class="command-header">
-            <span>llm_train_step.taut (<code>std/nn/train.taut</code> + <code>@gpu_graph</code> FP16 AdamW)</span>
+            <span>llm_train_step.taut (<code>std/nn/train.taut</code> + <code>@gpu.graph</code> FP16 AdamW)</span>
             <button class="copy-button" type="button" data-copy="cb-10b" hidden>Copy</button>
           </div>
           <pre><code id="cb-10b" data-lang="taut">import std.core.types
@@ -422,7 +426,7 @@ import std.gpu.tensor
 import std.nn as nn
 
 // Declarative GPU training op: master-weight-free FP16 AdamW with Philox stochastic rounding
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn llm_adamw_fp16(
     p tensor.Matrix[1024, 4096, DType = Float16],
     g tensor.Matrix[1024, 4096, DType = Float16],
@@ -452,7 +456,7 @@ pub pure fn run_rmsnorm_train_step() Result[nn.TrainStepReceipt, Text] {
 
       <section class="guide-section" id="python-interop">
         <h2>11. Calling Python, NumPy &amp; PyTorch from Taut (<code>std/interop/python</code>)</h2>
-        <p>Load CPython dynamically at runtime with <strong>zero linker flags</strong>, call any Python module (<code>math</code>, <code>numpy</code>, <code>torch</code>), share <code>List[Float32]</code> buffers <strong>zero-copy</strong> via <code>memoryview</code>, and subclass Python classes with native LLVM-compiled <code>@export</code> Taut methods (<a href="https://github.com/taut-lang/taut/blob/main/examples/showcase/python_and_objc_interop.taut"><code>python_and_objc_interop.taut</code></a>).</p>
+        <p>Load CPython dynamically at runtime with <strong>zero linker flags</strong>, call any Python module (<code>math</code>, <code>numpy</code>, <code>torch</code>), share <code>List[Float32]</code> buffers <strong>zero-copy</strong> via <code>memoryview</code>, and subclass Python classes with native LLVM-compiled <code>@ffi.export</code> Taut methods (<a href="https://github.com/taut-lang/taut/blob/main/examples/showcase/python_and_objc_interop.taut"><code>python_and_objc_interop.taut</code></a>).</p>
         <div class="command-card">
           <div class="command-header">
             <span>python_interop.taut</span>
@@ -462,7 +466,7 @@ pub pure fn run_rmsnorm_train_step() Result[nn.TrainStepReceipt, Text] {
 import std.interop.python
 
 // Native LLVM-compiled Taut method injected directly onto a Python subclass!
-@export
+@ffi.export
 pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
     let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")

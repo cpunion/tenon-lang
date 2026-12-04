@@ -6,7 +6,8 @@ import std.ui.openui
 import std.ui.layout
 import std.ui.gpui_app
 
-test fn test_openui_automatic_button_hit_testing_and_focus() {
+@test
+fn test_openui_automatic_button_hit_testing_and_focus() {
     let src = "root = Card([hdr, btn1, btn2])\nhdr = Header(\"GPUI Router\", \"Zero manual hit_rect\")\nbtn1 = Button(\"Rebalance\", @rebalance)\nbtn2 = Button(\"Switch GPU\", @switch_gpu)\n"
     let doc = openui.openui_parse_stream(src, true)
     let vdom = openui.openui_to_vdom(doc, vd.ui_store_new())

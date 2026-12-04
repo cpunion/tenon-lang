@@ -7,7 +7,7 @@
 //   1. PyTorch-style `std/nn`: `nn.Linear`, `nn.SelfAttention`, `nn.TransformerEncoderLayer`, `nn.cross_entropy`, `nn.AdamW`
 //   2. Compile-time shape verification (`nn.Tensor[R, C]` / `Matrix[R, C]` / `x @ w`) & zero-NaN `PosFloat` / `UnitInterval`
 //   3. Live Finite-Difference Numerical Gradient Verification (`|dAutograd - dNumeric| < 1e-4`)
-//   4. Live Apple Silicon Metal GPU Fused Inference (`@gpu_graph` `nn_bias_add__fused__nn_relu_act` via `gpu_embedded_msl()`)
+//   4. Live Apple Silicon Metal GPU Fused Inference (`@gpu.graph` `nn_bias_add__fused__nn_relu_act` via `gpu_embedded_msl()`)
 //      evaluating all 400 (20x20) 2D nonlinear decision-boundary grid points on Metal GPU + checking CPU == GPU parity!
 //   5. Interactive Native Metal GPUI Studio (`taut-gpui`) with Loss/Accuracy curves, 4x4 Transformer Attention matrix,
 //      20x20 GPU decision boundary map, and R8 English/中文 Glyph Atlas!
@@ -572,7 +572,7 @@ fn render_torch_frame(
     window.win_draw_text("• Model : Linear(2→16) → Fused ReLU → Linear(16→4)", arch_x + 12, attn_y + 62, 11, false, 186, 230, 253)
     window.win_draw_text("• Attn  : Pre-Norm TransformerEncoderLayer(d=4, ff=8, GELU)", arch_x + 12, attn_y + 80, 11, false, 196, 181, 253)
     window.win_draw_text("• Safety: Tensor[R,C] Compile-Time Shape · Zero NaN", arch_x + 12, attn_y + 98, 11, false, 110, 231, 183)
-    window.win_draw_text("• GPU   : @gpu_graph Fused MSL Embedded (0 Leaks)", arch_x + 12, attn_y + 116, 11, false, 253, 224, 71)
+    window.win_draw_text("• GPU   : @gpu.graph Fused MSL Embedded (0 Leaks)", arch_x + 12, attn_y + 116, 11, false, 253, 224, 71)
     window.win_draw_text("• Mem   : Acyclic GradTensor + Perceus RC (0 GC Pauses)", arch_x + 12, attn_y + 134, 11, false, 148, 163, 184)
 
     // Right Panel Decision Boundary Title & Color-Coded Class Legend

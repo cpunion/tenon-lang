@@ -1,6 +1,6 @@
 //! Zero-dependency Systems Programming Runtime Primitives (S1 + S2 + S3):
 //! - Compact 1-byte-per-element `Bytes` + zero-copy RC-backed `BytesSlice` + endian I/O
-//! - `@repr(C)` / `@packed` / `union` raw byte buffers & raw memory ops + C string interop
+//! - `@ffi.repr(C)` / `@ffi.packed` / `union` raw byte buffers & raw memory ops + C string interop
 //! - Bit intrinsics, overflow trap, `Float32` formatting/parsing
 //! - Real OS threads, explicit-ordering `AtomicInt`, `Mutex[T]`, MPMC `Channel[T]`
 //! - Non-blocking TCP sockets (`TcpListener` / `TcpStream`)
@@ -104,7 +104,7 @@ pub fn lookup_c_symbol(name: &str) -> Option<*const u8> {
     lookup_c_symbol_with_lib(name, None)
 }
 
-/// Resolve a C ABI symbol, lazily `dlopen`-ing `@link("<lib>")` shared libraries when the symbol
+/// Resolve a C ABI symbol, lazily `dlopen`-ing `@ffi.link("<lib>")` shared libraries when the symbol
 /// is not already linked into the host executable (e.g. `libsqlite3.so.0` on Linux CI).
 pub fn lookup_c_symbol_with_lib(name: &str, link_lib: Option<&str>) -> Option<*const u8> {
     #[cfg(unix)]

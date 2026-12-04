@@ -13,13 +13,13 @@ import std.text.text
 import std.os.io
 import core
 
-@c_src("metal_3d_engine.m")
-@link(framework = "Cocoa")
-@link(framework = "Metal")
-@link(framework = "QuartzCore")
-@link(framework = "CoreGraphics")
-@link(framework = "CoreText")
-@link(framework = "ImageIO")
+@ffi.c_src("metal_3d_engine.m")
+@ffi.link(framework = "Cocoa")
+@ffi.link(framework = "Metal")
+@ffi.link(framework = "QuartzCore")
+@ffi.link(framework = "CoreGraphics")
+@ffi.link(framework = "CoreText")
+@ffi.link(framework = "ImageIO")
 extern "C" {
     fn p3d_open(title_cstr Ptr[UInt8], width Int, height Int, headless Int) Int
     fn p3d_gpu_name() Ptr[UInt8]

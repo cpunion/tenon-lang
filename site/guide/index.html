@@ -203,8 +203,8 @@ taut build --opt O3 -o percent percent.taut &amp;&amp; ./percent   # Native LLVM
         <ul>
           <li><strong>Level 0 (Ordinary Taut)</strong> — Write standard records, enums, <code>match</code>, loops, and collections with zero verification annotations.</li>
           <li><strong>Level 1 (Refinements &amp; Contracts)</strong> — Add <code>where</code> predicates, <code>requires</code>, and <code>ensures</code>. Discharged automatically in L0 algebra + L1 Z3/cvc5, eliminating runtime bounds/overflow checks.</li>
-          <li><strong>Level 2 (Code-as-Verification)</strong> — Implement <code>StateMachine</code> on a real production record and annotate <code>@model_check(...)</code> for exhaustive Shared-MIR BFS + Tarjan-SCC <code>WF</code>/<code>SF</code> liveness.</li>
-          <li><strong>Level 3 (Systems, GPU &amp; Proof Audit)</strong> — Add <code>@no_heap_alloc</code>, <code>@fip</code>, <code>@repr(C)</code>, <code>@kernel</code> (Metal/CUDA/Vulkan/WGSL/ROCm), and audit proof certificates with <code>taut verify-proofs</code>.</li>
+          <li><strong>Level 2 (Code-as-Verification)</strong> — Implement <code>StateMachine</code> on a real production record and annotate <code>@verify.model_check(...)</code> for exhaustive Shared-MIR BFS + Tarjan-SCC <code>WF</code>/<code>SF</code> liveness.</li>
+          <li><strong>Level 3 (Systems, GPU &amp; Proof Audit)</strong> — Add <code>@mem.no_heap</code>, <code>@mem.fip</code>, <code>@ffi.repr(C)</code>, <code>@gpu.kernel</code> (Metal/CUDA/Vulkan/WGSL/ROCm), and audit proof certificates with <code>taut verify-proofs</code>.</li>
         </ul>
       </section>
 
@@ -227,7 +227,7 @@ taut build --opt O3 -o percent percent.taut &amp;&amp; ./percent   # Native LLVM
         <p>When a contract fails, Taut prints the exact violated predicate, source line, and a concrete counterexample model (business variable names, never raw SSA temporaries):</p>
         <div class="diagnostic-note">
           <code>E0410: argument `used` of `remaining` violates refinement type `Percent`</code>
-          <p>Use <code>taut check --emit-repro-test repro_test.taut file.taut</code> to automatically turn any Z3 counterexample into a runnable regression <code>test fn</code>.</p>
+          <p>Use <code>taut check --emit-repro-test repro_test.taut file.taut</code> to automatically turn any Z3 counterexample into a runnable regression <code>@test fn</code>.</p>
         </div>
       </section>
 

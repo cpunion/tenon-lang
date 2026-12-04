@@ -7,7 +7,7 @@
 //         `Attn @ V_cache`, O-projection, SwiGLU Gate/Up/Down FFN projections, and LM Head!
 //       * `MPSMatrixSoftMax` (FP16 hardware row-wise softmax) for attention weights!
 //       * Single-Command-Buffer `@linear MpsBatch` encoding ALL layers with ZERO intermediate CPU waits!
-//   - Single-Source Taut `@kernel` Metal FP16 shaders (`gpu_embedded_msl()`, zero `.metal` files!):
+//   - Single-Source Taut `@gpu.kernel` Metal FP16 shaders (`gpu_embedded_msl()`, zero `.metal` files!):
 //       * `tf_embed_lookup_f16`, `tf_rmsnorm_f16`, `tf_rope_f16`, `tf_transpose_to_heads_f16`,
 //         `tf_kv_cache_write_f16`, `tf_causal_mask_f16`, `tf_transpose_from_heads_f16`,
 //         `tf_swiglu_f16`, `tf_residual_add_f16`
@@ -33,11 +33,11 @@ pub record TransformerConfig {
 }
 
 // =========================================================================
-// 1. Single-Source Taut `@kernel` FP16 Metal Compute Shaders (Embedded MSL)
+// 1. Single-Source Taut `@gpu.kernel` FP16 Metal Compute Shaders (Embedded MSL)
 // =========================================================================
 
 /// Token embedding lookup: `out[t, d] = tok_emb[tok_ids[t], d]` (`Float16`).
-@kernel
+@gpu.kernel
 pub fn tf_embed_lookup_f16(
     tok_ids List[UInt32],
     tok_emb List[Float16],
@@ -60,7 +60,7 @@ pub fn tf_embed_lookup_f16(
 
 /// Llama RMSNorm in FP16 with FP32 variance accumulation:
 /// `out[t, d] = (x[t, d] * rsqrt(mean(x[t, :]^2) + 1e-5)) * weight[d]`.
-@kernel
+@gpu.kernel
 pub fn tf_rmsnorm_f16(
     x List[Float16],
     weight List[Float16],
@@ -92,7 +92,7 @@ pub fn tf_rmsnorm_f16(
 }
 
 /// Rotary Positional Embedding (RoPE, `theta = 10000.0`) applied in-place to Q or K (`[T, H * Dh]`).
-@kernel
+@gpu.kernel
 pub fn tf_rope_f16(
     inout x List[Float16],
     params List[UInt32],
@@ -124,7 +124,7 @@ pub fn tf_rope_f16(
 }
 
 /// Transposes `[T, H * Dh]` -> `[H, T, Dh]` so Apple MPS executes per-head GEMM contiguously!
-@kernel
+@gpu.kernel
 pub fn tf_transpose_to_heads_f16(
     src List[Float16],
     inout dst List[Float16],
@@ -145,7 +145,7 @@ pub fn tf_transpose_to_heads_f16(
 }
 
 /// Writes new K/V projections `[T, H_kv * Dh]` into layer's KV-Cache `[H_kv, max_seq, Dh]` at `start_pos`.
-@kernel
+@gpu.kernel
 pub fn tf_kv_cache_write_f16(
     src List[Float16],
     inout cache List[Float16],
@@ -172,7 +172,7 @@ pub fn tf_kv_cache_write_f16(
 /// Applies strict lower-triangular causal mask (`k_pos > start_pos + q_pos => -10000.0h`)
 /// across all `n_heads` heads stored contiguously as `[n_heads, seq_len, max_seq]` so
 /// Apple MPS executes ALL heads of `Q@K^T`, `MPSMatrixSoftMax`, and `Probs@V` in 3 single batched dispatches!
-@kernel
+@gpu.kernel
 pub fn tf_causal_mask_f16(
     inout scores List[Float16],
     params List[UInt32],
@@ -194,7 +194,7 @@ pub fn tf_causal_mask_f16(
 }
 
 /// Merges per-head attention context `[H, T, Dh]` -> `[T, H * Dh]` before O-Projection MPS GEMM.
-@kernel
+@gpu.kernel
 pub fn tf_transpose_from_heads_f16(
     src List[Float16],
     inout dst List[Float16],
@@ -215,7 +215,7 @@ pub fn tf_transpose_from_heads_f16(
 }
 
 /// Fused Llama SwiGLU activation: `out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]` (`Float16`).
-@kernel
+@gpu.kernel
 pub fn tf_swiglu_f16(
     gate List[Float16],
     up List[Float16],
@@ -233,7 +233,7 @@ pub fn tf_swiglu_f16(
 }
 
 /// Residual stream addition in-place: `x[i] = x[i] + delta[i]` (`Float16`).
-@kernel
+@gpu.kernel
 pub fn tf_residual_add_f16(
     inout x List[Float16],
     delta List[Float16],

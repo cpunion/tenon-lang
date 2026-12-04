@@ -22,17 +22,17 @@
 1. **普通内部代码零注解**：保持普通文本文件与标准 Git 工作流，不为内部函数维护手工 `.loom-ids`；
 2. **跨版本持久化/Wire/公开契约显式稳定身份**：
    ```taut
-   @evolve("billing.Order", version = 2, storage = "orders")
+   @evolve.schema("billing.Order", version = 2, storage = "orders")
    pub record Order {
-       @field(1) id           Int64
-       @field(2) amount       Int64 where self > 0
-       @field(3) billing_date Date
-       @field(4) note         Option[Text] = None
+       @evolve.field(1) id           Int64
+       @evolve.field(2) amount       Int64 where self > 0
+       @evolve.field(3) billing_date Date
+       @evolve.field(4) note         Option[Text] = None
    }
    ```
-   字段改名但保留 `@field(2)` 自动识别为元数据重命名，而非删列新建。
+   字段改名但保留 `@evolve.field(2)` 自动识别为元数据重命名，而非删列新建。
 3. **自动维护 `taut.evolution.lock` 与不可变构建回执（Build Receipt）**：
-   - 发布构建（`taut build --release --receipt prod-v2.receipt`）自动锁定所有可达 `@evolve` 类型、规范化精化谓词（PNF）、公开函数契约、能力集合与依赖哈希；
+   - 发布构建（`taut build --release --receipt prod-v2.receipt`）自动锁定所有可达 `@evolve.schema` 类型、规范化精化谓词（PNF）、公开函数契约、能力集合与依赖哈希；
    - 兼容性推导**永远对比实际已部署的基线 Receipt 与候选产物**，绝不轻信版本号或 Git Commit 标签。
 
 ---
@@ -63,7 +63,7 @@
   Counterexample found by L1 (Z3, 18ms):
     year = 1900, month = 2, day = 29
   Residual Domain Δ = { d : Date@v1 | d.year % 100 == 0 && d.year % 400 != 0 && d.month == 2 && d.day == 29 }
-  Action required: declare `evolution Date: v1 <-> v2` covering Δ before release.
+  Action required: declare `@evolve.migration(entity = "Date", from = "v1", to = "v2", ...)` covering Δ before release.
 ```
 
 ### 3.3 线协议（Wire/RPC）与 API 行为子类型（Liskov）
@@ -79,47 +79,43 @@
 
 ## 4. 一等双向演化透镜（Verified Bidirectional Evolution Lenses）
 
-下例使用继续兼容的 `evolution` 块。已确认的新入口设计允许用普通纯函数实现迁移，显式登记版本与承诺。当前验证范围和订单回滚反例见 [ADR-0002](adr/0002-interfaces-comptime-and-stdlib.md#migration-functions)。
+使用标准纯函数配合 `@evolve.migration`、`@evolve.archive` 与 `@evolve.retain` 显式声明版本演化透镜，零专用 DSL 关键字，由 Z3 静态证明全部四条演化铁律：
 
-```taut
-evolution Order: v1 <-> v2
-    policy {
-        failure = Rollback              // 显式预先确定：Stop | Rollback，禁止故障后猜测
-        mode    = OnlineExpandContract  // 自动验证在线双写与共存条件
-    }
-{
-    archive ZeroAmounts {
-        order_id   Int64
-        old_amount Int64 where self == 0
-    }
+```taut,ignore
+@evolve.archive
+pub record ZeroAmounts {
+    order_id   Int64
+    old_amount Int64 where self == 0
+}
 
-    up(old Order@v1) (Order@v2, Option[ZeroAmounts]) {
-        if old.amount == 0 {
-            (Order@v2 { id = old.id, amount = 1, note = None },
-             Some(ZeroAmounts { order_id = old.id, old_amount = 0 }))
-        } else {
-            (Order@v2 { id = old.id, amount = old.amount, note = None }, None)
-        }
+@evolve.migration(
+    entity = "Order", from = "v1", to = "v2",
+    down = down_order, reup = reup_order,
+    failure = "Rollback", mode = "OnlineExpandContract"
+)
+pub pure fn up_order(old Order@v1) (Order@v2, Option[ZeroAmounts]) {
+    if old.amount == 0 {
+        (Order@v2 { id = old.id, amount = 1, note = None },
+         Some(ZeroAmounts { order_id = old.id, old_amount = 0 }))
+    } else {
+        (Order@v2 { id = old.id, amount = old.amount, note = None }, None)
     }
+}
 
-    down(new Order@v2, arch Option[ZeroAmounts]) Order@v1
-        retain(new.note)                // 降级回 v1 时物理保留 note 列/表，不删数据！
-    {
-        match arch {
-            Some(a) if new.amount == 1 => Order@v1 { id = new.id, amount = a.old_amount }
-            _ => Order@v1 { id = new.id, amount = new.amount }
-        }
+@evolve.retain(new.note)  // 降级回 v1 时物理保留 note 列/表，不删数据！
+pub pure fn down_order(new Order@v2, arch Option[ZeroAmounts]) Order@v1 {
+    match arch {
+        Some(a) if new.amount == 1 => Order@v1 { id = new.id, amount = a.old_amount }
+        _ => Order@v1 { id = new.id, amount = new.amount }
     }
+}
 
-    reup(current Order@v1, retained_note Option[Text], prev_arch Option[ZeroAmounts])
-        (Order@v2, Option[ZeroAmounts])
-    {
-        if current.amount == 0 {
-            (Order@v2 { id = current.id, amount = 1, note = retained_note },
-             Some(ZeroAmounts { order_id = current.id, old_amount = 0 }))
-        } else {
-            (Order@v2 { id = current.id, amount = current.amount, note = retained_note }, None)
-        }
+pub pure fn reup_order(current Order@v1, retained_note Option[Text], prev_arch Option[ZeroAmounts]) (Order@v2, Option[ZeroAmounts]) {
+    if current.amount == 0 {
+        (Order@v2 { id = current.id, amount = 1, note = retained_note },
+         Some(ZeroAmounts { order_id = current.id, old_amount = 0 }))
+    } else {
+        (Order@v2 { id = current.id, amount = current.amount, note = retained_note }, None)
     }
 }
 ```
@@ -127,7 +123,7 @@ evolution Order: v1 <-> v2
 ### 编译器强制证明的 4 条演化铁律
 
 1. **全覆盖与目标合法性（Totality & Target Validity）**：$\forall x \in V_1.\; \text{up}(x)$ 终止且产出合法 $V_2$；
-2. **回滚无损律（Round-Trip / PutGet）**：$\forall x \in V_1.\; \text{down}(\text{up}(x)) == x$（除非显式标注 `@allow_loss(field)`）；
+2. **回滚无损律（Round-Trip / PutGet）**：$\forall x \in V_1.\; \text{down}(\text{up}(x)) == x$（除非显式标注 `@evolve.allow_loss(field)`）；
 3. **降级保留与再升级律（Retained Re-Upgrade）**：`v1 → v2 → down(v1) → v1 新写入 → reup(v2)` 保持 $V_2$ 全部不变量，既保留 `v1` 合法改写又不丢 `retain` 字段；
 4. **跳过中间版本组合律（Composition）**：验证跨版本直升仍满足目标不变量，且绝不假装恢复已显式 `allow_loss` 的历史字段。
 

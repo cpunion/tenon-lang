@@ -30,7 +30,8 @@ pure fn w_push_str(inout b Bytes, s Text) {
     }
 }
 
-test fn test_whisper_transcendentals_accuracy() {
+@test
+fn test_whisper_transcendentals_accuracy() {
     assert(math.approx_eq(whisper_audio.ln_f64(1.0), 0.0, 1.0e-12))
     assert(math.approx_eq(whisper_audio.ln_f64(math.E), 1.0, 1.0e-12))
     assert(math.approx_eq(whisper_audio.ln_f64(6.4), 1.8562979903656263, 1.0e-12))
@@ -41,7 +42,8 @@ test fn test_whisper_transcendentals_accuracy() {
     assert(math.approx_eq(whisper_audio.exp_f64(whisper_audio.ln_f64(8.0)), 8.0, 1.0e-11))
 }
 
-test fn test_wav_pcm16_parser_with_extra_chunk() {
+@test
+fn test_wav_pcm16_parser_with_extra_chunk() {
     var b = bytes_new(0)
     w_push_str(b, "RIFF")
     w_push_u32_le(b, 60)
@@ -82,7 +84,8 @@ test fn test_wav_pcm16_parser_with_extra_chunk() {
     assert(math.approx_eq(wav.samples[3] as Float, -1.0, 1.0e-6))
 }
 
-test fn test_slaney_mel_filterbank_matches_hf_reference() {
+@test
+fn test_slaney_mel_filterbank_matches_hf_reference() {
     let fb = whisper_audio.build_whisper_mel_filters()
     assert(len(fb) == whisper_audio.WHISPER_N_MELS * whisper_audio.WHISPER_N_FREQS)
     // HF WhisperFeatureExtractor mel_filters[1, 0] == 0.02486259490251541
@@ -104,7 +107,8 @@ test fn test_slaney_mel_filterbank_matches_hf_reference() {
     }
 }
 
-test fn test_whisper_bpe_vocab_decode_and_utf8() {
+@test
+fn test_whisper_bpe_vocab_decode_and_utf8() {
     // Token 100 = "And", 200 = "\u0120so" (" so"), 300 = "\u00c3" (0xC3), 301 = "\u00a9" (0xA9 -> "é")
     let vocab_json = "{\"And\":100,\"\\u0120so\":200,\"\\u00c3\":300,\"\\u00a9\":301,\".\":13}"
     var vb = bytes_new(0)
@@ -125,7 +129,8 @@ test fn test_whisper_bpe_vocab_decode_and_utf8() {
     assert(byte_at(decoded_utf8, 1) == 169)
 }
 
-test fn test_safetensors_f32_to_f16_rescaler_with_varbuilder() {
+@test
+fn test_safetensors_f32_to_f16_rescaler_with_varbuilder() {
     let hdr_json = "{\"model.encoder.conv1.weight\":{\"dtype\":\"F32\",\"shape\":[384,80,3],\"data_offsets\":[0,368640]},\"model.encoder.conv1.bias\":{\"dtype\":\"F32\",\"shape\":[384],\"data_offsets\":[368640,370176]}}"
     var b = bytes_new(0)
     w_push_u32_le(b, len(hdr_json))
@@ -149,7 +154,8 @@ test fn test_safetensors_f32_to_f16_rescaler_with_varbuilder() {
     }
 }
 
-test fn test_whisper_pad_reflect_and_hann_window() {
+@test
+fn test_whisper_pad_reflect_and_hann_window() {
     let samples List[Float32] = [0.1 as Float32, 0.2 as Float32, 0.3 as Float32, 0.4 as Float32]
     let ref_sig = whisper_audio.whisper_pad_and_reflect(samples)
     assert(len(ref_sig) == whisper_audio.WHISPER_N_SAMPLES + 400)

@@ -6,7 +6,8 @@ import std.net.ws
 import std.net.sse
 import std.sync.sync
 
-test fn test_ws_rfc6455_test_vector_and_frame_roundtrip() {
+@test
+fn test_ws_rfc6455_test_vector_and_frame_roundtrip() {
     // Official RFC 6455 Section 1.3 test vector!
     let accept = ws.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
     assert accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
@@ -46,7 +47,8 @@ test fn test_ws_rfc6455_test_vector_and_frame_roundtrip() {
     }
 }
 
-test fn test_sse_format_and_parse_roundtrip() {
+@test
+fn test_sse_format_and_parse_roundtrip() {
     let evs = [
         sse.SseEvent { event = "tick", id = "1", data = "{\"px\":100}" },
         sse.SseEvent { event = "tick", id = "2", data = "{\"px\":102}" }
@@ -83,7 +85,8 @@ async fn async_echo_server_once(lfd Int) Int {
     n
 }
 
-test fn test_async_reactor_tcp_echo() {
+@test
+fn test_async_reactor_tcp_echo() {
     let lfd = net_tcp_listen("127.0.0.1:0")
     assert lfd >= 0
     let port = net_tcp_local_port(lfd)

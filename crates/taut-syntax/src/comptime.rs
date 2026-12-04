@@ -611,14 +611,14 @@ impl ComptimeContext {
     /// Domain frameworks (`std/web/app.taut`, `packages/taut-web`) should call `fns_with_attr(...)` directly.
     fn routes_of_program(&self) -> Vec<CtVal> {
         let verbs = [
-            ("get", "GET"),
-            ("post", "POST"),
-            ("put", "PUT"),
-            ("delete", "DELETE"),
-            ("patch", "PATCH"),
-            ("head", "HEAD"),
-            ("ws", "GET"),
-            ("sse", "GET"),
+            ("web.get", "GET"),
+            ("web.post", "POST"),
+            ("web.put", "PUT"),
+            ("web.delete", "DELETE"),
+            ("web.patch", "PATCH"),
+            ("web.head", "HEAD"),
+            ("web.ws", "GET"),
+            ("web.sse", "GET"),
         ];
         let mut out = Vec::new();
         for f in &self.all_fns_ordered {

@@ -28,7 +28,7 @@ pub fn emit_metal_graph_and_plan(cg: &CompiledUniversalGraph) -> (String, String
     let r = &cg.roofline;
     msl.push_str(&format!(
         "// =========================================================================\n\
-         // Taut Universal Tile-IR Metal Emitter (`@gpu_graph {}` | opts={})\n\
+         // Taut Universal Tile-IR Metal Emitter (`@gpu.graph {}` | opts={})\n\
          // FLOPs: {:.3}G -> {:.3}G (E-Graph saved {:.1}%) | Bytes: {:.2}MB -> {:.2}MB (Fusion saved {:.1}%)\n\
          // Arena: {}B vs naive {}B (VRAM saved {:.1}%) | Silicon T_min(M4_Max)={:.4}ms\n\
          // =========================================================================\n",

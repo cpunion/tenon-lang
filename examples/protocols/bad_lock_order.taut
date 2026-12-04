@@ -1,11 +1,14 @@
 // Negative Control: Out-of-order lock acquisition violates `SessionLock < StorageTxnLock`!
 // `taut modelcheck examples/protocols/bad_lock_order.taut` MUST reject with DeadlockFreeLockOrder!
 
-pub lock_lattice KernelLocks {
-    SessionLock < StorageTxnLock < ReceiptLock
+@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
+    ReceiptLock
 }
 
-@acquires("StorageTxnLock", "SessionLock")
+@lock.acquires(KernelLocks.StorageTxnLock, KernelLocks.SessionLock)
 pub fn deadlock_prone_op(x Int) Int {
     x
 }

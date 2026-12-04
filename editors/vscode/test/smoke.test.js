@@ -145,10 +145,10 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
       params: { textDocument: { uri }, position: { line: createLine, character: 10 } },
     });
     const hoverResp = await hoverP;
-    assert.ok(hoverResp.result.contents.value.includes('@post("/users")'), 'hover should display @post("/users")');
+    assert.ok(hoverResp.result.contents.value.includes('@web.post("/users")'), 'hover should display @web.post("/users")');
 
-    // Hover over `@get` attribute -> shows declared `pub attr get(path Text)` + doc
-    const getAttrLine = text.split('\n').findIndex((l) => l.includes('@get("/health")'));
+    // Hover over `@web.get` attribute -> shows declared `pub attr web.get(path Text)` + doc
+    const getAttrLine = text.split('\n').findIndex((l) => l.includes('@web.get("/health")'));
     const attrHoverP = rpc.waitFor((m) => m.id === 30);
     rpc.send({
       jsonrpc: '2.0',
@@ -157,9 +157,9 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
       params: { textDocument: { uri }, position: { line: getAttrLine, character: 2 } },
     });
     const attrHoverResp = await attrHoverP;
-    assert.ok(attrHoverResp.result.contents.value.includes('pub attr get(path Text)'), `unexpected @get hover: ${attrHoverResp.result.contents.value}`);
+    assert.ok(attrHoverResp.result.contents.value.includes('pub attr web.get(path Text)'), `unexpected @web.get hover: ${attrHoverResp.result.contents.value}`);
 
-    // Go to definition on `@get` MUST jump to `pub attr get(path Text)` in std/web/app.taut!
+    // Go to definition on `@web.get` MUST jump to `pub attr web.get(path Text)` in std/web/app.taut!
     const attrDefP = rpc.waitFor((m) => m.id === 31);
     rpc.send({
       jsonrpc: '2.0',
@@ -168,7 +168,7 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
       params: { textDocument: { uri }, position: { line: getAttrLine, character: 2 } },
     });
     const attrDefResp = await attrDefP;
-    assert.ok(attrDefResp.result && attrDefResp.result.uri.endsWith('/std/web/app.taut'), `expected @get -> std/web/app.taut, got ${JSON.stringify(attrDefResp.result)}`);
+    assert.ok(attrDefResp.result && attrDefResp.result.uri.endsWith('/std/web/app.taut'), `expected @web.get -> std/web/app.taut, got ${JSON.stringify(attrDefResp.result)}`);
 
     // Go to definition on `mount_annotated_routes!()` MUST jump to `pub comptime fn mount_annotated_routes` in std/web/app.taut!
     const mountLine = text.split('\n').findIndex((l) => l.trim().startsWith('mount_annotated_routes!()'));
@@ -206,20 +206,20 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
     const compResp = await compP;
     assert.ok(compResp.result.some((c) => c.label === 'build_app'));
 
-    // LSP 1.5: GPU `@kernel` + `@gpu_graph` CodeLens & Z3 Counterexample Quick Fix!
+    // LSP 1.5: GPU `@gpu.kernel` + `@gpu.graph` CodeLens & Z3 Counterexample Quick Fix!
     const gpuUri = 'file:///tmp/vscode_smoke_gpu.taut';
     const gpuText = [
-      '@kernel("elementwise")',
+      '@gpu.kernel("elementwise")',
       'pub pure fn add_b(x List[Float32], b List[Float32], inout out List[Float32], n UInt32) {',
       '    let i = gpu_global_id_x() as Int',
       '    if i < (n as Int) { out[i] = x[i] + b[i] }',
       '}',
-      '@kernel("elementwise")',
+      '@gpu.kernel("elementwise")',
       'pub pure fn relu_k(x List[Float32], inout out List[Float32], n UInt32) {',
       '    let i = gpu_global_id_x() as Int',
       '    if i < (n as Int) { let v = x[i]; out[i] = if v > (0.0 as Float32) { v } else { 0.0 as Float32 } }',
       '}',
-      '@gpu_graph',
+      '@gpu.graph',
       'pub pure fn fused_g(x List[Float32], b List[Float32], n UInt32) List[Float32] {',
       '    var t List[Float32] = list_filled(16, 0.0 as Float32)',
       '    var o List[Float32] = list_filled(16, 0.0 as Float32)',
@@ -239,8 +239,8 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
     rpc.send({ jsonrpc: '2.0', id: 40, method: 'textDocument/codeLens', params: { textDocument: { uri: gpuUri } } });
     const lensResp = await lensP;
     assert.ok(
-      lensResp.result.some((l) => l.command.title.includes('@gpu_graph') && l.command.title.includes('add_b__fused__relu_k')),
-      `expected @gpu_graph fusion CodeLens, got: ${JSON.stringify(lensResp.result)}`
+      lensResp.result.some((l) => l.command.title.includes('@gpu.graph') && l.command.title.includes('add_b__fused__relu_k')),
+      `expected @gpu.graph fusion CodeLens, got: ${JSON.stringify(lensResp.result)}`
     );
 
     const badUri = 'file:///tmp/vscode_smoke_bad.taut';

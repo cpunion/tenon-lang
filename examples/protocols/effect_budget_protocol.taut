@@ -137,7 +137,7 @@ pub record EffectBudget {
     attempt_seq Int
     rsv_status RsvStatus
     rsv_settled Bool
-    ghost ever_settled Bool
+    @ghost ever_settled Bool
     rsv_hold Int
     available Int
     outbox set.Set[Int]
@@ -220,7 +220,7 @@ impl ops.StateMachine for EffectBudget {
     type Event = EffectEvent
     type Rejection = EffectReject
 
-    @strict_match
+    @verify.strict_match
     pub pure fn step(self, event EffectEvent) Result[EffectBudget, EffectReject] {
         match event {
             CommitEffect => {
@@ -707,7 +707,7 @@ pub pure fn witness_unknown_settled(s EffectBudget) Bool {
 
 // --- Exhaustive Shared-MIR Model Checking Registrations ---
 
-@model_check(
+@verify.model_check(
     init = init_eb_safe,
     events = eb_events,
     invariants = [
@@ -738,7 +738,7 @@ pub pure fn witness_unknown_settled(s EffectBudget) Bool {
 pub pure fn verify_effect_budget_safe() Bool { true }
 
 // Negative control #1: AllowReopenSettled = true -> catches `settled_reservation_never_reopens`!
-@model_check(
+@verify.model_check(
     baseline = verify_effect_budget_safe,
     init = init_eb_reopen_bug,
     events = eb_events,
@@ -754,7 +754,7 @@ pub pure fn verify_effect_budget_safe() Bool { true }
 pub pure fn verify_effect_budget_reopen_settled_bug_caught() Bool { true }
 
 // Negative control #2: AllowDuplicateSettle = true -> catches `ledger_sum_exact` via crash redelivery!
-@model_check(
+@verify.model_check(
     baseline = verify_effect_budget_safe,
     init = init_eb_dup_settle_bug,
     events = eb_events,
@@ -770,7 +770,7 @@ pub pure fn verify_effect_budget_duplicate_settle_bug_caught() Bool { true }
 
 // Negative control #3: Downgrading `SF(FlushMarkSettled)` to `WF(FlushMarkSettled)` MUST fail liveness
 // via the SIGKILL crash cutpoint cycle `FlushSettle -> CrashAfterSettleBeforeMark`!
-@model_check(
+@verify.model_check(
     init = init_eb_safe,
     events = eb_events,
     invariants = [balance_conservation],

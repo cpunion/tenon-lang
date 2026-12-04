@@ -40,13 +40,13 @@ pub pure fn lcm(a Int, b Int) NonNegative {
 }
 
 /// Returns `true` iff `n` is a strictly positive power of two.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_pow2(n Int) Bool {
     n > 0 && (n & (n - 1)) == 0
 }
 
 /// Smallest power of two `>= max(1, n)` (clamped before signed 64-bit overflow).
-@no_heap_alloc
+@mem.no_heap
 pub pure fn next_pow2(n Int) Positive {
     if n <= 1 {
         return 1
@@ -59,7 +59,7 @@ pub pure fn next_pow2(n Int) Positive {
 }
 
 /// Floor base-2 logarithm `floor(log2(n))` for `n >= 1`.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn ilog2(n Positive) NonNegative {
     var x Int = n
     var k = 0
@@ -71,7 +71,7 @@ pub pure fn ilog2(n Positive) NonNegative {
 }
 
 /// Integer exponentiation `base^exp` via binary exponentiation (O(log exp)).
-@no_heap_alloc
+@mem.no_heap
 pub pure fn ipow(base Int, exp NonNegative) Int {
     var res = 1
     var b = base
@@ -89,7 +89,7 @@ pub pure fn ipow(base Int, exp NonNegative) Int {
 }
 
 /// Ceiling integer division for non-negative `a` and positive `b`.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn div_ceil(a NonNegative, b Positive) NonNegative {
     if a == 0 {
         return 0
@@ -98,7 +98,7 @@ pub pure fn div_ceil(a NonNegative, b Positive) NonNegative {
 }
 
 /// Euclidean floor division `floor(a / b)` for positive divisor `b`.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn div_floor(a Int, b Positive) Int {
     if a >= 0 {
         a / b
@@ -108,7 +108,7 @@ pub pure fn div_floor(a Int, b Positive) Int {
 }
 
 /// Euclidean remainder in `[0, b)` for positive divisor `b`.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn mod_euclid(a Int, b Positive) NonNegative
     ensures result < b
 {
@@ -121,25 +121,25 @@ pub pure fn mod_euclid(a Int, b Positive) NonNegative
 }
 
 /// Overflow-safe integer midpoint `(a + b) / 2` rounded toward `a`.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn midpoint(a Int, b Int) Int {
     (a & b) + ((a ^ b) >> 1)
 }
 
 /// Hardware population count (number of set 1-bits in 64-bit integer).
-@no_heap_alloc
+@mem.no_heap
 pub pure fn bit_count(x Int) NonNegative {
     clamp_non_neg(popcnt(x))
 }
 
 /// Hardware count of leading zero bits in 64-bit integer.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn leading_zeros(x Int) NonNegative {
     clamp_non_neg(clz(x))
 }
 
 /// Hardware count of trailing zero bits in 64-bit integer.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn trailing_zeros(x Int) NonNegative {
     clamp_non_neg(ctz(x))
 }
@@ -148,7 +148,7 @@ pub pure fn trailing_zeros(x Int) NonNegative {
 // Overloaded & Variadic Scalar/Sequence Math (Static Contracts + Zero Overhead)
 // ---------------------------------------------------------------------------
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn abs(n Int) Int
     ensures result >= 0
 {
@@ -161,12 +161,12 @@ pub pure fn abs(n Int) Int
     n
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn abs(x Float) Float {
     if x < 0.0 { -x } else { x }
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn min(a Int, b Int) Int
     ensures result <= a && result <= b
 {
@@ -183,7 +183,7 @@ pub pure fn min(first Int, ...rest Int) Int {
     best
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn min(a Float, b Float) Float {
     if a <= b { a } else { b }
 }
@@ -198,7 +198,7 @@ pub pure fn min(first Float, ...rest Float) Float {
     best
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn max(a Int, b Int) Int
     ensures result >= a && result >= b
 {
@@ -215,7 +215,7 @@ pub pure fn max(first Int, ...rest Int) Int {
     best
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn max(a Float, b Float) Float {
     if a >= b { a } else { b }
 }
@@ -230,7 +230,7 @@ pub pure fn max(first Float, ...rest Float) Float {
     best
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn clamp(x Int, lo Int, hi Int) Int
     requires lo <= hi
     ensures result >= lo && result <= hi
@@ -244,7 +244,7 @@ pub pure fn clamp(x Int, lo Int, hi Int) Int
     x
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn clamp(x Float, lo Float, hi Float) Float
     requires lo <= hi
 {
@@ -257,39 +257,39 @@ pub pure fn clamp(x Float, lo Float, hi Float) Float
     }
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn lerp(a Float, b Float, t Float) Float {
     a + (b - a) * t
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn approx_eq(a Float, b Float, eps Float) Bool {
     abs(a - b) <= eps
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn deg_to_rad(deg Float) Float {
     deg * (PI / 180.0)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn rad_to_deg(rad Float) Float {
     rad * (180.0 / PI)
 }
 
 /// Pure-Taut Newton-Raphson square root statically guarded against negative/NaN inputs (`NonNegFloat`).
-@no_heap_alloc
+@mem.no_heap
 pub pure fn sqrt(x NonNegFloat) Float {
     sqrt_nonnegative_float(x)
 }
 
 /// Overloaded square root for non-negative integers (`NonNegative`).
-@no_heap_alloc
+@mem.no_heap
 pub pure fn sqrt(n NonNegative) Float {
     sqrt_nonnegative_float(int_to_float(n))
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn floor(x Float) Float {
     if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
@@ -299,12 +299,12 @@ pub pure fn floor(x Float) Float {
     if x < tf { tf - 1.0 } else { tf }
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn floor(n Int) Int {
     n
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn ceil(x Float) Float {
     if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
@@ -314,12 +314,12 @@ pub pure fn ceil(x Float) Float {
     if x > tf { tf + 1.0 } else { tf }
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn ceil(n Int) Int {
     n
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn round(x Float) Float {
     if !is_finite(x) || x >= 4503599627370496.0 || x <= -4503599627370496.0 {
         return x
@@ -334,7 +334,7 @@ pub pure fn round(x Float) Float {
     }
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn round(n Int) Int {
     n
 }

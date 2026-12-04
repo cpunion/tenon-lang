@@ -48,7 +48,7 @@ flowchart TD
 | **3. 八边形/差分域（Octagon）** | $\pm x \pm y \le c$ | `a <= b`、`i < xs.len`、`start <= end`、数组越界消除、锁序格 `Next > Held` | $O(k^2)$（局部变量分簇） |
 | **4. 有界纯函数求值（CTFE）** | 对已知实参/有限域展开 `pure` 函数 | `Date { year = 2024, month = 2, day = 29 }` 算出 `29`；字面量正则校验；`ensures` 摘要替换 | 固定步数预算 |
 
-支持热点函数显式标注 `@checkfree`：强制要求函数内全部数组越界、除零与溢出检查被 L0/L1 消除，否则编译报错。
+支持热点函数显式标注 `@verify.checkfree`：强制要求函数内全部数组越界、除零与溢出检查被 L0/L1 消除，否则编译报错。
 
 ### 3.2 L1 — 常驻增量 SMT 引擎（10–200 ms，全模式严格 Fail-Closed）
 
@@ -56,7 +56,7 @@ flowchart TD
 
 1. **理论切片与 Canonical VC Hash 缓存**：只编码当前证明目标的可达依赖闭包；alpha-规约化后取 SHA-256 缓存，改注释或无关函数 100% 命中。
 2. **确定性预算**：基于逻辑步数上限 `rlimit`（而非墙钟超时）保证三平台 CI 构建 100% 确定性；通过常驻增量 `push`/`pop` 会话复用 Z3/CVC5 进程。
-3. **严格 Fail-Closed（[ADR-0001 D05](adr/0001-architecture-decisions.md)）**：所有 `ensures`、精化构造、演化兼容性与 `@checkfree` 在全模式（含开发期与 CI）遇到 `UNKNOWN` / `RLIMIT` 一律拒绝构建；严格区分四级证据标签 `proved` / `checked` / `tested` / `assumed`。
+3. **严格 Fail-Closed（[ADR-0001 D05](adr/0001-architecture-decisions.md)）**：所有 `ensures`、精化构造、演化兼容性与 `@verify.checkfree` 在全模式（含开发期与 CI）遇到 `UNKNOWN` / `RLIMIT` 一律拒绝构建；严格区分四级证据标签 `proved` / `checked` / `tested` / `assumed`。
 4. **源码级可解释反例**：
    ```text
    error[V1004]: postcondition `ensures` may be violated
@@ -77,11 +77,13 @@ flowchart TD
 
 ```taut,ignore
 // L2-a 示例：排序完整规约（MVS + inout 独占，零全局堆帧条件与别名干扰！）
-pub ghost pure fn is_sorted(xs Slice[Int64]) Bool {
+@ghost
+pub pure fn is_sorted(xs Slice[Int64]) Bool {
     forall i USize where i + 1 < xs.len => xs[i] <= xs[i + 1]
 }
 
-pub ghost pure fn is_permutation(a Slice[Int64], b Slice[Int64]) Bool {
+@ghost
+pub pure fn is_permutation(a Slice[Int64], b Slice[Int64]) Bool {
     a.len == b.len && (forall v Int64 => count(a, v) == count(b, v))
 }
 

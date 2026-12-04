@@ -17,7 +17,7 @@ import std.ui.vdom as vd
 import std.ui.openui
 import std.ui.tui
 
-@c_src("../../std/os/term_shim.c")
+@ffi.c_src("../../std/os/term_shim.c")
 extern "C" {
     fn tn_term_enter_raw() Int
     fn tn_term_leave_raw() Int

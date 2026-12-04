@@ -15,13 +15,13 @@ import std.sync.sync.{thread_start, ORDER_SEQ_CST}
 import std.text.text.{int_to_text}
 import webapp.models.user.{UserId, UserAge, CreateUserReq, UserDto}
 
-@get("/health")
+@web.get("/health")
 pub fn health_handler(ctx Context) HttpResponse {
     let mode = comptime { config("env") }
     ctx.json_raw(200, "{\"status\":\"ok\",\"env\":\"" ++ mode ++ "\"}")
 }
 
-@get("/users/:id")
+@web.get("/users/:id")
 pub fn get_user_handler(ctx Context) HttpResponse {
     match ctx.param_int("id") {
         Some(raw_id) => {
@@ -37,7 +37,7 @@ pub fn get_user_handler(ctx Context) HttpResponse {
     }
 }
 
-@post("/users")
+@web.post("/users")
 pub fn create_user_handler(ctx Context) HttpResponse {
     match ctx.json_body[CreateUserReq]() {
         Ok(req) => {
@@ -49,7 +49,7 @@ pub fn create_user_handler(ctx Context) HttpResponse {
     }
 }
 
-@get("/files/*filepath")
+@web.get("/files/*filepath")
 pub fn files_handler(ctx Context) HttpResponse {
     let fp = match ctx.param("filepath") {
         Some(p) => p

@@ -4,54 +4,46 @@
 //   - Branch-Aware Turn DAG for Interrupt / Steer (P0) / Followup (P1)
 //   - Zero-DB-Write Volatile `ActiveTurnStream`
 //   - Anti-Join `SessionMsgList` overlay (zero duplicate bubbles on commit handoff)
-//   - Compiled Web `coalesce_window(33 ms)` + Telegram `1200ms` throttle + Email Dead-Stream Elimination
+//   - Compiled Web `coalesce_ms = 33` + Telegram `1200ms` throttle + Email Dead-Stream Elimination
 
-@evolve("dast.AgentSession")
-@partition(key = session_id, writer = SingleFenced)
-@reconciled(fencing = exec_epoch)
+@evolve.schema("dast.AgentSession")
+@sync.partition(key = "session_id", writer = "SingleFenced")
+@sync.reconciled(fencing = "exec_epoch")
 pub record AgentSession {
-    @field(1) session_id Text
+    @evolve.field(1) session_id Text
 
-    @axis(Intent) @field(2) active_branch Int64 where self >= 1
-    @axis(Intent) @field(3) conv_gen      Int64 where self >= 1
-    @axis(Execution) @field(4) exec_epoch Int64 where self >= 0
+    @sync.axis("Intent")    @evolve.field(2) active_branch Int64 where self >= 1
+    @sync.axis("Intent")    @evolve.field(3) conv_gen      Int64 where self >= 1
+    @sync.axis("Execution") @evolve.field(4) exec_epoch    Int64 where self >= 0
 }
 
-@stream(durability = Volatile, db_writes = 0, slow_consumer = DropAndResync)
-pub stream ActiveTurnStream(session_id Text) Text {
-    fenced_by = exec_epoch
-    lineage = active_branch
+@sync.stream(durability = "Volatile", db_writes = 0, slow_consumer = "DropAndResync", fenced_by = "exec_epoch", lineage = "active_branch")
+pub record ActiveTurnStream {
+    session_id Text
+    delta      Text
 }
 
-@sync_view("session.msg_list")
-pub reactive view SessionMsgList(session_id Text) {
-    durability = Reconstructible
-    bounds = {
-        max_items = 50 turns
-        max_payload = 16 MiB
-        max_frame = 4 MiB
-        journal_budget = 16 MiB
-        offline_recovery = BoundedReset
-    }
-    let history = committed_turns(session_id)
-    let live = active_overlay(session_id)
-    output anti_join(history, live)
+@sync.view(
+    "session.msg_list",
+    durability = "Reconstructible",
+    max_items = 50 turns,
+    max_payload = 16 MiB,
+    max_frame = 4 MiB,
+    journal_budget = 16 MiB,
+    offline_recovery = "BoundedReset",
+    anti_join = true
+)
+pub record SessionMsgList {
+    session_id Text
 }
 
-@client_binding(target = Web)
-pub subscriber SessionChatStore(session_id Text) {
-    bind view = SessionMsgList(session_id)
-    pacing {
-        live.delta = coalesce_window(33 ms)
-        cards = debounce(100 ms)
-    }
-    local_storage {
-        persist_overlay = false
-    }
+@sync.client(target = "Web", bind = "SessionMsgList", coalesce_ms = 33, debounce_cards_ms = 100, persist_overlay = false)
+pub record SessionChatStore {
+    session_id Text
 }
 
-@channel_binding("telegram", supports_edit = true, max_bytes = 4096, rate_limit_ms = 1200)
-@channel_binding("email", supports_edit = false)
-pub subscriber OutboundChannelSink(session_id Text) {
-    bind view = SessionMsgList(session_id)
+@sync.channel("telegram", bind = "SessionMsgList", supports_edit = true, max_bytes = 4096, rate_limit_ms = 1200)
+@sync.channel("email", bind = "SessionMsgList", supports_edit = false)
+pub record OutboundChannelSink {
+    session_id Text
 }

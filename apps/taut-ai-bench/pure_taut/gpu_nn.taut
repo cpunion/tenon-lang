@@ -1,8 +1,8 @@
 // apps/taut-ai-bench/pure_taut/gpu_nn.taut
 // 100% Pure-Taut PyTorch / Candle / MLX-Style Composable GPU Neural Network Framework (`taut.nn`)
 //
-// Zero runtime overhead over raw Metal `@kernel` dispatches:
-//   - `GpuContext`: holds compiled `@kernel` MSL pipelines, O(1) 256B-aligned `ArenaAlloc` scratch pool,
+// Zero runtime overhead over raw Metal `@gpu.kernel` dispatches:
+//   - `GpuContext`: holds compiled `@gpu.kernel` MSL pipelines, O(1) 256B-aligned `ArenaAlloc` scratch pool,
 //     Split-K scratch, and active PagedAttention KV cache / execution regime (`EXEC_DECODE_B1`, `EXEC_DECODE_BATCH`, `EXEC_PREFILL`)
 //   - `pub interface GpuModule { fn forward(self, inout ctx GpuContext, x GpuTensor) GpuTensor }`
 //   - Composable Containers:

@@ -3,7 +3,7 @@
 // Directly mirrors `dast-os-kernel/formal/tla/LeaseFence.tla` — with ZERO spec-code drift:
 // the exact same production `LeaseFence::step(self, event)` function is:
 //   1. Typechecked & contract-verified by `taut check` (including `record where` invariants)
-//   2. Exhaustively model-checked over shared `taut-mir` semantics by `@model_check`
+//   2. Exhaustively model-checked over shared `taut-mir` semantics by `@verify.model_check`
 //   3. Compiled natively by Cranelift JIT and LLVM AOT (`replay(...)`) to replay any counterexample!
 
 import std.core.types
@@ -121,7 +121,7 @@ impl ops.StateMachine for LeaseFence {
     type Event = LeaseEvent
     type Rejection = LeaseReject
 
-    @strict_match
+    @verify.strict_match
     pub pure fn step(self, event LeaseEvent) Result[LeaseFence, LeaseReject] {
         match event {
             Expire => {
@@ -262,7 +262,7 @@ pub pure fn eventual_terminal(s LeaseFence) Bool {
 
 // --- Exhaustive Shared-MIR Model Checking Registrations ---
 
-@model_check(
+@verify.model_check(
     init = init_safe,
     events = all_events,
     invariants = [no_stale_commit, no_terminal_resurrection, epoch_monotonic, finished_within_workers],
@@ -273,7 +273,7 @@ pub pure fn eventual_terminal(s LeaseFence) Bool {
 )
 pub pure fn verify_lease_fence_safe() Bool { true }
 
-@model_check(
+@verify.model_check(
     init = init_safe,
     events = all_events,
     invariants = [no_stale_commit, no_terminal_resurrection],
@@ -283,7 +283,7 @@ pub pure fn verify_lease_fence_safe() Bool { true }
 )
 pub pure fn verify_lease_fence_unfair_liveness_fails() Bool { true }
 
-@model_check(
+@verify.model_check(
     baseline = verify_lease_fence_safe,
     init = init_no_epoch,
     events = all_events,
@@ -293,7 +293,7 @@ pub pure fn verify_lease_fence_unfair_liveness_fails() Bool { true }
 )
 pub pure fn verify_lease_fence_no_epoch_fence() Bool { true }
 
-@model_check(
+@verify.model_check(
     baseline = verify_lease_fence_safe,
     init = init_no_run,
     events = all_events,

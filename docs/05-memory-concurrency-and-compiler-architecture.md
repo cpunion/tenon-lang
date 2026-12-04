@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 - **绝不因优化失败而拒绝用户程序**：当某个缓冲区在递归中增长或被逃逸闭包捕获时，编译器自动、语义透明地交由 **Tier 3（Perceus RC + 原地复用）** 处理，普通业务代码享受 100% 语言自由度；
-- **热点确定性硬契约（`@no_heap_alloc` / `@fip`）**：对性能关键路径（编解码、协议解析、交易撮合、帧合并器），开发者可显式标注 `@no_heap_alloc` 或 `@fip`（Fully In-Place）——编译器强制证明所有分配均落在 Tier 1/Tier 2 或 Perceus 确定性原地复用，**违反即硬编译报错（绝不像 Koka 那样仅报警告）**；
+- **热点确定性硬契约（`@mem.no_heap` / `@mem.fip`）**：对性能关键路径（编解码、协议解析、交易撮合、帧合并器），开发者可显式标注 `@mem.no_heap` 或 `@mem.fip`（Fully In-Place）——编译器强制证明所有分配均落在 Tier 1/Tier 2 或 Perceus 确定性原地复用，**违反即硬编译报错（绝不像 Koka 那样仅报警告）**；
 - **长期可变循环图显式边界 `Store[T]`**：需要表达 DOM/AST 编辑器、ECS 或长寿命带环对象图时，使用 `Store[T]` + **不可回绕代次句柄 `Handle[StoreTag, T]`**（耗尽代次即冻结槽位，彻底修复 Goose 池的 ABA 身份漏洞）+ **短访问阶段 `phase(store)`**（延迟提交删除/压缩，静态禁止视图逃逸或在 `phase` 内 `.await` 挂起）。
 
 ### 1.3 资源清理与内存回收正交解耦
@@ -75,7 +75,7 @@ flowchart LR
 ```mermaid
 flowchart LR
     SRC[".taut 源文件 (loom/Go 风格)\n+ taut.evolution.lock"] --> LEX["无损容错 Parser (Salsa Query)"]
-    LEX --> HIR["HIR (名称/可见性/@evolve 身份)"]
+    LEX --> HIR["HIR (名称/可见性/@evolve.schema 身份)"]
     HIR --> THIR["THIR (精化类型/效应/线性令牌)"]
     THIR --> VIR["VIR (Verification & Protocol IR)\n• L0 <1ms 抽象域  • L1 增量 SMT\n• L2-a Ghost/Lemma  • L2-b 双引擎 modelcheck"]
     THIR --> EVO["Evolution Engine\n(SMT 兼容矩阵 / 双向透镜 / 能力子集)"]
@@ -102,12 +102,12 @@ flowchart LR
 - **门禁**：独占 `List` 转换基准插桩验证 **0 次多余堆拷贝**，共享快照写入自动 COW；递归构建变长树与逃逸闭包全通过（验证彻底消除 Goose 限制）；100+ 负控用例 100% 拒绝。
 
 ### M2 — 双层演化引擎 + 双引擎协议模型检验（8–10 周）
-- **交付**：`@evolve` / `@field(N)` + `taut.evolution.lock` + Build Receipt；`taut evolve check`（Storage/Wire/API 三维 SMT 兼容矩阵 + 残差域 $\Delta$ + 少版本化能力子集推导）；一等 `evolution V1 <-> V2` 双向透镜四定律证明；**`taut modelcheck` 双引擎**（内置 Rust 有界状态探索器 + 一等 TLA+/Quint 导出 + 自动负控变异 + 实跑轨迹精化核验）。
+- **交付**：`@evolve.schema` / `@evolve.field(N)` + `taut.evolution.lock` + Build Receipt；`taut evolve check`（Storage/Wire/API 三维 SMT 兼容矩阵 + 残差域 $\Delta$ + 少版本化能力子集推导）；一等 `evolution V1 <-> V2` 双向透镜四定律证明；**`taut modelcheck` 双引擎**（内置 Rust 有界状态探索器 + 一等 TLA+/Quint 导出 + 自动负控变异 + 实跑轨迹精化核验）。
 - **门禁**：端到端跑通 `Order`（`amount >= 0` → `> 0` + `note`）升级/降级保留/新写入/故障恢复/再升级全链路；自动发现 `Date` 百年闰年修复反例 `1900-02-29`；用 `taut modelcheck` 验证标准库 `AttemptProtocol` 与 `FencedExecution` 切片并自动命中全部变异负控。
 
 ### M3 — 透明 Tier-2 区域优化 + `Store[T]` + 通用同步微内核 + 多端 Wasm/Native & LLVM Release（10–12 周）
-- **交付**：透明 Tier-2 分块池化 Slab Arena 优化 + 硬报错 `@no_heap_alloc`/`@fip` + `Store[T]/Handle/phase`；标准库极简通用 `std.reconcile` & `std.sync`（分片单写者 + 双端硬 Fencing + 不可变 Turn DAG + 4 种可扩展 `SyncArchetype` + 声明式 `SessionMsgList` 响应式流与 `pacing`/`debounce`）；LLVM Release 后端 + Web Wasm/TS & Native Swift/Kotlin 单源构建。
-- **门禁**：热点解析流水线开启 `@no_heap_alloc` 实现工作区间 0 `malloc`；Release 执行追平 C/Rust（≤ 5%），Dev 单文件增量构建追平 Go/Zig（< 200ms）；端到端跑通多节点并发 `AgentSession`（双 Worker 抢占硬 Fencing 拦截 + `Interrupt` 切分支 + `LLM 流 → msg_list` Anti-Join 无闪烁交接 + Web Wasm 33ms 帧合并 + 模拟 IM 渠道节流与死流消除）。
+- **交付**：透明 Tier-2 分块池化 Slab Arena 优化 + 硬报错 `@mem.no_heap`/`@mem.fip` + `Store[T]/Handle/phase`；标准库极简通用 `std.reconcile` & `std.sync`（分片单写者 + 双端硬 Fencing + 不可变 Turn DAG + 4 种可扩展 `SyncArchetype` + 声明式 `SessionMsgList` 响应式流与 `pacing`/`debounce`）；LLVM Release 后端 + Web Wasm/TS & Native Swift/Kotlin 单源构建。
+- **门禁**：热点解析流水线开启 `@mem.no_heap` 实现工作区间 0 `malloc`；Release 执行追平 C/Rust（≤ 5%），Dev 单文件增量构建追平 Go/Zig（< 200ms）；端到端跑通多节点并发 `AgentSession`（双 Worker 抢占硬 Fencing 拦截 + `Interrupt` 切分支 + `LLM 流 → msg_list` Anti-Join 无闪烁交接 + Web Wasm 33ms 帧合并 + 模拟 IM 渠道节流与死流消除）。
 
 ### M4 — 生态固化、极小证明核验内核与自举评估
 - 探索将关键 L1/L2 证明导出至极小独立核验内核；包管理器深度集成 `taut evolve check`；在多个生产级服务验证核心稳定后，评估分阶段自举。

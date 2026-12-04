@@ -106,7 +106,7 @@ impl GameWorld {
         updated
     }
 
-    /// Broad-phase pairwise AABB collision count across active entities (calls `@no_heap_alloc` kernel).
+    /// Broad-phase pairwise AABB collision count across active entities (calls `@mem.no_heap` kernel).
     pub pure fn count_aabb_collisions(self) types.NonNegative {
         var hits types.NonNegative = 0
         let n = len(self.entities)
@@ -148,23 +148,23 @@ pub record RenderPassSpec {
     clear_b  Float
 }
 
-pub attr ecs_system(stage Text)
+pub attr game.ecs_system(stage Text)
 
-@ecs_system("fixed_update")
+@game.ecs_system("fixed_update")
 pub fn sys_integrate_physics(inout w GameWorld, dt Float) types.NonNegative
     requires dt >= 0.0
 {
     w.step_physics(dt)
 }
 
-@ecs_system("collision")
+@game.ecs_system("collision")
 pub pure fn sys_broadphase_aabb(w GameWorld) types.NonNegative {
     w.count_aabb_collisions()
 }
 
 /// Pure-Taut compile-time ECS system schedule reflection built via generic `fns_with_attr("ecs_system")`.
 pub comptime fn build_ecs_schedule_manifest() Text {
-    let syss = fns_with_attr("ecs_system")
+    let syss = fns_with_attr("game.ecs_system")
     var names = ""
     var i = 0
     while i < len(syss) {

@@ -3,31 +3,31 @@
 import std.core.ops
 import std.text.builder
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_open(filename Ptr[UInt8], pp_db MutPtr[MutPtr[CVoid]]) CInt
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_close(db MutPtr[CVoid]) CInt
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_exec(db MutPtr[CVoid], sql Ptr[UInt8], cb Ptr[CVoid], arg MutPtr[CVoid], err_out MutPtr[MutPtr[UInt8]]) CInt
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_prepare_v2(db MutPtr[CVoid], sql Ptr[UInt8], nbyte CInt, pp_stmt MutPtr[MutPtr[CVoid]], pz_tail MutPtr[Ptr[UInt8]]) CInt
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_step(stmt MutPtr[CVoid]) CInt
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_column_int64(stmt MutPtr[CVoid], col CInt) Int64
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_column_text(stmt MutPtr[CVoid], col CInt) Ptr[UInt8]
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_finalize(stmt MutPtr[CVoid]) CInt
 
-@link("sqlite3")
+@ffi.link("sqlite3")
 extern "C" fn sqlite3_changes(db MutPtr[CVoid]) CInt
 
 pub const SQLITE_OK   Int = 0

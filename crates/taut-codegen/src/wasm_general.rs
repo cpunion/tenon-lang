@@ -57,7 +57,7 @@ pub fn compile_program_to_wasm(program: &Program) -> Result<Vec<u8>, String> {
     let mut fns: Vec<&FnDecl> = Vec::new();
     for item in &prepared.program.items {
         if let Item::Fn(f) = item {
-            if !f.is_ghost && !f.is_async && !f.is_test && f.type_params.is_empty() {
+            if !f.is_ghost && !f.is_evolution_lens_fn() && !f.is_async && !f.is_test && f.type_params.is_empty() {
                 fns.push(f);
             }
         }

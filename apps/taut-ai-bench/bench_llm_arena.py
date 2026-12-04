@@ -4,7 +4,7 @@ apps/taut-ai-bench/bench_llm_arena.py
 All-Star LLM Serving Benchmark Arena (Apple Silicon Metal)
 
 Apples-to-apples OpenAI-compatible HTTP/1.1 + SSE streaming benchmark comparing:
-  1. 100% Pure-Taut (`taut-vllm`)  — single ~482 KiB binary, @kernel MSL, PagedAttention + Continuous Batching + Radix Prefix Cache
+  1. 100% Pure-Taut (`taut-vllm`)  — single ~482 KiB binary, @gpu.kernel MSL, PagedAttention + Continuous Batching + Radix Prefix Cache
   2. llama.cpp (`llama-server`)      — C++ GGML Metal, -np 16 parallel slots, exact same GGUF
   3. Ollama (`0.19.0`)               — local `llama32-1b-q8` created from exact same GGUF
   4. mistral.rs (`0.9.5`)            — Rust + Candle + Metal + PagedAttention, exact same GGUF

@@ -58,7 +58,7 @@ pub struct CheckReport {
     /// Resolved display type name for every `refine_cast[T](x)` call (`T` vs `Result[T, Text]`).
     #[serde(default)]
     pub refine_cast_types: BTreeMap<usize, String>,
-    /// Unified verified middle-end IR facts (bounds elision, overflow-free ops, Tier-2 escape analysis, `@fip`).
+    /// Unified verified middle-end IR facts (bounds elision, overflow-free ops, Tier-2 escape analysis, `@mem.fip`).
     #[serde(default)]
     pub mir: VerifiedMir,
 }
@@ -368,7 +368,7 @@ pub fn emit_repro_test_from_diagnostics(
             format!("repro_counterexample_{}", count)
         };
 
-        out.push_str(&format!("test fn {}() {{\n", fn_test_name));
+        out.push_str(&format!("@test fn {}() {{\n", fn_test_name));
         let ce_val = |name: &str| -> Option<String> {
             d.counterexample
                 .get(name)
@@ -1143,10 +1143,10 @@ impl CheckerCtx {
                         pure_fns.entry(f.name.clone()).or_insert_with(|| f.clone());
                         pure_fn_overloads.entry(f.name.clone()).or_default().push(f.clone());
                     }
-                    if f.attrs.iter().any(|a| a.name == "no_heap_alloc") {
+                    if f.attrs.iter().any(|a| a.name == "mem.no_heap") {
                         no_heap_fns.insert(f.name.clone());
                     }
-                    if f.attrs.iter().any(|a| a.name == "fip") {
+                    if f.attrs.iter().any(|a| a.name == "mem.fip") {
                         fip_fns.insert(f.name.clone());
                     }
                     if f.is_async {
@@ -1156,6 +1156,18 @@ impl CheckerCtx {
                     fn_overloads.entry(f.name.clone()).or_default().push(f.clone());
                 }
                 _ => {}
+            }
+        }
+
+        // Register standard prelude `StateMachine` interface if not explicitly defined/imported,
+        // so standalone executable `@verify.model_check` files and doctests work without boilerplate.
+        if !interfaces.contains_key("StateMachine") {
+            if let Ok(prelude) = taut_syntax::parse(
+                "pub interface StateMachine { type Event\n type Rejection\n pure fn step(self, event Self.Event) Result[Self, Self.Rejection] }",
+            ) {
+                if let Some(Item::Interface(iface)) = prelude.items.into_iter().next() {
+                    interfaces.insert("StateMachine".into(), iface);
+                }
             }
         }
 
@@ -1843,7 +1855,7 @@ impl CheckerCtx {
             self.diagnostics.push(Diagnostic {
                 code: "E0830".into(),
                 message: format!(
-                    "`@gpu_struct` on `{}` has unsupported layout mode `{}` (expected `std140`, `std430`, or `metal`)",
+                    "`@gpu.struct` on `{}` has unsupported layout mode `{}` (expected `std140`, `std430`, or `metal`)",
                     rec.name, mode
                 ),
                 span: rec.span,
@@ -1859,14 +1871,14 @@ impl CheckerCtx {
                 self.diagnostics.push(Diagnostic {
                     code: "E0830".into(),
                     message: format!(
-                        "`@gpu_struct` record `{}` field `{}` has non-POD / heap-managed type `{}`",
+                        "`@gpu.struct` record `{}` field `{}` has non-POD / heap-managed type `{}`",
                         rec.name,
                         f.name,
                         f.ty.display_name()
                     ),
                     span: f.span,
                     notes: vec![
-                        "GPU structs must contain only POD scalar, fixed array, SimdVec, or nested `@gpu_struct` fields (zero RC pointers)".into(),
+                        "GPU structs must contain only POD scalar, fixed array, SimdVec, or nested `@gpu.struct` fields (zero RC pointers)".into(),
                     ],
                     counterexample: BTreeMap::new(),
                 });
@@ -1885,17 +1897,17 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0830".into(),
                         message: format!(
-                            "`@gpu_struct(\"std140\")` record `{}` size {}B is not 16-byte aligned",
+                            "`@gpu.struct(\"std140\")` record `{}` size {}B is not 16-byte aligned",
                             rec.name, lay.size
                         ),
                         span: rec.span,
-                        notes: vec!["add padding fields or switch to `@gpu_struct(\"std430\")`".into()],
+                        notes: vec!["add padding fields or switch to `@gpu.struct(\"std430\")`".into()],
                         counterexample: BTreeMap::new(),
                     });
                 } else {
                     self.proofs.push(ProofRecord {
                         obligation: format!(
-                            "@gpu_struct({}) POD & layout proof for `{}` ({}B, align {}B)",
+                            "@gpu.struct({}) POD & layout proof for `{}` ({}B, align {}B)",
                             mode, rec.name, lay.size, lay.align
                         ),
                         tier: ProofTier::L0Fast,
@@ -3163,7 +3175,7 @@ impl CheckerCtx {
                     _ => {}
                 }
 
-                // Effect discipline: interface `pure` / `@no_heap_alloc` / `async` MUST be honored!
+                // Effect discipline: interface `pure` / `@mem.no_heap` / `async` MUST be honored!
                 if expected.is_pure && !concrete_m.is_pure {
                     self.diagnostics.push(Diagnostic {
                         code: "E0503".into(),
@@ -3176,17 +3188,17 @@ impl CheckerCtx {
                         counterexample: BTreeMap::new(),
                     });
                 }
-                let iface_no_heap = expected.attrs.iter().any(|a| a.name == "no_heap_alloc");
-                let impl_no_heap = concrete_m.attrs.iter().any(|a| a.name == "no_heap_alloc");
+                let iface_no_heap = expected.attrs.iter().any(|a| a.name == "mem.no_heap");
+                let impl_no_heap = concrete_m.attrs.iter().any(|a| a.name == "mem.no_heap");
                 if iface_no_heap && !impl_no_heap {
                     self.diagnostics.push(Diagnostic {
                         code: "E0503".into(),
                         message: format!(
-                            "effect mismatch in `impl {} for {}`: interface method `{}` requires `@no_heap_alloc`",
+                            "effect mismatch in `impl {} for {}`: interface method `{}` requires `@mem.no_heap`",
                             iname, tname, im.name
                         ),
                         span: impl_m.span,
-                        notes: vec!["annotate the implementation with `@no_heap_alloc`".into()],
+                        notes: vec!["annotate the implementation with `@mem.no_heap`".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -3354,7 +3366,7 @@ impl CheckerCtx {
         if self.kernel_type_uses_scalar(ty, ScalarKind::F64, &mut BTreeSet::new()) {
             self.diagnostics.push(Diagnostic {
                 code: "E0844".into(),
-                message: format!("portable @kernel cannot preserve Float64 precision in `{}`", ty.display_name()),
+                message: format!("portable @gpu.kernel cannot preserve Float64 precision in `{}`", ty.display_name()),
                 notes: vec!["use Float32 operands for a single-precision kernel, or perform the Float64 operation on the host".into()],
                 span,
                 counterexample: BTreeMap::new(),
@@ -5007,6 +5019,9 @@ impl CheckerCtx {
     fn check_fn(&mut self, f: &FnDecl) {
         let named = graph_calls::named_graph_calls(f, |op| self.all_fns.get(op)
             .is_some_and(|d|d.is_pure && d.params.iter().all(|p|!p.is_inout)));
+        if f.is_evolution_lens_fn() {
+            return;
+        }
         let f = named.as_ref().unwrap_or(f);
         let prev_tp = self.cur_type_params.clone();
         let prev_bounds = self.cur_type_param_bounds.clone();
@@ -5375,10 +5390,10 @@ impl CheckerCtx {
             smt_premises.push((req.clone(), BTreeMap::new()));
         }
 
-        // 3. Static Effect, Purity & Memory Contract Checks (`async`, `pure`, `@no_heap_alloc`, `@fip`, `@arena`, Tier-2 Escape & Stack Promotion)
-        let no_heap = f.attrs.iter().any(|a| a.name == "no_heap_alloc");
-        let is_fip = f.attrs.iter().any(|a| a.name == "fip");
-        let is_arena = f.attrs.iter().any(|a| a.name == "arena");
+        // 3. Static Effect, Purity & Memory Contract Checks (`async`, `pure`, `@mem.no_heap`, `@mem.fip`, `@mem.arena`, Tier-2 Escape & Stack Promotion)
+        let no_heap = f.attrs.iter().any(|a| a.name == "mem.no_heap");
+        let is_fip = f.attrs.iter().any(|a| a.name == "mem.fip");
+        let is_arena = f.attrs.iter().any(|a| a.name == "mem.arena");
         let non_esc = if f.is_ghost {
             BTreeSet::new()
         } else {
@@ -5391,7 +5406,7 @@ impl CheckerCtx {
             .records
             .iter()
             .filter(|(_, r)| {
-                !r.attrs.iter().any(|a| a.name == "repr" || a.name == "packed")
+                !r.attrs.iter().any(|a| a.name == "ffi.repr" || a.name == "ffi.packed")
                     && r.fields.iter().all(|fl| {
                         let base = self.resolve_base_type(&fl.ty);
                         matches!(
@@ -5417,7 +5432,7 @@ impl CheckerCtx {
             self.stack_promotable_vars
                 .insert(f.name.clone(), stack_promo.clone());
         }
-        let is_checkfree = f.attrs.iter().any(|a| a.name == "checkfree");
+        let is_checkfree = f.attrs.iter().any(|a| a.name == "verify.checkfree");
         self.fn_summaries.insert(
             f.name.clone(),
             MirFnSummary {
@@ -5446,7 +5461,7 @@ impl CheckerCtx {
                 if fip_diags.is_empty() {
                     self.fip_verified_fns.insert(f.name.clone());
                     self.proofs.push(ProofRecord {
-                        obligation: format!("@fip zero-net-alloc proof for `{}`", f.name),
+                        obligation: format!("@mem.fip zero-net-alloc proof for `{}`", f.name),
                         tier: ProofTier::L0Fast,
                         span: f.span,
                     });
@@ -5472,7 +5487,7 @@ impl CheckerCtx {
                 if arena_diags.is_empty() {
                     self.arena_verified_fns.insert(f.name.clone());
                     self.proofs.push(ProofRecord {
-                        obligation: format!("@arena Tier-2 slab scope safety proof for `{}`", f.name),
+                        obligation: format!("@mem.arena Tier-2 slab scope safety proof for `{}`", f.name),
                         tier: ProofTier::L0Fast,
                         span: f.span,
                     });
@@ -5644,7 +5659,7 @@ impl CheckerCtx {
                 self.check_ensures(&f_canon, ens, None, &env, &smt_int_vars, &smt_premises, &var_types);
             }
         }
-        // 6. Post-checking contracts: `@checkfree` (E0622) and `@linear`/`@must_use` resource tokens (E0821)
+        // 6. Post-checking contracts: `@verify.checkfree` (E0622) and `@linear`/`@must_use` resource tokens (E0821)
         if !f.is_ghost {
             if is_checkfree {
                 let is_flt_expr = |e: &Expr| -> bool {
@@ -5665,7 +5680,7 @@ impl CheckerCtx {
                 if cf_diags.is_empty() {
                     self.checkfree_verified_fns.insert(f.name.clone());
                     self.proofs.push(ProofRecord {
-                        obligation: format!("@checkfree zero-runtime-checks proof for `{}`", f.name),
+                        obligation: format!("@verify.checkfree zero-runtime-checks proof for `{}`", f.name),
                         tier: ProofTier::L0Fast,
                         span: f.span,
                     });
@@ -5958,11 +5973,11 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: record allocation `{}`",
+                            "`@mem.no_heap` contract violated in `{}`: record allocation `{}`",
                             fn_name, name
                         ),
                         span: expr.span,
-                        notes: vec!["functions annotated `@no_heap_alloc` must stay strictly stack/register-only".into()],
+                        notes: vec!["functions annotated `@mem.no_heap` must stay strictly stack/register-only".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -5975,11 +5990,11 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: heap list allocation",
+                            "`@mem.no_heap` contract violated in `{}`: heap list allocation",
                             fn_name
                         ),
                         span: expr.span,
-                        notes: vec!["avoid dynamic `List` literals inside `@no_heap_alloc` functions".into()],
+                        notes: vec!["avoid dynamic `List` literals inside `@mem.no_heap` functions".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -5992,11 +6007,11 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: heap Text allocation",
+                            "`@mem.no_heap` contract violated in `{}`: heap Text allocation",
                             fn_name
                         ),
                         span: expr.span,
-                        notes: vec!["avoid dynamic `Text` allocations inside `@no_heap_alloc` functions".into()],
+                        notes: vec!["avoid dynamic `Text` allocations inside `@mem.no_heap` functions".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -6057,18 +6072,18 @@ impl CheckerCtx {
                                 }
                             }
                         }
-                        // `@no_heap_alloc` enforcement on calls!
+                        // `@mem.no_heap` enforcement on calls!
                         if no_heap {
                             if self.all_fns.contains_key(fname) {
                                 if !self.no_heap_fns.contains(fname) {
                                     self.diagnostics.push(Diagnostic {
                                         code: "E0701".into(),
                                         message: format!(
-                                            "`@no_heap_alloc` contract violated in `{}`: callee `{}` is not annotated `@no_heap_alloc`",
+                                            "`@mem.no_heap` contract violated in `{}`: callee `{}` is not annotated `@mem.no_heap`",
                                             fn_name, fname
                                         ),
                                         span: expr.span,
-                                        notes: vec![format!("annotate `{}` with `@no_heap_alloc` to call it from a no-alloc hot path", fname)],
+                                        notes: vec![format!("annotate `{}` with `@mem.no_heap` to call it from a no-alloc hot path", fname)],
                                         counterexample: BTreeMap::new(),
                                     });
                                 }
@@ -6077,7 +6092,7 @@ impl CheckerCtx {
                                     self.diagnostics.push(Diagnostic {
                                         code: "E0701".into(),
                                         message: format!(
-                                            "`@no_heap_alloc` contract violated in `{}`: `{}(...)` allocates on the heap",
+                                            "`@mem.no_heap` contract violated in `{}`: `{}(...)` allocates on the heap",
                                             fn_name, fname
                                         ),
                                         span: expr.span,
@@ -6089,7 +6104,7 @@ impl CheckerCtx {
                                 self.diagnostics.push(Diagnostic {
                                     code: "E0701".into(),
                                     message: format!(
-                                        "`@no_heap_alloc` contract violated in `{}`: enum allocation `{}(...)`",
+                                        "`@mem.no_heap` contract violated in `{}`: enum allocation `{}(...)`",
                                         fn_name, fname
                                     ),
                                     span: expr.span,
@@ -6105,7 +6120,7 @@ impl CheckerCtx {
                         self.diagnostics.push(Diagnostic {
                             code: "E0701".into(),
                             message: format!(
-                                "`@no_heap_alloc` contract violated in `{}`: `.parse(...)` allocates a Result/Record",
+                                "`@mem.no_heap` contract violated in `{}`: `.parse(...)` allocates a Result/Record",
                                 fn_name
                             ),
                             span: expr.span,
@@ -6130,7 +6145,7 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: string concatenation `++` allocates on the heap",
+                            "`@mem.no_heap` contract violated in `{}`: string concatenation `++` allocates on the heap",
                             fn_name
                         ),
                         span: expr.span,
@@ -6169,11 +6184,11 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: heap tuple allocation",
+                            "`@mem.no_heap` contract violated in `{}`: heap tuple allocation",
                             fn_name
                         ),
                         span: expr.span,
-                        notes: vec!["avoid tuple allocations inside `@no_heap_alloc` functions".into()],
+                        notes: vec!["avoid tuple allocations inside `@mem.no_heap` functions".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -6193,11 +6208,11 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: closure allocation",
+                            "`@mem.no_heap` contract violated in `{}`: closure allocation",
                             fn_name
                         ),
                         span: expr.span,
-                        notes: vec!["avoid closures inside `@no_heap_alloc` functions".into()],
+                        notes: vec!["avoid closures inside `@mem.no_heap` functions".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -6508,18 +6523,18 @@ impl CheckerCtx {
                                     counterexample: BTreeMap::new(),
                                 });
                             } else if !matches!(inferred, TypeExpr::Dyn { .. })
-                                && cur_fn.attrs.iter().any(|a| a.name == "no_heap_alloc")
+                                && cur_fn.attrs.iter().any(|a| a.name == "mem.no_heap")
                             {
                                 self.diagnostics.push(Diagnostic {
                                     code: "E0701".into(),
                                     message: format!(
-                                        "`@no_heap_alloc` contract violated in `{}`: boxing `{}` into `dyn {}` allocates",
+                                        "`@mem.no_heap` contract violated in `{}`: boxing `{}` into `dyn {}` allocates",
                                         cur_fn.name,
                                         inferred.display_name(),
                                         interface
                                     ),
                                     span: *span,
-                                    notes: vec!["use static generic parameter `[T Interface]` on `@no_heap_alloc` paths".into()],
+                                    notes: vec!["use static generic parameter `[T Interface]` on `@mem.no_heap` paths".into()],
                                     counterexample: BTreeMap::new(),
                                 });
                             }
@@ -7709,7 +7724,7 @@ impl CheckerCtx {
 
                     // 1b. Sound Canonical Counting Loop Auto-Invariant Synthesis (`0 <= i && i <= bound`):
                     // Automatically infers sound invariants for canonical loops like `var i = 0; while i < n { ...; i += 1 }`
-                    // BEFORE widening mutated variables, so `@checkfree` and bounds-check elision work effortlessly!
+                    // BEFORE widening mutated variables, so `@verify.checkfree` and bounds-check elision work effortlessly!
                     let mut cond_muts = BTreeSet::new();
                     self.collect_mutated_targets_in_expr(cond, var_types, &mut cond_muts);
                     let mut mutated = cond_muts.clone();
@@ -11138,17 +11153,17 @@ impl CheckerCtx {
                                         });
                                     }
                                 }
-                                if cur_fn.attrs.iter().any(|a| a.name == "no_heap_alloc")
-                                    && !fdecl.attrs.iter().any(|a| a.name == "no_heap_alloc")
+                                if cur_fn.attrs.iter().any(|a| a.name == "mem.no_heap")
+                                    && !fdecl.attrs.iter().any(|a| a.name == "mem.no_heap")
                                 {
                                     self.diagnostics.push(Diagnostic {
                                         code: "E0701".into(),
                                         message: format!(
-                                            "`@no_heap_alloc` contract violated in `{}`: callee `{}` is not annotated `@no_heap_alloc`",
+                                            "`@mem.no_heap` contract violated in `{}`: callee `{}` is not annotated `@mem.no_heap`",
                                             cur_fn.name, fname
                                         ),
                                         span: expr.span,
-                                        notes: vec![format!("annotate `{}` with `@no_heap_alloc` to call it from a no-alloc hot path", fname)],
+                                        notes: vec![format!("annotate `{}` with `@mem.no_heap` to call it from a no-alloc hot path", fname)],
                                         counterexample: BTreeMap::new(),
                                     });
                                 }
@@ -11878,7 +11893,7 @@ impl CheckerCtx {
             return;
         }
 
-        let strict_match = cur_fn.attrs.iter().any(|a| a.name == "strict_match");
+        let strict_match = cur_fn.attrs.iter().any(|a| a.name == "verify.strict_match");
         if strict_match {
             for arm in arms {
                 if arm.guard.is_none()
@@ -11890,12 +11905,12 @@ impl CheckerCtx {
                     self.diagnostics.push(Diagnostic {
                         code: "E0302".into(),
                         message: format!(
-                            "`@strict_match` forbids catch-all wildcard pattern on `{}`: enumerate all cases explicitly",
+                            "`@verify.strict_match` forbids catch-all wildcard pattern on `{}`: enumerate all cases explicitly",
                             base.display_name()
                         ),
                         span: arm.span,
                         notes: vec![
-                            "remove the catch-all `_` arm or remove `@strict_match` if a fallback policy is intended".into(),
+                            "remove the catch-all `_` arm or remove `@verify.strict_match` if a fallback policy is intended".into(),
                         ],
                         counterexample: BTreeMap::new(),
                     });
@@ -12499,13 +12514,13 @@ impl CheckerCtx {
                 counterexample: BTreeMap::new(),
             });
         }
-        if cur_fn.attrs.iter().any(|a| a.name == "no_heap_alloc")
-            && !mdecl.attrs.iter().any(|a| a.name == "no_heap_alloc")
+        if cur_fn.attrs.iter().any(|a| a.name == "mem.no_heap")
+            && !mdecl.attrs.iter().any(|a| a.name == "mem.no_heap")
         {
             self.diagnostics.push(Diagnostic {
                 code: "E0701".into(),
                 message: format!(
-                    "`@no_heap_alloc` contract violated in `{}`: method `{}` is not `@no_heap_alloc`",
+                    "`@mem.no_heap` contract violated in `{}`: method `{}` is not `@mem.no_heap`",
                     cur_fn.name, label
                 ),
                 span,
@@ -12971,12 +12986,12 @@ impl CheckerCtx {
                         counterexample: BTreeMap::new(),
                     });
                 } else if !matches!(actual_ty, TypeExpr::Dyn { .. })
-                    && cur_fn.attrs.iter().any(|at| at.name == "no_heap_alloc")
+                    && cur_fn.attrs.iter().any(|at| at.name == "mem.no_heap")
                 {
                     self.diagnostics.push(Diagnostic {
                         code: "E0701".into(),
                         message: format!(
-                            "`@no_heap_alloc` contract violated in `{}`: boxing `{}` into `dyn {}` allocates",
+                            "`@mem.no_heap` contract violated in `{}`: boxing `{}` into `dyn {}` allocates",
                             cur_fn.name,
                             actual_ty.display_name(),
                             interface

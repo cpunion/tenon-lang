@@ -1,12 +1,12 @@
 // packages/taut-game/render_gltf_audio.taut — PBR UBOs, Render Graph Validator, glTF 2.0 & Audio/Input
 // Combines compile-time GPU std140 UBO layout proofs (`comptime_assert`), acyclic Render Graph
-// validation, glTF 2.0 scene JSON loading, and `@no_heap_alloc` stereo audio sample mixing.
+// validation, glTF 2.0 scene JSON loading, and `@mem.no_heap` stereo audio sample mixing.
 
 import std.core.types
 import std.encoding.json
 
-/// `@repr(C)` std140 PBR Metallic-Roughness Material Uniform Block (exact 32 bytes).
-@repr(C)
+/// `@ffi.repr(C)` std140 PBR Metallic-Roughness Material Uniform Block (exact 32 bytes).
+@ffi.repr(C)
 pub record PbrMaterialUbo {
     albedo_r  Float32
     albedo_g  Float32
@@ -18,8 +18,8 @@ pub record PbrMaterialUbo {
     emissive  Float32
 }
 
-/// `@repr(C)` std140 Directional Sun Light Uniform Block (exact 32 bytes).
-@repr(C)
+/// `@ffi.repr(C)` std140 Directional Sun Light Uniform Block (exact 32 bytes).
+@ffi.repr(C)
 pub record DirLightUbo {
     dir_x     Float32
     dir_y     Float32
@@ -126,15 +126,15 @@ pub pure fn parse_gltf_summary(src Text) Result[GltfSummary, Text] {
     })
 }
 
-/// `@no_heap_alloc` stereo audio sample mixer with soft clipping to `[-1.0, 1.0]`.
-@no_heap_alloc
+/// `@mem.no_heap` stereo audio sample mixer with soft clipping to `[-1.0, 1.0]`.
+@mem.no_heap
 pub pure fn mix_audio_sample(a Float, gain_a Float, b Float, gain_b Float) Float {
     let s = a * gain_a + b * gain_b
     if s > 1.0 { 1.0 } else if s < -1.0 { -1.0 } else { s }
 }
 
-/// Zero-allocation per-frame keyboard/gamepad input snapshot (`@repr(C)` FFI-safe).
-@repr(C)
+/// Zero-allocation per-frame keyboard/gamepad input snapshot (`@ffi.repr(C)` FFI-safe).
+@ffi.repr(C)
 pub record InputFrame {
     move_x     Float32
     move_y     Float32
@@ -144,7 +144,7 @@ pub record InputFrame {
     frame_seq  UInt32
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn input_button_down(inp InputFrame, bit Int where self >= 0 && self < 32) Bool {
     (((inp.buttons as Int) >> bit) & 1) != 0
 }

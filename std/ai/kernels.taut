@@ -11,7 +11,7 @@
 
 import std.core.types
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record GpuParams {
     p0 Int32
     p1 Int32
@@ -32,7 +32,7 @@ pub record GpuParams {
 // =========================================================================
 
 // 1. Dequantize 1 row (`p0 = tok_id`, `p1 = d_model`) of Q8_0 `token_embd.weight` -> F32 `out`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q8_0(w List[UInt8], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let d_model = p.p1 as Int
@@ -51,7 +51,7 @@ pub fn k_embed_q8_0(w List[UInt8], inout out List[Float32], p GpuParams) {
 }
 
 // 1b. Batched Q8_0 Token Embedding Lookup for Prompt Prefill (`p0 = seq_len`, `p1 = d_model`)
-@kernel
+@gpu.kernel
 pub fn k_embed_q8_0_batch(
     w List[UInt8],
     tok_ids List[Int32],
@@ -78,7 +78,7 @@ pub fn k_embed_q8_0_batch(
 }
 
 // 2. Single-Barrier Single-Pass Register-Cached RMSNorm (Decode M=1 -> Float32): 1 TG of 256 threads/row!
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p GpuParams) {
     var sh = gpu_shared_f32(8)
     let row = gpu_group_id_x()
@@ -137,7 +137,7 @@ pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p Gp
 }
 
 // 2b. Single-Barrier RMSNorm (Batched Prefill -> Float16 directly for hardware MMA / Small-B GEMM!)
-@kernel
+@gpu.kernel
 pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], p GpuParams) {
     var sh = gpu_shared_f32(8)
     let row = gpu_group_id_x()
@@ -173,7 +173,7 @@ pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], 
 //    Reads 2-byte aligned `List[UInt16]` (17 UInt16s = 34 bytes/block) with FP16 1/64 prescale.
 //    Dispatch: tg=(64, 1, 1), grid=(ceil(n_rows/8), 1, 1)
 //    `p0 = n_rows`, `p1 = k_dim`, `p2 = add_out (0=write, 1=residual +=)`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q8_0_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p GpuParams) {
     let row0 = (gpu_group_id_x() * 2 + gpu_simdgroup_id()) * 4
     let n_rows = p.p0 as Int
@@ -278,7 +278,7 @@ pub fn k_q8_0_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p G
 //     Only 4 MMA acc regs/sg + 9 KB shared mem -> 13.5 ms across ALL 112 projections of Llama-3.2-1B!
 //     Dispatch: tg=(128, 1, 1), grid=(ceil(N/16), ceil(M/64), k_splits)
 //     `p0 = M`, `p1 = N`, `p2 = K (mult of 32*k_splits)`, `p3 = add_out (only if k_splits==1)`, `p4 = k_splits`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sa = gpu_shared_f16(2048)   // 64 x 32 halfs (4 KB)
     var sb = gpu_shared_f16(512)    // 16 x 32 halfs (1 KB)
@@ -391,7 +391,7 @@ pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32],
 }
 
 // 3c. Split-K Reduction: sums `k_splits` partial slices of `total = M*N` floats -> `out` (optional `add_out`)!
-@kernel
+@gpu.kernel
 pub fn k_splitk_reduce(partial List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let total = p.p0 as Int
@@ -413,7 +413,7 @@ pub fn k_splitk_reduce(partial List[Float32], inout out List[Float32], p GpuPara
 //     reading Q8_0 `UInt16` weights ONCE across all `B` sequences (~3,500+ tok/s aggregate on M4 Max!).
 //     Dispatch: tg=(128, 1, 1), grid=(ceil(N/64), ceil(M/16), k_splits)
 //     `p0 = M (batch B)`, `p1 = N (out_dim)`, `p2 = K (mult of 32*k_splits)`, `p3 = add_out (if k_splits<=1)`, `p4 = k_splits`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sa = gpu_shared_f16(512)      // 16 x 32 halfs (1 KB)
     var sb = gpu_shared_f16(2048)     // 64 x 32 halfs (4 KB)
@@ -531,7 +531,7 @@ pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
 }
 
 // 4. Fused Llama-3.2 YaRN RoPE + FP16 KV Cache Write (Decode M=1)
-@kernel(workgroup_size = (32, 1, 1))
+@gpu.kernel(workgroup_size = (32, 1, 1))
 pub fn k_rope_kv_write(
     inout q List[Float32],
     inout k List[Float32],
@@ -583,7 +583,7 @@ pub fn k_rope_kv_write(
 }
 
 // 4b. Batched Llama-3.2 YaRN RoPE + FP16 KV Cache Write for Prompt Prefill
-@kernel
+@gpu.kernel
 pub fn k_rope_kv_batch(
     inout q List[Float32],
     inout k List[Float32],
@@ -639,7 +639,7 @@ pub fn k_rope_kv_batch(
 }
 
 // 5. Zero-Barrier Simdgroup Online-Softmax GQA Attention for Decode (4 heads/TG)
-@kernel(workgroup_size = (128, 1, 1))
+@gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_gqa_attn(
     q List[Float32],
     kc List[Float16],
@@ -690,7 +690,7 @@ pub fn k_gqa_attn(
 }
 
 // 5b. Zero-Barrier Simdgroup Causal GQA Attention for Batched Prefill -> Float16 directly for `o_proj` MMA!
-@kernel
+@gpu.kernel
 pub fn k_gqa_prefill_attn(
     q List[Float32],
     kc List[Float16],
@@ -746,7 +746,7 @@ pub fn k_gqa_prefill_attn(
 // 5c. Per-Token Position YaRN RoPE in-place for Continuous Batching & Prefix-Cached Prefill
 //     `p0 = n_tok`, `p1 = n_heads`, `p2 = n_kv`, `p3 = head_dim`, `p4 = has_freqs`, `f0 = rope_theta`
 //     Dispatch: grid = (1, n_heads, n_tok), tg = (32, 1, 1)
-@kernel
+@gpu.kernel
 pub fn k_rope_pos_batch(
     inout q List[Float32],
     inout k List[Float32],
@@ -793,7 +793,7 @@ pub fn k_rope_pos_batch(
 
 // 5d. PagedAttention KV Cache Scatter (`BLOCK_SIZE = 16`, layout `[num_blocks, n_kv, 16, 64]` per layer)
 //     `p0 = n_tok`, `p1 = n_kv`, `p2 = head_dim (64)`
-@kernel
+@gpu.kernel
 pub fn k_paged_kv_scatter(
     k List[Float32],
     v List[Float32],
@@ -826,7 +826,7 @@ pub fn k_paged_kv_scatter(
 // 5e. Batched PagedAttention GQA Decode (`B` active sequences simultaneously -> Float16 for Batched MMA!)
 //     `p0 = B`, `p1 = n_heads`, `p2 = n_kv`, `p3 = max_blocks_per_seq`, `f0 = attn_scale`
 //     Dispatch: grid = (ceil(n_heads / 4), B, 1), tg = (128, 1, 1)
-@kernel
+@gpu.kernel
 pub fn k_paged_gqa_decode(
     q List[Float32],
     kc List[Float16],
@@ -890,7 +890,7 @@ pub fn k_paged_gqa_decode(
 }
 
 // 5f. Single-Stream PagedAttention GQA Decode (`B == 1` -> Float32 directly for 250+ tok/s `k_q8_0_gemv`!)
-@kernel
+@gpu.kernel
 pub fn k_paged_gqa_decode_f32(
     q List[Float32],
     kc List[Float16],
@@ -958,7 +958,7 @@ pub fn k_paged_gqa_decode_f32(
 //     while attending to ALL causal KV blocks `[0 .. start_pos + qi]` via `block_table`!
 //     `p0 = start_pos`, `p1 = n_heads`, `p2 = n_kv`, `p3 = head_dim (64)`, `p4 = n_new`, `f0 = attn_scale`
 //     Dispatch: grid = (ceil(n_new / 4), n_heads, 1), tg = (128, 1, 1)
-@kernel
+@gpu.kernel
 pub fn k_paged_gqa_prefill(
     q List[Float32],
     kc List[Float16],
@@ -1020,7 +1020,7 @@ pub fn k_paged_gqa_prefill(
 }
 
 // 6. SwiGLU Fused Activation (Decode -> Float32, Prefill -> Float16 directly for `down_proj` MMA!)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_swiglu_mul(gate List[Float32], up List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -1031,7 +1031,7 @@ pub fn k_swiglu_mul(gate List[Float32], up List[Float32], inout out List[Float32
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_swiglu_mul_f16(gate List[Float32], up List[Float32], inout out List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -1043,7 +1043,7 @@ pub fn k_swiglu_mul_f16(gate List[Float32], up List[Float32], inout out List[Flo
 }
 
 // 7. Residual Vector Add (`Float32`)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_add_vec(a List[Float32], b List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -1052,7 +1052,7 @@ pub fn k_add_vec(a List[Float32], b List[Float32], inout out List[Float32], p Gp
 }
 
 // 8. Two-Stage Parallel GPU Argmax over 128,256 vocab logits -> 1 Int32 token ID per batch row (`tgid.y = row`)!
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_argmax_stage1(
     logits List[Float32],
     inout part_val List[Float32],
@@ -1101,7 +1101,7 @@ pub fn k_argmax_stage1(
     }
 }
 
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_argmax_stage2(
     part_val List[Float32],
     part_idx List[Int32],
@@ -1140,12 +1140,12 @@ pub fn k_argmax_stage2(
 
 // =========================================================================
 // PART A2: Pure-Taut Q4_0 / Q4_1 / Q6_K Quantized Kernels & Sparse MoE Router
-//          Single-source `@kernel` compiled to BOTH Apple Metal MSL & Browser WebGPU WGSL!
+//          Single-source `@gpu.kernel` compiled to BOTH Apple Metal MSL & Browser WebGPU WGSL!
 // =========================================================================
 
 // A2.1. Dequantize 1 row (`p0 = tok_id`, `p1 = d_model`) of Q4_0 `token_embd.weight` -> F32 `out`
 //       Q4_0 block = 18 bytes = 9 UInt16 (`w[0] = f16 scale`, `w[1..8] = 16 bytes = 32 4-bit nibbles`)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q4_0(w List[UInt16], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let d_model = p.p1 as Int
@@ -1166,7 +1166,7 @@ pub fn k_embed_q4_0(w List[UInt16], inout out List[Float32], p GpuParams) {
 
 // A2.2. Dequantize 1 row (`p0 = tok_id`, `p1 = d_model`) of Q6_K `token_embd.weight` -> F32 `out`
 //       Q6_K block = 210 bytes / 256 elems: `ql[128]`, `qh[64]`, `scales[16]` (i8), `d` (f16 @ 208)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q6_k(w List[UInt8], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let d_model = p.p1 as Int
@@ -1210,7 +1210,7 @@ pub fn k_embed_q6_k(w List[UInt8], inout out List[Float32], p GpuParams) {
 //       Amortizes x loads & `-8*sum(x)` shift across 4 output rows using 2-byte aligned `List[UInt16]` + `Float16`.
 //       Dispatch: tg=(64, 1, 1), grid=(ceil(n_rows/8), 1, 1)
 //       `p0 = n_rows`, `p1 = k_dim`, `p2 = add_out (0=write, 1=residual +=)`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q4_0_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p GpuParams) {
     let row0 = (gpu_group_id_x() * 2 + gpu_simdgroup_id()) * 4
     let n_rows = p.p0 as Int
@@ -1321,7 +1321,7 @@ pub fn k_q4_0_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p G
 
 // A2.4. Peak-Bandwidth FP16-Noshift 4-Row/SG Q4_1 GEMV (2 SGs/TG = 8 rows/TG, 64 thr/TG, 4 thr/block)!
 //       Q4_1 block = 20 bytes = 10 UInt16 (`w[0]=f16 d`, `w[1]=f16 m`, `w[2..9]=16 bytes nibbles`)
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q4_1_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p GpuParams) {
     let row0 = (gpu_group_id_x() * 2 + gpu_simdgroup_id()) * 4
     let n_rows = p.p0 as Int
@@ -1433,7 +1433,7 @@ pub fn k_q4_1_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p G
 //       105 UInt16s = 210 bytes/superblock; 0.25x FP16 prescale shares x across 2 rows with zero register spill!
 //       Dispatch: tg=(64, 1, 1), grid=(ceil(n_rows/4), 1, 1)
 //       `p0 = n_rows`, `p1 = k_dim`, `p2 = add_out (0=write, 1=residual +=)`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q6_k_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p GpuParams) {
     let row0 = (gpu_group_id_x() * 2 + gpu_simdgroup_id()) * 2
     let n_rows = p.p0 as Int
@@ -1547,7 +1547,7 @@ pub fn k_q6_k_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p G
 // A2.5b. Fused Q || K || V Q4_0 GEMV (1 dispatch instead of 3, zero barriers, 8 rows/TG, 64 thr/TG)!
 //        Writes contiguous `[Q(q_dim), K(kv_dim), V(kv_dim)]` into `qkv_out`.
 //        `p0 = q_dim`, `p1 = kv_dim`, `p2 = k_dim`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q4_0_gemv_qkv(
     wq List[UInt16],
     wk List[UInt16],
@@ -1810,7 +1810,7 @@ pub fn k_q4_0_gemv_qkv(
 
 // A2.5c. Fused Q || K || V Q8_0 GEMV (1 dispatch instead of 3, 8 rows/TG, 64 thr/TG)!
 //        `p0 = q_dim`, `p1 = kv_dim`, `p2 = k_dim`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q8_0_gemv_qkv(
     wq List[UInt16],
     wk List[UInt16],
@@ -2059,7 +2059,7 @@ pub fn k_q8_0_gemv_qkv(
 // A2.5d. Fused Gate || Up + SiLU Q4_0 GEMV (1 dispatch instead of 3, zero `b_up` DRAM traffic)!
 //        2 output rows/SG (4 dot products = g0, u0, g1, u1 sharing x), 2 SGs/TG = 4 rows/TG, 64 thr/TG.
 //        `p0 = d_ff`, `p1 = k_dim`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q4_0_gate_up_swiglu(
     wg List[UInt16],
     wu List[UInt16],
@@ -2172,7 +2172,7 @@ pub fn k_q4_0_gate_up_swiglu(
 
 // A2.5e. Fused Gate || Up + SiLU Q8_0 GEMV (1 dispatch instead of 3, 4 rows/TG, 64 thr/TG)!
 //        `p0 = d_ff`, `p1 = k_dim`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q8_0_gate_up_swiglu(
     wg List[UInt16],
     wu List[UInt16],
@@ -2278,7 +2278,7 @@ pub fn k_q8_0_gate_up_swiglu(
 }
 
 // A2.5f. Batched Q4_0 & Q6_K Embedding Lookup for Fast Prompt Prefill (`p0 = seq_len`, `p1 = d_model`)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q4_0_batch(
     w List[UInt16],
     tok_ids List[Int32],
@@ -2305,7 +2305,7 @@ pub fn k_embed_q4_0_batch(
     }
 }
 
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q6_k_batch(
     w List[UInt8],
     tok_ids List[Int32],
@@ -2356,7 +2356,7 @@ pub fn k_embed_q6_k_batch(
 // A2.5g. Hardware Tensor-Core Batched Q4_0 MMA (`simdgroup_half8x8`, BM=16, BN=64, BK=32)!
 //        Reads Q4_0 weights ONCE across all prompt/batch tokens (`2..2048`), 100% simdgroup occupancy!
 //        Dispatch: tg=(128, 1, 1), grid=(ceil(N/64), ceil(M/16), k_splits)
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_q4_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sa = gpu_shared_f16(512)      // 16 x 32 halfs (1 KB)
     var sb = gpu_shared_f16(2048)     // 64 x 32 halfs (4 KB)
@@ -2480,7 +2480,7 @@ pub fn k_q4_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
 }
 
 // A2.5h. Hardware Tensor-Core Batched Q4_1 MMA (`simdgroup_half8x8`, BM=16, BN=64, BK=32)!
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_q4_1_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sa = gpu_shared_f16(512)
     var sb = gpu_shared_f16(2048)
@@ -2605,7 +2605,7 @@ pub fn k_q4_1_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
 }
 
 // A2.5i. One-Time RoPE Inverse-Frequency Precomputation (`p0 = head_dim`, `p1 = has_freqs`, `f0 = rope_theta`)
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_precompute_rope_inv(freqs List[Float32], inout inv_out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let hd = p.p0 as Int
@@ -2624,7 +2624,7 @@ pub fn k_precompute_rope_inv(freqs List[Float32], inout inv_out List[Float32], p
 //        Eliminates 16 GPU dispatches + 16 global barriers + Q DRAM round-trip + all runtime `pow()` calls!
 //        Each TG owns 1 KV head and all `group_ratio` query heads (`tg = group_ratio * 32, grid = n_kv`).
 //        `p0 = pos`, `p1 = n_heads`, `p2 = n_kv`, `p3 = head_dim (64)`, `f0 = attn_scale`
-@kernel(workgroup_size = (128, 1, 1))
+@gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_rope_gqa_decode(
     qkv List[Float32],
     inout kc List[Float16],
@@ -2719,7 +2719,7 @@ pub fn k_rope_gqa_decode(
 //        Streams Q4_0 weights ONCE into registers across up to 8 tokens with 8x fewer barriers & ZERO split-K!
 //        Dispatch: grid = (ceil(N/8), ceil(M/8), 1), tg = (256, 1, 1)
 //        `p0 = M`, `p1 = N`, `p2 = K`, `p3 = add_out`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_q4_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sx = gpu_shared_f16(2048) // 8 x 256 halfs (4 KB)
     let tid = gpu_local_id_x()
@@ -2856,7 +2856,7 @@ pub fn k_q4_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
 }
 
 // A2.5l. Peak-Bandwidth Small-Batch Q4_1 GEMM (`2 <= M <= 16`, 8 rows/TG, 256 thr/TG, 4 KB sX)!
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_q4_1_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sx = gpu_shared_f16(2048)
     let tid = gpu_local_id_x()
@@ -2992,7 +2992,7 @@ pub fn k_q4_1_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
 }
 
 // A2.5m. Peak-Bandwidth Small-Batch Q8_0 GEMM (`2 <= M <= 16`, 8 rows/TG, 256 thr/TG, 4 KB sX)!
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_q8_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sx = gpu_shared_f16(2048)
     let tid = gpu_local_id_x()
@@ -3126,7 +3126,7 @@ pub fn k_q8_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
 //       Runs 100% on GPU in BOTH Apple Metal & Browser WebGPU!
 //       `p0 = n_experts (<= 256)`, `p1 = top_k (<= 16)`, `p2 = mode (0=Softmax, 1=Sigmoid+Bias)`,
 //       `p3 = renorm (1=renormalize top_k weights)`, `p4 = has_bias (0/1)`, `f0 = routed_scale`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_moe_topk_router(
     logits List[Float32],
     bias List[Float32],
@@ -3234,7 +3234,7 @@ pub fn k_moe_topk_router(
 // A2.7. Pure-Taut MoE Weighted Expert Output Accumulator (`y[i] += wts[slot] * expert_out[i]`)
 //       Reads routing weight directly from GPU buffer (zero CPU stall!) or optional scalar `f0` when `p1 < 0`.
 //       `p0 = d_model`, `p1 = slot_idx (-1 => use f0)`, `p2 = clear_first (0/1)`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_moe_expert_accum(
     expert_out List[Float32],
     wts List[Float32],
@@ -3261,7 +3261,7 @@ pub fn k_moe_expert_accum(
 
 // 42. Simdgroup FP32 GEMV (`M == 1`, 4 output rows per TG, 128 threads/TG) — fast AdaIN/AdaLN `fc(s)`!
 //     `p0 = N, p1 = K, p2 = has_bias (0/1), p3 = add_out (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_f32(
     x List[Float32],
     w List[Float32],

@@ -1,5 +1,5 @@
 // Taut Standard Library — Layer 0: std/core/types.taut
-// Zero-OS pure refined primitives, range invariants, and `@no_heap_alloc` integer contracts.
+// Zero-OS pure refined primitives, range invariants, and `@mem.no_heap` integer contracts.
 
 pub type NonNegative = Int where self >= 0
 pub type Positive    = Int where self >= 1
@@ -18,42 +18,42 @@ pub record SliceRange {
     where start <= end
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_space_byte(b Int) Bool {
     b == 32 || b == 9 || b == 10 || b == 13
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_digit_byte(b Int) Bool {
     b >= 48 && b <= 57
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_upper_byte(b Int) Bool {
     b >= 65 && b <= 90
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_lower_byte(b Int) Bool {
     b >= 97 && b <= 122
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_alpha_byte(b Int) Bool {
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_alnum_byte(b Int) Bool {
     (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_hex_byte(b Int) Bool {
     (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn signum_int(n Int) Int
     ensures -1 <= result && result <= 1
 {
@@ -66,7 +66,7 @@ pub pure fn signum_int(n Int) Int
     0
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn clamp_non_neg(n Int) NonNegative
     ensures result >= 0
 {
@@ -76,7 +76,7 @@ pub pure fn clamp_non_neg(n Int) NonNegative
     n
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn clamp_non_neg(x Float) NonNegFloat
     ensures is_finite(result) && result >= 0.0
 {
@@ -86,12 +86,12 @@ pub pure fn clamp_non_neg(x Float) NonNegFloat
     0.0
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn div_exact(a Int, b NonZero) Int {
     a / b
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn parse_hex_digit_raw(b Int) Int
     ensures -1 <= result && result <= 15
 {

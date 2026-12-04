@@ -3220,8 +3220,8 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
             ret_mir_ty,
             is_arena: hints.arena_verified_fns.contains(&full_name),
             is_fip: hints.fip_verified_fns.contains(&full_name),
-            is_no_heap_alloc: f.attrs.iter().any(|a| a.name == "no_heap_alloc"),
-            is_checkfree: f.attrs.iter().any(|a| a.name == "checkfree"),
+            is_no_heap_alloc: f.attrs.iter().any(|a| a.name == "mem.no_heap"),
+            is_checkfree: f.attrs.iter().any(|a| a.name == "verify.checkfree"),
             blocks: pruned_blocks,
             loops: pruned_loops,
             val_types: lowerer.val_types,
@@ -3534,10 +3534,10 @@ pub fn format_mir(mir: &MirProgram) -> String {
     let mut out = String::from("; Taut Unified Typed SSA/CFG MIR (taut-mir)\n\n");
     for f in &mir.functions {
         let mut tags = Vec::new();
-        if f.is_arena { tags.push("@arena"); }
-        if f.is_fip { tags.push("@fip"); }
-        if f.is_no_heap_alloc { tags.push("@no_heap_alloc"); }
-        if f.is_checkfree { tags.push("@checkfree"); }
+        if f.is_arena { tags.push("@mem.arena"); }
+        if f.is_fip { tags.push("@mem.fip"); }
+        if f.is_no_heap_alloc { tags.push("@mem.no_heap"); }
+        if f.is_checkfree { tags.push("@verify.checkfree"); }
         let tag_str = if tags.is_empty() { String::new() } else { format!(" [{}]", tags.join(", ")) };
         let ps: Vec<String> = f.params.iter().map(|(n, t)| format!("{}: {}", n, t)).collect();
         out.push_str(&format!(

@@ -1,4 +1,4 @@
-# ADR-0002：接口与实现（静态/动态双轨）、`comptime` 派生序列化、轻量 `@evolve` 与标准库分层架构
+# ADR-0002：接口与实现（静态/动态双轨）、`comptime` 派生序列化、轻量 `@evolve.schema` 与标准库分层架构
 
 - **状态**：已批准（Accepted — 2026-11-24）
 - **关联文档**：[ADR-0001](0001-architecture-decisions.md)（延续 D02 极简核心、D03 MVS + Perceus、D05 Fail-Closed 精化契约、D12 `loom/Go` 简洁语法）
@@ -8,7 +8,7 @@
 ## 1. 接口与实现：统一 `interface` + 显式 `impl` + 静态/`dyn` 双轨
 
 ### 1.1 语法与定位
-- **`interface`**：定义行为与形式化契约（区别于专用于分布式状态机的 `protocol state_machine`），允许方法携带 `pure`、`async`、`@no_heap_alloc`、`requires`、`ensures` 与关联类型。
+- **`interface`**：定义行为与形式化契约（区别于专用于分布式状态机的 `protocol state_machine`），允许方法携带 `pure`、`async`、`@mem.no_heap`、`requires`、`ensures` 与关联类型。
 - **显式 `impl Type { ... }`**：为任意类型（`record` / `enum` / 内置类型）提供固有方法（支持 `x.method(args)` 流畅调用）。
 - **显式 `impl Interface for Type { ... }`**：显式声明实现并作为 L0/L1 契约证明（Liskov 行为子类型检查）的编译期锚点。
 
@@ -33,15 +33,15 @@ impl Tool for ShellTool {
 ### 1.2 静态分发 vs 动态分发（同一份 `interface`，按需选择）
 - **静态接口（零开销单态化）**：
   - 语法：泛型约束 `fn run[T Tool](t T)` 或 `fn write_json[W Writer](inout w W, v JsonValue)`
-  - 语义：编译期单态化特化，0 虚表、0 间接调用、0 装箱，完全兼容 `@no_heap_alloc`。
+  - 语义：编译期单态化特化，0 虚表、0 间接调用、0 装箱，完全兼容 `@mem.no_heap`。
 - **动态接口（`dyn Interface`）**：
   - 语法：显式存在类型 `dyn Tool`、`List[dyn Tool]`、`dyn LlmProvider`、`dyn FileSystem`
-  - 语义：底层表示为 **Perceus 2-field 胖对象 `(data_handle, vtable_ptr)`**（`rc_mask` 追踪 `data_handle` 是否为 RC 对象），完全遵循 MVS 值语义与 Perceus 自动零泄漏回收；静态静态检查对象安全性（`E0506`），并在 `@no_heap_alloc` 中禁止隐式装箱（`E0701`）。
+  - 语义：底层表示为 **Perceus 2-field 胖对象 `(data_handle, vtable_ptr)`**（`rc_mask` 追踪 `data_handle` 是否为 RC 对象），完全遵循 MVS 值语义与 Perceus 自动零泄漏回收；静态静态检查对象安全性（`E0506`），并在 `@mem.no_heap` 中禁止隐式装箱（`E0701`）。
 
 ### 1.3 编译期静态校验规则（`taut-verify`）
 - `E0501`：缺少 `interface` 必需方法
 - `E0502`：`impl` 方法签名（参数个数、`inout`、返回类型）与 `interface` 不一致
-- `E0503`：`impl` 违背 `interface` 的效应要求（如接口要求 `pure` 或 `@no_heap_alloc`）
+- `E0503`：`impl` 违背 `interface` 的效应要求（如接口要求 `pure` 或 `@mem.no_heap`）
 - `E0504`：`impl` 违背 `interface` 的行为契约（L0/L1 证明 `ensures` / `requires` 不满足 Liskov 替换）
 - `E0505`：类型未实现所要求的 `interface`（泛型约束或 `dyn I` 转换）
 - `E0506`：`dyn I` 使用了非对象安全的 `interface`
@@ -59,18 +59,18 @@ impl Tool for ShellTool {
 
 ---
 
-## 3. 版本驱动的轻量 `@evolve`（修订 ADR-0001 D06）
+## 3. 版本驱动的轻量 `@evolve.schema`（修订 ADR-0001 D06）
 
-- **以版本对 `(v1, v2)` 为演化依据**，记录定义本身保持 100% 纯净可读，无需在每个字段上写 `@field(N)`；
-- `@evolve` 参数可选，缺省即以记录名作为实体 ID；
+- **以版本对 `(v1, v2)` 为演化依据**，记录定义本身保持 100% 纯净可读，无需在每个字段上写 `@evolve.field(N)`；
+- `@evolve.schema` 参数可选，缺省即以记录名作为实体 ID；
 - 同名字段默认按字段名对齐，`taut evolve check` 同时检查 **字段类型变更**（如 `Text -> Int64`、`Int64 -> Option[Int64]`）、**精化范围收窄/放宽**、**新增/删除字段**；
-- `@from("old")` 与 `@field(N)` 可辅助识别改名或具有稳定编号的字段。需要转换数据时，采用下述入口。
+- `@from("old")` 与 `@evolve.field(N)` 可辅助识别改名或具有稳定编号的字段。需要转换数据时，采用下述入口。
 
 <a id="migration-functions"></a>
 
 ### 迁移用普通纯函数，显式登记版本与承诺
 
-**2026-12-02 已定稿实现（详见 [ADR-0006](0006-syntax-convergence.md)）。** 作者用普通 `pure fn` 实现转换，并在升级函数上使用 `@migration(entity = "Order", from = "v1", to = "v2", down = downgrade, reup = reupgrade, retain = ["note"], allow_loss = [...])` 显式登记实体、起止版本、降级/再升级函数与字段保留策略，零新增关键字。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容；两个入口在 `taut evolve check` 中共用同一套前端静态审计与 Z3 双向透镜验证规则。
+**2026-12-02 已定稿实现（详见 [ADR-0006](0006-syntax-convergence.md)）。** 作者用普通 `pure fn` 实现转换，并在升级函数上使用 `@evolve.migration(entity = "Order", from = "v1", to = "v2", down = downgrade, reup = reupgrade, retain = ["note"], allow_loss = [...])` 显式登记实体、起止版本、降级/再升级函数与字段保留策略，零新增关键字。现有 `evolution T: v1 <-> v2 { up / down }` 块继续兼容；两个入口在 `taut evolve check` 中共用同一套前端静态审计与 Z3 双向透镜验证规则。
 
 例如，旧版订单允许金额为 0，新版要求金额大于 0。下面是可运行的普通函数片段，`OrderV1` 和 `OrderV2` 各有一个满足相应约束的 `amount` 字段。两个旧订单的金额 0 和 1 升级后都是 1，归档枚举保留回滚所需的区别。
 

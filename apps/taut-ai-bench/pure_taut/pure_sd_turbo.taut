@@ -8,7 +8,7 @@
 //   - Pure-Taut Euler Discrete Scheduler (1-step & 4-step, deterministic Box-Muller Gaussian latents)
 //   - Pure-Taut AutoencoderKL VAE Decoder (FP16 NHWC + Winograd F(2x2,3x3) + 3-Stage MMA Attn + 512x512 RGB)
 //   - Pure-Taut RFC 2083 PNG Encoder (256-entry CRC-32 + Adler-32 + Zlib Stored Blocks)
-//   - ALL GPU kernels compiled directly from pure-Taut `@kernel` via `gpu_embedded_msl()`!
+//   - ALL GPU kernels compiled directly from pure-Taut `@gpu.kernel` via `gpu_embedded_msl()`!
 //
 // Build & Run:
 //   ./target/release/taut build --opt O3 -o /tmp/pure_taut_sd_turbo apps/taut-ai-bench/pure_taut/pure_sd_turbo.taut
@@ -1314,7 +1314,7 @@ pub fn run_pure_sd_bench() Int {
     let warm4_ms = c4 + u4 + v4 + p4
     let rss = gpu_rt.gpu_rss_mb()
 
-    io.println("=== 100% PURE-TAUT STABILITYAI/SD-TURBO (512x512 FP16 SAFETENSORS + TAUT @kernel MSL) ===")
+    io.println("=== 100% PURE-TAUT STABILITYAI/SD-TURBO (512x512 FP16 SAFETENSORS + TAUT @gpu.kernel MSL) ===")
     io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | CLIP: 23L | UNet: SD-2.1 | VAE: AutoencoderKL")
     io.println("Load (mmap + safetensors + BPE + 48 MSL pipelines): " ++ sd_fmt1(load_ms) ++ " ms | RSS: " ++ text.int_to_text(rss) ++ " MiB")
     io.println("1-step (cold): total=" ++ sd_fmt1(cold1_ms) ++ " ms (clip=" ++ sd_fmt1(c0) ++ ", unet=" ++ sd_fmt1(u0) ++ ", vae=" ++ sd_fmt1(v0) ++ ", png=" ++ sd_fmt1(p0) ++ ")")

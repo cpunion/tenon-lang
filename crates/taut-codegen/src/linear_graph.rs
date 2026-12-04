@@ -84,7 +84,7 @@ fn args<'a>(e: &'a Expr, op: &str) -> Option<(&'a Expr, &'a [CallArg])> {
 }
 
 fn fused_call(f: &FnDecl) -> Option<Expr> {
-    if !f.attrs.iter().any(|a| a.name == "gpu_graph") {
+    if !f.attrs.iter().any(|a| a.name == "gpu.graph") {
         return None;
     }
     // Consume the single-use intermediates backwards from the return value. Any
@@ -191,7 +191,7 @@ pub(super) fn lower(p: &mut Program) {
     if !p
         .items
         .iter()
-        .any(|item| matches!(item, Item::Fn(f) if f.attrs.iter().any(|a| a.name == "gpu_graph")))
+        .any(|item| matches!(item, Item::Fn(f) if f.attrs.iter().any(|a| a.name == "gpu.graph")))
     {
         return;
     }
@@ -270,7 +270,7 @@ mod tests {
             reference
         ));
 
-        let src = "@gpu_graph pub fn layer(a Tensor2D,b Tensor2D,bias Tensor2D) Tensor2D { let tmp = tensor2d_matmul(a,b); tensor2d_add_relu(tmp,bias) }";
+        let src = "@gpu.graph pub fn layer(a Tensor2D,b Tensor2D,bias Tensor2D) Tensor2D { let tmp = tensor2d_matmul(a,b); tensor2d_add_relu(tmp,bias) }";
         for (code, should_fuse) in [
             (src.to_string(), true),
             (src.replace("tmp", "bias"), false),

@@ -146,7 +146,7 @@ pub record RngKey {
     state Int
 }
 
-@no_heap_alloc
+@mem.no_heap
 pure fn mix64(x Int) Int {
     var z = wrapping_add(x, -7046029254386353131)
     z = wrapping_mul(z ^ ((z >> 30) & 17179869183), -4658895280553007687)

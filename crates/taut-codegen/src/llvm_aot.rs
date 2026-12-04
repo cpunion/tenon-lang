@@ -567,7 +567,7 @@ pub fn compile_with_options(
         "linux"
     };
 
-    // Collect `@link("lib")`, `@link(framework = "Metal")`, and `@c_src("companion.m")` attributes
+    // Collect `@ffi.link("lib")`, `@ffi.link(framework = "Metal")`, and `@ffi.c_src("companion.m")` attributes
     let mut all_link_libs: Vec<String> = Vec::new();
     let mut all_link_frameworks: Vec<String> = Vec::new();
     let mut all_c_sources: Vec<PathBuf> = Vec::new();
@@ -897,7 +897,7 @@ pub fn compile_with_options(
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("taut_gpu_app");
-                    // Bundle all companion `@c_src` files AND their local `#include "..."` headers
+                    // Bundle all companion `@ffi.c_src` files AND their local `#include "..."` headers
                     // into a self-contained sibling `<out>_src/` directory and emit strictly relative paths
                     // (ZERO host build-machine absolute paths in `_link.bat` / `_link.sh`!).
                     let out_parent = output_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1505,7 +1505,7 @@ pub fn compile_and_run_for_test(
         extra_bcs.push(ebc);
     }
 
-    // Collect `@link("lib")` libraries + load `crypto` before `ssl` for clean symbol resolution.
+    // Collect `@ffi.link("lib")` libraries + load `crypto` before `ssl` for clean symbol resolution.
     let mut all_libs: Vec<String> = Vec::new();
     for item in &program.items {
         let attrs_opt = match item {
@@ -2389,7 +2389,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         if f.name != "main"
             && f.type_params.is_empty()
             && extract_export_name(&f.attrs, &f.name).is_none()
-            && !f.attrs.iter().any(|a| a.name == "arena")
+            && !f.attrs.iter().any(|a| a.name == "mem.arena")
         {
             if let Some(rt) = &f.ret_ty {
                 if let Some(lay) = pod_record_layout_of_ty(rt, &alias_bases, &records) {
@@ -6500,7 +6500,7 @@ impl<'a> LlvmFnGen<'a> {
             .cloned()
             .unwrap_or_default();
         self.cur_fn_preemptible = llvm_fn_is_preemptible(f);
-        if f.attrs.iter().any(|a| a.name == "arena") {
+        if f.attrs.iter().any(|a| a.name == "mem.arena") {
             let am = self.fresh_tmp();
             self.code
                 .push_str(&format!("  {} = call i64 @taut_arena_enter()\n", am));
@@ -6509,7 +6509,7 @@ impl<'a> LlvmFnGen<'a> {
             self.active_arena_mark = None;
         }
         let skip_trace_attr = f.attrs.iter().any(|a| {
-            matches!(a.name.as_str(), "no_heap_alloc" | "fip" | "inline")
+            matches!(a.name.as_str(), "mem.no_heap" | "mem.fip" | "inline")
         });
         self.trace_active = self.enable_trace && !f.name.starts_with("__") && !skip_trace_attr;
         if self.trace_active {
@@ -13040,7 +13040,7 @@ fn field_keeps_unique_in_expr(expr: &Expr, owner: &str, field: &str) -> bool {
     }
 }
 
-/// Bundles companion `@c_src` files and all recursively referenced local `#include "..."` headers
+/// Bundles companion `@ffi.c_src` files and all recursively referenced local `#include "..."` headers
 /// into `bundle_dir`, preserving their relative directory layout from their common ancestor root.
 /// Returns forward-slash relative paths (within `bundle_dir`) for the top-level C sources.
 fn bundle_companion_c_sources(
@@ -13695,7 +13695,7 @@ fn classify_opt_unboxed_method(
         || !f.ensures.is_empty()
         || f.attrs
             .iter()
-            .any(|a| a.name == "preemptible" || a.name == "arena")
+            .any(|a| a.name == "preemptible" || a.name == "mem.arena")
         || f.params.is_empty()
         || f.params.iter().any(|p| p.is_inout)
         || !f.body.stmts.is_empty()

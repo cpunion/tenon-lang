@@ -1,8 +1,8 @@
-// Taut M5 Demo: Stackless Async State Machines (ADR-0001 D04) + `@no_heap_alloc` Hot Path (D09)
+// Taut M5 Demo: Stackless Async State Machines (ADR-0001 D04) + `@mem.no_heap` Hot Path (D09)
 // Compiles `async fn` into zero-thread stackless Poll state machines with genuine suspend/resume
 // and Perceus zero-leak frame cleanup!
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn combine_fenced_scores(a Int, b Int) Int {
     a * 2 + b
 }

@@ -1,7 +1,8 @@
 // examples/bootstrap/stage2/taut_compiler_test.taut — Colocated Tests for Stage-2 Self-Hosting Pure-Taut Compiler
 // (Same package directory as `taut_compiler.taut`)
 
-test fn test_stage2_compiler_verifies_and_emits_llvm_ir() {
+@test
+fn test_stage2_compiler_verifies_and_emits_llvm_ir() {
     let ok_src = "pub pure fn safe_div(a Int, b Int where self >= 1) Int { return a / b }\npub pure fn main() Int { return safe_div(84, 2) }\n"
     match s2_compile_to_llvm_ir(ok_src) {
         Ok(ll) => {

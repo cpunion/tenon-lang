@@ -631,7 +631,7 @@ pub fn main() Percent { 150 }
         let good = r#"
 pub record Ledger {
     balance Int
-    ghost ever_overdrawn Bool
+    @ghost ever_overdrawn Bool
 }
 
 pub pure fn deposit(l Ledger, amount Int) Ledger {
@@ -652,7 +652,7 @@ pub pure fn deposit(l Ledger, amount Int) Ledger {
         let leaky = r#"
 pub record Ledger {
     balance Int
-    ghost ever_overdrawn Bool
+    @ghost ever_overdrawn Bool
 }
 
 pub pure fn bad_branch(l Ledger) Int {
@@ -688,7 +688,7 @@ pub record Lease {
     owner Int
     epoch Int
     allow_reopen_bug Bool
-    ghost ever_revoked Bool
+    @ghost ever_revoked Bool
 }
 
 pub pure fn init_safe() Lease {
@@ -741,7 +741,7 @@ pub pure fn revoked_never_reacquires(s Lease) Bool {
     !(s.ever_revoked && s.owner == 1)
 }
 
-@model_check(
+@verify.model_check(
     init = init_safe,
     events = lease_events,
     invariants = [revoked_never_reacquires],
@@ -749,7 +749,7 @@ pub pure fn revoked_never_reacquires(s Lease) Bool {
 )
 pub pure fn verify_lease_safe() Bool { true }
 
-@model_check(
+@verify.model_check(
     baseline = verify_lease_safe,
     init = init_buggy,
     events = lease_events,

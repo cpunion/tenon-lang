@@ -999,7 +999,7 @@ pub fn run_pure_vlm_bench() Int {
     let warm_tps = vlm_median(tps_list)
     let warm_tot = vlm_median(tot_list)
 
-    io.println("=== 100% PURE-TAUT SMOLVLM2-500M-VIDEO-INSTRUCT (FP16 METAL + TAUT @kernel MSL) ===")
+    io.println("=== 100% PURE-TAUT SMOLVLM2-500M-VIDEO-INSTRUCT (FP16 METAL + TAUT @gpu.kernel MSL) ===")
     io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | Vision: SigLIP 12L (512x512 -> 64 toks) | Decoder: SmolLM2-360M 32L GQA (15:5)")
     io.println("Load (mmap + tokenizer.json + MSL compile): " ++ vlm_fmt2(load_ms) ++ " ms | Phys: " ++ txt.int_to_text(phys_mb) ++ " MiB")
     io.println("Warm (median): img=" ++ vlm_fmt2(warm_img) ++ " ms | vision=" ++ vlm_fmt2(warm_vis) ++

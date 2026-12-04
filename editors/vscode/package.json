@@ -1,7 +1,7 @@
 {
   "name": "taut-language",
   "displayName": "Taut",
-  "description": "Taut language support: syntax highlighting, L0/L1 formal verification diagnostics, @repr(C) byte layout hover, go-to-definition, completion, outline, and formatting via `taut lsp`.",
+  "description": "Taut language support: syntax highlighting, L0/L1 formal verification diagnostics, @ffi.repr(C) byte layout hover, go-to-definition, completion, outline, and formatting via `taut lsp`.",
   "version": "0.1.0",
   "publisher": "cpunion",
   "license": "MIT",

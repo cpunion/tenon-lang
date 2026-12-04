@@ -90,7 +90,8 @@ pub fn log_balance(label Text, b Int) Int {
     b
 }
 
-test fn wallet_deposit_and_withdraw() {
+@test
+fn wallet_deposit_and_withdraw() {
     let w0 = Wallet { balance = 100, limit = 500 }
     let w1 = match deposit(w0, 50) {
         Ok(next) => next

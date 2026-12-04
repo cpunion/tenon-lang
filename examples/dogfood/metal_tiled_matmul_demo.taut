@@ -1,9 +1,9 @@
-// examples/dogfood/metal_tiled_matmul_demo.taut — Tiled Threadgroup Shared-Memory MatMul + AST-Fused @gpu_graph!
+// examples/dogfood/metal_tiled_matmul_demo.taut — Tiled Threadgroup Shared-Memory MatMul + AST-Fused @gpu.graph!
 //
 // Demonstrates Taut's compile-time GPU safety proofs BEYOND Rust's borrow checker:
 //   - `gpu_shared_f32(16)` + `gpu_barrier()` statically proved uniform (E0842)
 //   - Disjoint output buffer writes statically proved race-free (E0843)
-//   - `@gpu_graph` AST-level kernel fusion (`scale_bias` + `relu_act` -> 1 MSL & WGSL kernel, zero intermediate VRAM)
+//   - `@gpu.graph` AST-level kernel fusion (`scale_bias` + `relu_act` -> 1 MSL & WGSL kernel, zero intermediate VRAM)
 //   - Emits Apple Metal MSL (`--emit-msl`), WebGPU WGSL (`--emit-wgsl`), and Browser WebGPU ESM Host (`--emit-webgpu`)
 //   - Executes live on Apple Silicon Metal hardware & verifies 16/16 bit-exact match vs CPU!
 
@@ -12,7 +12,7 @@ import std.text.text
 import std.gpu.tensor
 import std.gpu.metal.gpu
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record TiledDims {
     m    UInt32
     n    UInt32
@@ -20,7 +20,7 @@ pub record TiledDims {
     _pad UInt32
 }
 
-@kernel
+@gpu.kernel
 pub fn tiled_matmul_4x4(
     a List[Float32],
     b List[Float32],
@@ -45,7 +45,7 @@ pub fn tiled_matmul_4x4(
     c[row * (dims.n as Int) + col] = acc
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn scale_bias(x List[Float32], bias List[Float32], inout out List[Float32], total UInt32) {
     let i = gpu_global_id_x()
     if i < (total as Int) {
@@ -53,7 +53,7 @@ pub fn scale_bias(x List[Float32], bias List[Float32], inout out List[Float32], 
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn relu_act(x List[Float32], inout out List[Float32], total UInt32) {
     let i = gpu_global_id_x()
     if i < (total as Int) {
@@ -62,7 +62,7 @@ pub fn relu_act(x List[Float32], inout out List[Float32], total UInt32) {
     }
 }
 
-@gpu_graph
+@gpu.graph
 pub fn tiled_mlp_graph(
     a List[Float32],
     b List[Float32],
@@ -93,7 +93,7 @@ pub fn main() Int {
         io.println("ERROR: Metal GPU unavailable")
         return 1
     }
-    // Zero-glue embedded MSL! Compiler automatically embeds compiled `@kernel` + AST-fused `@gpu_graph` MSL right into the binary!
+    // Zero-glue embedded MSL! Compiler automatically embeds compiled `@gpu.kernel` + AST-fused `@gpu.graph` MSL right into the binary!
     let msl_src = gpu_embedded_msl()
     if len(msl_src) < 64 {
         io.println("ERROR: Embedded MSL shader unavailable")
@@ -162,7 +162,7 @@ pub fn main() Int {
         matches += 1
         k += 1
     }
-    io.println("=== Taut H1/I1 Zero-Glue Tiled Metal + AST-Fused @gpu_graph Demo ===")
+    io.println("=== Taut H1/I1 Zero-Glue Tiled Metal + AST-Fused @gpu.graph Demo ===")
     io.println("Metal GPU Device : " ++ gpu.gpu_device_name())
     io.println("Embedded MSL     : " ++ text.int_to_text(len(msl_src)) ++ " bytes (0 external shader files, 0 --c-src flags!)")
     io.println("Verified Proofs  : E0842 barrier-uniform + E0843 race-free + AST-fused scale_bias__fused__relu_act")

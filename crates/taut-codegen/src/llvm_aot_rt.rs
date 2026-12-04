@@ -307,7 +307,7 @@ int64_t taut_rt_print_text_part(int64_t s) {
 static TautObj* g_freelist[TAUT_FREELIST_MAX_CAP + 1] = {0};
 static int g_freelist_len[TAUT_FREELIST_MAX_CAP + 1] = {0};
 
-/* Tier-2 Chunked 64 KiB Slab Arena (ADR-0001 D09: `@arena` zero-malloc bulk scope) */
+/* Tier-2 Chunked 64 KiB Slab Arena (ADR-0001 D09: `@mem.arena` zero-malloc bulk scope) */
 #define TAUT_ARENA_SLAB_SIZE 65536
 typedef struct TautSlab {
     struct TautSlab* prev;

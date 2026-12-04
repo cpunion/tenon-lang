@@ -5,7 +5,7 @@
 //   2. 4-Layer OOP Pure-Taut Stdlib (`List.push`, `TextBuilder.new`, `Map[K, V].new`, `JsonValue`, `Env`, `OsFs`, `HttpStream`)
 //   3. Decoupled Application SDK (`examples/agent/lib/{llm,tools}.taut`): `dyn LlmProvider`, `ToolRegistry` (`List[dyn Tool]`),
 //      `@derive(FromJson, JsonSchema)` + `SafeRelPath`
-//   4. Formally verified `AgentLease` (Z3 `mutate`), `@no_heap_alloc`, `lock_lattice`, and `protocol state_machine`!
+//   4. Formally verified `AgentLease` (Z3 `mutate`), `@mem.no_heap`, `lock_lattice`, and `protocol state_machine`!
 
 import std.core.types
 import std.core.ops
@@ -29,13 +29,15 @@ pub record AgentLease {
     turns_done types.NonNegative
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn is_epoch_valid(active Epoch, candidate Epoch) Bool {
     candidate == active
 }
 
-pub lock_lattice AgentLocks {
-    SessionLease < ToolExec
+@lock.lattice
+pub enum AgentLocks {
+    SessionLease
+    ToolExec
 }
 
 impl AgentLease {
@@ -43,7 +45,7 @@ impl AgentLease {
         AgentLease { branch_id = 1, epoch = 0, turns_done = 0 }
     }
 
-    @acquires("SessionLease")
+    @lock.acquires(AgentLocks.SessionLease)
     pub fn bump_turn_epoch(inout self) {
         mutate self {
             self.epoch += 1
@@ -51,7 +53,7 @@ impl AgentLease {
         }
     }
 
-    @acquires("SessionLease")
+    @lock.acquires(AgentLocks.SessionLease)
     pub fn fork_clean_branch(inout self) {
         mutate self {
             self.branch_id += 1
@@ -60,32 +62,84 @@ impl AgentLease {
     }
 }
 
-pub protocol state_machine TautCliAgentFence {
-    state {
-        branch_id    Int = 1
-        exec_epoch   Int = 0
-        turns_done   Int = 0
-        stale_writes Int = 0
-    }
+pub enum AgentFenceEvent {
+    StartTurn
+    ForkBranch
+    StaleWorkerCommit
+}
 
-    action StartTurn when exec_epoch < 4 {
-        exec_epoch = exec_epoch + 1
-        turns_done = turns_done + 1
-    }
+pub enum AgentFenceReject {
+    Disabled
+}
 
-    action ForkBranch when branch_id < 3 && exec_epoch < 4 {
-        branch_id = branch_id + 1
-        exec_epoch = exec_epoch + 1
-    }
+pub record TautCliAgentFence {
+    branch_id    Int
+    exec_epoch   Int
+    turns_done   Int
+    stale_writes Int
+}
 
-    fault StaleWorkerCommit when exec_epoch >= 1 {
-        stale_writes = stale_writes + 1
-    }
+pub pure fn init_agent_fence() TautCliAgentFence {
+    TautCliAgentFence { branch_id = 1, exec_epoch = 0, turns_done = 0, stale_writes = 0 }
+}
 
-    laws {
-        invariant SingleExecutorFence: stale_writes == 0
-        invariant MonotonicBranch: branch_id >= 1 && exec_epoch >= 0
-        invariant TurnCountNonNegative: turns_done >= 0
+pub pure fn agent_safe_events(s TautCliAgentFence) List[AgentFenceEvent] {
+    [StartTurn, ForkBranch]
+}
+
+pub pure fn agent_fault_events(s TautCliAgentFence) List[AgentFenceEvent] {
+    [StartTurn, ForkBranch, StaleWorkerCommit]
+}
+
+pub pure fn single_executor_fence(s TautCliAgentFence) Bool { s.stale_writes == 0 }
+pub pure fn monotonic_branch(s TautCliAgentFence) Bool { s.branch_id >= 1 && s.exec_epoch >= 0 }
+pub pure fn turn_count_non_negative(s TautCliAgentFence) Bool { s.turns_done >= 0 }
+
+@verify.model_check(
+    name = "safe_agent_fence",
+    init = init_agent_fence,
+    events = agent_safe_events,
+    invariants = [single_executor_fence, monotonic_branch, turn_count_non_negative],
+    max_states = 256
+)
+@verify.model_check(
+    name = "fault_stale_worker",
+    baseline = safe_agent_fence,
+    fault_action = StaleWorkerCommit,
+    init = init_agent_fence,
+    events = agent_fault_events,
+    invariants = [single_executor_fence, monotonic_branch, turn_count_non_negative],
+    expect_violation = "single_executor_fence",
+    max_states = 256
+)
+impl ops.StateMachine for TautCliAgentFence {
+    type Event = AgentFenceEvent
+    type Rejection = AgentFenceReject
+
+    pub pure fn step(self, ev AgentFenceEvent) Result[TautCliAgentFence, AgentFenceReject] {
+        match ev {
+            StartTurn => {
+                if self.exec_epoch < 4 {
+                    Ok(TautCliAgentFence { branch_id = self.branch_id, exec_epoch = self.exec_epoch + 1, turns_done = self.turns_done + 1, stale_writes = self.stale_writes })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            ForkBranch => {
+                if self.branch_id < 3 && self.exec_epoch < 4 {
+                    Ok(TautCliAgentFence { branch_id = self.branch_id + 1, exec_epoch = self.exec_epoch + 1, turns_done = self.turns_done, stale_writes = self.stale_writes })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            StaleWorkerCommit => {
+                if self.exec_epoch >= 1 {
+                    Ok(TautCliAgentFence { branch_id = self.branch_id, exec_epoch = self.exec_epoch, turns_done = self.turns_done, stale_writes = self.stale_writes + 1 })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
     }
 }
 

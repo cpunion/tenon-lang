@@ -1,12 +1,12 @@
 // examples/showcase/taut_tpu_llm_bench.taut
-// Taut Native Google Cloud TPU Engine — Declarative `@gpu_graph` + Direct `libtpu.so` PJRT C-API!
+// Taut Native Google Cloud TPU Engine — Declarative `@gpu.graph` + Direct `libtpu.so` PJRT C-API!
 //
 // Zero Python in the execution path:
-//   Declarative Dependent-Typed `@gpu_graph` -> Z3 Shape Proof -> Auto-Fused StableHLO MLIR
+//   Declarative Dependent-Typed `@gpu.graph` -> Z3 Shape Proof -> Auto-Fused StableHLO MLIR
 //   -> `dlopen("libtpu.so")` -> `GetPjrtApi()` -> `PJRT_Client_Compile` -> TPU MXU Systolic Array!
 //
 // Verifies & benchmarks on real Google Cloud TPU (v5e-1 / v6e-1 Trillium) against Silicon Roofline Ceiling:
-//   1. Declarative Dependent-Typed `@gpu_graph("tensor_dataflow")` `llama3_ffn_b32` compiled via
+//   1. Declarative Dependent-Typed `@gpu.graph("tensor_dataflow")` `llama3_ffn_b32` compiled via
 //      `gpu_embedded_stablehlo()` and executed LIVE on TPU MXU vs theoretical silicon T_min!
 //   2. TPU MXU BF16 Matmul Roofline (4096^3 -> TFLOPS & % of 197 TFLOPS v5e peak!)
 //   3. TPU HBM Bandwidth Roofline (BF16 vs W8A16 INT8 Weight-Only GEMV 1x16384x16384 -> % of 819 GB/s!)
@@ -23,7 +23,7 @@ import std.nn.gpu.transformer_tpu
 // Pure Declarative Dependent-Typed Tensor Dataflow Graph (ZERO thread indices, ZERO hand-written MLIR!):
 // Z3 statically verifies every Matrix dimension & DType; Taut's compiler fuses 6 ops -> 2 stages
 // and embeds executable StableHLO MLIR + Silicon Roofline estimate into `gpu_embedded_stablehlo()`!
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn llama3_ffn_b32(
     x      tensor.Matrix[32, 2048, DType = BFloat16],
     nw     tensor.Matrix[1, 2048, DType = BFloat16],
@@ -585,7 +585,7 @@ fn bench_tpu_llama3_full16(name Text, n_layers Int where self > 0, seq Int where
 }
 
 fn main() Int {
-    io.println("=== Taut Native Google Cloud TPU Engine (Declarative @gpu_graph + Direct libtpu.so PJRT) ===")
+    io.println("=== Taut Native Google Cloud TPU Engine (Declarative @gpu.graph + Direct libtpu.so PJRT) ===")
     let embedded_shlo = gpu_embedded_stablehlo()
     io.println("EMBEDDED_STABLEHLO_BYTES=" ++ text.int_to_text(len(embedded_shlo)))
 
@@ -790,7 +790,7 @@ fn main() Int {
     w4_c.free()
     w4_exec.free()
 
-    // 2. LIVE Execution of Pure Declarative Dependent-Typed `@gpu_graph` on real Google TPU MXU!
+    // 2. LIVE Execution of Pure Declarative Dependent-Typed `@gpu.graph` on real Google TPU MXU!
     bench_declarative_gpu_graph_tpu(embedded_shlo, 50)
 
     // 3. TPU MXU Compute Roofline (BF16 197T & INT8 394 TOPS) + HBM Bandwidth Roofline (BF16 / W8A16 / W4A16 / W4A8 / W4A8_PACK!)

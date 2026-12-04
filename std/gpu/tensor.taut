@@ -19,7 +19,7 @@
 import std.core.types
 import std.math.sqrt
 
-/// Quantized & low-precision dependent element DType markers for declarative `@gpu_graph` tensors.
+/// Quantized & low-precision dependent element DType markers for declarative `@gpu.graph` tensors.
 /// The compiler automatically lowers these to hardware-optimal packed layouts per target:
 ///   - NVIDIA CUDA (`sm_89+`): 128-bit aligned superblocks (`Q4_0_SB8` / `Q8_0_SB8`) or `e4m3fn` FP8 Tensor Cores
 ///   - Apple Silicon Metal: 128-bit aligned `Q4_0_SB8` / `Q8_0_SB8` + `simdgroup_half8x8` batch MMA
@@ -39,7 +39,7 @@ pub type IQ4_XS = UInt8
 /// OCP Microscaling FP4 (32 E2M1 4-bit elements + 1 shared E8M0 exponent = 17 B / 32 weights = 0.531 B/wt).
 pub type MXFP4 = UInt8
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record MatMulParams {
     m UInt32
     n UInt32
@@ -441,7 +441,7 @@ impl Tensor2D {
     }
 }
 
-// ===== Declarative Dependent-Typed Tensor Dataflow Graph Primitives (`@gpu_graph`) =====
+// ===== Declarative Dependent-Typed Tensor Dataflow Graph Primitives (`@gpu.graph`) =====
 // Pure shape-carrying ops verified by Z3 at compile time and lowered by Taut's Tensor Dataflow
 // Compiler (`tensor_graph.rs`) into auto-fused StableHLO (TPU), CUDA (NVIDIA), and Metal (Apple)
 // with zero manual thread indices, zero manual SMEM, and automatic silicon-roofline scheduling!

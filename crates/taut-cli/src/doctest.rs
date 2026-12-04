@@ -319,7 +319,7 @@ fn run_file_doctests(path: &Path, check_only: bool, verbose: bool, stats: &mut D
 /// Returns `(prepared_source, has_user_entry)`.
 fn prepare_snippet_source(raw_code: &str, start_line: usize) -> (String, bool) {
     let prefix = "\n".repeat(start_line.saturating_sub(1));
-    let has_entry = raw_code.contains("fn main") || raw_code.contains("test fn ");
+    let has_entry = raw_code.contains("fn main") || raw_code.contains("@test");
 
     if has_entry {
         return (format!("{}{}", prefix, raw_code), true);

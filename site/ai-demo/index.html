@@ -168,7 +168,7 @@
 
         <div class="callout callout-info" style="margin-top:1.5rem;">
           <strong>Browser Demo vs. Native Taut Deployment</strong>
-          <p>This browser page runs quantized ONNX models locally via WebGPU / CPU (<code>@huggingface/transformers@4</code>) for zero-install multilingual testing. For native production serving, Taut compiles single-source <code>@kernel</code> / <code>@gpu_graph</code> shaders to Metal, CUDA, Vulkan, WebGPU WGSL, and ROCm alongside its native Metal/CUDA quantized inference runtime — running <code>Llama-3.2-1B-Q8</code> at <strong>612.9 tok/s (B=16)</strong> and <strong>315 MiB RSS</strong> in one <strong>1.16 MiB</strong> binary (<a href="../#benchmarks">see benchmarks</a> &middot; <a href="../cookbook/#llama-llm">Llama recipe</a>).</p>
+          <p>This browser page runs quantized ONNX models locally via WebGPU / CPU (<code>@huggingface/transformers@4</code>) for zero-install multilingual testing. For native production serving, Taut compiles single-source <code>@gpu.kernel</code> / <code>@gpu.graph</code> shaders to Metal, CUDA, Vulkan, WebGPU WGSL, and ROCm alongside its native Metal/CUDA quantized inference runtime — running <code>Llama-3.2-1B-Q8</code> at <strong>612.9 tok/s (B=16)</strong> and <strong>315 MiB RSS</strong> in one <strong>1.16 MiB</strong> binary (<a href="../#benchmarks">see benchmarks</a> &middot; <a href="../cookbook/#llama-llm">Llama recipe</a>).</p>
         </div>
       </div>
     </section>

@@ -12,7 +12,8 @@ import std.regex.regex
 import std.encoding.csv
 import std.encoding.url
 
-test fn std_crypto_hashes_hmac_pbkdf2_and_jwt_hs256() {
+@test
+fn std_crypto_hashes_hmac_pbkdf2_and_jwt_hs256() {
     assert crypto.crypto_sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert crypto.crypto_sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
     assert crypto.crypto_hmac_sha256_hex("Jefe", "what do ya want for nothing?") == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
@@ -36,7 +37,8 @@ test fn std_crypto_hashes_hmac_pbkdf2_and_jwt_hs256() {
     }
 }
 
-test fn std_time_hinnant_calendar_and_rfc3339() {
+@test
+fn std_time_hinnant_calendar_and_rfc3339() {
     // Unix epoch 1970-01-01T00:00:00Z == 0
     let epoch = time.unix_secs_to_datetime(0)
     assert time.format_rfc3339(epoch) == "1970-01-01T00:00:00Z"
@@ -67,7 +69,8 @@ test fn std_time_hinnant_calendar_and_rfc3339() {
     }
 }
 
-test fn std_math_decimal64_exact_financial_arithmetic() {
+@test
+fn std_math_decimal64_exact_financial_arithmetic() {
     // Classic IEEE-754 bug: 0.1 + 0.2 == 0.3 EXACTLY in Decimal64!
     let d1 = match decimal.dec_parse("0.1") { Ok(v) => v Err(_) => decimal.dec_zero() }
     let d2 = match decimal.dec_parse("0.2") { Ok(v) => v Err(_) => decimal.dec_zero() }
@@ -90,7 +93,8 @@ test fn std_math_decimal64_exact_financial_arithmetic() {
     }
 }
 
-test fn std_regex_thompson_nfa_and_redos_immunity() {
+@test
+fn std_regex_thompson_nfa_and_redos_immunity() {
     // Email-like pattern with classes, `+`, `?`, escaping, anchors
     let re_id = match regex.regex_compile("^[a-z][a-z0-9_]+@[a-z]+\\.[a-z]+$") {
         Ok(r) => r
@@ -120,7 +124,8 @@ test fn std_regex_thompson_nfa_and_redos_immunity() {
     assert regex.regex_is_match(re_evil, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")
 }
 
-test fn std_encoding_csv_and_url() {
+@test
+fn std_encoding_csv_and_url() {
     let raw_csv = "sym,note,qty\r\nBTC,\"fast, \"\"safe\"\"\",10\nETH,spot,25"
     let rows = csv.csv_parse(raw_csv)
     assert len(rows) == 3

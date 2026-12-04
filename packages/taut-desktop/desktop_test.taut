@@ -5,7 +5,8 @@ import std.encoding.json
 import std.ui.scene
 import std.ui.font_raster
 
-test fn test_webview_ipc_and_state_machine_zero_leaks() {
+@test
+fn test_webview_ipc_and_state_machine_zero_leaks() {
     let rect = NativeWindowRect { x = 0 as Int32, y = 0 as Int32, width = 1280 as Int32, height = 720 as Int32 }
     assert (rect.width as Int) == 1280 && (rect.height as Int) == 720
 
@@ -58,7 +59,7 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
         Err(_) => { assert false }
     }
 
-    // 3. Compile-time registered `@ipc_cmd` command inventory (zero runtime reflection!)
+    // 3. Compile-time registered `@desktop.ipc_cmd` command inventory (zero runtime reflection!)
     let cmds = registered_ipc_commands()
     assert len(cmds) == 4 && cmds[0] == "increment" && cmds[3] == "reset"
     let req4 = IpcRequest { id = 4, cmd = "reset", payload = "" }

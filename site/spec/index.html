@@ -54,7 +54,7 @@
         <a href="#control">5. Control Flow &amp; Match</a>
         <a href="#functions">6. Functions &amp; Purity</a>
         <a href="#interfaces">7. Interfaces &amp; Metaprogramming</a>
-        <a href="#statemachine">8. StateMachine &amp; @model_check</a>
+        <a href="#statemachine">8. StateMachine &amp; @verify.model_check</a>
         <a href="#ghost">9. Ghost Fields &amp; Erasure</a>
         <a href="#protocols">10. Protocols &amp; Lock Lattice</a>
         <a href="#evolution">11. Schema Evolution Lenses</a>
@@ -108,7 +108,7 @@
               <tr>
                 <td data-label="Category">Algebraic</td>
                 <td data-label="Types"><code>record</code>, <code>enum</code>, <code>union</code>, <code>bitfield</code>, tuples <code>(A, B)</code></td>
-                <td data-label="Semantics">Value-semantic records and tagged sums; <code>@repr(C)</code>/<code>@packed</code>/<code>@align(N)</code> for C-ABI interop.</td>
+                <td data-label="Semantics">Value-semantic records and tagged sums; <code>@ffi.repr(C)</code>/<code>@ffi.packed</code>/<code>@ffi.align(N)</code> for C-ABI interop.</td>
               </tr>
               <tr>
                 <td data-label="Category">Collections &amp; Math</td>
@@ -152,25 +152,25 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
 
       <section class="guide-section" id="values">
         <h2>4. Value Semantics, Perceus RC &amp; <code>mutate</code></h2>
-        <p>Taut has <strong>no tracing garbage collector</strong> and <strong>no Rust borrow-checker lifetime annotations</strong>. Every value has logical value semantics backed by deterministic Perceus reference counting with compile-time last-use move insertion (<code>run_last_use_move_pass</code>) and Functional-In-Place (<code>@fip</code>) memory reuse.</p>
+        <p>Taut has <strong>no tracing garbage collector</strong> and <strong>no Rust borrow-checker lifetime annotations</strong>. Every value has logical value semantics backed by deterministic Perceus reference counting with compile-time last-use move insertion (<code>run_last_use_move_pass</code>) and Functional-In-Place (<code>@mem.fip</code>) memory reuse.</p>
         <ul>
           <li><code>let x = expr</code> introduces an immutable binding; <code>var x = expr</code> introduces a reassignable local binding.</li>
           <li><code>mutate x { x.field = val }</code> performs ergonomic structured in-place update on value-semantic records (updating directly in place when uniquely owned, copying only if shared).</li>
-          <li>Escape analysis promotes non-escaping allocations to stack storage automatically; <code>@no_heap_alloc</code> and <code>@arena</code> statically guarantee zero heap allocations on hot paths.</li>
+          <li>Escape analysis promotes non-escaping allocations to stack storage automatically; <code>@mem.no_heap</code> and <code>@mem.arena</code> statically guarantee zero heap allocations on hot paths.</li>
         </ul>
       </section>
 
       <section class="guide-section" id="control">
         <h2>5. Control Flow &amp; Exhaustive Pattern Matching</h2>
-        <p><code>if / else</code> and <code>match</code> are expressions. <code>match</code> enforces static exhaustiveness over enums, booleans, and literals (<code>@strict_match</code> disallows catch-all wildcards when every variant must be handled explicitly). Loops support <code>while</code>, <code>for item in iter</code>, <code>break</code>, and <code>continue</code>. Fallible propagation uses postfix <code>?</code> on <code>Result</code> and <code>Option</code>.</p>
+        <p><code>if / else</code> and <code>match</code> are expressions. <code>match</code> enforces static exhaustiveness over enums, booleans, and literals (<code>@verify.strict_match</code> disallows catch-all wildcards when every variant must be handled explicitly). Loops support <code>while</code>, <code>for item in iter</code>, <code>break</code>, and <code>continue</code>. Fallible propagation uses postfix <code>?</code> on <code>Result</code> and <code>Option</code>.</p>
       </section>
 
       <section class="guide-section" id="functions">
         <h2>6. Functions, Purity &amp; Async</h2>
         <ul>
-          <li><code>pure fn</code> forbids impure syscalls, I/O, and non-deterministic side effects; only <code>pure fn</code> may be called inside <code>where</code>/<code>requires</code>/<code>ensures</code> predicates and <code>@model_check</code> state transitions.</li>
+          <li><code>pure fn</code> forbids impure syscalls, I/O, and non-deterministic side effects; only <code>pure fn</code> may be called inside <code>where</code>/<code>requires</code>/<code>ensures</code> predicates and <code>@verify.model_check</code> state transitions.</li>
           <li><code>async fn</code> / <code>await</code> compiles to deterministic stackless state-machine futures executed via <code>std/sync/sched.taut</code> or <code>block_on</code>.</li>
-          <li><code>test fn</code> marks unit/integration tests discovered automatically by <code>taut test</code> (supporting Perceus zero-leak verification <code>live_objects == 0</code>).</li>
+          <li><code>@test fn</code> marks unit/integration tests discovered automatically by <code>taut test</code> (supporting Perceus zero-leak verification <code>live_objects == 0</code>).</li>
         </ul>
       </section>
 
@@ -184,11 +184,11 @@ let p = x as? Percent   // Result[Percent, Text] if partial; statically `Percent
       </section>
 
       <section class="guide-section" id="statemachine">
-        <h2>8. Executable <code>StateMachine</code> &amp; <code>@model_check</code></h2>
+        <h2>8. Executable <code>StateMachine</code> &amp; <code>@verify.model_check</code></h2>
         <p>Taut implements <strong>Code-as-Verification</strong>: the exact <code>impl StateMachine for MyRecord</code> compiled to production Cranelift/LLVM code is lowered into Shared-MIR and exhaustively explored by the built-in Rust model checker — eliminating TLA+-to-code drift.</p>
         <div class="command-card">
-          <div class="command-header"><span>@model_check Parameter Schema</span></div>
-          <pre><code>@model_check(
+          <div class="command-header"><span>@verify.model_check Parameter Schema</span></div>
+          <pre><code>@verify.model_check(
     init             = init_fn,              // pure fn() S
     events           = events_fn,            // pure fn(S) List[Event]
     invariants       = [inv1, inv2],         // safety predicates: pure fn(S) Bool
@@ -205,39 +205,39 @@ pub pure fn verify_protocol() Bool { true }</code></pre>
       </section>
 
       <section class="guide-section" id="ghost">
-        <h2>9. Proof-Only <code>ghost</code> Fields, Non-Interference &amp; Erasure</h2>
-        <p>Record fields (and <code>protocol state_machine</code> state variables) may be prefixed with the contextual keyword <code>ghost</code>:</p>
+        <h2>9. Proof-Only <code>@ghost</code> Fields, Non-Interference &amp; Erasure</h2>
+        <p>Record fields and helper functions may be annotated with <code>@ghost</code> (and local proof statements use <code>ghost { ... }</code>):</p>
         <div class="command-card">
           <div class="command-header"><span>Zero-Cost Ghost History Variable</span></div>
           <pre><code>pub record EffectBudget {
     available Int
     rsv_status RsvStatus
-    ghost ever_settled Bool   // visible to invariants &amp; @model_check; ERASED in JIT/AOT/C-ABI
+    @ghost ever_settled Bool   // visible to invariants &amp; @verify.model_check; ERASED in JIT/AOT/C-ABI
 }</code></pre>
         </div>
         <ul>
-          <li><strong>Non-Interference Checker (<code>E0703</code>)</strong>: Statically rejects reading any <code>ghost</code> field in production branches (<code>if</code>/<code>while</code>/<code>match</code>), non-ghost field assignments, production function return values, or impure side effects. Ghost-observing predicates (invariants, liveness predicates) remain freely callable by <code>@model_check</code>.</li>
-          <li><strong>Unified Runtime Erasure</strong>: <code>LayoutEngine</code>, Cranelift JIT, LLVM AOT, Wasm32, C headers, and polyglot bindings strip all <code>ghost</code> fields before layout &amp; codegen — guaranteeing <strong>0 bytes</strong> of runtime memory overhead and bit-identical business state between Shared-MIR, JIT, and AOT.</li>
+          <li><strong>Non-Interference Checker (<code>E0703</code>)</strong>: Statically rejects reading any <code>@ghost</code> field in production branches (<code>if</code>/<code>while</code>/<code>match</code>), non-ghost field assignments, production function return values, or impure side effects. Ghost-observing predicates (invariants, liveness predicates) remain freely callable by <code>@verify.model_check</code>.</li>
+          <li><strong>Unified Runtime Erasure</strong>: <code>LayoutEngine</code>, Cranelift JIT, LLVM AOT, Wasm32, C headers, and polyglot bindings strip all <code>@ghost</code> fields before layout &amp; codegen — guaranteeing <strong>0 bytes</strong> of runtime memory overhead and bit-identical business state between Shared-MIR, JIT, and AOT.</li>
         </ul>
       </section>
 
       <section class="guide-section" id="protocols">
-        <h2>10. Declarative <code>protocol state_machine</code> &amp; <code>lock_lattice</code></h2>
-        <p><code>protocol state_machine</code> is first-class declarative syntax sugar that automatically desugars to a generated <code>impl StateMachine</code> and runs through the <strong>exact same Shared-MIR BFS engine</strong>, while also exporting standard <code>.tla</code> + <code>.cfg</code> modules for external TLC cross-checking.</p>
-        <p><code>lock_lattice Name { A &lt; B &lt; C }</code> paired with <code>@acquires("A", "B")</code> statically proves acyclicity and deadlock-free lock acquisition order across call graphs (<code>E0953</code> on violation).</p>
+        <h2>10. Deadlock-Free <code>@lock.lattice</code> &amp; TLA+ Export</h2>
+        <p>Executable <code>impl StateMachine</code> + <code>@verify.model_check</code> runs through the <strong>Shared-MIR BFS &amp; Tarjan-SCC engine</strong> and exports standard <code>.tla</code> + <code>.cfg</code> modules for external TLC cross-checking.</p>
+        <p><code>@lock.lattice pub enum KernelLocks { SessionLock, StorageTxnLock, ReceiptLock }</code> paired with <code>@lock.acquires("SessionLock", "StorageTxnLock")</code> statically proves acyclicity and deadlock-free lock acquisition order across call graphs (<code>E0953</code> on violation).</p>
       </section>
 
       <section class="guide-section" id="evolution">
-        <h2>11. Schema Evolution Lenses (<code>evolution</code>)</h2>
-        <p>Taut's <code>evolution</code> blocks declare versioned bidirectional migrations (<code>forward</code> / <code>backward</code>) between schema versions (<code>User@v1 &lt;-&gt; User@v2</code>). The verifier proves round-trip lens laws (GetPut / PutGet) via SMT, detects breaking changes against an evolution lockfile, and can emit zero-downtime Expand/Contract SQL via <code>taut evolve</code>.</p>
+        <h2>11. Schema Evolution Lenses (<code>@evolve.*</code>)</h2>
+        <p>Records marked <code>@evolve.schema("ns.Entity")</code> and pure migration functions annotated with <code>@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down_fn)</code> declare versioned bidirectional migrations between <code>Order@v1</code> and <code>Order@v2</code> (with <code>@evolve.archive</code>, <code>@evolve.retain(...)</code>, and <code>@evolve.allow_loss(...)</code>). The verifier proves round-trip lens laws (GetPut / PutGet) via SMT, detects breaking changes against an evolution lockfile, and emits zero-downtime Expand/Contract SQL via <code>taut evolve</code>.</p>
       </section>
 
       <section class="guide-section" id="gpu">
-        <h2>12. Single-Source <code>@kernel</code> GPU &amp; Polyglot FFI</h2>
+        <h2>12. Single-Source <code>@gpu.kernel</code> GPU &amp; Polyglot FFI</h2>
         <ul>
-          <li><strong><code>@kernel</code></strong>: Annotated compute functions are verified statically for memory bounds and cross-thread write disjointness (<code>gpu_writes.rs</code>), then compiled to <strong>Metal (MSL), CUDA (PTX/CUDA C), Vulkan (SPIR-V), WebGPU (WGSL), and AMD ROCm (HIPRTC)</strong>.</li>
-          <li><strong><code>@gpu_struct</code> &amp; <code>@gpu_graph</code></strong>: Verified host/device shared memory layouts (including <code>Float16</code>/<code>BFloat16</code>/<code>UInt32</code>) and fused execution graphs.</li>
-          <li><strong>Polyglot Bindings</strong>: Export <code>@export("sym")</code> C-ABI functions, zero-copy Python N-D DLPack modules, C++17 headers, Safe Rust wrappers, and machine-readable ABI JSON (<code>--emit-abi-json</code>).</li>
+          <li><strong><code>@gpu.kernel</code></strong>: Annotated compute functions are verified statically for memory bounds and cross-thread write disjointness (<code>gpu_writes.rs</code>), then compiled to <strong>Metal (MSL), CUDA (PTX/CUDA C), Vulkan (SPIR-V), WebGPU (WGSL), and AMD ROCm (HIPRTC)</strong>.</li>
+          <li><strong><code>@gpu.struct</code> &amp; <code>@gpu.graph</code></strong>: Verified host/device shared memory layouts (including <code>Float16</code>/<code>BFloat16</code>/<code>UInt32</code>) and fused execution graphs.</li>
+          <li><strong>Polyglot Bindings</strong>: Export <code>@ffi.export("sym")</code> C-ABI functions, zero-copy Python N-D DLPack modules, C++17 headers, Safe Rust wrappers, and machine-readable ABI JSON (<code>--emit-abi-json</code>).</li>
         </ul>
       </section>
     </div>

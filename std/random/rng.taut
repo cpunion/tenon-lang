@@ -18,7 +18,7 @@ impl Rng {
     }
 
     /// Advances SplitMix64 state and returns the next 64-bit pseudo-random integer.
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn next_int(inout self) Int {
         let s = wrapping_add(self.state, -7046029254386353131)
         self.state = s
@@ -29,20 +29,20 @@ impl Rng {
     }
 
     /// Returns a 63-bit non-negative pseudo-random integer in `[0, i64::MAX]`.
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn next_non_neg(inout self) types.NonNegative {
         let raw = self.next_int() & 9223372036854775807
         types.clamp_non_neg(raw)
     }
 
     /// Returns a uniform pseudo-random boolean.
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn next_bool(inout self) Bool {
         (self.next_int() & 1) != 0
     }
 
     /// Returns a uniform integer in `[0, bound)` (rejection-sampled to eliminate modulo bias).
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn next_bounded(inout self, bound types.Positive) types.NonNegative
         ensures result < bound
     {
@@ -62,7 +62,7 @@ impl Rng {
     /// Returns a uniform integer in `[lo, hi)` (Z3-verified `lo <= result < hi`).
     /// Uses unbiased `next_bounded` when `hi - lo <= i64::MAX`, and unbiased 64-bit
     /// rejection sampling (expected <= 2 draws) for wider intervals `hi - lo > i64::MAX`.
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn range_int(inout self, lo Int, hi Int) Int
         requires lo < hi
         ensures result >= lo && result < hi
@@ -91,7 +91,7 @@ impl Rng {
     }
 
     /// Returns a uniform IEEE-754 `Float` in `[0.0, 1.0)` with 53 bits of significand precision.
-    @no_heap_alloc
+    @mem.no_heap
     pub pure fn next_float01(inout self) Float {
         // 53-bit integer in [0, 2^53) divided by 2^53 (9007199254740992.0)
         let bits = self.next_non_neg() & 9007199254740991

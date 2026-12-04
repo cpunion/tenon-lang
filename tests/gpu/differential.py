@@ -60,7 +60,7 @@ def precision_cases(taut, directory):
         for cmd in ([taut, "run", source], [binary]):
             if numeric(run(cmd)) != expected:
                 raise AssertionError(f"{ty} host precision: {cmd}")
-        source.write_text("@kernel\npub fn probe(inout out List[Float32]) { let lane = gpu_global_id_x(); "
+        source.write_text("@gpu.kernel\npub fn probe(inout out List[Float32]) { let lane = gpu_global_id_x(); "
                           + f"if lane < 4 {{ out[lane] = ({{ {body} }}) as Float32 }} }}\n" + host)
         targets = ["--emit-msl", source.with_suffix(".metal"), "--emit-wgsl", source.with_suffix(".wgsl")]
         if ty == "Float64":
@@ -83,7 +83,7 @@ def generate(taut, directory, seed, only):
         # Encode the memory result and a per-lane conditional barrier count together.
         first = expected[0]
         visits = f"var visits = 0; if hits == {first} {{ visits += 1 }}; hits * 2 + visits"
-        program = f"""@kernel
+        program = f"""@gpu.kernel
 pub fn probe(inout out List[Float32]) {{
     let lane = gpu_global_id_x()
     if gpu_global_id_y() == 0 && lane < {LANES} {{
@@ -106,7 +106,7 @@ pub fn main() Int {{
             predicate = f"hits == {expected[0]}"
             if any(v != expected[0] for v in expected):
                 control = directory / (key + "_divergent.taut")
-                control.write_text(f"@kernel\npub fn control() {{ let lane = gpu_global_id_x(); {body}; if {predicate} {{ let _ = gpu_barrier() }} }}")
+                control.write_text(f"@gpu.kernel\npub fn control() {{ let lane = gpu_global_id_x(); {body}; if {predicate} {{ let _ = gpu_barrier() }} }}")
                 rejected = subprocess.run([taut, "check", control], cwd=ROOT, capture_output=True, text=True)
                 if rejected.returncode == 0 or "E0842" not in rejected.stdout + rejected.stderr:
                     raise AssertionError(f"divergent barrier accepted or wrong diagnostic: {control.read_text()}")

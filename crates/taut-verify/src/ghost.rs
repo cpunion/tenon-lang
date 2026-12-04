@@ -6,7 +6,7 @@
 //! - Information flow: `non-ghost -> ghost` is allowed (pure expressions only);
 //!   `ghost -> non-ghost` (production branches, loops, non-ghost field/variable writes,
 //!   production return values, effectful calls, runtime `assert`s) is statically rejected (`E0703`).
-//! - Pure predicates referenced strictly in specification positions (`@model_check` `invariants`,
+//! - Pure predicates referenced strictly in specification positions (`@verify.model_check` `invariants`,
 //!   `witnesses`, `leads_to`, `requires`/`ensures`/`where`, `ghost { ... }`, `ghost fn`) that read
 //!   ghost fields (such as `settled_reservation_never_reopens`) are automatically classified as
 //!   specification-only ghost-observing functions: they execute inside shared-MIR model checking
@@ -215,7 +215,7 @@ struct GhostAnalyzer<'a> {
     method_meta: BTreeMap<(String, String), (Option<TypeExpr>, bool)>,
     /// Functions referenced strictly as specification-only ghost observers.
     ghost_observing_fns: BTreeSet<String>,
-    /// Functions referenced as `@model_check` runtime entrypoints (`init`, `events`).
+    /// Functions referenced as `@verify.model_check` runtime entrypoints (`init`, `events`).
     modelcheck_runtime_fns: BTreeSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -503,7 +503,7 @@ impl<'a> GhostAnalyzer<'a> {
     }
 
     /// Classifies specification-only functions (`ghost fn` and `pure fn` predicates referenced in
-    /// `@model_check` invariants/witnesses/leads_to, contracts, or `ghost` blocks that observe
+    /// `@verify.model_check` invariants/witnesses/leads_to, contracts, or `ghost` blocks that observe
     /// ghost fields).
     fn classify_ghost_observing_fns(&mut self) {
         let mut spec_roots: BTreeSet<String> = BTreeSet::new();
@@ -570,7 +570,7 @@ impl<'a> GhostAnalyzer<'a> {
             }
         }
 
-        // Fixed point: any pure spec-reachable function (not `main`, not `@model_check` init/events)
+        // Fixed point: any pure spec-reachable function (not `main`, not `@verify.model_check` init/events)
         // that reads a ghost field or calls another ghost-observing function is classified as
         // `ghost_observing_fns` (spec-only, erased from runtime codegen).
         loop {
@@ -601,7 +601,7 @@ impl<'a> GhostAnalyzer<'a> {
 
     fn collect_model_check_attr_refs(&mut self, attrs: &[Attr], spec_roots: &mut BTreeSet<String>) {
         for attr in attrs {
-            if attr.name != "model_check" {
+            if attr.name != "verify.model_check" {
                 continue;
             }
             for arg in &attr.args {
@@ -876,7 +876,7 @@ impl<'a> GhostAnalyzer<'a> {
                                 "ghost field value cannot escape via return value of production function `{}`",
                                 f.name
                             ),
-                            "ghost fields are erased from runtime layout and may only be read by ghost field updates, `ghost { ... }` blocks, or specification predicates (e.g. `@model_check` invariants)",
+                            "ghost fields are erased from runtime layout and may only be read by ghost field updates, `ghost { ... }` blocks, or specification predicates (e.g. `@verify.model_check` invariants)",
                         );
                     }
                 }
@@ -1207,7 +1207,7 @@ impl<'a> GhostAnalyzer<'a> {
                                     "runtime `assert` in `{}` cannot depend on a ghost field",
                                     fn_name
                                 ),
-                                "wrap ghost assertions in `ghost { assert ... }` or check them via `@model_check` invariants",
+                                "wrap ghost assertions in `ghost { assert ... }` or check them via `@verify.model_check` invariants",
                             );
                         }
                     }
@@ -2019,31 +2019,16 @@ fn collect_called_fn_names_expr(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Runs compile-time ghost field non-interference checking across the program (including
-/// desugared legacy `protocol state_machine` blocks with `ghost` state variables).
+/// Runs compile-time ghost field non-interference checking across the program.
 pub fn check_ghost_field_non_interference(program: &Program) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
     let mut analyzer = GhostAnalyzer::new(program);
     if analyzer.has_any_ghost_fields() {
         analyzer.classify_ghost_observing_fns();
         analyzer.check_all_production_fns();
-        diagnostics.extend(analyzer.diagnostics);
+        analyzer.diagnostics
+    } else {
+        Vec::new()
     }
-    for item in &program.items {
-        if let Item::Protocol(proto) = item {
-            if proto.state_vars.iter().any(|sv| sv.is_ghost) {
-                if let Ok(desugared) = crate::modelcheck::desugar_protocol_to_state_machine(proto) {
-                    let mut proto_analyzer = GhostAnalyzer::new(&desugared);
-                    if proto_analyzer.has_any_ghost_fields() {
-                        proto_analyzer.classify_ghost_observing_fns();
-                        proto_analyzer.check_all_production_fns();
-                        diagnostics.extend(proto_analyzer.diagnostics);
-                    }
-                }
-            }
-        }
-    }
-    diagnostics
 }
 
 /// Validates ghost field non-interference (fail-closed) and returns the exact runtime erasure plan

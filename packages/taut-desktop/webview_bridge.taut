@@ -10,7 +10,7 @@ import std.text.text
 pub const MAX_IPC_PAYLOAD_BYTES types.Positive = comptime { 1048576 }
 
 /// GPU/OS-ready native window descriptor with statically verified positive dimensions.
-@repr(C)
+@ffi.repr(C)
 pub record NativeWindowRect {
     x      Int32
     y      Int32
@@ -24,7 +24,7 @@ comptime {
     ""
 }
 
-pub attr ipc_cmd(name Text)
+pub attr desktop.ipc_cmd(name Text)
 
 /// Verified WebView shell configuration.
 pub record WebViewConfig {
@@ -110,7 +110,7 @@ impl ops.StateMachine for DesktopState {
     }
 }
 
-@ipc_cmd("increment")
+@desktop.ipc_cmd("increment")
 pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     payload
     match state.step(Increment(1)) {
@@ -119,7 +119,7 @@ pub pure fn ipc_handle_increment(state DesktopState, payload Text) Result[(Deskt
     }
 }
 
-@ipc_cmd("switch_view")
+@desktop.ipc_cmd("switch_view")
 pub pure fn ipc_handle_switch_view(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     match state.step(SwitchView(payload)) {
         Ok(ns) => Ok((ns, ns.active_view))
@@ -127,7 +127,7 @@ pub pure fn ipc_handle_switch_view(state DesktopState, payload Text) Result[(Des
     }
 }
 
-@ipc_cmd("toggle_theme")
+@desktop.ipc_cmd("toggle_theme")
 pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     payload
     match state.step(ToggleTheme) {
@@ -139,7 +139,7 @@ pub pure fn ipc_handle_toggle_theme(state DesktopState, payload Text) Result[(De
     }
 }
 
-@ipc_cmd("reset")
+@desktop.ipc_cmd("reset")
 pub pure fn ipc_handle_reset(state DesktopState, payload Text) Result[(DesktopState, Text), Text] {
     payload
     match state.step(Reset) {
@@ -148,10 +148,10 @@ pub pure fn ipc_handle_reset(state DesktopState, payload Text) Result[(DesktopSt
     }
 }
 
-/// Pure-Taut compile-time IPC router generator scanning `@ipc_cmd(...)` via `fns_with_attr`!
+/// Pure-Taut compile-time IPC router generator scanning `@desktop.ipc_cmd(...)` via `fns_with_attr`!
 /// Zero runtime reflection, zero hand-maintained string dispatch tables.
 pub comptime fn generate_ipc_router() Text {
-    let cmds = fns_with_attr("ipc_cmd")
+    let cmds = fns_with_attr("desktop.ipc_cmd")
     var dispatch = "pub pure fn dispatch_registered_ipc(state DesktopState, cmd Text, payload Text) Result[(DesktopState, Text), Text] {\n"
     var names_lit = ""
     var i = 0
@@ -171,7 +171,7 @@ pub comptime fn generate_ipc_router() Text {
 generate_ipc_router!()
 
 /// Handles a raw JSON message from WebView JS with fail-closed bounds + schema validation,
-/// dispatches through the compile-time generated `@ipc_cmd` router, and returns `(next_state, json_response)`.
+/// dispatches through the compile-time generated `@desktop.ipc_cmd` router, and returns `(next_state, json_response)`.
 pub pure fn dispatch_webview_ipc(state DesktopState, raw_json Text) (DesktopState, Text) {
     if len(raw_json) > MAX_IPC_PAYLOAD_BYTES {
         let resp = IpcResponse { id = 1, ok = false, result = "", error = "IPC payload exceeds 1 MiB limit" }

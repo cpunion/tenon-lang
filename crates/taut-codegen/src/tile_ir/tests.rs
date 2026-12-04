@@ -21,7 +21,7 @@ fn stage1_to_stage3_toggles_and_ablation_specs_parse_cleanly() {
 #[test]
 fn universal_fusion_and_arena_and_layout_toggle_ablation() {
     let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn generic_mlp_block(
     x    Matrix[64, 512, Float16],
     nw   Matrix[1, 512, Float16],
@@ -64,7 +64,7 @@ fn stage2_egraph_reassociates_bottleneck_chain_for_massive_flop_reduction() {
     // Left-assoc:  2*(512*256*2048 + 512*2048*128) = 805M FLOPs
     // Right-assoc: 2*(256*2048*128 + 512*256*128)  = 168M FLOPs (4.8x reduction!)
     let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn bottleneck_chain(
     x  Matrix[512, 256, Float16],
     w1 Matrix[256, 2048, Float16],
@@ -86,7 +86,7 @@ pub fn bottleneck_chain(
 #[test]
 fn stage1_reverse_ad_and_spmd_sharding_across_metal_cuda_tpu() {
     let src = r#"
-@gpu_graph("autograd")
+@gpu.graph("autograd")
 pub fn train_mlp(
     x  Matrix[64, 512, Float16],
     w1 Matrix[512, 1024, Float16],
@@ -116,7 +116,7 @@ pub fn train_mlp(
 #[test]
 fn stage3_mxfp4_and_ragged_sparse_and_online_flash_attention() {
     let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn decode_mxfp4_and_sparse(
     x  Matrix[1, 2048, Float16],
     w  Matrix[2048, 2048, Float16],
@@ -124,7 +124,7 @@ pub fn decode_mxfp4_and_sparse(
     tg_matmul(x, w)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn long_attn(
     q Matrix[512, 512, Float16],
     k Matrix[512, 512, Float16],
@@ -133,7 +133,7 @@ pub fn long_attn(
     tg_gqa_attention(q, k, v)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn sparse_and_ragged(
     a Matrix[512, 512, Float16],
     b Matrix[512, 512, Float16],
@@ -173,7 +173,7 @@ fn stage4_all_9_general_facilities_toggle_and_emit_metal_cuda_tpu() {
     assert!(cfg_all.online_monoid && cfg_all.amp_dyn_quant && cfg_all.dyn_bucket && cfg_all.non_tf_ops);
 
     let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn qkv_packed(
     x  Matrix[512, 2048, Float16],
     wq Matrix[2048, 2048, Float16],
@@ -183,7 +183,7 @@ pub fn qkv_packed(
     tg_qkv_proj(x, wq, wk, wv)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn opt_adamw(
     p Matrix[512, 512, Float32],
     g Matrix[512, 512, Float32],
@@ -193,7 +193,7 @@ pub fn opt_adamw(
     tg_adamw_step(p, g, m, v)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn fused_xent(
     logits  Matrix[128, 4096, Float32],
     targets Matrix[128, 1, Float32],
@@ -201,7 +201,7 @@ pub fn fused_xent(
     tg_cross_entropy(logits, targets)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn amp_int8_mm(
     x  Matrix[512, 2048, Float16],
     nw Matrix[1, 2048, Float16],
@@ -210,7 +210,7 @@ pub fn amp_int8_mm(
     tg_amp_matmul(x, nw, w)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn dyn_mm(
     a Matrix[512, 2048, Float16],
     b Matrix[2048, 2048, Float16],
@@ -218,7 +218,7 @@ pub fn dyn_mm(
     tg_dyn_matmul(a, b)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn conv3x3_implicit(
     x Matrix[1024, 128, Float16],
     w Matrix[1152, 128, Float16],
@@ -226,7 +226,7 @@ pub fn conv3x3_implicit(
     tg_conv2d_3x3(x, w, 32, 32)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn ssm_scan(
     a Matrix[256, 512, Float32],
     b Matrix[256, 512, Float32],
@@ -305,7 +305,7 @@ fn stage5_llmc_4_facilities_default_on_and_multi_backend() {
     assert!(!s4.auto_pad && !s4.stochastic_round && !s4.streaming_cache && !s4.zero1_spmd);
 
     let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn odd_gemm(
     a Matrix[512, 1003, Float16],
     b Matrix[1003, 2003, Float16],
@@ -313,7 +313,7 @@ pub fn odd_gemm(
     tg_matmul(a, b)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn gpt2_vocab_xent(
     logits  Matrix[128, 50257, Float32],
     targets Matrix[128, 1, Float32],
@@ -321,7 +321,7 @@ pub fn gpt2_vocab_xent(
     tg_cross_entropy(logits, targets)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn sr_adamw_f16(
     p Matrix[1024, 4096, Float16],
     g Matrix[1024, 4096, Float16],
@@ -331,7 +331,7 @@ pub fn sr_adamw_f16(
     tg_adamw_step(p, g, m, v)
 }
 
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn stream_add_64mb(
     a Matrix[4096, 4096, Float32],
     b Matrix[4096, 4096, Float32],
@@ -393,7 +393,7 @@ fn stage6_hetero_streaming_vram_budget_numa4r_dual_dma_and_hybrid_dispatch() {
     assert!(!s5.vram_budget_plan && !s5.numa_repack_layout && !s5.dual_stream_dma && !s5.hetero_dispatch);
 
     let src = r#"
-@gpu_graph("stream:vram=24G,ram=64G,layers=80,experts=0,ctx=16384,kv=auto,kv_dim=1024,ddr=70,pcie=24")
+@gpu.graph("stream:vram=24G,ram=64G,layers=80,experts=0,ctx=16384,kv=auto,kv_dim=1024,ddr=70,pcie=24")
 pub fn llama70b_layer_24g(
     x       Matrix[1, 8192, Float16],
     wq      Matrix[8192, 8192, Q4_0],
@@ -410,7 +410,7 @@ pub fn llama70b_layer_24g(
     tg_matmul(h, w_down)
 }
 
-@gpu_graph("stream:vram=24G,ram=32G,layers=46,experts=128,topk=8,ctx=8192,kv=auto,kv_dim=1024")
+@gpu.graph("stream:vram=24G,ram=32G,layers=46,experts=128,topk=8,ctx=8192,kv=auto,kv_dim=1024")
 pub fn glm106b_moe_nvme(
     x        Matrix[1, 4096, Float16],
     wq       Matrix[4096, 4096, Q4_0],
@@ -470,7 +470,7 @@ pub fn glm106b_moe_nvme(
 #[test]
 fn stage6_v5_tp_multi_gpu_mla_latent_kv_and_extreme_low_bit_quants() {
     let src = r#"
-@gpu_graph("stream:vram=24G,ram=64G,layers=80,experts=0,ctx=16384,kv=auto,tp=2,spec=4")
+@gpu.graph("stream:vram=24G,ram=64G,layers=80,experts=0,ctx=16384,kv=auto,tp=2,spec=4")
 fn llama70b_tp2_iq4xs(
     x       Matrix[1, 8192, Float16],
     w_qkv   Matrix[8192, 10240, IQ4_XS],
@@ -485,7 +485,7 @@ fn llama70b_tp2_iq4xs(
     tg_matmul(h, w_down)
 }
 
-@gpu_graph("stream:vram=24G,ram=128G,layers=61,experts=256,topk=8,ctx=16384,kv_dim=16384,mla=576,spec=4")
+@gpu.graph("stream:vram=24G,ram=128G,layers=61,experts=256,topk=8,ctx=16384,kv_dim=16384,mla=576,spec=4")
 fn deepseek_v3_mla_latent(
     x        Matrix[1, 7168, Float16],
     w_kv_a   Matrix[7168, 576, Q4_K],
@@ -525,7 +525,7 @@ fn stage6_v6_paged_cont_batch_marlin_ep_nccl_tree_mtp_mmproj() {
     let def = GpuOptConfig::default();
     assert!(def.paged_cont_batch && def.marlin_w4a16_mma && def.moe_ep_nccl && def.tree_spec_mtp_mm);
     let src = r#"
-@gpu_graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=16384,kv_dim=2048,mla=576,ep=2,cb=8,tree=7,mtp=1,mmproj=256")
+@gpu.graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=16384,kv_dim=2048,mla=576,ep=2,cb=8,tree=7,mtp=1,mmproj=256")
 fn deepseek_v2_lite_ep2_v6(
     x        Matrix[1, 2048, Float16],
     w_kv_a   Matrix[2048, 576, Q4_K],
@@ -561,7 +561,7 @@ fn stage6_v7_cross_chip_small_batch_2d_tpep_chunked_lora_mrope_fp8_mxfp4() {
     let def = GpuOptConfig::default();
     assert!(def.small_batch_shared_x && def.hybrid_2d_tp_ep && def.chunked_prefill_cb && def.multi_lora_zero_copy && def.anyres_mrope_fp8_mxfp4);
     let src = r#"
-@gpu_graph("stream:vram=48G,ram=128G,layers=46,experts=128,topk=8,ctx=16384,kv_dim=1024,tp=2,ep=2,cb=8,chunk_pf=128,lora=16,mmproj=256,anyres=4,mrope=1,fp8_mxfp4=1")
+@gpu.graph("stream:vram=48G,ram=128G,layers=46,experts=128,topk=8,ctx=16384,kv_dim=1024,tp=2,ep=2,cb=8,chunk_pf=128,lora=16,mmproj=256,anyres=4,mrope=1,fp8_mxfp4=1")
 fn glm45_2d_hybrid_v7(
     x        Matrix[1, 4096, Float16],
     exp_gate Matrix[4096, 1408, MXFP4],
@@ -593,7 +593,7 @@ fn glm45_2d_hybrid_v7(
 #[test]
 fn test_stage6_v8_tc_amx_q4k_marlin_universal_cb_moe_grouped_audio() {
     let src = r#"
-@gpu_graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=8192,tp=2,ep=2,mla=576,cb=8,mmproj=64,audio=128,mrope=1,fp8_mxfp4=1")
+@gpu.graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=8192,tp=2,ep=2,mla=576,cb=8,mmproj=64,audio=128,mrope=1,fp8_mxfp4=1")
 fn dsv2_v8_multimodal_block(x Matrix[8, 2048, Float16], w_q Matrix[2048, 2048, Q4_K], w_down Matrix[2048, 1408, Q6_K]) Matrix[8, 1408, Float16] {
     let h = tg_matmul(x, w_q)
     tg_matmul(h, w_down)
@@ -616,7 +616,7 @@ fn dsv2_v8_multimodal_block(x Matrix[8, 2048, Float16], w_q Matrix[2048, 2048, Q
 #[test]
 fn test_stage6_v9_moe_mega_fp8_k32_hetero_lora_mm_kv_cow_pd_kv() {
     let src = r#"
-@gpu_graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=8192,tp=2,ep=2,mla=576,cb=8,lora=16,mmproj=64,audio=128,mrope=1,fp8_mxfp4=1")
+@gpu.graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=8192,tp=2,ep=2,mla=576,cb=8,lora=16,mmproj=64,audio=128,mrope=1,fp8_mxfp4=1")
 fn dsv2_v9_full_stack(x Matrix[8, 2048, Float16], w_q Matrix[2048, 2048, FP8], w_down Matrix[2048, 1408, Q6_K]) Matrix[8, 1408, Float16] {
     let h = tg_matmul(x, w_q)
     tg_matmul(h, w_down)
@@ -646,7 +646,7 @@ fn test_stage6_v10_moe_mega_v2_dev_graph_pd_zc_kv_q4_swa_router() {
             && def.pd_router_prefix_affinity_telemetry
     );
     let src = r#"
-@gpu_graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=131072,kv=q4,swa=4096,tp=2,ep=2,mla=576,cb=16,lora=16,mmproj=64,audio=128,pd_router=1")
+@gpu.graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=131072,kv=q4,swa=4096,tp=2,ep=2,mla=576,cb=16,lora=16,mmproj=64,audio=128,pd_router=1")
 fn dsv2_v10_full_stack(x Matrix[16, 2048, Float16], w_q Matrix[2048, 2048, FP8], w_down Matrix[2048, 1408, Q6_K]) Matrix[16, 1408, Float16] {
     let h = tg_matmul(x, w_q)
     tg_matmul(h, w_down)
@@ -678,7 +678,7 @@ fn test_stage6_v11_tp_graph_mega_v3_pd_layer_flash_decode_ha_hotswap() {
             && def.production_ha_cancel_and_lora_hotswap
     );
     let src = r#"
-@gpu_graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=131072,kv=fp8,swa=4096,tp=2,ep=2,mla=576,cb=16,lora=16,mmproj=64,audio=128,pd_router=1")
+@gpu.graph("stream:vram=48G,ram=128G,layers=27,experts=64,topk=6,ctx=131072,kv=fp8,swa=4096,tp=2,ep=2,mla=576,cb=16,lora=16,mmproj=64,audio=128,pd_router=1")
 fn dsv2_v11_full_stack(x Matrix[16, 2048, Float16], w_q Matrix[2048, 2048, FP8], w_down Matrix[2048, 1408, Q6_K]) Matrix[16, 1408, Float16] {
     let h = tg_matmul(x, w_q)
     tg_matmul(h, w_down)
@@ -714,9 +714,9 @@ fn tile_ir_generated_metal_rmsnorm_header_is_byte_exact() {
         "`std/gpu/metal/tile_rmsnorm_generated.h` drifted from `emit_tile_rmsnorm_objc_header` (must be zero-hand-edit)"
     );
 
-    // Also verify static `@gpu_graph` `tg_rmsnorm` lowers cleanly to vectorized `float4` Metal MSL!
+    // Also verify static `@gpu.graph` `tg_rmsnorm` lowers cleanly to vectorized `float4` Metal MSL!
     let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn rmsnorm_32x4096(x Matrix[32, 4096, Float32], w Matrix[1, 4096, Float32]) Matrix[32, 4096, Float32] {
     tg_rmsnorm(x, w)
 }
@@ -799,16 +799,16 @@ fn tile_ir_q4_0_gemv_config_normalizes_host_and_kernel_consistently() {
 #[test]
 fn scale_uses_the_signed_literal_and_declines_an_unrepresented_factor() {
     let program = taut_syntax::parse(r#"
-@gpu_graph
+@gpu.graph
 pub fn negative(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
     tg_scale(x, -0.000000001)
 }
-@gpu_graph
+@gpu.graph
 pub fn unsupported_tail(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
     let h = tg_relu(x)
     tg_scale(h, x.cols as Float)
 }
-@gpu_graph
+@gpu.graph
 pub fn unsupported_binding(x Matrix[2, 3, Float32]) Matrix[2, 3, Float32] {
     let h = tg_scale(x, x.cols as Float)
     tg_mul(x, h)

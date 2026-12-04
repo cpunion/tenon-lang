@@ -3,7 +3,7 @@
 //
 // ZERO hand-written Metal kernels! ZERO op-specific shims!
 // 100% of GPU kernels & plans below are synthesized by Taut's GENERAL `tile_ir` compiler from
-// pure declarative dependent-typed `@gpu_graph` functions, with EVERY ONE of the 9 new Stage-4
+// pure declarative dependent-typed `@gpu.graph` functions, with EVERY ONE of the 9 new Stage-4
 // facilities individually toggled OFF vs ON and verified numerically against exact CPU FP64!
 //
 //   #1 tile_swizzle     — 2D L2/SLC `GROUP_M = 8` Tile Swizzling (4096^3 FP16 GEMM)
@@ -24,11 +24,11 @@ import std.gpu.tensor
 import std.gpu.metal.gpu
 
 // =========================================================================
-// 9 Pure Declarative Dependent-Typed `@gpu_graph` Workloads (ZERO GPU code!)
+// 9 Pure Declarative Dependent-Typed `@gpu.graph` Workloads (ZERO GPU code!)
 // =========================================================================
 
 // #1: Large 4096^3 FP16 GEMM (exceeds M4 Max 48MB SLC -> exercises 2D GROUP_M=8 Tile Swizzling!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn gemm_4096(
     a tensor.Matrix[4096, 4096, DType = Float16],
     b tensor.Matrix[4096, 4096, DType = Float16],
@@ -37,7 +37,7 @@ pub pure fn gemm_4096(
 }
 
 // #2: Horizontal Weight Packing (`Q || K || V`: 512x2048 -> 512x6144)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn qkv_proj_512(
     x  tensor.Matrix[512, 2048, DType = Float16],
     wq tensor.Matrix[2048, 2048, DType = Float16],
@@ -48,7 +48,7 @@ pub pure fn qkv_proj_512(
 }
 
 // #3: Zero-Copy Buffer Donation (`llm.c` `x128` Fused In-Place AdamW on 4.19M FP32 params = 16MB/tensor)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn adamw_4m(
     p tensor.Matrix[1024, 4096, DType = Float32],
     g tensor.Matrix[1024, 4096, DType = Float32],
@@ -59,7 +59,7 @@ pub pure fn adamw_4m(
 }
 
 // #4: Low-Latency Multi-Step Micro-Graph for Hardware `MTLIndirectCommandBuffer` Replay (128x steps!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn step_micro_gemm(
     a tensor.Matrix[16, 256, DType = Float16],
     b tensor.Matrix[256, 256, DType = Float16],
@@ -68,7 +68,7 @@ pub pure fn step_micro_gemm(
 }
 
 // #5: Online Monoid Fused Cross-Entropy + In-Place Backward (`llm.c` `fused_classifier3`, 256 x 32768 FP32)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn xent_256x32k(
     logits  tensor.Matrix[256, 32768, DType = Float32],
     targets tensor.Matrix[256, 1, DType = Float32],
@@ -77,7 +77,7 @@ pub pure fn xent_256x32k(
 }
 
 // #6: Auto Mixed-Precision Fused RMSNorm + Dynamic Per-Row INT8 AMX (32x8192x8192: 128MB > 48MB SLC -> 64MB INT8!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn amp_int8_32(
     x  tensor.Matrix[32, 8192, DType = Float16],
     nw tensor.Matrix[1, 8192, DType = Float16],
@@ -87,7 +87,7 @@ pub pure fn amp_int8_32(
 }
 
 // #7: Symbolic Dynamic-Shape Multi-Version O(1) Bucketing (`M in 1..512`, 0 padding, 0 JIT recompile!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn dyn_mm_512(
     a tensor.Matrix[512, 2048, DType = Float16],
     b tensor.Matrix[2048, 2048, DType = Float16],
@@ -96,7 +96,7 @@ pub pure fn dyn_mm_512(
 }
 
 // #8A: Non-Transformer Primitive — Zero-`im2col` Implicit GEMM 3x3 Conv2d (32x32, C=128->128)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn conv3x3_32x32(
     x tensor.Matrix[1024, 128, DType = Float16],
     w tensor.Matrix[1152, 128, DType = Float16],
@@ -105,7 +105,7 @@ pub pure fn conv3x3_32x32(
 }
 
 // #8B: Non-Transformer Primitive — First-Class Blelloch/SIMD Associative Parallel Scan (512 x 1024 FP32)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn ssm_scan_512x1024(
     a tensor.Matrix[512, 1024, DType = Float32],
     b tensor.Matrix[512, 1024, DType = Float32],
@@ -114,7 +114,7 @@ pub pure fn ssm_scan_512x1024(
 }
 
 // #9: Multi-Layer Streaming Weight Prefetch || AMX Compute Overlap (`256 x 4096 @ 4096 x 4096`, 8 layers x 32MB!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn stream_layer_4k(
     a tensor.Matrix[256, 4096, DType = Float16],
     w tensor.Matrix[4096, 4096, DType = Float16],

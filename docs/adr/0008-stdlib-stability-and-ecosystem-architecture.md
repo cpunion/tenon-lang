@@ -11,7 +11,7 @@ Taut 已完成 38 关键词核心语法收敛（ADR-0006）与通用编程语言
 
 1. **标准库长期稳定不剧烈重构**：汲取 Rust、Go、Zig、Swift、Python 五门主流语言标准库的成功与教训，锁定极简、正交、零破坏演进的 `std/` 边界。
 2. **三大用户场景的独立生态仓库布局**：AI（含 Python/Node/C/C++/Rust/Zig 互操作与 GPU）、Web/服务端、桌面端（Native GUI + WebView 混合）与 2D/3D 游戏引擎，短期通过根 `[workspace]` 放在 `packages/` 下统一测试，长期可零改动拆分为独立公开或私有 Git 仓库。
-3. **形式化验证与元编程贯穿全栈**：三大场景均直接从 L0/L1/L2 静态证明、`@no_heap_alloc`、`@repr(C)`、`@migration`、`protocol` 与 `comptime`/`@derive` 中获得性能、安全与开发体验红利。
+3. **形式化验证与元编程贯穿全栈**：三大场景均直接从 L0/L1/L2 静态证明、`@mem.no_heap`、`@ffi.repr(C)`、`@evolve.migration`、`protocol` 与 `comptime`/`@derive` 中获得性能、安全与开发体验红利。
 4. **工程效率与体积极致可控**：编译效率、验证效率、中间产物缓存、最终二进制体积和私有库包管理均作为一等架构指标约束。
 
 ---
@@ -22,7 +22,7 @@ Taut 已完成 38 关键词核心语法收敛（ADR-0006）与通用编程语言
 |---|---|---|---|
 | **Rust** (`core`/`std`) | 接口极度正交（`Iterator`/`Drop`/`Read`/`Write`）、零成本抽象、`std` 极克制不臃肿、业务生态交给独立 crate | 异步运行时碎片化（`tokio`/`async-std` 割裂）、标准库缺少官方基础异步执行器契约 | 锁定正交核心接口（`Iterator`, `Drop`, `Eq/Ord/Hash/Display`, `ByteReader/ByteWriter`, `Writer`, `StateMachine`），同时在 `std/net/async_net.taut` 提供统一的轻量 OS Reactor `AsyncExecutor` 与 `Future[T]` 等待提示协议 |
 | **Go** (`std`) | L1/L2 实用电池齐全（`os`/`net`/`time`/`encoding`/`crypto`/`testing`），10 年几乎零破坏性 API 改动 | `GOPRIVATE`/`GONOSUMDB`/`.netrc` 配置私有库体验繁琐、`replace` 污染模块、缺乏泛型容器早期历史包袱、GC 尾延迟 | 保留高内聚稳定 L1/L2 模块；包管理器原生支持 `[registries]`、`auth_env`、`~/.taut/credentials.toml`（0600）、工作区级 `[patch]`、传递依赖菱形冲突检测与 `private = true` 防误发 |
-| **Zig** (`std`) | 显式控制分配与内存布局、`comptime` 零开销泛型与代码生成、C ABI 无缝互操作 | 标准库 API 在 0.x 期间频繁大改、缺少自动确定性资源释放（需大量手动 `defer`） | 保留 `@no_heap_alloc` + `std/core/freestanding.taut` + `comptime` + `@repr(C)`；同时用 Perceus RC + `impl Drop` 自动管理 `File`/Socket/`Reactor`/`TlsStream`/`PgClient`/`SqliteDb` 句柄生命周期 |
+| **Zig** (`std`) | 显式控制分配与内存布局、`comptime` 零开销泛型与代码生成、C ABI 无缝互操作 | 标准库 API 在 0.x 期间频繁大改、缺少自动确定性资源释放（需大量手动 `defer`） | 保留 `@mem.no_heap` + `std/core/freestanding.taut` + `comptime` + `@ffi.repr(C)`；同时用 Perceus RC + `impl Drop` 自动管理 `File`/Socket/`Reactor`/`TlsStream`/`PgClient`/`SqliteDb` 句柄生命周期 |
 | **Swift** (`Swift` + `Foundation`) | 值语义 + COW 原地复用极其直观、ARC + `weak` 无 GC 停顿 | `Swift` 标准库与历史 ObjC `Foundation` 双轨割裂、跨平台 Linux/Windows 体验不一致 | 纯 Taut 统一跨平台抽象（POSIX + Win32 `WSAPoll`/SRWLock），值语义 + Perceus COW + `Weak[T]` 一体化，无历史双轨包袱 |
 | **Python** (`stdlib` + PyPI) | 生态极其庞大（尤其 AI/数据科学） | "Batteries included" 导致大量过期模块滞留标准库（`urllib`/`asyncore`/`optparse`），成为维护黑洞 | **严禁**将高频迭代的领域框架（Web 路由、ORM、GUI/WebView、游戏引擎、AI 训练框架）固化进冻结的 `std/`；一律抽离为可独立发版演进的 `packages/*` 生态库 |
 
@@ -37,18 +37,18 @@ Taut 已完成 38 关键词核心语法收敛（ADR-0006）与通用编程语言
   - `packages/taut-ai`（AI 算子、GPU/CPU 验证执行与 Python/DLPack/NumPy/多语言互操作）
   - `packages/taut-web`（Web 路由、中间件、类型安全契约、SQL 参数化与 Schema 演化验证）
   - `packages/taut-desktop`（Native GUI + WebView 混合应用外壳与形式化验证 IPC 桥）
-  - `packages/taut-game`（2D/3D 游戏引擎核心：SIMD `@repr(C)` 数学、Generational ECS、`@no_heap_alloc` 帧循环、碰撞与渲染图）
+  - `packages/taut-game`（2D/3D 游戏引擎核心：SIMD `@ffi.repr(C)` 数学、Generational ECS、`@mem.no_heap` 帧循环、碰撞与渲染图）
   - *注*：现有 `std/net/{http,ws,sse,tls}.taut`、`std/web/*`、`std/db/*`、`std/gpu/*`、`std/nn/*`、`std/ui/*` 作为兼容底座继续保留，新生态能力与面向场景的完整 API 均在独立包 `packages/*` 中演进，随时可通过 `git subtree split --prefix=packages/<name>` 拆成独立公开/私有仓库并用 `taut pkg` 引入。
 
 ---
 
 ## 3. 三大用户场景：形式化验证 + 元编程赋能矩阵
 
-| 用户场景 | 核心生态包 & 互操作 | 形式化验证（L0 / L1 / L2）带来的独有收益 | 元编程（`comptime` / `@derive` / `@export`）带来的收益 |
+| 用户场景 | 核心生态包 & 互操作 | 形式化验证（L0 / L1 / L2）带来的独有收益 | 元编程（`comptime` / `@derive` / `@ffi.export`）带来的收益 |
 |---|---|---|---|
-| **1. AI 生态 & 多语言打通** | `packages/taut-ai`<br>Python C-API + **PEP 3118 `Py_buffer` + DLPack (`__dlpack__`)** 零拷贝互操作；C/C++/Rust/Zig/Node N-API 泛化互操作；Metal/CUDA/ROCm/Vulkan/WebGPU/TPU | 1. 编译期证明张量长度/维度/步长对齐（`requires len(x) == rows * cols`）<br>2. 静态消除内层算子越界检查（BCE）与除零检查（RMSNorm/Softmax 归一化分母 `> 0`）<br>3. `@gpu_graph` 静态验证缓冲区写独占性、无数据竞争与跨后端 FP32/BF16/FP64 语义一致性 | 1. `comptime` 按硬件 tile 尺寸/精度静态特化展开循环，零动态分发开销<br>2. `--export python,node,cpp,rust,zig` 从同一份 `@export` 源码自动生成带 `.pyi`/`.d.ts`/DLPack 零拷贝绑定与 `pyproject.toml` |
-| **2. Web 与服务端开发** | `packages/taut-web`<br>Reactor `AsyncExecutor` + HTTP/1.1 + WS + SSE + TLS + SQLite/Postgres + Pool | 1. 细化类型（`Port`、`SafeRelPath`、业务正数约束）直接贯通到 SQL `CHECK` 与参数校验<br>2. `@migration` 静态证明数据库/状态 Schema 升级回滚无损（Roundtrip Soundness）<br>3. `protocol` 模型检验分布式状态机与幂等性<br>4. Perceus RC + RAII `Drop` 消除 GC 抖动与连接/FD 泄漏 | 1. `@derive(ToJson, FromJson, JsonSchema)` 零运行时反射编解码与契约推导<br>2. `comptime` 静态生成路由表、中间件管道与 OpenAPI/JSON Schema 元数据 |
-| **3. 桌面（GUI + WebView）与 2D/3D 游戏引擎** | `packages/taut-desktop`<br>`packages/taut-game`<br>Native Metal/Vulkan + WKWebView/WebView2/WebKitGTK IPC 桥 | 1. **`@no_heap_alloc` 静态证明帧循环零堆分配**（物理、碰撞、变换、相机更新零卡顿/零 GC 停顿）<br>2. `@repr(C)` 静态保证 `Vec2/Vec3/Vec4/Mat4/Quat`/Vertex/Uniform 与 GPU Shader 内存布局字节级对齐<br>3. Generational `Store` ECS 编译期+运行期杜绝悬空句柄/ABA<br>4. WebView <-> Native IPC 消息协议与 UI 状态机静态完备性验证 | 1. `comptime` 生成零开销 ECS 组件掩码、Shader 绑定布局与 WebView RPC 分发表<br>2. `@derive(ToJson, FromJson)` 自动派生 WebView <-> Native 强类型双向桥接协议 |
+| **1. AI 生态 & 多语言打通** | `packages/taut-ai`<br>Python C-API + **PEP 3118 `Py_buffer` + DLPack (`__dlpack__`)** 零拷贝互操作；C/C++/Rust/Zig/Node N-API 泛化互操作；Metal/CUDA/ROCm/Vulkan/WebGPU/TPU | 1. 编译期证明张量长度/维度/步长对齐（`requires len(x) == rows * cols`）<br>2. 静态消除内层算子越界检查（BCE）与除零检查（RMSNorm/Softmax 归一化分母 `> 0`）<br>3. `@gpu.graph` 静态验证缓冲区写独占性、无数据竞争与跨后端 FP32/BF16/FP64 语义一致性 | 1. `comptime` 按硬件 tile 尺寸/精度静态特化展开循环，零动态分发开销<br>2. `--export python,node,cpp,rust,zig` 从同一份 `@ffi.export` 源码自动生成带 `.pyi`/`.d.ts`/DLPack 零拷贝绑定与 `pyproject.toml` |
+| **2. Web 与服务端开发** | `packages/taut-web`<br>Reactor `AsyncExecutor` + HTTP/1.1 + WS + SSE + TLS + SQLite/Postgres + Pool | 1. 细化类型（`Port`、`SafeRelPath`、业务正数约束）直接贯通到 SQL `CHECK` 与参数校验<br>2. `@evolve.migration` 静态证明数据库/状态 Schema 升级回滚无损（Roundtrip Soundness）<br>3. `protocol` 模型检验分布式状态机与幂等性<br>4. Perceus RC + RAII `Drop` 消除 GC 抖动与连接/FD 泄漏 | 1. `@derive(ToJson, FromJson, JsonSchema)` 零运行时反射编解码与契约推导<br>2. `comptime` 静态生成路由表、中间件管道与 OpenAPI/JSON Schema 元数据 |
+| **3. 桌面（GUI + WebView）与 2D/3D 游戏引擎** | `packages/taut-desktop`<br>`packages/taut-game`<br>Native Metal/Vulkan + WKWebView/WebView2/WebKitGTK IPC 桥 | 1. **`@mem.no_heap` 静态证明帧循环零堆分配**（物理、碰撞、变换、相机更新零卡顿/零 GC 停顿）<br>2. `@ffi.repr(C)` 静态保证 `Vec2/Vec3/Vec4/Mat4/Quat`/Vertex/Uniform 与 GPU Shader 内存布局字节级对齐<br>3. Generational `Store` ECS 编译期+运行期杜绝悬空句柄/ABA<br>4. WebView <-> Native IPC 消息协议与 UI 状态机静态完备性验证 | 1. `comptime` 生成零开销 ECS 组件掩码、Shader 绑定布局与 WebView RPC 分发表<br>2. `@derive(ToJson, FromJson)` 自动派生 WebView <-> Native 强类型双向桥接协议 |
 
 ---
 

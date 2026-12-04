@@ -36,7 +36,7 @@ BENCHMARKS = [
     ("05_json", "5k Nested JSON parse+access+stringify"),
     ("06_dyn_dispatch", "5M Dynamic interface vtable calls"),
     ("07_simd_dot", "51.2M 4-wide SIMD Float64x4 dot products"),
-    ("08_packet_codec", "20M @packed + bitfield binary frame codec"),
+    ("08_packet_codec", "20M @ffi.packed + bitfield binary frame codec"),
     ("09_mpmc_threads", "4-thread parallel compute + MPMC channel"),
     ("11_int_hashmap", "200k Int HashMap (set/upd/get/del)"),
     ("12_list_sort", "200k Introsort + 100k lower_bound"),

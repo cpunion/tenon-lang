@@ -2,12 +2,12 @@
 // Pure-Taut compile-time SQL DDL & CHECK-constraint generator (`@derive(SqlDdl)`).
 // Moves SQLite & PostgreSQL schema generation completely out of the compiler into a
 // dialect-polymorphic metaprogramming library backed by `TypeInfo`, `FieldInfo.refinement`,
-// `TypeInfo.where_clauses`, and custom attributes (`@sql_table`, `@sql_col`, `@primary_key`, `@unique`).
+// `TypeInfo.where_clauses`, and custom attributes (`@db.table`, `@db.col`, `@db.primary_key`, `@db.unique`).
 
-pub attr sql_table(name Text)
-pub attr sql_col(name Text)
-pub attr primary_key()
-pub attr unique()
+pub attr db.table(name Text)
+pub attr db.col(name Text)
+pub attr db.primary_key()
+pub attr db.unique()
 
 pub interface SqlDdl {
     pure fn sql_create_table(dialect Text) Text
@@ -61,7 +61,7 @@ pub comptime fn sql_check_clause_for(info TypeInfo, dialect Text) Text {
     var i = 0
     while i < len(info.fields) {
         let f = info.fields[i]
-        let col = if has_attr(f, "sql_col") { attr_arg(f, "sql_col") } else { f.name }
+        let col = if has_attr(f, "db.col") { attr_arg(f, "db.col") } else { f.name }
         if len(f.refinement) > 0 {
             let expr_sql = _taut_pred_to_sql(f.refinement, col)
             if len(expr_sql) > 0 {
@@ -91,8 +91,8 @@ pub comptime fn sql_check_clause_for(info TypeInfo, dialect Text) Text {
 
 /// Compile-time `CREATE TABLE IF NOT EXISTS ...` DDL generator for SQLite and PostgreSQL.
 pub comptime fn sql_create_table_for(info TypeInfo, dialect Text) Text {
-    let tbl = if has_attr(info, "sql_table") {
-        attr_arg(info, "sql_table")
+    let tbl = if has_attr(info, "db.table") {
+        attr_arg(info, "db.table")
     } else {
         info.name.to_lower()
     }
@@ -100,15 +100,15 @@ pub comptime fn sql_create_table_for(info TypeInfo, dialect Text) Text {
     var i = 0
     while i < len(info.fields) {
         let f = info.fields[i]
-        let col = if has_attr(f, "sql_col") { attr_arg(f, "sql_col") } else { f.name }
+        let col = if has_attr(f, "db.col") { attr_arg(f, "db.col") } else { f.name }
         var col_def = "\"" ++ col ++ "\" " ++ _sql_col_type(f.base_ty, dialect)
         if !f.ty.starts_with("Option[") {
             col_def = col_def ++ " NOT NULL"
         }
-        if has_attr(f, "primary_key") {
+        if has_attr(f, "db.primary_key") {
             col_def = col_def ++ " PRIMARY KEY"
         }
-        if has_attr(f, "unique") {
+        if has_attr(f, "db.unique") {
             col_def = col_def ++ " UNIQUE"
         }
         defs = push(defs, col_def)

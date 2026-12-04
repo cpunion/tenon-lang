@@ -4,16 +4,16 @@
 //   - macOS (`os = "macos"`):     `std/gpu/metal/metal_hal.m` (328L ObjC, zero AI logic)
 //   - Linux/Windows (`non_macos`): `std/gpu/cuda/cuda_hal.c`  (413L C, zero AI logic, dynamic libcuda + NVRTC)
 //
-// All GPU shaders are compiled directly from Pure-Taut `@kernel`s in `std/ai/kernels.taut`
+// All GPU shaders are compiled directly from Pure-Taut `@gpu.kernel`s in `std/ai/kernels.taut`
 // via `gpu_embedded_msl()` (Metal) or `gpu_embedded_cuda()` (CUDA).
 
 import std.core.types
 import std.ai.kernels
 
-@c_src(os = "macos", path = "../gpu/metal/metal_hal.m")
-@link(os = "macos", framework = "Metal")
-@link(os = "macos", framework = "Foundation")
-@c_src(os = "non_macos", path = "../gpu/cuda/cuda_hal.c")
+@ffi.c_src(os = "macos", path = "../gpu/metal/metal_hal.m")
+@ffi.link(os = "macos", framework = "Metal")
+@ffi.link(os = "macos", framework = "Foundation")
+@ffi.c_src(os = "non_macos", path = "../gpu/cuda/cuda_hal.c")
 extern "C" {
     fn tn_gpu_backend_kind() Int
     fn tn_gpu_init() Int

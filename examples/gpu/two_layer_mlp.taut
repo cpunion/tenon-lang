@@ -1,7 +1,7 @@
 import std.gpu.runtime
 import std.gpu.tensor
 
-@gpu_graph
+@gpu.graph
 pub fn model(a tensor.Tensor2D, w tensor.Tensor2D, bias tensor.Tensor2D, w2 tensor.Tensor2D, bias2 tensor.Tensor2D) tensor.Tensor2D
     requires a.rows <= 4096 && a.cols <= 4096 && w.cols <= 4096
     requires a.cols == w.rows && (bias.rows == 1 || bias.rows == a.rows) && bias.cols == w.cols
