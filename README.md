@@ -3,7 +3,7 @@
 **Write ordinary systems code. Prove the invariants that matter — before runtime.**
 
 [![CI](https://github.com/taut-lang/taut/actions/workflows/ci.yml/badge.svg)](https://github.com/taut-lang/taut/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/taut-lang/taut?label=release&color=a9441d)](https://github.com/taut-lang/taut/releases/tag/v0.1.0)
+[![Release](https://img.shields.io/github/v/release/taut-lang/taut?label=release&color=a9441d)](https://github.com/taut-lang/taut/releases/tag/v0.2.0)
 [![Playground](https://img.shields.io/badge/playground-try%20online-266037)](https://taut-lang.github.io/playground/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-50574a)](LICENSE)
 
@@ -420,7 +420,7 @@ pub fn main() Int {
 ### Option 1: Try Instantly in Your Browser (Zero Install)
 Open the **[Taut Playground](https://taut-lang.github.io/playground/)** — checks, executes, and model-checks Taut code right in your browser with no setup required.
 
-### Option 2: Install Release (`v0.1.0`)
+### Option 2: Install Release (`v0.2.0`)
 
 Pre-built binaries with `std/` included are published across **9 targets**: **macOS (Apple Silicon & Intel)**, **Linux (x86_64, ARM64, i686, ARMv7 + `.deb`/`.rpm` via Gemfury)**, and **Windows (x64, ARM64, x86 MSVC)**:
 
@@ -443,7 +443,7 @@ winget install TautLang.Taut
 Optional system tools for full L1 SMT solving and LLVM AOT builds:
 - **macOS**: `brew install z3 llvm`
 - **Ubuntu / Debian**: `sudo apt-get install -y z3 clang llvm`
-- **APT / YUM (Gemfury)**: `https://apt.fury.io/taut-lang/` (`.deb`) and `https://yum.fury.io/taut-lang/` (`.rpm`) — plus all 9 release archives, `SHA256SUMS.txt`, Homebrew `taut.rb`, and WinGet manifests on [GitHub Releases (`v0.1.0`)](https://github.com/taut-lang/taut/releases/tag/v0.1.0) (details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
+- **APT / YUM (Gemfury)**: `https://apt.fury.io/taut-lang/` (`.deb`) and `https://yum.fury.io/taut-lang/` (`.rpm`) — plus all 9 release archives, `SHA256SUMS.txt`, Homebrew `taut.rb`, and WinGet manifests on [GitHub Releases (`v0.2.0`)](https://github.com/taut-lang/taut/releases/tag/v0.2.0) (release notes in [`CHANGELOG.md`](CHANGELOG.md), packaging details in [`docs/org-migration-and-release.md`](docs/org-migration-and-release.md)).
 
 ### First Commands
 
@@ -467,7 +467,7 @@ steps:
   - uses: actions/checkout@v4
   - uses: taut-lang/setup-taut@v1
     with:
-      version: v0.1.0
+      version: v0.2.0
       install-z3: "true"
   - run: taut check src/main.taut
   - run: taut test .

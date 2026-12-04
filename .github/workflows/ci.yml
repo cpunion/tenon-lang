@@ -85,7 +85,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .taut-cache
-          key: taut-cache-linux-gpu-${{ hashFiles('crates/**/*.rs', 'Cargo.lock') }}
+          key: taut-cache-linux-gpu-${{ hashFiles('crates/**/*.rs', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install Z3, LLVM, Vulkan, Wasm & QEMU (Linux)
         run: |
           sudo apt-get update
@@ -187,7 +187,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .taut-cache
-          key: taut-cache-linux-stdlib-${{ hashFiles('crates/**/*.rs', 'Cargo.lock') }}
+          key: taut-cache-linux-stdlib-${{ hashFiles('crates/**/*.rs', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install Z3 & LLVM/Clang (Linux)
         run: |
           sudo apt-get update
@@ -290,17 +290,22 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .taut-cache
-          key: taut-cache-linux-ecosystem-${{ hashFiles('crates/**/*.rs', 'Cargo.lock') }}
+          key: taut-cache-linux-ecosystem-${{ hashFiles('crates/**/*.rs', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install Z3, LLVM, LLD & Python dev (Linux)
         run: |
           sudo apt-get update
           sudo apt-get install -y z3 clang llvm lld libsqlite3-dev libssl-dev libcurl4-openssl-dev python3-dev
       - name: Verify standalone ecosystem workspace packages (taut-ai, taut-web, taut-desktop, taut-game)
         run: |
+          set -euo pipefail
           ./target/release/taut check --mir-verify --workspace
           ./target/release/taut test --workspace
           ./target/release/taut pkg audit --workspace
           ./target/release/taut pkg export-repo --workspace --out "$RUNNER_TEMP/split_repos"
+          for pkg in taut-ai taut-web taut-desktop taut-game; do
+            (cd "$RUNNER_TEMP/split_repos/$pkg" && TAUT_STD="$GITHUB_WORKSPACE/std" "$GITHUB_WORKSPACE/target/release/taut" pkg verify && TAUT_STD="$GITHUB_WORKSPACE/std" "$GITHUB_WORKSPACE/target/release/taut" test .)
+          done
+          ./target/release/taut check examples/dogfood/quant_backtest.taut
           ./target/release/taut check examples/showcase/language_tour.taut
           ./target/release/taut run examples/showcase/language_tour.taut | grep -q "live_objects=0"
       - name: Verify industrial validation apps (Prism Tempo 3D + Wasm32, Taut Forge, Taut AI Studio & Pure-Taut AI/WebGPU)
@@ -430,7 +435,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .taut-cache
-          key: taut-cache-macos-metal-stdlib-${{ hashFiles('crates/**/*.rs', 'Cargo.lock') }}
+          key: taut-cache-macos-metal-stdlib-${{ hashFiles('crates/**/*.rs', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install Z3 & LLVM (macOS)
         run: brew install z3 llvm
       - name: Execute Metal shader differential & dense stage tests
@@ -557,7 +562,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .taut-cache
-          key: taut-cache-macos-ecosystem-${{ hashFiles('crates/**/*.rs', 'Cargo.lock') }}
+          key: taut-cache-macos-ecosystem-${{ hashFiles('crates/**/*.rs', 'Cargo.toml', 'Cargo.lock') }}
       - name: Install Z3 & LLVM (macOS)
         run: brew install z3 llvm
       - name: Verify ecosystem packages, industrial Metal/Pure-Taut AI apps, Polyglot, LSP & Site
@@ -568,6 +573,10 @@ jobs:
           ./target/release/taut test --workspace
           ./target/release/taut pkg audit --workspace
           ./target/release/taut pkg export-repo --workspace --out "$RUNNER_TEMP/split_repos"
+          for pkg in taut-ai taut-web taut-desktop taut-game; do
+            (cd "$RUNNER_TEMP/split_repos/$pkg" && TAUT_STD="$GITHUB_WORKSPACE/std" "$GITHUB_WORKSPACE/target/release/taut" pkg verify && TAUT_STD="$GITHUB_WORKSPACE/std" "$GITHUB_WORKSPACE/target/release/taut" test .)
+          done
+          ./target/release/taut check examples/dogfood/quant_backtest.taut
           ./target/release/taut check examples/showcase/language_tour.taut
           ./target/release/taut run examples/showcase/language_tour.taut | grep -q "live_objects=0"
 

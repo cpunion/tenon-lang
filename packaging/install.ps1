@@ -2,7 +2,7 @@
 # Usage:
 #   irm https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.ps1 | iex
 # Optional env vars:
-#   $env:TAUT_VERSION = "v0.1.0"
+#   $env:TAUT_VERSION = "v0.2.0"
 #   $env:TAUT_REPO = "taut-lang/taut"
 #   $env:TAUT_INSTALL_DIR = "$HOME\.taut"
 #   $env:TAUT_TARGET = "x86_64-pc-windows-msvc" # or aarch64-pc-windows-msvc / i686-pc-windows-msvc

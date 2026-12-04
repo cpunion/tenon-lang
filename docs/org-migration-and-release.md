@@ -6,11 +6,11 @@ This guide documents how Taut's multi-platform pre-releases work today under `ta
 
 ## 1. Cutting a Multi-Platform Release (Automated)
 
-Pushing any tag matching `v*` (e.g. `v0.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml):
+Pushing any tag matching `v*` (e.g. `v0.2.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
 ```bash
-git tag -a v0.1.0 -m "Taut v0.1.0 release"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Taut v0.2.0 release"
+git push origin v0.2.0
 ```
 
 The workflow automatically builds and attaches all **9 targets**:
@@ -26,7 +26,7 @@ The workflow automatically builds and attaches all **9 targets**:
 10. `SHA256SUMS.txt` (SHA-256 checksums for every artifact)
 11. Pre-populated `taut.rb` (Homebrew formula) and `taut-<tag>-winget-manifests.tar.gz` (multi-arch x64/arm64/x86)
 
-Tags containing `-` (`-alpha.2`, `-beta.1`, `-rc.1`) are automatically marked **`prerelease: true`** on GitHub; stable tags (e.g. `v0.1.0`) also auto-push all 8 Linux `.deb`/`.rpm` packages to Gemfury (`taut-lang`).
+Tags containing `-` (`-alpha.2`, `-beta.1`, `-rc.1`) are automatically marked **`prerelease: true`** on GitHub; stable tags (e.g. `v0.2.0`) also auto-push all 8 Linux `.deb`/`.rpm` packages to Gemfury (`taut-lang`).
 
 ---
 

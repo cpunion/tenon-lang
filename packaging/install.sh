@@ -3,7 +3,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/taut-lang/taut/main/packaging/install.sh | sh
 # Optional env vars:
-#   TAUT_VERSION=v0.1.0           (defaults to latest release)
+#   TAUT_VERSION=v0.2.0           (defaults to latest release)
 #   TAUT_REPO=taut-lang/taut      (override to install from a fork)
 #   TAUT_INSTALL_DIR=$HOME/.taut
 set -eu
