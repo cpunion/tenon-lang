@@ -252,7 +252,7 @@ jobs:
           (cd dist && shopt -s nullglob && sha256sum taut-*.tar.gz taut-*.zip taut_*.deb taut-*.rpm > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-          chmod +x packaging/scripts/update-homebrew.sh packaging/scripts/generate-winget.sh packaging/scripts/submit-winget-pr.sh
+          chmod +x packaging/scripts/update-homebrew.sh packaging/scripts/generate-winget.sh packaging/scripts/submit-winget-pr.sh packaging/scripts/generate-scoop.sh packaging/scripts/generate-aur.sh
           packaging/scripts/update-homebrew.sh \
             "${{ steps.meta.outputs.tag }}" \
             "dist/SHA256SUMS.txt" \
@@ -264,6 +264,18 @@ jobs:
             "dist/SHA256SUMS.txt" \
             "${{ github.repository }}" \
             "$RUNNER_TEMP/winget"
+
+          packaging/scripts/generate-scoop.sh \
+            "${{ steps.meta.outputs.tag }}" \
+            "dist/SHA256SUMS.txt" \
+            "${{ github.repository }}" \
+            "$RUNNER_TEMP/taut.json"
+
+          packaging/scripts/generate-aur.sh \
+            "${{ steps.meta.outputs.tag }}" \
+            "dist/SHA256SUMS.txt" \
+            "${{ github.repository }}" \
+            "$RUNNER_TEMP/PKGBUILD"
 
       - name: Publish GitHub Release
         env:
@@ -387,3 +399,23 @@ jobs:
           fi
           chmod +x packaging/fury/push_fury.sh
           packaging/fury/push_fury.sh dist
+
+      - name: Sync standalone ecosystem repositories on stable releases
+        if: steps.meta.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.ECOSYSTEM_SYNC_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "ECOSYSTEM_SYNC_TOKEN not configured; skipping automated ecosystem repo sync."
+            exit 0
+          fi
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p "$RUNNER_TEMP/taut-bin"
+          tar -xzf "dist/taut-${TAG}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP/taut-bin"
+          TAUT_REL="$RUNNER_TEMP/taut-bin/taut-${TAG}-x86_64-unknown-linux-gnu/bin/taut"
+          python3 scripts/sync_ecosystem_repos.py \
+            --out "$RUNNER_TEMP/exported-repos" \
+            --taut "${TAUT_REL}" \
+            --publish

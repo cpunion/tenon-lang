@@ -1,0 +1,51 @@
+{
+  "version": "0.2.0",
+  "description": "Zero-GC systems, GPU, and AI programming language with progressive formal verification",
+  "homepage": "https://taut-lang.github.io/",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/taut-lang/taut/releases/download/v0.2.0/taut-v0.2.0-x86_64-pc-windows-msvc.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "arm64": {
+      "url": "https://github.com/taut-lang/taut/releases/download/v0.2.0/taut-v0.2.0-aarch64-pc-windows-msvc.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "32bit": {
+      "url": "https://github.com/taut-lang/taut/releases/download/v0.2.0/taut-v0.2.0-i686-pc-windows-msvc.zip",
+      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "bin": [
+    "bin\\taut.exe",
+    "bin\\taut-llm.exe",
+    "bin\\taut-dist.exe"
+  ],
+  "env_set": {
+    "TAUT_STD_DIR": "$dir\\share\\taut\\std"
+  },
+  "suggest": {
+    "Z3 SMT Solver": "main/z3",
+    "LLVM / Clang (for native AOT builds)": "main/llvm"
+  },
+  "checkver": {
+    "github": "https://github.com/taut-lang/taut"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/taut-lang/taut/releases/download/v$version/taut-v$version-x86_64-pc-windows-msvc.zip"
+      },
+      "arm64": {
+        "url": "https://github.com/taut-lang/taut/releases/download/v$version/taut-v$version-aarch64-pc-windows-msvc.zip"
+      },
+      "32bit": {
+        "url": "https://github.com/taut-lang/taut/releases/download/v$version/taut-v$version-i686-pc-windows-msvc.zip"
+      }
+    },
+    "hash": {
+      "url": "https://github.com/taut-lang/taut/releases/download/v$version/SHA256SUMS.txt"
+    }
+  }
+}

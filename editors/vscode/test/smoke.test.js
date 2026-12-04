@@ -270,6 +270,19 @@ test('real `taut lsp` process handles initialize, diagnostics, hover, definition
       `expected Z3 counterexample unit test quickfix, got: ${JSON.stringify(actResp.result)}`
     );
 
+    // Document Highlight + Folding Range + Inlay Hints on web_app/main.taut
+    assert.equal(initResp.result.capabilities.documentHighlightProvider, true);
+    assert.equal(initResp.result.capabilities.foldingRangeProvider, true);
+    const foldP = rpc.waitFor((m) => m.id === 42);
+    rpc.send({ jsonrpc: '2.0', id: 42, method: 'textDocument/foldingRange', params: { textDocument: { uri } } });
+    const foldResp = await foldP;
+    assert.ok(Array.isArray(foldResp.result) && foldResp.result.length > 0, 'expected folding ranges for web_app/main.taut');
+
+    const hintP = rpc.waitFor((m) => m.id === 43);
+    rpc.send({ jsonrpc: '2.0', id: 43, method: 'textDocument/inlayHint', params: { textDocument: { uri } } });
+    const hintResp = await hintP;
+    assert.ok(Array.isArray(hintResp.result) && hintResp.result.length > 0, 'expected inlay hints for web_app/main.taut');
+
     // Shutdown + exit
     const shutP = rpc.waitFor((m) => m.id === 5);
     rpc.send({ jsonrpc: '2.0', id: 5, method: 'shutdown', params: null });

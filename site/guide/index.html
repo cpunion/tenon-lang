@@ -115,9 +115,11 @@
 brew tap taut-lang/tap
 brew install taut
 
-# WinGet (Windows x64 / ARM64 / x86)
+# WinGet / Scoop (Windows x64 / ARM64 / x86)
 winget install TautLang.Taut
+scoop install https://raw.githubusercontent.com/taut-lang/taut/main/packaging/scoop/taut.json
 
+# Arch Linux (AUR PKGBUILD manifest in packaging/aur/PKGBUILD)
 # Debian / Ubuntu via Gemfury (amd64, arm64, i386, armhf)
 echo "deb [trusted=yes] https://apt.fury.io/taut-lang/ /" | sudo tee /etc/apt/sources.list.d/taut.list
 sudo apt-get update &amp;&amp; sudo apt-get install -y taut
