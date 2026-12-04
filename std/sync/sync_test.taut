@@ -30,3 +30,52 @@ fn task_scope_structured_concurrency_and_cancel() {
     scope.cancel()
     assert scope.is_cancelled()
 }
+
+@test
+fn bounded_channel_backpressure_and_try_send() {
+    let ch = chan_bounded[Int](2)
+    assert ch.try_send(10)
+    assert ch.try_send(20)
+    // Capacity is 2 -> 3rd non-blocking try_send must fail cleanly (backpressure!)
+    assert !ch.try_send(30)
+
+    // Spawn producer that blocks on bounded send until consumer drains
+    let prod = sync.thread_start(|| {
+            assert ch.send(30)
+            assert ch.send(40)
+            ch.close()
+            1
+    })
+
+    var sum = 0
+    var count = 0
+    var active = true
+    while active {
+        match ch.recv() {
+            Some(v) => {
+                sum = sum + v
+                count += 1
+            }
+            None => { active = false }
+        }
+    }
+    assert prod.join() == 1
+    assert count == 4
+    assert sum == 100
+    assert !ch.try_send(99)
+
+    // RC-tracked bounded channel (Text elements, zero leaks)
+    let tch = chan_bounded[Text](1)
+    assert tch.try_send("alpha")
+    assert !tch.try_send("dropped_when_full")
+    match tch.try_recv() {
+        Some(s) => { assert s == "alpha" }
+        None => { assert false }
+    }
+    assert tch.try_send("beta")
+    tch.close()
+    match tch.recv() {
+        Some(s) => { assert s == "beta" }
+        None => { assert false }
+    }
+}

@@ -10374,4 +10374,138 @@ pub fn main() Int {
             rep.diagnostics
         );
     }
+
+    #[test]
+    fn send_boundary_rejects_mutated_outer_var_cell_and_nested_ptr_across_spawns() {
+        // 1. Mutating an outer `var` inside `thread_spawn` / `task_spawn` boxes into non-Send `Cell` -> E0611
+        let bad_mut_thread = r#"
+pub fn main() Int {
+    var count = 0
+    let t = thread_spawn(|| {
+        count = count + 1
+        count
+    })
+    thread_join(t)
+}
+"#;
+        let rep = check_program(&taut_syntax::parse(bad_mut_thread).unwrap());
+        assert!(
+            !rep.ok && rep.diagnostics.iter().any(|d| d.code == "E0611"),
+            "expected E0611 for mutated outer var in thread_spawn, got: {:?}",
+            rep.diagnostics
+        );
+
+        let bad_mut_task = r#"
+pub fn main() Int {
+    var count = 0
+    let h = task_spawn(|| {
+        count += 1
+        count
+    })
+    task_join(h)
+}
+"#;
+        let rep2 = check_program(&taut_syntax::parse(bad_mut_task).unwrap());
+        assert!(
+            !rep2.ok && rep2.diagnostics.iter().any(|d| d.code == "E0611"),
+            "expected E0611 for mutated outer var in task_spawn, got: {:?}",
+            rep2.diagnostics
+        );
+
+        // 2. Explicit `Cell[Int]` or nested record containing `Cell[Int]` -> E0611 (even in unsafe)
+        let bad_cell = r#"
+pub record Holder {
+    c Cell[Int]
+}
+pub fn bad_send(h Holder) Int {
+    let t = thread_spawn(|| {
+        let _ = h
+        1
+    })
+    thread_join(t)
+}
+"#;
+        let rep3 = check_program(&taut_syntax::parse(bad_cell).unwrap());
+        assert!(
+            !rep3.ok && rep3.diagnostics.iter().any(|d| d.code == "E0611"),
+            "expected E0611 for nested Cell[Int] capture in thread_spawn, got: {:?}",
+            rep3.diagnostics
+        );
+
+        // 3. Nested raw pointer in record captured by `task_spawn` outside `unsafe` -> E0810
+        let bad_ptr = r#"
+pub record PtrBox {
+    p Ptr[Int]
+}
+pub fn bad_ptr_send(b PtrBox) Int {
+    let h = task_spawn(|| {
+        let _ = b
+        1
+    })
+    task_join(h)
+}
+"#;
+        let rep4 = check_program(&taut_syntax::parse(bad_ptr).unwrap());
+        assert!(
+            !rep4.ok && rep4.diagnostics.iter().any(|d| d.code == "E0810"),
+            "expected E0810 for nested Ptr[Int] capture in task_spawn, got: {:?}",
+            rep4.diagnostics
+        );
+
+        // 4. Positive control: immutable MVS capture + AtomicInt / Mutex / bounded Channel are Send!
+        let good_send = r#"
+pub fn main() Int {
+    let a = atomic_new(0)
+    let ch = chan_bounded[Int](2)
+    let base = 40
+    let h = task_spawn(|| {
+        atomic_fetch_add(a, base, 4)
+        let _ = chan_try_send(ch, 2)
+        1
+    })
+    let _ = task_join(h)
+    atomic_load(a, 4)
+}
+"#;
+        let rep5 = check_program(&taut_syntax::parse(good_send).unwrap());
+        assert!(
+            rep5.ok,
+            "valid Send captures (AtomicInt, Channel, Int) must pass: {:?}",
+            rep5.diagnostics
+        );
+    }
+
+    #[test]
+    fn rc_mask_limit_rejects_rc_field_at_slot_64_and_allows_scalar_fields() {
+        // 1. 64 Int fields + 1 Text field at slot index 64 -> Fail-Closed E0705!
+        let mut bad_fields = String::new();
+        for i in 0..64 {
+            bad_fields.push_str(&format!("    f{} Int\n", i));
+        }
+        bad_fields.push_str("    overflow_rc Text\n");
+        let bad_src = format!("pub record TooManyRcSlots {{\n{}}}\n", bad_fields);
+        let rep_bad = check_program(&taut_syntax::parse(&bad_src).unwrap());
+        assert!(
+            !rep_bad.ok && rep_bad.diagnostics.iter().any(|d| d.code == "E0705"),
+            "expected E0705 for RC field at slot 64, got: {:?}",
+            rep_bad.diagnostics
+        );
+
+        // 2. 63 Int fields + 1 Text field at slot 63 + 10 more Int fields at slots 64..73 -> OK!
+        let mut ok_fields = String::new();
+        for i in 0..63 {
+            ok_fields.push_str(&format!("    f{} Int\n", i));
+        }
+        ok_fields.push_str("    ok_rc Text\n");
+        for i in 64..74 {
+            ok_fields.push_str(&format!("    s{} Int\n", i));
+        }
+        let ok_src = format!("pub record SafeSlots {{\n{}}}\n", ok_fields);
+        let rep_ok = check_program(&taut_syntax::parse(&ok_src).unwrap());
+        assert!(
+            rep_ok.ok,
+            "RC field at slot 63 with scalar fields >=64 must pass: {:?}",
+            rep_ok.diagnostics
+        );
+    }
 }

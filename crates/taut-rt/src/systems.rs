@@ -1474,7 +1474,9 @@ pub extern "C" fn taut_mutex_set(m: i64, val: i64) -> i64 {
 
 struct TautChannelInner {
     state: Mutex<(VecDeque<i64>, bool)>,
-    cv: Condvar,
+    capacity: usize, // 0 = unbounded, >0 = bounded backpressure capacity
+    cv_not_empty: Condvar,
+    cv_not_full: Condvar,
 }
 
 pub(crate) fn drop_channel_handle(raw: i64, is_rc: bool) {
@@ -1493,11 +1495,12 @@ pub(crate) fn drop_channel_handle(raw: i64, is_rc: bool) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn taut_chan_new(elem_is_rc: i64) -> i64 {
+fn alloc_channel_inner(capacity: usize, elem_is_rc: i64) -> i64 {
     let inner = Box::into_raw(Box::new(TautChannelInner {
         state: Mutex::new((VecDeque::new(), false)),
-        cv: Condvar::new(),
+        capacity,
+        cv_not_empty: Condvar::new(),
+        cv_not_full: Condvar::new(),
     }));
     let obj = taut_rc_alloc(TAG_CHANNEL, 2) as *mut ObjHeader;
     unsafe {
@@ -1506,6 +1509,17 @@ pub extern "C" fn taut_chan_new(elem_is_rc: i64) -> i64 {
         *fp.add(1) = if elem_is_rc != 0 { 1 } else { 0 };
     }
     obj as i64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_chan_new(elem_is_rc: i64) -> i64 {
+    alloc_channel_inner(0, elem_is_rc)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_chan_bounded(cap: i64, elem_is_rc: i64) -> i64 {
+    let bounded_cap = if cap <= 0 { 1usize } else { cap as usize };
+    alloc_channel_inner(bounded_cap, elem_is_rc)
 }
 
 #[unsafe(no_mangle)]
@@ -1518,6 +1532,21 @@ pub extern "C" fn taut_chan_send(ch: i64, val: i64) -> i64 {
         let inner = &*(*fp as *const TautChannelInner);
         let is_rc = *fp.add(1) != 0;
         let mut g = inner.state.lock().unwrap();
+        let in_jit = crate::perceus::current_jit_exec().is_some();
+        while inner.capacity > 0 && g.0.len() >= inner.capacity && !g.1 {
+            if in_jit {
+                if crate::perceus::taut_rt_has_host_error() != 0 {
+                    return 0;
+                }
+                let (guard, _) = inner
+                    .cv_not_full
+                    .wait_timeout(g, Duration::from_millis(5))
+                    .unwrap();
+                g = guard;
+            } else {
+                g = inner.cv_not_full.wait(g).unwrap();
+            }
+        }
         if g.1 {
             return 0;
         }
@@ -1525,7 +1554,29 @@ pub extern "C" fn taut_chan_send(ch: i64, val: i64) -> i64 {
             taut_rc_inc(val);
         }
         g.0.push_back(val);
-        inner.cv.notify_one();
+        inner.cv_not_empty.notify_one();
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_chan_try_send(ch: i64, val: i64) -> i64 {
+    if ch == 0 {
+        return 0;
+    }
+    unsafe {
+        let fp = fields_ptr(ch as *mut ObjHeader);
+        let inner = &*(*fp as *const TautChannelInner);
+        let is_rc = *fp.add(1) != 0;
+        let mut g = inner.state.lock().unwrap();
+        if g.1 || (inner.capacity > 0 && g.0.len() >= inner.capacity) {
+            return 0;
+        }
+        if is_rc && val != 0 {
+            taut_rc_inc(val);
+        }
+        g.0.push_back(val);
+        inner.cv_not_empty.notify_one();
         1
     }
 }
@@ -1559,6 +1610,9 @@ pub extern "C" fn taut_chan_recv(ch: i64) -> i64 {
         let in_jit = crate::perceus::current_jit_exec().is_some();
         loop {
             if let Some(v) = g.0.pop_front() {
+                if inner.capacity > 0 {
+                    inner.cv_not_full.notify_one();
+                }
                 return make_option_val(Some(v), is_rc);
             }
             if g.1 {
@@ -1569,12 +1623,12 @@ pub extern "C" fn taut_chan_recv(ch: i64) -> i64 {
                     return 0;
                 }
                 let (guard, _) = inner
-                    .cv
+                    .cv_not_empty
                     .wait_timeout(g, Duration::from_millis(5))
                     .unwrap();
                 g = guard;
             } else {
-                g = inner.cv.wait(g).unwrap();
+                g = inner.cv_not_empty.wait(g).unwrap();
             }
         }
     }
@@ -1590,7 +1644,11 @@ pub extern "C" fn taut_chan_try_recv(ch: i64) -> i64 {
         let inner = &*(*fp as *const TautChannelInner);
         let is_rc = *fp.add(1) != 0;
         let mut g = inner.state.lock().unwrap();
-        make_option_val(g.0.pop_front(), is_rc)
+        let item = g.0.pop_front();
+        if item.is_some() && inner.capacity > 0 {
+            inner.cv_not_full.notify_one();
+        }
+        make_option_val(item, is_rc)
     }
 }
 
@@ -1603,7 +1661,8 @@ pub extern "C" fn taut_chan_close(ch: i64) -> i64 {
         let inner = &*(*fields_ptr(ch as *mut ObjHeader) as *const TautChannelInner);
         let mut g = inner.state.lock().unwrap();
         g.1 = true;
-        inner.cv.notify_all();
+        inner.cv_not_empty.notify_all();
+        inner.cv_not_full.notify_all();
     }
     0
 }

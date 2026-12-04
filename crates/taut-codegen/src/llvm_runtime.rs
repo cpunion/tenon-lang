@@ -744,9 +744,12 @@ typedef struct TautChanNode {
 
 typedef struct {
     pthread_mutex_t mu;
-    pthread_cond_t cv;
+    pthread_cond_t cv_not_empty;
+    pthread_cond_t cv_not_full;
     TautChanNode* head;
     TautChanNode* tail;
+    int64_t len;
+    int64_t cap; /* 0 = unbounded, >0 = bounded backpressure capacity */
     int closed;
 } TautChanInner;
 
@@ -760,19 +763,31 @@ void taut_drop_channel_handle(int64_t raw, int is_rc) {
         free(n);
         n = nxt;
     }
-    pthread_cond_destroy(&ch->cv);
+    pthread_cond_destroy(&ch->cv_not_empty);
+    pthread_cond_destroy(&ch->cv_not_full);
     pthread_mutex_destroy(&ch->mu);
     free(ch);
 }
 
-int64_t taut_chan_new(int64_t elem_is_rc) {
+static int64_t taut_chan_alloc_aot(int64_t cap, int64_t elem_is_rc) {
     TautChanInner* ch = (TautChanInner*)calloc(1, sizeof(TautChanInner));
     pthread_mutex_init(&ch->mu, NULL);
-    pthread_cond_init(&ch->cv, NULL);
+    pthread_cond_init(&ch->cv_not_empty, NULL);
+    pthread_cond_init(&ch->cv_not_full, NULL);
+    ch->cap = cap;
     TautObj* obj = taut_rc_alloc_raw(15, 2, 2);
     obj->fields[0] = (int64_t)(uintptr_t)ch;
     obj->fields[1] = elem_is_rc != 0 ? 1 : 0;
     return (int64_t)(uintptr_t)obj;
+}
+
+int64_t taut_chan_new(int64_t elem_is_rc) {
+    return taut_chan_alloc_aot(0, elem_is_rc);
+}
+
+int64_t taut_chan_bounded(int64_t cap, int64_t elem_is_rc) {
+    int64_t bounded_cap = cap <= 0 ? 1 : cap;
+    return taut_chan_alloc_aot(bounded_cap, elem_is_rc);
 }
 
 int64_t taut_chan_send(int64_t ch_ptr, int64_t val) {
@@ -781,6 +796,9 @@ int64_t taut_chan_send(int64_t ch_ptr, int64_t val) {
     TautChanInner* ch = (TautChanInner*)(uintptr_t)obj->fields[0];
     int is_rc = obj->fields[1] != 0;
     pthread_mutex_lock(&ch->mu);
+    while (ch->cap > 0 && ch->len >= ch->cap && !ch->closed) {
+        pthread_cond_wait(&ch->cv_not_full, &ch->mu);
+    }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->mu);
         return 0;
@@ -792,7 +810,31 @@ int64_t taut_chan_send(int64_t ch_ptr, int64_t val) {
     if (ch->tail) ch->tail->next = node;
     else ch->head = node;
     ch->tail = node;
-    pthread_cond_signal(&ch->cv);
+    ch->len += 1;
+    pthread_cond_signal(&ch->cv_not_empty);
+    pthread_mutex_unlock(&ch->mu);
+    return 1;
+}
+
+int64_t taut_chan_try_send(int64_t ch_ptr, int64_t val) {
+    if (ch_ptr == 0) return 0;
+    TautObj* obj = (TautObj*)(uintptr_t)ch_ptr;
+    TautChanInner* ch = (TautChanInner*)(uintptr_t)obj->fields[0];
+    int is_rc = obj->fields[1] != 0;
+    pthread_mutex_lock(&ch->mu);
+    if (ch->closed || (ch->cap > 0 && ch->len >= ch->cap)) {
+        pthread_mutex_unlock(&ch->mu);
+        return 0;
+    }
+    if (is_rc && val != 0) { taut_rc_mark_shared(val); taut_rc_inc(val); }
+    TautChanNode* node = (TautChanNode*)malloc(sizeof(TautChanNode));
+    node->val = val;
+    node->next = NULL;
+    if (ch->tail) ch->tail->next = node;
+    else ch->head = node;
+    ch->tail = node;
+    ch->len += 1;
+    pthread_cond_signal(&ch->cv_not_empty);
     pthread_mutex_unlock(&ch->mu);
     return 1;
 }
@@ -814,14 +856,16 @@ int64_t taut_chan_recv(int64_t ch_ptr) {
     int is_rc = obj->fields[1] != 0;
     pthread_mutex_lock(&ch->mu);
     while (!ch->head && !ch->closed) {
-        pthread_cond_wait(&ch->cv, &ch->mu);
+        pthread_cond_wait(&ch->cv_not_empty, &ch->mu);
     }
     if (ch->head) {
         TautChanNode* n = ch->head;
         ch->head = n->next;
         if (!ch->head) ch->tail = NULL;
+        ch->len -= 1;
         int64_t v = n->val;
         free(n);
+        if (ch->cap > 0) pthread_cond_signal(&ch->cv_not_full);
         pthread_mutex_unlock(&ch->mu);
         return taut_make_option_aot(1, v, is_rc);
     }
@@ -839,8 +883,10 @@ int64_t taut_chan_try_recv(int64_t ch_ptr) {
         TautChanNode* n = ch->head;
         ch->head = n->next;
         if (!ch->head) ch->tail = NULL;
+        ch->len -= 1;
         int64_t v = n->val;
         free(n);
+        if (ch->cap > 0) pthread_cond_signal(&ch->cv_not_full);
         pthread_mutex_unlock(&ch->mu);
         return taut_make_option_aot(1, v, is_rc);
     }
@@ -854,7 +900,8 @@ int64_t taut_chan_close(int64_t ch_ptr) {
     TautChanInner* ch = (TautChanInner*)(uintptr_t)obj->fields[0];
     pthread_mutex_lock(&ch->mu);
     ch->closed = 1;
-    pthread_cond_broadcast(&ch->cv);
+    pthread_cond_broadcast(&ch->cv_not_empty);
+    pthread_cond_broadcast(&ch->cv_not_full);
     pthread_mutex_unlock(&ch->mu);
     return 0;
 }
