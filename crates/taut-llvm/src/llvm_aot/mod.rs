@@ -9,8 +9,8 @@ use crate::llvm_runtime::{
 pub use crate::llvm_runtime::emit_c_header;
 use crate::lower_interfaces::{DynInterfaceLayout, prepare_program_for_codegen};
 use crate::perceus::{
-    RC_MASK_ALL, TAG_CLOSURE, TAG_CSTRUCT, TAG_DYN, TAG_ENUM_BASE, TAG_ERR, TAG_LIST, TAG_NONE,
-    TAG_OK, TAG_RECORD_BASE, TAG_SOME, TAG_TUPLE,
+    RC_MASK_ALL, RC_MASK_OVERFLOW, TAG_CLOSURE, TAG_CSTRUCT, TAG_DYN, TAG_ENUM_BASE, TAG_ERR,
+    TAG_LIST, TAG_NONE, TAG_OK, TAG_RECORD_BASE, TAG_SOME, TAG_TUPLE,
 };
 use crate::targets::{ResolvedTarget, TAUT_AOT_FREESTANDING_RT_C};
 use crate::{
@@ -146,6 +146,7 @@ struct LlvmRecordLayout {
     tag: i64,
     fields: Vec<LlvmFieldLayout>,
     rc_mask: i64,
+    rc_mask_words: Vec<u64>,
     where_clauses: Vec<Expr>,
     c_layout: Option<StructByteLayout>,
     has_drop: bool,
@@ -580,6 +581,7 @@ struct LlvmFnGen<'a> {
     string_globals: &'a mut Vec<(String, String)>,
     string_intern: &'a mut BTreeMap<String, String>,
     unit_enum_tags: &'a mut BTreeSet<i64>,
+    rcmask_globals: &'a mut Vec<(String, Vec<u64>)>,
     debug_sp_id: Option<u32>,
     dbg_locs: &'a mut Vec<(u32, u32, u32, u32)>,
     next_md_id: &'a mut u32,

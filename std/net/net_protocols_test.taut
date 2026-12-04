@@ -154,3 +154,122 @@ fn test_persistent_reactor_executor_multi_task_and_spawn_async() {
     })
     assert thread_join(h) == 5
 }
+
+async fn async_compute_step(seed Int, delay_ms Int, tok async_net.CancelToken) Int {
+    let ok = await async_net.async_sleep_cancellable(delay_ms, tok)
+    if !ok {
+        return -99
+    }
+    seed * 10 + 1
+}
+
+@test
+fn test_hierarchical_cancel_token_and_run_all_cancellable() {
+    let root = async_net.CancelToken.new()
+    let child = root.child()
+    let grand = child.child()
+    assert !root.is_cancelled()
+    assert !child.is_cancelled()
+    assert !grand.is_cancelled()
+
+    // Cancelling child cancels grandchild without affecting root
+    let sibling = root.child()
+    child.cancel()
+    assert !root.is_cancelled()
+    assert !sibling.is_cancelled()
+    assert child.is_cancelled()
+    assert grand.is_cancelled()
+
+    // Cancelling root propagates to sibling
+    root.cancel()
+    assert root.is_cancelled()
+    assert sibling.is_cancelled()
+
+    // run_all_cancellable cancels long sleeper cleanly when cancelled from another thread
+    let live_tok = async_net.CancelToken.new()
+    let canceller = thread_spawn(|| {
+            thread_sleep_ms(20)
+            live_tok.cancel()
+            1
+    })
+    match async_net.AsyncExecutor.new() {
+        Ok(ex) => {
+            let tasks = [
+                async_task(async_compute_step(7, 2, live_tok)),
+                async_task(async_compute_step(9, 5000, live_tok)),
+            ]
+            let out = ex.run_all_cancellable(tasks, live_tok)
+            ex.close()
+            assert len(out) == 2
+            match out[0] {
+                Some(v) => { assert v == 71 }
+                None => { assert false }
+            }
+            match out[1] {
+                Some(v) => { assert v == -99 }
+                None => {}
+            }
+        }
+        Err(_) => { assert false }
+    }
+    assert thread_join(canceller) == 1
+}
+
+@test
+fn test_work_stealing_async_scope_parallel_and_cancel_and_join() {
+    let parent_tok = async_net.CancelToken.new()
+    var scope = async_net.AsyncScope.with_parent(parent_tok)
+    let tok = scope.token()
+    let completed = atomic_new(0)
+
+    scope.spawn_async(|| {
+            async_task(async_compute_step(1, 5, tok))
+    })
+    scope.spawn_async(|| {
+            atomic_fetch_add(completed, 1, sync.ORDER_SEQ_CST)
+            async_task(async_compute_step(2, 5, tok))
+    })
+    scope.spawn_async(|| {
+            atomic_fetch_add(completed, 1, sync.ORDER_SEQ_CST)
+            async_task(async_compute_step(3, 5, tok))
+    })
+    scope.spawn_async(|| {
+            atomic_fetch_add(completed, 1, sync.ORDER_SEQ_CST)
+            async_task(async_compute_step(4, 5, tok))
+    })
+    assert scope.len() == 4
+    let results = scope.join_all()
+    assert scope.len() == 0
+    assert len(results) == 4
+    assert results[0] == 11
+    assert results[1] == 21
+    assert results[2] == 31
+    assert results[3] == 41
+    assert completed.load(sync.ORDER_SEQ_CST) == 3
+
+    // Structured cancellation: cancel_and_join aborts long-running async workers promptly
+    var cscope = async_net.AsyncScope.new()
+    let ctok = cscope.token()
+    cscope.spawn_async(|| {
+            async_task(async_compute_step(5, 5000, ctok))
+    })
+    cscope.spawn_async(|| {
+            async_task(async_compute_step(6, 5000, ctok))
+    })
+    thread_sleep_ms(10)
+    let cres = cscope.cancel_and_join()
+    assert cscope.is_cancelled()
+    assert cscope.len() == 0
+    assert len(cres) == 2
+    assert cres[0] == -1 || cres[0] == -99
+    assert cres[1] == -1 || cres[1] == -99
+
+    // run_all_parallel convenience wrapper
+    let pout = async_net.run_all_parallel([
+            || { async_task(async_net.async_sleep_ms(2)) },
+            || { async_task(async_net.async_sleep_ms(3)) },
+    ])
+    assert len(pout) == 2
+    assert pout[0] == 2
+    assert pout[1] == 3
+}

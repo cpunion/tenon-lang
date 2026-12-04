@@ -28,21 +28,23 @@ impl<'a> LlvmFnGen<'a> {
 
         let mut ctor_params = Vec::new();
         let mut ctor_body = String::new();
-        ctor_body.push_str(&format!(
-            "  %pp = ptrtoint ptr @taut_fn_{}__poll to i64\n  %fr = call i64 @taut_async_frame_alloc(i64 {}, i64 %pp)\n",
-            sname, cfg.total_slots
-        ));
-        if let Some((vname, slot)) = &cfg.rc_slot_overflow {
-            return Err(format!(
-                "E0705: async fn `{}` RC frame local `{}` at slot {} exceeds 64-slot inline RC mask limit",
-                f.name, vname, slot
-            ));
-        }
-        if cfg.rc_mask != 0 {
+        if !cfg.rc_mask_words.is_empty() {
+            let gname = self.intern_rcmask_global(&cfg.rc_mask_words);
             ctor_body.push_str(&format!(
-                "  call void @__tn_rc_set_rc_mask(i64 %fr, i64 {})\n",
-                cfg.rc_mask as i64
+                "  %pp = ptrtoint ptr @taut_fn_{}__poll to i64\n  %bm = ptrtoint ptr @{} to i64\n  %fr = call i64 @taut_async_frame_alloc_overflow(i64 {}, i64 %pp, i64 %bm)\n",
+                sname, gname, cfg.total_slots
             ));
+        } else {
+            ctor_body.push_str(&format!(
+                "  %pp = ptrtoint ptr @taut_fn_{}__poll to i64\n  %fr = call i64 @taut_async_frame_alloc(i64 {}, i64 %pp)\n",
+                sname, cfg.total_slots
+            ));
+            if cfg.rc_mask != 0 {
+                ctor_body.push_str(&format!(
+                    "  call void @__tn_rc_set_rc_mask(i64 %fr, i64 {})\n",
+                    cfg.rc_mask as i64
+                ));
+            }
         }
         for (i, p) in f.params.iter().enumerate() {
             ctor_params.push(format!("i64 %arg_{}", i));

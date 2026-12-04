@@ -2017,24 +2017,8 @@ impl CheckerCtx {
                     for (k, v) in &r.type_param_bounds {
                         self.cur_type_param_bounds.insert(k.clone(), v.clone());
                     }
-                    for (idx, f) in r.fields.iter().enumerate() {
+                    for f in &r.fields {
                         self.check_type_bounds(&f.ty, f.span);
-                        if idx >= 64
-                            && !taut_syntax::has_repr_c(&r.attrs)
-                            && !taut_syntax::has_gpu_struct(&r.attrs)
-                            && self.type_is_rc_for_mask(&f.ty)
-                        {
-                            self.diagnostics.push(Diagnostic {
-                                code: "E0705".into(),
-                                message: format!(
-                                    "record `{}` has reference-counted field `{}` at slot {} (exceeds 64-slot inline RC bitmask limit)",
-                                    r.name, f.name, idx
-                                ),
-                                span: f.span,
-                                notes: vec!["group fields into nested sub-records so every RC field sits at slot index < 64 for leak-free Perceus reclamation".into()],
-                                counterexample: BTreeMap::new(),
-                            });
-                        }
                     }
                     self.cur_type_params = prev_tp;
                     self.cur_type_param_bounds = prev_bounds;
@@ -2054,20 +2038,8 @@ impl CheckerCtx {
                         self.cur_type_param_bounds.insert(k.clone(), v.clone());
                     }
                     for v in &e.variants {
-                        for (idx, f) in v.fields.iter().enumerate() {
+                        for f in &v.fields {
                             self.check_type_bounds(&f.ty, f.span);
-                            if idx >= 64 && self.type_is_rc_for_mask(&f.ty) {
-                                self.diagnostics.push(Diagnostic {
-                                    code: "E0705".into(),
-                                    message: format!(
-                                        "enum variant `{}.{}` has reference-counted payload field `{}` at slot {} (exceeds 64-slot inline RC bitmask limit)",
-                                        e.name, v.name, f.name, idx
-                                    ),
-                                    span: f.span,
-                                    notes: vec!["wrap payload fields into nested records so every RC slot index is < 64 for leak-free Perceus reclamation".into()],
-                                    counterexample: BTreeMap::new(),
-                                });
-                            }
                         }
                     }
                     self.cur_type_params = prev_tp;
@@ -2258,41 +2230,6 @@ impl CheckerCtx {
                     Item::Impl(imp) => self.check_impl(imp),
                     _ => {}
                 }
-            }
-        }
-    }
-
-    fn type_is_rc_for_mask(&self, ty: &TypeExpr) -> bool {
-        let base = self.resolve_base_type(ty);
-        match base {
-            TypeExpr::Dyn { .. }
-            | TypeExpr::Tuple(_, _)
-            | TypeExpr::Fn { .. }
-            | TypeExpr::Array { .. } => true,
-            TypeExpr::Named { name, .. } => {
-                self.records.contains_key(&name)
-                    || self.enums.contains_key(&name)
-                    || taut_syntax::SimdKind::from_name(&name).is_some()
-                    || matches!(
-                        name.as_str(),
-                        "Text"
-                            | "List"
-                            | "Option"
-                            | "Result"
-                            | "Range"
-                            | "Bytes"
-                            | "BytesSlice"
-                            | "AtomicInt"
-                            | "Mutex"
-                            | "Cell"
-                            | "Channel"
-                            | "Weak"
-                            | "Map"
-                            | "Set"
-                            | "Future"
-                            | "GpuBuffer"
-                            | "Any"
-                    )
             }
         }
     }

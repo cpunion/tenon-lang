@@ -31,6 +31,7 @@ struct RecordLayout {
     tag: i64,
     fields: Vec<FieldLayout>,
     rc_mask: i64,
+    rc_mask_ptr: i64,
     where_clauses: Vec<Expr>,
     c_layout: Option<StructByteLayout>,
 }
@@ -57,6 +58,7 @@ struct RtFuncs {
     trace_pop: FuncId,
     has_host_error: FuncId,
     rc_alloc: FuncId,
+    rc_alloc_overflow: FuncId,
     rc_set_rc_mask: FuncId,
     rc_inc: FuncId,
     rc_dec: FuncId,
@@ -73,6 +75,7 @@ struct RtFuncs {
     list_filled: FuncId,
     list_pop_shrink: FuncId,
     async_frame_alloc: FuncId,
+    async_frame_alloc_overflow: FuncId,
     async_yield_create: FuncId,
     async_poll_frame: FuncId,
     async_block_on: FuncId,
@@ -96,6 +99,7 @@ struct RtFuncs {
 struct JitModuleArena {
     module: Option<JITModule>,
     _interned_strings: Vec<Box<[u8]>>,
+    _overflow_rc_masks: Vec<Box<[u64]>>,
 }
 
 // SAFETY: `JitModuleArena` is never mutated or read through `&self` after `finalize_definitions()`.
@@ -229,6 +233,7 @@ struct FnLower<'a, 'b> {
     extern_func_ids: &'a BTreeMap<String, FuncId>,
     c_callback_ids: &'a BTreeMap<String, FuncId>,
     interned_strings: &'a mut Vec<Box<[u8]>>,
+    overflow_rc_masks: &'a mut Vec<Box<[u64]>>,
     source_files: &'a [String],
     trace_active: bool,
     vars: BTreeMap<String, Variable>,

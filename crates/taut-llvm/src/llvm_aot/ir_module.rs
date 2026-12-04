@@ -96,6 +96,7 @@ pub fn emit_llvm_ir_units_with_build_options(
                 };
                 let mut fields = Vec::new();
                 let mut rc_mask = 0u64;
+                let mut rc_indices: Vec<usize> = Vec::new();
                 for (idx, f) in r.fields.iter().enumerate() {
                     let tname = f.ty.display_name();
                     let mut preds = Vec::new();
@@ -108,13 +109,10 @@ pub fn emit_llvm_ir_units_with_build_options(
                     let is_rc = c_layout.is_none()
                         && is_rc_type_expr(&f.ty, &alias_bases, &record_names, &enum_names);
                     if is_rc {
-                        if idx >= 64 {
-                            return Err(format!(
-                                "E0705: record `{}` RC field `{}` at slot {} exceeds 64-slot inline RC mask limit",
-                                r.name, f.name, idx
-                            ));
+                        rc_indices.push(idx);
+                        if idx < 64 {
+                            rc_mask |= 1u64 << idx;
                         }
-                        rc_mask |= 1u64 << idx;
                     }
                     fields.push(LlvmFieldLayout {
                         name: f.name.clone(),
@@ -124,12 +122,28 @@ pub fn emit_llvm_ir_units_with_build_options(
                     });
                     field_to_idx.entry(f.name.clone()).or_insert(idx);
                 }
+                let has_overflow = rc_indices.iter().any(|&i| i >= 64);
+                let rc_mask_words = if has_overflow {
+                    let num_words = r.fields.len().div_ceil(64).max(1);
+                    let mut words = vec![0u64; num_words];
+                    for idx in rc_indices {
+                        words[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                    words
+                } else {
+                    Vec::new()
+                };
                 records.insert(
                     r.name.clone(),
                     LlvmRecordLayout {
                         tag: next_rec_tag,
                         fields,
-                        rc_mask: rc_mask as i64,
+                        rc_mask: if has_overflow {
+                            RC_MASK_OVERFLOW as i64
+                        } else {
+                            rc_mask as i64
+                        },
+                        rc_mask_words,
                         where_clauses: r.where_clauses.clone(),
                         c_layout,
                         has_drop: drop_types.contains(&r.name),
@@ -155,6 +169,7 @@ pub fn emit_llvm_ir_units_with_build_options(
                         tag: TAG_CSTRUCT,
                         fields,
                         rc_mask: 0,
+                        rc_mask_words: Vec::new(),
                         where_clauses: Vec::new(),
                         c_layout,
                         has_drop: false,
@@ -367,6 +382,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         string_globals: Vec<(String, String)>,
         string_intern: BTreeMap<String, String>,
         unit_enum_tags: BTreeSet<i64>,
+        rcmask_globals: Vec<(String, Vec<u64>)>,
         dbg_subprograms: Vec<(u32, String, String, u32, u32)>,
         dbg_locs: Vec<(u32, u32, u32, u32)>,
         next_md_id: u32,
@@ -410,6 +426,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             string_globals: Vec::new(),
             string_intern: BTreeMap::new(),
             unit_enum_tags: BTreeSet::new(),
+            rcmask_globals: Vec::new(),
             dbg_subprograms: Vec::new(),
             dbg_locs: Vec::new(),
             next_md_id: md_start,
@@ -484,6 +501,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             &mut acc.string_globals,
             &mut acc.string_intern,
             &mut acc.unit_enum_tags,
+            &mut acc.rcmask_globals,
             sp_id,
             &mut acc.dbg_locs,
             &mut acc.next_md_id,
@@ -533,6 +551,7 @@ pub fn emit_llvm_ir_units_with_build_options(
                 &mut acc.string_globals,
                 &mut acc.string_intern,
                 &mut acc.unit_enum_tags,
+            &mut acc.rcmask_globals,
                 None,
                 &mut acc.dbg_locs,
                 &mut acc.next_md_id,
@@ -572,6 +591,7 @@ pub fn emit_llvm_ir_units_with_build_options(
                 &mut acc.string_globals,
                 &mut acc.string_intern,
                 &mut acc.unit_enum_tags,
+            &mut acc.rcmask_globals,
                 None,
                 &mut acc.dbg_locs,
                 &mut acc.next_md_id,
@@ -648,6 +668,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             &mut acc.string_globals,
             &mut acc.string_intern,
             &mut acc.unit_enum_tags,
+            &mut acc.rcmask_globals,
             None,
             &mut acc.dbg_locs,
             &mut acc.next_md_id,
@@ -695,6 +716,7 @@ pub fn emit_llvm_ir_units_with_build_options(
             &mut acc.string_globals,
             &mut acc.string_intern,
             &mut acc.unit_enum_tags,
+            &mut acc.rcmask_globals,
             None,
             &mut acc.dbg_locs,
             &mut acc.next_md_id,
@@ -839,6 +861,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         ir.push_str("declare i64 @taut_rt_print_bool_part(i64)\n");
         ir.push_str("declare i64 @taut_rt_print_text_part(i64)\n");
         ir.push_str("declare i64 @taut_rc_alloc(i64, i64)\n");
+        ir.push_str("declare i64 @taut_rc_alloc_overflow(i64, i64, i64)\n");
         ir.push_str("declare void @taut_rc_set_rc_mask(i64, i64)\n");
         ir.push_str("declare i64 @taut_rc_inc(i64)\n");
         ir.push_str("declare void @taut_rc_dec(i64)\n");
@@ -862,6 +885,7 @@ pub fn emit_llvm_ir_units_with_build_options(
         ir.push_str("declare void @taut_arena_exit(i64)\n");
         ir.push_str("declare i64 @taut_list_pop_shrink(i64) cold\n");
         ir.push_str("declare i64 @taut_async_frame_alloc(i64, i64)\n");
+        ir.push_str("declare i64 @taut_async_frame_alloc_overflow(i64, i64, i64)\n");
         ir.push_str("declare i64 @taut_async_yield_create(i64)\n");
         ir.push_str("declare i64 @taut_async_poll_frame(i64)\n");
         ir.push_str("declare i64 @taut_async_block_on(i64)\n");
@@ -949,6 +973,19 @@ pub fn emit_llvm_ir_units_with_build_options(
             ));
         }
         if !acc.unit_enum_tags.is_empty() {
+            ir.push('\n');
+        }
+
+        for (gname, words) in &acc.rcmask_globals {
+            let elems: Vec<String> = words.iter().map(|w| format!("i64 {}", *w as i64)).collect();
+            ir.push_str(&format!(
+                "@{} = private unnamed_addr constant [{} x i64] [{}], align 8\n",
+                gname,
+                words.len(),
+                elems.join(", ")
+            ));
+        }
+        if !acc.rcmask_globals.is_empty() {
             ir.push('\n');
         }
 

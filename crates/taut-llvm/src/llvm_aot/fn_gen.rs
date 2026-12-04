@@ -29,6 +29,7 @@ impl<'a> LlvmFnGen<'a> {
         string_globals: &'a mut Vec<(String, String)>,
         string_intern: &'a mut BTreeMap<String, String>,
         unit_enum_tags: &'a mut BTreeSet<i64>,
+        rcmask_globals: &'a mut Vec<(String, Vec<u64>)>,
         debug_sp_id: Option<u32>,
         dbg_locs: &'a mut Vec<(u32, u32, u32, u32)>,
         next_md_id: &'a mut u32,
@@ -60,6 +61,7 @@ impl<'a> LlvmFnGen<'a> {
             string_globals,
             string_intern,
             unit_enum_tags,
+            rcmask_globals,
             debug_sp_id,
             dbg_locs,
             next_md_id,
@@ -167,6 +169,17 @@ impl<'a> LlvmFnGen<'a> {
         self.string_globals.push((gname.clone(), s.to_string()));
         self.string_intern.insert(s.to_string(), gname.clone());
         gname
+    }
+
+    pub(super) fn intern_rcmask_global(&mut self, words: &[u64]) -> String {
+        for (existing_name, existing_words) in self.rcmask_globals.iter() {
+            if existing_words.as_slice() == words {
+                return existing_name.clone();
+            }
+        }
+        let name = format!(".rcmask.{}.{}", self.string_prefix, self.rcmask_globals.len());
+        self.rcmask_globals.push((name.clone(), words.to_vec()));
+        name
     }
 
     pub(super) fn emit_unit_enum_const(&mut self, tag: i64) -> String {
@@ -3668,17 +3681,31 @@ impl<'a> LlvmFnGen<'a> {
         }
 
         let rec = self.fresh_tmp();
-        self.code.push_str(&format!(
-            "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
-            rec,
-            layout.tag,
-            layout.fields.len()
-        ));
-        if layout.rc_mask != 0 {
+        if !layout.rc_mask_words.is_empty() {
+            let gname = self.intern_rcmask_global(&layout.rc_mask_words);
+            let bm_ptr = self.fresh_tmp();
             self.code.push_str(&format!(
-                "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
-                rec, layout.rc_mask
+                "  {} = ptrtoint ptr @{} to i64\n  {} = call i64 @taut_rc_alloc_overflow(i64 {}, i64 {}, i64 {})\n",
+                bm_ptr,
+                gname,
+                rec,
+                layout.tag,
+                layout.fields.len(),
+                bm_ptr
             ));
+        } else {
+            self.code.push_str(&format!(
+                "  {} = call i64 @taut_rc_alloc(i64 {}, i64 {})\n",
+                rec,
+                layout.tag,
+                layout.fields.len()
+            ));
+            if layout.rc_mask != 0 {
+                self.code.push_str(&format!(
+                    "  call void @__tn_rc_set_rc_mask(i64 {}, i64 {})\n",
+                    rec, layout.rc_mask
+                ));
+            }
         }
         for (idx, fl) in layout.fields.iter().enumerate() {
             let slot = self.var_ptrs[&fl.name].clone();

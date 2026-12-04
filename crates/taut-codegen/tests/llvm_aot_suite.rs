@@ -10214,3 +10214,97 @@ pub fn main() Int {
     let _ = fs::remove_file(&bin3);
     let _ = fs::remove_dir_all(&cache_dir);
 }
+
+#[test]
+fn overflow_rc_bitmap_record_cow_and_drop_zero_leak_jit_aot_parity() {
+    // 70-field record with RC fields at slots 0, 63, 64, and 69!
+    // Exercises overflow RC bitmap allocation, COW clone (`let b = a; a.overflow_rc = ...`),
+    // field overwrite (`taut_rc_set_field` on slot >= 64), and deterministic zero-leak drop (`live=0`).
+    let mut fields_decl = String::new();
+    let mut fields_init = String::new();
+    fields_decl.push_str("    head_rc Text\n");
+    fields_init.push_str("        head_rc = \"head_\" ++ \"0\",\n");
+    for i in 1..63 {
+        fields_decl.push_str(&format!("    f{} Int\n", i));
+        fields_init.push_str(&format!("        f{} = {},\n", i, i));
+    }
+    fields_decl.push_str("    edge_rc Text\n");
+    fields_init.push_str("        edge_rc = \"edge_\" ++ \"63\",\n");
+    fields_decl.push_str("    overflow_rc Text\n");
+    fields_init.push_str("        overflow_rc = \"orig_\" ++ \"64\",\n");
+    for i in 65..69 {
+        fields_decl.push_str(&format!("    s{} Int\n", i));
+        fields_init.push_str(&format!("        s{} = {},\n", i, i));
+    }
+    fields_decl.push_str("    tail_rc List[Int]\n");
+    fields_init.push_str("        tail_rc = [1, 2, 3]\n");
+
+    let src = format!(
+        r#"
+pub record WideDoc {{
+{decl}}}
+
+pub fn main() Int {{
+    var a = WideDoc {{
+{init}    }}
+    let b = a
+    a.overflow_rc = "mutated_" ++ "64"
+    a.tail_rc = [10, 20, 30, 40]
+    let ok_orig = if b.overflow_rc == "orig_64" && len(b.tail_rc) == 3 {{ 1 }} else {{ 0 }}
+    let ok_mut = if a.overflow_rc == "mutated_64" && len(a.tail_rc) == 4 && a.head_rc == "head_0" && a.edge_rc == "edge_63" {{ 1 }} else {{ 0 }}
+    ok_orig * 100 + ok_mut * 10 + a.s68 - a.f62
+}}
+"#,
+        decl = fields_decl,
+        init = fields_init
+    );
+
+    let prog = parse(&src).expect("parse wide overflow record");
+    let rep = taut_verify::check_program(&prog);
+    assert!(rep.ok, "wide overflow record verify failed: {:?}", rep.diagnostics);
+
+    // 1. JIT execution + zero-leak + COW check
+    let stats_before = taut_rt::perceus::snapshot_stats();
+    let jit = taut_codegen::JitProgram::compile(&prog).expect("JIT wide overflow record");
+    let jit_val = jit.call_0("main").expect("JIT main wide overflow record");
+    let stats_after = taut_rt::perceus::snapshot_stats();
+    assert_eq!(jit_val, 116, "JIT expected 100 + 10 + 68 - 62 = 116");
+    assert!(
+        stats_after.cow_clones > stats_before.cow_clones,
+        "expected COW clone on shared 70-field overflow record (before={} after={})",
+        stats_before.cow_clones,
+        stats_after.cow_clones
+    );
+    assert_eq!(
+        stats_after.live_objects, stats_before.live_objects,
+        "JIT overflow RC bitmap leaked {} objects!",
+        stats_after.live_objects as isize - stats_before.live_objects as isize
+    );
+
+    // 2. LLVM AOT execution + zero-leak check
+    let aot_bin = std::env::temp_dir().join(format!(
+        "taut_overflow_rc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut opts = BuildOptions {
+        opt_level: "O2".into(),
+        ..Default::default()
+    };
+    opts.apply_verified_mir(&rep.mir);
+    let (_, run) = compile_and_run_for_test(&prog, &aot_bin, &opts).expect("AOT wide overflow record");
+    let _ = fs::remove_file(&aot_bin);
+    let aot_out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success()
+            && aot_out.contains("main() => 116")
+            && aot_out.contains("live_objects=0"),
+        "AOT overflow RC bitmap failed: status={:?} stdout={} stderr={}",
+        run.status,
+        aot_out,
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

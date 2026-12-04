@@ -3528,7 +3528,8 @@ impl CheckerCtx {
         span: Span,
     ) {
         if label == "TaskScope.spawn"
-            || (label.ends_with(".spawn")
+            || label == "AsyncScope.spawn_async"
+            || ((label.ends_with(".spawn") || label.ends_with(".spawn_async"))
                 && mdecl.params.get(1).is_some_and(|p| {
                     matches!(self.resolve_base_type(&p.ty), TypeExpr::Fn { .. })
                 }))

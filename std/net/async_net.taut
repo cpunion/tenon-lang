@@ -40,24 +40,44 @@ pub pure fn wait_hint_payload(hint Int) Int {
 }
 
 // =========================================================================
-// 2. Cooperative Cancellation Token (Thread-Safe, Zero-Leak RC)
+// 2. Hierarchical Cooperative Cancellation Token (Thread-Safe, Zero-Leak RC)
 // =========================================================================
 
 pub record CancelToken {
     flag AtomicInt
+    parents List[AtomicInt]
 }
 
 impl CancelToken {
     pub fn new() CancelToken {
-        CancelToken { flag = atomic_new(0) }
+        let ps List[AtomicInt] = []
+        CancelToken { flag = atomic_new(0), parents = ps }
+    }
+
+    /// Creates a linked child token: cancelling this token (or any ancestor)
+    /// automatically cancels the child, while cancelling the child does not affect ancestors.
+    pub fn child(self) CancelToken {
+        let ps = push(self.parents, self.flag)
+        CancelToken { flag = atomic_new(0), parents = ps }
     }
 
     pub fn cancel(self) {
-        atomic_store(self.flag, 1, 3)
+        atomic_store(self.flag, 1, 2)
     }
 
     pub fn is_cancelled(self) Bool {
-        atomic_load(self.flag, 2) != 0
+        if atomic_load(self.flag, 1) != 0 {
+            return true
+        }
+        var i = 0
+        let n = len(self.parents)
+        while i < n {
+            if atomic_load(self.parents[i], 1) != 0 {
+                return true
+            }
+            i += 1
+        }
+        false
     }
 }
 
@@ -79,6 +99,22 @@ pub async fn async_sleep_ms(ms Int) Int {
         await yield_val(wait_timer(deadline))
     }
     ms
+}
+
+/// Non-blocking Reactor-multiplexed timer sleep with bounded cancellation latency.
+/// Returns `true` if the full sleep elapsed, or `false` if `tok` was cancelled early.
+pub async fn async_sleep_cancellable(ms Int, tok CancelToken) Bool {
+    let deadline = time_now_ms() + ms
+    while time_now_ms() < deadline {
+        if tok.is_cancelled() {
+            return false
+        }
+        let now = time_now_ms()
+        let rem = deadline - now
+        let step = if rem > 20 { 20 } else { rem }
+        await yield_val(wait_timer(now + step))
+    }
+    !tok.is_cancelled()
 }
 
 /// Pure Reactor-driven non-blocking TCP accept (suspends on `wait_read(listen_fd)`).
@@ -435,6 +471,255 @@ impl AsyncExecutor {
             Err(_) => None
         }
     }
+
+    /// Runs `N` concurrent `Future[Int]` tasks on the persistent OS Reactor until all finish
+    /// or `tok` is cancelled. Completed tasks produce `Some(val)`; cancelled/unfinished tasks
+    /// produce `None` with all registered fds cleanly unregistered (`live_objects == 0`).
+    pub fn run_all_cancellable(self, tasks List[Future[Int]], tok CancelToken) List[Option[Int]] {
+        let n = len(tasks)
+        var done = list_filled(n, 0)
+        var results List[Option[Int]] = []
+        var ri = 0
+        while ri < n {
+            results = push(results, None)
+            ri += 1
+        }
+        var ready = list_filled(n, 1)
+        var reg_fd = list_filled(n, -1)
+        var reg_ev = list_filled(n, 0)
+        var timer_dl = list_filled(n, 0)
+        var remaining = n
+        while remaining > 0 && !tok.is_cancelled() {
+            var i = 0
+            while i < n && !tok.is_cancelled() {
+                if done[i] == 0 && ready[i] != 0 {
+                    ready[i] = 0
+                    timer_dl[i] = 0
+                    let f = tasks[i]
+                    if future_poll(f) {
+                        results[i] = Some(future_result(f))
+                        done[i] = 1
+                        remaining -= 1
+                        if reg_fd[i] >= 0 {
+                            self.reactor.unregister(reg_fd[i])
+                            reg_fd[i] = -1
+                            reg_ev[i] = 0
+                        }
+                    } else {
+                        let h = future_wait_hint(f)
+                        let kind = wait_hint_kind(h)
+                        let payload = wait_hint_payload(h)
+                        if kind == WAIT_KIND_YIELD {
+                            if reg_fd[i] >= 0 {
+                                self.reactor.unregister(reg_fd[i])
+                                reg_fd[i] = -1
+                                reg_ev[i] = 0
+                            }
+                            ready[i] = 1
+                        } else if kind == WAIT_KIND_READ || kind == WAIT_KIND_WRITE {
+                            let want_ev = if kind == WAIT_KIND_READ { rct.EVENT_READ } else { rct.EVENT_WRITE }
+                            if reg_fd[i] != payload || reg_ev[i] != want_ev {
+                                if reg_fd[i] >= 0 {
+                                    self.reactor.unregister(reg_fd[i])
+                                }
+                                self.reactor.register(payload, want_ev, i)
+                                reg_fd[i] = payload
+                                reg_ev[i] = want_ev
+                            }
+                        } else if kind == WAIT_KIND_TIMER {
+                            if reg_fd[i] >= 0 {
+                                self.reactor.unregister(reg_fd[i])
+                                reg_fd[i] = -1
+                                reg_ev[i] = 0
+                            }
+                            timer_dl[i] = payload
+                            if payload <= time_now_ms() {
+                                ready[i] = 1
+                            }
+                        } else {
+                            ready[i] = 1
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            if remaining > 0 && !tok.is_cancelled() {
+                var any_ready = false
+                var has_reg_fd = false
+                var has_timer = false
+                var min_wait = 20
+                let now = time_now_ms()
+                var k = 0
+                while k < n {
+                    if done[k] == 0 {
+                        if ready[k] != 0 {
+                            any_ready = true
+                        }
+                        if reg_fd[k] >= 0 {
+                            has_reg_fd = true
+                        }
+                        if timer_dl[k] > 0 {
+                            has_timer = true
+                            let rem = timer_dl[k] - now
+                            if rem <= 0 {
+                                ready[k] = 1
+                                any_ready = true
+                            } else if rem < min_wait {
+                                min_wait = rem
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                if !any_ready {
+                    let max_evs = if has_reg_fd { 64 } else { 1 }
+                    let wait_ms = if has_reg_fd || has_timer { min_wait } else { 1 }
+                    let evs = self.reactor.wait(wait_ms, max_evs)
+                    var woke = 0
+                    var ei = 0
+                    while ei < len(evs) {
+                        let tid = rct.event_token(evs[ei])
+                        if tid >= 0 && tid < n && done[tid] == 0 {
+                            ready[tid] = 1
+                            woke += 1
+                        }
+                        ei += 1
+                    }
+                    let now_after = time_now_ms()
+                    var ti = 0
+                    while ti < n {
+                        if done[ti] == 0 && timer_dl[ti] > 0 && timer_dl[ti] <= now_after {
+                            ready[ti] = 1
+                            woke += 1
+                        }
+                        ti += 1
+                    }
+                    if woke == 0 {
+                        var fi = 0
+                        while fi < n {
+                            if done[fi] == 0 && reg_fd[fi] >= 0 {
+                                ready[fi] = 1
+                            }
+                            fi += 1
+                        }
+                    }
+                }
+            }
+        }
+        var ci = 0
+        while ci < n {
+            if reg_fd[ci] >= 0 {
+                self.reactor.unregister(reg_fd[ci])
+            }
+            ci += 1
+        }
+        results
+    }
+}
+
+// =========================================================================
+// 5. Multi-Core Work-Stealing Structured Async Scope (`AsyncScope`)
+// =========================================================================
+
+/// Multi-core work-stealing structured concurrency scope for `async` coroutines.
+/// Dispatches each spawned coroutine factory onto Taut's M:N work-stealing scheduler (`task_spawn`),
+/// backed by a per-task non-blocking OS Reactor and shared hierarchical `CancelToken`.
+pub record AsyncScope {
+    handles List[Int]
+    tok CancelToken
+}
+
+impl AsyncScope {
+    pub fn new() AsyncScope {
+        let hs List[Int] = []
+        AsyncScope { handles = hs, tok = CancelToken.new() }
+    }
+
+    pub fn with_parent(parent CancelToken) AsyncScope {
+        let hs List[Int] = []
+        AsyncScope { handles = hs, tok = parent.child() }
+    }
+
+    pub fn token(self) CancelToken {
+        self.tok
+    }
+
+    pub fn cancel(self) {
+        self.tok.cancel()
+    }
+
+    pub fn is_cancelled(self) Bool {
+        self.tok.is_cancelled()
+    }
+
+    pub fn len(self) Int {
+        len(self.handles)
+    }
+
+    /// Dispatches an async coroutine factory onto the multi-core M:N work-stealing pool.
+    /// Statically verified by `taut-verify` for `Send` (`E0611`/`E0810`) across the closure boundary.
+    pub fn spawn_async(inout self, f fn() Future[Int]) {
+        let tok = self.tok
+        let h = task_spawn(|| {
+                if tok.is_cancelled() {
+                    return -1
+                }
+                match AsyncExecutor.new() {
+                    Ok(ex) => {
+                        let res = ex.run_all_cancellable([f()], tok)
+                        ex.close()
+                        if len(res) > 0 {
+                            match res[0] {
+                                Some(v) => v
+                                None => -1
+                            }
+                        } else {
+                            -1
+                        }
+                    }
+                    Err(_) => {
+                        if tok.is_cancelled() { -1 } else { block_on(f()) }
+                    }
+                }
+        })
+        self.handles = push(self.handles, h)
+    }
+
+    /// Joins all work-stealing async tasks in submission order (with calling-thread work-helping).
+    pub fn join_all(inout self) List[Int] {
+        var results List[Int] = []
+        var i = 0
+        let n = len(self.handles)
+        while i < n {
+            let rv = task_join(self.handles[i])
+            results = push(results, rv)
+            i += 1
+        }
+        let empty List[Int] = []
+        self.handles = empty
+        results
+    }
+
+    /// Signals cooperative cancellation to all child tasks and deterministically joins every handle.
+    pub fn cancel_and_join(inout self) List[Int] {
+        self.cancel()
+        self.join_all()
+    }
+}
+
+/// Runs a batch of async coroutine factories across the multi-core M:N work-stealing pool
+/// and returns all results in submission order.
+pub fn run_all_parallel(factories List[fn() Future[Int]]) List[Int] {
+    var scope = AsyncScope.new()
+    var i = 0
+    let n = len(factories)
+    while i < n {
+        let factory = factories[i]
+        scope.spawn_async(factory)
+        i += 1
+    }
+    scope.join_all()
 }
 
 /// Bridges an async coroutine onto an OS worker thread backed by its own `AsyncExecutor`.
