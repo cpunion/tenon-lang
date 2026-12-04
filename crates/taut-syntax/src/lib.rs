@@ -881,6 +881,19 @@ git = "https://oauth2:glpat-secret999@gitlab.example.com/team/priv.git"
             assert!(!pkg_name.is_empty() && locked >= 1 && digest.len() == 64);
             assert!(dst.join("taut.toml").is_file());
             assert!(dst.join("taut.lock").is_file());
+            let lock_txt = std::fs::read_to_string(dst.join("taut.lock")).unwrap();
+            assert!(
+                lock_txt.contains("source = \"path:.\""),
+                "exported taut.lock must use portable `path:.` root source, got:\n{}",
+                lock_txt
+            );
+            let relocated = tmp.join(format!("{}_relocated", folder.to_string_lossy()));
+            std::fs::rename(&dst, &relocated).unwrap();
+            assert!(
+                verify_lockfile(&relocated).is_ok(),
+                "exported taut.lock must verify after relocating directory"
+            );
+            std::fs::rename(&relocated, &dst).unwrap();
             if pkg_name == "taut_desktop" {
                 assert!(dst.join("webview_linux.c").is_file());
                 assert!(dst.join("webview_windows.c").is_file());

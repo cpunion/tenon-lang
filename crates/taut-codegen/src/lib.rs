@@ -1,9 +1,7 @@
 pub(crate) mod async_cfg;
 pub mod bindings;
-pub mod gpu_shader;
+pub use taut_gpu::{gpu_shader, tensor_graph, tile_ir};
 mod linear_graph;
-pub mod tensor_graph;
-pub mod tile_ir;
 pub mod llvm_aot;
 pub(crate) mod llvm_aot_rt;
 pub mod llvm_runtime;

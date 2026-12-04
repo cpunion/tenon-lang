@@ -1,7 +1,7 @@
 use std::{fs, path::Path, process::Command};
 
 use taut_syntax::{Item, parse};
-use taut_verify::{check_evolution, emit_expand_contract_sql, verify_pure_migration_fns};
+use taut_evolve::{check_evolution, emit_expand_contract_sql, verify_pure_migration_fns};
 
 #[test]
 fn sqlite_retains_note_and_v1_edit_through_online_rollback() {

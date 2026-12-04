@@ -301,12 +301,12 @@ pub fn check_type_subsumption(program: &Program, src_ty: &TypeExpr, dst_ty: &Typ
 /// Shared compiler-frontend static type/name/call/method oracle used by `evolve.rs` so
 /// evolution verification reuses the exact frontend checker (`E02xx`/`E03xx`/`E05xx`) and
 /// expression type inference instead of maintaining a divergent static checker.
-pub(crate) struct FrontendTypeOracle {
+pub struct FrontendTypeOracle {
     ctx: CheckerCtx,
 }
 
 impl FrontendTypeOracle {
-    pub(crate) fn new(program: &Program) -> Self {
+    pub fn new(program: &Program) -> Self {
         let mut expanded = program.clone();
         taut_syntax::expand_derives(&mut expanded);
         let mut ctx = CheckerCtx::new(&expanded);
@@ -324,7 +324,7 @@ impl FrontendTypeOracle {
 
     /// Runs the compiler frontend static checker and returns unconditional static
     /// type/name/arity/method/exhaustiveness/interface diagnostics (`E02xx`/`E03xx`/`E05xx`).
-    pub(crate) fn audit_static_diagnostics(&mut self, program: &Program) -> Vec<Diagnostic> {
+    pub fn audit_static_diagnostics(&mut self, program: &Program) -> Vec<Diagnostic> {
         self.ctx.diagnostics.clear();
         self.ctx.check_all(program);
         self.ctx
@@ -340,7 +340,7 @@ impl FrontendTypeOracle {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn infer_expr_type(
+    pub fn infer_expr_type(
         &self,
         expr: &Expr,
         var_types: &BTreeMap<String, TypeExpr>,

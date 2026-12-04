@@ -1387,6 +1387,7 @@ version = "0.2.0"
 dependencies = [
  "serde_json",
  "taut-codegen",
+ "taut-evolve",
  "taut-mir",
  "taut-syntax",
  "taut-verify",
@@ -1401,10 +1402,11 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
- "naga",
  "serde",
  "serde_json",
  "sha2",
+ "taut-evolve",
+ "taut-gpu",
  "taut-mir",
  "taut-rt",
  "taut-syntax",
@@ -1424,6 +1426,28 @@ dependencies = [
  "taut-syntax",
  "taut-verify",
  "tokio",
+]
+
+[[package]]
+name = "taut-evolve"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "taut-syntax",
+ "taut-verify",
+]
+
+[[package]]
+name = "taut-gpu"
+version = "0.2.0"
+dependencies = [
+ "naga",
+ "serde",
+ "serde_json",
+ "taut-syntax",
+ "taut-verify",
 ]
 
 [[package]]

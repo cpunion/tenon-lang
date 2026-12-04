@@ -1,7 +1,6 @@
 pub mod checker;
 pub(crate) mod checker_builtins;
 pub mod db;
-pub mod evolve;
 pub mod ghost;
 pub mod gpu_graph;
 pub mod gpu_writes;
@@ -21,10 +20,6 @@ pub use checker_builtins::{BuiltinTier, builtin_tier, core_builtin_names};
 pub use db::{
     IncrementalDb, QueryStats, check_program_cached_on_disk,
     check_program_protocols_cached_on_disk, program_full_hash, program_signature_hash,
-};
-pub use evolve::{
-    CompatVerdict, EvolutionLockEntry, EvolutionReport, LensVerification, append_evolution_lock,
-    check_evolution, emit_expand_contract_sql, verify_pure_migration_fns,
 };
 pub use gpu_graph::{GpuFusionPlan, GpuGraphNode, GpuGraphPlan};
 pub use mir::{MirFnSummary, VerifiedMir};
@@ -48,6 +43,3 @@ pub use sync_solver::{
     DistributedAppManifest, ResolvedStreamSpec, ResolvedSubscriberSpec, ResolvedViewSpec,
     SyncArchetypeKind,
 };
-
-#[cfg(test)]
-mod tests;

@@ -2791,7 +2791,7 @@ fn resolve_locked_graph_inner(
         LockedPackage {
             name: pkg_name,
             version,
-            source: override_source.unwrap_or_else(|| format!("path:{}", dir.display())),
+            source: override_source.unwrap_or_else(|| "path:.".to_string()),
             sha256: digest,
             deps: dep_names,
         },
@@ -2806,7 +2806,13 @@ fn resolve_locked_graph_inner(
             let dep_dir = base_dir.join(&spec.path);
             let canon = fs::canonicalize(&dep_dir).unwrap_or(dep_dir);
             if canon.join("taut.toml").is_file() {
-                resolve_locked_graph_inner(&canon, Some(dep_name), None, patches, visited)?;
+                resolve_locked_graph_inner(
+                    &canon,
+                    Some(dep_name),
+                    Some(format!("path:{}", spec.path)),
+                    patches,
+                    visited,
+                )?;
             } else {
                 let dhash = if canon.is_dir() {
                     hash_package_dir(&canon)?
