@@ -6,15 +6,15 @@
   "architecture": {
     "64bit": {
       "url": "https://github.com/taut-lang/taut/releases/download/v0.3.0/taut-v0.3.0-x86_64-pc-windows-msvc.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "hash": "69b52da72d798e2d10839c33b072bfc6e0773a70643d53f9740075756e3ad908"
     },
     "arm64": {
       "url": "https://github.com/taut-lang/taut/releases/download/v0.3.0/taut-v0.3.0-aarch64-pc-windows-msvc.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "hash": "bd95f39e6ac8036c5bb23b3e68a58633eb75ba2d7a4b303cabfc418a03c3ff27"
     },
     "32bit": {
       "url": "https://github.com/taut-lang/taut/releases/download/v0.3.0/taut-v0.3.0-i686-pc-windows-msvc.zip",
-      "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+      "hash": "7a429391e239b02505c7f812bceb4048c0b96e8d7ee9758c5dddfee6953dde1e"
     }
   },
   "bin": [
