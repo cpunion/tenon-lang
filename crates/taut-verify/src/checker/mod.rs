@@ -2095,8 +2095,8 @@ impl CheckerCtx {
 
         let recording = crate::smt::is_proof_recording();
         let use_fn_cache = !recording && !bypass_fn_cache && !crate::db::fn_mem_cache_disabled();
-        let env_hash = if use_fn_cache {
-            Some(crate::db::compute_fn_env_hash(program, &self.all_fns))
+        let env_index = if use_fn_cache {
+            Some(crate::db::compute_fn_env_index(program, &self.all_fns))
         } else {
             None
         };
@@ -2106,8 +2106,8 @@ impl CheckerCtx {
         let mut misses: Vec<(usize, Option<String>, &Item)> = Vec::new();
 
         for (idx, item) in phase2_items.iter().enumerate() {
-            if let Some(ref eh) = env_hash {
-                let key = crate::db::compute_fn_item_key(eh, item, program);
+            if let Some(ref env_idx) = env_index {
+                let key = crate::db::compute_fn_item_key(env_idx, item, program);
                 if let Some(hit) = crate::db::load_fn_delta_cached(&key) {
                     results[idx] = Some((None, hit));
                     continue;

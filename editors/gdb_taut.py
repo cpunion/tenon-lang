@@ -5,13 +5,14 @@ Usage inside GDB (Linux / ELF / DWARF):
     (gdb) taut-inspect <expr_or_addr> [--depth 3] [--max-items 16]
     (gdb) tn <expr_or_addr>
 
-Taut AOT Perceus `TautObj` memory layout (see `crates/taut-codegen/src/llvm_aot_rt.rs`
+Taut AOT Perceus `TautObj` memory layout (see `crates/taut-llvm/src/llvm_aot_rt.rs`
 and `crates/taut-rt/src/perceus.rs`):
     offset  0: int64_t  rc       (low 32 bits = refcount, high 32 bits = biased owner_tid; <=0 immortal/arena)
     offset  8: int64_t  tag      (0=Err..25=Weak, >=100=Enum, >=10000=Record)
     offset 16: int64_t  len      (byte length for Text/Bytes, field/element count otherwise)
     offset 24: int64_t  cap      (allocated slot/byte capacity)
-    offset 32: uint64_t rc_mask  (bit i = fields[i] is an RC TautObj*; UINT64_MAX = all elements RC)
+    offset 32: uint64_t rc_mask  (bit i = fields[i] is an RC TautObj*; UINT64_MAX = all elements RC;
+                                  UINT64_MAX-1 = overflow bitmap pointer stored at fields[len])
     offset 40: payload  fields[] (int64_t[len] or raw UTF-8/byte buffer for Text/Bytes)
 """
 
@@ -23,6 +24,7 @@ from typing import Callable, Optional, Tuple
 
 HEADER_SIZE = 40
 RC_MASK_ALL = 0xFFFFFFFFFFFFFFFF
+RC_MASK_OVERFLOW = 0xFFFFFFFFFFFFFFFE
 
 TAG_ERR = 0
 TAG_OK = 1
@@ -91,9 +93,39 @@ def decode_rc(rc: int) -> str:
     return f"rc={refcount} (biased tid={owner_tid})"
 
 
-def _is_rc_slot(rc_mask: int, idx: int) -> bool:
+def _read_overflow_bitmap(
+    addr: int,
+    length: int,
+    read_mem: Callable[[int, int], Optional[bytes]],
+) -> Optional[Tuple[int, ...]]:
+    """Reads the static `*const u64` overflow RC bitmap pointed to by `fields[length]`."""
+    ptr_raw = read_mem(addr + HEADER_SIZE + length * 8, 8)
+    if ptr_raw is None or len(ptr_raw) < 8:
+        return None
+    (bitmap_ptr,) = struct.unpack("<Q", ptr_raw)
+    if bitmap_ptr == 0:
+        return None
+    n_words = (length + 63) // 64
+    words_raw = read_mem(bitmap_ptr, n_words * 8)
+    if words_raw is None or len(words_raw) < n_words * 8:
+        return None
+    return struct.unpack(f"<{n_words}Q", words_raw)
+
+
+def _is_rc_slot(
+    rc_mask: int,
+    idx: int,
+    overflow_words: Optional[Tuple[int, ...]] = None,
+) -> bool:
     if rc_mask == RC_MASK_ALL:
         return True
+    if rc_mask == RC_MASK_OVERFLOW:
+        if overflow_words is None:
+            return False
+        word = idx // 64
+        if word >= len(overflow_words):
+            return False
+        return bool((overflow_words[word] >> (idx % 64)) & 1)
     if idx < 64:
         return bool((rc_mask >> idx) & 1)
     return False
@@ -163,10 +195,15 @@ def format_taut_obj(
     if payload is None or len(payload) < n_show * 8:
         return f"{tname}(len={length}, cap={cap}, <unreadable fields>) [{rc_desc}]"
 
+    overflow_words = (
+        _read_overflow_bitmap(addr, length, read_mem)
+        if rc_mask == RC_MASK_OVERFLOW
+        else None
+    )
     slots = struct.unpack(f"<{n_show}q", payload) if n_show > 0 else ()
     parts = []
     for i, val in enumerate(slots):
-        if _is_rc_slot(rc_mask, i) and val > 0x1000:
+        if _is_rc_slot(rc_mask, i, overflow_words) and val > 0x1000:
             parts.append(
                 format_taut_obj(
                     val,
@@ -189,7 +226,8 @@ def format_taut_obj(
         return f"{tname}(len={length}, cap={cap}) [{', '.join(parts)}] [{rc_desc}]"
     if tag == TAG_TUPLE:
         return f"({', '.join(parts)}) [{rc_desc}]"
-    return f"{tname}(len={length}, mask=0x{rc_mask:x}) {{{', '.join(parts)}}} [{rc_desc}]"
+    mask_desc = "overflow" if rc_mask == RC_MASK_OVERFLOW else f"0x{rc_mask:x}"
+    return f"{tname}(len={length}, mask={mask_desc}) {{{', '.join(parts)}}} [{rc_desc}]"
 
 
 def _parse_inspect_args(command: str) -> Tuple[str, int, int]:
@@ -334,6 +372,22 @@ def _self_test() -> None:
 
     out_bytes = format_taut_obj(bytes_addr, reader)
     assert "ca fe ba be" in out_bytes and "immortal/arena(-1)" in out_bytes, out_bytes
+
+    # 70-field overflow RC bitmap record check
+    bitmap_addr = 0x40000
+    mem[bitmap_addr] = struct.pack("<QQ", 1 << 0, 1 << (64 - 64))
+    wide_addr = 0x50000
+    wide_fields = [i for i in range(70)]
+    wide_fields[0] = text_addr
+    wide_fields[64] = text_addr
+    mem[wide_addr] = (
+        struct.pack("<qqqqQ", 1, TAG_RECORD_BASE + 12, 70, 71, RC_MASK_OVERFLOW)
+        + struct.pack("<70q", *wide_fields)
+        + struct.pack("<Q", bitmap_addr)
+    )
+    out_wide = format_taut_obj(wide_addr, reader, max_items=70)
+    assert "Record#12(len=70, mask=overflow)" in out_wide, out_wide
+    assert out_wide.count("'hello taut gdb'") == 2, out_wide
 
 
 if __name__ == "__main__":

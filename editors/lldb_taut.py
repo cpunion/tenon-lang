@@ -5,13 +5,14 @@ Usage inside LLDB:
     (lldb) taut-inspect <expr_or_addr> [--depth 3] [--max-items 16]
     (lldb) tn <expr_or_addr>
 
-Taut AOT Perceus `TautObj` memory layout (see `crates/taut-codegen/src/llvm_aot_rt.rs`
+Taut AOT Perceus `TautObj` memory layout (see `crates/taut-llvm/src/llvm_aot_rt.rs`
 and `crates/taut-rt/src/perceus.rs`):
     offset  0: int64_t  rc       (low 32 bits = refcount, high 32 bits = biased owner_tid; <=0 immortal/arena)
     offset  8: int64_t  tag      (0=Err..25=Weak, >=100=Enum, >=10000=Record)
     offset 16: int64_t  len      (byte length for Text/Bytes, field/element count otherwise)
     offset 24: int64_t  cap      (allocated slot/byte capacity)
-    offset 32: uint64_t rc_mask  (bit i = fields[i] is an RC TautObj*; UINT64_MAX = all elements RC)
+    offset 32: uint64_t rc_mask  (bit i = fields[i] is an RC TautObj*; UINT64_MAX = all elements RC;
+                                  UINT64_MAX-1 = overflow bitmap pointer stored at fields[len])
     offset 40: payload  fields[] (int64_t[len] or raw UTF-8/byte buffer for Text/Bytes)
 """
 
@@ -23,6 +24,7 @@ from typing import Callable, Optional, Tuple
 
 HEADER_SIZE = 40
 RC_MASK_ALL = 0xFFFFFFFFFFFFFFFF
+RC_MASK_OVERFLOW = 0xFFFFFFFFFFFFFFFE
 
 TAG_ERR = 0
 TAG_OK = 1
@@ -91,9 +93,39 @@ def decode_rc(rc: int) -> str:
     return f"rc={refcount} (biased tid={owner_tid})"
 
 
-def _is_rc_slot(rc_mask: int, idx: int) -> bool:
+def _read_overflow_bitmap(
+    addr: int,
+    length: int,
+    read_mem: Callable[[int, int], Optional[bytes]],
+) -> Optional[Tuple[int, ...]]:
+    """Reads the static `*const u64` overflow RC bitmap pointed to by `fields[length]`."""
+    ptr_raw = read_mem(addr + HEADER_SIZE + length * 8, 8)
+    if ptr_raw is None or len(ptr_raw) < 8:
+        return None
+    (bitmap_ptr,) = struct.unpack("<Q", ptr_raw)
+    if bitmap_ptr == 0:
+        return None
+    n_words = (length + 63) // 64
+    words_raw = read_mem(bitmap_ptr, n_words * 8)
+    if words_raw is None or len(words_raw) < n_words * 8:
+        return None
+    return struct.unpack(f"<{n_words}Q", words_raw)
+
+
+def _is_rc_slot(
+    rc_mask: int,
+    idx: int,
+    overflow_words: Optional[Tuple[int, ...]] = None,
+) -> bool:
     if rc_mask == RC_MASK_ALL:
         return True
+    if rc_mask == RC_MASK_OVERFLOW:
+        if overflow_words is None:
+            return False
+        word = idx // 64
+        if word >= len(overflow_words):
+            return False
+        return bool((overflow_words[word] >> (idx % 64)) & 1)
     if idx < 64:
         return bool((rc_mask >> idx) & 1)
     return False
@@ -163,10 +195,15 @@ def format_taut_obj(
     if payload is None or len(payload) < n_show * 8:
         return f"{tname}(len={length}, cap={cap}, <unreadable fields>) [{rc_desc}]"
 
+    overflow_words = (
+        _read_overflow_bitmap(addr, length, read_mem)
+        if rc_mask == RC_MASK_OVERFLOW
+        else None
+    )
     slots = struct.unpack(f"<{n_show}q", payload) if n_show > 0 else ()
     parts = []
     for i, val in enumerate(slots):
-        if _is_rc_slot(rc_mask, i) and val > 0x1000:
+        if _is_rc_slot(rc_mask, i, overflow_words) and val > 0x1000:
             parts.append(
                 format_taut_obj(
                     val,
@@ -189,7 +226,8 @@ def format_taut_obj(
         return f"{tname}(len={length}, cap={cap}) [{', '.join(parts)}] [{rc_desc}]"
     if tag == TAG_TUPLE:
         return f"({', '.join(parts)}) [{rc_desc}]"
-    return f"{tname}(len={length}, mask=0x{rc_mask:x}) {{{', '.join(parts)}}} [{rc_desc}]"
+    mask_desc = "overflow" if rc_mask == RC_MASK_OVERFLOW else f"0x{rc_mask:x}"
+    return f"{tname}(len={length}, mask={mask_desc}) {{{', '.join(parts)}}} [{rc_desc}]"
 
 
 def _make_lldb_reader(process) -> Callable[[int, int], Optional[bytes]]:
@@ -279,6 +317,85 @@ def taut_inspect_command(debugger, command, result, _internal_dict) -> None:
     result.AppendMessage(f"0x{addr:x}: {summary}")
 
 
+class TautObjChildrenProvider:
+    """LLDB synthetic children provider so VS Code / LLDB expands List/Tuple/Record/Option/Result."""
+
+    def __init__(self, valobj, _internal_dict):
+        self.valobj = valobj
+        self.addr = 0
+        self.tag = 0
+        self.length = 0
+        self.rc_mask = 0
+        self.overflow_words: Optional[Tuple[int, ...]] = None
+        self.slots: Tuple[int, ...] = ()
+        self.update()
+
+    def num_children(self) -> int:
+        return len(self.slots)
+
+    def get_child_index(self, name: str) -> int:
+        s = name.lstrip("[").rstrip("]")
+        if s.startswith("field_"):
+            s = s[6:]
+        try:
+            idx = int(s)
+            return idx if 0 <= idx < len(self.slots) else -1
+        except ValueError:
+            return -1
+
+    def get_child_at_index(self, index: int):
+        if index < 0 or index >= len(self.slots):
+            return None
+        val = self.slots[index]
+        label = (
+            f"[{index}]"
+            if self.tag in (TAG_LIST, TAG_ARRAY, TAG_TUPLE)
+            else f"field_{index}"
+        )
+        t_ptr = self.valobj.GetType()
+        if not t_ptr.IsPointerType():
+            t_ptr = t_ptr.GetPointerType()
+        if _is_rc_slot(self.rc_mask, index, self.overflow_words) and val > 0x1000:
+            return self.valobj.CreateValueFromAddress(label, val, t_ptr.GetPointeeType())
+        i64_ty = self.valobj.GetTarget().FindFirstType("long long")
+        return self.valobj.CreateValueFromAddress(
+            label, self.addr + HEADER_SIZE + index * 8, i64_ty
+        )
+
+    def update(self) -> bool:
+        self.slots = ()
+        self.overflow_words = None
+        try:
+            proc = self.valobj.GetProcess()
+            if not proc or not proc.IsValid():
+                return False
+            t = self.valobj.GetType()
+            self.addr = (
+                self.valobj.GetValueAsUnsigned(0)
+                if t.IsPointerType()
+                else self.valobj.GetLoadAddress()
+            )
+            if self.addr == 0 or self.addr == 0xFFFFFFFFFFFFFFFF:
+                return False
+            read_mem = _make_lldb_reader(proc)
+            hdr = read_mem(self.addr, HEADER_SIZE)
+            if hdr is None or len(hdr) < HEADER_SIZE:
+                return False
+            _, self.tag, self.length, _, self.rc_mask = struct.unpack("<qqqqQ", hdr)
+            if self.tag in (TAG_TEXT, TAG_BYTES, TAG_NONE) or self.length <= 0 or self.length > 10_000_000:
+                return False
+            n_show = min(self.length, 64)
+            payload = read_mem(self.addr + HEADER_SIZE, n_show * 8)
+            if payload is None or len(payload) < n_show * 8:
+                return False
+            if self.rc_mask == RC_MASK_OVERFLOW:
+                self.overflow_words = _read_overflow_bitmap(self.addr, self.length, read_mem)
+            self.slots = struct.unpack(f"<{n_show}q", payload)
+            return False
+        except Exception:  # pragma: no cover - defensive LLDB boundary
+            return False
+
+
 def __lldb_init_module(debugger, _internal_dict) -> None:
     debugger.HandleCommand(
         "command script add -f lldb_taut.taut_inspect_command taut-inspect"
@@ -289,12 +406,15 @@ def __lldb_init_module(debugger, _internal_dict) -> None:
     debugger.HandleCommand(
         'type summary add -F lldb_taut.taut_obj_summary -x "^TautObj(\\s*\\*)?$" -w taut'
     )
+    debugger.HandleCommand(
+        'type synthetic add -l lldb_taut.TautObjChildrenProvider -x "^TautObj(\\s*\\*)?$" -w taut'
+    )
     debugger.HandleCommand("type category enable taut")
-    print("[taut] Loaded LLDB pretty-printers (`taut-inspect` / `tn`, TautObj* summaries).")
+    print("[taut] Loaded LLDB pretty-printers (`taut-inspect` / `tn`, TautObj* summaries + synthetic children).")
 
 
 def _self_test() -> None:
-    """Offline smoke test verifying Perceus TautObj decoding without LLDB."""
+    """Offline smoke test verifying Perceus TautObj decoding (including >64-field overflow RC bitmaps) without LLDB."""
     mem: dict[int, bytes] = {}
     text_addr = 0x10000
     text_bytes = b"hello taut"
@@ -306,6 +426,27 @@ def _self_test() -> None:
     bytes_addr = 0x30000
     raw = bytes([0xDE, 0xAD, 0xBE, 0xEF])
     mem[bytes_addr] = struct.pack("<qqqqQ", -1, TAG_BYTES, len(raw), 8, 0) + raw
+
+    # 70-field overflow RC bitmap record: RC Text fields at slots 0, 64, and 69
+    bitmap_addr = 0x40000
+    word0 = 1 << 0
+    word1 = (1 << (64 - 64)) | (1 << (69 - 64))
+    mem[bitmap_addr] = struct.pack("<QQ", word0, word1)
+
+    wide_addr = 0x50000
+    wide_fields = [i for i in range(70)]
+    wide_fields[0] = text_addr
+    wide_fields[64] = text_addr
+    wide_fields[69] = text_addr
+    mem[wide_addr] = (
+        struct.pack("<qqqqQ", (1 << 32) | 1, TAG_RECORD_BASE + 9, 70, 71, RC_MASK_OVERFLOW)
+        + struct.pack("<70q", *wide_fields)
+        + struct.pack("<Q", bitmap_addr)
+    )
+
+    # Option / Result / Tuple / Cycle checks
+    some_addr = 0x60000
+    mem[some_addr] = struct.pack("<qqqqQ", 1, TAG_SOME, 1, 1, 1) + struct.pack("<q", text_addr)
 
     def reader(addr: int, size: int) -> Optional[bytes]:
         for base, buf in mem.items():
@@ -322,6 +463,13 @@ def _self_test() -> None:
 
     out_bytes = format_taut_obj(bytes_addr, reader)
     assert "de ad be ef" in out_bytes and "immortal/arena(-1)" in out_bytes, out_bytes
+
+    out_wide = format_taut_obj(wide_addr, reader, max_items=70)
+    assert "Record#9(len=70, mask=overflow)" in out_wide, out_wide
+    assert out_wide.count("'hello taut'") == 3, f"expected 3 overflow RC Text fields decoded, got: {out_wide}"
+
+    out_some = format_taut_obj(some_addr, reader)
+    assert "Some(Text('hello taut'" in out_some, out_some
 
 
 if __name__ == "__main__":

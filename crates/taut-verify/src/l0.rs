@@ -1221,6 +1221,16 @@ impl L0Env {
         self_var: Option<&str>,
         default_prec: Option<ScalarKind>,
     ) -> bool {
+        self.eval_is_finite_with_prec_depth(expr, self_var, default_prec, 0)
+    }
+
+    fn eval_is_finite_with_prec_depth(
+        &self,
+        expr: &Expr,
+        self_var: Option<&str>,
+        default_prec: Option<ScalarKind>,
+        depth: usize,
+    ) -> bool {
         match &expr.kind {
             ExprKind::Float(x) => match default_prec {
                 Some(ScalarKind::F32) => (*x as f32).is_finite(),
@@ -1315,20 +1325,11 @@ impl L0Env {
                         return true;
                     }
                     if let Some(fdecl) = self.resolve_pure_fn(fname, args, self_var) {
-                        if let Some(TypeExpr::Named { name: rty, args: rargs, .. }) = &fdecl.ret_ty {
-                            if let Some(alias) = self.type_aliases.get(rty) {
-                                if let Some(pred) = instantiate_alias_predicate(alias, rargs) {
-                                    let mut senv = L0Env {
-                                        pure_fns: self.pure_fns.clone(),
-                                        pure_fn_overloads: self.pure_fn_overloads.clone(),
-                                        type_aliases: self.type_aliases.clone(),
-                                        ..Default::default()
-                                    };
-                                    senv.assume_expr(&pred, Some("result"));
-                                    if senv.finite_floats.contains("result") {
-                                        return true;
-                                    }
-                                }
+                        if let Some((is_fin, _)) =
+                            self.eval_pure_fn_float_summary(&fdecl, args, self_var, depth)
+                        {
+                            if is_fin {
+                                return true;
                             }
                         }
                     }
@@ -1377,6 +1378,133 @@ impl L0Env {
         }
     }
 
+    /// Evaluates a `pure fn` call's sound L0 float summary `(is_finite, Option<(lo, hi)>)` from:
+    ///   1. Refined return type alias predicate (if any),
+    ///   2. Explicit `ensures` contracts (with caller-proven argument intervals & finiteness bound),
+    ///   3. Bounded non-recursive L0 body unfolding (depth <= 2) for pure `Float64`/`Float32` bodies.
+    /// Strictly Fail-Closed: refuses `Float16`/`BFloat16`, never invents bounds on unproved `NaN` args.
+    fn eval_pure_fn_float_summary(
+        &self,
+        fdecl: &FnDecl,
+        args: &[CallArg],
+        self_var: Option<&str>,
+        depth: usize,
+    ) -> Option<(bool, Option<(f64, f64)>)> {
+        let ret_sk = fdecl
+            .ret_ty
+            .as_ref()
+            .and_then(|rt| self.resolve_base_scalar(rt))
+            .filter(|sk| sk.is_float());
+        if matches!(ret_sk, Some(ScalarKind::F16 | ScalarKind::BF16)) {
+            return None;
+        }
+
+        let mut senv = L0Env {
+            pure_fns: self.pure_fns.clone(),
+            pure_fn_overloads: self.pure_fn_overloads.clone(),
+            type_aliases: self.type_aliases.clone(),
+            ..Default::default()
+        };
+        if let Some(sk) = ret_sk {
+            senv.float_precisions.insert("result".into(), sk);
+        }
+
+        // Bind caller-proven argument facts into `senv` under parameter names.
+        for (i, param) in fdecl.params.iter().enumerate() {
+            let Some(arg) = args.get(i) else {
+                break;
+            };
+            let p_sk = self
+                .resolve_base_scalar(&param.ty)
+                .filter(|sk| sk.is_float());
+            if matches!(p_sk, Some(ScalarKind::F16 | ScalarKind::BF16)) {
+                return None;
+            }
+            if let Some(sk) = p_sk {
+                senv.float_precisions.insert(param.name.clone(), sk);
+                if self.eval_is_finite_with_prec(&arg.value, self_var, Some(sk)) {
+                    senv.finite_floats.insert(param.name.clone());
+                }
+                if let Some((lo_raw, hi_raw)) =
+                    self.eval_abs_float_with_prec(&arg.value, self_var, Some(sk))
+                {
+                    if !lo_raw.is_nan() && !hi_raw.is_nan() {
+                        let (lo, hi) = if sk == ScalarKind::F32 {
+                            (f64_to_f32_down(lo_raw) as f64, f64_to_f32_up(hi_raw) as f64)
+                        } else {
+                            (lo_raw, hi_raw)
+                        };
+                        if lo <= hi {
+                            senv.floats.insert(param.name.clone(), (lo, hi));
+                            if lo > 0.0 || hi < 0.0 {
+                                senv.nonzero_floats.insert(param.name.clone());
+                            }
+                        }
+                    }
+                }
+            } else {
+                let abs_i = self.eval_abs_int(&arg.value, self_var);
+                senv.ints.insert(param.name.clone(), abs_i);
+            }
+        }
+
+        // 1. Return type alias refinement predicate
+        if let Some(TypeExpr::Named { name: rty, args: rargs, .. }) = &fdecl.ret_ty {
+            if let Some(alias) = self.type_aliases.get(rty) {
+                if let Some(pred) = instantiate_alias_predicate(alias, rargs) {
+                    senv.assume_expr(&pred, Some("result"));
+                    senv.assume_float_expr(&pred, Some("result"));
+                }
+            }
+        }
+        // 2. Explicit `ensures` contracts
+        for ens in &fdecl.ensures {
+            senv.assume_expr(ens, Some("result"));
+            senv.assume_float_expr(ens, Some("result"));
+        }
+
+        let mut iv = senv.floats.get("result").copied();
+        let mut is_fin = senv.finite_floats.contains("result")
+            || iv.is_some_and(|(lo, hi)| lo.is_finite() && hi.is_finite());
+
+        // 3. Bounded non-recursive L0 body unfolding for pure Float64/Float32 bodies
+        if depth < 2
+            && args.len() == fdecl.params.len()
+            && ret_sk.is_some()
+            && (!is_fin || iv.is_none())
+            && !fdecl.body.stmts.iter().any(|s| !matches!(s, Stmt::Let { .. }))
+        {
+            if let Some(benv) = senv.eval_block_env(&fdecl.body, None) {
+                if let Some(tail) = fdecl.body.tail.as_deref() {
+                    if let Some((blo, bhi)) =
+                        benv.eval_abs_float_with_prec_depth(tail, None, ret_sk, depth + 1)
+                    {
+                        if !blo.is_nan() && !bhi.is_nan() && blo <= bhi {
+                            iv = Some(match iv {
+                                Some((lo, hi)) => (lo.max(blo), hi.min(bhi)),
+                                None => (blo, bhi),
+                            });
+                            if blo.is_finite() && bhi.is_finite() {
+                                is_fin = true;
+                            }
+                        }
+                    }
+                    if !is_fin
+                        && benv.eval_is_finite_with_prec_depth(tail, None, ret_sk, depth + 1)
+                    {
+                        is_fin = true;
+                    }
+                }
+            }
+        }
+
+        if is_fin || iv.is_some() {
+            Some((is_fin, iv))
+        } else {
+            None
+        }
+    }
+
     pub fn eval_abs_float(&self, expr: &Expr, self_var: Option<&str>) -> Option<(f64, f64)> {
         self.eval_abs_float_with_prec(expr, self_var, None)
     }
@@ -1386,6 +1514,16 @@ impl L0Env {
         expr: &Expr,
         self_var: Option<&str>,
         default_prec: Option<ScalarKind>,
+    ) -> Option<(f64, f64)> {
+        self.eval_abs_float_with_prec_depth(expr, self_var, default_prec, 0)
+    }
+
+    fn eval_abs_float_with_prec_depth(
+        &self,
+        expr: &Expr,
+        self_var: Option<&str>,
+        default_prec: Option<ScalarKind>,
+        depth: usize,
     ) -> Option<(f64, f64)> {
         match &expr.kind {
             ExprKind::Float(x) if x.is_finite() => match default_prec {
@@ -1420,13 +1558,13 @@ impl L0Env {
                 self.floats
                     .get(&k)
                     .copied()
-                    .or_else(|| self.eval_abs_float_with_prec(inner, self_var, default_prec))
+                    .or_else(|| self.eval_abs_float_with_prec_depth(inner, self_var, default_prec, depth))
             }
             ExprKind::Cast { expr: inner, ty } => match self.resolve_base_scalar(ty) {
-                Some(ScalarKind::F64) => self.eval_abs_float(inner, self_var),
+                Some(ScalarKind::F64) => self.eval_abs_float_with_prec_depth(inner, self_var, None, depth),
                 Some(ScalarKind::F32) => {
                     // Narrowing `f64 -> f32` rounds via monotonic IEEE-754 RNE (and may overflow to `±Inf`)!
-                    let (lo, hi) = self.eval_abs_float(inner, self_var)?;
+                    let (lo, hi) = self.eval_abs_float_with_prec_depth(inner, self_var, None, depth)?;
                     if lo.is_nan() || hi.is_nan() {
                         return None;
                     }
@@ -1442,7 +1580,7 @@ impl L0Env {
                 _ => None,
             },
             ExprKind::Unary { op: UnOp::Neg, expr: inner } => {
-                let (lo, hi) = self.eval_abs_float_with_prec(inner, self_var, default_prec)?;
+                let (lo, hi) = self.eval_abs_float_with_prec_depth(inner, self_var, default_prec, depth)?;
                 Some((-hi, -lo))
             }
             ExprKind::Binary { op, left, right } => {
@@ -1459,9 +1597,9 @@ impl L0Env {
                 }
                 if eff_prec == FloatPrec::F32 {
                     let (l0_raw, l1_raw) =
-                        self.eval_abs_float_with_prec(left, self_var, Some(ScalarKind::F32))?;
+                        self.eval_abs_float_with_prec_depth(left, self_var, Some(ScalarKind::F32), depth)?;
                     let (r0_raw, r1_raw) =
-                        self.eval_abs_float_with_prec(right, self_var, Some(ScalarKind::F32))?;
+                        self.eval_abs_float_with_prec_depth(right, self_var, Some(ScalarKind::F32), depth)?;
                     if l0_raw.is_nan() || l1_raw.is_nan() || r0_raw.is_nan() || r1_raw.is_nan() {
                         return None;
                     }
@@ -1527,8 +1665,8 @@ impl L0Env {
                     }?;
                     return Some((res32.0 as f64, res32.1 as f64));
                 }
-                let (l0, l1) = self.eval_abs_float_with_prec(left, self_var, default_prec)?;
-                let (r0, r1) = self.eval_abs_float_with_prec(right, self_var, default_prec)?;
+                let (l0, l1) = self.eval_abs_float_with_prec_depth(left, self_var, default_prec, depth)?;
+                let (r0, r1) = self.eval_abs_float_with_prec_depth(right, self_var, default_prec, depth)?;
                 if l0.is_nan() || l1.is_nan() || r0.is_nan() || r1.is_nan() {
                     return None;
                 }
@@ -1601,25 +1739,10 @@ impl L0Env {
                         return Some((lo, hi));
                     }
                     if let Some(fdecl) = self.resolve_pure_fn(fname, args, self_var) {
-                        if let Some(TypeExpr::Named { name: rty, args: rargs, .. }) = &fdecl.ret_ty {
-                            if let Some(alias) = self.type_aliases.get(rty) {
-                                if let Some(pred) = instantiate_alias_predicate(alias, rargs) {
-                                    let mut senv = L0Env {
-                                        pure_fns: self.pure_fns.clone(),
-                                        pure_fn_overloads: self.pure_fn_overloads.clone(),
-                                        type_aliases: self.type_aliases.clone(),
-                                        ..Default::default()
-                                    };
-                                    if let Some(sk) = self
-                                        .resolve_base_scalar(&alias.base)
-                                        .filter(|k| k.is_float())
-                                    {
-                                        senv.float_precisions.insert("result".into(), sk);
-                                    }
-                                    senv.assume_float_expr(&pred, Some("result"));
-                                    return senv.floats.get("result").copied();
-                                }
-                            }
+                        if let Some((_, iv)) =
+                            self.eval_pure_fn_float_summary(&fdecl, args, self_var, depth)
+                        {
+                            return iv;
                         }
                     }
                 }
@@ -1633,7 +1756,7 @@ impl L0Env {
                 let (t0, t1) = then_block
                     .tail
                     .as_deref()
-                    .and_then(|e| tb_env.eval_abs_float_with_prec(e, self_var, default_prec))?;
+                    .and_then(|e| tb_env.eval_abs_float_with_prec_depth(e, self_var, default_prec, depth))?;
                 let eb = else_branch.as_deref()?;
                 let mut ee = self.clone();
                 let neg = Expr {
@@ -1642,14 +1765,17 @@ impl L0Env {
                 };
                 ee.assume_expr(&neg, self_var);
                 ee.assume_float_expr(&neg, self_var);
-                let (e0, e1) = ee.eval_abs_float_with_prec(eb, self_var, default_prec)?;
+                let (e0, e1) = ee.eval_abs_float_with_prec_depth(eb, self_var, default_prec, depth)?;
+                if t0.is_nan() || t1.is_nan() || e0.is_nan() || e1.is_nan() {
+                    return None;
+                }
                 Some((t0.min(e0), t1.max(e1)))
             }
             ExprKind::Block(b) => {
                 let benv = self.eval_block_env(b, self_var)?;
                 b.tail
                     .as_deref()
-                    .and_then(|e| benv.eval_abs_float_with_prec(e, self_var, default_prec))
+                    .and_then(|e| benv.eval_abs_float_with_prec_depth(e, self_var, default_prec, depth))
             }
             _ => None,
         }
@@ -1739,8 +1865,18 @@ impl L0Env {
                         };
                         let (cur_lo, cur_hi) = self.floats.get(&v).copied().unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
                         let (nlo, nhi) = match op {
-                            BinOp::Le | BinOp::Lt => (cur_lo.max(l0), cur_hi),
-                            BinOp::Ge | BinOp::Gt => (cur_lo, cur_hi.min(l1)),
+                            BinOp::Le | BinOp::Lt => {
+                                if (*op == BinOp::Lt && l0 >= 0.0) || (*op == BinOp::Le && l0 > 0.0) {
+                                    self.nonzero_floats.insert(v.clone());
+                                }
+                                (cur_lo.max(l0), cur_hi)
+                            }
+                            BinOp::Ge | BinOp::Gt => {
+                                if (*op == BinOp::Gt && l1 <= 0.0) || (*op == BinOp::Ge && l1 < 0.0) {
+                                    self.nonzero_floats.insert(v.clone());
+                                }
+                                (cur_lo, cur_hi.min(l1))
+                            }
                             BinOp::Eq => (cur_lo.max(l0), cur_hi.min(l1)),
                             _ => (cur_lo, cur_hi),
                         };

@@ -64,6 +64,7 @@ pure fn kw_kind(w Text) Int {
     if w == "in" { return 60 }
     if w == "invariant" { return 63 }
     if w == "decreases" { return 64 }
+    if w == "impl" { return 65 }
     return 1
 }
 
@@ -367,13 +368,8 @@ fn parse_primary(
         return res
     }
     if k == 1 {
-        var nm = pt(tt, pos)
+        let nm = pt(tt, pos)
         pos += 1
-        if pk(tk, pos) == 35 && pk(tk, pos + 1) == 1 && pk(tk, pos + 2) == 20 {
-            pos += 1
-            nm = pt(tt, pos)
-            pos += 1
-        }
         var node = 0
         if pk(tk, pos) == 20 {
             pos += 1
@@ -423,7 +419,25 @@ fn parse_primary(
                 pos += 1
                 let fnm = pt(tt, pos)
                 pos += 1
-                node = add_expr(ek, ei, es, ea, eb, ec, 11, 0, fnm, node, 0, 0)
+                if pk(tk, pos) == 20 {
+                    pos += 1
+                    var margs List[Int] = []
+                    while pk(tk, pos) != 21 && pk(tk, pos) != 0 {
+                        let ae = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+                        margs = push(margs, ae)
+                        if pk(tk, pos) == 26 { pos += 1 }
+                    }
+                    if pk(tk, pos) == 21 { pos += 1 }
+                    let mstart = len(call_args)
+                    var mi2 = 0
+                    while mi2 < len(margs) {
+                        call_args = push(call_args, margs[mi2])
+                        mi2 += 1
+                    }
+                    node = add_expr(ek, ei, es, ea, eb, ec, 12, 0, fnm, node, mstart, len(margs))
+                } else {
+                    node = add_expr(ek, ei, es, ea, eb, ec, 11, 0, fnm, node, 0, 0)
+                }
             }
         }
         return node
@@ -653,6 +667,14 @@ fn parse_block(
                 let skind = if pk(tk, pos) == 23 { 6 } else { 7 }
                 sid = add_stmt(sk, ss, sa, sb, sc, sn, skind, "", e, 0, 0)
             }
+        } else if k == 1 && pk(tk, pos + 1) == 35 && pk(tk, pos + 2) == 1 && pk(tk, pos + 3) == 27 {
+            // Mutable record field assignment `obj.field = val`
+            let obj_nm = pt(tt, pos)
+            let fld_nm = pt(tt, pos + 2)
+            pos += 4
+            let val = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
+            let obj_e = add_expr(ek, ei, es, ea, eb, ec, 3, 0, obj_nm, 0, 0, 0)
+            sid = add_stmt(sk, ss, sa, sb, sc, sn, 11, fld_nm, obj_e, val, 0)
         } else {
             let e = parse_or(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args)
             let skind = if pk(tk, pos) == 23 { 6 } else { 7 }
@@ -1175,6 +1197,12 @@ fn emit_stmt_list_ir(
             let av = "%t" ++ text.int_to_text(rseq)
             rseq += 1
             let _ = buf_push_str(ir_buf, "  " ++ av ++ " = call i64 @s3_assert(i64 " ++ cv ++ ")\n")
+        } else if k == 11 {
+            let ov = emit_expr_ir(sa[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
+            let vv = emit_expr_ir(sb[cur], ir_buf, rseq, lseq, ek, ei, es, ea, eb, ec, call_args, fn_names, fn_pstart, fn_pcnt, fn_rty, p_inout, vnames, vty, str_lits)
+            let rv = "%t" ++ text.int_to_text(rseq)
+            rseq += 1
+            let _ = buf_push_str(ir_buf, "  " ++ rv ++ " = call i64 @s3_rec_set(i64 " ++ ov ++ ", i64 " ++ text.int_to_text(sc[cur]) ++ ", i64 " ++ vv ++ ")\n")
         } else if k == 5 {
             let l_c = "wc_" ++ text.int_to_text(lseq)
             let l_b = "wb_" ++ text.int_to_text(lseq)
@@ -1257,6 +1285,7 @@ pub fn compile_taut_file(src Text) Text {
     var enum_vals List[Int] = []
     var field_names List[Text] = []
     var field_offs List[Int] = []
+    var method_names List[Text] = []
 
     var pos = 0
     while pk(tk, pos) != 0 {
@@ -1364,6 +1393,55 @@ pub fn compile_taut_file(src Text) Text {
                 }
             }
             if pk(tk, pos) == 23 { pos += 1 }
+        } else if pk(tk, pos) == 65 {
+            // `impl Point { pub fn sum(self) Int { ... } }`
+            pos += 1
+            if pk(tk, pos) == 1 { pos += 1 }
+            if pk(tk, pos) == 22 { pos += 1 }
+            while pk(tk, pos) != 23 && pk(tk, pos) != 0 {
+                if pk(tk, pos) == 11 || pk(tk, pos) == 12 {
+                    pos += 1
+                } else if pk(tk, pos) == 4 {
+                    pos += 1
+                    let mname = pt(tt, pos)
+                    pos += 1
+                    if pk(tk, pos) == 20 { pos += 1 }
+                    let ps = len(p_names)
+                    var pc = 0
+                    while pk(tk, pos) != 21 && pk(tk, pos) != 0 {
+                        var is_io = 0
+                        if pk(tk, pos) == 13 { is_io = 1; pos += 1 }
+                        let pn = pt(tt, pos)
+                        pos += 1
+                        var pt_k = 0
+                        if pn != "self" || (pk(tk, pos) != 26 && pk(tk, pos) != 21) {
+                            pt_k = parse_type_kind(tk, tt, pos)
+                        }
+                        p_names = push(p_names, pn)
+                        p_ty = push(p_ty, pt_k)
+                        p_inout = push(p_inout, is_io)
+                        p_has_min = push(p_has_min, 0)
+                        p_min = push(p_min, 0)
+                        pc += 1
+                        if pk(tk, pos) == 26 { pos += 1 }
+                    }
+                    if pk(tk, pos) == 21 { pos += 1 }
+                    var rty = 0
+                    if pk(tk, pos) == 1 {
+                        rty = parse_type_kind(tk, tt, pos)
+                    }
+                    let bh = parse_block(tk, tt, tv, pos, ek, ei, es, ea, eb, ec, call_args, sk, ss, sa, sb, sc, sn)
+                    method_names = push(method_names, mname)
+                    fn_names = push(fn_names, "__m__" ++ mname)
+                    fn_pstart = push(fn_pstart, ps)
+                    fn_pcnt = push(fn_pcnt, pc)
+                    fn_rty = push(fn_rty, rty)
+                    fn_body = push(fn_body, bh)
+                } else {
+                    pos += 1
+                }
+            }
+            if pk(tk, pos) == 23 { pos += 1 }
         } else if pk(tk, pos) == 4 {
             pos += 1
             let fname = pt(tt, pos)
@@ -1442,8 +1520,54 @@ pub fn compile_taut_file(src Text) Text {
                 }
                 ffi += 1
             }
+        } else if ek[ei_idx] == 12 {
+            let mnm = es[ei_idx]
+            var is_meth = 0
+            var mmi = 0
+            while mmi < len(method_names) {
+                if method_names[mmi] == mnm {
+                    is_meth = 1
+                }
+                mmi += 1
+            }
+            if is_meth == 1 {
+                let recv_id = ea[ei_idx]
+                let old_start = eb[ei_idx]
+                let old_cnt = ec[ei_idx]
+                let new_start = len(call_args)
+                call_args = push(call_args, recv_id)
+                var cai = 0
+                while cai < old_cnt {
+                    call_args = push(call_args, call_args[old_start + cai])
+                    cai += 1
+                }
+                ek[ei_idx] = 6
+                es[ei_idx] = "__m__" ++ mnm
+                ea[ei_idx] = new_start
+                eb[ei_idx] = old_cnt + 1
+                ec[ei_idx] = 0
+            } else {
+                ek[ei_idx] = 6
+                ea[ei_idx] = eb[ei_idx]
+                eb[ei_idx] = ec[ei_idx]
+                ec[ei_idx] = 0
+            }
         }
         ei_idx += 1
+    }
+
+    var si_idx = 0
+    while si_idx < len(sk) {
+        if sk[si_idx] == 11 {
+            var ffi2 = 0
+            while ffi2 < len(field_names) {
+                if field_names[ffi2] == ss[si_idx] {
+                    sc[si_idx] = field_offs[ffi2]
+                }
+                ffi2 += 1
+            }
+        }
+        si_idx += 1
     }
 
     // L0 Interval & Division-by-Zero Verification Pass

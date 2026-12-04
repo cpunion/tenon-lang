@@ -7,9 +7,10 @@ proofs, and verified loops (`invariant` + `decreases`), then benchmarks:
 
   1. Cold serial verification   (TAUT_NO_CACHE=1 TAUT_NO_DISK_CACHE=1 TAUT_SERIAL_VERIFY=1)
   2. Cold parallel verification (TAUT_NO_CACHE=1 TAUT_NO_DISK_CACHE=1)
-  3. 1-function edit re-verify  (span-shifting body edit in 1/20 modules -> fn_v1 early cutoff)
-  4. Full warm unchanged check  (verify_v16 whole-program cache hit)
-  5. Cold vs fastbin_v1 warm AOT build (`taut build --opt O2`) + native execution check
+  3. 1-function edit re-verify  (span-shifting body edit in 1/20 modules -> fn_v2 early cutoff)
+  4. 1-pure-fn edit re-verify   (pure fn body edit in 1/20 modules -> fn_v2 transitive dep-graph cutoff)
+  5. Full warm unchanged check  (verify_v17 whole-program cache hit)
+  6. Cold vs fastbin_v1 warm AOT build (`taut build --opt O2`) + native execution check
 
 Usage:
   python3 benchmarks/compiler_scale/run_scale_bench.py [--taut /path/to/taut] [--modules 20] [--funcs-per-mod 16] [--json out.json]
@@ -64,13 +65,14 @@ def generate_module(mod_idx: int, funcs_per_mod: int, edit_variant: int = 0) -> 
         bound = 8 + (fn_idx % 7)
 
         # 1. Pure refined-type + division-safety + postcondition proof function (~16 lines)
+        pure_edit_bump = 1 if (edit_variant == 2 and mod_idx == 10 and fn_idx == 0) else 0
         lines.extend(
             [
                 f"pub pure fn ratio_m{mod_idx:02d}_f{fn_idx:02d}(a Int, b Int) Int",
                 f"    requires a >= 0 && a <= 100000 && b >= {denom} && b <= 1000",
                 "    ensures result >= 0",
                 "{",
-                f"    let scaled = a * {denom} + {base}",
+                f"    let scaled = a * {denom} + {base + pure_edit_bump}",
                 "    let q = scaled / b",
                 "    let r = scaled % b",
                 "    let clamped = if r < 0 { 0 } else { r }",
@@ -317,7 +319,7 @@ def main() -> int:
             f"(median of {args.warm_iters}, {warm_speedup:.1f}x vs cold serial)"
         )
 
-        # 5. Single-function span-shifting body edit in mod_10.taut -> fn_v1 incremental re-verify
+        # 5. Single-function span-shifting body edit in mod_10.taut -> fn_v2 incremental re-verify
         mod10_path = proj / "mod_10.taut"
         mod10_path.write_text(
             generate_module(10, args.funcs_per_mod, edit_variant=1), encoding="utf-8"
@@ -328,6 +330,18 @@ def main() -> int:
         print(
             f"  5. 1-fn edit incremental check:  {inc_ms:8.1f} ms "
             f"({inc_speedup_serial:.1f}x vs serial, {inc_speedup_par:.1f}x vs cold parallel)"
+        )
+
+        # 5b. Single pure-fn body edit in mod_10.taut -> fn_v2 transitive call-graph dep cutoff
+        mod10_path.write_text(
+            generate_module(10, args.funcs_per_mod, edit_variant=2), encoding="utf-8"
+        )
+        inc_pure_ms, _, _ = run_timed([str(taut_bin), "check", main_file], proj, base_env)
+        inc_pure_speedup_serial = serial_ms / inc_pure_ms if inc_pure_ms > 0 else 0.0
+        inc_pure_speedup_par = par_ms / inc_pure_ms if inc_pure_ms > 0 else 0.0
+        print(
+            f"  5b. 1-pure-fn edit (fn_v2):      {inc_pure_ms:8.1f} ms "
+            f"({inc_pure_speedup_serial:.1f}x vs serial, {inc_pure_speedup_par:.1f}x vs cold parallel)"
         )
 
         # 6. Cold vs fastbin_v1 warm AOT native build (`taut build --opt O2`)
@@ -375,6 +389,7 @@ def main() -> int:
                 "cold_parallel_check": round(par_ms, 2),
                 "seed_disk_cache_check": round(seed_ms, 2),
                 "incremental_1fn_edit_check": round(inc_ms, 2),
+                "incremental_1pure_fn_edit_check": round(inc_pure_ms, 2),
                 "warm_unchanged_check_median": round(warm_ms, 2),
                 "cold_aot_build_o2": round(build_cold_ms, 2),
                 "seed_aot_build_o2": round(build_seed_ms, 2),
@@ -385,6 +400,8 @@ def main() -> int:
                 "parallel_vs_serial_cold": round(par_speedup, 2),
                 "incremental_1fn_vs_cold_serial": round(inc_speedup_serial, 2),
                 "incremental_1fn_vs_cold_parallel": round(inc_speedup_par, 2),
+                "incremental_1pure_fn_vs_cold_serial": round(inc_pure_speedup_serial, 2),
+                "incremental_1pure_fn_vs_cold_parallel": round(inc_pure_speedup_par, 2),
                 "warm_vs_cold_serial": round(warm_speedup, 2),
                 "fastbin_vs_cold_aot_build": round(build_speedup, 2),
             },

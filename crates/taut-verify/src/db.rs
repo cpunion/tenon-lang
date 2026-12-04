@@ -3,11 +3,11 @@ use crate::modelcheck::{ModelCheckSuiteReport, check_program_protocols};
 use crate::sync_solver::DistributedAppManifest;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use taut_syntax::{FnDecl, Item, Program, parse};
+use taut_syntax::{Block, Expr, ExprKind, FnDecl, Item, Pattern, Program, Stmt, TypeExpr, parse};
 
 /// Zero-allocation `std::fmt::Write` adapter streaming directly into a SHA-256 hasher.
 struct Sha256FmtWriter(Sha256);
@@ -479,11 +479,11 @@ impl IncrementalDb {
 /// Cache format/semantics version for `.taut-cache/verify_<ver>/<hash>.json`.
 /// Bump whenever verifier semantics change (e.g. IEEE-754 float SMT / L0 / Fail-Closed rules)
 /// so previously cached PASS reports from older verifier versions are never reused.
-pub const VERIFY_CACHE_VERSION: &str = "v16";
+pub const VERIFY_CACHE_VERSION: &str = "v17";
 /// Cache format/semantics version for `.taut-cache/mc_<ver>/<hash>.json`.
 pub const MODELCHECK_CACHE_VERSION: &str = "v1";
-/// Cache format/semantics version for `.taut-cache/fn_<ver>/<hash>.json` (per-function early-cutoff cache).
-pub const FN_VERIFY_CACHE_VERSION: &str = "v1";
+/// Cache format/semantics version for `.taut-cache/fn_<ver>/<hash>.json` (per-function transitive dep-graph early-cutoff cache).
+pub const FN_VERIFY_CACHE_VERSION: &str = "v2";
 const MAX_SHARDED_CACHE_ENTRIES: usize = 512;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_FN_SHARDED_CACHE_ENTRIES: usize = 2048;
@@ -595,22 +595,377 @@ fn parse_debug_span_tail(s: &str, start: usize) -> Option<(usize, &str)> {
     Some((consumed, fid))
 }
 
-/// Computes a sound, span-agnostic environment hash for per-function/impl early-cutoff caching.
-/// Includes every type/record/enum/const/interface/extern/attr declaration, every function & method
-/// signature (including Phase-1 inferred `ensures`), every `pure` function/method body (since pure
-/// bodies can be unfolded by L0/L1), and package/test file tables.
-/// Per-file `file_visibility` (including byte-offset `qualified_spans`) is hashed per item in
-/// `compute_fn_item_key` so editing one file NEVER invalidates unchanged sibling files!
-pub(crate) fn compute_fn_env_hash(
+fn insert_sym_and_short(name: &str, out: &mut BTreeSet<String>) {
+    if name.is_empty() {
+        return;
+    }
+    out.insert(name.to_string());
+    if let Some((_, short)) = name.rsplit_once("__") {
+        if !short.is_empty() {
+            out.insert(short.to_string());
+        }
+    }
+}
+
+fn collect_refs_type(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            insert_sym_and_short(name, out);
+            for a in args {
+                collect_refs_type(a, out);
+            }
+        }
+        TypeExpr::Dyn { interface, args, .. } => {
+            insert_sym_and_short(interface, out);
+            for a in args {
+                collect_refs_type(a, out);
+            }
+        }
+        TypeExpr::Tuple(elems, _) => {
+            for e in elems {
+                collect_refs_type(e, out);
+            }
+        }
+        TypeExpr::Array { elem, .. } => collect_refs_type(elem, out),
+        TypeExpr::Fn { params, ret, .. } => {
+            for p in params {
+                collect_refs_type(p, out);
+            }
+            if let Some(r) = ret {
+                collect_refs_type(r, out);
+            }
+        }
+    }
+}
+
+fn collect_refs_pat(pat: &Pattern, out: &mut BTreeSet<String>) {
+    match pat {
+        Pattern::Wildcard(_) | Pattern::Int(_, _) | Pattern::Bool(_, _) | Pattern::Str(_, _) => {}
+        Pattern::Ident(s, _) => insert_sym_and_short(s, out),
+        Pattern::Variant { name, .. } => insert_sym_and_short(name, out),
+        Pattern::VariantMulti { name, patterns, .. } => {
+            insert_sym_and_short(name, out);
+            for p in patterns {
+                collect_refs_pat(p, out);
+            }
+        }
+        Pattern::Tuple(ps, _) => {
+            for p in ps {
+                collect_refs_pat(p, out);
+            }
+        }
+    }
+}
+
+fn collect_refs_block(blk: &Block, out: &mut BTreeSet<String>) {
+    for s in &blk.stmts {
+        collect_refs_stmt(s, out);
+    }
+    if let Some(t) = &blk.tail {
+        collect_refs_expr(t, out);
+    }
+}
+
+fn collect_refs_stmt(stmt: &Stmt, out: &mut BTreeSet<String>) {
+    match stmt {
+        Stmt::Let { ty, value, .. } | Stmt::LetTuple { ty, value, .. } => {
+            if let Some(t) = ty {
+                collect_refs_type(t, out);
+            }
+            collect_refs_expr(value, out);
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_refs_expr(target, out);
+            collect_refs_expr(value, out);
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_refs_expr(v, out);
+            }
+        }
+        Stmt::Assert { cond, .. } => collect_refs_expr(cond, out),
+        Stmt::Expr { expr, .. } => collect_refs_expr(expr, out),
+        Stmt::While { cond, invariants, decreases, body, .. } => {
+            collect_refs_expr(cond, out);
+            for inv in invariants {
+                collect_refs_expr(inv, out);
+            }
+            if let Some(d) = decreases {
+                collect_refs_expr(d, out);
+            }
+            collect_refs_block(body, out);
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_refs_expr(iter, out);
+            collect_refs_block(body, out);
+        }
+        Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
+            collect_refs_block(body, out);
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
+    }
+}
+
+fn collect_refs_expr(expr: &Expr, out: &mut BTreeSet<String>) {
+    match &expr.kind {
+        ExprKind::Ident(s) => insert_sym_and_short(s, out),
+        ExprKind::Binary { left, right, .. }
+        | ExprKind::Index { target: left, index: right }
+        | ExprKind::Range { start: left, end: right } => {
+            collect_refs_expr(left, out);
+            collect_refs_expr(right, out);
+        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Old(inner)
+        | ExprKind::Await(inner)
+        | ExprKind::Try(inner)
+        | ExprKind::ArrayRepeat { value: inner, .. } => collect_refs_expr(inner, out),
+        ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
+            collect_refs_expr(inner, out);
+            collect_refs_type(ty, out);
+        }
+        ExprKind::GenericInst { expr: inner, type_args } => {
+            collect_refs_expr(inner, out);
+            for t in type_args {
+                collect_refs_type(t, out);
+            }
+        }
+        ExprKind::Field { target, field } => {
+            collect_refs_expr(target, out);
+            insert_sym_and_short(field, out);
+        }
+        ExprKind::TupleIndex { target, .. } => collect_refs_expr(target, out),
+        ExprKind::Call { callee, args } => {
+            collect_refs_expr(callee, out);
+            for a in args {
+                collect_refs_expr(&a.value, out);
+            }
+        }
+        ExprKind::RecordLit { name, fields, .. } => {
+            insert_sym_and_short(name, out);
+            for (_, v) in fields {
+                collect_refs_expr(v, out);
+            }
+        }
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            for e in es {
+                collect_refs_expr(e, out);
+            }
+        }
+        ExprKind::If { cond, then_block, else_branch }
+        | ExprKind::ComptimeIf { cond, then_block, else_branch } => {
+            collect_refs_expr(cond, out);
+            collect_refs_block(then_block, out);
+            if let Some(eb) = else_branch {
+                collect_refs_expr(eb, out);
+            }
+        }
+        ExprKind::ComptimeFor { iter, body, .. } => {
+            collect_refs_expr(iter, out);
+            collect_refs_block(body, out);
+        }
+        ExprKind::MacroCall { name, args } => {
+            insert_sym_and_short(name, out);
+            for a in args {
+                collect_refs_expr(a, out);
+            }
+        }
+        ExprKind::QuoteExpr(b) => collect_refs_block(b, out),
+        ExprKind::QuoteItems(items) => {
+            for it in items {
+                collect_refs_item(it, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_refs_expr(scrutinee, out);
+            for arm in arms {
+                for pat in &arm.patterns {
+                    collect_refs_pat(pat, out);
+                }
+                if let Some(g) = &arm.guard {
+                    collect_refs_expr(g, out);
+                }
+                collect_refs_expr(&arm.body, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+            collect_refs_block(b, out);
+        }
+        ExprKind::Lambda { params, ret_ty, body } => {
+            for p in params {
+                if let Some(t) = &p.ty {
+                    collect_refs_type(t, out);
+                }
+            }
+            if let Some(r) = ret_ty {
+                collect_refs_type(r, out);
+            }
+            collect_refs_expr(body, out);
+        }
+        ExprKind::Quantifier { lo, hi, body, .. } => {
+            collect_refs_expr(lo, out);
+            collect_refs_expr(hi, out);
+            collect_refs_expr(body, out);
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Str(_)
+        | ExprKind::UnitValue { .. } => {}
+    }
+}
+
+fn collect_refs_params(params: &[taut_syntax::ParamDecl], out: &mut BTreeSet<String>) {
+    for p in params {
+        collect_refs_type(&p.ty, out);
+        if let Some(pred) = &p.predicate {
+            collect_refs_expr(pred, out);
+        }
+        if let Some(d) = &p.default {
+            collect_refs_expr(d, out);
+        }
+    }
+}
+
+fn collect_refs_fn_sig(f: &FnDecl, out: &mut BTreeSet<String>) {
+    collect_refs_params(&f.params, out);
+    if let Some(r) = &f.ret_ty {
+        collect_refs_type(r, out);
+    }
+    for req in &f.requires {
+        collect_refs_expr(req, out);
+    }
+    for ens in &f.ensures {
+        collect_refs_expr(ens, out);
+    }
+}
+
+fn collect_refs_item(item: &Item, out: &mut BTreeSet<String>) {
+    match item {
+        Item::Fn(f) => {
+            insert_sym_and_short(&f.name, out);
+            collect_refs_fn_sig(f, out);
+            collect_refs_block(&f.body, out);
+        }
+        Item::Impl(imp) => {
+            collect_refs_type(&imp.target_ty, out);
+            if let Some(iface) = &imp.interface {
+                collect_refs_type(iface, out);
+            }
+            for m in &imp.methods {
+                insert_sym_and_short(&m.name, out);
+                collect_refs_fn_sig(m, out);
+                collect_refs_block(&m.body, out);
+            }
+        }
+        Item::TypeAlias(ta) => {
+            collect_refs_type(&ta.base, out);
+            if let Some(p) = &ta.predicate {
+                collect_refs_expr(p, out);
+            }
+        }
+        Item::Record(rec) => {
+            for f in &rec.fields {
+                collect_refs_type(&f.ty, out);
+                if let Some(p) = &f.predicate {
+                    collect_refs_expr(p, out);
+                }
+                if let Some(d) = &f.default {
+                    collect_refs_expr(d, out);
+                }
+            }
+            for wc in &rec.where_clauses {
+                collect_refs_expr(wc, out);
+            }
+        }
+        Item::Enum(en) => {
+            for v in &en.variants {
+                for fd in &v.fields {
+                    collect_refs_type(&fd.ty, out);
+                    if let Some(p) = &fd.predicate {
+                        collect_refs_expr(p, out);
+                    }
+                    if let Some(d) = &fd.default {
+                        collect_refs_expr(d, out);
+                    }
+                }
+                if let Some(vp) = &v.predicate {
+                    collect_refs_expr(vp, out);
+                }
+            }
+        }
+        Item::Interface(iface) => {
+            for m in &iface.methods {
+                collect_refs_params(&m.params, out);
+                if let Some(r) = &m.ret_ty {
+                    collect_refs_type(r, out);
+                }
+                for req in &m.requires {
+                    collect_refs_expr(req, out);
+                }
+                for ens in &m.ensures {
+                    collect_refs_expr(ens, out);
+                }
+                if let Some(b) = &m.default_body {
+                    collect_refs_block(b, out);
+                }
+            }
+        }
+        Item::Const(c) => {
+            collect_refs_type(&c.ty, out);
+            collect_refs_expr(&c.value, out);
+        }
+        Item::Union(u) => {
+            for f in &u.fields {
+                collect_refs_type(&f.ty, out);
+            }
+        }
+        Item::Bitfield(bf) => collect_refs_type(&bf.backing_ty, out),
+        Item::ExternFn(ef) => {
+            collect_refs_params(&ef.params, out);
+            if let Some(r) = &ef.ret_ty {
+                collect_refs_type(r, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PureDepEntry {
+    pub canonical_id: String,
+    pub body_hash: String,
+    pub refs: BTreeSet<String>,
+}
+
+/// Fine-grained per-function transitive call-graph dependency index (`fn_v2`).
+/// `base_env_hash` hashes all signatures/types/decls + global-root pure bodies (those referenced
+/// by TypeAlias/Record/Const/Interface), while per-function `pure fn` bodies are indexed by
+/// symbol so editing an unrelated `pure fn` ONLY invalidates its transitive callers!
+#[derive(Debug, Clone)]
+pub(crate) struct FnEnvIndex {
+    pub base_env_hash: String,
+    pure_by_sym: BTreeMap<String, Vec<PureDepEntry>>,
+    fn_sig_refs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Computes a sound, span-agnostic environment index for fine-grained `fn_v2` transitive
+/// dependency-graph caching.
+pub(crate) fn compute_fn_env_index(
     prog: &Program,
     all_fns: &BTreeMap<String, FnDecl>,
-) -> String {
+) -> FnEnvIndex {
     let mut w = Sha256FmtWriter::new();
     let _ = writeln!(w, "fn_env:{}", FN_VERIFY_CACHE_VERSION);
     let _ = writeln!(w, "file_pkgs:{:?}", prog.file_packages);
     let _ = writeln!(w, "test_files:{:?}", prog.test_file_ids);
     write_span_agnostic_debug(&mut w, &format!("comptime_art:{:?}\n", prog.comptime_artifacts));
-    for item in &prog.items {
+
+    let mut pure_by_sym: BTreeMap<String, Vec<PureDepEntry>> = BTreeMap::new();
+    let mut fn_sig_refs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut global_pure_roots: BTreeSet<String> = BTreeSet::new();
+
+    for (item_idx, item) in prog.items.iter().enumerate() {
         match item {
             Item::Fn(f) => {
                 let sig = format!(
@@ -630,19 +985,51 @@ pub(crate) fn compute_fn_env_hash(
                     f.attrs
                 );
                 write_span_agnostic_debug(&mut w, &sig);
+                let mut srefs = BTreeSet::new();
+                collect_refs_fn_sig(f, &mut srefs);
                 if let Some(af) = all_fns.get(&f.name) {
                     if af.span == f.span && af.ensures.len() != f.ensures.len() {
-                        write_span_agnostic_debug(
-                            &mut w,
-                            &format!("fn_inferred_ens:{}:{:?}\n", f.name, af.ensures),
-                        );
+                        for ens in &af.ensures {
+                            collect_refs_expr(ens, &mut srefs);
+                        }
+                        if !f.is_pure {
+                            write_span_agnostic_debug(
+                                &mut w,
+                                &format!("fn_inferred_ens:{}:{:?}\n", f.name, af.ensures),
+                            );
+                        }
+                    }
+                }
+                if !srefs.is_empty() {
+                    let mut keys = BTreeSet::new();
+                    insert_sym_and_short(&f.name, &mut keys);
+                    for k in keys {
+                        fn_sig_refs.entry(k).or_default().extend(srefs.iter().cloned());
                     }
                 }
                 if f.is_pure {
-                    write_span_agnostic_debug(
-                        &mut w,
-                        &format!("pure_body:{}:{:?}\n", f.name, f.body),
-                    );
+                    let mut bw = Sha256FmtWriter::new();
+                    write_span_agnostic_debug(&mut bw, &format!("pure_body:{}:{:?}\n", f.name, f.body));
+                    if let Some(af) = all_fns.get(&f.name) {
+                        if af.span == f.span && af.ensures.len() != f.ensures.len() {
+                            write_span_agnostic_debug(
+                                &mut bw,
+                                &format!("pure_inferred_ens:{}:{:?}\n", f.name, af.ensures),
+                            );
+                        }
+                    }
+                    let mut brefs = srefs;
+                    collect_refs_block(&f.body, &mut brefs);
+                    let entry = PureDepEntry {
+                        canonical_id: format!("fn#{}#{}", item_idx, f.name),
+                        body_hash: bw.finish_hex(),
+                        refs: brefs,
+                    };
+                    let mut keys = BTreeSet::new();
+                    insert_sym_and_short(&f.name, &mut keys);
+                    for k in keys {
+                        pure_by_sym.entry(k).or_default().push(entry.clone());
+                    }
                 }
             }
             Item::Impl(imp) => {
@@ -657,7 +1044,7 @@ pub(crate) fn compute_fn_env_hash(
                     imp.span.file_id
                 );
                 write_span_agnostic_debug(&mut w, &hdr);
-                for m in &imp.methods {
+                for (mi, m) in imp.methods.iter().enumerate() {
                     let msig = format!(
                         "impl_m_sig:{} pub={} pure={} async={} ghost={} fid={} tp={:?} tpb={:?} params={:?} ret={:?} req={:?} ens={:?} attrs={:?}\n",
                         m.name,
@@ -675,25 +1062,98 @@ pub(crate) fn compute_fn_env_hash(
                         m.attrs
                     );
                     write_span_agnostic_debug(&mut w, &msig);
+                    let mut mrefs = BTreeSet::new();
+                    collect_refs_fn_sig(m, &mut mrefs);
+                    if !mrefs.is_empty() {
+                        let mut keys = BTreeSet::new();
+                        insert_sym_and_short(&m.name, &mut keys);
+                        for k in keys {
+                            fn_sig_refs.entry(k).or_default().extend(mrefs.iter().cloned());
+                        }
+                    }
                     if m.is_pure {
+                        let mut bw = Sha256FmtWriter::new();
                         write_span_agnostic_debug(
-                            &mut w,
+                            &mut bw,
                             &format!("impl_pure_body:{}:{:?}\n", m.name, m.body),
                         );
+                        collect_refs_block(&m.body, &mut mrefs);
+                        let entry = PureDepEntry {
+                            canonical_id: format!("impl#{}#{}#{}", item_idx, mi, m.name),
+                            body_hash: bw.finish_hex(),
+                            refs: mrefs,
+                        };
+                        let mut keys = BTreeSet::new();
+                        insert_sym_and_short(&m.name, &mut keys);
+                        for k in keys {
+                            pure_by_sym.entry(k).or_default().push(entry.clone());
+                        }
                     }
                 }
             }
             other => {
+                collect_refs_item(other, &mut global_pure_roots);
                 write_span_agnostic_debug(&mut w, &format!("decl:{:?}\n", other));
             }
         }
     }
-    w.finish_hex()
+
+    // Any `pure fn` transitively referenced from a TypeAlias/Record/Const/Interface/Enum decl
+    // can influence type checking globally, so fold its transitive closure into `base_env_hash`.
+    let global_deps = collect_transitive_pure_hashes(&global_pure_roots, &pure_by_sym, &fn_sig_refs);
+    for (cid, bh) in global_deps {
+        let _ = writeln!(w, "global_pure:{}:{}", cid, bh);
+    }
+
+    FnEnvIndex {
+        base_env_hash: w.finish_hex(),
+        pure_by_sym,
+        fn_sig_refs,
+    }
 }
 
-pub(crate) fn compute_fn_item_key(env_hash: &str, item: &Item, prog: &Program) -> String {
+fn collect_transitive_pure_hashes(
+    roots: &BTreeSet<String>,
+    pure_by_sym: &BTreeMap<String, Vec<PureDepEntry>>,
+    fn_sig_refs: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, String> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut pure_hashes: BTreeMap<String, String> = BTreeMap::new();
+
+    for r in roots {
+        if visited.insert(r.clone()) {
+            queue.push_back(r.clone());
+        }
+    }
+
+    while let Some(sym) = queue.pop_front() {
+        if let Some(srefs) = fn_sig_refs.get(&sym) {
+            for r in srefs {
+                if visited.insert(r.clone()) {
+                    queue.push_back(r.clone());
+                }
+            }
+        }
+        if let Some(entries) = pure_by_sym.get(&sym) {
+            for entry in entries {
+                pure_hashes
+                    .entry(entry.canonical_id.clone())
+                    .or_insert_with(|| entry.body_hash.clone());
+                for r in &entry.refs {
+                    if visited.insert(r.clone()) {
+                        queue.push_back(r.clone());
+                    }
+                }
+            }
+        }
+    }
+    pure_hashes
+}
+
+pub(crate) fn compute_fn_item_key(env: &FnEnvIndex, item: &Item, prog: &Program) -> String {
     let mut w = Sha256FmtWriter::new();
-    let _ = writeln!(w, "item:{}:{}", FN_VERIFY_CACHE_VERSION, env_hash);
+    let _ = writeln!(w, "item:{}:{}", FN_VERIFY_CACHE_VERSION, env.base_env_hash);
     let item_fid = match item {
         Item::Fn(f) => f.span.file_id,
         Item::Impl(imp) => imp.span.file_id,
@@ -701,6 +1161,12 @@ pub(crate) fn compute_fn_item_key(env_hash: &str, item: &Item, prog: &Program) -
     };
     if let Some(vis) = prog.file_visibility.get(item_fid as usize) {
         let _ = writeln!(w, "vis:{:?}", vis);
+    }
+    let mut roots = BTreeSet::new();
+    collect_refs_item(item, &mut roots);
+    let dep_pures = collect_transitive_pure_hashes(&roots, &env.pure_by_sym, &env.fn_sig_refs);
+    for (cid, bh) in dep_pures {
+        let _ = writeln!(w, "dep_pure:{}:{}", cid, bh);
     }
     let _ = writeln!(w, "{:?}", item);
     w.finish_hex()
@@ -1209,10 +1675,22 @@ pub pure fn beta(n Int where self >= 1 && self <= 32) Int {
     #[test]
     fn per_fn_early_cutoff_cache_skips_unchanged_fns_and_invalidates_on_sig_or_pure_edit() {
         let base_src = r#"
-pub pure fn helper_scale(x Int where self >= 0 && self <= 100) Int
+pub pure fn helper_leaf(x Int where self >= 0 && self <= 100) Int
     ensures result >= 0 && result <= 200
 {
     x * 2
+}
+
+pub pure fn helper_scale(x Int where self >= 0 && self <= 100) Int
+    ensures result >= 0 && result <= 200
+{
+    helper_leaf(x)
+}
+
+pub pure fn helper_other(x Int where self >= 0 && self <= 100) Int
+    ensures result >= 0 && result <= 100
+{
+    x
 }
 
 pub fn worker_b(n Int where self >= 1 && self <= 10) Int
@@ -1225,7 +1703,7 @@ pub fn worker_b(n Int where self >= 1 && self <= 10) Int
         invariant acc >= 0
         decreases n - i
     {
-        acc = acc + helper_scale(1)
+        acc = acc + helper_other(1)
         i += 1
     }
     acc + 2
@@ -1237,15 +1715,16 @@ pub fn worker_a(n Int where self >= 1 && self <= 10) Int
     helper_scale(n)
 }
 "#;
-        // 1. Editing `worker_a`'s non-pure body preserves `env_hash` (even when byte length changes!)
-        //    AND preserves unchanged sibling `worker_b`'s cache key!
+        // 1. Editing `worker_a`'s non-pure body preserves `base_env_hash` AND unchanged `worker_b`'s key!
         let edited_body_src = base_src.replace("helper_scale(n)", "helper_scale(n) + 1");
-        // 2. Editing `worker_a`'s signature (`ensures`) invalidates `env_hash`!
+        // 2. Editing `worker_a`'s signature (`ensures`) invalidates `base_env_hash`!
         let edited_sig_src = base_src.replace(
             "ensures result >= 2\n{\n    helper_scale(n)",
             "ensures result >= 1\n{\n    helper_scale(n)",
         );
-        // 3. Editing `pure fn helper_scale`'s body invalidates `env_hash`!
+        // 3. Editing `pure fn helper_leaf`'s body (same byte length so `worker_b` spans don't shift!)
+        //    preserves `base_env_hash` AND `worker_b`'s key (unrelated!) while invalidating
+        //    transitive callers `helper_scale` and `worker_a`!
         let edited_pure_src = base_src.replace("x * 2", "x + x");
 
         let p_base = parse(base_src).unwrap();
@@ -1254,22 +1733,22 @@ pub fn worker_a(n Int where self >= 1 && self <= 10) Int
         let p_pure = parse(&edited_pure_src).unwrap();
 
         let empty_fns = BTreeMap::new();
-        let eh_base = compute_fn_env_hash(&p_base, &empty_fns);
-        let eh_body = compute_fn_env_hash(&p_body, &empty_fns);
-        let eh_sig = compute_fn_env_hash(&p_sig, &empty_fns);
-        let eh_pure = compute_fn_env_hash(&p_pure, &empty_fns);
+        let env_base = compute_fn_env_index(&p_base, &empty_fns);
+        let env_body = compute_fn_env_index(&p_body, &empty_fns);
+        let env_sig = compute_fn_env_index(&p_sig, &empty_fns);
+        let env_pure = compute_fn_env_index(&p_pure, &empty_fns);
 
         assert_eq!(
-            eh_base, eh_body,
-            "editing a non-pure fn body must preserve fn_env_hash for early cutoff"
+            env_base.base_env_hash, env_body.base_env_hash,
+            "editing a non-pure fn body must preserve base_env_hash for early cutoff"
         );
         assert_ne!(
-            eh_base, eh_sig,
-            "editing a function signature/contract must invalidate fn_env_hash"
+            env_base.base_env_hash, env_sig.base_env_hash,
+            "editing a function signature/contract must invalidate base_env_hash"
         );
-        assert_ne!(
-            eh_base, eh_pure,
-            "editing a pure fn body must invalidate fn_env_hash"
+        assert_eq!(
+            env_base.base_env_hash, env_pure.base_env_hash,
+            "fn_v2: editing a non-global-root pure fn body must preserve base_env_hash"
         );
 
         fn find_fn<'a>(p: &'a Program, name: &str) -> &'a Item {
@@ -1278,22 +1757,45 @@ pub fn worker_a(n Int where self >= 1 && self <= 10) Int
                 .find(|it| matches!(it, Item::Fn(f) if f.name == name))
                 .unwrap()
         }
-        let key_b_base = compute_fn_item_key(&eh_base, find_fn(&p_base, "worker_b"), &p_base);
-        let key_b_body = compute_fn_item_key(&eh_body, find_fn(&p_body, "worker_b"), &p_body);
-        let key_a_base = compute_fn_item_key(&eh_base, find_fn(&p_base, "worker_a"), &p_base);
-        let key_a_body = compute_fn_item_key(&eh_body, find_fn(&p_body, "worker_a"), &p_body);
+        let key_b_base = compute_fn_item_key(&env_base, find_fn(&p_base, "worker_b"), &p_base);
+        let key_b_body = compute_fn_item_key(&env_body, find_fn(&p_body, "worker_b"), &p_body);
+        let key_b_pure = compute_fn_item_key(&env_pure, find_fn(&p_pure, "worker_b"), &p_pure);
+        let key_a_base = compute_fn_item_key(&env_base, find_fn(&p_base, "worker_a"), &p_base);
+        let key_a_body = compute_fn_item_key(&env_body, find_fn(&p_body, "worker_a"), &p_body);
+        let key_a_pure = compute_fn_item_key(&env_pure, find_fn(&p_pure, "worker_a"), &p_pure);
+        let key_hs_base = compute_fn_item_key(&env_base, find_fn(&p_base, "helper_scale"), &p_base);
+        let key_hs_pure = compute_fn_item_key(&env_pure, find_fn(&p_pure, "helper_scale"), &p_pure);
+
         assert_eq!(key_b_base, key_b_body, "unchanged sibling fn must reuse exact item key");
+        assert_eq!(
+            key_b_base, key_b_pure,
+            "fn_v2: editing unrelated pure fn `helper_leaf` must NOT invalidate `worker_b`"
+        );
         assert_ne!(key_a_base, key_a_body, "edited fn must compute a fresh item key");
+        assert_ne!(
+            key_hs_base, key_hs_pure,
+            "fn_v2: direct caller `helper_scale` of edited pure fn MUST be invalidated"
+        );
+        assert_ne!(
+            key_a_base, key_a_pure,
+            "fn_v2: transitive caller `worker_a` -> `helper_scale` -> `helper_leaf` MUST be invalidated"
+        );
 
         // Run real check_program on both and verify correctness (plus warm lookup when cache enabled)
         let r_base = check_program(&p_base);
         let r_body = check_program(&p_body);
+        let r_pure = check_program(&p_pure);
         assert!(r_base.ok, "base failed: {:?}", r_base.diagnostics);
         assert!(r_body.ok, "edited body failed: {:?}", r_body.diagnostics);
+        assert!(r_pure.ok, "edited pure failed: {:?}", r_pure.diagnostics);
         if !fn_mem_cache_disabled() {
             assert!(
                 load_fn_delta_cached(&key_b_body).is_some(),
                 "unchanged `worker_b` delta should be present in per-fn cache after base check"
+            );
+            assert!(
+                load_fn_delta_cached(&key_b_pure).is_some(),
+                "unrelated `worker_b` delta should stay warm even after editing `pure fn helper_leaf`"
             );
         }
     }
