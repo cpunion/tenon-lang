@@ -10125,3 +10125,85 @@ pub fn main() Int {
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn fast_whole_build_cache_skips_ir_codegen_and_invalidates_on_edit() {
+    let pid = std::process::id();
+    let cache_dir = std::env::temp_dir().join(format!("taut_fastbin_cache_{}", pid));
+    let _ = fs::remove_dir_all(&cache_dir);
+    let bin1 = std::env::temp_dir().join(format!("taut_fastbin_out1_{}", pid));
+    let bin2 = std::env::temp_dir().join(format!("taut_fastbin_out2_{}", pid));
+    let bin3 = std::env::temp_dir().join(format!("taut_fastbin_out3_{}", pid));
+
+    let src1 = r#"
+pub pure fn compute(n Int where self >= 0 && self <= 1000) Int {
+    let xs = [n, n * 2, 7]
+    xs[0] + xs[1] + xs[2]
+}
+pub fn main() Int {
+    compute(11)
+}
+"#;
+    let src2 = src1.replace("compute(11)", "compute(20)");
+    let p1 = parse(src1).unwrap();
+    let p2 = parse(&src2).unwrap();
+    let rep1 = taut_verify::check_program(&p1);
+    let rep2 = taut_verify::check_program(&p2);
+    assert!(rep1.ok && rep2.ok);
+
+    let mut opts1 = BuildOptions {
+        opt_level: "O2".into(),
+        build_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    opts1.apply_verified_mir(&rep1.mir);
+
+    // 1. Cold build populates fastbin_v1_*.out
+    let a1 = compile_with_options(&p1, &bin1, &opts1).expect("cold build");
+    let run1 = Command::new(&bin1).output().expect("run cold binary");
+    let out1 = String::from_utf8_lossy(&run1.stdout);
+    assert!(
+        run1.status.success() && out1.contains("main() => 40") && out1.contains("live_objects=0"),
+        "cold build run1 failed: status={:?} stdout={:?} stderr={:?} art={:?}",
+        run1.status,
+        out1,
+        String::from_utf8_lossy(&run1.stderr),
+        a1
+    );
+
+    let cache_disabled = std::env::var_os("TAUT_NO_CACHE").is_some()
+        || std::env::var_os("TAUT_NO_DISK_CACHE").is_some();
+
+    // 2. Unchanged rebuild hits fastbin_v1 directly (0 objects compiled, skips IR + clang + ld!)
+    let a2 = compile_with_options(&p1, &bin2, &opts1).expect("fastbin hit build");
+    let run2 = Command::new(&bin2).output().expect("run fastbin binary");
+    let out2 = String::from_utf8_lossy(&run2.stdout);
+    assert!(run2.status.success() && out2.contains("main() => 40") && out2.contains("live_objects=0"));
+    if !cache_disabled {
+        assert_eq!(a2.compiled_objects, 0, "fastbin hit must compile 0 objects: {:?}", a2);
+        assert!(a2.cached_objects >= 1, "fastbin hit must report cached objects: {:?}", a2);
+        assert_eq!(a2.llvm_ir_bytes, a1.llvm_ir_bytes);
+        let has_fastbin = fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("fastbin_v1_"));
+        assert!(has_fastbin, "expected fastbin_v1_* artifact in build cache dir");
+    }
+
+    // 3. Edited source MUST invalidate fastbin_v1 and produce new result (20*3+7 = 67)
+    let mut opts2 = BuildOptions {
+        opt_level: "O2".into(),
+        build_cache_dir: Some(cache_dir.clone()),
+        ..Default::default()
+    };
+    opts2.apply_verified_mir(&rep2.mir);
+    let _a3 = compile_with_options(&p2, &bin3, &opts2).expect("edited build");
+    let run3 = Command::new(&bin3).output().expect("run edited binary");
+    let out3 = String::from_utf8_lossy(&run3.stdout);
+    assert!(run3.status.success() && out3.contains("main() => 67") && out3.contains("live_objects=0"));
+
+    let _ = fs::remove_file(&bin1);
+    let _ = fs::remove_file(&bin2);
+    let _ = fs::remove_file(&bin3);
+    let _ = fs::remove_dir_all(&cache_dir);
+}
