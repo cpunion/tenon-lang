@@ -514,17 +514,15 @@ pub fn pure_clip_encode(c PureClipModel, p gpu_rt.AiPipelines, prompt Text) List
     var l = 0
     while l < 23 {
         let lo = c.layers[l]
-        // LayerNorm1 -> xn
         unsafe {
+            // LayerNorm1 -> xn
             tn_gpu_dispatch(
                 p.layernorm_f16,
                 c.b_x, 0, mb, lo.ln1_w, mb, lo.ln1_b, c.b_xn, 0, 0, 0, 0, 0, 4,
                 77, 1024, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
                 77, 1, 1, 256, 1, 1,
             )
-        }
-        // Q, K, V projections `[77, 1024]` (zero-barrier direct-L1 32x32 MMA, 9.7ms for all 23 layers!)
-        unsafe {
+            // Q, K, V projections `[77, 1024]` (zero-barrier direct-L1 32x32 MMA, 9.7ms for all 23 layers!)
             tn_gpu_dispatch(
                 p.gemm_f16_small,
                 c.b_xn, 0, mb, lo.q_w, mb, lo.q_b, c.b_q, 0, 0, 0, 0, 0, 4,
@@ -543,36 +541,28 @@ pub fn pure_clip_encode(c PureClipModel, p gpu_rt.AiPipelines, prompt Text) List
                 77, 1024, 1024, 1, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
                 gn_1024, gm_77, 1, 128, 1, 1,
             )
-        }
-        // Zero-Barrier Causal 16-head Self-Attention (4 queries/TG, tg=(128,1,1))
-        unsafe {
+            // Zero-Barrier Causal 16-head Self-Attention (4 queries/TG, tg=(128,1,1))
             tn_gpu_dispatch(
                 p.mha_d64,
                 c.b_q, 0, c.b_k, 0, c.b_v, 0, c.b_attn, 0, 0, 0, 0, 0, 4,
                 77, 77, 16, 1, 0, 0, 0, 0, 0.125, 0.0, 0.0, 0.0,
                 (77 + 3) / 4, 16, 1, 128, 1, 1,
             )
-        }
-        // Out projection + residual add into b_x
-        unsafe {
+            // Out projection + residual add into b_x
             tn_gpu_dispatch(
                 p.gemm_f16_small,
                 c.b_attn, 0, mb, lo.o_w, mb, lo.o_b, c.b_x, 0, 0, 0, 0, 0, 4,
                 77, 1024, 1024, 1, 1, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
                 gn_1024, gm_77, 1, 128, 1, 1,
             )
-        }
-        // LayerNorm2 -> xn
-        unsafe {
+            // LayerNorm2 -> xn
             tn_gpu_dispatch(
                 p.layernorm_f16,
                 c.b_x, 0, mb, lo.ln2_w, mb, lo.ln2_b, c.b_xn, 0, 0, 0, 0, 0, 4,
                 77, 1024, 0, 0, 0, 0, 0, 0, 0.00001, 0.0, 0.0, 0.0,
                 77, 1, 1, 256, 1, 1,
             )
-        }
-        // MLP FC1 `[77, 4096]` + GELU + FC2 `[77, 1024]` + residual add into b_x
-        unsafe {
+            // MLP FC1 `[77, 4096]` + GELU + FC2 `[77, 1024]` + residual add into b_x
             tn_gpu_dispatch(
                 p.gemm_f16_small,
                 c.b_xn, 0, mb, lo.fc1_w, mb, lo.fc1_b, c.b_mlp, 0, 0, 0, 0, 0, 4,

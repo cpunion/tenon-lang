@@ -271,8 +271,10 @@ pub fn wgpu_llama_encode_step(m WgpuLlamaModel, tok_id Int, pos Int, compute_log
         wgpu_dispatch_gemv(p, lo.wq, lo.wq_ty, m.b_xn, m.b_q, d, d, 0)
         wgpu_dispatch_gemv(p, lo.wk, lo.wk_ty, m.b_xn, m.b_k, kv_dim, d, 0)
         wgpu_dispatch_gemv(p, lo.wv, lo.wv_ty, m.b_xn, m.b_v, kv_dim, d, 0)
-        unsafe { tn_wgpu_dispatch(p.rope_kv, m.b_q, m.b_k, m.b_v, lo.kcache, lo.vcache, m.rope_freqs, 6, pos, nh, nkv, hd, m.has_freqs, theta, 1, nh, 1) }
-        unsafe { tn_wgpu_dispatch(p.gqa_attn, m.b_q, lo.kcache, lo.vcache, m.b_attn, 0, 0, 4, pos + 1, nh, nkv, hd, 0, attn_scale, wgpu_ceil_div(nh, 4), 1, 1) }
+        unsafe {
+            tn_wgpu_dispatch(p.rope_kv, m.b_q, m.b_k, m.b_v, lo.kcache, lo.vcache, m.rope_freqs, 6, pos, nh, nkv, hd, m.has_freqs, theta, 1, nh, 1)
+            tn_wgpu_dispatch(p.gqa_attn, m.b_q, lo.kcache, lo.vcache, m.b_attn, 0, 0, 4, pos + 1, nh, nkv, hd, 0, attn_scale, wgpu_ceil_div(nh, 4), 1, 1)
+        }
         wgpu_dispatch_gemv(p, lo.wo, lo.wo_ty, m.b_attn, m.b_x, d, d, 1)
         unsafe { tn_wgpu_dispatch(p.rmsnorm, m.b_x, lo.ffn_norm, m.b_xn, 0, 0, 0, 3, d, 0, 0, 0, 0, eps, 1, 1, 1) }
         wgpu_dispatch_gemv(p, lo.wgate, lo.wgate_ty, m.b_xn, m.b_gate, dff, d, 0)
@@ -286,8 +288,10 @@ pub fn wgpu_llama_encode_step(m WgpuLlamaModel, tok_id Int, pos Int, compute_log
     if compute_logits != 0 {
         unsafe { tn_wgpu_dispatch(p.rmsnorm, m.b_x, m.out_norm, m.b_xn, 0, 0, 0, 3, d, 0, 0, 0, 0, eps, 1, 1, 1) }
         wgpu_dispatch_gemv(p, m.lm, m.lm_ty, m.b_xn, m.b_logits, m.meta.vocab_size, d, 0)
-        unsafe { tn_wgpu_dispatch(p.argmax_s1, m.b_logits, m.b_pv, m.b_pi, 0, 0, 0, 3, m.meta.vocab_size, 0, 0, 0, 0, 0.0, 256, 1, 1) }
-        unsafe { tn_wgpu_dispatch(p.argmax_s2, m.b_pv, m.b_pi, m.b_tok, 0, 0, 0, 3, 256, 0, 0, 0, 0, 0.0, 1, 1, 1) }
+        unsafe {
+            tn_wgpu_dispatch(p.argmax_s1, m.b_logits, m.b_pv, m.b_pi, 0, 0, 0, 3, m.meta.vocab_size, 0, 0, 0, 0, 0.0, 256, 1, 1)
+            tn_wgpu_dispatch(p.argmax_s2, m.b_pv, m.b_pi, m.b_tok, 0, 0, 0, 3, 256, 0, 0, 0, 0, 0.0, 1, 1, 1)
+        }
     }
     m.b_tok
 }

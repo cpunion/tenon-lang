@@ -306,17 +306,15 @@ fn encode_llama_step(m PureLlamaModel, tok_id Int, pos Int, compute_logits Bool)
         encode_quant_gemv(p, m.mmap_buf, lo.wq, lo.wq_ty, m.b_xn, m.b_q, d, d, 0)
         encode_quant_gemv(p, m.mmap_buf, lo.wk, lo.wk_ty, m.b_xn, m.b_k, kv_dim, d, 0)
         encode_quant_gemv(p, m.mmap_buf, lo.wv, lo.wv_ty, m.b_xn, m.b_v, kv_dim, d, 0)
-        // Fused YaRN RoPE + FP16 KV Cache Write
         unsafe {
+            // Fused YaRN RoPE + FP16 KV Cache Write
             tn_gpu_dispatch(
                 p.rope_kv,
                 m.b_q, 0, m.b_k, 0, m.b_v, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.mmap_buf, freq_off, 6,
                 pos, nh, nkv, hd, has_freqs, 0, 0, 0, theta, 0.0, 0.0, 0.0,
                 1, nh, 1, 32, 1, 1,
             )
-        }
-        // Zero-Barrier Simdgroup Online-Softmax GQA Attention (4 heads/TG, 128 threads/TG!)
-        unsafe {
+            // Zero-Barrier Simdgroup Online-Softmax GQA Attention (4 heads/TG, 128 threads/TG!)
             tn_gpu_dispatch(
                 p.gqa_attn,
                 m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
@@ -368,8 +366,6 @@ fn encode_llama_step(m PureLlamaModel, tok_id Int, pos Int, compute_logits Bool)
                 m.meta.vocab_size, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
                 256, 1, 1, 256, 1, 1,
             )
-        }
-        unsafe {
             tn_gpu_dispatch(
                 p.argmax_s2,
                 m.b_pv, 0, m.b_pi, 0, m.b_tok, 0, 0, 0, 0, 0, 0, 0, 3,
