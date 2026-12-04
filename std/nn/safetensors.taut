@@ -144,7 +144,7 @@ pub fn safetensors_encode_f16(
     let total = 8 + hlen + cur_off
     var out = bytes_filled(total, 0)
     out = bytes_write_u64_le(out, 0, hlen)
-    let _ = unsafe { raw_memcpy(ptr_add(bytes_ptr(out), 8), bytes_ptr(hbytes), hlen) }
+    unsafe { raw_memcpy(ptr_add(bytes_ptr(out), 8), bytes_ptr(hbytes), hlen) }
     var pos = 8 + hlen
     var k = 0
     while k < len(tensors) {
@@ -228,7 +228,7 @@ pub fn safetensors_parse(raw Bytes) Result[SafeTensorsFile, Text] {
         return Err("invalid safetensors header length")
     }
     var hbuf = bytes_filled(hlen, 0)
-    let _ = unsafe { raw_memcpy(bytes_ptr(hbuf), ptr_add(bytes_ptr(raw), 8), hlen) }
+    unsafe { raw_memcpy(bytes_ptr(hbuf), ptr_add(bytes_ptr(raw), 8), hlen) }
     let hdr = bytes_to_text(hbuf)
 
     var entries List[SafeTensorEntry] = []

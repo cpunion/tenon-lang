@@ -35,7 +35,7 @@ pub fn main() Int {
     // Delete 25,000 even keys
     var d = 0
     while d < n {
-        let _ = m.remove("key_" ++ d.to_text())
+        m.remove("key_" ++ d.to_text())
         d += 2
     }
     // Lookup all 50,000 keys after deletions

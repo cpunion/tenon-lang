@@ -75,7 +75,7 @@ pub fn main() Int {
         if is_tty {
             if len(diff) > 0 {
                 io.print(diff)
-                let _ = unsafe { tn_term_flush() }
+                unsafe { tn_term_flush() }
             }
             let wait_ms = if stream_chars < len(full_src) { 25 } else { 60 }
             let key = unsafe { tn_term_poll_key(wait_ms) }
@@ -110,7 +110,7 @@ pub fn main() Int {
     }
 
     if is_tty {
-        let _ = unsafe { tn_term_leave_raw() }
+        unsafe { tn_term_leave_raw() }
     }
     0
 }

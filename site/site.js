@@ -10,7 +10,7 @@
     "pub", "fn", "pure", "async", "await", "test", "let", "var", "const",
     "type", "record", "enum", "union", "bitfield", "interface", "impl",
     "for", "in", "if", "else", "match", "while", "loop", "return", "break",
-    "continue", "where", "requires", "ensures", "mutate", "ghost", "import",
+    "continue", "defer", "discard", "where", "requires", "ensures", "mutate", "ghost", "import",
     "protocol", "state_machine", "state", "action", "fault", "laws",
     "invariant", "when", "lock_lattice", "evolution", "forward", "backward",
     "comptime", "macro", "quote", "unquote", "inout", "extern", "as",

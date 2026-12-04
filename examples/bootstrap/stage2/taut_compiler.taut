@@ -214,30 +214,30 @@ pure fn parse_primary(inout st S2PState, depth Int) S2Expr {
     if depth <= 0 { return EInt(0) }
     let t = p_peek(st)
     if t.kind == 2 {
-        let _ = p_advance(st)
+        p_advance(st)
         return EInt(t.ival)
     }
     if t.kind == 27 { // unary '-'
-        let _ = p_advance(st)
+        p_advance(st)
         let inner = parse_primary(st, depth - 1)
         return EBin(S2BinExpr { op = "-", left = EInt(0), right = inner })
     }
     if t.kind == 20 { // '('
-        let _ = p_advance(st)
+        p_advance(st)
         let e = parse_cmp(st, depth - 1)
-        if p_peek(st).kind == 21 { let _ = p_advance(st) }
+        if p_peek(st).kind == 21 { p_advance(st) }
         return e
     }
     if t.kind == 1 {
-        let _ = p_advance(st)
+        p_advance(st)
         if p_peek(st).kind == 20 {
-            let _ = p_advance(st)
+            p_advance(st)
             var args List[S2Expr] = []
             while p_peek(st).kind != 21 && p_peek(st).kind != 0 {
                 args = push(args, parse_cmp(st, depth - 1))
-                if p_peek(st).kind == 24 { let _ = p_advance(st) }
+                if p_peek(st).kind == 24 { p_advance(st) }
             }
-            if p_peek(st).kind == 21 { let _ = p_advance(st) }
+            if p_peek(st).kind == 21 { p_advance(st) }
             return ECall(S2CallExpr { callee = t.text, args = args })
         }
         return EVar(t.text)
@@ -279,32 +279,32 @@ pure fn parse_cmp(inout st S2PState, depth Int) S2Expr {
 pure fn parse_block(inout st S2PState, depth Int) List[S2Stmt] {
     var out List[S2Stmt] = []
     if depth <= 0 { return out }
-    if p_peek(st).kind == 22 { let _ = p_advance(st) }
+    if p_peek(st).kind == 22 { p_advance(st) }
     while p_peek(st).kind != 23 && p_peek(st).kind != 0 {
         let k = p_peek(st).kind
         if k == 4 || k == 5 { // let / var
-            let _ = p_advance(st)
+            p_advance(st)
             let nm = p_advance(st).text
-            if p_peek(st).kind == 1 { let _ = p_advance(st) } // optional type name
-            if p_peek(st).kind == 25 { let _ = p_advance(st) }
+            if p_peek(st).kind == 1 { p_advance(st) } // optional type name
+            if p_peek(st).kind == 25 { p_advance(st) }
             let val = parse_cmp(st, depth - 1)
             out = push(out, SLet(S2LetStmt { name = nm, expr = val }))
         } else if k == 9 { // return
-            let _ = p_advance(st)
+            p_advance(st)
             let val = parse_cmp(st, depth - 1)
             out = push(out, SReturn(val))
         } else if k == 8 { // while
-            let _ = p_advance(st)
+            p_advance(st)
             let cond = parse_cmp(st, depth - 1)
             let body = parse_block(st, depth - 1)
             out = push(out, SWhile(S2WhileStmt { cond = cond, body = body }))
         } else if k == 6 { // if
-            let _ = p_advance(st)
+            p_advance(st)
             let cond = parse_cmp(st, depth - 1)
             let tb = parse_block(st, depth - 1)
             var eb List[S2Stmt] = []
             if p_peek(st).kind == 7 {
-                let _ = p_advance(st)
+                p_advance(st)
                 eb = parse_block(st, depth - 1)
             }
             out = push(out, SIf(S2IfStmt { cond = cond, then_body = tb, else_body = eb }))
@@ -324,7 +324,7 @@ pure fn parse_block(inout st S2PState, depth Int) List[S2Stmt] {
             out = push(out, SReturn(val))
         }
     }
-    if p_peek(st).kind == 23 { let _ = p_advance(st) }
+    if p_peek(st).kind == 23 { p_advance(st) }
     out
 }
 
@@ -333,33 +333,33 @@ pub pure fn s2_parse_program(src Text) List[S2Fn] {
     var fns List[S2Fn] = []
     while p_peek(st).kind != 0 {
         while p_peek(st).kind == 10 || p_peek(st).kind == 11 {
-            let _ = p_advance(st)
+            p_advance(st)
         }
         if p_peek(st).kind != 3 {
-            let _ = p_advance(st)
+            p_advance(st)
         } else {
-            let _ = p_advance(st) // 'fn'
+            p_advance(st) // 'fn'
             let fname = p_advance(st).text
-            if p_peek(st).kind == 20 { let _ = p_advance(st) }
+            if p_peek(st).kind == 20 { p_advance(st) }
             var params List[S2Param] = []
             while p_peek(st).kind != 21 && p_peek(st).kind != 0 {
                 let pname = p_advance(st).text
-                if p_peek(st).kind == 1 { let _ = p_advance(st) } // type `Int`
+                if p_peek(st).kind == 1 { p_advance(st) } // type `Int`
                 var has_min = false
                 var min_val = 0
                 if p_peek(st).kind == 12 { // `where self >= K` or `where self > K`
-                    let _ = p_advance(st)
-                    if p_peek(st).kind == 1 { let _ = p_advance(st) } // `self`
+                    p_advance(st)
+                    if p_peek(st).kind == 1 { p_advance(st) } // `self`
                     let cmpk = p_advance(st).kind
                     let bound = p_advance(st).ival
                     if cmpk == 36 { has_min = true; min_val = bound }
                     else if cmpk == 35 { has_min = true; min_val = bound + 1 }
                 }
                 params = push(params, S2Param { name = pname, min_val = min_val, has_min = has_min })
-                if p_peek(st).kind == 24 { let _ = p_advance(st) }
+                if p_peek(st).kind == 24 { p_advance(st) }
             }
-            if p_peek(st).kind == 21 { let _ = p_advance(st) }
-            if p_peek(st).kind == 1 { let _ = p_advance(st) } // return type `Int`
+            if p_peek(st).kind == 21 { p_advance(st) }
+            if p_peek(st).kind == 1 { p_advance(st) } // return type `Int`
             let body = parse_block(st, 32)
             fns = push(fns, S2Fn { name = fname, params = params, stmts = body })
         }
@@ -668,7 +668,7 @@ pure fn ir_emit_stmts(inout g IrGen, stmts List[S2Stmt], depth Int) Bool {
 /// Compiles Taut source code -> verifies L0 contracts -> emits complete LLVM 22 IR (`.ll`)!
 pub pure fn s2_compile_to_llvm_ir(src Text) Result[Text, Text] {
     let fns = s2_parse_program(src)
-    let _ = s2_verify_program(fns)?
+    s2_verify_program(fns)?
     var tb = builder.TextBuilder.new()
     tb.push_str("; Emitted by Taut Stage-2 Self-Hosting Pure-Taut Compiler (0% Rust!)\n")
     tb.push_str("declare i32 @printf(ptr, ...)\n")
@@ -707,7 +707,7 @@ pub fn main() Int {
     let sample_src = "pub pure fn avg_squares(n Int where self >= 1) Int {\n    var i = 1\n    var acc = 0\n    while i <= n {\n        acc += i * i\n        i += 1\n    }\n    return acc / n\n}\n\npub pure fn main() Int {\n    let a = avg_squares(10)\n    return a + 4\n}\n"
     match s2_compile_to_llvm_ir(sample_src) {
         Ok(ll) => {
-            let _ = sys_write_file("/tmp/taut_stage2_out.ll", ll)
+            sys_write_file("/tmp/taut_stage2_out.ll", ll)
             io.println("=== Taut Stage-2 Self-Hosting Pure-Taut Compiler (0% Rust) ===")
             io.println("Verified & emitted LLVM IR (" ++ text.int_to_text(len(ll)) ++ " bytes) -> /tmp/taut_stage2_out.ll")
             0

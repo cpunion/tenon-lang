@@ -140,7 +140,7 @@ impl[K ops.Hash + ops.Eq, V] LruCache[K, V] {
             let ev_val = self.vals[ev_slot]
             self.unlink_node(ev_slot)
             mutate self {
-                let _ = self.index.remove(ev_key)
+                self.index.remove(ev_key)
             }
             self.keys[ev_slot] = key
             self.vals[ev_slot] = val
@@ -188,7 +188,7 @@ impl[K ops.Hash + ops.Eq, V] LruCache[K, V] {
         self.unlink_node(removed_slot)
         let next_count = if self.count > 0 { types.clamp_non_neg(self.count - 1) } else { 0 }
         mutate self {
-            let _ = self.index.remove(key)
+            self.index.remove(key)
             self.free_list = push(self.free_list, removed_slot)
             self.count = next_count
         }

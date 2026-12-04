@@ -853,6 +853,7 @@ struct CheckerCtx {
     arena_verified_fns: BTreeSet<String>,
     checkfree_verified_fns: BTreeSet<String>,
     linear_records: BTreeSet<String>,
+    must_use_types: BTreeMap<String, Option<String>>,
     all_fns: BTreeMap<String, FnDecl>,
     fn_overloads: BTreeMap<String, Vec<FnDecl>>,
     async_fns: BTreeSet<String>,
@@ -1046,6 +1047,15 @@ fn iface_method_to_fn_decl(m: &InterfaceMethodDecl, self_ty: &TypeExpr) -> FnDec
     iface_method_to_fn_decl_with_assoc(m, self_ty, &[])
 }
 
+fn extract_must_use_attr(attrs: &[Attr]) -> Option<Option<String>> {
+    let a = attrs.iter().find(|a| a.name == "must_use")?;
+    let msg = a.args.iter().find_map(|arg| match &arg.value.kind {
+        ExprKind::Str(s) => Some(s.clone()),
+        _ => None,
+    });
+    Some(msg)
+}
+
 impl CheckerCtx {
     fn new(program: &Program) -> Self {
         let mut type_aliases = BTreeMap::new();
@@ -1068,6 +1078,11 @@ impl CheckerCtx {
         let mut no_heap_fns = BTreeSet::new();
         let mut fip_fns = BTreeSet::new();
         let mut linear_records = BTreeSet::new();
+        let mut must_use_types: BTreeMap<String, Option<String>> = BTreeMap::new();
+        must_use_types.insert(
+            "Result".into(),
+            Some("`Result` may contain an error and must be handled".into()),
+        );
         let mut all_fns = BTreeMap::new();
         let mut fn_overloads: BTreeMap<String, Vec<FnDecl>> = BTreeMap::new();
         let mut async_fns = BTreeSet::new();
@@ -1077,15 +1092,24 @@ impl CheckerCtx {
         for item in &program.items {
             match item {
                 Item::TypeAlias(t) => {
+                    if let Some(reason) = extract_must_use_attr(&t.attrs) {
+                        must_use_types.insert(t.name.clone(), reason);
+                    }
                     type_aliases.insert(t.name.clone(), t.clone());
                 }
                 Item::Record(r) => {
-                    if r.attrs.iter().any(|a| a.name == "linear" || a.name == "must_use") {
+                    if r.attrs.iter().any(|a| a.name == "linear") {
                         linear_records.insert(r.name.clone());
+                    }
+                    if let Some(reason) = extract_must_use_attr(&r.attrs) {
+                        must_use_types.insert(r.name.clone(), reason);
                     }
                     records.insert(r.name.clone(), r.clone());
                 }
                 Item::Enum(e) => {
+                    if let Some(reason) = extract_must_use_attr(&e.attrs) {
+                        must_use_types.insert(e.name.clone(), reason);
+                    }
                     enums.insert(e.name.clone(), e.clone());
                     for v in &e.variants {
                         let payload_tys: Vec<TypeExpr> =
@@ -1196,6 +1220,15 @@ impl CheckerCtx {
                                 .entry(tp.clone())
                                 .or_default()
                                 .extend(bs.iter().cloned());
+                        }
+                        if !sub.attrs.iter().any(|a| a.name == "must_use") {
+                            if let Some(idecl) = interfaces.get(&iname) {
+                                if let Some(im) = idecl.methods.iter().find(|im| im.name == m.name) {
+                                    if let Some(mu_attr) = im.attrs.iter().find(|a| a.name == "must_use") {
+                                        sub.attrs.push(mu_attr.clone());
+                                    }
+                                }
+                            }
                         }
                         impl_methods
                             .entry((tname.clone(), m.name.clone()))
@@ -1477,6 +1510,7 @@ impl CheckerCtx {
             arena_verified_fns: BTreeSet::new(),
             checkfree_verified_fns: BTreeSet::new(),
             linear_records,
+            must_use_types,
             all_fns,
             fn_overloads,
             async_fns,
@@ -4701,8 +4735,9 @@ impl CheckerCtx {
                     body: self.alpha_rename_block(body, &local_map, old_map, used_names),
                     span: *span,
                 },
-                Stmt::Expr { expr, span } => Stmt::Expr {
+                Stmt::Expr { expr, is_discard, span } => Stmt::Expr {
                     expr: self.alpha_rename_expr(expr, &local_map, old_map, used_names),
+                    is_discard: *is_discard,
                     span: *span,
                 },
             };
@@ -5488,7 +5523,18 @@ impl CheckerCtx {
 
         // 5. Verify return type & refinement on final tail expression (early `Stmt::Return` paths were already checked!)
         if let Some(ret_expr) = &tail_expr {
-            if let Some(ret_ty) = &f_canon.ret_ty {
+            let is_unit_fn = match &f_canon.ret_ty {
+                None => true,
+                Some(rt) => matches!(
+                    self.resolve_base_type(rt),
+                    TypeExpr::Named { name, .. } if name == "Unit"
+                ),
+            };
+            if is_unit_fn {
+                // Default implicit discard in `Unit`-returning functions: non-`@must_use` tail values
+                // are silently discarded; `@must_use` (including `Result`) must be handled or `discard`ed!
+                self.check_unused_must_use_expr(ret_expr, &f_canon.name, &var_types, ret_expr.span);
+            } else if let Some(ret_ty) = &f_canon.ret_ty {
                 let actual_ty = self.infer_expr_type_expected(ret_expr, Some(ret_ty), &var_types);
                 if !self.types_compatible(ret_ty, &actual_ty) {
                     self.diagnostics.push(Diagnostic {
@@ -7746,7 +7792,7 @@ impl CheckerCtx {
                     };
 
                     let mut body_saw_return = false;
-                    let _ = self.check_block(
+                    if let Some(btail) = self.check_block(
                         body,
                         cur_fn,
                         &mut body_env,
@@ -7756,7 +7802,9 @@ impl CheckerCtx {
                         &mut body_mut,
                         active_mutate,
                         &mut body_saw_return,
-                    );
+                    ) {
+                        self.check_unused_must_use_expr(&btail, &cur_fn.name, &body_types, btail.span);
+                    }
 
                     // 5. Inductive Step & Termination Decrease at end of loop body!
                     if !block_always_diverges(body) {
@@ -7828,7 +7876,7 @@ impl CheckerCtx {
                         smt_premises.push((neg_cond, BTreeMap::new()));
                     }
                 }
-                Stmt::Expr { expr, .. } => {
+                Stmt::Expr { expr, is_discard, span } => {
                     self.check_expr(
                         expr,
                         cur_fn,
@@ -7840,6 +7888,9 @@ impl CheckerCtx {
                         active_mutate,
                         saw_return,
                     );
+                    if !*is_discard {
+                        self.check_unused_must_use_expr(expr, &cur_fn.name, var_types, *span);
+                    }
                     // Flow-sensitive continuation narrowing: if `if cond { ... return/break/continue }`
                     // has no `else`, then execution reaching the next statement guarantees `!cond`!
                     if let ExprKind::If {
@@ -8422,7 +8473,7 @@ impl CheckerCtx {
                             }
                         }
                     }
-                    let _ = self.check_block(
+                    if let Some(btail) = self.check_block(
                         body,
                         cur_fn,
                         &mut body_env,
@@ -8432,7 +8483,9 @@ impl CheckerCtx {
                         &mut body_mut,
                         active_mutate,
                         saw_return,
-                    );
+                    ) {
+                        self.check_unused_must_use_expr(&btail, &cur_fn.name, &body_types, btail.span);
+                    }
                 }
                 Stmt::Defer { body, .. } => {
                     let mut d_env = env.clone();
@@ -8441,7 +8494,7 @@ impl CheckerCtx {
                     let mut d_types = var_types.clone();
                     let mut d_mut = mutable_vars.clone();
                     let mut d_sr = false;
-                    let _ = self.check_block(
+                    if let Some(dtail) = self.check_block(
                         body,
                         cur_fn,
                         &mut d_env,
@@ -8451,7 +8504,9 @@ impl CheckerCtx {
                         &mut d_mut,
                         active_mutate,
                         &mut d_sr,
-                    );
+                    ) {
+                        self.check_unused_must_use_expr(&dtail, &cur_fn.name, &d_types, dtail.span);
+                    }
                 }
                 Stmt::Ghost { body, .. } => {
                     // Ghost verification block: prove assertions & invoke lemmas, propagate proved
@@ -8508,6 +8563,162 @@ impl CheckerCtx {
         };
         self.cur_outer_mutable_vars = saved_outer_mut;
         ret_tail
+    }
+
+    fn find_must_use_type_reason(&self, ty: &TypeExpr) -> Option<(String, Option<String>)> {
+        let mut cur = ty;
+        for _ in 0..8 {
+            if let TypeExpr::Named { name, .. } = cur {
+                if self.linear_records.contains(name) {
+                    // `@linear` already enforces stricter E0821 consumption rules.
+                    return None;
+                }
+                if let Some(reason) = self.must_use_types.get(name) {
+                    return Some((name.clone(), reason.clone()));
+                }
+                if let Some(alias) = self.type_aliases.get(name) {
+                    cur = &alias.base;
+                    continue;
+                }
+            }
+            break;
+        }
+        None
+    }
+
+    fn check_unused_must_use_expr(
+        &mut self,
+        expr: &Expr,
+        fn_name: &str,
+        var_types: &BTreeMap<String, TypeExpr>,
+        stmt_span: Span,
+    ) {
+        if self.in_ghost {
+            return;
+        }
+        match &expr.kind {
+            ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
+                if let Some(t) = &b.tail {
+                    let mut inner_vars = var_types.clone();
+                    for st in &b.stmts {
+                        if let Stmt::Let { name, ty, value, .. } = st {
+                            let lty = ty
+                                .clone()
+                                .unwrap_or_else(|| self.infer_expr_type(value, &inner_vars));
+                            inner_vars.insert(name.clone(), lty);
+                        }
+                    }
+                    self.check_unused_must_use_expr(t, fn_name, &inner_vars, t.span);
+                }
+                return;
+            }
+            ExprKind::If {
+                then_block,
+                else_branch,
+                ..
+            } => {
+                if let Some(t) = &then_block.tail {
+                    let mut inner_vars = var_types.clone();
+                    for st in &then_block.stmts {
+                        if let Stmt::Let { name, ty, value, .. } = st {
+                            let lty = ty
+                                .clone()
+                                .unwrap_or_else(|| self.infer_expr_type(value, &inner_vars));
+                            inner_vars.insert(name.clone(), lty);
+                        }
+                    }
+                    self.check_unused_must_use_expr(t, fn_name, &inner_vars, t.span);
+                }
+                if let Some(eb) = else_branch {
+                    self.check_unused_must_use_expr(eb, fn_name, var_types, eb.span);
+                }
+                return;
+            }
+            ExprKind::Match { arms, .. } => {
+                for arm in arms {
+                    self.check_unused_must_use_expr(&arm.body, fn_name, var_types, arm.body.span);
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        // 1. Direct call to a `@must_use` function / method / extern function
+        if let ExprKind::Call { callee, .. } = &expr.kind {
+            if let Some(fd) = self.cur_resolved_calls.get(&(expr.span.start, expr.span.end)) {
+                if let Some(reason) = extract_must_use_attr(&fd.attrs) {
+                    let mut notes = Vec::new();
+                    if let Some(r) = reason {
+                        notes.push(r);
+                    }
+                    notes.push(
+                        "handle the return value, bind it with `let`, or explicitly ignore it with `discard <expr>`"
+                            .into(),
+                    );
+                    self.diagnostics.push(Diagnostic {
+                        code: "E0822".into(),
+                        message: format!(
+                            "unused return value of `@must_use` function `{}` in `{}`",
+                            fd.name, fn_name
+                        ),
+                        span: stmt_span,
+                        notes,
+                        counterexample: BTreeMap::new(),
+                    });
+                    return;
+                }
+            }
+            if let ExprKind::Ident(cname) = &callee.kind {
+                if let Some(ef) = self.extern_fns.get(cname) {
+                    if let Some(reason) = extract_must_use_attr(&ef.attrs) {
+                        let mut notes = Vec::new();
+                        if let Some(r) = reason {
+                            notes.push(r);
+                        }
+                        notes.push(
+                            "handle the return value, bind it with `let`, or explicitly ignore it with `discard <expr>`"
+                                .into(),
+                        );
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0822".into(),
+                            message: format!(
+                                "unused return value of `@must_use` extern function `{}` in `{}`",
+                                ef.name, fn_name
+                            ),
+                            span: stmt_span,
+                            notes,
+                            counterexample: BTreeMap::new(),
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 2. Expression whose type is `@must_use` (including built-in `Result[T, E]`,
+        //    `@must_use type Errno = Int`, `@must_use record`, `@must_use enum`)
+        let raw_ty = self.infer_expr_type(expr, var_types);
+        if let Some((_mu_name, reason)) = self.find_must_use_type_reason(&raw_ty) {
+            let mut notes = Vec::new();
+            if let Some(r) = reason {
+                notes.push(r);
+            }
+            notes.push(
+                "handle the value (e.g. with `match`, `?`, or `let`), or explicitly ignore it with `discard <expr>`"
+                    .into(),
+            );
+            self.diagnostics.push(Diagnostic {
+                code: "E0822".into(),
+                message: format!(
+                    "unused `@must_use` value of type `{}` in `{}`",
+                    raw_ty.display_name(),
+                    fn_name
+                ),
+                span: stmt_span,
+                notes,
+                counterexample: BTreeMap::new(),
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

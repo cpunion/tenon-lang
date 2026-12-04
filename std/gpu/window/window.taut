@@ -56,11 +56,11 @@ pub fn win_width() Int { unsafe { tn_win_width() } }
 pub fn win_height() Int { unsafe { tn_win_height() } }
 
 pub fn win_set_scissor(x Int, y Int, w Int, h Int) {
-    let _ = unsafe { tn_win_set_scissor(x, y, w, h) }
+    unsafe { tn_win_set_scissor(x, y, w, h) }
 }
 
 pub fn win_clear_scissor() {
-    let _ = unsafe { tn_win_clear_scissor() }
+    unsafe { tn_win_clear_scissor() }
 }
 
 pub fn win_clipboard_get() Text {
@@ -68,12 +68,12 @@ pub fn win_clipboard_get() Text {
 }
 
 pub fn win_begin_text() {
-    let _ = unsafe { tn_win_begin_text() }
+    unsafe { tn_win_begin_text() }
 }
 
 pub fn win_draw_text(s Text, x Int, y Int, font_px Int, bold Bool, r Int, g Int, b Int) {
     let bf = if bold { 1 } else { 0 }
-    let _ = unsafe { tn_win_draw_text(text_cstr_ptr(s), x, y, font_px, bf, r, g, b) }
+    unsafe { tn_win_draw_text(text_cstr_ptr(s), x, y, font_px, bf, r, g, b) }
 }
 
 pub fn win_present(quad_floats List[Float32], quad_count Int, bg_r Int, bg_g Int, bg_b Int) Bool {

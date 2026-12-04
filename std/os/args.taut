@@ -58,10 +58,10 @@ pub pure fn parse_args(argv List[Text], value_flags List[Text]) CliArgs {
                     let k = str_slice(body, 0, eq)
                     let v = str_slice(body, eq + 1, len(body))
                     options.set(k, v)
-                    let _ = flags.insert(k)
+                    flags.insert(k)
                 }
                 None => {
-                    let _ = flags.insert(body)
+                    flags.insert(body)
                     if args_wants_value(body, value_flags) && i + 1 < n {
                         options.set(body, argv[i + 1])
                         i += 2
@@ -79,11 +79,11 @@ pub pure fn parse_args(argv List[Text], value_flags List[Text]) CliArgs {
                     let k = str_slice(body, 0, eq)
                     let v = str_slice(body, eq + 1, len(body))
                     options.set(k, v)
-                    let _ = flags.insert(k)
+                    flags.insert(k)
                 }
                 None => {
                     if len(body) == 1 {
-                        let _ = flags.insert(body)
+                        flags.insert(body)
                         if args_wants_value(body, value_flags) && i + 1 < n {
                             options.set(body, argv[i + 1])
                             i += 2
@@ -94,7 +94,7 @@ pub pure fn parse_args(argv List[Text], value_flags List[Text]) CliArgs {
                         var ci = 0
                         while ci < len(body) {
                             let ch = str_slice(body, ci, ci + 1)
-                            let _ = flags.insert(ch)
+                            flags.insert(ch)
                             ci += 1
                         }
                     }

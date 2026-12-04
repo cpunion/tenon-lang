@@ -163,9 +163,9 @@ pub fn run_pure_moe_layer(
     b_y Int,
 ) (List[Int32], List[Float32]) {
     // Stage 1: Router projection + Top-K selection in ONE CommandBuffer
-    let _ = gpu_rt.gpu_cmd_begin()
+    gpu_rt.gpu_cmd_begin()
     if desc.router_w_ty == 0 {
-        let _ = unsafe {
+        unsafe {
             tn_gpu_dispatch(
                 p.gemv_f32,
                 b_x, 0, desc.b_router_w, 0, desc.b_router_bias, 0, b_logits, 0, 0, 0, 0, 0, 4,
@@ -176,7 +176,7 @@ pub fn run_pure_moe_layer(
     } else {
         pure_llama.encode_quant_gemv(p, desc.b_router_w, 0, desc.router_w_ty, b_x, b_logits, desc.n_experts, desc.d_model, 0)
     }
-    let _ = unsafe {
+    unsafe {
         tn_gpu_dispatch(
             p.moe_topk_router,
             b_logits, 0, desc.b_router_bias, 0, b_top_ids, 0, b_top_wts, 0, 0, 0, 0, 0, 4,
@@ -185,7 +185,7 @@ pub fn run_pure_moe_layer(
             1, 1, 1, 256, 1, 1,
         )
     }
-    let _ = gpu_rt.gpu_cmd_commit_wait()
+    gpu_rt.gpu_cmd_commit_wait()
 
     let ids = gpu_rt.gpu_buf_read_i32(b_top_ids, 0, desc.top_k)
     let wts = gpu_rt.gpu_buf_read_f32(b_top_wts, 0, desc.top_k)
@@ -202,7 +202,7 @@ pub fn run_pure_moe_layer(
     }
 
     // Stage 3: Encode ALL Top-K Expert SwiGLU FFNs + Weighted Accumulation in ONE CommandBuffer!
-    let _ = gpu_rt.gpu_cmd_begin()
+    gpu_rt.gpu_cmd_begin()
     let up_off = desc.gate_bytes
     let down_off = desc.gate_bytes + desc.up_bytes
     k = 0
@@ -210,7 +210,7 @@ pub fn run_pure_moe_layer(
         let ebuf = exp_bufs[k]
         pure_llama.encode_quant_gemv(p, ebuf, 0, desc.weight_ty, b_x, b_gate, desc.d_ff_exp, desc.d_model, 0)
         pure_llama.encode_quant_gemv(p, ebuf, up_off, desc.weight_ty, b_x, b_up, desc.d_ff_exp, desc.d_model, 0)
-        let _ = unsafe {
+        unsafe {
             tn_gpu_dispatch(
                 p.swiglu_mul,
                 b_gate, 0, b_up, 0, b_swi, 0, 0, 0, 0, 0, 0, 0, 3,
@@ -220,7 +220,7 @@ pub fn run_pure_moe_layer(
         }
         pure_llama.encode_quant_gemv(p, ebuf, down_off, desc.weight_ty, b_swi, b_exp_out, desc.d_model, desc.d_ff_exp, 0)
         let clear_first = if k == 0 { 1 } else { 0 }
-        let _ = unsafe {
+        unsafe {
             tn_gpu_dispatch(
                 p.moe_expert_accum,
                 b_exp_out, 0, b_top_wts, 0, b_y, 0, 0, 0, 0, 0, 0, 0, 3,
@@ -230,7 +230,7 @@ pub fn run_pure_moe_layer(
         }
         k += 1
     }
-    let _ = gpu_rt.gpu_cmd_commit_wait()
+    gpu_rt.gpu_cmd_commit_wait()
     (ids, wts)
 }
 

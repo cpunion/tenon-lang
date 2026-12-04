@@ -75,7 +75,7 @@ flowchart TD
 
 ### 3.3 L2-a — Ghost 规约、归纳引理与极小核验内核（按需启用）
 
-```taut
+```taut,ignore
 // L2-a 示例：排序完整规约（MVS + inout 独占，零全局堆帧条件与别名干扰！）
 pub ghost pure fn is_sorted(xs Slice[Int64]) Bool {
     forall i USize where i + 1 < xs.len => xs[i] <= xs[i + 1]

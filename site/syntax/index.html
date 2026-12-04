@@ -69,7 +69,7 @@
         <div class="syntax-entry" id="names">
           <h3><a href="#names">Names and separators</a></h3>
           <pre><code>order_id   _   Int32   vec.Vec2</code></pre>
-          <p>Identifiers begin with an ASCII letter or underscore. Digits can follow. Several keywords are contextual in name positions. Newlines and semicolons separate statements. For example, <code>let _ = f()</code> discards a result. A final expression supplies the value of a block. Use <code>//</code> for line comments and <code>/* … */</code> for block comments.</p>
+          <p>Identifiers begin with an ASCII letter or underscore. Digits can follow. Several keywords are contextual in name positions. Newlines and semicolons separate statements. Return values may be ignored by default (<code>f()</code>); <code>Result[T, E]</code> and any type or function annotated with <code>@must_use</code> (or <code>@must_use("reason")</code>) must be handled (otherwise <code>E0822</code>) or explicitly ignored with <code>discard f()</code>. <code>@linear</code> resources remain stricter and cannot be discarded (<code>E0821</code>). A final expression supplies the value of a block. Use <code>//</code> for line comments and <code>/* … */</code> for block comments.</p>
         </div>
         <div class="syntax-entry" id="literals">
           <h3><a href="#literals">Numbers, booleans and units</a></h3>
@@ -91,7 +91,7 @@
 import mathlib.vec as v
 import std.text.text.*
 import demo.util.strings.{tag_label, shout as loud}</code></pre>
-          <p>Dotted imports are <strong>default-qualified</strong>: <code>import std.core.types</code> binds only the namespace <code>types</code> (access <code>types.Positive</code>; unqualified access fails with <code>E0108</code>). Use <code>import pkg.mod.*</code> or <code>import pkg.mod.{Name1, Name2 as Alias}</code> to bring specific names into scope, and <code>import pkg.mod as alias</code> to rename a namespace. Legacy string-path imports (<code>import "..."</code>) are rejected with <code>E0109</code>. Variadic trailing parameters (<code>fn sum(...xs Int) Int</code>, <code>fn min(first Int, ...rest Int) Int</code>) pack trailing arguments into a typed <code>List[T]</code> with per-element L0/L1 refinement checks.</p>
+          <p>Dotted imports are <strong>default-qualified</strong>: <code>import std.core.types</code> binds only the namespace <code>types</code> (access <code>types.Positive</code>; unqualified access fails with <code>E0108</code>). Use <code>import pkg.mod.*</code> or <code>import pkg.mod.{Name1, Name2 as Alias}</code> to bring specific names into scope, and <code>import pkg.mod as alias</code> to rename a namespace. Legacy string-path imports (<code>import "..."</code>) are rejected with <code>E0109</code>. Variadic trailing parameters (<code>fn sum(...xs Int) Int</code>, <code>fn min(first Int, ...rest Int) Int</code>) pack trailing arguments into a typed <code>List[T]</code> with per-element L0/L1 refinement checks. <strong>Literate Markdown</strong> files (<code>.md</code> and importable <code>.taut.md</code> modules) work directly with <code>taut check/run/build/test</code> (preserving 1-to-1 line &amp; byte spans for fenced <code>```taut</code> blocks), and <code>taut doctest</code> verifies all Markdown &amp; HTML code blocks (including <code>compile_fail=E0XXX</code> negative controls).</p>
         </div>
         <div class="syntax-entry" id="const">
           <h3><a href="#const">Constants and type names</a></h3>
@@ -268,7 +268,7 @@ union Word { f Float32, u UInt32 }</code></pre>
         </div>
         <div class="syntax-entry" id="resources">
           <h3><a href="#resources">Resources, scheduling and target attributes</a></h3>
-          <pre><code>@linear    @arena    @fip    @no_heap_alloc    @checkfree
+          <pre><code>@must_use    @must_use("reason")    @linear    @arena    @fip    @no_heap_alloc    @checkfree
 @preemptible    @cfg(target_arch = "aarch64")
 @inline(always)    @cold</code></pre>
           <p>These are attributes on declarations. Their consumers check resource usage, control allocation, insert preemption points, select target code or pass optimization hints to a backend. Changing a hint and changing a verifier obligation have different observable effects.</p>

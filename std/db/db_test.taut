@@ -104,28 +104,28 @@ test fn test_postgres_wire_v3_and_live_scram_extended_query_server() {
         let cfd = net_tcp_accept(lfd)
         if cfd < 0 { return -1 }
         // 1. Read StartupMessage
-        let _ = net_read(cfd, 1024)
+        net_read(cfd, 1024)
         // 2. Offer SCRAM-SHA-256
-        let _ = net_write(cfd, pg_sasl_offer())
+        net_write(cfd, pg_sasl_offer())
         // 3. Read SASLInitialResponse
-        let _ = net_read(cfd, 1024)
+        net_read(cfd, 1024)
         // 4. Send SASLContinue (server-first)
-        let _ = net_write(cfd, pg_sasl_continue("r=taut_scram_nonce_2026_srv,s=c2FsdDEyMzQ=,i=2"))
+        net_write(cfd, pg_sasl_continue("r=taut_scram_nonce_2026_srv,s=c2FsdDEyMzQ=,i=2"))
         // 5. Read SASLResponse (client-final with ClientProof)
-        let _ = net_read(cfd, 1024)
+        net_read(cfd, 1024)
         // 6. Send AuthOk + ReadyForQuery('I')
-        let _ = net_write(cfd, pg_u32_frame(82, 0))
-        let _ = net_write(cfd, pg_encode_ready_for_query(73))
+        net_write(cfd, pg_u32_frame(82, 0))
+        net_write(cfd, pg_encode_ready_for_query(73))
         // 7. Read Extended Query batch (Parse + Bind + Execute + Sync)
         let qreq = net_read(cfd, 2048)
         let ok_parse = bytes_len(qreq) > 0 && (bytes_get(qreq, 0) as Int) == 80 // 'P'
         // 8. Send RowDescription(["id", "price"]) + DataRow(["42", "50000"]) + ReadyForQuery('I')
-        let _ = net_write(cfd, pg_encode_row_desc(["id", "price"]))
-        let _ = net_write(cfd, pg_encode_data_row([Some("42"), Some("50000")]))
-        let _ = net_write(cfd, pg_encode_ready_for_query(73))
+        net_write(cfd, pg_encode_row_desc(["id", "price"]))
+        net_write(cfd, pg_encode_data_row([Some("42"), Some("50000")]))
+        net_write(cfd, pg_encode_ready_for_query(73))
         // 9. Read Terminate
-        let _ = net_read(cfd, 64)
-        let _ = net_close(cfd)
+        net_read(cfd, 64)
+        net_close(cfd)
         if ok_parse { 1 } else { 0 }
     })
 
@@ -163,7 +163,7 @@ test fn test_postgres_wire_v3_and_live_scram_extended_query_server() {
     }
     cli.close()
     let srv_ok = thread_join(srv)
-    let _ = net_close(lfd)
+    net_close(lfd)
     assert srv_ok == 1
 }
 

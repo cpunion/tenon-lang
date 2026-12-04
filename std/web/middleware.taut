@@ -65,7 +65,7 @@ pub fn structured_log_middleware(sink fn(Text) Int) Middleware {
         let p = ctx.req.path
         let res = next(ctx)
         let dt_us = (time_now_ns() - t0) / 1000
-        let _ = sink(format_access_log_json(m, p, res.status, dt_us))
+        sink(format_access_log_json(m, p, res.status, dt_us))
         res
     }
 }

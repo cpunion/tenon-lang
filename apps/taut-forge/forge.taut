@@ -125,7 +125,7 @@ impl RateLimiter {
         while retries < 16 {
             let cur = self.tokens.load(sync.ORDER_SEQ_CST)
             if cur <= 0 {
-                let _ = self.limited.fetch_add(1, sync.ORDER_SEQ_CST)
+                self.limited.fetch_add(1, sync.ORDER_SEQ_CST)
                 return -1
             }
             if self.tokens.cas(cur, cur - 1, sync.ORDER_SEQ_CST) {
@@ -133,7 +133,7 @@ impl RateLimiter {
             }
             retries += 1
         }
-        let _ = self.limited.fetch_add(1, sync.ORDER_SEQ_CST)
+        self.limited.fetch_add(1, sync.ORDER_SEQ_CST)
         -1
     }
 }
@@ -266,12 +266,12 @@ pub fn metrics_middleware(m ForgeMetrics) middleware.Middleware {
         let t0 = time_now_ns()
         let res = next(ctx)
         let dt_us = types.clamp_non_neg((time_now_ns() - t0) / 1000)
-        let _ = m.requests_total.fetch_add(1, sync.ORDER_RELAXED)
-        let _ = m.total_lat_us.fetch_add(dt_us, sync.ORDER_RELAXED)
+        m.requests_total.fetch_add(1, sync.ORDER_RELAXED)
+        m.total_lat_us.fetch_add(dt_us, sync.ORDER_RELAXED)
         if res.status >= 400 && res.status < 500 {
-            let _ = m.errors_4xx.fetch_add(1, sync.ORDER_RELAXED)
+            m.errors_4xx.fetch_add(1, sync.ORDER_RELAXED)
         } else if res.status >= 500 {
-            let _ = m.errors_5xx.fetch_add(1, sync.ORDER_RELAXED)
+            m.errors_5xx.fetch_add(1, sync.ORDER_RELAXED)
         }
         res
     }
@@ -361,7 +361,7 @@ pub fn forge_store_open(db_path Text) Result[ForgeStore, Text] {
         ["version INTEGER PRIMARY KEY", "name TEXT NOT NULL"],
         ["version >= 1"]
     )
-    let _ = match db.exec(mig_table) {
+    match db.exec(mig_table) {
         Ok(n) => n
         Err(e) => { return Err(e) }
     }
@@ -381,11 +381,11 @@ pub fn forge_store_open(db_path Text) Result[ForgeStore, Text] {
             "qty >= 1 AND qty <= 10000"
         ]
     )
-    let _ = match db.exec(orders_ddl) {
+    match db.exec(orders_ddl) {
         Ok(n) => n
         Err(e) => { return Err(e) }
     }
-    let _ = db.exec("INSERT OR IGNORE INTO _forge_migrations(version, name) VALUES (1, '001_create_orders_checked');")
+    discard db.exec("INSERT OR IGNORE INTO _forge_migrations(version, name) VALUES (1, '001_create_orders_checked');")
     Ok(ForgeStore { db = db, lock = mutex_new(0) })
 }
 

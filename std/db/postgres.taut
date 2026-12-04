@@ -693,14 +693,14 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
     if fd < 0 {
         return Err("failed to connect to postgres at " ++ host_port)
     }
-    let _ = net_set_nodelay(fd, true)
+    net_set_nodelay(fd, true)
     var cli = PgClient { fd = fd, rxbuf = bytes_new(0), open_state = atomic_new(1) }
     let startup = pg_encode_startup(user, database)
     match pg_send_bytes(cli.fd, startup) {
         Ok(_) => {}
         Err(e) => {
             if atomic_swap(cli.open_state, 0, 3) != 0 {
-                let _ = net_close(cli.fd)
+                net_close(cli.fd)
             }
             return Err(e)
         }
@@ -712,7 +712,7 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
             Ok(f) => f
             Err(e) => {
                 if atomic_swap(cli.open_state, 0, 3) != 0 {
-                    let _ = net_close(cli.fd)
+                    net_close(cli.fd)
                 }
                 return Err(e)
             }
@@ -725,11 +725,11 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
                 // AuthenticationOk
             } else if auth_code == 3 {
                 // CleartextPassword
-                let _ = pg_send_bytes(cli.fd, pg_encode_password(password))
+                discard pg_send_bytes(cli.fd, pg_encode_password(password))
             } else if auth_code == 10 {
                 // AuthenticationSASL (SCRAM-SHA-256)
                 let cf = pg_scram_client_first(user, nonce)
-                let _ = pg_send_bytes(cli.fd, pg_encode_sasl_initial("SCRAM-SHA-256", cf))
+                discard pg_send_bytes(cli.fd, pg_encode_sasl_initial("SCRAM-SHA-256", cf))
             } else if auth_code == 11 {
                 // AuthenticationSASLContinue (server-first)
                 let sf = bytes_to_text(pg_slice_from(frame.payload, 4))
@@ -737,12 +737,12 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
                     Ok(m) => m
                     Err(e) => {
                         if atomic_swap(cli.open_state, 0, 3) != 0 {
-                            let _ = net_close(cli.fd)
+                            net_close(cli.fd)
                         }
                         return Err(e)
                     }
                 }
-                let _ = pg_send_bytes(cli.fd, pg_encode_sasl_response(cf_final))
+                discard pg_send_bytes(cli.fd, pg_encode_sasl_response(cf_final))
             } else if auth_code == 12 {
                 // AuthenticationSASLFinal
             }
@@ -750,7 +750,7 @@ pub fn pg_connect(host_port Text, user Text, password Text, database Text) Resul
             return Ok(cli)
         } else if frame.tag == 69 { // 'E' ErrorResponse
             if atomic_swap(cli.open_state, 0, 3) != 0 {
-                let _ = net_close(cli.fd)
+                net_close(cli.fd)
             }
             return Err("postgres authentication error: " ++ bytes_to_text(frame.payload))
         }
@@ -776,7 +776,7 @@ impl PgClient {
 
     /// Executes a simple query (`'Q'`) and returns decoded rows.
     pub fn query(inout self, sql Text) Result[List[List[Option[Text]]], Text] {
-        let _ = pg_send_bytes(self.fd, pg_encode_query(sql))?
+        pg_send_bytes(self.fd, pg_encode_query(sql))?
         self.drain_until_ready()
     }
 
@@ -787,7 +787,7 @@ impl PgClient {
         batch = push_bytes_all(batch, pg_encode_bind("", "", params))
         batch = push_bytes_all(batch, pg_encode_execute("", 0))
         batch = push_bytes_all(batch, pg_encode_sync())
-        let _ = pg_send_bytes(self.fd, batch)?
+        pg_send_bytes(self.fd, batch)?
         self.drain_until_ready()
     }
 
@@ -799,7 +799,7 @@ impl PgClient {
         batch = push_bytes_all(batch, pg_encode_describe_portal(""))
         batch = push_bytes_all(batch, pg_encode_execute("", 0))
         batch = push_bytes_all(batch, pg_encode_sync())
-        let _ = pg_send_bytes(self.fd, batch)?
+        pg_send_bytes(self.fd, batch)?
         var cols List[Text] = []
         var rows List[PgRow] = []
         while true {
@@ -818,17 +818,17 @@ impl PgClient {
     }
 
     pub fn begin(inout self) Result[Bool, Text] {
-        let _ = self.query("BEGIN")?
+        self.query("BEGIN")?
         Ok(true)
     }
 
     pub fn commit(inout self) Result[Bool, Text] {
-        let _ = self.query("COMMIT")?
+        self.query("COMMIT")?
         Ok(true)
     }
 
     pub fn rollback(inout self) Result[Bool, Text] {
-        let _ = self.query("ROLLBACK")?
+        self.query("ROLLBACK")?
         Ok(true)
     }
 
@@ -842,8 +842,8 @@ impl PgClient {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_write(self.fd, pg_encode_terminate())
-            let _ = net_close(self.fd)
+            net_write(self.fd, pg_encode_terminate())
+            net_close(self.fd)
         }
     }
 }
@@ -874,8 +874,8 @@ pub fn pg_negotiate_ssl(fd Int) Result[Bool, Text] {
 impl ops.Drop for PgClient {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_write(self.fd, pg_encode_terminate())
-            let _ = net_close(self.fd)
+            net_write(self.fd, pg_encode_terminate())
+            net_close(self.fd)
         }
     }
 }

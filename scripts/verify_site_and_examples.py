@@ -27,29 +27,22 @@ def run_taut_check(label: str, source: str) -> None:
 
 
 def verify_readme_examples() -> None:
-    print("1. Verifying standalone Taut examples in README.md...")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    blocks = re.findall(r"```taut\n(.*?)```", readme, re.S)
-    assert len(blocks) >= 8, f"Expected >= 8 taut blocks in README.md, found {len(blocks)}"
-    checked = 0
-    for idx, block in enumerate(blocks, 1):
-        if "days_in_month" in block or "Excerpt from apps/taut-ai-bench" in block:
-            continue
-        run_taut_check(f"readme_block_{idx}", block)
-        checked += 1
-    assert checked >= 8, f"Expected >= 8 verified README blocks, verified {checked}"
+    print("1. Verifying ALL Taut code blocks across README.md, docs/, site/, and examples/literate/ via `taut doctest`...")
+    r = subprocess.run(
+        [str(TAUT_BIN), "doctest", "--verbose", "README.md", "docs", "site", "examples/literate"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"`taut doctest` failed:\n{r.stdout}\n{r.stderr}")
+    for line in r.stdout.strip().splitlines():
+        if line.startswith("Doctest PASSED") or line.strip().startswith("[OK]"):
+            print(f"  {line.strip()}")
 
 
 def verify_website_cookbook_ai_examples() -> None:
-    print("2. Verifying website Cookbook Taut/AI/LLM/Python examples (`site/cookbook/index.html`)...")
-    cookbook = (ROOT / "site/cookbook/index.html").read_text(encoding="utf-8")
-    # Standalone recipes including all 3 new AI/LLM/Python recipes (`cb-9`, `cb-10b`, `cb-11`)
-    for code_id in ["cb-1", "cb-5", "cb-6", "cb-9", "cb-10b", "cb-11"]:
-        m = re.search(rf'<code id="{re.escape(code_id)}"[^>]*>(.*?)</code>', cookbook, re.S)
-        assert m, f"Missing <code id=\"{code_id}\"> in site/cookbook/index.html"
-        src = html.unescape(m.group(1))
-        run_taut_check(f"cookbook_{code_id}", src)
-
+    print("2. Verifying negative control referenced by Cookbook & Overview (`bad_nn_shape.taut`)...")
     # Also verify negative control referenced by Cookbook & Overview still fails closed
     bad = ROOT / "examples/showcase/bad_nn_shape.taut"
     r = subprocess.run([str(TAUT_BIN), "check", str(bad)], capture_output=True, text=True)

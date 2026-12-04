@@ -207,7 +207,7 @@ impl ops.StateMachine for LeaseFence {
                     return Err(TerminalRunFence)
                 }
                 var fin = self.finished
-                let _ = fin.insert(w)
+                fin.insert(w)
                 let is_stale = w_epoch != self.epoch
                 let is_term = !is_running(self.terminal)
                 var next = self

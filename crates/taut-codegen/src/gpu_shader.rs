@@ -1369,7 +1369,7 @@ impl<'a> ShaderEmitCtx<'a> {
                         )
                     )
                 );
-                if matches!(&expr.kind, ExprKind::Call { .. }) && !is_value_builtin {
+                if matches!(&expr.kind, ExprKind::Call { .. }) && !is_value_builtin && s != "0" {
                     out.push_str(&format!("{}{};\n", pad, s));
                 } else {
                     self.emit_discard(indent, &s, out);

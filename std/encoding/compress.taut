@@ -403,7 +403,7 @@ pub pure fn deflate_decompress_from(data Bytes, start_pos Int) Result[(Bytes, In
         } else if btype == 1 {
             let lt = fixed_lit_table()?
             let dt = fixed_dist_table()?
-            let _ = decode_huff_block(br, lt, dt, out)?
+            decode_huff_block(br, lt, dt, out)?
         } else if btype == 2 {
             let hlit = br.read_bits(5)? + 257
             let hdist = br.read_bits(5)? + 1
@@ -462,7 +462,7 @@ pub pure fn deflate_decompress_from(data Bytes, start_pos Int) Result[(Bytes, In
             while i < hdist { dist_lens[i] = all_lens[hlit + i]; i += 1 }
             let lt = build_huff_table(lit_lens)?
             let dt = build_huff_table(dist_lens)?
-            let _ = decode_huff_block(br, lt, dt, out)?
+            decode_huff_block(br, lt, dt, out)?
         } else {
             return Err("invalid deflate block type 3")
         }

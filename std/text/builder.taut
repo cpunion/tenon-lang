@@ -14,16 +14,16 @@ impl TextBuilder {
     }
 
     pub pure fn push(self, s Text) {
-        let _ = buf_push_str(self.handle, s)
+        buf_push_str(self.handle, s)
     }
 
     pub pure fn push_byte(self, b types.ByteVal) {
-        let _ = buf_push_byte(self.handle, b)
+        buf_push_byte(self.handle, b)
     }
 
     pub pure fn push_line(self, s Text) {
-        let _ = buf_push_str(self.handle, s)
-        let _ = buf_push_byte(self.handle, 10)
+        buf_push_str(self.handle, s)
+        buf_push_byte(self.handle, 10)
     }
 
     pub pure fn push_str(self, s Text) types.NonNegative {

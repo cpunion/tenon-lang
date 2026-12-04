@@ -88,7 +88,7 @@ pub fn test_map_and_set() Int {
     let snap = m
     var d = 0
     while d < 200 {
-        let _ = m.remove(d)
+        m.remove(d)
         d += 2
     }
     assert m.len() == 100
@@ -115,7 +115,7 @@ pub fn test_map_and_set() Int {
     assert inter.is_subset(a)
     assert !a.is_disjoint(b)
     let mut_snap = a
-    let _ = a.remove(2)
+    a.remove(2)
     assert a.len() == 2 && mut_snap.len() == 3
     1
 }
@@ -445,7 +445,7 @@ pub fn test_math_text_path_time() Int {
     let next_day = epoch.add_secs(86400)
     assert next_day.weekday() == 5 && next_day.diff_secs(epoch) == 86400
     let t0 = time.Instant.now()
-    let _ = t0.elapsed()
+    t0.elapsed()
     1
 }
 

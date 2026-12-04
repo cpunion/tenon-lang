@@ -327,10 +327,10 @@ pure fn vlm_build_gpt2_maps() (List[Int], List[Text]) {
         }
         let h = buf_new()
         if cp < 128 {
-            let _ = buf_push_byte(h, cp)
+            buf_push_byte(h, cp)
         } else {
-            let _ = buf_push_byte(h, 192 | (cp >> 6))
-            let _ = buf_push_byte(h, 128 | (cp & 63))
+            buf_push_byte(h, 192 | (cp >> 6))
+            buf_push_byte(h, 128 | (cp & 63))
         }
         b2str[b] = buf_finish(h)
         b += 1
@@ -370,24 +370,24 @@ pure fn tj_parse_str(buf Bytes, n Int, p Int) (Text, Int) {
                            tj_hex_val(bytes_get(buf, i + 4) as Int) * 16 +
                            tj_hex_val(bytes_get(buf, i + 5) as Int)
                 if code < 128 {
-                    let _ = buf_push_byte(h, code)
+                    buf_push_byte(h, code)
                 } else if code < 2048 {
-                    let _ = buf_push_byte(h, 192 | (code >> 6))
-                    let _ = buf_push_byte(h, 128 | (code & 63))
+                    buf_push_byte(h, 192 | (code >> 6))
+                    buf_push_byte(h, 128 | (code & 63))
                 } else {
-                    let _ = buf_push_byte(h, 224 | (code >> 12))
-                    let _ = buf_push_byte(h, 128 | ((code >> 6) & 63))
-                    let _ = buf_push_byte(h, 128 | (code & 63))
+                    buf_push_byte(h, 224 | (code >> 12))
+                    buf_push_byte(h, 128 | ((code >> 6) & 63))
+                    buf_push_byte(h, 128 | (code & 63))
                 }
                 i += 6
-            } else if nb == 110 { let _ = buf_push_byte(h, 10); i += 2 }
-            else if nb == 114 { let _ = buf_push_byte(h, 13); i += 2 }
-            else if nb == 116 { let _ = buf_push_byte(h, 9); i += 2 }
-            else if nb == 98  { let _ = buf_push_byte(h, 8); i += 2 }
-            else if nb == 102 { let _ = buf_push_byte(h, 12); i += 2 }
-            else { let _ = buf_push_byte(h, nb); i += 2 }
+            } else if nb == 110 { buf_push_byte(h, 10); i += 2 }
+            else if nb == 114 { buf_push_byte(h, 13); i += 2 }
+            else if nb == 116 { buf_push_byte(h, 9); i += 2 }
+            else if nb == 98  { buf_push_byte(h, 8); i += 2 }
+            else if nb == 102 { buf_push_byte(h, 12); i += 2 }
+            else { buf_push_byte(h, nb); i += 2 }
         } else {
-            let _ = buf_push_byte(h, b)
+            buf_push_byte(h, b)
             i += 1
         }
     }
@@ -992,7 +992,7 @@ pub pure fn vlm_decode_tokens(tok VlmTokenizer, tokens List[Int], skip_special B
                 // Non-skipped special token: copy literal UTF-8 bytes
                 var sj = 0
                 while sj < len(piece) {
-                    let _ = buf_push_byte(h, byte_at(piece, sj))
+                    buf_push_byte(h, byte_at(piece, sj))
                     sj += 1
                 }
             } else {
@@ -1016,9 +1016,9 @@ pub pure fn vlm_decode_tokens(tok VlmTokenizer, tokens List[Int], skip_special B
                         step = 3
                     }
                     if cp >= 0 && cp < len(tok.u2b) && tok.u2b[cp] >= 0 {
-                        let _ = buf_push_byte(h, tok.u2b[cp])
+                        buf_push_byte(h, tok.u2b[cp])
                     } else if cp < 128 {
-                        let _ = buf_push_byte(h, cp)
+                        buf_push_byte(h, cp)
                     }
                     j += step
                 }

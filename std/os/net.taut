@@ -56,7 +56,7 @@ impl TcpListener {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -64,7 +64,7 @@ impl TcpListener {
 impl ops.Drop for TcpListener {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -92,7 +92,7 @@ impl TcpStream {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -112,7 +112,7 @@ impl ops.ByteWriter for TcpStream {
 impl ops.Drop for TcpStream {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -156,7 +156,7 @@ impl UdpSocket {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -164,7 +164,7 @@ impl UdpSocket {
 impl ops.Drop for UdpSocket {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -216,7 +216,7 @@ impl UnixListener {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -224,7 +224,7 @@ impl UnixListener {
 impl ops.Drop for UnixListener {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -244,7 +244,7 @@ impl UnixStream {
 
     pub fn close(self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }
@@ -264,7 +264,7 @@ impl ops.ByteWriter for UnixStream {
 impl ops.Drop for UnixStream {
     fn drop(inout self) {
         if self.fd >= 0 && atomic_swap(self.open_state, 0, 3) != 0 {
-            let _ = net_close(self.fd)
+            net_close(self.fd)
         }
     }
 }

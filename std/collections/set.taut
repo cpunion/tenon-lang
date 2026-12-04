@@ -73,7 +73,7 @@ impl[T ops.Hash + ops.Eq] Set[T] {
     pub pure fn from_list(xs List[T]) Set[T] {
         var s = Set[T].with_capacity(types.clamp_non_neg(len(xs)))
         for x in xs {
-            let _ = s.insert(x)
+            s.insert(x)
         }
         s
     }
@@ -251,7 +251,7 @@ impl[T ops.Hash + ops.Eq] Set[T] {
 
     pub pure fn extend(inout self, other Set[T]) {
         for x in other.items {
-            let _ = self.insert(x)
+            self.insert(x)
         }
     }
 
@@ -266,13 +266,13 @@ impl[T ops.Hash + ops.Eq] Set[T] {
         if self.count <= other.count {
             for x in self.items {
                 if other.contains(x) {
-                    let _ = out.insert(x)
+                    out.insert(x)
                 }
             }
         } else {
             for x in other.items {
                 if self.contains(x) {
-                    let _ = out.insert(x)
+                    out.insert(x)
                 }
             }
         }
@@ -283,7 +283,7 @@ impl[T ops.Hash + ops.Eq] Set[T] {
         var out = Set[T].new()
         for x in self.items {
             if !other.contains(x) {
-                let _ = out.insert(x)
+                out.insert(x)
             }
         }
         out
@@ -293,12 +293,12 @@ impl[T ops.Hash + ops.Eq] Set[T] {
         var out = Set[T].new()
         for x in self.items {
             if !other.contains(x) {
-                let _ = out.insert(x)
+                out.insert(x)
             }
         }
         for x in other.items {
             if !self.contains(x) {
-                let _ = out.insert(x)
+                out.insert(x)
             }
         }
         out

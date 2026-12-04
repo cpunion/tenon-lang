@@ -250,12 +250,12 @@ pub fn main() Int {
 
     // Static `[W Writer]` + Dynamic `dyn Writer` (with default method `write_line`!)
     var tb = builder.TextBuilder.new()
-    let _ = write_labeled(tb, "taut", "ok")
+    write_labeled(tb, "taut", "ok")
     assert tb.finish() == "taut:ok"
 
     let tb2 = builder.TextBuilder.new()
     var dw dyn ops.Writer = tb2
-    let _ = write_dyn(dw, "line1")
+    write_dyn(dw, "line1")
     assert tb2.finish() == "line1\n"
 
     // 3. Layer 2: `JsonValue.parse` / `json.parse` + fluent `JsonValue` methods + O(n) serializer!
@@ -361,14 +361,14 @@ pub fn main() Int {
     assert mem_res == "sandboxed"
 
     let ws = "/tmp/taut_stdlib_v3_test_ws"
-    let _ = process.Process.exec("mkdir -p " ++ path.Path.shell_quote(ws))
+    process.Process.exec("mkdir -p " ++ path.Path.shell_quote(ws))
     var real_fs dyn fs.FileSystem = fs.OsFs.new()
     let os_res = match roundtrip_fs(real_fs, path.Path.join(ws, "real.txt"), "from os_fs") {
         Ok(txt) => txt
         Err(e) => e.message()
     }
     assert os_res == "from os_fs"
-    let _ = process.Process.exec("rm -rf " ++ path.Path.shell_quote(ws))
+    process.Process.exec("rm -rf " ++ path.Path.shell_quote(ws))
 
     // 7. IEEE-754 `Float` + JSON `JFloat` + `@derive(ToJson, FromJson, JsonSchema)` with `Float`
     var fval = 1.5

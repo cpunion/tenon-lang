@@ -94,18 +94,18 @@ fn graph_try(a tensor.Tensor2D, w tensor.Tensor2D, b tensor.Tensor2D, w2 tensor.
         i += 1
     }
     let completed = if second { status + 2 } else { status }
-    let _ = unsafe { tn_linear_relu_record(completed) }
+    unsafe { tn_linear_relu_record(completed) }
     let output tensor.Tensor2D = tensor.Tensor2D { rows = a.rows, cols = cols, data = data }
     Ok(GraphExecution { output = output, trace = graph_trace(completed) })
 }
 
 fn graph_cpu_result(output tensor.Tensor2D, status Int) GraphExecution {
-    let _ = unsafe { tn_linear_relu_record(status) }
+    unsafe { tn_linear_relu_record(status) }
     GraphExecution { output = output, trace = graph_trace(status) }
 }
 
 fn graph_error(status Int) Text {
-    let _ = unsafe { tn_linear_relu_record(-4) }
+    unsafe { tn_linear_relu_record(-4) }
     graph_trace(status).fallback_reason
 }
 
@@ -137,7 +137,7 @@ pub fn gpu_auto_linear_relu(a tensor.Tensor2D, w tensor.Tensor2D, bias tensor.Te
 {
     match gpu_run_linear_relu(a, w, bias,AllowCpuFallback) {
         Ok(run) => run.output
-        Err(reason) => { let _ = tg_host_unsupported(reason); bias }
+        Err(reason) => { tg_host_unsupported(reason); bias }
     }
 }
 
@@ -175,6 +175,6 @@ pub fn gpu_auto_mlp(a tensor.Tensor2D, w tensor.Tensor2D, bias tensor.Tensor2D, 
 {
     match gpu_run_mlp(a, w, bias, w2, bias2,AllowCpuFallback) {
         Ok(run) => run.output
-        Err(reason) => { let _ = tg_host_unsupported(reason); bias }
+        Err(reason) => { tg_host_unsupported(reason); bias }
     }
 }

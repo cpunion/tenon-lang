@@ -35,7 +35,7 @@ pub fn taut_py_fast_alpha(py_self Int, price Float, vol Float) Float {
 // Native LLVM-compiled Taut method injected directly onto a dynamic Objective-C NSObject subclass!
 @export
 pub fn taut_objc_compute_risk(objc_self Int, exposure Int) Int {
-    let _ = objc_self
+    objc_self
     exposure * 7 + 42
 }
 
@@ -71,8 +71,8 @@ fn main() {
     let v1 = python.py_str("Taut")
     let k2 = python.py_str("speedup")
     let v2 = python.py_int(467)
-    let _ = d.set_item(k1, v1)
-    let _ = d.set_item(k2, v2)
+    d.set_item(k1, v1)
+    d.set_item(k2, v2)
     let jres = json_mod.method1("dumps", d)
     let jtxt = jres.to_text()
     io.println("[1] Python json.dumps(dict) = " ++ jtxt)
@@ -93,8 +93,8 @@ fn main() {
     buf[2] = 3.5 as Float32
     buf[3] = 4.5 as Float32
     let mv = python.py_memoryview_from_f32_list(buf, true)
-    let _ = python.py_set_global("taut_mv", mv)
-    let _ = python.py_exec("import struct; vals = list(struct.unpack('4f', taut_mv)); struct.pack_into('f', taut_mv, 8, 99.25)")
+    python.py_set_global("taut_mv", mv)
+    python.py_exec("import struct; vals = list(struct.unpack('4f', taut_mv)); struct.pack_into('f', taut_mv, 8, 99.25)")
     let py_sum_obj = python.py_eval("sum(vals)")
     let py_sum = py_sum_obj.to_float()
     io.println("[2] Zero-copy memoryview -> Python read sum=" ++ float_to_text(py_sum)
@@ -107,13 +107,13 @@ fn main() {
     // -------------------------------------------------------------------------
     // 3. BEYOND MOJO: Subclass a Python Class & Inject Native LLVM Taut Methods!
     // -------------------------------------------------------------------------
-    let _ = python.py_exec("class BaseStrategy:\n    def __init__(self, name, mult, risk_scale):\n        self.name = name\n        self.multiplier = mult\n        self.risk_scale = risk_scale\n    def describe(self):\n        return f'{self.name}(m={self.multiplier})'\n")
+    python.py_exec("class BaseStrategy:\n    def __init__(self, name, mult, risk_scale):\n        self.name = name\n        self.multiplier = mult\n        self.risk_scale = risk_scale\n    def describe(self):\n        return f'{self.name}(m={self.multiplier})'\n")
     let base_cls = python.py_eval("BaseStrategy")
     let sub_cls = python.py_subclass(base_cls, "TautAccelStrategy")
     let a1 = sub_cls.attach_exported_method("fast_score", "taut_py_fast_score", 3)
     let a2 = sub_cls.attach_exported_float_method("fast_alpha", "taut_py_fast_alpha", 3)
     assert(a1 && a2)
-    let _ = python.py_set_global("TautAccelStrategy", sub_cls)
+    python.py_set_global("TautAccelStrategy", sub_cls)
 
     let inst = python.py_eval("TautAccelStrategy('BTC-Quant', 3, 0.5)")
     assert(inst.is_instance(base_cls))

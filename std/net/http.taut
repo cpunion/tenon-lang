@@ -266,7 +266,7 @@ pure fn decode_chunked_body(raw Text, start Int) Option[(Text, Int)] {
     while true {
         let line_end = find_crlf(raw, pos)
         if line_end < 0 {
-            let _ = tb.finish()
+            tb.finish()
             return None
         }
         let sz_line = str_slice(raw, pos, line_end)
@@ -274,13 +274,13 @@ pure fn decode_chunked_body(raw Text, start Int) Option[(Text, Int)] {
         let data_start = line_end + 2
         if chunk_sz == 0 {
             if data_start + 2 > n {
-                let _ = tb.finish()
+                tb.finish()
                 return None
             }
             return Some((tb.finish(), data_start + 2))
         }
         if data_start + chunk_sz + 2 > n {
-            let _ = tb.finish()
+            tb.finish()
             return None
         }
         tb.push_str(str_slice(raw, data_start, data_start + chunk_sz))
@@ -598,7 +598,7 @@ pub pure fn parse_http_response(raw Text) Option[(HttpResponse, Int)] {
 // =========================================================================
 
 pub fn http_serve_conn(fd Int, handler fn(HttpRequest) HttpResponse, max_requests Int) Int {
-    let _ = net_set_nodelay(fd, true)
+    net_set_nodelay(fd, true)
     var buf = ""
     var served = 0
     var alive = true
@@ -640,7 +640,7 @@ pub fn http_serve_conn(fd Int, handler fn(HttpRequest) HttpResponse, max_request
             }
         }
     }
-    let _ = net_close(fd)
+    net_close(fd)
     served
 }
 
@@ -660,9 +660,9 @@ pub fn http_serve_reactor(
         return -1
     }
     let port = net_tcp_local_port(lfd)
-    let _ = net_set_nonblocking(lfd, true)
+    net_set_nonblocking(lfd, true)
     let rfd = reactor_new()
-    let _ = reactor_add(rfd, lfd, reactor.EVENT_READ, 1)
+    reactor_add(rfd, lfd, reactor.EVENT_READ, 1)
 
     let conn_ch Channel[Int] = chan_new()
     let total_reqs = atomic_new(0)
@@ -703,8 +703,8 @@ pub fn http_serve_reactor(
             while accepting {
                 let cfd = net_tcp_accept(lfd)
                 if cfd >= 0 {
-                    let _ = net_set_nonblocking(cfd, false)
-                    let _ = conn_ch.send(cfd)
+                    net_set_nonblocking(cfd, false)
+                    conn_ch.send(cfd)
                 } else {
                     accepting = false
                 }
@@ -716,12 +716,12 @@ pub fn http_serve_reactor(
     conn_ch.close()
     var ti = 0
     while ti < len(threads) {
-        let _ = threads[ti].join()
+        threads[ti].join()
         ti += 1
     }
-    let _ = reactor_del(rfd, lfd)
-    let _ = reactor_close(rfd)
-    let _ = net_close(lfd)
+    reactor_del(rfd, lfd)
+    reactor_close(rfd)
+    net_close(lfd)
     total_reqs.load(sync.ORDER_SEQ_CST)
 }
 
@@ -741,10 +741,10 @@ pub fn http_serve_multiplexed(
         return -1
     }
     let port = net_tcp_local_port(lfd)
-    let _ = net_set_nonblocking(lfd, true)
+    net_set_nonblocking(lfd, true)
     let rfd = reactor_new()
     // Token 0 identifies the listener socket; client sockets use token = cfd (>= 3).
-    let _ = reactor_add(rfd, lfd, reactor.EVENT_READ, 0)
+    reactor_add(rfd, lfd, reactor.EVENT_READ, 0)
 
     var conn_fds List[Int] = []
     var conn_bufs List[Text] = []
@@ -762,9 +762,9 @@ pub fn http_serve_multiplexed(
                 while accepting {
                     let cfd = net_tcp_accept(lfd)
                     if cfd >= 0 {
-                        let _ = net_set_nonblocking(cfd, true)
-                        let _ = net_set_nodelay(cfd, true)
-                        let _ = reactor_add(rfd, cfd, reactor.EVENT_READ, cfd)
+                        net_set_nonblocking(cfd, true)
+                        net_set_nodelay(cfd, true)
+                        reactor_add(rfd, cfd, reactor.EVENT_READ, cfd)
                         conn_fds = push(conn_fds, cfd)
                         conn_bufs = push(conn_bufs, "")
                     } else {
@@ -832,8 +832,8 @@ pub fn http_serve_multiplexed(
                         }
                     }
                     if should_close {
-                        let _ = reactor_del(rfd, tok)
-                        let _ = net_close(tok)
+                        reactor_del(rfd, tok)
+                        net_close(tok)
                         let last = len(conn_fds) - 1
                         if slot < last {
                             conn_fds[slot] = conn_fds[last]
@@ -851,13 +851,13 @@ pub fn http_serve_multiplexed(
     var ci = 0
     while ci < len(conn_fds) {
         let cfd = conn_fds[ci]
-        let _ = reactor_del(rfd, cfd)
-        let _ = net_close(cfd)
+        reactor_del(rfd, cfd)
+        net_close(cfd)
         ci += 1
     }
-    let _ = reactor_del(rfd, lfd)
-    let _ = reactor_close(rfd)
-    let _ = net_close(lfd)
+    reactor_del(rfd, lfd)
+    reactor_close(rfd)
+    net_close(lfd)
     served
 }
 
@@ -876,7 +876,7 @@ pub fn http_connect(host_port Text) Result[HttpConn, Text] {
     if fd < 0 {
         Err("failed to connect to " ++ host_port)
     } else {
-        let _ = net_set_nodelay(fd, true)
+        net_set_nodelay(fd, true)
         Ok(HttpConn { fd = fd, host = host_port, buf = "" })
     }
 }
@@ -927,7 +927,7 @@ impl HttpConn {
     }
 
     pub fn close(self) {
-        let _ = net_close(self.fd)
+        net_close(self.fd)
     }
 }
 

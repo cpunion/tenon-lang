@@ -1125,8 +1125,9 @@ impl SmtQuery {
                         .map(|v| self.canonicalize_expr_calls_inner(v, subst, &locals)),
                     span: *span,
                 }),
-                Stmt::Expr { expr, span } => stmts.push(Stmt::Expr {
+                Stmt::Expr { expr, is_discard, span } => stmts.push(Stmt::Expr {
                     expr: self.canonicalize_expr_calls_inner(expr, subst, &locals),
+                    is_discard: *is_discard,
                     span: *span,
                 }),
                 Stmt::Assert { cond, span } => stmts.push(Stmt::Assert {

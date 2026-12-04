@@ -55,71 +55,82 @@ extern "C" {
 }
 
 fn draw_hud(w core.PrismWorld, bot_on Bool, gpu_name Text) {
-    let _ = unsafe { p3d_hud_begin() }
-
     // Top-left Glassmorphism Telemetry Panel
-    let _ = unsafe { p3d_hud_rect(22, 20, 410, 96, 12, 18, 30, 195, 12, 1) }
     let title = "PRISM TEMPO · 棱镜节拍   [" ++ core.arena_title(w.arena) ++ "]"
-    let _ = unsafe { p3d_hud_text(text_cstr_ptr(title), 36, 30, 15, 1, 240, 246, 255) }
-
     let ts_pct = float_to_int(w.time_scale * 100.0 + 0.5)
     let stats = "SCORE " ++ text.int_to_text(w.player.score) ++ "   COMBO x" ++ text.int_to_text(w.player.combo) ++
         "   HOSTILES " ++ text.int_to_text(core.prism_alive_enemies(w.enemies)) ++
         "   TIME " ++ text.int_to_text(ts_pct) ++ "%"
-    let _ = unsafe { p3d_hud_text(text_cstr_ptr(stats), 36, 56, 13, 0, 130, 232, 255) }
-
     let mode_lbl = if bot_on { "AUTO-DEMO [TAB]" } else { "MANUAL FPS [WASD+MOUSE]" }
     let sub = gpu_name ++ "  |  " ++ mode_lbl
-    let _ = unsafe { p3d_hud_text(text_cstr_ptr(sub), 36, 82, 11, 0, 168, 186, 210) }
+    unsafe {
+        p3d_hud_begin()
+        p3d_hud_rect(22, 20, 410, 96, 12, 18, 30, 195, 12, 1)
+        p3d_hud_text(text_cstr_ptr(title), 36, 30, 15, 1, 240, 246, 255)
+        p3d_hud_text(text_cstr_ptr(stats), 36, 56, 13, 0, 130, 232, 255)
+        p3d_hud_text(text_cstr_ptr(sub), 36, 82, 11, 0, 168, 186, 210)
+    }
 
     // Time-Scale Live Gauge Bar (top-center)
-    let _ = unsafe { p3d_hud_rect(520, 22, 240, 22, 12, 18, 30, 185, 8, 1) }
     let bar_w = float_to_int(w.time_scale * 228.0)
     let fill_w = if bar_w < 8 { 8 } else if bar_w > 228 { 228 } else { bar_w }
     let tr = if w.time_scale < 0.25 { 56 } else { 244 }
     let tg = if w.time_scale < 0.25 { 212 } else { 72 }
     let tb = if w.time_scale < 0.25 { 255 } else { 96 }
-    let _ = unsafe { p3d_hud_rect(526, 27, fill_w, 12, tr, tg, tb, 235, 5, 0) }
+    unsafe {
+        p3d_hud_rect(520, 22, 240, 22, 12, 18, 30, 185, 8, 1)
+        p3d_hud_rect(526, 27, fill_w, 12, tr, tg, tb, 235, 5, 0)
+    }
 
     // Dynamic Center Crosshair
     let gap = 6 + float_to_int(w.player.recoil * 16.0)
-    let _ = unsafe { p3d_hud_rect(640 - gap - 10, 359, 10, 2, 248, 42, 66, 235, 1, 0) }
-    let _ = unsafe { p3d_hud_rect(640 + gap, 359, 10, 2, 248, 42, 66, 235, 1, 0) }
-    let _ = unsafe { p3d_hud_rect(639, 360 - gap - 10, 2, 10, 248, 42, 66, 235, 1, 0) }
-    let _ = unsafe { p3d_hud_rect(639, 360 + gap, 2, 10, 248, 42, 66, 235, 1, 0) }
-    let _ = unsafe { p3d_hud_rect(638, 358, 4, 4, 255, 255, 255, 240, 2, 0) }
+    unsafe {
+        p3d_hud_rect(640 - gap - 10, 359, 10, 2, 248, 42, 66, 235, 1, 0)
+        p3d_hud_rect(640 + gap, 359, 10, 2, 248, 42, 66, 235, 1, 0)
+        p3d_hud_rect(639, 360 - gap - 10, 2, 10, 248, 42, 66, 235, 1, 0)
+        p3d_hud_rect(639, 360 + gap, 2, 10, 248, 42, 66, 235, 1, 0)
+        p3d_hud_rect(638, 358, 4, 4, 255, 255, 255, 240, 2, 0)
+    }
 
     // Bottom-left Health & Shield Panel
-    let _ = unsafe { p3d_hud_rect(22, 636, 270, 62, 12, 18, 30, 195, 12, 1) }
     let hp_txt = "VITALS  HP " ++ text.int_to_text(w.player.hp) ++ "/" ++ text.int_to_text(w.player.max_hp) ++
         "   SHIELD " ++ text.int_to_text(w.player.shield)
-    let _ = unsafe { p3d_hud_text(text_cstr_ptr(hp_txt), 36, 646, 13, 1, 244, 248, 255) }
+    unsafe {
+        p3d_hud_rect(22, 636, 270, 62, 12, 18, 30, 195, 12, 1)
+        p3d_hud_text(text_cstr_ptr(hp_txt), 36, 646, 13, 1, 244, 248, 255)
+    }
     var hi = 0
     while hi < w.player.max_hp {
         let filled = hi < w.player.hp
         let hr = if filled { 244 } else { 48 }
         let hg = if filled { 58 } else { 58 }
         let hb = if filled { 78 } else { 76 }
-        let _ = unsafe { p3d_hud_rect(36 + hi * 38, 672, 32, 14, hr, hg, hb, 235, 4, 0) }
+        unsafe { p3d_hud_rect(36 + hi * 38, 672, 32, 14, hr, hg, hb, 235, 4, 0) }
         hi += 1
     }
 
     // Bottom-right Weapon & Ammo Panel
-    let _ = unsafe { p3d_hud_rect(958, 636, 300, 62, 12, 18, 30, 195, 12, 1) }
     let w_txt = core.weapon_name_en(w.player.weapon) ++ "   AMMO " ++ text.int_to_text(w.player.ammo)
-    let _ = unsafe { p3d_hud_text(text_cstr_ptr(w_txt), 974, 646, 15, 1, 250, 252, 255) }
     let hint = "LMB Fire | RMB/E Throw-Catch | Shift Dash | R Reset"
-    let _ = unsafe { p3d_hud_text(text_cstr_ptr(hint), 974, 672, 10, 0, 170, 190, 214) }
+    unsafe {
+        p3d_hud_rect(958, 636, 300, 62, 12, 18, 30, 195, 12, 1)
+        p3d_hud_text(text_cstr_ptr(w_txt), 974, 646, 15, 1, 250, 252, 255)
+        p3d_hud_text(text_cstr_ptr(hint), 974, 672, 10, 0, 170, 190, 214)
+    }
 
     // Event Banner (shatter / catch / slice / relic pick)
     if len(w.flash_msg) > 0 {
-        let _ = unsafe { p3d_hud_rect(430, 118, 420, 42, 18, 24, 38, 210, 10, 1) }
-        let _ = unsafe { p3d_hud_text(text_cstr_ptr(w.flash_msg), 456, 130, 16, 1, 255, 226, 98) }
+        unsafe {
+            p3d_hud_rect(430, 118, 420, 42, 18, 24, 38, 210, 10, 1)
+            p3d_hud_text(text_cstr_ptr(w.flash_msg), 456, 130, 16, 1, 255, 226, 98)
+        }
     }
     if w.phase == core.PHASE_RELIC {
-        let _ = unsafe { p3d_hud_rect(320, 260, 640, 160, 12, 18, 30, 232, 14, 2) }
-        let _ = unsafe { p3d_hud_text(text_cstr_ptr("ARENA CLEARED — CHOOSE CHRONO RELIC (PRESS 1 / 2 / 3)"), 360, 282, 16, 1, 130, 236, 255) }
-        let _ = unsafe { p3d_hud_text(text_cstr_ptr("[1] PRISM EDGE (+1 Max HP, Full Heal)   [2] GLASS AEGIS (+1 Shield)   [3] CHRONO BURST (+500 Score)"), 345, 332, 13, 0, 235, 242, 252) }
+        unsafe {
+            p3d_hud_rect(320, 260, 640, 160, 12, 18, 30, 232, 14, 2)
+            p3d_hud_text(text_cstr_ptr("ARENA CLEARED — CHOOSE CHRONO RELIC (PRESS 1 / 2 / 3)"), 360, 282, 16, 1, 130, 236, 255)
+            p3d_hud_text(text_cstr_ptr("[1] PRISM EDGE (+1 Max HP, Full Heal)   [2] GLASS AEGIS (+1 Shield)   [3] CHRONO BURST (+500 Score)"), 345, 332, 13, 0, 235, 242, 252)
+        }
     }
 }
 
@@ -173,7 +184,7 @@ pub fn main() Int {
     // Live 60 FPS interactive desktop loop
     var bot_on = false
     while unsafe { p3d_should_close() } == 0 {
-        let _ = unsafe { p3d_poll_events() }
+        unsafe { p3d_poll_events() }
         if unsafe { p3d_consume_toggle_bot() } != 0 {
             bot_on = !bot_on
         }
@@ -204,7 +215,7 @@ pub fn main() Int {
         let boxes = core.prism_emit_scene_boxes(w)
         let nbox = len(boxes) / 12
         draw_hud(w, bot_on, gpu_name)
-        let _ = unsafe {
+        unsafe {
             p3d_present(
                 list_data_ptr(boxes), nbox,
                 w.player.x, 1.58, w.player.z,
@@ -212,8 +223,8 @@ pub fn main() Int {
                 w.time_scale, w.player.flash, w.player.recoil,
                 w.player.weapon,
             )
+            p3d_sleep_ms(16)
         }
-        let _ = unsafe { p3d_sleep_ms(16) }
     }
     0
 }

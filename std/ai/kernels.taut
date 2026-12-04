@@ -101,7 +101,7 @@ pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p Gp
         let ss = gpu_fma(v0, v0, gpu_fma(v1, v1, gpu_fma(v2, v2, gpu_fma(v3, v3, gpu_fma(v4, v4, gpu_fma(v5, v5, gpu_fma(v6, v6, v7 * v7)))))))
         let sg_sum = gpu_simd_sum(ss)
         if lane == 0 { sh[sg] = sg_sum }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let partial = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
         let inv = gpu_rsqrt(gpu_simd_sum(partial) * (0.00048828125 as Float32) + p.f0)
         out[b0] = v0 * inv * w[tid]
@@ -122,7 +122,7 @@ pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p Gp
         }
         let sg_sum = gpu_simd_sum(ss)
         if lane == 0 { sh[sg] = sg_sum }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         let partial = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
         let total = gpu_simd_sum(partial)
@@ -156,7 +156,7 @@ pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], 
     }
     let sg_sum = gpu_simd_sum(ss)
     if lane == 0 { sh[sg] = sg_sum }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     let partial = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
     let total = gpu_simd_sum(partial)
@@ -299,8 +299,8 @@ pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32],
     let blk_end = blk_start + bps
     let sg_m = sg * 16
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
 
     let b_row = tid >> 3
     let b_q = (tid & 7) << 1
@@ -346,29 +346,29 @@ pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32],
             sb[sbp + 2] = 0.0 as Float16
             sb[sbp + 3] = 0.0 as Float16
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if m0 + sg_m < m_dim {
             var kk = 0
             while kk < 32 {
-                let _ = gpu_mma_load_a(0, sa, ((sg_m + 0) << 5) + kk, 32, 0)
-                let _ = gpu_mma_load_a(1, sa, ((sg_m + 8) << 5) + kk, 32, 0)
-                let _ = gpu_mma_load_b(0, sb, kk, 32, 1)
-                let _ = gpu_mma_load_b(1, sb, 256 + kk, 32, 1)
-                let _ = gpu_mma_mad(0, 0, 0); let _ = gpu_mma_mad(1, 0, 1)
-                let _ = gpu_mma_mad(2, 1, 0); let _ = gpu_mma_mad(3, 1, 1)
+                gpu_mma_load_a(0, sa, ((sg_m + 0) << 5) + kk, 32, 0)
+                gpu_mma_load_a(1, sa, ((sg_m + 8) << 5) + kk, 32, 0)
+                gpu_mma_load_b(0, sb, kk, 32, 1)
+                gpu_mma_load_b(1, sb, 256 + kk, 32, 1)
+                gpu_mma_mad(0, 0, 0); gpu_mma_mad(1, 0, 1)
+                gpu_mma_mad(2, 1, 0); gpu_mma_mad(3, 1, 1)
                 kk += 8
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         blk += 1
     }
 
-    let _ = gpu_mma_store_sh(0, sh_out, (sg_m + 0) * 16 + 0, 16)
-    let _ = gpu_mma_store_sh(1, sh_out, (sg_m + 0) * 16 + 8, 16)
-    let _ = gpu_mma_store_sh(2, sh_out, (sg_m + 8) * 16 + 0, 16)
-    let _ = gpu_mma_store_sh(3, sh_out, (sg_m + 8) * 16 + 8, 16)
-    let _ = gpu_barrier()
+    gpu_mma_store_sh(0, sh_out, (sg_m + 0) * 16 + 0, 16)
+    gpu_mma_store_sh(1, sh_out, (sg_m + 0) * 16 + 8, 16)
+    gpu_mma_store_sh(2, sh_out, (sg_m + 8) * 16 + 0, 16)
+    gpu_mma_store_sh(3, sh_out, (sg_m + 8) * 16 + 8, 16)
+    gpu_barrier()
 
     let out_base = split_id * (m_dim * n_dim)
     let add_o = (p.p3 as Int) != 0 && k_splits <= 1
@@ -435,8 +435,8 @@ pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
     let sg_n = sg * 16
     let has_hi_m = (m_dim - m0) > 8
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
 
     let a_row = tid >> 3
     let a_col = (tid & 7) << 2
@@ -484,31 +484,31 @@ pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
                 zi += 1
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         var kk = 0
         while kk < 32 {
-            let _ = gpu_mma_load_a(0, sa, kk, 32, 0)
-            let _ = gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
-            let _ = gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
-            let _ = gpu_mma_mad(0, 0, 0)
-            let _ = gpu_mma_mad(1, 0, 1)
+            gpu_mma_load_a(0, sa, kk, 32, 0)
+            gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
+            gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
+            gpu_mma_mad(0, 0, 0)
+            gpu_mma_mad(1, 0, 1)
             if has_hi_m {
-                let _ = gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
-                let _ = gpu_mma_mad(2, 1, 0)
-                let _ = gpu_mma_mad(3, 1, 1)
+                gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
+                gpu_mma_mad(2, 1, 0)
+                gpu_mma_mad(3, 1, 1)
             }
             kk += 8
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         blk += 1
     }
 
-    let _ = gpu_mma_store_sh(0, sh_out, sg_n, 64)
-    let _ = gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
-    let _ = gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
-    let _ = gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
-    let _ = gpu_barrier()
+    gpu_mma_store_sh(0, sh_out, sg_n, 64)
+    gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
+    gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
+    gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
+    gpu_barrier()
 
     let out_base = split_id * (m_dim * n_dim)
     let add_o = (p.p3 as Int) != 0 && k_splits <= 1
@@ -1081,7 +1081,7 @@ pub fn k_argmax_stage1(
     }
     sh_v[tid] = best_v
     sh_i[tid] = best_i as Float32
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     var s = 128
     while s > 0 {
@@ -1091,7 +1091,7 @@ pub fn k_argmax_stage1(
                 sh_i[tid] = sh_i[tid + s]
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         s = s / 2
     }
     if tid == 0 {
@@ -1121,7 +1121,7 @@ pub fn k_argmax_stage2(
         sh_v[tid] = -1000000000.0 as Float32
         sh_i[tid] = 0.0 as Float32
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
     var s = 128
     while s > 0 {
         if tid < s {
@@ -1130,7 +1130,7 @@ pub fn k_argmax_stage2(
                 sh_i[tid] = sh_i[tid + s]
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         s = s / 2
     }
     if tid == 0 {
@@ -2378,8 +2378,8 @@ pub fn k_q4_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
     let sg_n = sg * 16
     let has_hi_m = (m_dim - m0) > 8
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
 
     let a_row = tid >> 3
     let a_col = (tid & 7) << 2
@@ -2433,31 +2433,31 @@ pub fn k_q4_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
                 zi += 1
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         var kk = 0
         while kk < 32 {
-            let _ = gpu_mma_load_a(0, sa, kk, 32, 0)
-            let _ = gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
-            let _ = gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
-            let _ = gpu_mma_mad(0, 0, 0)
-            let _ = gpu_mma_mad(1, 0, 1)
+            gpu_mma_load_a(0, sa, kk, 32, 0)
+            gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
+            gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
+            gpu_mma_mad(0, 0, 0)
+            gpu_mma_mad(1, 0, 1)
             if has_hi_m {
-                let _ = gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
-                let _ = gpu_mma_mad(2, 1, 0)
-                let _ = gpu_mma_mad(3, 1, 1)
+                gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
+                gpu_mma_mad(2, 1, 0)
+                gpu_mma_mad(3, 1, 1)
             }
             kk += 8
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         blk += 1
     }
 
-    let _ = gpu_mma_store_sh(0, sh_out, sg_n, 64)
-    let _ = gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
-    let _ = gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
-    let _ = gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
-    let _ = gpu_barrier()
+    gpu_mma_store_sh(0, sh_out, sg_n, 64)
+    gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
+    gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
+    gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
+    gpu_barrier()
 
     let out_base = split_id * (m_dim * n_dim)
     let add_o = (p.p3 as Int) != 0 && k_splits <= 1
@@ -2502,8 +2502,8 @@ pub fn k_q4_1_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
     let sg_n = sg * 16
     let has_hi_m = (m_dim - m0) > 8
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
 
     let a_row = tid >> 3
     let a_col = (tid & 7) << 2
@@ -2558,31 +2558,31 @@ pub fn k_q4_1_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
                 zi += 1
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         var kk = 0
         while kk < 32 {
-            let _ = gpu_mma_load_a(0, sa, kk, 32, 0)
-            let _ = gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
-            let _ = gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
-            let _ = gpu_mma_mad(0, 0, 0)
-            let _ = gpu_mma_mad(1, 0, 1)
+            gpu_mma_load_a(0, sa, kk, 32, 0)
+            gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
+            gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
+            gpu_mma_mad(0, 0, 0)
+            gpu_mma_mad(1, 0, 1)
             if has_hi_m {
-                let _ = gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
-                let _ = gpu_mma_mad(2, 1, 0)
-                let _ = gpu_mma_mad(3, 1, 1)
+                gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
+                gpu_mma_mad(2, 1, 0)
+                gpu_mma_mad(3, 1, 1)
             }
             kk += 8
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         blk += 1
     }
 
-    let _ = gpu_mma_store_sh(0, sh_out, sg_n, 64)
-    let _ = gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
-    let _ = gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
-    let _ = gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
-    let _ = gpu_barrier()
+    gpu_mma_store_sh(0, sh_out, sg_n, 64)
+    gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
+    gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
+    gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
+    gpu_barrier()
 
     let out_base = split_id * (m_dim * n_dim)
     let add_o = (p.p3 as Int) != 0 && k_splits <= 1
@@ -2669,7 +2669,7 @@ pub fn k_rope_gqa_decode(
             vc[cbase + idx0] = v0
             vc[cbase + idx1] = v1
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if sg < group_ratio {
             let h = kvh * group_ratio + sg
@@ -2777,7 +2777,7 @@ pub fn k_q4_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
                 }
                 t += 4
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
 
             let blk = bk0 + blk_off
             if row < n_dim && blk < nb {
@@ -2838,7 +2838,7 @@ pub fn k_q4_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
                     a7 = a7 + (s7 as Float32)
                 }
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
             bk0 += 8
         }
 
@@ -2913,7 +2913,7 @@ pub fn k_q4_1_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
                 }
                 t += 4
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
 
             let blk = bk0 + blk_off
             if row < n_dim && blk < nb {
@@ -2974,7 +2974,7 @@ pub fn k_q4_1_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
                     a7 = a7 + (s7 as Float32)
                 }
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
             bk0 += 8
         }
 
@@ -3048,7 +3048,7 @@ pub fn k_q8_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
                 }
                 t += 4
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
 
             let blk = bk0 + blk_off
             if row < n_dim && blk < nb {
@@ -3105,7 +3105,7 @@ pub fn k_q8_0_gemm_small_b(w List[UInt16], x List[Float16], inout out List[Float
                     a7 = a7 + (s7 as Float32)
                 }
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
             bk0 += 8
         }
 
@@ -3162,7 +3162,7 @@ pub fn k_moe_topk_router(
         sh_prob[tid] = -1000000000.0 as Float32
         sh_sel[tid] = -1000000000.0 as Float32
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if tid == 0 {
         if mode == 0 {
@@ -3222,7 +3222,7 @@ pub fn k_moe_topk_router(
             k += 1
         }
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if tid < top_k && tid < 16 {
         let obase = row * top_k + tid

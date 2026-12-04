@@ -118,7 +118,7 @@ pure fn parse_openui_string(s Text, pos Int, end Int) ParseExprRes {
         }
     }
     // Unterminated string (common on partial streaming line)
-    let _ = tb.finish()
+    tb.finish()
     parse_err_expr(pos)
 }
 

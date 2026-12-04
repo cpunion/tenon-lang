@@ -63,83 +63,83 @@ pub record Console {
 
 impl Console {
     pub fn print(s Text) {
-        let _ = sys_write_stdout(s)
+        sys_write_stdout(s)
     }
 
     pub fn print(first Text, ...rest Text) {
-        let _ = sys_write_stdout(io_join_space(first, rest))
+        sys_write_stdout(io_join_space(first, rest))
     }
 
     pub fn print(n Int) {
-        let _ = sys_write_stdout(text.int_to_text(n))
+        sys_write_stdout(text.int_to_text(n))
     }
 
     pub fn print(x Float) {
-        let _ = sys_write_stdout(float_to_text(x))
+        sys_write_stdout(float_to_text(x))
     }
 
     pub fn print(b Bool) {
-        let _ = sys_write_stdout(io_bool_text(b))
+        sys_write_stdout(io_bool_text(b))
     }
 
     pub fn println(s Text) {
-        let _ = sys_write_stdout(s ++ "\n")
+        sys_write_stdout(s ++ "\n")
     }
 
     pub fn println(first Text, ...rest Text) {
-        let _ = sys_write_stdout(io_join_space(first, rest) ++ "\n")
+        sys_write_stdout(io_join_space(first, rest) ++ "\n")
     }
 
     pub fn println(n Int) {
-        let _ = sys_write_stdout(text.int_to_text(n) ++ "\n")
+        sys_write_stdout(text.int_to_text(n) ++ "\n")
     }
 
     pub fn println(x Float) {
-        let _ = sys_write_stdout(float_to_text(x) ++ "\n")
+        sys_write_stdout(float_to_text(x) ++ "\n")
     }
 
     pub fn println(b Bool) {
-        let _ = sys_write_stdout(io_bool_text(b) ++ "\n")
+        sys_write_stdout(io_bool_text(b) ++ "\n")
     }
 
     pub fn eprint(s Text) {
-        let _ = sys_write_stderr(s)
+        sys_write_stderr(s)
     }
 
     pub fn eprint(first Text, ...rest Text) {
-        let _ = sys_write_stderr(io_join_space(first, rest))
+        sys_write_stderr(io_join_space(first, rest))
     }
 
     pub fn eprint(n Int) {
-        let _ = sys_write_stderr(text.int_to_text(n))
+        sys_write_stderr(text.int_to_text(n))
     }
 
     pub fn eprint(x Float) {
-        let _ = sys_write_stderr(float_to_text(x))
+        sys_write_stderr(float_to_text(x))
     }
 
     pub fn eprint(b Bool) {
-        let _ = sys_write_stderr(io_bool_text(b))
+        sys_write_stderr(io_bool_text(b))
     }
 
     pub fn eprintln(s Text) {
-        let _ = sys_write_stderr(s ++ "\n")
+        sys_write_stderr(s ++ "\n")
     }
 
     pub fn eprintln(first Text, ...rest Text) {
-        let _ = sys_write_stderr(io_join_space(first, rest) ++ "\n")
+        sys_write_stderr(io_join_space(first, rest) ++ "\n")
     }
 
     pub fn eprintln(n Int) {
-        let _ = sys_write_stderr(text.int_to_text(n) ++ "\n")
+        sys_write_stderr(text.int_to_text(n) ++ "\n")
     }
 
     pub fn eprintln(x Float) {
-        let _ = sys_write_stderr(float_to_text(x) ++ "\n")
+        sys_write_stderr(float_to_text(x) ++ "\n")
     }
 
     pub fn eprintln(b Bool) {
-        let _ = sys_write_stderr(io_bool_text(b) ++ "\n")
+        sys_write_stderr(io_bool_text(b) ++ "\n")
     }
 
     pub fn read_line() Option[Text] {
@@ -156,7 +156,7 @@ pub fn print(s Text) {
 }
 
 pub fn print(first Text, ...rest Text) {
-    let _ = sys_write_stdout(io_join_space(first, rest))
+    sys_write_stdout(io_join_space(first, rest))
 }
 
 pub fn print(n Int) {
@@ -176,7 +176,7 @@ pub fn println(s Text) {
 }
 
 pub fn println(first Text, ...rest Text) {
-    let _ = sys_write_stdout(io_join_space(first, rest) ++ "\n")
+    sys_write_stdout(io_join_space(first, rest) ++ "\n")
 }
 
 pub fn println(n Int) {
@@ -196,7 +196,7 @@ pub fn eprint(s Text) {
 }
 
 pub fn eprint(first Text, ...rest Text) {
-    let _ = sys_write_stderr(io_join_space(first, rest))
+    sys_write_stderr(io_join_space(first, rest))
 }
 
 pub fn eprint(n Int) {
@@ -216,7 +216,7 @@ pub fn eprintln(s Text) {
 }
 
 pub fn eprintln(first Text, ...rest Text) {
-    let _ = sys_write_stderr(io_join_space(first, rest) ++ "\n")
+    sys_write_stderr(io_join_space(first, rest) ++ "\n")
 }
 
 pub fn eprintln(n Int) {

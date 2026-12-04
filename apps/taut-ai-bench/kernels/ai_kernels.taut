@@ -107,7 +107,7 @@ pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p Gp
     }
     let sg_sum = gpu_simd_sum(ss)
     if lane == 0 { sh[sg] = sg_sum }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if sg == 0 {
         let partial = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
@@ -116,7 +116,7 @@ pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p Gp
             sh[0] = gpu_rsqrt(total / (d as Float32) + p.f0)
         }
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     let inv = sh[0]
     var k = tid
@@ -146,7 +146,7 @@ pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], 
     }
     let sg_sum = gpu_simd_sum(ss)
     if lane == 0 { sh[sg] = sg_sum }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if sg == 0 {
         let partial = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
@@ -155,7 +155,7 @@ pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], 
             sh[0] = gpu_rsqrt(total / (d as Float32) + p.f0)
         }
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     let inv = sh[0]
     var k = tid
@@ -240,8 +240,8 @@ pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32],
     let blk_end = blk_start + bps
     let sg_m = sg * 16
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
 
     let b_row = tid >> 3
     let b_q = (tid & 7) << 1
@@ -287,29 +287,29 @@ pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32],
             sb[sbp + 2] = 0.0 as Float16
             sb[sbp + 3] = 0.0 as Float16
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if m0 + sg_m < m_dim {
             var kk = 0
             while kk < 32 {
-                let _ = gpu_mma_load_a(0, sa, ((sg_m + 0) << 5) + kk, 32, 0)
-                let _ = gpu_mma_load_a(1, sa, ((sg_m + 8) << 5) + kk, 32, 0)
-                let _ = gpu_mma_load_b(0, sb, kk, 32, 1)
-                let _ = gpu_mma_load_b(1, sb, 256 + kk, 32, 1)
-                let _ = gpu_mma_mad(0, 0, 0); let _ = gpu_mma_mad(1, 0, 1)
-                let _ = gpu_mma_mad(2, 1, 0); let _ = gpu_mma_mad(3, 1, 1)
+                gpu_mma_load_a(0, sa, ((sg_m + 0) << 5) + kk, 32, 0)
+                gpu_mma_load_a(1, sa, ((sg_m + 8) << 5) + kk, 32, 0)
+                gpu_mma_load_b(0, sb, kk, 32, 1)
+                gpu_mma_load_b(1, sb, 256 + kk, 32, 1)
+                gpu_mma_mad(0, 0, 0); gpu_mma_mad(1, 0, 1)
+                gpu_mma_mad(2, 1, 0); gpu_mma_mad(3, 1, 1)
                 kk += 8
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         blk += 1
     }
 
-    let _ = gpu_mma_store_sh(0, sh_out, (sg_m + 0) * 16 + 0, 16)
-    let _ = gpu_mma_store_sh(1, sh_out, (sg_m + 0) * 16 + 8, 16)
-    let _ = gpu_mma_store_sh(2, sh_out, (sg_m + 8) * 16 + 0, 16)
-    let _ = gpu_mma_store_sh(3, sh_out, (sg_m + 8) * 16 + 8, 16)
-    let _ = gpu_barrier()
+    gpu_mma_store_sh(0, sh_out, (sg_m + 0) * 16 + 0, 16)
+    gpu_mma_store_sh(1, sh_out, (sg_m + 0) * 16 + 8, 16)
+    gpu_mma_store_sh(2, sh_out, (sg_m + 8) * 16 + 0, 16)
+    gpu_mma_store_sh(3, sh_out, (sg_m + 8) * 16 + 8, 16)
+    gpu_barrier()
 
     let out_base = split_id * (m_dim * n_dim)
     let add_o = (p.p3 as Int) != 0 && k_splits <= 1
@@ -376,8 +376,8 @@ pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
     let sg_n = sg * 16
     let has_hi_m = (m_dim - m0) > 8
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
 
     let a_row = tid >> 3
     let a_col = (tid & 7) << 2
@@ -425,31 +425,31 @@ pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
                 zi += 1
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         var kk = 0
         while kk < 32 {
-            let _ = gpu_mma_load_a(0, sa, kk, 32, 0)
-            let _ = gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
-            let _ = gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
-            let _ = gpu_mma_mad(0, 0, 0)
-            let _ = gpu_mma_mad(1, 0, 1)
+            gpu_mma_load_a(0, sa, kk, 32, 0)
+            gpu_mma_load_b(0, sb, ((sg_n + 0) << 5) + kk, 32, 1)
+            gpu_mma_load_b(1, sb, ((sg_n + 8) << 5) + kk, 32, 1)
+            gpu_mma_mad(0, 0, 0)
+            gpu_mma_mad(1, 0, 1)
             if has_hi_m {
-                let _ = gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
-                let _ = gpu_mma_mad(2, 1, 0)
-                let _ = gpu_mma_mad(3, 1, 1)
+                gpu_mma_load_a(1, sa, 256 + kk, 32, 0)
+                gpu_mma_mad(2, 1, 0)
+                gpu_mma_mad(3, 1, 1)
             }
             kk += 8
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         blk += 1
     }
 
-    let _ = gpu_mma_store_sh(0, sh_out, sg_n, 64)
-    let _ = gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
-    let _ = gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
-    let _ = gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
-    let _ = gpu_barrier()
+    gpu_mma_store_sh(0, sh_out, sg_n, 64)
+    gpu_mma_store_sh(1, sh_out, sg_n + 8, 64)
+    gpu_mma_store_sh(2, sh_out, 512 + sg_n, 64)
+    gpu_mma_store_sh(3, sh_out, 512 + sg_n + 8, 64)
+    gpu_barrier()
 
     let out_base = split_id * (m_dim * n_dim)
     let add_o = (p.p3 as Int) != 0 && k_splits <= 1
@@ -1022,7 +1022,7 @@ pub fn k_argmax_stage1(
     }
     sh_v[tid] = best_v
     sh_i[tid] = best_i as Float32
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     var s = 128
     while s > 0 {
@@ -1032,7 +1032,7 @@ pub fn k_argmax_stage1(
                 sh_i[tid] = sh_i[tid + s]
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         s = s / 2
     }
     if tid == 0 {
@@ -1062,7 +1062,7 @@ pub fn k_argmax_stage2(
         sh_v[tid] = -1000000000.0 as Float32
         sh_i[tid] = 0.0 as Float32
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
     var s = 128
     while s > 0 {
         if tid < s {
@@ -1071,7 +1071,7 @@ pub fn k_argmax_stage2(
                 sh_i[tid] = sh_i[tid + s]
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         s = s / 2
     }
     if tid == 0 {
@@ -1468,7 +1468,7 @@ pub fn k_moe_topk_router(
         sh_prob[tid] = -1000000000.0 as Float32
         sh_sel[tid] = -1000000000.0 as Float32
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if tid == 0 {
         if mode == 0 {
@@ -1528,7 +1528,7 @@ pub fn k_moe_topk_router(
             k += 1
         }
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if tid < top_k && tid < 16 {
         let obase = row * top_k + tid
@@ -1592,10 +1592,10 @@ pub fn k_gemm_f16_tiled(
         let b_z = z * n_dim * k_dim
         let o_z = z * m_dim * n_dim
 
-        let _ = gpu_mma_zero(0);  let _ = gpu_mma_zero(1);  let _ = gpu_mma_zero(2);  let _ = gpu_mma_zero(3)
-        let _ = gpu_mma_zero(4);  let _ = gpu_mma_zero(5);  let _ = gpu_mma_zero(6);  let _ = gpu_mma_zero(7)
-        let _ = gpu_mma_zero(8);  let _ = gpu_mma_zero(9);  let _ = gpu_mma_zero(10); let _ = gpu_mma_zero(11)
-        let _ = gpu_mma_zero(12); let _ = gpu_mma_zero(13); let _ = gpu_mma_zero(14); let _ = gpu_mma_zero(15)
+        gpu_mma_zero(0);  gpu_mma_zero(1);  gpu_mma_zero(2);  gpu_mma_zero(3)
+        gpu_mma_zero(4);  gpu_mma_zero(5);  gpu_mma_zero(6);  gpu_mma_zero(7)
+        gpu_mma_zero(8);  gpu_mma_zero(9);  gpu_mma_zero(10); gpu_mma_zero(11)
+        gpu_mma_zero(12); gpu_mma_zero(13); gpu_mma_zero(14); gpu_mma_zero(15)
 
         let a0 = a_z + (m0 + 0) * k_dim
         let a1 = a_z + (m0 + 8) * k_dim
@@ -1608,18 +1608,18 @@ pub fn k_gemm_f16_tiled(
 
         var kk = 0
         while kk < k_dim {
-            let _ = gpu_mma_load_a(0, a, a0 + kk, k_dim, 0)
-            let _ = gpu_mma_load_a(1, a, a1 + kk, k_dim, 0)
-            let _ = gpu_mma_load_a(2, a, a2 + kk, k_dim, 0)
-            let _ = gpu_mma_load_a(3, a, a3 + kk, k_dim, 0)
-            let _ = gpu_mma_load_b(0, b, b0 + kk, k_dim, 1)
-            let _ = gpu_mma_load_b(1, b, b1 + kk, k_dim, 1)
-            let _ = gpu_mma_load_b(2, b, b2 + kk, k_dim, 1)
-            let _ = gpu_mma_load_b(3, b, b3 + kk, k_dim, 1)
-            let _ = gpu_mma_mad(0, 0, 0);  let _ = gpu_mma_mad(1, 0, 1);  let _ = gpu_mma_mad(2, 0, 2);  let _ = gpu_mma_mad(3, 0, 3)
-            let _ = gpu_mma_mad(4, 1, 0);  let _ = gpu_mma_mad(5, 1, 1);  let _ = gpu_mma_mad(6, 1, 2);  let _ = gpu_mma_mad(7, 1, 3)
-            let _ = gpu_mma_mad(8, 2, 0);  let _ = gpu_mma_mad(9, 2, 1);  let _ = gpu_mma_mad(10, 2, 2); let _ = gpu_mma_mad(11, 2, 3)
-            let _ = gpu_mma_mad(12, 3, 0); let _ = gpu_mma_mad(13, 3, 1); let _ = gpu_mma_mad(14, 3, 2); let _ = gpu_mma_mad(15, 3, 3)
+            gpu_mma_load_a(0, a, a0 + kk, k_dim, 0)
+            gpu_mma_load_a(1, a, a1 + kk, k_dim, 0)
+            gpu_mma_load_a(2, a, a2 + kk, k_dim, 0)
+            gpu_mma_load_a(3, a, a3 + kk, k_dim, 0)
+            gpu_mma_load_b(0, b, b0 + kk, k_dim, 1)
+            gpu_mma_load_b(1, b, b1 + kk, k_dim, 1)
+            gpu_mma_load_b(2, b, b2 + kk, k_dim, 1)
+            gpu_mma_load_b(3, b, b3 + kk, k_dim, 1)
+            gpu_mma_mad(0, 0, 0);  gpu_mma_mad(1, 0, 1);  gpu_mma_mad(2, 0, 2);  gpu_mma_mad(3, 0, 3)
+            gpu_mma_mad(4, 1, 0);  gpu_mma_mad(5, 1, 1);  gpu_mma_mad(6, 1, 2);  gpu_mma_mad(7, 1, 3)
+            gpu_mma_mad(8, 2, 0);  gpu_mma_mad(9, 2, 1);  gpu_mma_mad(10, 2, 2); gpu_mma_mad(11, 2, 3)
+            gpu_mma_mad(12, 3, 0); gpu_mma_mad(13, 3, 1); gpu_mma_mad(14, 3, 2); gpu_mma_mad(15, 3, 3)
             kk += 8
         }
 
@@ -1633,27 +1633,27 @@ pub fn k_gemm_f16_tiled(
         var mi = 0
         while mi < 4 {
             if mi == 0 {
-                let _ = gpu_mma_store_sh(0, sh_out, sg_sh + 0, 32)
-                let _ = gpu_mma_store_sh(1, sh_out, sg_sh + 8, 32)
-                let _ = gpu_mma_store_sh(2, sh_out, sg_sh + 16, 32)
-                let _ = gpu_mma_store_sh(3, sh_out, sg_sh + 24, 32)
+                gpu_mma_store_sh(0, sh_out, sg_sh + 0, 32)
+                gpu_mma_store_sh(1, sh_out, sg_sh + 8, 32)
+                gpu_mma_store_sh(2, sh_out, sg_sh + 16, 32)
+                gpu_mma_store_sh(3, sh_out, sg_sh + 24, 32)
             } else if mi == 1 {
-                let _ = gpu_mma_store_sh(4, sh_out, sg_sh + 0, 32)
-                let _ = gpu_mma_store_sh(5, sh_out, sg_sh + 8, 32)
-                let _ = gpu_mma_store_sh(6, sh_out, sg_sh + 16, 32)
-                let _ = gpu_mma_store_sh(7, sh_out, sg_sh + 24, 32)
+                gpu_mma_store_sh(4, sh_out, sg_sh + 0, 32)
+                gpu_mma_store_sh(5, sh_out, sg_sh + 8, 32)
+                gpu_mma_store_sh(6, sh_out, sg_sh + 16, 32)
+                gpu_mma_store_sh(7, sh_out, sg_sh + 24, 32)
             } else if mi == 2 {
-                let _ = gpu_mma_store_sh(8, sh_out, sg_sh + 0, 32)
-                let _ = gpu_mma_store_sh(9, sh_out, sg_sh + 8, 32)
-                let _ = gpu_mma_store_sh(10, sh_out, sg_sh + 16, 32)
-                let _ = gpu_mma_store_sh(11, sh_out, sg_sh + 24, 32)
+                gpu_mma_store_sh(8, sh_out, sg_sh + 0, 32)
+                gpu_mma_store_sh(9, sh_out, sg_sh + 8, 32)
+                gpu_mma_store_sh(10, sh_out, sg_sh + 16, 32)
+                gpu_mma_store_sh(11, sh_out, sg_sh + 24, 32)
             } else {
-                let _ = gpu_mma_store_sh(12, sh_out, sg_sh + 0, 32)
-                let _ = gpu_mma_store_sh(13, sh_out, sg_sh + 8, 32)
-                let _ = gpu_mma_store_sh(14, sh_out, sg_sh + 16, 32)
-                let _ = gpu_mma_store_sh(15, sh_out, sg_sh + 24, 32)
+                gpu_mma_store_sh(12, sh_out, sg_sh + 0, 32)
+                gpu_mma_store_sh(13, sh_out, sg_sh + 8, 32)
+                gpu_mma_store_sh(14, sh_out, sg_sh + 16, 32)
+                gpu_mma_store_sh(15, sh_out, sg_sh + 24, 32)
             }
-            let _ = gpu_simd_barrier()
+            gpu_simd_barrier()
             let r_base = m0 + mi * 8
             var r = 0
             while r < 8 {
@@ -1665,7 +1665,7 @@ pub fn k_gemm_f16_tiled(
                 }
                 r += 1
             }
-            let _ = gpu_simd_barrier()
+            gpu_simd_barrier()
             mi += 1
         }
     }
@@ -1698,8 +1698,8 @@ pub fn k_gemm_f16_small(
         let b_z = z * n_dim * k_dim
         let o_z = z * m_dim * n_dim
 
-        let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-        let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
+        gpu_mma_zero(0); gpu_mma_zero(1)
+        gpu_mma_zero(2); gpu_mma_zero(3)
         let a0 = a_z + (m0 + 0) * k_dim
         let a1 = a_z + (m0 + 8) * k_dim
         let b0 = b_z + (n0 + 0) * k_dim
@@ -1707,21 +1707,21 @@ pub fn k_gemm_f16_small(
 
         var kk = 0
         while kk < k_dim {
-            let _ = gpu_mma_load_a(0, a, a0 + kk, k_dim, 0)
-            let _ = gpu_mma_load_a(1, a, a1 + kk, k_dim, 0)
-            let _ = gpu_mma_load_b(0, b, b0 + kk, k_dim, 1)
-            let _ = gpu_mma_load_b(1, b, b1 + kk, k_dim, 1)
-            let _ = gpu_mma_mad(0, 0, 0); let _ = gpu_mma_mad(1, 0, 1)
-            let _ = gpu_mma_mad(2, 1, 0); let _ = gpu_mma_mad(3, 1, 1)
+            gpu_mma_load_a(0, a, a0 + kk, k_dim, 0)
+            gpu_mma_load_a(1, a, a1 + kk, k_dim, 0)
+            gpu_mma_load_b(0, b, b0 + kk, k_dim, 1)
+            gpu_mma_load_b(1, b, b1 + kk, k_dim, 1)
+            gpu_mma_mad(0, 0, 0); gpu_mma_mad(1, 0, 1)
+            gpu_mma_mad(2, 1, 0); gpu_mma_mad(3, 1, 1)
             kk += 8
         }
 
         let my_sh = sg * 256
-        let _ = gpu_mma_store_sh(0, sh_out, my_sh + 0, 16)
-        let _ = gpu_mma_store_sh(1, sh_out, my_sh + 8, 16)
-        let _ = gpu_mma_store_sh(2, sh_out, my_sh + 128, 16)
-        let _ = gpu_mma_store_sh(3, sh_out, my_sh + 136, 16)
-        let _ = gpu_simd_barrier()
+        gpu_mma_store_sh(0, sh_out, my_sh + 0, 16)
+        gpu_mma_store_sh(1, sh_out, my_sh + 8, 16)
+        gpu_mma_store_sh(2, sh_out, my_sh + 128, 16)
+        gpu_mma_store_sh(3, sh_out, my_sh + 136, 16)
+        gpu_simd_barrier()
 
         let has_b = (p.p3 as Int) != 0
         let add_o = (p.p4 as Int) != 0
@@ -1880,7 +1880,7 @@ pub fn k_transpose_conv_w(src List[Float16], inout dst List[Float16], p GpuParam
             i += 32
         }
     }
-    let _ = gpu_simd_barrier()
+    gpu_simd_barrier()
     if oc < c_out && ic0 < c_in {
         let oc_cin = c_out * c_in
         let dst_base = oc * c_in + ic0 + lane
@@ -1942,10 +1942,10 @@ pub fn k_conv2d_nhwc_direct(
     let tx0 = gpu_group_id_y() * 8
     let n0 = gpu_group_id_x() * 64 + (sg & 1) * 32
 
-    let _ = gpu_mma_zero(0);  let _ = gpu_mma_zero(1);  let _ = gpu_mma_zero(2);  let _ = gpu_mma_zero(3)
-    let _ = gpu_mma_zero(4);  let _ = gpu_mma_zero(5);  let _ = gpu_mma_zero(6);  let _ = gpu_mma_zero(7)
-    let _ = gpu_mma_zero(8);  let _ = gpu_mma_zero(9);  let _ = gpu_mma_zero(10); let _ = gpu_mma_zero(11)
-    let _ = gpu_mma_zero(12); let _ = gpu_mma_zero(13); let _ = gpu_mma_zero(14); let _ = gpu_mma_zero(15)
+    gpu_mma_zero(0);  gpu_mma_zero(1);  gpu_mma_zero(2);  gpu_mma_zero(3)
+    gpu_mma_zero(4);  gpu_mma_zero(5);  gpu_mma_zero(6);  gpu_mma_zero(7)
+    gpu_mma_zero(8);  gpu_mma_zero(9);  gpu_mma_zero(10); gpu_mma_zero(11)
+    gpu_mma_zero(12); gpu_mma_zero(13); gpu_mma_zero(14); gpu_mma_zero(15)
 
     let row_stride = w_pad * c_in
     let step_row = stride * row_stride
@@ -1963,18 +1963,18 @@ pub fn k_conv2d_nhwc_direct(
             let r3 = r2 + step_row
             var kk = 0
             while kk < c_in {
-                let _ = gpu_mma_load_a(0, inp, r0 + kk, pix_stride, 0)
-                let _ = gpu_mma_load_a(1, inp, r1 + kk, pix_stride, 0)
-                let _ = gpu_mma_load_a(2, inp, r2 + kk, pix_stride, 0)
-                let _ = gpu_mma_load_a(3, inp, r3 + kk, pix_stride, 0)
-                let _ = gpu_mma_load_b(0, w, wk + 0 * c_in + kk, c_in, 1)
-                let _ = gpu_mma_load_b(1, w, wk + 8 * c_in + kk, c_in, 1)
-                let _ = gpu_mma_load_b(2, w, wk + 16 * c_in + kk, c_in, 1)
-                let _ = gpu_mma_load_b(3, w, wk + 24 * c_in + kk, c_in, 1)
-                let _ = gpu_mma_mad(0, 0, 0);  let _ = gpu_mma_mad(1, 0, 1);  let _ = gpu_mma_mad(2, 0, 2);  let _ = gpu_mma_mad(3, 0, 3)
-                let _ = gpu_mma_mad(4, 1, 0);  let _ = gpu_mma_mad(5, 1, 1);  let _ = gpu_mma_mad(6, 1, 2);  let _ = gpu_mma_mad(7, 1, 3)
-                let _ = gpu_mma_mad(8, 2, 0);  let _ = gpu_mma_mad(9, 2, 1);  let _ = gpu_mma_mad(10, 2, 2); let _ = gpu_mma_mad(11, 2, 3)
-                let _ = gpu_mma_mad(12, 3, 0); let _ = gpu_mma_mad(13, 3, 1); let _ = gpu_mma_mad(14, 3, 2); let _ = gpu_mma_mad(15, 3, 3)
+                gpu_mma_load_a(0, inp, r0 + kk, pix_stride, 0)
+                gpu_mma_load_a(1, inp, r1 + kk, pix_stride, 0)
+                gpu_mma_load_a(2, inp, r2 + kk, pix_stride, 0)
+                gpu_mma_load_a(3, inp, r3 + kk, pix_stride, 0)
+                gpu_mma_load_b(0, w, wk + 0 * c_in + kk, c_in, 1)
+                gpu_mma_load_b(1, w, wk + 8 * c_in + kk, c_in, 1)
+                gpu_mma_load_b(2, w, wk + 16 * c_in + kk, c_in, 1)
+                gpu_mma_load_b(3, w, wk + 24 * c_in + kk, c_in, 1)
+                gpu_mma_mad(0, 0, 0);  gpu_mma_mad(1, 0, 1);  gpu_mma_mad(2, 0, 2);  gpu_mma_mad(3, 0, 3)
+                gpu_mma_mad(4, 1, 0);  gpu_mma_mad(5, 1, 1);  gpu_mma_mad(6, 1, 2);  gpu_mma_mad(7, 1, 3)
+                gpu_mma_mad(8, 2, 0);  gpu_mma_mad(9, 2, 1);  gpu_mma_mad(10, 2, 2); gpu_mma_mad(11, 2, 3)
+                gpu_mma_mad(12, 3, 0); gpu_mma_mad(13, 3, 1); gpu_mma_mad(14, 3, 2); gpu_mma_mad(15, 3, 3)
                 kk += 8
             }
             kx += 1
@@ -1988,27 +1988,27 @@ pub fn k_conv2d_nhwc_direct(
     var mi = 0
     while mi < 4 {
         if mi == 0 {
-            let _ = gpu_mma_store_sh(0, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(1, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(2, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(3, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(0, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(1, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(2, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(3, sh_out, my_sh + 24, 32)
         } else if mi == 1 {
-            let _ = gpu_mma_store_sh(4, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(5, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(6, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(7, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(4, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(5, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(6, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(7, sh_out, my_sh + 24, 32)
         } else if mi == 2 {
-            let _ = gpu_mma_store_sh(8, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(9, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(10, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(11, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(8, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(9, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(10, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(11, sh_out, my_sh + 24, 32)
         } else {
-            let _ = gpu_mma_store_sh(12, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(13, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(14, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(15, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(12, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(13, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(14, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(15, sh_out, my_sh + 24, 32)
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
         let oy = ty0 + mi
         if oy < h_out {
             let base = (oy * w_out + tx0) * c_out + oc
@@ -2020,7 +2020,7 @@ pub fn k_conv2d_nhwc_direct(
                 px += 1
             }
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
         mi += 1
     }
 }
@@ -2102,10 +2102,10 @@ pub fn k_conv2d_h8_splittap(
     let ty0 = (sg >> 1) * 4
     let n0 = gpu_group_id_x() * 32 + (sg & 1) * 16
 
-    let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1)
-    let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
-    let _ = gpu_mma_zero(4); let _ = gpu_mma_zero(5)
-    let _ = gpu_mma_zero(6); let _ = gpu_mma_zero(7)
+    gpu_mma_zero(0); gpu_mma_zero(1)
+    gpu_mma_zero(2); gpu_mma_zero(3)
+    gpu_mma_zero(4); gpu_mma_zero(5)
+    gpu_mma_zero(6); gpu_mma_zero(7)
 
     let w_tap = c_out * c_in
     let row_st = w_pad * c_in
@@ -2117,16 +2117,16 @@ pub fn k_conv2d_h8_splittap(
 
     var kk = 0
     while kk < c_in {
-        let _ = gpu_mma_load_a(0, inp, r0 + kk, c_in, 0)
-        let _ = gpu_mma_load_a(1, inp, r1 + kk, c_in, 0)
-        let _ = gpu_mma_load_a(2, inp, r2 + kk, c_in, 0)
-        let _ = gpu_mma_load_a(3, inp, r3 + kk, c_in, 0)
-        let _ = gpu_mma_load_b(0, w, wk + 0 * c_in + kk, c_in, 1)
-        let _ = gpu_mma_load_b(1, w, wk + 8 * c_in + kk, c_in, 1)
-        let _ = gpu_mma_mad(0, 0, 0); let _ = gpu_mma_mad(1, 0, 1)
-        let _ = gpu_mma_mad(2, 1, 0); let _ = gpu_mma_mad(3, 1, 1)
-        let _ = gpu_mma_mad(4, 2, 0); let _ = gpu_mma_mad(5, 2, 1)
-        let _ = gpu_mma_mad(6, 3, 0); let _ = gpu_mma_mad(7, 3, 1)
+        gpu_mma_load_a(0, inp, r0 + kk, c_in, 0)
+        gpu_mma_load_a(1, inp, r1 + kk, c_in, 0)
+        gpu_mma_load_a(2, inp, r2 + kk, c_in, 0)
+        gpu_mma_load_a(3, inp, r3 + kk, c_in, 0)
+        gpu_mma_load_b(0, w, wk + 0 * c_in + kk, c_in, 1)
+        gpu_mma_load_b(1, w, wk + 8 * c_in + kk, c_in, 1)
+        gpu_mma_mad(0, 0, 0); gpu_mma_mad(1, 0, 1)
+        gpu_mma_mad(2, 1, 0); gpu_mma_mad(3, 1, 1)
+        gpu_mma_mad(4, 2, 0); gpu_mma_mad(5, 2, 1)
+        gpu_mma_mad(6, 3, 0); gpu_mma_mad(7, 3, 1)
         kk += 8
     }
 
@@ -2137,26 +2137,26 @@ pub fn k_conv2d_h8_splittap(
     var mi = 0
     while mi < 4 {
         if mi == 0 {
-            let _ = gpu_mma_store_sh(0, sh_out, my_sh + 0, 16)
-            let _ = gpu_mma_store_sh(1, sh_out, my_sh + 8, 16)
+            gpu_mma_store_sh(0, sh_out, my_sh + 0, 16)
+            gpu_mma_store_sh(1, sh_out, my_sh + 8, 16)
         } else if mi == 1 {
-            let _ = gpu_mma_store_sh(2, sh_out, my_sh + 0, 16)
-            let _ = gpu_mma_store_sh(3, sh_out, my_sh + 8, 16)
+            gpu_mma_store_sh(2, sh_out, my_sh + 0, 16)
+            gpu_mma_store_sh(3, sh_out, my_sh + 8, 16)
         } else if mi == 2 {
-            let _ = gpu_mma_store_sh(4, sh_out, my_sh + 0, 16)
-            let _ = gpu_mma_store_sh(5, sh_out, my_sh + 8, 16)
+            gpu_mma_store_sh(4, sh_out, my_sh + 0, 16)
+            gpu_mma_store_sh(5, sh_out, my_sh + 8, 16)
         } else {
-            let _ = gpu_mma_store_sh(6, sh_out, my_sh + 0, 16)
-            let _ = gpu_mma_store_sh(7, sh_out, my_sh + 8, 16)
+            gpu_mma_store_sh(6, sh_out, my_sh + 0, 16)
+            gpu_mma_store_sh(7, sh_out, my_sh + 8, 16)
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
         let base = p_base + (ty0 + mi) * w_dim * c_out + oc
         var px = p_lane
         while px < 8 {
             partial[base + px * c_out] = sh_out[my_sh + (px << 4) + (lane & 15)]
             px += 2
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
         mi += 1
     }
 }
@@ -2230,13 +2230,13 @@ pub fn k_layernorm_f16(
         }
         let sg1 = gpu_simd_sum(s1)
         if lane == 0 { sh[sg] = sg1 }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot = gpu_simd_sum(v)
             if lane == 0 { sh[8] = tot / (dim as Float32) }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let mean = sh[8]
 
         var s2 Float32 = 0.0 as Float32
@@ -2248,13 +2248,13 @@ pub fn k_layernorm_f16(
         }
         let sg2 = gpu_simd_sum(s2)
         if lane == 0 { sh[sg] = sg2 }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot = gpu_simd_sum(v)
             if lane == 0 { sh[9] = gpu_rsqrt(tot / (dim as Float32) + p.f0) }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let inv = sh[9]
 
         var k = tid
@@ -2292,7 +2292,7 @@ pub fn k_gn_nhwc_stats_f16(
         g_s[tid] = 0.0 as Float32
         g_q[tid] = 0.0 as Float32
     }
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     if n_groups > 0 && n_tgs > 0 {
         let cpg = c_dim / n_groups
@@ -2316,7 +2316,7 @@ pub fn k_gn_nhwc_stats_f16(
             }
             sh_s[tid] = acc_s
             sh_q[tid] = acc_q
-            let _ = gpu_barrier()
+            gpu_barrier()
             if tid < 32 {
                 let c0 = tid << 2
                 g_s[tid] = (sh_s[c0] + sh_s[c0 + 1] + sh_s[c0 + 2] + sh_s[c0 + 3]) +
@@ -2341,7 +2341,7 @@ pub fn k_gn_nhwc_stats_f16(
                 }
                 sh_s[tid] = acc_s
                 sh_q[tid] = acc_q
-                let _ = gpu_barrier()
+                gpu_barrier()
                 if tid < 32 {
                     let g_lo = tid * cpg
                     let g_hi = g_lo + cpg
@@ -2359,7 +2359,7 @@ pub fn k_gn_nhwc_stats_f16(
                     g_s[tid] = gs
                     g_q[tid] = gq
                 }
-                let _ = gpu_barrier()
+                gpu_barrier()
                 c0 += 256
             }
         }
@@ -2415,7 +2415,7 @@ pub fn k_gn_nhwc_norm_f16(
             sh_m[tid] = mean
             sh_iv[tid] = gpu_rsqrt(var_v + p.f0)
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         let out_row = oy * w_out * c_dim
         if out_pad != 0 && (oy == 0 || oy == h + 1) {
@@ -2515,39 +2515,39 @@ pub fn k_flash_attn_d64_mma(
             sh_ml[ml_b + lane] = -1000000000.0 as Float32
             sh_ml[ml_b + 8 + lane] = 0.0 as Float32
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
 
-        let _ = gpu_mma_zero(0); let _ = gpu_mma_zero(1); let _ = gpu_mma_zero(2); let _ = gpu_mma_zero(3)
-        let _ = gpu_mma_zero(4); let _ = gpu_mma_zero(5); let _ = gpu_mma_zero(6); let _ = gpu_mma_zero(7)
+        gpu_mma_zero(0); gpu_mma_zero(1); gpu_mma_zero(2); gpu_mma_zero(3)
+        gpu_mma_zero(4); gpu_mma_zero(5); gpu_mma_zero(6); gpu_mma_zero(7)
 
         let q_base = q0 * stride + h * 64
         let h_off = h * 64
         var kv0 = 0
         while kv0 < seq_kv {
-            let _ = gpu_mma_zero(8); let _ = gpu_mma_zero(9); let _ = gpu_mma_zero(10); let _ = gpu_mma_zero(11)
+            gpu_mma_zero(8); gpu_mma_zero(9); gpu_mma_zero(10); gpu_mma_zero(11)
             var kk = 0
             while kk < 64 {
-                let _ = gpu_mma_load_a(0, q, q_base + kk, stride, 0)
-                let _ = gpu_mma_load_a(1, q, q_base + kk + 8, stride, 0)
+                gpu_mma_load_a(0, q, q_base + kk, stride, 0)
+                gpu_mma_load_a(1, q, q_base + kk + 8, stride, 0)
                 let kb0 = (kv0 + 0) * stride + h_off + kk
                 let kb1 = (kv0 + 8) * stride + h_off + kk
                 let kb2 = (kv0 + 16) * stride + h_off + kk
                 let kb3 = (kv0 + 24) * stride + h_off + kk
-                let _ = gpu_mma_load_b(0, k, kb0, stride, 1); let _ = gpu_mma_load_b(1, k, kb0 + 8, stride, 1)
-                let _ = gpu_mma_mad(8, 0, 0); let _ = gpu_mma_mad(8, 1, 1)
-                let _ = gpu_mma_load_b(0, k, kb1, stride, 1); let _ = gpu_mma_load_b(1, k, kb1 + 8, stride, 1)
-                let _ = gpu_mma_mad(9, 0, 0); let _ = gpu_mma_mad(9, 1, 1)
-                let _ = gpu_mma_load_b(0, k, kb2, stride, 1); let _ = gpu_mma_load_b(1, k, kb2 + 8, stride, 1)
-                let _ = gpu_mma_mad(10, 0, 0); let _ = gpu_mma_mad(10, 1, 1)
-                let _ = gpu_mma_load_b(0, k, kb3, stride, 1); let _ = gpu_mma_load_b(1, k, kb3 + 8, stride, 1)
-                let _ = gpu_mma_mad(11, 0, 0); let _ = gpu_mma_mad(11, 1, 1)
+                gpu_mma_load_b(0, k, kb0, stride, 1); gpu_mma_load_b(1, k, kb0 + 8, stride, 1)
+                gpu_mma_mad(8, 0, 0); gpu_mma_mad(8, 1, 1)
+                gpu_mma_load_b(0, k, kb1, stride, 1); gpu_mma_load_b(1, k, kb1 + 8, stride, 1)
+                gpu_mma_mad(9, 0, 0); gpu_mma_mad(9, 1, 1)
+                gpu_mma_load_b(0, k, kb2, stride, 1); gpu_mma_load_b(1, k, kb2 + 8, stride, 1)
+                gpu_mma_mad(10, 0, 0); gpu_mma_mad(10, 1, 1)
+                gpu_mma_load_b(0, k, kb3, stride, 1); gpu_mma_load_b(1, k, kb3 + 8, stride, 1)
+                gpu_mma_mad(11, 0, 0); gpu_mma_mad(11, 1, 1)
                 kk += 16
             }
-            let _ = gpu_mma_store_sh(8, sh_s, my_s + 0, 32)
-            let _ = gpu_mma_store_sh(9, sh_s, my_s + 8, 32)
-            let _ = gpu_mma_store_sh(10, sh_s, my_s + 16, 32)
-            let _ = gpu_mma_store_sh(11, sh_s, my_s + 24, 32)
-            let _ = gpu_simd_barrier()
+            gpu_mma_store_sh(8, sh_s, my_s + 0, 32)
+            gpu_mma_store_sh(9, sh_s, my_s + 8, 32)
+            gpu_mma_store_sh(10, sh_s, my_s + 16, 32)
+            gpu_mma_store_sh(11, sh_s, my_s + 24, 32)
+            gpu_simd_barrier()
 
             var need_r = 0
             var r = 0
@@ -2568,83 +2568,83 @@ pub fn k_flash_attn_d64_mma(
                 sh_p[my_p + r * 32 + lane] = pv as Float16
                 r += 1
             }
-            let _ = gpu_simd_barrier()
+            gpu_simd_barrier()
 
             if kv0 > 0 && need_r != 0 {
                 // Rescale o[0..3]
-                let _ = gpu_mma_store_sh(0, sh_s, my_s + 0, 32)
-                let _ = gpu_mma_store_sh(1, sh_s, my_s + 8, 32)
-                let _ = gpu_mma_store_sh(2, sh_s, my_s + 16, 32)
-                let _ = gpu_mma_store_sh(3, sh_s, my_s + 24, 32)
-                let _ = gpu_simd_barrier()
+                gpu_mma_store_sh(0, sh_s, my_s + 0, 32)
+                gpu_mma_store_sh(1, sh_s, my_s + 8, 32)
+                gpu_mma_store_sh(2, sh_s, my_s + 16, 32)
+                gpu_mma_store_sh(3, sh_s, my_s + 24, 32)
+                gpu_simd_barrier()
                 var rr = 0
                 while rr < 8 {
                     sh_s[my_s + rr * 32 + lane] = sh_s[my_s + rr * 32 + lane] * sh_ml[ml_b + 16 + rr]
                     rr += 1
                 }
-                let _ = gpu_simd_barrier()
-                let _ = gpu_mma_load_c(0, sh_s, my_s + 0, 32)
-                let _ = gpu_mma_load_c(1, sh_s, my_s + 8, 32)
-                let _ = gpu_mma_load_c(2, sh_s, my_s + 16, 32)
-                let _ = gpu_mma_load_c(3, sh_s, my_s + 24, 32)
+                gpu_simd_barrier()
+                gpu_mma_load_c(0, sh_s, my_s + 0, 32)
+                gpu_mma_load_c(1, sh_s, my_s + 8, 32)
+                gpu_mma_load_c(2, sh_s, my_s + 16, 32)
+                gpu_mma_load_c(3, sh_s, my_s + 24, 32)
 
                 // Rescale o[4..7]
-                let _ = gpu_mma_store_sh(4, sh_s, my_s + 0, 32)
-                let _ = gpu_mma_store_sh(5, sh_s, my_s + 8, 32)
-                let _ = gpu_mma_store_sh(6, sh_s, my_s + 16, 32)
-                let _ = gpu_mma_store_sh(7, sh_s, my_s + 24, 32)
-                let _ = gpu_simd_barrier()
+                gpu_mma_store_sh(4, sh_s, my_s + 0, 32)
+                gpu_mma_store_sh(5, sh_s, my_s + 8, 32)
+                gpu_mma_store_sh(6, sh_s, my_s + 16, 32)
+                gpu_mma_store_sh(7, sh_s, my_s + 24, 32)
+                gpu_simd_barrier()
                 var rr2 = 0
                 while rr2 < 8 {
                     sh_s[my_s + rr2 * 32 + lane] = sh_s[my_s + rr2 * 32 + lane] * sh_ml[ml_b + 16 + rr2]
                     rr2 += 1
                 }
-                let _ = gpu_simd_barrier()
-                let _ = gpu_mma_load_c(4, sh_s, my_s + 0, 32)
-                let _ = gpu_mma_load_c(5, sh_s, my_s + 8, 32)
-                let _ = gpu_mma_load_c(6, sh_s, my_s + 16, 32)
-                let _ = gpu_mma_load_c(7, sh_s, my_s + 24, 32)
+                gpu_simd_barrier()
+                gpu_mma_load_c(4, sh_s, my_s + 0, 32)
+                gpu_mma_load_c(5, sh_s, my_s + 8, 32)
+                gpu_mma_load_c(6, sh_s, my_s + 16, 32)
+                gpu_mma_load_c(7, sh_s, my_s + 24, 32)
             }
 
             var kp = 0
             while kp < 32 {
-                let _ = gpu_mma_load_a(0, sh_p, my_p + kp, 32, 0)
+                gpu_mma_load_a(0, sh_p, my_p + kp, 32, 0)
                 let vp = (kv0 + kp) * stride + h_off
-                let _ = gpu_mma_load_b(0, v, vp + 0, stride, 0)
-                let _ = gpu_mma_load_b(1, v, vp + 8, stride, 0)
-                let _ = gpu_mma_load_b(2, v, vp + 16, stride, 0)
-                let _ = gpu_mma_load_b(3, v, vp + 24, stride, 0)
-                let _ = gpu_mma_mad(0, 0, 0); let _ = gpu_mma_mad(1, 0, 1)
-                let _ = gpu_mma_mad(2, 0, 2); let _ = gpu_mma_mad(3, 0, 3)
-                let _ = gpu_mma_load_b(0, v, vp + 32, stride, 0)
-                let _ = gpu_mma_load_b(1, v, vp + 40, stride, 0)
-                let _ = gpu_mma_load_b(2, v, vp + 48, stride, 0)
-                let _ = gpu_mma_load_b(3, v, vp + 56, stride, 0)
-                let _ = gpu_mma_mad(4, 0, 0); let _ = gpu_mma_mad(5, 0, 1)
-                let _ = gpu_mma_mad(6, 0, 2); let _ = gpu_mma_mad(7, 0, 3)
+                gpu_mma_load_b(0, v, vp + 0, stride, 0)
+                gpu_mma_load_b(1, v, vp + 8, stride, 0)
+                gpu_mma_load_b(2, v, vp + 16, stride, 0)
+                gpu_mma_load_b(3, v, vp + 24, stride, 0)
+                gpu_mma_mad(0, 0, 0); gpu_mma_mad(1, 0, 1)
+                gpu_mma_mad(2, 0, 2); gpu_mma_mad(3, 0, 3)
+                gpu_mma_load_b(0, v, vp + 32, stride, 0)
+                gpu_mma_load_b(1, v, vp + 40, stride, 0)
+                gpu_mma_load_b(2, v, vp + 48, stride, 0)
+                gpu_mma_load_b(3, v, vp + 56, stride, 0)
+                gpu_mma_mad(4, 0, 0); gpu_mma_mad(5, 0, 1)
+                gpu_mma_mad(6, 0, 2); gpu_mma_mad(7, 0, 3)
                 kp += 8
             }
-            let _ = gpu_simd_barrier()
+            gpu_simd_barrier()
             kv0 += 32
         }
 
         // Normalize and write out[q0..q0+7, h*64..h*64+63]
-        let _ = gpu_mma_store_sh(0, sh_s, my_s + 0, 32)
-        let _ = gpu_mma_store_sh(1, sh_s, my_s + 8, 32)
-        let _ = gpu_mma_store_sh(2, sh_s, my_s + 16, 32)
-        let _ = gpu_mma_store_sh(3, sh_s, my_s + 24, 32)
-        let _ = gpu_simd_barrier()
+        gpu_mma_store_sh(0, sh_s, my_s + 0, 32)
+        gpu_mma_store_sh(1, sh_s, my_s + 8, 32)
+        gpu_mma_store_sh(2, sh_s, my_s + 16, 32)
+        gpu_mma_store_sh(3, sh_s, my_s + 24, 32)
+        gpu_simd_barrier()
         var r0 = 0
         while r0 < 8 {
             out[q_base + r0 * stride + lane] = (sh_s[my_s + r0 * 32 + lane] / sh_ml[ml_b + 8 + r0]) as Float16
             r0 += 1
         }
-        let _ = gpu_simd_barrier()
-        let _ = gpu_mma_store_sh(4, sh_s, my_s + 0, 32)
-        let _ = gpu_mma_store_sh(5, sh_s, my_s + 8, 32)
-        let _ = gpu_mma_store_sh(6, sh_s, my_s + 16, 32)
-        let _ = gpu_mma_store_sh(7, sh_s, my_s + 24, 32)
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
+        gpu_mma_store_sh(4, sh_s, my_s + 0, 32)
+        gpu_mma_store_sh(5, sh_s, my_s + 8, 32)
+        gpu_mma_store_sh(6, sh_s, my_s + 16, 32)
+        gpu_mma_store_sh(7, sh_s, my_s + 24, 32)
+        gpu_simd_barrier()
         var r1 = 0
         while r1 < 8 {
             out[q_base + r1 * stride + 32 + lane] = (sh_s[my_s + r1 * 32 + lane] / sh_ml[ml_b + 8 + r1]) as Float16
@@ -2722,13 +2722,13 @@ pub fn k_softmax_rows_f16(inout x List[Float16], p GpuParams) {
         }
         let sg_m = gpu_simd_max(mx)
         if lane == 0 { sh[sg] = sg_m }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { -1000000000.0 as Float32 }
             let tot_m = gpu_simd_max(v)
             if lane == 0 { sh[8] = tot_m }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let rmax = sh[8]
 
         var sm Float32 = 0.0 as Float32
@@ -2741,13 +2741,13 @@ pub fn k_softmax_rows_f16(inout x List[Float16], p GpuParams) {
         }
         let sg_s = gpu_simd_sum(sm)
         if lane == 0 { sh[sg] = sg_s }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot_s = gpu_simd_sum(v)
             if lane == 0 { sh[9] = (1.0 as Float32) / tot_s }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let inv = sh[9]
 
         var k = tid
@@ -2973,7 +2973,7 @@ pub fn k_whisper_mel_s1(
             sh_s[n] = tbl[800 + n]
             n += 256
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if tid < 201 {
             var re Float32 = 0.0 as Float32
@@ -2990,7 +2990,7 @@ pub fn k_whisper_mel_s1(
             }
             sh_p[tid] = gpu_fma(re, re, im * im)
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         // Reuse sh_x[0..79] for frame max reduction over n_mels
         if tid < n_mels {
@@ -3016,7 +3016,7 @@ pub fn k_whisper_mel_s1(
             mel_f32[frame * n_mels + tid] = lv
             sh_x[tid] = lv
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if tid == 0 {
             var mx Float32 = -1000.0 as Float32
@@ -3045,13 +3045,13 @@ pub fn k_whisper_mel_max(frame_max List[Float32], inout gmax List[Float32], p Gp
         i += 256
     }
     sh[tid] = mx
-    let _ = gpu_barrier()
+    gpu_barrier()
     var s = 128
     while s > 0 {
         if tid < s {
             if sh[tid + s] > sh[tid] { sh[tid] = sh[tid + s] }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         s = s / 2
     }
     if tid == 0 {
@@ -3313,13 +3313,13 @@ pub fn k_layernorm_f32(
         }
         let sg1 = gpu_simd_sum(s1)
         if lane == 0 { sh[sg] = sg1 }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot = gpu_simd_sum(v)
             if lane == 0 { sh[8] = tot / (dim as Float32) }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let mean = sh[8]
 
         var s2 Float32 = 0.0 as Float32
@@ -3331,13 +3331,13 @@ pub fn k_layernorm_f32(
         }
         let sg2 = gpu_simd_sum(s2)
         if lane == 0 { sh[sg] = sg2 }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot = gpu_simd_sum(v)
             if lane == 0 { sh[9] = gpu_rsqrt(tot / (dim as Float32) + p.f0) }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let inv = sh[9]
 
         var k = tid
@@ -3374,13 +3374,13 @@ pub fn k_adalayernorm_f32(
         }
         let sg1 = gpu_simd_sum(s1)
         if lane == 0 { sh[sg] = sg1 }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot = gpu_simd_sum(v)
             if lane == 0 { sh[8] = tot / (dim as Float32) }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let mean = sh[8]
 
         var s2 Float32 = 0.0 as Float32
@@ -3392,13 +3392,13 @@ pub fn k_adalayernorm_f32(
         }
         let sg2 = gpu_simd_sum(s2)
         if lane == 0 { sh[sg] = sg2 }
-        let _ = gpu_barrier()
+        gpu_barrier()
         if sg == 0 {
             let v = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
             let tot = gpu_simd_sum(v)
             if lane == 0 { sh[9] = gpu_rsqrt(tot / (dim as Float32) + p.f0) }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let inv = sh[9]
 
         var k = tid
@@ -3598,7 +3598,7 @@ pub fn k_gemm_f32(
         sa[((ty + 16) << 4) + tx] = if r_a1 < m_dim && gk < k_dim { x[r_a1 * k_dim + gk] } else { 0.0 as Float32 }
         sb[(ty << 4) + tx] = if r_b0 < n_dim && gk < k_dim { w[r_b0 * k_dim + gk] } else { 0.0 as Float32 }
         sb[((ty + 16) << 4) + tx] = if r_b1 < n_dim && gk < k_dim { w[r_b1 * k_dim + gk] } else { 0.0 as Float32 }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         let a_off0 = ty << 4
         let a_off1 = (ty + 16) << 4
@@ -3616,7 +3616,7 @@ pub fn k_gemm_f32(
             c11 = gpu_fma(av1, bv1, c11)
             kk += 1
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         k0 += 16
     }
 
@@ -3765,7 +3765,7 @@ pub fn k_bilstm_recur_f32(
 
     sh_h[tid] = 0.0 as Float32
     var c_val Float32 = 0.0 as Float32
-    let _ = gpu_barrier()
+    gpu_barrier()
 
     let xp_dir_base = dir * t_len * 1024
     let wh_dir_base = dir * 256 * 1024
@@ -3826,10 +3826,10 @@ pub fn k_bilstm_recur_f32(
         let cc = if c_val > (15.0 as Float32) { 15.0 as Float32 } else if c_val < (-15.0 as Float32) { -15.0 as Float32 } else { c_val }
         let h_val = o_g * gpu_tanh(cc)
 
-        let _ = gpu_barrier()
+        gpu_barrier()
         sh_h[tid] = h_val
         out[t * 512 + out_dir_off + tid] = h_val
-        let _ = gpu_barrier()
+        gpu_barrier()
         step += 1
     }
 }
@@ -3862,14 +3862,14 @@ pub fn k_adain_stats_f32(
             }
         }
         sh[tid] = s1
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if row == 0 {
             let tot = (sh[lane] + sh[32 + lane] + sh[64 + lane] + sh[96 + lane]) +
                       (sh[128 + lane] + sh[160 + lane] + sh[192 + lane] + sh[224 + lane])
             sh[lane] = tot / (t_len as Float32)
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
         let mean = sh[lane]
 
         var s2 Float32 = 0.0 as Float32
@@ -3882,7 +3882,7 @@ pub fn k_adain_stats_f32(
             }
         }
         sh[tid] = s2
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if row == 0 && c < c_dim {
             let tot2 = (sh[lane] + sh[32 + lane] + sh[64 + lane] + sh[96 + lane]) +
@@ -4070,10 +4070,10 @@ pub fn k_conv1d_dilated_mma(
     let t0 = gpu_group_id_y() * 64 + (sg >> 1) * 32
     let n0 = gpu_group_id_x() * 64 + (sg & 1) * 32
 
-    let _ = gpu_mma_zero(0);  let _ = gpu_mma_zero(1);  let _ = gpu_mma_zero(2);  let _ = gpu_mma_zero(3)
-    let _ = gpu_mma_zero(4);  let _ = gpu_mma_zero(5);  let _ = gpu_mma_zero(6);  let _ = gpu_mma_zero(7)
-    let _ = gpu_mma_zero(8);  let _ = gpu_mma_zero(9);  let _ = gpu_mma_zero(10); let _ = gpu_mma_zero(11)
-    let _ = gpu_mma_zero(12); let _ = gpu_mma_zero(13); let _ = gpu_mma_zero(14); let _ = gpu_mma_zero(15)
+    gpu_mma_zero(0);  gpu_mma_zero(1);  gpu_mma_zero(2);  gpu_mma_zero(3)
+    gpu_mma_zero(4);  gpu_mma_zero(5);  gpu_mma_zero(6);  gpu_mma_zero(7)
+    gpu_mma_zero(8);  gpu_mma_zero(9);  gpu_mma_zero(10); gpu_mma_zero(11)
+    gpu_mma_zero(12); gpu_mma_zero(13); gpu_mma_zero(14); gpu_mma_zero(15)
 
     let w_tap_stride = c_out * c_in
     let step8 = 8 * c_in
@@ -4086,18 +4086,18 @@ pub fn k_conv1d_dilated_mma(
         let r3 = r2 + step8
         var kk = 0
         while kk < c_in {
-            let _ = gpu_mma_load_a(0, inp_pad, r0 + kk, c_in, 0)
-            let _ = gpu_mma_load_a(1, inp_pad, r1 + kk, c_in, 0)
-            let _ = gpu_mma_load_a(2, inp_pad, r2 + kk, c_in, 0)
-            let _ = gpu_mma_load_a(3, inp_pad, r3 + kk, c_in, 0)
-            let _ = gpu_mma_load_b(0, w, wk + 0 * c_in + kk, c_in, 1)
-            let _ = gpu_mma_load_b(1, w, wk + 8 * c_in + kk, c_in, 1)
-            let _ = gpu_mma_load_b(2, w, wk + 16 * c_in + kk, c_in, 1)
-            let _ = gpu_mma_load_b(3, w, wk + 24 * c_in + kk, c_in, 1)
-            let _ = gpu_mma_mad(0, 0, 0);  let _ = gpu_mma_mad(1, 0, 1);  let _ = gpu_mma_mad(2, 0, 2);  let _ = gpu_mma_mad(3, 0, 3)
-            let _ = gpu_mma_mad(4, 1, 0);  let _ = gpu_mma_mad(5, 1, 1);  let _ = gpu_mma_mad(6, 1, 2);  let _ = gpu_mma_mad(7, 1, 3)
-            let _ = gpu_mma_mad(8, 2, 0);  let _ = gpu_mma_mad(9, 2, 1);  let _ = gpu_mma_mad(10, 2, 2); let _ = gpu_mma_mad(11, 2, 3)
-            let _ = gpu_mma_mad(12, 3, 0); let _ = gpu_mma_mad(13, 3, 1); let _ = gpu_mma_mad(14, 3, 2); let _ = gpu_mma_mad(15, 3, 3)
+            gpu_mma_load_a(0, inp_pad, r0 + kk, c_in, 0)
+            gpu_mma_load_a(1, inp_pad, r1 + kk, c_in, 0)
+            gpu_mma_load_a(2, inp_pad, r2 + kk, c_in, 0)
+            gpu_mma_load_a(3, inp_pad, r3 + kk, c_in, 0)
+            gpu_mma_load_b(0, w, wk + 0 * c_in + kk, c_in, 1)
+            gpu_mma_load_b(1, w, wk + 8 * c_in + kk, c_in, 1)
+            gpu_mma_load_b(2, w, wk + 16 * c_in + kk, c_in, 1)
+            gpu_mma_load_b(3, w, wk + 24 * c_in + kk, c_in, 1)
+            gpu_mma_mad(0, 0, 0);  gpu_mma_mad(1, 0, 1);  gpu_mma_mad(2, 0, 2);  gpu_mma_mad(3, 0, 3)
+            gpu_mma_mad(4, 1, 0);  gpu_mma_mad(5, 1, 1);  gpu_mma_mad(6, 1, 2);  gpu_mma_mad(7, 1, 3)
+            gpu_mma_mad(8, 2, 0);  gpu_mma_mad(9, 2, 1);  gpu_mma_mad(10, 2, 2); gpu_mma_mad(11, 2, 3)
+            gpu_mma_mad(12, 3, 0); gpu_mma_mad(13, 3, 1); gpu_mma_mad(14, 3, 2); gpu_mma_mad(15, 3, 3)
             kk += 8
         }
         k += 1
@@ -4110,27 +4110,27 @@ pub fn k_conv1d_dilated_mma(
     var mi = 0
     while mi < 4 {
         if mi == 0 {
-            let _ = gpu_mma_store_sh(0, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(1, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(2, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(3, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(0, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(1, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(2, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(3, sh_out, my_sh + 24, 32)
         } else if mi == 1 {
-            let _ = gpu_mma_store_sh(4, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(5, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(6, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(7, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(4, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(5, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(6, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(7, sh_out, my_sh + 24, 32)
         } else if mi == 2 {
-            let _ = gpu_mma_store_sh(8, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(9, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(10, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(11, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(8, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(9, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(10, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(11, sh_out, my_sh + 24, 32)
         } else {
-            let _ = gpu_mma_store_sh(12, sh_out, my_sh + 0, 32)
-            let _ = gpu_mma_store_sh(13, sh_out, my_sh + 8, 32)
-            let _ = gpu_mma_store_sh(14, sh_out, my_sh + 16, 32)
-            let _ = gpu_mma_store_sh(15, sh_out, my_sh + 24, 32)
+            gpu_mma_store_sh(12, sh_out, my_sh + 0, 32)
+            gpu_mma_store_sh(13, sh_out, my_sh + 8, 32)
+            gpu_mma_store_sh(14, sh_out, my_sh + 16, 32)
+            gpu_mma_store_sh(15, sh_out, my_sh + 24, 32)
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
         let base_t = t0 + mi * 8
         var r = 0
         while r < 8 {
@@ -4142,7 +4142,7 @@ pub fn k_conv1d_dilated_mma(
             }
             r += 1
         }
-        let _ = gpu_simd_barrier()
+        gpu_simd_barrier()
         mi += 1
     }
 }
@@ -4538,7 +4538,7 @@ pub fn k_adain_stats_p1_f32(
             }
         }
         sh[tid] = acc
-        let _ = gpu_barrier()
+        gpu_barrier()
         if row == 0 && c < c_dim {
             let tot = (sh[lane] + sh[32 + lane] + sh[64 + lane] + sh[96 + lane]) +
                       (sh[128 + lane] + sh[160 + lane] + sh[192 + lane] + sh[224 + lane])
@@ -4605,7 +4605,7 @@ pub fn k_adain_stats_p2_f32(
             }
         }
         sh[tid] = acc
-        let _ = gpu_barrier()
+        gpu_barrier()
         if row == 0 && c < c_dim {
             let tot = (sh[lane] + sh[32 + lane] + sh[64 + lane] + sh[96 + lane]) +
                       (sh[128 + lane] + sh[160 + lane] + sh[192 + lane] + sh[224 + lane])
@@ -4683,7 +4683,7 @@ pub fn k_conv1d_tiled_f32(
             sa[((ty + 16) << 4) + tx] = if ti1 >= 0 && ti1 < t_len && gk < c_in { inp[ti1 * c_in + gk] } else { 0.0 as Float32 }
             sb[(ty << 4) + tx] = if oc_b0 < c_out && gk < c_in { w[oc_b0 * w_stride + gk * k_size + tap] } else { 0.0 as Float32 }
             sb[((ty + 16) << 4) + tx] = if oc_b1 < c_out && gk < c_in { w[oc_b1 * w_stride + gk * k_size + tap] } else { 0.0 as Float32 }
-            let _ = gpu_barrier()
+            gpu_barrier()
 
             let a0 = ty << 4
             let a1 = (ty + 16) << 4
@@ -4701,7 +4701,7 @@ pub fn k_conv1d_tiled_f32(
                 c11 = gpu_fma(av1, bv1, c11)
                 kk += 1
             }
-            let _ = gpu_barrier()
+            gpu_barrier()
             k0 += 16
         }
         tap += 1
@@ -4771,7 +4771,7 @@ pub fn k_conv_transpose1d_tiled_f32(
                 sa[((ty + 16) << 4) + tx] = if ti1 >= 0 && ti1 < t_in && gk < c_in { inp[ti1 * c_in + gk] } else { 0.0 as Float32 }
                 sb[(ty << 4) + tx] = if oc_b0 < c_out && gk < c_in { w_t[wk + oc_b0 * c_in + gk] } else { 0.0 as Float32 }
                 sb[((ty + 16) << 4) + tx] = if oc_b1 < c_out && gk < c_in { w_t[wk + oc_b1 * c_in + gk] } else { 0.0 as Float32 }
-                let _ = gpu_barrier()
+                gpu_barrier()
 
                 let a0 = ty << 4
                 let a1 = (ty + 16) << 4
@@ -4789,7 +4789,7 @@ pub fn k_conv_transpose1d_tiled_f32(
                     c11 = gpu_fma(av1, bv1, c11)
                     kk += 1
                 }
-                let _ = gpu_barrier()
+                gpu_barrier()
                 k0 += 16
             }
         }
@@ -4969,7 +4969,7 @@ pub fn k_rmsnorm_f16_io(
         }
         let sg_sum = gpu_simd_sum(ss)
         if lane == 0 { sh[sg] = sg_sum }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         if sg == 0 {
             let partial = if lane < 8 { sh[lane] } else { 0.0 as Float32 }
@@ -4978,7 +4978,7 @@ pub fn k_rmsnorm_f16_io(
                 sh[0] = gpu_rsqrt(total / (d as Float32) + p.f0)
             }
         }
-        let _ = gpu_barrier()
+        gpu_barrier()
 
         let inv = sh[0]
         var k = tid

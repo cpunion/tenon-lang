@@ -20,19 +20,19 @@ pub fn main() Int {
     let ch = chan_new[Int]()
     let iters = 25000000
     let t0 = thread_spawn(|| {
-        let _ = chan_send(ch, worker_mix(100000007, iters))
+        chan_send(ch, worker_mix(100000007, iters))
         0
     })
     let t1 = thread_spawn(|| {
-        let _ = chan_send(ch, worker_mix(200000033, iters))
+        chan_send(ch, worker_mix(200000033, iters))
         0
     })
     let t2 = thread_spawn(|| {
-        let _ = chan_send(ch, worker_mix(300000007, iters))
+        chan_send(ch, worker_mix(300000007, iters))
         0
     })
     let t3 = thread_spawn(|| {
-        let _ = chan_send(ch, worker_mix(400000009, iters))
+        chan_send(ch, worker_mix(400000009, iters))
         0
     })
 
@@ -45,10 +45,10 @@ pub fn main() Int {
         }
         k += 1
     }
-    let _ = thread_join(t0)
-    let _ = thread_join(t1)
-    let _ = thread_join(t2)
-    let _ = thread_join(t3)
+    thread_join(t0)
+    thread_join(t1)
+    thread_join(t2)
+    thread_join(t3)
     print(total)
     0
 }

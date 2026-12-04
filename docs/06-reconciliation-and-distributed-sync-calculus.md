@@ -21,7 +21,7 @@
 
 ## 2. 标准库调和原语：三轴实体、锁序格、防 ABA 令牌与线性 Attempt
 
-```taut
+```taut,ignore
 // 1. 声明全局物理锁序格（利用语言核心的序约束与精化，编译期强制全序）
 pub lock_lattice KernelLocks {
     L1_ConnectorSession < L2_Payer < L2_BudgetPermit
@@ -54,7 +54,7 @@ pub record EventSource {
 
 ### 编译期消除四类经典并发/分布式 Bug
 
-```taut
+```taut,ignore
 // A. 静态锁序格：反向取锁直接 L0 编译报错
 pub fn lock[comptime Next LockLevel, E EntityAt[Next]](
     inout txn AuthorityTxn[Held],
@@ -100,7 +100,7 @@ flowchart TD
 
 ### 3.1 声明式视图与硬预算示例（`loom/Go` 语法）
 
-```taut
+```taut,ignore
 // 1. 小型时间敏感投影 → 编译器自动推导绑定 SnapshotReplace (ETag + validUntil)
 @sync_view("device.surface")
 view DeviceSurfaceView from DeviceStateAuthority {
@@ -166,7 +166,7 @@ view ActiveTokenStream from EffectStreamProducer {
 
 同步画像不写死在编译器源码中，而是用标准库一等可验证协议模板定义：
 
-```taut
+```taut,ignore
 pub protocol SyncArchetype FencedIncremental[V SyncViewSchema]
     // 1. 声明满足的约束空间（供编译器 Constraint Solver 匹配）
     satisfies {

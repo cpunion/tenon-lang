@@ -179,22 +179,22 @@ pub fn main() Int {
     var buf_total = gpu.GpuBuffer.from_bytes(pack_u32_le(total, 0, 0, 0))
 
     // Warmup 1 pass
-    let _ = pipe_mm.dispatch_tiled4(buf_a, buf_b, buf_mm, buf_dims, 16, 16, 1, 16, 16, 1)
-    let _ = pipe_fused.dispatch4(buf_mm, buf_bias, buf_out, buf_total, total, 1, 1)
+    pipe_mm.dispatch_tiled4(buf_a, buf_b, buf_mm, buf_dims, 16, 16, 1, 16, 16, 1)
+    pipe_fused.dispatch4(buf_mm, buf_bias, buf_out, buf_total, total, 1, 1)
 
     // Timed 10 iterations on Metal GPU!
     let iters = 10
     let t_gpu0 = time_now_ns()
     var r = 0
     while r < iters {
-        let _ = pipe_mm.dispatch_tiled4(buf_a, buf_b, buf_mm, buf_dims, 16, 16, 1, 16, 16, 1)
-        let _ = pipe_fused.dispatch4(buf_mm, buf_bias, buf_out, buf_total, total, 1, 1)
+        pipe_mm.dispatch_tiled4(buf_a, buf_b, buf_mm, buf_dims, 16, 16, 1, 16, 16, 1)
+        pipe_fused.dispatch4(buf_mm, buf_bias, buf_out, buf_total, total, 1, 1)
         r += 1
     }
     let gpu_avg_ns = (time_now_ns() - t_gpu0) / iters
 
     var gpu_out List[Float32] = list_filled(total, 0.0 as Float32)
-    let _ = buf_out.read_into_f32(gpu_out)
+    buf_out.read_into_f32(gpu_out)
 
     buf_a.destroy()
     buf_b.destroy()

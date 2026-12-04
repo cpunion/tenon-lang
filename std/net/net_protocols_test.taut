@@ -66,20 +66,20 @@ async fn async_echo_server_once(lfd Int) Int {
     let rfd = reactor_new()
     let cfd = await async_net.async_accept(rfd, lfd, 2000)
     let r1 = await async_net.async_wait_readable(rfd, cfd, 2000)
-    let _ = r1
+    r1
     let r2 = await async_net.async_wait_writable(rfd, cfd, 2000)
-    let _ = r2
+    r2
     var msg = net_read_text(cfd, 1024)
     var tries = 0
     while len(msg) == 0 && tries < 200 {
-        let _ = thread_sleep_ms(1)
+        thread_sleep_ms(1)
         msg = net_read_text(cfd, 1024)
         tries += 1
     }
-    let _ = net_write_text(cfd, "echo:" ++ msg)
+    net_write_text(cfd, "echo:" ++ msg)
     let n = len(msg)
-    let _ = net_close(cfd)
-    let _ = reactor_close(rfd)
+    net_close(cfd)
+    reactor_close(rfd)
     n
 }
 
@@ -92,11 +92,11 @@ test fn test_async_reactor_tcp_echo() {
     })
     let cfd = net_tcp_connect(f"127.0.0.1:{port}")
     assert cfd >= 0
-    let _ = net_write_text(cfd, "ping_async")
+    net_write_text(cfd, "ping_async")
     let reply = net_read_text(cfd, 1024)
-    let _ = net_close(cfd)
+    net_close(cfd)
     let n = thread_join(srv)
-    let _ = net_close(lfd)
+    net_close(lfd)
     assert n == 10
     assert reply == "echo:ping_async"
 }

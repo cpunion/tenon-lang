@@ -8,7 +8,7 @@
 
 以下用法现已可编译运行。`RedactedDebug` 由库通过 `@derive_impl(RedactedDebug)` 编译期函数提供，读取记录字段及其 `@redact` 属性元数据（`has_attr(f, "redact")`），生成普通的 `impl RedactedDebug for Account`：
 
-```taut
+```taut,ignore
 @derive_impl(RedactedDebug)
 pub comptime fn derive_redacted_debug(info TypeInfo) Text { ... }
 
@@ -32,7 +32,7 @@ pub fn example() Text {
 
 假设库提供一个重试策略，遇到临时错误最多共尝试三次。用普通函数可以这样写：
 
-```taut
+```taut,ignore
 fn load(path Text) Result[Text, ReadError] {
     count_load()
     retry(3, || read_once(path))

@@ -434,8 +434,13 @@ fn subst_block_types(blk: &Block, subst: &BTreeMap<String, TypeExpr>) -> Block {
                     body: subst_block_types(body, subst),
                     span: *span,
                 },
-                Stmt::Expr { expr, span } => Stmt::Expr {
+                Stmt::Expr {
+                    expr,
+                    is_discard,
+                    span,
+                } => Stmt::Expr {
                     expr: subst_expr_types(expr, subst),
+                    is_discard: *is_discard,
                     span: *span,
                 },
                 other => other.clone(),
@@ -2852,6 +2857,7 @@ impl LowerCtx {
                                     },
                                     span: *span,
                                 },
+                                is_discard: false,
                                 span: *span,
                             });
                             continue;
@@ -3015,6 +3021,7 @@ impl LowerCtx {
                                         kind: ExprKind::Block(db.clone()),
                                         span: db.span,
                                     },
+                                    is_discard: false,
                                     span: db.span,
                                 });
                             }
@@ -3166,7 +3173,11 @@ impl LowerCtx {
                         let lb = self.lower_block(body, &mut body_vars, ret_ty);
                         loop_stmts.extend(lb.stmts);
                         if let Some(t) = lb.tail {
-                            loop_stmts.push(Stmt::Expr { expr: *t, span: sp });
+                            loop_stmts.push(Stmt::Expr {
+                                expr: *t,
+                                is_discard: false,
+                                span: sp,
+                            });
                         }
                         stmts.push(Stmt::While {
                             cond: Expr {
@@ -3269,7 +3280,11 @@ impl LowerCtx {
                                 let lb = self.lower_block(body, &mut body_vars, ret_ty);
                                 loop_stmts.extend(lb.stmts);
                                 if let Some(t) = lb.tail {
-                                    loop_stmts.push(Stmt::Expr { expr: *t, span: sp });
+                                    loop_stmts.push(Stmt::Expr {
+                                        expr: *t,
+                                        is_discard: false,
+                                        span: sp,
+                                    });
                                 }
                                 stmts.push(Stmt::While {
                                     cond: Expr {
@@ -3469,7 +3484,11 @@ impl LowerCtx {
                                 let lb = self.lower_block(body, &mut body_vars, ret_ty);
                                 loop_stmts.extend(lb.stmts);
                                 if let Some(t) = lb.tail {
-                                    loop_stmts.push(Stmt::Expr { expr: *t, span: sp });
+                                    loop_stmts.push(Stmt::Expr {
+                                        expr: *t,
+                                        is_discard: false,
+                                        span: sp,
+                                    });
                                 }
                                 stmts.push(Stmt::While {
                                     cond: Expr {
@@ -3584,7 +3603,11 @@ impl LowerCtx {
                                 let lb = self.lower_block(body, &mut body_vars, ret_ty);
                                 some_stmts.extend(lb.stmts);
                                 if let Some(t) = lb.tail {
-                                    some_stmts.push(Stmt::Expr { expr: *t, span: sp });
+                                    some_stmts.push(Stmt::Expr {
+                                        expr: *t,
+                                        is_discard: false,
+                                        span: sp,
+                                    });
                                 }
                                 let loop_stmts = vec![
                                     Stmt::Let {
@@ -3640,6 +3663,7 @@ impl LowerCtx {
                                             },
                                             span: sp,
                                         },
+                                        is_discard: false,
                                         span: sp,
                                     },
                                 ];
@@ -3798,7 +3822,11 @@ impl LowerCtx {
                                 let lb = self.lower_block(body, &mut body_vars, ret_ty);
                                 loop_stmts.extend(lb.stmts);
                                 if let Some(t) = lb.tail {
-                                    loop_stmts.push(Stmt::Expr { expr: *t, span: sp });
+                                    loop_stmts.push(Stmt::Expr {
+                                        expr: *t,
+                                        is_discard: false,
+                                        span: sp,
+                                    });
                                 }
                                 stmts.push(Stmt::While {
                                     cond: Expr {
@@ -3836,6 +3864,7 @@ impl LowerCtx {
                                     kind: ExprKind::Block(db.clone()),
                                     span: db.span,
                                 },
+                                is_discard: false,
                                 span: db.span,
                             });
                         }
@@ -3850,18 +3879,24 @@ impl LowerCtx {
                                     kind: ExprKind::Block(db.clone()),
                                     span: db.span,
                                 },
+                                is_discard: false,
                                 span: db.span,
                             });
                         }
                     }
                     stmts.push(Stmt::Continue { span: *span });
                 }
-                Stmt::Expr { expr, span } => {
+                Stmt::Expr {
+                    expr,
+                    is_discard,
+                    span,
+                } => {
                     if self.is_ghost_call_expr(expr) {
                         continue;
                     }
                     stmts.push(Stmt::Expr {
                         expr: self.lower_expr(expr, var_types, ret_ty, None),
+                        is_discard: *is_discard,
                         span: *span,
                     });
                 }
@@ -3905,6 +3940,7 @@ impl LowerCtx {
                         kind: ExprKind::Block(db.clone()),
                         span: db.span,
                     },
+                    is_discard: false,
                     span: db.span,
                 });
             }
@@ -3919,6 +3955,7 @@ impl LowerCtx {
                         kind: ExprKind::Block(db.clone()),
                         span: db.span,
                     },
+                    is_discard: false,
                     span: db.span,
                 });
             }
@@ -4350,6 +4387,7 @@ impl LowerCtx {
                     },
                     span: sp,
                 },
+                is_discard: false,
                 span: sp,
             };
             let mut bstmts = vec![Stmt::Let {
@@ -4374,7 +4412,11 @@ impl LowerCtx {
                     span: sp,
                 }))
             } else {
-                bstmts.push(Stmt::Expr { expr: mcall, span: sp });
+                bstmts.push(Stmt::Expr {
+                    expr: mcall,
+                    is_discard: false,
+                    span: sp,
+                });
                 bstmts.push(set_stmt);
                 None
             };
@@ -5632,7 +5674,11 @@ impl LowerCtx {
                             let tail = print_calls.pop().unwrap();
                             let stmts = print_calls
                                 .into_iter()
-                                .map(|e| Stmt::Expr { expr: e, span: sp })
+                                .map(|e| Stmt::Expr {
+                                    expr: e,
+                                    is_discard: false,
+                                    span: sp,
+                                })
                                 .collect();
                             return Expr {
                                 kind: ExprKind::Block(Block {
@@ -6104,6 +6150,7 @@ impl LowerCtx {
                                                 },
                                                 span: sp,
                                             },
+                                            is_discard: false,
                                             span: sp,
                                         };
                                         let mut bstmts = vec![Stmt::Let {
@@ -6128,7 +6175,11 @@ impl LowerCtx {
                                                 span: sp,
                                             }))
                                         } else {
-                                            bstmts.push(Stmt::Expr { expr: mcall, span: sp });
+                                            bstmts.push(Stmt::Expr {
+                                                expr: mcall,
+                                                is_discard: false,
+                                                span: sp,
+                                            });
                                             bstmts.push(set_stmt);
                                             None
                                         };

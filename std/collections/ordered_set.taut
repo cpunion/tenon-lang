@@ -23,7 +23,7 @@ impl[T ops.Ord] OrderedSet[T] {
         let n = len(xs)
         var i = 0
         while i < n {
-            let _ = s.insert(xs[i])
+            s.insert(xs[i])
             i += 1
         }
         s
@@ -91,7 +91,7 @@ impl[T ops.Ord] OrderedSet[T] {
         let n = len(rhs)
         var i = 0
         while i < n {
-            let _ = out.insert(rhs[i])
+            out.insert(rhs[i])
             i += 1
         }
         out
@@ -104,7 +104,7 @@ impl[T ops.Ord] OrderedSet[T] {
         var i = 0
         while i < n {
             if other.contains(lhs[i]) {
-                let _ = out.insert(lhs[i])
+                out.insert(lhs[i])
             }
             i += 1
         }
@@ -118,7 +118,7 @@ impl[T ops.Ord] OrderedSet[T] {
         var i = 0
         while i < n {
             if !other.contains(lhs[i]) {
-                let _ = out.insert(lhs[i])
+                out.insert(lhs[i])
             }
             i += 1
         }

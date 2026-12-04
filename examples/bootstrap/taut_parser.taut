@@ -154,7 +154,7 @@ pure fn bump(inout p Parser) Tok {
 
 pure fn eat_text(inout p Parser, want Text) Bool {
     if peek(p).text == want {
-        let _ = bump(p)
+        bump(p)
         true
     } else {
         false
@@ -164,43 +164,43 @@ pure fn eat_text(inout p Parser, want Text) Bool {
 pure fn parse_primary(inout p Parser) AstExpr {
     let t = peek(p)
     if t.kind == TK_INT {
-        let _ = bump(p)
+        bump(p)
         return EInt(t.text)
     }
     if t.kind == TK_IDENT && t.text == "if" {
-        let _ = bump(p)
+        bump(p)
         let cond = parse_expr(p)
-        let _ = eat_text(p, "{")
+        eat_text(p, "{")
         let then_e = parse_expr(p)
-        let _ = eat_text(p, "}")
-        let _ = eat_text(p, "else")
-        let _ = eat_text(p, "{")
+        eat_text(p, "}")
+        eat_text(p, "else")
+        eat_text(p, "{")
         let else_e = parse_expr(p)
-        let _ = eat_text(p, "}")
+        eat_text(p, "}")
         return EIf(cond, then_e, else_e)
     }
     if t.kind == TK_IDENT {
-        let _ = bump(p)
+        bump(p)
         if peek(p).kind == TK_LPAREN {
-            let _ = bump(p)
+            bump(p)
             var args List[AstExpr] = []
             while peek(p).kind != TK_RPAREN && peek(p).kind != TK_EOF {
                 args = push(args, parse_expr(p))
                 if !eat_text(p, ",") { break }
             }
-            let _ = eat_text(p, ")")
+            eat_text(p, ")")
             return ECall(t.text, args)
         }
         return EIdent(t.text)
     }
     if t.kind == TK_LPAREN {
-        let _ = bump(p)
+        bump(p)
         let inner = parse_expr(p)
-        let _ = eat_text(p, ")")
+        eat_text(p, ")")
         return inner
     }
     p.err = "unexpected token in primary expr: " ++ t.text
-    let _ = bump(p)
+    bump(p)
     EInt("0")
 }
 
@@ -238,9 +238,9 @@ pure fn parse_expr(inout p Parser) AstExpr {
 }
 
 pure fn parse_fn_decl(inout p Parser, is_pub Bool, is_pure Bool) AstFn {
-    let _ = eat_text(p, "fn")
+    eat_text(p, "fn")
     let name = bump(p).text
-    let _ = eat_text(p, "(")
+    eat_text(p, "(")
     var params List[AstParam] = []
     while peek(p).kind != TK_RPAREN && peek(p).kind != TK_EOF {
         let pname = bump(p).text
@@ -248,23 +248,23 @@ pure fn parse_fn_decl(inout p Parser, is_pub Bool, is_pure Bool) AstFn {
         params = push(params, AstParam { name = pname, ty = pty })
         if !eat_text(p, ",") { break }
     }
-    let _ = eat_text(p, ")")
+    eat_text(p, ")")
     var ret_ty = ""
     if peek(p).kind == TK_IDENT {
         ret_ty = bump(p).text
     }
-    let _ = eat_text(p, "{")
+    eat_text(p, "{")
     var stmts List[AstStmt] = []
     while peek(p).kind != TK_RBRACE && peek(p).kind != TK_EOF {
         if peek(p).text == "let" || peek(p).text == "var" {
             let is_mut = peek(p).text == "var"
-            let _ = bump(p)
+            bump(p)
             let vname = bump(p).text
-            let _ = eat_text(p, "=")
+            eat_text(p, "=")
             let val = parse_expr(p)
             stmts = push(stmts, SLet(is_mut, vname, val))
         } else if peek(p).text == "return" {
-            let _ = bump(p)
+            bump(p)
             let val = parse_expr(p)
             stmts = push(stmts, SReturn(val))
         } else {
@@ -272,21 +272,21 @@ pure fn parse_fn_decl(inout p Parser, is_pub Bool, is_pure Bool) AstFn {
             stmts = push(stmts, SExpr(e))
         }
     }
-    let _ = eat_text(p, "}")
+    eat_text(p, "}")
     AstFn { is_pub = is_pub, is_pure = is_pure, name = name, params = params, ret_ty = ret_ty, stmts = stmts }
 }
 
 pure fn parse_record_decl(inout p Parser, is_pub Bool) AstRecord {
-    let _ = eat_text(p, "record")
+    eat_text(p, "record")
     let name = bump(p).text
-    let _ = eat_text(p, "{")
+    eat_text(p, "{")
     var fields List[AstField] = []
     while peek(p).kind != TK_RBRACE && peek(p).kind != TK_EOF {
         let fname = bump(p).text
         let fty = bump(p).text
         fields = push(fields, AstField { name = fname, ty = fty })
     }
-    let _ = eat_text(p, "}")
+    eat_text(p, "}")
     AstRecord { is_pub = is_pub, name = name, fields = fields }
 }
 

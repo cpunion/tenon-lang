@@ -91,7 +91,7 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
             match ctx.json_body[CreateOrderReq]() {
                 Ok(req) => match store.insert_order(req, claims.sub) {
                     Ok(dto) => {
-                        let _ = metrics.orders_created.fetch_add(1, sync.ORDER_RELAXED)
+                        metrics.orders_created.fetch_add(1, sync.ORDER_RELAXED)
                         ctx.json(201, dto)
                     }
                     Err(e) => ctx.bad_request(e)
@@ -100,7 +100,7 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
             }
         })
         .delete("/api/orders/:id", |ctx| {
-            let _ = match forge_require_role(ctx, TEST_SECRET, 3) {
+            match forge_require_role(ctx, TEST_SECRET, 3) {
                 Ok(c) => c
                 Err(r) => { return r }
             }
@@ -137,7 +137,7 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
         Ok(c) => c
         Err(_) => {
             stop_flag.store(1, sync.ORDER_SEQ_CST)
-            let _ = srv.join()
+            srv.join()
             assert false
             return
         }
@@ -191,7 +191,7 @@ test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
         Err(_) => { assert false }
     }
 
-    let _ = net_close(conn.fd)
+    net_close(conn.fd)
     stop_flag.store(1, sync.ORDER_SEQ_CST)
-    let _ = srv.join()
+    srv.join()
 }

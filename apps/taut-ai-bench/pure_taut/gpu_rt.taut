@@ -47,47 +47,47 @@ pub fn gpu_rss_mb() Int { unsafe { tn_gpu_rss_mb() } }
 pub fn gpu_mmap_file(path Text) Int { unsafe { tn_gpu_mmap_file(text_cstr_ptr(path)) } }
 pub fn gpu_mmap_size(h Int) Int { unsafe { tn_gpu_mmap_size(h) } }
 pub fn gpu_buf_alloc(byte_len Int) Int { unsafe { tn_gpu_buf_alloc(byte_len) } }
-pub fn gpu_buf_free(h Int) { let _ = unsafe { tn_gpu_buf_free(h) } }
+pub fn gpu_buf_free(h Int) { unsafe { tn_gpu_buf_free(h) } }
 pub fn gpu_cmd_begin() Bool { unsafe { tn_gpu_cmd_begin() != 0 } }
 pub fn gpu_cmd_commit_wait() Bool { unsafe { tn_gpu_cmd_commit_wait() != 0 } }
 pub fn gpu_fd_open(path Text, nocache Bool) Int { unsafe { tn_gpu_fd_open(text_cstr_ptr(path), if nocache { 1 } else { 0 }) } }
 pub fn gpu_fd_pread_buf(fd Int, file_off Int, buf_h Int, buf_off Int, byte_len Int) Int { unsafe { tn_gpu_fd_pread_buf(fd, file_off, buf_h, buf_off, byte_len) } }
-pub fn gpu_fd_close(fd Int) { let _ = unsafe { tn_gpu_fd_close(fd) } }
+pub fn gpu_fd_close(fd Int) { unsafe { tn_gpu_fd_close(fd) } }
 
 pub fn gpu_mmap_read_bytes(h Int, byte_off Int, byte_len Int) Bytes {
     let out = bytes_filled(byte_len, 0)
-    let _ = unsafe { tn_gpu_mmap_read(h, byte_off, bytes_ptr(out), byte_len) }
+    unsafe { tn_gpu_mmap_read(h, byte_off, bytes_ptr(out), byte_len) }
     out
 }
 
 pub fn gpu_buf_write_f32(h Int, byte_off Int, xs List[Float32]) {
-    let _ = unsafe { tn_gpu_buf_write(h, byte_off, list_data_ptr(xs), len(xs) * 4) }
+    unsafe { tn_gpu_buf_write(h, byte_off, list_data_ptr(xs), len(xs) * 4) }
 }
 
 pub fn gpu_buf_read_f32(h Int, byte_off Int, count Int) List[Float32] {
     let out List[Float32] = list_filled(count, 0.0 as Float32)
-    let _ = unsafe { tn_gpu_buf_read(h, byte_off, list_data_ptr(out), count * 4) }
+    unsafe { tn_gpu_buf_read(h, byte_off, list_data_ptr(out), count * 4) }
     out
 }
 
 pub fn gpu_buf_write_i32(h Int, byte_off Int, xs List[Int32]) {
-    let _ = unsafe { tn_gpu_buf_write(h, byte_off, list_data_ptr(xs), len(xs) * 4) }
+    unsafe { tn_gpu_buf_write(h, byte_off, list_data_ptr(xs), len(xs) * 4) }
 }
 
 pub fn gpu_buf_read_i32(h Int, byte_off Int, count Int) List[Int32] {
     let out List[Int32] = list_filled(count, 0 as Int32)
-    let _ = unsafe { tn_gpu_buf_read(h, byte_off, list_data_ptr(out), count * 4) }
+    unsafe { tn_gpu_buf_read(h, byte_off, list_data_ptr(out), count * 4) }
     out
 }
 
 pub fn gpu_buf_read_bytes(h Int, byte_off Int, count Int) Bytes {
     let out = bytes_filled(count, 0)
-    let _ = unsafe { tn_gpu_buf_read(h, byte_off, bytes_ptr(out), count) }
+    unsafe { tn_gpu_buf_read(h, byte_off, bytes_ptr(out), count) }
     out
 }
 
 pub fn gpu_buf_write_bytes(h Int, byte_off Int, data Bytes) {
-    let _ = unsafe { tn_gpu_buf_write(h, byte_off, bytes_ptr(data), bytes_len(data)) }
+    unsafe { tn_gpu_buf_write(h, byte_off, bytes_ptr(data), bytes_len(data)) }
 }
 
 pub fn gpu_write_file_bytes(path Text, data Bytes) Bool {

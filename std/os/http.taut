@@ -28,7 +28,7 @@ impl HttpStream {
 
     pub fn close(self) Result[Int, Text] {
         let err = sys_http_sse_error(self.handle)
-        let _ = sys_http_sse_close(self.handle)
+        sys_http_sse_close(self.handle)
         if !err.is_empty() {
             return Err(err)
         }

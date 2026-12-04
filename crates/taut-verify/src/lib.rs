@@ -9514,4 +9514,294 @@ pub pure fn a() Positive { double_pos(BASE) }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn implicit_discard_must_use_and_linear_controls() {
+        // 1. Positive controls:
+        //    - Non-@must_use return values can be ignored cleanly in statements, Unit function tails
+        //      (both omitted return type and explicit `Unit`), while/for/defer/if/match blocks.
+        //    - `@must_use` types/functions/methods/externs & `Result[T, E]` can be handled or
+        //      explicitly discarded via `discard <expr>` (or backwards-compat `let _ = <expr>`).
+        //    - Contextual `discard` does NOT reserve `discard` as an identifier or function name.
+        let ok_src = r#"
+@must_use("check OS error code")
+pub type Errno = Int
+
+@must_use("status must be inspected")
+pub record Status { code Int }
+
+@must_use
+pub enum IoFlag { Good, Bad }
+
+pub type MyRes = Result[Int, Text]
+
+@must_use("write count matters")
+pub fn write_bytes(n Int) Int { n }
+
+extern "C" {
+    @must_use("check syscall rc")
+    fn mock_sys_call(x Int) Int
+}
+
+pub interface Flusher {
+    @must_use("flush errors must be checked")
+    fn flush(self) Int
+}
+
+pub record Buf { sz Int }
+
+impl Buf {
+    @must_use
+    pub fn reserve(self, n Int) Int { self.sz + n }
+    pub fn len_val(self) Int { self.sz }
+}
+
+impl Flusher for Buf {
+    fn flush(self) Int { self.sz }
+}
+
+pub fn make_text(tag Text) Text { "hello-" ++ tag }
+pub fn make_int(x Int) Int { x + 1 }
+pub fn fallible(ok Bool) Result[Int, Text] { if ok { Ok(42) } else { Err("boom") } }
+pub fn get_errno() Errno { 0 }
+pub fn get_status() Status { Status { code = 0 } }
+pub fn get_flag() IoFlag { Good }
+pub fn get_alias_res() MyRes { Ok(7) }
+
+pub fn helper_implicit_unit_tail(x Int) {
+    make_int(x)
+    make_text("mid")
+    make_text("tail")
+}
+
+pub fn helper_explicit_unit_tail(x Int) Unit {
+    make_int(x)
+    make_int(x + 2)
+}
+
+pub fn helper_discard_tail(b Buf, d dyn Flusher) Unit {
+    discard fallible(true)
+    discard get_errno()
+    discard get_status()
+    discard get_flag()
+    discard get_alias_res()
+    discard write_bytes(16)
+    discard b.reserve(8)
+    discard b.flush()
+    discard d.flush()
+    let _ = fallible(false)
+    unsafe {
+        discard mock_sys_call(1)
+    }
+    defer discard fallible(true)
+    b.len_val()
+    discard fallible(true)
+}
+
+pub fn discard(x Int) Int { x * 2 }
+
+pub fn contextual_ident_ok(discard Int) Int {
+    let a = discard + 1
+    let b = discard - 1
+    a + b
+}
+
+pub fn main() Int {
+    helper_implicit_unit_tail(3)
+    helper_explicit_unit_tail(4)
+    let b = Buf { sz = 10 }
+    helper_discard_tail(b, b)
+    let v = discard(5) + contextual_ident_ok(3)
+    let mut_i = {
+        var acc = 0
+        for i in 0..3 {
+            make_int(i)
+            acc += i
+        }
+        acc
+    }
+    v + mut_i
+}
+"#;
+        let ok_prog = parse(ok_src).expect("parse implicit discard & @must_use positive controls");
+        let ok_rep = check_program(&ok_prog);
+        assert!(
+            ok_rep.ok,
+            "implicit discard & @must_use positive controls must pass, got: {:?}",
+            ok_rep.diagnostics
+        );
+
+        // 2. Negative controls: ignoring any `@must_use` value or call MUST fail with E0822!
+        let bad_cases: [(&str, &str, Option<&str>); 11] = [
+            (
+                "bare_result_stmt",
+                r#"
+fn f() Result[Int, Text] { Ok(1) }
+pub fn main() Int { f(); 0 }
+"#,
+                Some("Result"),
+            ),
+            (
+                "bare_result_unit_tail",
+                r#"
+fn f() Result[Int, Text] { Ok(1) }
+fn g() { f() }
+pub fn main() Int { g(); 0 }
+"#,
+                Some("Result"),
+            ),
+            (
+                "bare_result_inside_if_block",
+                r#"
+fn f() Result[Int, Text] { Ok(1) }
+pub fn main() Int {
+    if true {
+        let r = f()
+        r
+    }
+    0
+}
+"#,
+                Some("Result"),
+            ),
+            (
+                "bare_result_alias",
+                r#"
+type MyRes = Result[Int, Text]
+fn f() MyRes { Ok(1) }
+pub fn main() Int { f(); 0 }
+"#,
+                Some("Result"),
+            ),
+            (
+                "must_use_type_alias_errno",
+                r#"
+@must_use("must check errno")
+type Errno = Int
+fn sysc() Errno { 0 }
+pub fn main() Int { sysc(); 0 }
+"#,
+                Some("must check errno"),
+            ),
+            (
+                "must_use_record",
+                r#"
+@must_use("inspect status")
+record Status { code Int }
+fn check_it() Status { Status { code = 0 } }
+pub fn main() Int { check_it(); 0 }
+"#,
+                Some("inspect status"),
+            ),
+            (
+                "must_use_enum",
+                r#"
+@must_use
+enum IoFlag { Good, Bad }
+fn probe() IoFlag { Good }
+pub fn main() Int { probe(); 0 }
+"#,
+                None,
+            ),
+            (
+                "must_use_fn",
+                r#"
+@must_use("write count matters")
+fn write_all(n Int) Int { n }
+pub fn main() Int { write_all(12); 0 }
+"#,
+                Some("write count matters"),
+            ),
+            (
+                "must_use_impl_method",
+                r#"
+record Buf { sz Int }
+impl Buf {
+    @must_use("reserve return")
+    pub fn reserve(self, n Int) Int { self.sz + n }
+}
+pub fn main() Int {
+    let b = Buf { sz = 1 }
+    b.reserve(4)
+    0
+}
+"#,
+                Some("reserve return"),
+            ),
+            (
+                "must_use_interface_inherited_and_dyn",
+                r#"
+interface Flusher {
+    @must_use("check flush rc")
+    fn flush(self) Int
+}
+record Buf { sz Int }
+impl Flusher for Buf {
+    fn flush(self) Int { self.sz }
+}
+pub fn main() Int {
+    let b = Buf { sz = 1 }
+    b.flush()
+    0
+}
+"#,
+                Some("check flush rc"),
+            ),
+            (
+                "must_use_extern_fn",
+                r#"
+extern "C" {
+    @must_use("check C rc")
+    fn c_write_raw(x Int) Int
+}
+pub fn main() Int {
+    unsafe { c_write_raw(1) }
+    0
+}
+"#,
+                Some("check C rc"),
+            ),
+        ];
+
+        for (label, src, expected_note) in bad_cases {
+            let prog = parse(src).unwrap_or_else(|e| panic!("parse {}: {}", label, e));
+            let rep = check_program(&prog);
+            let e0822 = rep.diagnostics.iter().find(|d| d.code == "E0822");
+            assert!(
+                !rep.ok && e0822.is_some(),
+                "case `{}` MUST fail with E0822, got: {:?}",
+                label,
+                rep.diagnostics
+            );
+            if let Some(note_sub) = expected_note {
+                let d = e0822.unwrap();
+                let has_note = d.message.contains(note_sub)
+                    || d.notes.iter().any(|n| n.contains(note_sub));
+                assert!(
+                    has_note,
+                    "case `{}` E0822 should mention `{}`, got diag={:?}",
+                    label, note_sub, d
+                );
+            }
+        }
+
+        // 3. `@linear` MUST remain stricter than `@must_use`: even `discard tok` MUST fail with E0821!
+        let bad_linear_discard = r#"
+@linear
+pub record Token { id Int }
+
+pub fn bad() Int {
+    let tok = Token { id = 7 }
+    discard tok
+    0
+}
+"#;
+        let lin_prog = parse(bad_linear_discard).expect("parse @linear discard negative control");
+        let lin_rep = check_program(&lin_prog);
+        assert!(
+            !lin_rep.ok && lin_rep.diagnostics.iter().any(|d| d.code == "E0821"),
+            "`discard` on `@linear` token MUST still fail with E0821, got: {:?}",
+            lin_rep.diagnostics
+        );
+    }
 }

@@ -44,7 +44,7 @@ pure fn read_gguf_str(buf Bytes, off Int) (Text, Int) {
     let h = buf_new()
     var i = 0
     while i < slen {
-        let _ = buf_push_byte(h, bytes_get(buf, start + i) as Int)
+        buf_push_byte(h, bytes_get(buf, start + i) as Int)
         i += 1
     }
     (buf_finish(h), start + slen)
@@ -394,16 +394,16 @@ pure fn to_gpt2_bpe_bytes(s Text) Text {
     while i < n {
         let b = byte_at(s, i)
         if b == 32 { // ' ' -> U+0120 (0xC4 0xA0)
-            let _ = buf_push_byte(h, 196)
-            let _ = buf_push_byte(h, 160)
+            buf_push_byte(h, 196)
+            buf_push_byte(h, 160)
         } else if b == 10 { // '\n' -> U+010A (0xC4 0x8A)
-            let _ = buf_push_byte(h, 196)
-            let _ = buf_push_byte(h, 138)
+            buf_push_byte(h, 196)
+            buf_push_byte(h, 138)
         } else if b == 9 { // '\t' -> U+0109 (0xC4 0x89)
-            let _ = buf_push_byte(h, 196)
-            let _ = buf_push_byte(h, 137)
+            buf_push_byte(h, 196)
+            buf_push_byte(h, 137)
         } else {
-            let _ = buf_push_byte(h, b)
+            buf_push_byte(h, b)
         }
         i += 1
     }
@@ -489,13 +489,13 @@ pub pure fn gguf_decode_token(meta GgufModelMeta, tok_id Int) Text {
         let b0 = byte_at(raw, i)
         if b0 == 196 && i + 1 < n {
             let b1 = byte_at(raw, i + 1)
-            if b1 == 160 { let _ = buf_push_byte(h, 32); i += 2 }
-            else if b1 == 138 { let _ = buf_push_byte(h, 10); i += 2 }
-            else if b1 == 137 { let _ = buf_push_byte(h, 9); i += 2 }
-            else if b1 == 141 { let _ = buf_push_byte(h, 13); i += 2 }
-            else { let _ = buf_push_byte(h, b0); i += 1 }
+            if b1 == 160 { buf_push_byte(h, 32); i += 2 }
+            else if b1 == 138 { buf_push_byte(h, 10); i += 2 }
+            else if b1 == 137 { buf_push_byte(h, 9); i += 2 }
+            else if b1 == 141 { buf_push_byte(h, 13); i += 2 }
+            else { buf_push_byte(h, b0); i += 1 }
         } else {
-            let _ = buf_push_byte(h, b0)
+            buf_push_byte(h, b0)
             i += 1
         }
     }

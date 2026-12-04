@@ -85,13 +85,13 @@ pub fn tpu_pjrt_minor() Int {
 
 pub fn f32_list_to_bf16(xs List[Float32]) List[BFloat16] {
     var out List[BFloat16] = list_filled(len(xs), 0.0 as BFloat16)
-    let _ = unsafe { tn_tpu_f32_to_bf16(list_data_ptr(xs), list_data_ptr(out), len(xs)) }
+    unsafe { tn_tpu_f32_to_bf16(list_data_ptr(xs), list_data_ptr(out), len(xs)) }
     out
 }
 
 pub fn bf16_list_to_f32(xs List[BFloat16]) List[Float32] {
     var out List[Float32] = list_filled(len(xs), 0.0 as Float32)
-    let _ = unsafe { tn_tpu_bf16_to_f32(list_data_ptr(xs), list_data_ptr(out), len(xs)) }
+    unsafe { tn_tpu_bf16_to_f32(list_data_ptr(xs), list_data_ptr(out), len(xs)) }
     out
 }
 
@@ -135,8 +135,8 @@ impl TpuBuffer {
             ++ "  }\n}\n"
         var ex = TpuExecutable.compile_mlir(mlir)
         let out = ex.run_many([tmp_s8.handle], rows * cols, TPU_S4)
-        let _ = tmp_s8.free()
-        let _ = ex.free()
+        tmp_s8.free()
+        ex.free()
         out
     }
 
@@ -161,7 +161,7 @@ impl TpuBuffer {
         var ex = TpuExecutable.compile_mlir(mlir)
         let empty List[Int] = []
         let out = ex.run_many(empty, rows * cols, TPU_S4)
-        let _ = ex.free()
+        ex.free()
         out
     }
 
@@ -197,7 +197,7 @@ impl TpuBuffer {
         var ex = TpuExecutable.compile_mlir(mlir)
         let empty List[Int] = []
         let out = ex.run_many(empty, d0 * d1 * d2, TPU_S4)
-        let _ = ex.free()
+        ex.free()
         out
     }
 

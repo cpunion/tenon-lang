@@ -25,6 +25,8 @@ struct PlaygroundRequest {
     #[serde(default)]
     source: String,
     #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
     entry: Option<String>,
 }
 
@@ -482,14 +484,23 @@ pub fn execute_request_json(req_json: &str) -> String {
             return serde_json::to_string(&r).unwrap_or_else(|_| "{\"ok\":false}".into());
         }
     };
+    let effective_src: std::borrow::Cow<'_, str> = if req
+        .filename
+        .as_deref()
+        .is_some_and(|f| taut_syntax::is_markdown_path(std::path::Path::new(f)))
+    {
+        std::borrow::Cow::Owned(taut_syntax::extract_literate_taut(&req.source))
+    } else {
+        std::borrow::Cow::Borrowed(&req.source)
+    };
     let resp = match req.action.as_str() {
         "info" => handle_info(),
-        "check" => handle_check(&req.source),
-        "run" => handle_run(&req.source, req.entry.as_deref()),
-        "modelcheck" => handle_modelcheck(&req.source),
-        "mir" => handle_mir(&req.source),
-        "tla" => handle_tla(&req.source),
-        "format" => handle_format(&req.source),
+        "check" => handle_check(&effective_src),
+        "run" => handle_run(&effective_src, req.entry.as_deref()),
+        "modelcheck" => handle_modelcheck(&effective_src),
+        "mir" => handle_mir(&effective_src),
+        "tla" => handle_tla(&effective_src),
+        "format" => handle_format(&effective_src),
         other => {
             let mut r = PlaygroundResponse::base(other);
             r.error = Some(format!("unknown playground action `{}`", other));
@@ -767,5 +778,19 @@ pub pure fn verify_lease_reopen_bug_caught() Bool { true }
         let fmt = call("format", "pub fn main() Int {\nlet x Int = 1\nx\n}");
         assert_eq!(fmt["ok"], true);
         assert!(fmt["formatted"].as_str().unwrap().contains("    let x Int = 1"));
+    }
+
+    #[test]
+    fn wasm_playground_supports_literate_markdown_sources() {
+        let md = "# Literate Demo\n\n```taut\npub pure fn answer() Int { 42 }\npub fn main() Int { answer() }\n```\n";
+        let req = serde_json::json!({
+            "action": "run",
+            "filename": "demo.md",
+            "source": md,
+        });
+        let raw = execute_request_json(&req.to_string());
+        let res: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(res["ok"], true, "literate markdown run failed: {}", res);
+        assert_eq!(res["run_value"], "42");
     }
 }

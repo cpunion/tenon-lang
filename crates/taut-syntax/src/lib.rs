@@ -5,6 +5,7 @@ pub mod fmt;
 pub mod layout;
 pub mod graph_calls;
 pub mod lexer;
+pub mod literate;
 pub mod parser;
 pub mod project;
 pub mod span;
@@ -14,6 +15,11 @@ pub use comptime::{ComptimeContext, eval_comptime_in_fn, expand_comptime_and_mac
 pub use derive::expand_derives;
 pub use fmt::format_taut_source;
 pub use layout::*;
+pub use literate::{
+    DocBlockMode, DocCodeBlock, extract_html_blocks, extract_literate_taut,
+    extract_markdown_blocks, has_literate_directive, has_no_run_directive, is_html_path,
+    is_literate_module_path, is_markdown_path,
+};
 pub use parser::{parse, parse_expr_str, parse_with_file_id};
 pub use project::{
     DepSpec, LoadMode, LockedPackage, PackageAuditReport, RegistryConfig, TautManifest,
@@ -829,6 +835,47 @@ git = "https://oauth2:glpat-secret999@gitlab.example.com/team/priv.git"
                 assert!(dst.join("nccl_shim.c").is_file());
             }
         }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn literate_markdown_loads_directly_and_supports_taut_md_module_imports() {
+        let tmp = std::env::temp_dir().join(format!(
+            "taut_literate_import_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Importable `.taut.md` literate module
+        let lib_md = tmp.join("calc.taut.md");
+        std::fs::write(
+            &lib_md,
+            "# Calc Library\n\nProse before code.\n\n```taut\npub pure fn triple(x Int) Int { x * 3 }\n```\n",
+        )
+        .unwrap();
+
+        // 2. Executable `.md` file importing the `.taut.md` module (with non-Taut & compile_fail fences ignored!)
+        let app_md = tmp.join("guide.md");
+        std::fs::write(
+            &app_md,
+            "# Guide\n\n```bash\necho hello\n```\n\n```taut\nimport calc\npub fn main() Int { calc.triple(14) }\n```\n\n```taut,compile_fail\nthis is not valid syntax @@@\n```\n",
+        )
+        .unwrap();
+
+        let prog = load_program_with_imports(&app_md).expect("literate .md importing .taut.md must load");
+        let fns: Vec<(&str, usize)> = prog
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Fn(f) => Some((f.name.as_str(), f.span.line)),
+                _ => None,
+            })
+            .collect();
+        // Exact 1-to-1 line preservation: `triple` is on line 6 of calc.taut.md, `main` is on line 9 of guide.md!
+        assert!(fns.contains(&("triple", 6)), "expected triple at line 6, got {:?}", fns);
+        assert!(fns.contains(&("main", 9)), "expected main at line 9, got {:?}", fns);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

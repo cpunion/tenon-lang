@@ -53,7 +53,7 @@ impl CancelToken {
     }
 
     pub fn cancel(self) {
-        let _ = atomic_store(self.flag, 1, 3)
+        atomic_store(self.flag, 1, 3)
     }
 
     pub fn is_cancelled(self) Bool {
@@ -66,9 +66,9 @@ impl CancelToken {
 // =========================================================================
 
 fn poll_fd_ready(rfd Int, fd Int, events Int, timeout_ms Int) Int {
-    let _ = reactor_add(rfd, fd, events, fd)
+    reactor_add(rfd, fd, events, fd)
     let evs = reactor_wait(rfd, timeout_ms, 8)
-    let _ = reactor_del(rfd, fd)
+    reactor_del(rfd, fd)
     len(evs)
 }
 
@@ -76,34 +76,34 @@ fn poll_fd_ready(rfd Int, fd Int, events Int, timeout_ms Int) Int {
 pub async fn async_sleep_ms(ms Int) Int {
     let deadline = time_now_ms() + ms
     while time_now_ms() < deadline {
-        let _ = await yield_val(wait_timer(deadline))
+        await yield_val(wait_timer(deadline))
     }
     ms
 }
 
 /// Pure Reactor-driven non-blocking TCP accept (suspends on `wait_read(listen_fd)`).
 pub async fn async_accept_nb(listen_fd Int, timeout_ms Int) Int {
-    let _ = net_set_nonblocking(listen_fd, true)
+    net_set_nonblocking(listen_fd, true)
     let deadline = time_now_ms() + timeout_ms
     var client_fd = net_tcp_accept(listen_fd)
     while client_fd < 0 && time_now_ms() < deadline {
-        let _ = await yield_val(wait_read(listen_fd))
+        await yield_val(wait_read(listen_fd))
         client_fd = net_tcp_accept(listen_fd)
     }
     if client_fd >= 0 {
-        let _ = net_set_nonblocking(client_fd, true)
-        let _ = net_set_nodelay(client_fd, true)
+        net_set_nonblocking(client_fd, true)
+        net_set_nodelay(client_fd, true)
     }
     client_fd
 }
 
 /// Pure Reactor-driven non-blocking TCP read (suspends on `wait_read(fd)` until bytes arrive or timeout).
 pub async fn async_tcp_read(fd Int, max_bytes Int, timeout_ms Int) Bytes {
-    let _ = net_set_nonblocking(fd, true)
+    net_set_nonblocking(fd, true)
     let deadline = time_now_ms() + timeout_ms
     var buf = net_read(fd, max_bytes)
     while bytes_len(buf) == 0 && time_now_ms() < deadline {
-        let _ = await yield_val(wait_read(fd))
+        await yield_val(wait_read(fd))
         buf = net_read(fd, max_bytes)
     }
     buf
@@ -111,11 +111,11 @@ pub async fn async_tcp_read(fd Int, max_bytes Int, timeout_ms Int) Bytes {
 
 /// Pure Reactor-driven non-blocking TCP write (suspends on `wait_write(fd)` if socket buffer is full).
 pub async fn async_tcp_write(fd Int, data Bytes, timeout_ms Int) Int {
-    let _ = net_set_nonblocking(fd, true)
+    net_set_nonblocking(fd, true)
     let deadline = time_now_ms() + timeout_ms
     var n = net_write(fd, data)
     while n < 0 && time_now_ms() < deadline {
-        let _ = await yield_val(wait_write(fd))
+        await yield_val(wait_write(fd))
         n = net_write(fd, data)
     }
     n
@@ -123,30 +123,30 @@ pub async fn async_tcp_write(fd Int, data Bytes, timeout_ms Int) Int {
 
 /// Backwards-compatible Reactor-coupled TCP accept.
 pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
-    let _ = net_set_nonblocking(listen_fd, true)
+    net_set_nonblocking(listen_fd, true)
     let deadline = time_now_ms() + timeout_ms
     var client_fd = net_tcp_accept(listen_fd)
     while client_fd < 0 && time_now_ms() < deadline {
-        let _ = await yield_val(wait_read(listen_fd))
-        let _ = poll_fd_ready(rfd, listen_fd, rct.EVENT_READ, 20)
+        await yield_val(wait_read(listen_fd))
+        poll_fd_ready(rfd, listen_fd, rct.EVENT_READ, 20)
         client_fd = net_tcp_accept(listen_fd)
     }
     if client_fd >= 0 {
-        let _ = net_set_nonblocking(client_fd, true)
-        let _ = net_set_nodelay(client_fd, true)
+        net_set_nonblocking(client_fd, true)
+        net_set_nodelay(client_fd, true)
     }
     client_fd
 }
 
 pub async fn async_wait_readable(rfd Int, fd Int, timeout_ms Int) Int {
     let y = await yield_val(wait_read(fd))
-    let _ = y
+    y
     poll_fd_ready(rfd, fd, rct.EVENT_READ, timeout_ms)
 }
 
 pub async fn async_wait_writable(rfd Int, fd Int, timeout_ms Int) Int {
     let y = await yield_val(wait_write(fd))
-    let _ = y
+    y
     poll_fd_ready(rfd, fd, rct.EVENT_WRITE, timeout_ms)
 }
 
@@ -154,12 +154,12 @@ pub async fn async_wait_writable(rfd Int, fd Int, timeout_ms Int) Int {
 /// Returns the ready `fd`, or `-1` on timeout.
 pub async fn async_select_readable2(rfd Int, fd1 Int, fd2 Int, timeout_ms Int) Int {
     let y = await yield_val(wait_read(fd1))
-    let _ = y
-    let _ = reactor_add(rfd, fd1, rct.EVENT_READ, fd1)
-    let _ = reactor_add(rfd, fd2, rct.EVENT_READ, fd2)
+    y
+    reactor_add(rfd, fd1, rct.EVENT_READ, fd1)
+    reactor_add(rfd, fd2, rct.EVENT_READ, fd2)
     let evs = reactor_wait(rfd, timeout_ms, 8)
-    let _ = reactor_del(rfd, fd1)
-    let _ = reactor_del(rfd, fd2)
+    reactor_del(rfd, fd1)
+    reactor_del(rfd, fd2)
     if len(evs) > 0 {
         rct.event_token(evs[0])
     } else {
@@ -190,10 +190,10 @@ fn park_on_hints(reactor rct.Reactor, hints List[Int]) {
         if kind == WAIT_KIND_YIELD {
             has_yield = true
         } else if kind == WAIT_KIND_READ {
-            let _ = reactor.register(payload, rct.EVENT_READ, payload)
+            reactor.register(payload, rct.EVENT_READ, payload)
             reg_fds = push(reg_fds, payload)
         } else if kind == WAIT_KIND_WRITE {
-            let _ = reactor.register(payload, rct.EVENT_WRITE, payload)
+            reactor.register(payload, rct.EVENT_WRITE, payload)
             reg_fds = push(reg_fds, payload)
         } else if kind == WAIT_KIND_TIMER {
             has_timer = true
@@ -209,15 +209,15 @@ fn park_on_hints(reactor rct.Reactor, hints List[Int]) {
 
     if !has_yield {
         if len(reg_fds) > 0 {
-            let _ = reactor.wait(min_wait, 64)
+            reactor.wait(min_wait, 64)
         } else if has_timer && min_wait > 0 {
-            let _ = reactor.wait(min_wait, 1)
+            reactor.wait(min_wait, 1)
         }
     }
 
     var j = 0
     while j < len(reg_fds) {
-        let _ = reactor.unregister(reg_fds[j])
+        reactor.unregister(reg_fds[j])
         j += 1
     }
 }

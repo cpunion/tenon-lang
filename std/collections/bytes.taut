@@ -96,8 +96,8 @@ impl Bytes {
             let v = bytes_get(self, i) as Int
             let hi = (v >> 4) & 15
             let lo = v & 15
-            let _ = buf_push_byte(b, if hi < 10 { 48 + hi } else { 87 + hi })
-            let _ = buf_push_byte(b, if lo < 10 { 48 + lo } else { 87 + lo })
+            buf_push_byte(b, if hi < 10 { 48 + hi } else { 87 + hi })
+            buf_push_byte(b, if lo < 10 { 48 + lo } else { 87 + lo })
             i += 1
         }
         buf_finish(b)

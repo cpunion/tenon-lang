@@ -8924,24 +8924,7 @@ impl<'a> LlvmFnGen<'a> {
                     self.code.push_str(&format!("{}:\n", ex));
                 }
                 Stmt::Expr { expr, .. } => {
-                    if let ExprKind::Call { callee, args } = &expr.kind {
-                        if let ExprKind::Ident(fname) = &callee.kind {
-                            if self.opt_unboxed_fns.contains(fname) {
-                                let _ = self.emit_direct_call_common(
-                                    fname,
-                                    args,
-                                    DirectCallMode::OptUnboxed,
-                                )?;
-                                last = "0".into();
-                                continue;
-                            }
-                        }
-                    }
-                    let mut temps = Vec::new();
-                    last = self.lower_expr_borrowed(expr, &mut temps)?;
-                    if !self.terminated {
-                        self.flush_temps(&temps);
-                    }
+                    last = self.lower_expr_discarded(expr)?;
                 }
                 Stmt::LetTuple { .. } | Stmt::For { .. } | Stmt::Defer { .. } | Stmt::Ghost { .. } => {}
             }
@@ -8975,11 +8958,7 @@ impl<'a> LlvmFnGen<'a> {
                         last = self.lower_expr_owned(tail, expected_tail_ty)?;
                     }
                 } else {
-                    let mut temps = Vec::new();
-                    last = self.lower_expr_borrowed(tail, &mut temps)?;
-                    if !self.terminated {
-                        self.flush_temps(&temps);
-                    }
+                    last = self.lower_expr_discarded(tail)?;
                 }
             }
             if !self.terminated {
@@ -9304,6 +9283,34 @@ impl<'a> LlvmFnGen<'a> {
             }
             ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, true, expected_ty),
             _ => self.lower_expr_fresh(expr, expected_ty),
+        }
+    }
+
+    fn lower_expr_discarded(&mut self, expr: &Expr) -> Result<String, String> {
+        match &expr.kind {
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => self.lower_if(cond, then_block, else_branch.as_deref(), false, None),
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, false, None),
+            ExprKind::Block(blk) | ExprKind::Unsafe(blk) => self.lower_block(blk, false, None),
+            ExprKind::Call { callee, args }
+                if matches!(&callee.kind, ExprKind::Ident(fname) if self.opt_unboxed_fns.contains(fname)) =>
+            {
+                if let ExprKind::Ident(fname) = &callee.kind {
+                    let _ = self.emit_direct_call_common(fname, args, DirectCallMode::OptUnboxed)?;
+                }
+                Ok("0".into())
+            }
+            _ => {
+                let mut temps = Vec::new();
+                let v = self.lower_expr_borrowed(expr, &mut temps)?;
+                if !self.terminated {
+                    self.flush_temps(&temps);
+                }
+                Ok(v)
+            }
         }
     }
 

@@ -46,7 +46,7 @@ fn main() Int {
     // Pure-Taut MoECache LRU verification (4 slots, 8 experts, bounded memory proof!)
     let tmp_path = "/tmp/taut_moe_bench_weights.bin"
     let payload = bytes_filled(8 * 4096, 7)
-    let _ = ai.write_file_bytes(tmp_path, payload)
+    ai.write_file_bytes(tmp_path, payload)
     var cache = ai.MoECache.new(4, 4096, tmp_path)
     let s0 = cache.acquire(0)
     let s1 = cache.acquire(1)
