@@ -13,14 +13,14 @@
 // Headless Retina PNG preview:
 //   TAUT_GUI_SMOKE=1 /tmp/taut_metal_gui -> /tmp/taut_gpui_preview.png
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
-import "std/ui/vdom.taut"
-import "std/ui/openui.taut"
-import "std/ui/layout.taut"
-import "std/ui/scene.taut"
-import "std/gpu/window/window.taut"
+import std.core.types
+import std.text.text
+import std.os.io
+import std.ui.vdom as vd
+import std.ui.openui
+import std.ui.layout
+import std.ui.scene as scn
+import std.gpu.window.window
 
 pure fn push_quad_f32(
     inout buf List[Float32],
@@ -87,22 +87,22 @@ fn render_gui_frame(
     } else {
         full_src
     }
-    let doc = openui_parse_stream(cur_src, stream_cursor >= len(full_src))
-    var store = ui_store_new()
-    store = ui_store_set(store, "tps", int_to_text(tps) ++ "k/s")
-    store = ui_store_set(store, "patches", int_to_text(patch_count) ++ " ops")
-    store = ui_store_set(store, "b1", int_to_text(tps / 2))
-    store = ui_store_set(store, "b2", int_to_text((tps * 3) / 4))
-    store = ui_store_set(store, "b3", int_to_text(tps))
+    let doc = openui.openui_parse_stream(cur_src, stream_cursor >= len(full_src))
+    var store = vd.ui_store_new()
+    store = vd.ui_store_set(store, "tps", text.int_to_text(tps) ++ "k/s")
+    store = vd.ui_store_set(store, "patches", text.int_to_text(patch_count) ++ " ops")
+    store = vd.ui_store_set(store, "b1", text.int_to_text(tps / 2))
+    store = vd.ui_store_set(store, "b2", text.int_to_text((tps * 3) / 4))
+    store = vd.ui_store_set(store, "b3", text.int_to_text(tps))
 
-    let vdom = openui_to_vdom(doc, store)
+    let vdom = openui.openui_to_vdom(doc, store)
     let safe_w = if win_w < 320 { 320 } else if win_w > 4096 { 4096 } else { win_w }
     let raw_ch = if win_h > 180 { win_h - 156 } else { 240 }
     let content_h_i = if raw_ch < 160 { 160 } else if raw_ch > 4096 { 4096 } else { raw_ch }
-    let layout_w NonNegFloat = int_to_float(safe_w)
-    let layout_h NonNegFloat = int_to_float(content_h_i)
-    let boxes = layout_vdom(vdom, layout_w, layout_h)
-    let scene = layout_to_scene(boxes, safe_w, content_h_i)
+    let layout_w types.NonNegFloat = int_to_float(safe_w)
+    let layout_h types.NonNegFloat = int_to_float(content_h_i)
+    let boxes = layout.layout_vdom(vdom, layout_w, layout_h)
+    let scene = scn.layout_to_scene(boxes, safe_w, content_h_i)
 
     var qf List[Float32] = []
     var qcount = 0
@@ -153,28 +153,28 @@ fn render_gui_frame(
     qcount += 7
 
     // Pass 2: Dynamic R8 GPU Glyph Atlas Instanced Typography!
-    win_begin_text()
+    window.win_begin_text()
     var bi = 0
     while bi < len(boxes) {
         let bx = boxes[bi]
         let rx = float_to_int(bx.rect.x)
         let ry = float_to_int(bx.rect.y)
         if bx.kind == "Header" {
-            win_draw_text(bx.label, rx + 16, ry + 7, 19, true, 255, 255, 255)
-            win_draw_text(bx.value, rx + 16, ry + 33, 12, false, 224, 242, 254)
+            window.win_draw_text(bx.label, rx + 16, ry + 7, 19, true, 255, 255, 255)
+            window.win_draw_text(bx.value, rx + 16, ry + 33, 12, false, 224, 242, 254)
         } else if bx.kind == "Metric" {
-            win_draw_text(bx.label, rx + 24, ry + 9, 12, false, 148, 163, 184)
-            win_draw_text(bx.value, rx + 24, ry + 27, 22, true, 248, 250, 252)
-            win_draw_text(bx.delta, rx + 24, ry + 54, 12, true, 52, 211, 153)
+            window.win_draw_text(bx.label, rx + 24, ry + 9, 12, false, 148, 163, 184)
+            window.win_draw_text(bx.value, rx + 24, ry + 27, 22, true, 248, 250, 252)
+            window.win_draw_text(bx.delta, rx + 24, ry + 54, 12, true, 52, 211, 153)
         } else if bx.kind == "Pending" {
-            win_draw_text("Streaming <" ++ bx.label ++ "> ...", rx + 16, ry + 18, 13, false, 100, 116, 139)
+            window.win_draw_text("Streaming <" ++ bx.label ++ "> ...", rx + 16, ry + 18, 13, false, 100, 116, 139)
         } else if bx.kind == "BarChart" {
             let l1 = if mode == 1 { "MA5 (" } else if mode == 2 { "API (" } else { "Web Wasm (" }
             let l2 = if mode == 1 { "MA20 (" } else if mode == 2 { "Sched (" } else { "ANSI TUI (" }
             let l3 = if mode == 1 { "Breakout (" } else if mode == 2 { "Etcd (" } else { "Metal GPU (" }
-            win_draw_text(l1 ++ int_to_text(tps / 2) ++ ")", rx + 20, ry + 10, 12, true, 15, 23, 42)
-            win_draw_text(l2 ++ int_to_text((tps * 3) / 4) ++ ")", rx + 20, ry + 40, 12, true, 15, 23, 42)
-            win_draw_text(l3 ++ int_to_text(tps) ++ ")", rx + 20, ry + 70, 12, true, 15, 23, 42)
+            window.win_draw_text(l1 ++ text.int_to_text(tps / 2) ++ ")", rx + 20, ry + 10, 12, true, 15, 23, 42)
+            window.win_draw_text(l2 ++ text.int_to_text((tps * 3) / 4) ++ ")", rx + 20, ry + 40, 12, true, 15, 23, 42)
+            window.win_draw_text(l3 ++ text.int_to_text(tps) ++ ")", rx + 20, ry + 70, 12, true, 15, 23, 42)
         }
         bi += 1
     }
@@ -188,23 +188,23 @@ fn render_gui_frame(
         "Click here or press '/' to generate OpenUI (try 'quant' / 'k8s' / 'gpu')..."
     }
     let p_col = if len(prompt_buf) > 0 || prompt_focused { 226 } else { 120 }
-    win_draw_text(prompt_display, 42, prompt_y + 11, 13, false, p_col, p_col + 10, 240)
-    win_draw_text("Generate UI", 28 + inner_w - 102, prompt_y + 11, 13, true, 255, 255, 255)
+    window.win_draw_text(prompt_display, 42, prompt_y + 11, 13, false, p_col, p_col + 10, 240)
+    window.win_draw_text("Generate UI", 28 + inner_w - 102, prompt_y + 11, 13, true, 255, 255, 255)
 
     // Button labels & footer telemetry
-    win_draw_text("+ Boost Load", 54, btn_y + 11, 14, true, 255, 255, 255)
-    win_draw_text("- Cool Down", 218, btn_y + 11, 14, true, 226, 232, 240)
-    win_draw_text("Stream OpenUI", 384, btn_y + 11, 14, true, 15, 23, 42)
-    win_draw_text("Switch Theme", 566, btn_y + 11, 14, true, 255, 255, 255)
-    win_draw_text("GPU: " ++ gpu_name ++ "  |  " ++ int_to_text(win_w) ++ "x" ++ int_to_text(win_h) ++ " Atlas  |  " ++ last_action, 42, foot_y + 7, 12, false, 148, 163, 184)
+    window.win_draw_text("+ Boost Load", 54, btn_y + 11, 14, true, 255, 255, 255)
+    window.win_draw_text("- Cool Down", 218, btn_y + 11, 14, true, 226, 232, 240)
+    window.win_draw_text("Stream OpenUI", 384, btn_y + 11, 14, true, 15, 23, 42)
+    window.win_draw_text("Switch Theme", 566, btn_y + 11, 14, true, 255, 255, 255)
+    window.win_draw_text("GPU: " ++ gpu_name ++ "  |  " ++ text.int_to_text(win_w) ++ "x" ++ text.int_to_text(win_h) ++ " Atlas  |  " ++ last_action, 42, foot_y + 7, 12, false, 148, 163, 184)
 
     let bg_r = if theme == 1 { 10 } else { 11 }
     let bg_g = if theme == 1 { 24 } else { 17 }
     let bg_b = if theme == 1 { 22 } else { 32 }
     if len(save_png_path) > 0 {
-        let _ = win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
+        let _ = window.win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
     } else {
-        let _ = win_present(qf, qcount, bg_r, bg_g, bg_b)
+        let _ = window.win_present(qf, qcount, bg_r, bg_g, bg_b)
     }
 }
 
@@ -212,19 +212,19 @@ pub fn main() Int {
     let smoke = sys_env("TAUT_GUI_SMOKE") == "1"
     var cur_w = 880
     var cur_h = 500
-    if !win_open("Taut GPUI — GPU Glyph Atlas + AI OpenUI (Resizable Metal Window)", cur_w, cur_h, smoke) {
-        println("ERROR: Failed to initialize Metal GUI window")
+    if !window.win_open("Taut GPUI — GPU Glyph Atlas + AI OpenUI (Resizable Metal Window)", cur_w, cur_h, smoke) {
+        io.println("ERROR: Failed to initialize Metal GUI window")
         return 1
     }
-    let gpu = win_gpu_name()
+    let gpu = window.win_gpu_name()
     if smoke {
         let out_png = "/tmp/taut_gpui_preview.png"
         render_gui_frame(cur_w, cur_h, 240, 0, 0, 9999, "quant dashboard", false, 0, "Glyph Atlas Smoke OK", 2, gpu, out_png)
-        println("Taut Native Metal GUI (GPU Glyph Atlas) Smoke OK -> " ++ out_png ++ " (GPU: " ++ gpu ++ ")")
+        io.println("Taut Native Metal GUI (GPU Glyph Atlas) Smoke OK -> " ++ out_png ++ " (GPU: " ++ gpu ++ ")")
         return 0
     }
 
-    println("Opened resizable Metal GPUI window on " ++ gpu ++ " (resize window, click AI prompt or buttons, Esc/Q to quit).")
+    io.println("Opened resizable Metal GPUI window on " ++ gpu ++ " (resize window, click AI prompt or buttons, Esc/Q to quit).")
     var tps = 220
     var theme = 0
     var mode = 0
@@ -242,7 +242,7 @@ pub fn main() Int {
         let streaming = stream_cursor < full_len
         if dirty {
             let status_txt = if streaming {
-                "Streaming OpenUI (" ++ int_to_text(stream_cursor) ++ "/" ++ int_to_text(full_len) ++ " B)"
+                "Streaming OpenUI (" ++ text.int_to_text(stream_cursor) ++ "/" ++ text.int_to_text(full_len) ++ " B)"
             } else {
                 last_action
             }
@@ -250,7 +250,7 @@ pub fn main() Int {
             dirty = false
         }
         let wait_ms = if streaming { 45 } else { 32 }
-        let ev = win_poll_event(wait_ms)
+        let ev = window.win_poll_event(wait_ms)
         let content_h_i = if cur_h > 180 { cur_h - 156 } else { 240 }
         let prompt_y = content_h_i + 8
         let btn_y = content_h_i + 56
@@ -262,7 +262,7 @@ pub fn main() Int {
             // Live Window Resize!
             cur_w = ev.a
             cur_h = ev.b
-            last_action = "Resized -> " ++ int_to_text(cur_w) ++ "x" ++ int_to_text(cur_h)
+            last_action = "Resized -> " ++ text.int_to_text(cur_w) ++ "x" ++ text.int_to_text(cur_h)
             dirty = true
         } else if ev.kind == 5 {
             // Mouse Wheel Scroll adjusts throughput live!
@@ -308,7 +308,7 @@ pub fn main() Int {
                         dirty = true
                     }
                 } else if is_cmd && (ev.b == 118 || ev.b == 86) { // Cmd+V Paste!
-                    let clip = win_clipboard_get()
+                    let clip = window.win_clipboard_get()
                     if len(clip) > 0 {
                         prompt_buf = prompt_buf ++ clip
                         dirty = true

@@ -128,7 +128,7 @@ pub record Lease {
     ghost ever_revoked Bool   // proof-only: 0 bytes in Cranelift & LLVM binaries
 }
 
-impl StateMachine for Lease {
+impl ops.StateMachine for Lease {
     type Event = LeaseEvent
     type Rejection = LeaseReject
 
@@ -217,11 +217,12 @@ If you know PyTorch, `std/nn` feels immediately familiar — except tensor shape
 | `x @ w` / `head(blk(x))` → runtime `RuntimeError` | `x @ w` & `head(blk(x))` → **compile-time `E0440`** on `Matrix[R, C]` & `nn.Tensor[R, C]` |
 
 ```taut
+import std.gpu.tensor
 import std.nn as nn
 
 // 1. Compile-time shape verification: Matrix[4, 8] @ Matrix[8, 2] -> Matrix[4, 2]
 //    Changing Matrix[8, 2] -> Matrix[6, 2] is rejected statically before runtime (E0440)!
-pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
+pub pure fn verified_proj(x tensor.Matrix[4, 8], w tensor.Matrix[8, 2]) tensor.Matrix[4, 2] {
     x @ w
 }
 
@@ -307,33 +308,32 @@ For LLM **training & fine-tuning**, Taut pairs declarative `@gpu_graph` optimize
 ```taut
 import std.core.types
 import std.gpu.tensor
-import std.nn.tensor
-import std.nn.train
+import std.nn as nn
 
 // Declarative GPU training op: master-weight-free FP16 AdamW (zero hand-written GPU kernels)
 @gpu_graph("tensor_dataflow")
 pub pure fn llm_adamw_fp16(
-    p Matrix[1024, 4096, DType = Float16],
-    g Matrix[1024, 4096, DType = Float16],
-    m Matrix[1024, 4096, DType = Float16],
-    v Matrix[1024, 4096, DType = Float16],
-) Matrix[1024, 4096, DType = Float16] {
-    tg_adamw_step(p, g, m, v)
+    p tensor.Matrix[1024, 4096, DType = Float16],
+    g tensor.Matrix[1024, 4096, DType = Float16],
+    m tensor.Matrix[1024, 4096, DType = Float16],
+    v tensor.Matrix[1024, 4096, DType = Float16],
+) tensor.Matrix[1024, 4096, DType = Float16] {
+    tensor.tg_adamw_step(p, g, m, v)
 }
 
 // Verified RMSNorm AMP training step: stateless RNG recomputation + analytical VJP + AdamW
-pub pure fn run_rmsnorm_train_step() Result[TrainStepReceipt, Text] {
+pub pure fn run_rmsnorm_train_step() Result[nn.TrainStepReceipt, Text] {
     let x      = [1.0, -0.5, 0.25, 0.75]
     let target = [0.5, -0.5, 0.5,  0.5]
     var weight = [1.0, 1.0, 1.0, 1.0]
-    var adam   = adamw_state_new(4)
+    var adam   = nn.adamw_state_new(4)
     var scale  = 1024.0
-    var batches NonNegative = 0
-    var steps   NonNegative = 0
-    rmsnorm_amp_train_step(
+    var batches types.NonNegative = 0
+    var steps   types.NonNegative = 0
+    nn.rmsnorm_amp_train_step(
         x, target, 1, 4, 0.00001,
         weight, adam, scale, batches, steps,
-        rng_key_new(42), 0.9, 0.01, false,
+        nn.rng_key_new(42), 0.9, 0.01, false,
     )
 }
 ```
@@ -347,15 +347,13 @@ Want to try a real multilingual quantized small LLM right in your browser? Open 
 Reuse the entire Python ML/data ecosystem from native Taut binaries without extra linker flags (`libpython3` is loaded dynamically at runtime). Share `List[Float32]` buffers **zero-copy** via Python `memoryview`, and even subclass Python classes with native LLVM-compiled `@export` Taut methods ([`examples/showcase/python_and_objc_interop.taut`](examples/showcase/python_and_objc_interop.taut)):
 
 ```taut
-import std.core.types
 import std.os.io
-import std.text.text
 import std.interop.python
 
 // Inject a native LLVM-compiled Taut method directly onto a Python subclass!
 @export
 pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
-    let self_obj = PyObj { handle = py_self }
+    let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
     let mult = mult_obj.to_int()
     mult_obj.drop()
@@ -363,24 +361,24 @@ pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
 }
 
 pub fn main() Int {
-    assert py_init()
+    assert python.py_init()
 
     // 1. Import & call any Python module (math, numpy, torch...) — zero link flags
-    let math_mod = py_import("math")
-    let arg = py_float(144.0)
+    let math_mod = python.py_import("math")
+    let arg = python.py_float(144.0)
     let res = math_mod.method1("sqrt", arg)
-    println("math.sqrt(144.0) = " ++ float_to_text(res.to_float()))
+    io.println("math.sqrt(144.0) = " ++ float_to_text(res.to_float()))
     res.drop()
     arg.drop()
     math_mod.drop()
 
     // 2. Zero-copy memoryview: share Taut Float32 buffer directly with Python / NumPy
     var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
-    let mv = py_memoryview_from_f32_list(buf, true)
-    let _ = py_set_global("taut_mv", mv)
+    let mv = python.py_memoryview_from_f32_list(buf, true)
+    let _ = python.py_set_global("taut_mv", mv)
     // Python (or np.frombuffer(taut_mv, dtype=np.float32)) mutates Taut memory in-place!
-    let _ = py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
-    println("Taut sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
+    let _ = python.py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
+    io.println("Taut sees in-place edit: buf[2] = " ++ float_to_text(buf[2] as Float))
     mv.drop()
     0
 }

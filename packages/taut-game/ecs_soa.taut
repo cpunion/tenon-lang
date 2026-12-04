@@ -2,7 +2,7 @@
 // Packs entity transforms, velocities, inverse masses, and bounding radii into parallel dense
 // arrays for cache-friendly hot-loop integration and O(N^2) narrowphase collision sweeps.
 
-import "std/core/types.taut"
+import std.core.types
 
 pub record ArchetypePhysicsTable {
     px       List[Float]
@@ -24,8 +24,8 @@ impl ArchetypePhysicsTable {
         }
     }
 
-    pub pure fn count(self) NonNegative {
-        clamp_non_neg(len(self.px))
+    pub pure fn count(self) types.NonNegative {
+        types.clamp_non_neg(len(self.px))
     }
 
     pub pure fn spawn(

@@ -4,10 +4,10 @@
 //   - Zero heap node allocations (contiguous `List[T]` with Perceus in-place `push` & `list_pop_shrink`)
 //   - Hole-sifting (half the writes of pairwise swap!) for maximum CPU cache efficiency.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
-pure fn heap_sift_down_min[T Ord](inout data List[T], start Int, n Int) {
+pure fn heap_sift_down_min[T ops.Ord](inout data List[T], start Int, n Int) {
     var hole = start
     let val = data[hole]
     let half = n >> 1
@@ -31,7 +31,7 @@ pure fn heap_sift_down_min[T Ord](inout data List[T], start Int, n Int) {
     data[hole] = val
 }
 
-pure fn heap_sift_up_min[T Ord](inout data List[T], item T) {
+pure fn heap_sift_up_min[T ops.Ord](inout data List[T], item T) {
     var hole = len(data)
     data = push(data, item)
     while hole > 0 {
@@ -46,7 +46,7 @@ pure fn heap_sift_up_min[T Ord](inout data List[T], item T) {
     data[hole] = item
 }
 
-pure fn heap_sift_down_max[T Ord](inout data List[T], start Int, n Int) {
+pure fn heap_sift_down_max[T ops.Ord](inout data List[T], start Int, n Int) {
     var hole = start
     let val = data[hole]
     let half = n >> 1
@@ -70,7 +70,7 @@ pure fn heap_sift_down_max[T Ord](inout data List[T], start Int, n Int) {
     data[hole] = val
 }
 
-pure fn heap_sift_up_max[T Ord](inout data List[T], item T) {
+pure fn heap_sift_up_max[T ops.Ord](inout data List[T], item T) {
     var hole = len(data)
     data = push(data, item)
     while hole > 0 {
@@ -85,11 +85,11 @@ pure fn heap_sift_up_max[T Ord](inout data List[T], item T) {
     data[hole] = item
 }
 
-pub record MinHeap[T Ord] {
+pub record MinHeap[T ops.Ord] {
     data List[T]
 }
 
-impl[T Ord] MinHeap[T] {
+impl[T ops.Ord] MinHeap[T] {
     pub pure fn new() MinHeap[T] {
         let empty List[T] = []
         MinHeap { data = empty }
@@ -109,7 +109,7 @@ impl[T Ord] MinHeap[T] {
         MinHeap { data = data }
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         len(self.data)
     }
 
@@ -178,11 +178,11 @@ impl[T Ord] MinHeap[T] {
     }
 }
 
-pub record MaxHeap[T Ord] {
+pub record MaxHeap[T ops.Ord] {
     data List[T]
 }
 
-impl[T Ord] MaxHeap[T] {
+impl[T ops.Ord] MaxHeap[T] {
     pub pure fn new() MaxHeap[T] {
         let empty List[T] = []
         MaxHeap { data = empty }
@@ -202,7 +202,7 @@ impl[T Ord] MaxHeap[T] {
         MaxHeap { data = data }
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         len(self.data)
     }
 

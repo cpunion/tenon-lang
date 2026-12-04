@@ -6,14 +6,14 @@
 //     inline arrays `[...]`, and inline tables `{ k = v, ... }`.
 //   - Typed getters: `get_str`, `get_int`, `get_bool`, `get_float`, `get_array`, `get_raw`, `has_key`, `section_keys`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.text.text
 
 pub record TomlDoc {
     /// Flattened dotted key -> raw value token (`"hello"`, `42`, `true`, `["a", "b"]`, etc.)
-    entries Map[Text, Text]
+    entries map.Map[Text, Text]
 }
 
 pure fn toml_strip_comment(line Text) Text {
@@ -220,7 +220,7 @@ pure fn toml_join_key(prefix Text, key Text) Text {
     }
 }
 
-pure fn toml_insert_inline_table(inout entries Map[Text, Text], base_key Text, raw Text) Result[Bool, Text] {
+pure fn toml_insert_inline_table(inout entries map.Map[Text, Text], base_key Text, raw Text) Result[Bool, Text] {
     let n = len(raw)
     if n < 2 || byte_at(raw, 0) != 123 || byte_at(raw, n - 1) != 125 {
         return Err("invalid inline table")
@@ -259,7 +259,7 @@ pure fn toml_insert_inline_table(inout entries Map[Text, Text], base_key Text, r
 
 /// Parses a TOML document into a flat dotted-key `TomlDoc`.
 pub pure fn parse_toml(src Text) Result[TomlDoc, Text] {
-    var entries = Map[Text, Text].new()
+    var entries = map.Map[Text, Text].new()
     var section = ""
     let ls = src.lines()
     let nl = len(ls)
@@ -306,7 +306,7 @@ pub pure fn parse_toml(src Text) Result[TomlDoc, Text] {
 }
 
 impl TomlDoc {
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.entries.len()
     }
 

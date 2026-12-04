@@ -4,8 +4,8 @@
 // pretty-prints canonical formatted Taut source back out.
 // Zero external dependencies; Perceus RC leak-free (`live_objects == 0`).
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 // Token kinds
 const TK_EOF    Int = 0
@@ -317,7 +317,7 @@ pure fn fmt_expr(e AstExpr) Text {
         EIdent(s) => s
         EBin(op, l, r) => "(" ++ fmt_expr(l) ++ " " ++ op ++ " " ++ fmt_expr(r) ++ ")"
         ECall(nm, args) => {
-            var tb = TextBuilder.new()
+            var tb = builder.TextBuilder.new()
             tb.push_str(nm)
             tb.push_str("(")
             var i = 0
@@ -334,7 +334,7 @@ pure fn fmt_expr(e AstExpr) Text {
 }
 
 pub pure fn pretty_print_ast(prog AstProgram) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var ri = 0
     while ri < len(prog.records) {
         let r = prog.records[ri]

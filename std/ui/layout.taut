@@ -4,15 +4,15 @@
 // statically verified finite & non-negative (`NonNegFloat`), laying out ANY unified
 // `VNode` (from React-like VDOM or OpenUI Lang) into pixel-exact `LayoutBox` rectangles.
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/ui/vdom.taut"
+import std.core.types
+import std.text.text
+import std.ui.vdom
 
 pub record LayoutRect {
-    x NonNegFloat
-    y NonNegFloat
-    w NonNegFloat
-    h NonNegFloat
+    x types.NonNegFloat
+    y types.NonNegFloat
+    w types.NonNegFloat
+    h types.NonNegFloat
 }
 
 pub record LayoutBox {
@@ -25,20 +25,20 @@ pub record LayoutBox {
     extra Text
 }
 
-pure fn clamp_nonneg_f(v Float) NonNegFloat {
+pure fn clamp_nonneg_f(v Float) types.NonNegFloat {
     if is_finite(v) && v >= 0.0 { v } else { 0.0 }
 }
 
-pure fn safe_div_pos(num NonNegFloat, denom Int) NonNegFloat {
+pure fn safe_div_pos(num types.NonNegFloat, denom Int) types.NonNegFloat {
     let d = if denom <= 0 { 1.0 } else { int_to_float(denom) }
     clamp_nonneg_f(num / d)
 }
 
-pure fn intrinsic_height(node VNode) NonNegFloat {
+pure fn intrinsic_height(node vdom.VNode) types.NonNegFloat {
     match node {
         VText(_) => 24.0
         VEl(el) => {
-            let pending = vnode_prop_or(el, "data-pending", "")
+            let pending = vdom.vnode_prop_or(el, "data-pending", "")
             if len(pending) > 0 {
                 if pending == "hdr" || pending == "header" { 56.0 }
                 else if pending == "kpis" || pending == "row" { 82.0 }
@@ -46,7 +46,7 @@ pure fn intrinsic_height(node VNode) NonNegFloat {
                 else if pending == "btn" { 38.0 }
                 else { 64.0 }
             } else {
-                let k = vnode_prop_or(el, "data-ui", el.tag)
+                let k = vdom.vnode_prop_or(el, "data-ui", el.tag)
                 if k == "Header" { 56.0 }
                 else if k == "Row" { 82.0 }
                 else if k == "Metric" { 74.0 }
@@ -60,11 +60,11 @@ pure fn intrinsic_height(node VNode) NonNegFloat {
 }
 
 pure fn layout_vnode_rec(
-    node VNode,
-    x NonNegFloat,
-    y NonNegFloat,
-    w NonNegFloat,
-    h NonNegFloat,
+    node vdom.VNode,
+    x types.NonNegFloat,
+    y types.NonNegFloat,
+    w types.NonNegFloat,
+    h types.NonNegFloat,
     depth Int,
     inout out List[LayoutBox],
 ) {
@@ -84,7 +84,7 @@ pure fn layout_vnode_rec(
             })
         }
         VEl(el) => {
-            let pending = vnode_prop_or(el, "data-pending", "")
+            let pending = vdom.vnode_prop_or(el, "data-pending", "")
             if len(pending) > 0 {
                 out = push(out, LayoutBox {
                     kind = "Pending",
@@ -97,7 +97,7 @@ pure fn layout_vnode_rec(
                 })
                 return
             }
-            let k = vnode_prop_or(el, "data-ui", el.tag)
+            let k = vdom.vnode_prop_or(el, "data-ui", el.tag)
             if k == "Card" {
                 out = push(out, LayoutBox {
                     kind = "Card",
@@ -108,8 +108,8 @@ pure fn layout_vnode_rec(
                     delta = "",
                     extra = "",
                 })
-                let pad NonNegFloat = 16.0
-                let gap NonNegFloat = 12.0
+                let pad types.NonNegFloat = 16.0
+                let gap types.NonNegFloat = 12.0
                 let inner_x = clamp_nonneg_f(x + pad)
                 var cur_y = clamp_nonneg_f(y + pad)
                 let inner_w = clamp_nonneg_f(w - pad * 2.0)
@@ -131,7 +131,7 @@ pure fn layout_vnode_rec(
                 if n <= 0 {
                     return
                 }
-                let gap NonNegFloat = 12.0
+                let gap types.NonNegFloat = 12.0
                 let total_gap = if n > 1 { int_to_float(n - 1) * gap } else { 0.0 }
                 let avail_w = clamp_nonneg_f(w - total_gap)
                 let col_w = safe_div_pos(avail_w, n)
@@ -146,8 +146,8 @@ pure fn layout_vnode_rec(
                     kind = "Header",
                     key = el.key,
                     rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = vnode_prop_or(el, "title", ""),
-                    value = vnode_prop_or(el, "subtitle", ""),
+                    label = vdom.vnode_prop_or(el, "title", ""),
+                    value = vdom.vnode_prop_or(el, "subtitle", ""),
                     delta = "",
                     extra = "",
                 })
@@ -156,9 +156,9 @@ pure fn layout_vnode_rec(
                     kind = "Metric",
                     key = el.key,
                     rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = vnode_prop_or(el, "label", ""),
-                    value = vnode_prop_or(el, "value", ""),
-                    delta = vnode_prop_or(el, "delta", ""),
+                    label = vdom.vnode_prop_or(el, "label", ""),
+                    value = vdom.vnode_prop_or(el, "value", ""),
+                    delta = vdom.vnode_prop_or(el, "delta", ""),
                     extra = "",
                 })
             } else if k == "BarChart" {
@@ -166,8 +166,8 @@ pure fn layout_vnode_rec(
                     kind = "BarChart",
                     key = el.key,
                     rect = LayoutRect { x = x, y = y, w = w, h = h },
-                    label = vnode_prop_or(el, "labels", ""),
-                    value = vnode_prop_or(el, "values", ""),
+                    label = vdom.vnode_prop_or(el, "labels", ""),
+                    value = vdom.vnode_prop_or(el, "values", ""),
                     delta = "",
                     extra = "",
                 })
@@ -185,13 +185,13 @@ pure fn layout_vnode_rec(
                     key = el.key,
                     rect = LayoutRect { x = x, y = y, w = bw, h = h },
                     label = lbl,
-                    value = vnode_prop_or(el, "data-action", ""),
+                    value = vdom.vnode_prop_or(el, "data-action", ""),
                     delta = "",
                     extra = "",
                 })
             } else {
                 // Default vertical column container
-                let gap NonNegFloat = 8.0
+                let gap types.NonNegFloat = 8.0
                 var cur_y = y
                 let max_y = clamp_nonneg_f(y + h)
                 var i = 0
@@ -212,9 +212,9 @@ pure fn layout_vnode_rec(
 }
 
 /// Computes Flexbox layout boxes for a unified `VNode` tree inside viewport `(viewport_w, viewport_h)`.
-pub pure fn layout_vdom(node VNode, viewport_w NonNegFloat, viewport_h NonNegFloat) List[LayoutBox] {
+pub pure fn layout_vdom(node vdom.VNode, viewport_w types.NonNegFloat, viewport_h types.NonNegFloat) List[LayoutBox] {
     var boxes List[LayoutBox] = []
-    let margin NonNegFloat = 12.0
+    let margin types.NonNegFloat = 12.0
     let w = clamp_nonneg_f(viewport_w - margin * 2.0)
     let h = clamp_nonneg_f(viewport_h - margin * 2.0)
     layout_vnode_rec(node, margin, margin, w, h, 32, boxes)

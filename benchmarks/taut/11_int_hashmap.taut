@@ -1,20 +1,20 @@
 // Benchmark 11 (Taut): 200,000-key Integer HashMap (`std/collections/map.taut` + `std/random/rng.taut`)
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
-import "std/random/rng.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
+import std.random.rng as rngmod
 
 pub fn main() Int {
     let n = 200000
-    var rng = Rng.from_seed(123456789)
+    var rng = rngmod.Rng.from_seed(123456789)
     var keys = list_filled(n, 0)
     var i = 0
     while i < n {
         keys[i] = rng.next_int() & 2147483647
         i += 1
     }
-    var m = Map[Int, Int].new()
+    var m = map.Map[Int, Int].new()
     i = 0
     while i < n {
         m.set(keys[i], i * 7 + 3)

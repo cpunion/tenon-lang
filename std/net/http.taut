@@ -3,11 +3,11 @@
 // multi-worker OS thread pool, O(n) TextBuilder, Keep-Alive & Chunked encoding,
 // with zero Perceus memory leaks (`live_objects == 0`).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/sync/sync.taut"
-import "std/net/reactor.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.sync.sync
+import std.net.reactor
 
 pub record HttpHeader {
     name  Text
@@ -262,7 +262,7 @@ pure fn trim_ascii(s Text) Text {
 pure fn decode_chunked_body(raw Text, start Int) Option[(Text, Int)] {
     let n = len(raw)
     var pos = start
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     while true {
         let line_end = find_crlf(raw, pos)
         if line_end < 0 {
@@ -411,9 +411,9 @@ pub pure fn parse_http_request(raw Text) Option[(HttpRequest, Int)] {
 }
 
 pub pure fn encode_http_response(res HttpResponse) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push_str("HTTP/1.1 ")
-    tb.push_str(int_to_text(res.status))
+    tb.push_str(text.int_to_text(res.status))
     tb.push_str(" ")
     tb.push_str(res.reason)
     tb.push_str("\r\n")
@@ -435,7 +435,7 @@ pub pure fn encode_http_response(res HttpResponse) Text {
     }
     if !has_cl {
         tb.push_str("Content-Length: ")
-        tb.push_str(int_to_text(len(res.body)))
+        tb.push_str(text.int_to_text(len(res.body)))
         tb.push_str("\r\n")
     }
     if !has_conn {
@@ -460,7 +460,7 @@ pub pure fn encode_http_request(
     body Text,
     keep_alive Bool
 ) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push_str(method)
     tb.push_str(" ")
     tb.push_str(target)
@@ -478,7 +478,7 @@ pub pure fn encode_http_request(
     }
     if len(body) > 0 {
         tb.push_str("Content-Length: ")
-        tb.push_str(int_to_text(len(body)))
+        tb.push_str(text.int_to_text(len(body)))
         tb.push_str("\r\n")
     }
     if keep_alive {
@@ -656,21 +656,21 @@ pub fn http_serve_reactor(
 ) Int {
     let lfd = net_tcp_listen(addr)
     if lfd < 0 {
-        port_out.store(-1, ORDER_SEQ_CST)
+        port_out.store(-1, sync.ORDER_SEQ_CST)
         return -1
     }
     let port = net_tcp_local_port(lfd)
     let _ = net_set_nonblocking(lfd, true)
     let rfd = reactor_new()
-    let _ = reactor_add(rfd, lfd, EVENT_READ, 1)
+    let _ = reactor_add(rfd, lfd, reactor.EVENT_READ, 1)
 
     let conn_ch Channel[Int] = chan_new()
     let total_reqs = atomic_new(0)
     let nworkers = if workers < 1 { 1 } else { workers }
-    var threads List[Thread] = []
+    var threads List[sync.Thread] = []
     var wi = 0
     while wi < nworkers {
-        let th = thread_start(|| {
+        let th = sync.thread_start(|| {
             var count = 0
             var running = true
             while running {
@@ -684,7 +684,7 @@ pub fn http_serve_reactor(
                     }
                 }
             }
-            total_reqs.fetch_add(count, ORDER_SEQ_CST)
+            total_reqs.fetch_add(count, sync.ORDER_SEQ_CST)
             count
         })
         threads = push(threads, th)
@@ -692,9 +692,9 @@ pub fn http_serve_reactor(
     }
 
     // Signal callers that the server is listening and workers are ready!
-    port_out.store(port, ORDER_SEQ_CST)
+    port_out.store(port, sync.ORDER_SEQ_CST)
 
-    while stop.load(ORDER_SEQ_CST) == 0 {
+    while stop.load(sync.ORDER_SEQ_CST) == 0 {
         let evs = reactor_wait(rfd, 15, 64)
         var ei = 0
         while ei < len(evs) {
@@ -722,7 +722,7 @@ pub fn http_serve_reactor(
     let _ = reactor_del(rfd, lfd)
     let _ = reactor_close(rfd)
     let _ = net_close(lfd)
-    total_reqs.load(ORDER_SEQ_CST)
+    total_reqs.load(sync.ORDER_SEQ_CST)
 }
 
 /// C10K Single-Thread Event-Driven Multiplexed HTTP/1.1 Server:
@@ -737,26 +737,26 @@ pub fn http_serve_multiplexed(
 ) Int {
     let lfd = net_tcp_listen(addr)
     if lfd < 0 {
-        port_out.store(-1, ORDER_SEQ_CST)
+        port_out.store(-1, sync.ORDER_SEQ_CST)
         return -1
     }
     let port = net_tcp_local_port(lfd)
     let _ = net_set_nonblocking(lfd, true)
     let rfd = reactor_new()
     // Token 0 identifies the listener socket; client sockets use token = cfd (>= 3).
-    let _ = reactor_add(rfd, lfd, EVENT_READ, 0)
+    let _ = reactor_add(rfd, lfd, reactor.EVENT_READ, 0)
 
     var conn_fds List[Int] = []
     var conn_bufs List[Text] = []
     var served = 0
 
-    port_out.store(port, ORDER_SEQ_CST)
+    port_out.store(port, sync.ORDER_SEQ_CST)
 
-    while stop.load(ORDER_SEQ_CST) == 0 {
+    while stop.load(sync.ORDER_SEQ_CST) == 0 {
         let evs = reactor_wait(rfd, 15, 64)
         var ei = 0
         while ei < len(evs) {
-            let tok = event_token(evs[ei])
+            let tok = reactor.event_token(evs[ei])
             if tok == 0 {
                 var accepting = true
                 while accepting {
@@ -764,7 +764,7 @@ pub fn http_serve_multiplexed(
                     if cfd >= 0 {
                         let _ = net_set_nonblocking(cfd, true)
                         let _ = net_set_nodelay(cfd, true)
-                        let _ = reactor_add(rfd, cfd, EVENT_READ, cfd)
+                        let _ = reactor_add(rfd, cfd, reactor.EVENT_READ, cfd)
                         conn_fds = push(conn_fds, cfd)
                         conn_bufs = push(conn_bufs, "")
                     } else {

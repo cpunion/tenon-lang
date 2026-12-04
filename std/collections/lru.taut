@@ -5,12 +5,12 @@
 //   - O(1) `get` (promotes to MRU), `peek` (non-promoting), `put` (returns evicted `Option[(K, V)]`), `remove`, `clear`
 //   - Z3-verified `Positive` capacity & `NonNegative` `count` invariants.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.core.ops
+import std.collections.map
 
-pub record LruCache[K Hash + Eq, V] {
-    index     Map[K, Int]
+pub record LruCache[K ops.Hash + ops.Eq, V] {
+    index     map.Map[K, Int]
     keys      List[K]
     vals      List[V]
     prev      List[Int]
@@ -18,19 +18,19 @@ pub record LruCache[K Hash + Eq, V] {
     free_list List[Int]
     head      Int
     tail      Int
-    cap       Positive
-    count     NonNegative
+    cap       types.Positive
+    count     types.NonNegative
 }
 
-impl[K Hash + Eq, V] LruCache[K, V] {
-    pub pure fn new(cap Positive) LruCache[K, V] {
+impl[K ops.Hash + ops.Eq, V] LruCache[K, V] {
+    pub pure fn new(cap types.Positive) LruCache[K, V] {
         let ek List[K] = []
         let ev List[V] = []
         let ep List[Int] = []
         let en List[Int] = []
         let ef List[Int] = []
         LruCache {
-            index = Map[K, Int].with_capacity(cap),
+            index = map.Map[K, Int].with_capacity(cap),
             keys = ek,
             vals = ev,
             prev = ep,
@@ -43,11 +43,11 @@ impl[K Hash + Eq, V] LruCache[K, V] {
         }
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.count
     }
 
-    pub pure fn capacity(self) Positive {
+    pub pure fn capacity(self) types.Positive {
         self.cap
     }
 
@@ -186,7 +186,7 @@ impl[K Hash + Eq, V] LruCache[K, V] {
         }
         let old_val = self.vals[removed_slot]
         self.unlink_node(removed_slot)
-        let next_count = if self.count > 0 { clamp_non_neg(self.count - 1) } else { 0 }
+        let next_count = if self.count > 0 { types.clamp_non_neg(self.count - 1) } else { 0 }
         mutate self {
             let _ = self.index.remove(key)
             self.free_list = push(self.free_list, removed_slot)

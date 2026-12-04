@@ -8,10 +8,10 @@
 //   - "flat"            : flat SoA `List[Int]` arrays + `@no_heap_alloc` scalar partial fill (zero per-order boxing)
 //   - "map"             : `record` mode + `Map[Int, Int]` order-ID index (insert/lookup/remove per order lifecycle)
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.collections.map
 
 pub type Range[LO Int, HI Int] = Int where self >= LO && self <= HI
 pub type Price  = Range[1, 1000000]
@@ -369,7 +369,7 @@ pub fn run_map_replay(n_events Int, lat_mode Int, inout hist_out List[Int]) Int 
         book = push(book, Order { id = 0, price = 10000, qty = 0, side = 0 })
         i += 1
     }
-    var id_to_slot = Map[Int, Int].with_capacity(slots)
+    var id_to_slot = map.Map[Int, Int].with_capacity(slots)
     var bid_depth List[Int] = list_filled(ticks, 0)
     var ask_depth List[Int] = list_filled(ticks, 0)
 
@@ -574,21 +574,21 @@ pub fn main() Int {
     let total_orders = n_throughput + n_batch_orders + n_single_orders
     let _ = sys_write_stdout(
         "LOB mode=" ++ mode
-        ++ " orders=" ++ int_to_text(n_throughput)
-        ++ " total_orders=" ++ int_to_text(total_orders)
-        ++ " elapsed_ms=" ++ int_to_text(elapsed_ns / 1000000)
-        ++ " throughput_ops=" ++ int_to_text(orders_per_sec)
-        ++ " avg_ns=" ++ int_to_text(ns_per_order)
-        ++ " batch64_p50_ns=" ++ int_to_text(batch64_p50)
-        ++ " batch64_p95_ns=" ++ int_to_text(batch64_p95)
-        ++ " batch64_p99_ns=" ++ int_to_text(batch64_p99)
-        ++ " order_p50_ns=" ++ int_to_text(order_p50)
-        ++ " order_p95_ns=" ++ int_to_text(order_p95)
-        ++ " order_p99_ns=" ++ int_to_text(order_p99)
-        ++ " clock_p50_ns=" ++ int_to_text(clock_p50)
-        ++ " checksum=" ++ int_to_text(cs)
-        ++ " batch_checksum=" ++ int_to_text(cs_batch)
-        ++ " single_checksum=" ++ int_to_text(cs_single)
+        ++ " orders=" ++ text.int_to_text(n_throughput)
+        ++ " total_orders=" ++ text.int_to_text(total_orders)
+        ++ " elapsed_ms=" ++ text.int_to_text(elapsed_ns / 1000000)
+        ++ " throughput_ops=" ++ text.int_to_text(orders_per_sec)
+        ++ " avg_ns=" ++ text.int_to_text(ns_per_order)
+        ++ " batch64_p50_ns=" ++ text.int_to_text(batch64_p50)
+        ++ " batch64_p95_ns=" ++ text.int_to_text(batch64_p95)
+        ++ " batch64_p99_ns=" ++ text.int_to_text(batch64_p99)
+        ++ " order_p50_ns=" ++ text.int_to_text(order_p50)
+        ++ " order_p95_ns=" ++ text.int_to_text(order_p95)
+        ++ " order_p99_ns=" ++ text.int_to_text(order_p99)
+        ++ " clock_p50_ns=" ++ text.int_to_text(clock_p50)
+        ++ " checksum=" ++ text.int_to_text(cs)
+        ++ " batch_checksum=" ++ text.int_to_text(cs_batch)
+        ++ " single_checksum=" ++ text.int_to_text(cs_single)
         ++ "\n"
     )
     0

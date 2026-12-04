@@ -6,9 +6,9 @@
 //   2. Terminal TUI via double-buffered 2D cell grid (`std/ui/tui.taut`)
 //   3. Native GPU (`taut-gpui`) via `@arena` Flexbox layout + batched `QuadInstance` scene graph (`std/ui/layout.taut`, `std/ui/scene.taut`)
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 pub record VProp {
     name  Text
@@ -42,7 +42,7 @@ pub record UiStateEntry {
 
 pub record UiStore {
     entries List[UiStateEntry]
-    version NonNegative
+    version types.NonNegative
 }
 
 // =========================================================================
@@ -143,9 +143,9 @@ pub pure fn ui_store_set(store UiStore, key Text, value Text) UiStore {
 
 pure fn join_path(base Text, idx Int) Text {
     if base == "/" {
-        "/" ++ int_to_text(idx)
+        "/" ++ text.int_to_text(idx)
     } else {
-        base ++ "/" ++ int_to_text(idx)
+        base ++ "/" ++ text.int_to_text(idx)
     }
 }
 
@@ -312,7 +312,7 @@ pure fn diff_vdom_rec(old_node VNode, new_node VNode, path Text, depth Int, inou
                                         op = "move_child",
                                         path = path,
                                         key = nk,
-                                        value = int_to_text(prev_idx),
+                                        value = text.int_to_text(prev_idx),
                                         index = ni,
                                     })
                                 }
@@ -378,7 +378,7 @@ pub pure fn diff_vdom(old_tree VNode, new_tree VNode) List[VDomPatch] {
 // 4. Web HTML Serializer & JSON Patch Emitter (Zero-Copy `TextBuilder`)
 // =========================================================================
 
-pure fn push_html_escaped(inout tb TextBuilder, s Text) {
+pure fn push_html_escaped(inout tb builder.TextBuilder, s Text) {
     var i = 0
     let n = len(s)
     while i < n {
@@ -398,7 +398,7 @@ pure fn push_html_escaped(inout tb TextBuilder, s Text) {
     }
 }
 
-pure fn push_json_escaped(inout tb TextBuilder, s Text) {
+pure fn push_json_escaped(inout tb builder.TextBuilder, s Text) {
     tb.push_byte(34)
     var i = 0
     let n = len(s)
@@ -422,7 +422,7 @@ pure fn push_json_escaped(inout tb TextBuilder, s Text) {
     tb.push_byte(34)
 }
 
-pure fn vnode_to_html_rec(node VNode, depth Int, inout tb TextBuilder) {
+pure fn vnode_to_html_rec(node VNode, depth Int, inout tb builder.TextBuilder) {
     if depth <= 0 {
         return
     }
@@ -460,14 +460,14 @@ pure fn vnode_to_html_rec(node VNode, depth Int, inout tb TextBuilder) {
 
 /// Renders a unified `VNode` tree to safe HTML (SSR / Web innerHTML / Wasm32 hydration).
 pub pure fn vnode_to_html(node VNode) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     vnode_to_html_rec(node, 64, tb)
     tb.finish()
 }
 
 /// Serializes `List[VDomPatch]` into a compact JSON array for browser / Wasm32 DOM patching.
 pub pure fn patches_to_json(patches List[VDomPatch]) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push_byte(91) // '['
     var i = 0
     while i < len(patches) {
@@ -489,7 +489,7 @@ pub pure fn patches_to_json(patches List[VDomPatch]) Text {
         }
         if p.op == "insert_child" || p.op == "remove_child" || p.op == "move_child" {
             tb.push_str(",\"index\":")
-            tb.push_str(int_to_text(p.index))
+            tb.push_str(text.int_to_text(p.index))
         }
         tb.push_byte(125) // '}'
         i += 1

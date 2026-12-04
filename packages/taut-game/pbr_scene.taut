@@ -1,8 +1,8 @@
 // packages/taut-game/pbr_scene.taut — Verified 3D PBR Cook-Torrance Renderer, GPU Tonemap Kernel,
 // glTF 2.0 Scene, RenderGraph Validation & SoA 3D Physics Frame Loop.
 
-import "std/core/types.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.math
 
 /// `@no_heap_alloc` GGX Trowbridge-Reitz Normal Distribution Function (NDF).
 @no_heap_alloc
@@ -49,12 +49,12 @@ pub fn pbr_tonemap_kernel(hdr List[Float32], inout ldr List[Float32], n UInt32) 
 }
 
 pub record PbrFrameOutput {
-    width          Positive
-    height         Positive
+    width          types.Positive
+    height         types.Positive
     rgb_pixels     List[Float]
-    lit_pixels     NonNegative
-    render_passes  NonNegative
-    entities_step  NonNegative
+    lit_pixels     types.NonNegative
+    render_passes  types.NonNegative
+    entities_step  types.NonNegative
 }
 
 /// Executes a complete verified 3D PBR frame:
@@ -62,8 +62,8 @@ pub record PbrFrameOutput {
 /// 2. Steps the SoA 3D physics archetype table and resolves ground-plane contact impulses,
 /// 3. Ray-sphere intersects the primary dynamic body and shades every pixel with Cook-Torrance PBR + ACES.
 pub pure fn render_verified_pbr_frame(
-    width Positive,
-    height Positive,
+    width types.Positive,
+    height types.Positive,
     mat PbrMaterialUbo,
     sun DirLightUbo,
     physics ArchetypePhysicsTable,
@@ -80,10 +80,10 @@ pub pure fn render_verified_pbr_frame(
         RenderGraphNode { name = "pbr_forward", reads = ["shadow_depth"], writes = ["hdr_color"] },
         RenderGraphNode { name = "aces_tonemap", reads = ["hdr_color"], writes = ["swapchain"] },
     ]
-    var passes NonNegative = 0
+    var passes types.NonNegative = 0
     match validate_render_graph(rg) {
         Err(e) => { return Err(e) }
-        Ok(cnt) => { passes = clamp_non_neg(cnt) }
+        Ok(cnt) => { passes = types.clamp_non_neg(cnt) }
     }
 
     let stepped = physics.integrate_all(dt, -9.81)
@@ -94,13 +94,13 @@ pub pure fn render_verified_pbr_frame(
 
     let total = width * height * 3
     var fb = list_filled(total, 0.0)
-    var lit NonNegative = 0
+    var lit types.NonNegative = 0
     let wf = int_to_float(width)
     let hf = int_to_float(height)
     let lx = sun.dir_x as Float
     let ly = sun.dir_y as Float
     let lz = sun.dir_z as Float
-    let l_len = sqrt(clamp_non_neg(lx * lx + ly * ly + lz * lz + 0.000001))
+    let l_len = math.sqrt(types.clamp_non_neg(lx * lx + ly * ly + lz * lz + 0.000001))
     let lnx = lx / l_len
     let lny = ly / l_len
     let lnz = lz / l_len
@@ -123,7 +123,7 @@ pub pure fn render_verified_pbr_frame(
             let dist2 = dx * dx + dy * dy
             let base = (py * width + px) * 3
             if dist2 <= sr * sr && sr > 0.0 {
-                let dz = sqrt(clamp_non_neg(sr * sr - dist2))
+                let dz = math.sqrt(types.clamp_non_neg(sr * sr - dist2))
                 let nx = dx / sr
                 let ny = dy / sr
                 let nz = -dz / sr
@@ -133,7 +133,7 @@ pub pure fn render_verified_pbr_frame(
                 let hx = lnx
                 let hy = lny
                 let hz = lnz - 1.0
-                let hlen = sqrt(clamp_non_neg(hx * hx + hy * hy + hz * hz + 0.000001))
+                let hlen = math.sqrt(types.clamp_non_neg(hx * hx + hy * hy + hz * hz + 0.000001))
                 let ndoth = (nx * hx + ny * hy + nz * hz) / hlen
                 let ndf = pbr_ggx_ndf(ndoth, rough)
                 let fres = pbr_schlick_fresnel(ndotl, 0.04 + 0.96 * metal)

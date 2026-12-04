@@ -7,8 +7,8 @@
 //   Python 3 (.so + .pyi), Node.js N-API (.node + .d.ts), Swift 6 (.swift + modulemap),
 //   Java & Kotlin / Android JNI (.dylib + .java + .kt), C++17 (.hpp), Rust (.rs), Zig (.zig), Go (.go)!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.text.text
 
 pub record Portfolio {
     ticker Text
@@ -26,7 +26,7 @@ impl Portfolio {
     }
 
     pub fn summary(self) Text {
-        self.ticker ++ ":" ++ int_to_text(self.shares)
+        self.ticker ++ ":" ++ text.int_to_text(self.shares)
     }
 }
 
@@ -54,7 +54,7 @@ pub fn vwap_delta(spot Float, avg_price Float, shares Int) Float {
 
 @export
 pub fn format_order(symbol Text, qty Int) Text {
-    "ORDER[" ++ symbol ++ "]x" ++ int_to_text(qty)
+    "ORDER[" ++ symbol ++ "]x" ++ text.int_to_text(qty)
 }
 
 @export

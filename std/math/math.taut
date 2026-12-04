@@ -1,8 +1,8 @@
 // Taut Standard Library — Layer 1: std/math/math.taut
-// Verified Integer, Bitwise, Floating-Point & Basic Statistics Utilities (100% pure Taut).
+// Verified Integer, Bitwise, Floating-Point, Variadic & Statistics Math (100% pure Taut).
 
-import "std/core/types.taut"
-import "std/math/sqrt.taut"
+import std.core.types.{NonNegative, Positive, NonNegFloat, clamp_non_neg}
+import std.math.sqrt.{sqrt_nonnegative_float}
 
 pub const PI Float = 3.141592653589793
 pub const TAU Float = 6.283185307179586
@@ -145,8 +145,21 @@ pub pure fn trailing_zeros(x Int) NonNegative {
 }
 
 // ---------------------------------------------------------------------------
-// Overloaded Floating-Point & Sequence Math (Static Contracts + Zero Overhead)
+// Overloaded & Variadic Scalar/Sequence Math (Static Contracts + Zero Overhead)
 // ---------------------------------------------------------------------------
+
+@no_heap_alloc
+pub pure fn abs(n Int) Int
+    ensures result >= 0
+{
+    if n < 0 {
+        if n == -9223372036854775807 - 1 {
+            return 9223372036854775807
+        }
+        return -n
+    }
+    n
+}
 
 @no_heap_alloc
 pub pure fn abs(x Float) Float {
@@ -154,13 +167,81 @@ pub pure fn abs(x Float) Float {
 }
 
 @no_heap_alloc
+pub pure fn min(a Int, b Int) Int
+    ensures result <= a && result <= b
+{
+    if a <= b { a } else { b }
+}
+
+pub pure fn min(first Int, ...rest Int) Int {
+    var best = first
+    for x in rest {
+        if x < best {
+            best = x
+        }
+    }
+    best
+}
+
+@no_heap_alloc
 pub pure fn min(a Float, b Float) Float {
     if a <= b { a } else { b }
+}
+
+pub pure fn min(first Float, ...rest Float) Float {
+    var best = first
+    for x in rest {
+        if x < best {
+            best = x
+        }
+    }
+    best
+}
+
+@no_heap_alloc
+pub pure fn max(a Int, b Int) Int
+    ensures result >= a && result >= b
+{
+    if a >= b { a } else { b }
+}
+
+pub pure fn max(first Int, ...rest Int) Int {
+    var best = first
+    for x in rest {
+        if x > best {
+            best = x
+        }
+    }
+    best
 }
 
 @no_heap_alloc
 pub pure fn max(a Float, b Float) Float {
     if a >= b { a } else { b }
+}
+
+pub pure fn max(first Float, ...rest Float) Float {
+    var best = first
+    for x in rest {
+        if x > best {
+            best = x
+        }
+    }
+    best
+}
+
+@no_heap_alloc
+pub pure fn clamp(x Int, lo Int, hi Int) Int
+    requires lo <= hi
+    ensures result >= lo && result <= hi
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
 }
 
 @no_heap_alloc
@@ -269,6 +350,14 @@ pub pure fn sum(xs List[Int]) Int {
     acc
 }
 
+pub pure fn sum(first Int, ...rest Int) Int {
+    var acc = first
+    for x in rest {
+        acc += x
+    }
+    acc
+}
+
 pub pure fn sum(xs List[Float]) Float {
     var acc = 0.0
     let n = len(xs)
@@ -276,6 +365,14 @@ pub pure fn sum(xs List[Float]) Float {
     while i < n {
         acc += xs[i]
         i += 1
+    }
+    acc
+}
+
+pub pure fn sum(first Float, ...rest Float) Float {
+    var acc = first
+    for x in rest {
+        acc += x
     }
     acc
 }
@@ -288,12 +385,28 @@ pub pure fn mean(xs List[Float]) Option[Float] {
     Some(sum(xs) / int_to_float(n))
 }
 
+pub pure fn mean(first Float, ...rest Float) Float {
+    var acc = first
+    for x in rest {
+        acc += x
+    }
+    acc / int_to_float(1 + len(rest))
+}
+
 pub pure fn mean(xs List[Int]) Option[Float] {
     let n = len(xs)
     if n == 0 {
         return None
     }
     Some(int_to_float(sum(xs)) / int_to_float(n))
+}
+
+pub pure fn mean(first Int, ...rest Int) Float {
+    var acc = first
+    for x in rest {
+        acc += x
+    }
+    int_to_float(acc) / int_to_float(1 + len(rest))
 }
 
 /// Population variance (Welford's numerically stable single-pass algorithm).

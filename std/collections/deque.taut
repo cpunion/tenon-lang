@@ -5,20 +5,20 @@
 //   - O(1) amortized `push_front`, `push_back`, `pop_front`, `pop_back`, O(1) `front`, `back`, `get`, `set`
 //   - Z3-verified `NonNegative` `head`, `count`, and `init_cap` invariants!
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/core/iter.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.core.ops
+import std.core.iter
+import std.collections.map
 
 pub record Deque[T] {
     /// Power-of-2 circular ring buffer (empty when lazily uninitialized)
     buf      List[T]
     /// Physical index of logical front element (0 when empty)
-    head     NonNegative
+    head     types.NonNegative
     /// Number of live elements in `[0, len(buf)]`
-    count    NonNegative
+    count    types.NonNegative
     /// Minimum initial power-of-2 capacity when lazily materializing `buf`
-    init_cap Positive
+    init_cap types.Positive
 }
 
 impl[T] Deque[T] {
@@ -32,8 +32,8 @@ impl[T] Deque[T] {
         }
     }
 
-    pub pure fn with_capacity(min_cap NonNegative) Deque[T] {
-        let cap = map_next_pow2_cap(min_cap)
+    pub pure fn with_capacity(min_cap types.NonNegative) Deque[T] {
+        let cap = map.map_next_pow2_cap(min_cap)
         let empty List[T] = []
         Deque {
             buf = empty,
@@ -48,7 +48,7 @@ impl[T] Deque[T] {
         if n == 0 {
             return Deque[T].new()
         }
-        let cap = map_next_pow2_cap(clamp_non_neg(n))
+        let cap = map.map_next_pow2_cap(types.clamp_non_neg(n))
         var buf = list_filled(cap, xs[0])
         var i = 1
         while i < n {
@@ -58,12 +58,12 @@ impl[T] Deque[T] {
         Deque {
             buf = buf,
             head = 0,
-            count = clamp_non_neg(n),
+            count = types.clamp_non_neg(n),
             init_cap = cap
         }
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.count
     }
 
@@ -71,7 +71,7 @@ impl[T] Deque[T] {
         self.count == 0
     }
 
-    pub pure fn capacity(self) NonNegative {
+    pub pure fn capacity(self) types.NonNegative {
         len(self.buf)
     }
 
@@ -130,7 +130,7 @@ impl[T] Deque[T] {
             return
         }
         let mask = cap - 1
-        let new_head = clamp_non_neg((self.head - 1) & mask)
+        let new_head = types.clamp_non_neg((self.head - 1) & mask)
         self.buf[new_head] = item
         mutate self {
             self.head = new_head
@@ -146,8 +146,8 @@ impl[T] Deque[T] {
         }
         let mask = cap - 1
         let item = self.buf[self.head]
-        let next_count = clamp_non_neg(self.count - 1)
-        let next_head = if next_count == 0 { 0 } else { clamp_non_neg((self.head + 1) & mask) }
+        let next_count = types.clamp_non_neg(self.count - 1)
+        let next_head = if next_count == 0 { 0 } else { types.clamp_non_neg((self.head + 1) & mask) }
         mutate self {
             self.head = next_head
             self.count = next_count
@@ -164,7 +164,7 @@ impl[T] Deque[T] {
         let mask = cap - 1
         let back_idx = (self.head + self.count - 1) & mask
         let item = self.buf[back_idx]
-        let next_count = clamp_non_neg(self.count - 1)
+        let next_count = types.clamp_non_neg(self.count - 1)
         let next_head = if next_count == 0 { 0 } else { self.head }
         mutate self {
             self.head = next_head
@@ -191,7 +191,7 @@ impl[T] Deque[T] {
         Some(self.buf[back_idx])
     }
 
-    pub pure fn get(self, idx NonNegative) Option[T] {
+    pub pure fn get(self, idx types.NonNegative) Option[T] {
         let cap = len(self.buf)
         if idx >= self.count || cap == 0 {
             return None
@@ -200,7 +200,7 @@ impl[T] Deque[T] {
     }
 
     /// Direct O(1) indexed read with fallback (zero `Option` boxing).
-    pub pure fn get_or(self, idx NonNegative, fallback T) T {
+    pub pure fn get_or(self, idx types.NonNegative, fallback T) T {
         let cap = len(self.buf)
         if idx >= self.count || cap == 0 {
             return fallback
@@ -208,7 +208,7 @@ impl[T] Deque[T] {
         self.buf[(self.head + idx) & (cap - 1)]
     }
 
-    pub pure fn set(inout self, idx NonNegative, item T) Bool {
+    pub pure fn set(inout self, idx types.NonNegative, item T) Bool {
         let cap = len(self.buf)
         if idx >= self.count || cap == 0 {
             return false
@@ -219,7 +219,7 @@ impl[T] Deque[T] {
     }
 
     /// Rotates elements left by `k` positions in O(min(k, n-k)) time.
-    pub pure fn rotate_left(inout self, k NonNegative) {
+    pub pure fn rotate_left(inout self, k types.NonNegative) {
         if self.count <= 1 {
             return
         }
@@ -235,7 +235,7 @@ impl[T] Deque[T] {
     }
 
     /// Rotates elements right by `k` positions in O(min(k, n-k)) time.
-    pub pure fn rotate_right(inout self, k NonNegative) {
+    pub pure fn rotate_right(inout self, k types.NonNegative) {
         if self.count <= 1 {
             return
         }
@@ -283,17 +283,17 @@ impl[T] Deque[T] {
 /// Lazy zero-allocation iterator over `Deque[T]`.
 pub record DequeIter[T] {
     dq     Deque[T]
-    offset NonNegative
+    offset types.NonNegative
 }
 
-impl[T] Iterator for DequeIter[T] {
+impl[T] iter.Iterator for DequeIter[T] {
     type Item = T
 
     pub pure fn next(inout self) Option[T] {
         let v = self.dq.get(self.offset)
         match v {
             Some(item) => {
-                let next_off = clamp_non_neg(self.offset + 1)
+                let next_off = types.clamp_non_neg(self.offset + 1)
                 mutate self {
                     self.offset = next_off
                 }

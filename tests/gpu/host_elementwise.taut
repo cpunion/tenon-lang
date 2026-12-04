@@ -1,13 +1,13 @@
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 
 pub fn main() Int {
-    let a = tensor2d_from_data(2, 3, [-2.0 as Float32, 3.0 as Float32, 0.5 as Float32,
+    let a = tensor.tensor2d_from_data(2, 3, [-2.0 as Float32, 3.0 as Float32, 0.5 as Float32,
                                         4.0 as Float32, -0.25 as Float32, 1.5 as Float32])
-    let b = tensor2d_from_data(2, 3, [0.5 as Float32, -2.0 as Float32, 4.0 as Float32,
+    let b = tensor.tensor2d_from_data(2, 3, [0.5 as Float32, -2.0 as Float32, 4.0 as Float32,
                                        -1.0 as Float32, 8.0 as Float32, 0.0 as Float32])
-    let product = tg_mul(a, b)
-    let diff = tg_sub(a, b)
-    let scaled = tg_scale(a, -0.5)
+    let product = tensor.tg_mul(a, b)
+    let diff = tensor.tg_sub(a, b)
+    let scaled = tensor.tg_scale(a, -0.5)
     let want_product = [-1.0, -6.0, 2.0, -4.0, -2.0, 0.0]
     let want_diff = [-2.5, 5.0, -3.5, 5.0, -8.25, 1.5]
     let want_scaled = [1.0, -1.5, -0.25, -2.0, 0.125, -0.75]
@@ -24,23 +24,23 @@ pub fn main() Int {
 
     // The scalar is halfway between 1 and the next Float32. Only Float64 retains the extra bit.
     let factor = 1.000000059604644775390625
-    let f32 = tg_scale(a, factor)
+    let f32 = tensor.tg_scale(a, factor)
     if (f32.data[1] as Float) != 3.0 { return 7 }
-    let wide = tensor2d_of(1, 1, [3.0 as Float64])
-    let wide_product = tg_mul(wide, wide)
-    let wide_diff = tg_sub(wide_product, wide)
-    let wide_scaled = tg_scale(wide_diff, factor)
+    let wide = tensor.tensor2d_of(1, 1, [3.0 as Float64])
+    let wide_product = tensor.tg_mul(wide, wide)
+    let wide_diff = tensor.tg_sub(wide_product, wide)
+    let wide_scaled = tensor.tg_scale(wide_diff, factor)
     if wide_scaled.data[0] != 6.00000035762786865234375 { return 8 }
 
-    let half = tensor2d_of(1, 1, [-1.5 as Float16])
-    let h_product = tg_mul(half, half)
-    let h_diff = tg_sub(h_product, half)
-    let h = tg_scale(h_diff, -0.5)
+    let half = tensor.tensor2d_of(1, 1, [-1.5 as Float16])
+    let h_product = tensor.tg_mul(half, half)
+    let h_diff = tensor.tg_sub(h_product, half)
+    let h = tensor.tg_scale(h_diff, -0.5)
     if (h.data[0] as Float) != -1.875 { return 9 }
-    let brain = tensor2d_of(1, 1, [-1.5 as BFloat16])
-    let bf_product = tg_mul(brain, brain)
-    let bf_diff = tg_sub(bf_product, brain)
-    let bf = tg_scale(bf_diff, -0.5)
+    let brain = tensor.tensor2d_of(1, 1, [-1.5 as BFloat16])
+    let bf_product = tensor.tg_mul(brain, brain)
+    let bf_diff = tensor.tg_sub(bf_product, brain)
+    let bf = tensor.tg_scale(bf_diff, -0.5)
     if (bf.data[0] as Float) != -1.875 { return 10 }
     0
 }

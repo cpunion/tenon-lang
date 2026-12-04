@@ -1,12 +1,20 @@
 // Taut Standard Library — Layer 3: std/os/io.taut
-// Console I/O (`Stdout` implementing `Writer` + `Console` + overloaded `print`/`println`/`eprint`/`eprintln`/`read_line`).
+// Console I/O (`Stdout` implementing `Writer` + `Console` + overloaded/variadic `print`/`println`/`eprint`/`eprintln`/`read_line`).
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
 
 pure fn io_bool_text(b Bool) Text {
     if b { "true" } else { "false" }
+}
+
+pure fn io_join_space(first Text, rest List[Text]) Text {
+    var out = first
+    for part in rest {
+        out = out ++ " " ++ part
+    }
+    out
 }
 
 pub record Stdout {
@@ -19,13 +27,13 @@ impl Stdout {
     }
 }
 
-impl Writer for Stdout {
+impl ops.Writer for Stdout {
     fn write_str(inout self, s Text) Int {
-        clamp_non_neg(sys_write_stdout(s))
+        types.clamp_non_neg(sys_write_stdout(s))
     }
 
-    fn write_byte(inout self, b ByteVal) Int {
-        clamp_non_neg(sys_write_stdout(byte_to_text(b)))
+    fn write_byte(inout self, b types.ByteVal) Int {
+        types.clamp_non_neg(sys_write_stdout(byte_to_text(b)))
     }
 }
 
@@ -39,13 +47,13 @@ impl Stderr {
     }
 }
 
-impl Writer for Stderr {
+impl ops.Writer for Stderr {
     fn write_str(inout self, s Text) Int {
-        clamp_non_neg(sys_write_stderr(s))
+        types.clamp_non_neg(sys_write_stderr(s))
     }
 
-    fn write_byte(inout self, b ByteVal) Int {
-        clamp_non_neg(sys_write_stderr(byte_to_text(b)))
+    fn write_byte(inout self, b types.ByteVal) Int {
+        types.clamp_non_neg(sys_write_stderr(byte_to_text(b)))
     }
 }
 
@@ -58,8 +66,12 @@ impl Console {
         let _ = sys_write_stdout(s)
     }
 
+    pub fn print(first Text, ...rest Text) {
+        let _ = sys_write_stdout(io_join_space(first, rest))
+    }
+
     pub fn print(n Int) {
-        let _ = sys_write_stdout(int_to_text(n))
+        let _ = sys_write_stdout(text.int_to_text(n))
     }
 
     pub fn print(x Float) {
@@ -74,8 +86,12 @@ impl Console {
         let _ = sys_write_stdout(s ++ "\n")
     }
 
+    pub fn println(first Text, ...rest Text) {
+        let _ = sys_write_stdout(io_join_space(first, rest) ++ "\n")
+    }
+
     pub fn println(n Int) {
-        let _ = sys_write_stdout(int_to_text(n) ++ "\n")
+        let _ = sys_write_stdout(text.int_to_text(n) ++ "\n")
     }
 
     pub fn println(x Float) {
@@ -90,8 +106,12 @@ impl Console {
         let _ = sys_write_stderr(s)
     }
 
+    pub fn eprint(first Text, ...rest Text) {
+        let _ = sys_write_stderr(io_join_space(first, rest))
+    }
+
     pub fn eprint(n Int) {
-        let _ = sys_write_stderr(int_to_text(n))
+        let _ = sys_write_stderr(text.int_to_text(n))
     }
 
     pub fn eprint(x Float) {
@@ -106,8 +126,12 @@ impl Console {
         let _ = sys_write_stderr(s ++ "\n")
     }
 
+    pub fn eprintln(first Text, ...rest Text) {
+        let _ = sys_write_stderr(io_join_space(first, rest) ++ "\n")
+    }
+
     pub fn eprintln(n Int) {
-        let _ = sys_write_stderr(int_to_text(n) ++ "\n")
+        let _ = sys_write_stderr(text.int_to_text(n) ++ "\n")
     }
 
     pub fn eprintln(x Float) {
@@ -131,6 +155,10 @@ pub fn print(s Text) {
     Console.print(s)
 }
 
+pub fn print(first Text, ...rest Text) {
+    let _ = sys_write_stdout(io_join_space(first, rest))
+}
+
 pub fn print(n Int) {
     Console.print(n)
 }
@@ -145,6 +173,10 @@ pub fn print(b Bool) {
 
 pub fn println(s Text) {
     Console.println(s)
+}
+
+pub fn println(first Text, ...rest Text) {
+    let _ = sys_write_stdout(io_join_space(first, rest) ++ "\n")
 }
 
 pub fn println(n Int) {
@@ -163,6 +195,10 @@ pub fn eprint(s Text) {
     Console.eprint(s)
 }
 
+pub fn eprint(first Text, ...rest Text) {
+    let _ = sys_write_stderr(io_join_space(first, rest))
+}
+
 pub fn eprint(n Int) {
     Console.eprint(n)
 }
@@ -177,6 +213,10 @@ pub fn eprint(b Bool) {
 
 pub fn eprintln(s Text) {
     Console.eprintln(s)
+}
+
+pub fn eprintln(first Text, ...rest Text) {
+    let _ = sys_write_stderr(io_join_space(first, rest) ++ "\n")
 }
 
 pub fn eprintln(n Int) {

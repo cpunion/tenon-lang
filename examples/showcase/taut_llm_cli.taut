@@ -30,19 +30,19 @@ fn main() Int {
     let model = ai.LLM(model_path, max_ctx=2048)
     let load_ms = ai.now_ms() - t0
     if !model.is_ready() {
-        eprintln("[taut-llm] Failed to load model: " ++ model.error())
+        io.eprintln("[taut-llm] Failed to load model: " ++ model.error())
         return 1
     }
 
     let out = model.generate(prompt, max_tokens=48, temperature=0.0)
-    println("[taut-llm] Device: " ++ model.device_name() ++ " | Arch: " ++ model.arch()
-        ++ " | Layers: " ++ int_to_text(model.n_layers()) ++ " | Load: " ++ float_to_text(load_ms) ++ " ms")
-    println("--- Output ---")
-    println(prompt ++ out.text)
-    println("--------------")
-    println("TTFT: " ++ float_to_text(out.ttft_ms) ++ " ms | Decode: " ++ float_to_text(out.tok_per_sec)
-        ++ " tok/s | Tokens: " ++ int_to_text(len(out.tokens))
-        ++ " | RSS: " ++ int_to_text(model.rss_mb()) ++ " MiB")
+    io.println("[taut-llm] Device: " ++ model.device_name() ++ " | Arch: " ++ model.arch()
+        ++ " | Layers: " ++ text.int_to_text(model.n_layers()) ++ " | Load: " ++ float_to_text(load_ms) ++ " ms")
+    io.println("--- Output ---")
+    io.println(prompt ++ out.text)
+    io.println("--------------")
+    io.println("TTFT: " ++ float_to_text(out.ttft_ms) ++ " ms | Decode: " ++ float_to_text(out.tok_per_sec)
+        ++ " tok/s | Tokens: " ++ text.int_to_text(len(out.tokens))
+        ++ " | RSS: " ++ text.int_to_text(model.rss_mb()) ++ " MiB")
     model.free()
     0
 }

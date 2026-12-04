@@ -9,25 +9,25 @@
 //   - Layer 3 (`std/os/*`): `SafeRelPath.parse()`, `Path.join()`, `MemFs.new()` / `OsFs.new()`,
 //     `dyn FileSystem`, `dyn Writer` + static `[W Writer]`, `Process.exec()`
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/collections/map.taut"
-import "std/collections/set.taut"
-import "std/encoding/json.taut" as json
-import "std/encoding/dotenv.taut" as dotenv
-import "std/os/io.taut"
-import "std/os/path.taut"
-import "std/os/fs.taut" as fs
-import "std/os/process.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.text.builder
+import std.collections.map
+import std.collections.set
+import std.encoding.json
+import std.encoding.dotenv
+import std.os.io
+import std.os.path
+import std.os.fs
+import std.os.process
 
 @derive(ToJson, FromJson, JsonSchema)
 pub record FilePatchReq {
     @doc("Workspace-relative path")
-    path        SafeRelPath
+    path        path.SafeRelPath
     @doc("Line number (1-based)")
-    line_no     Positive
+    line_no     types.Positive
     @rename("new_text")
     @doc("Replacement content")
     replacement Text
@@ -97,7 +97,7 @@ pub pure fn parse_sum_pair(a Text, b Text) Result[Int, Text] {
     Ok(x + y)
 }
 
-pub pure fn lookup_double(m Map[Text, Int], k Text) Option[Int] {
+pub pure fn lookup_double(m map.Map[Text, Int], k Text) Option[Int] {
     let note = "lookup:" ++ k
     let v = m.get(k)?
     if note.len() == 0 {
@@ -110,18 +110,18 @@ pub pure fn swap_pair(a Int, b Text) (Text, Int) {
     (b, a)
 }
 
-pub fn write_labeled[W Writer](inout w W, label Text, body Text) Int {
+pub fn write_labeled[W ops.Writer](inout w W, label Text, body Text) Int {
     let a = w.write_str(label)
     let b = w.write_byte(58)
     let c = w.write_str(body)
     a + b + c
 }
 
-pub fn write_dyn(inout w dyn Writer, text Text) Int {
+pub fn write_dyn(inout w dyn ops.Writer, text Text) Int {
     w.write_line(text)
 }
 
-pub fn roundtrip_fs(inout storage dyn FileSystem, path Text, content Text) Result[Text, FsError] {
+pub fn roundtrip_fs(inout storage dyn fs.FileSystem, path Text, content Text) Result[Text, fs.FsError] {
     match storage.write_text(path, content) {
         Err(e) => { return Err(e) }
         Ok(_) => {}
@@ -156,7 +156,7 @@ pub fn main() Int {
     assert words.len() == 1
 
     // List[dyn Display] with `list.push(...)` auto-boxing concrete types!
-    var items List[dyn Display] = []
+    var items List[dyn ops.Display] = []
     items.push(42)
     items.push(true)
     items.push("hello")
@@ -166,7 +166,7 @@ pub fn main() Int {
     assert items[2].display() == "hello"
 
     // 2. Layer 1: `Text` & `Int` OOP methods, generic `Map[K, V]`, `TextBuilder.new()`
-    let r = SliceRange { start = 0, end = 5 }
+    let r = types.SliceRange { start = 0, end = 5 }
     assert "taut-lang".len() == 10
     assert "taut-lang".slice(0, 5) == "taut"
     assert "taut-lang".slice_range(r) == "taut"
@@ -182,9 +182,9 @@ pub fn main() Int {
     assert (-42).to_text() == "-42"
     assert Int.parse("  -12345 ").unwrap_or(0) == -12345
     assert "12x".parse_int().is_err()
-    assert div_exact(21, 3) == 7
+    assert types.div_exact(21, 3) == 7
 
-    var m = Map[Text, Text].new()
+    var m = map.Map[Text, Text].new()
     m.set("lang", "taut")
     m.set("ver", "3")
     m.set("ver", "3.1")
@@ -202,7 +202,7 @@ pub fn main() Int {
     assert m.is_empty()
 
     // Generic monomorphization across distinct concrete `(K, V)` pairs (`Map[Text, Int]` and `Map[Int, Text]`)
-    var scores Map[Text, Int] = Map.new()
+    var scores map.Map[Text, Int] = map.Map.new()
     scores.set("alice", 95)
     scores.set("bob", 88)
     scores.set("alice", 99)
@@ -211,7 +211,7 @@ pub fn main() Int {
     assert scores.remove("bob").unwrap_or(0) == 88
     assert scores.len() == 1
 
-    var by_id = Map[Int, Text].with_capacity(8)
+    var by_id = map.Map[Int, Text].with_capacity(8)
     by_id.set(1, "one")
     by_id.set(42, "answer")
     assert by_id.get(42).unwrap_or("") == "answer"
@@ -219,7 +219,7 @@ pub fn main() Int {
     assert by_id.len() == 1
 
     // High-scale O(1) HashMap stress test: 2000 inserts, updates, swap-removes, tombstone compaction & lookups!
-    var big = Map[Text, Text].with_capacity(16)
+    var big = map.Map[Text, Text].with_capacity(16)
     var k = 0
     while k < 2000 {
         let ks = "k_" ++ k.to_text()
@@ -249,21 +249,21 @@ pub fn main() Int {
     assert big.has(ks_live[999])
 
     // Static `[W Writer]` + Dynamic `dyn Writer` (with default method `write_line`!)
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     let _ = write_labeled(tb, "taut", "ok")
     assert tb.finish() == "taut:ok"
 
-    let tb2 = TextBuilder.new()
-    var dw dyn Writer = tb2
+    let tb2 = builder.TextBuilder.new()
+    var dw dyn ops.Writer = tb2
     let _ = write_dyn(dw, "line1")
     assert tb2.finish() == "line1\n"
 
     // 3. Layer 2: `JsonValue.parse` / `json.parse` + fluent `JsonValue` methods + O(n) serializer!
     let sample = "{\"type\":\"response.output_item.done\",\"ok\":true,\"empty\":null,\"nums\":[10,20,30],\"item\":{\"arguments\":\"{\\\"path\\\":\\\"demo.txt\\\",\\\"content\\\":\\\"line1\\\\nline2 \\\\u4f60\\\\u597d\\\"}\"}}"
-    let ev = match JsonValue.parse(sample) {
+    let ev = match json.JsonValue.parse(sample) {
         Ok(v) => v
         Err(err) => {
-            println("json parse error: " ++ err.message)
+            io.println("json parse error: " ++ err.message)
             return 1
         }
     }
@@ -298,7 +298,7 @@ pub fn main() Int {
     assert bad_pos > 0
 
     // 4. `@derive(ToJson, FromJson, JsonSchema)` + `SafeRelPath.parse` + Generic `json.encode` / `json.decode[T]`!
-    let p_ok = match SafeRelPath.parse("src/main.taut") {
+    let p_ok = match path.SafeRelPath.parse("src/main.taut") {
         Ok(p) => p
         Err(_) => { return 2 }
     }
@@ -314,7 +314,7 @@ pub fn main() Int {
     let decoded = match json.decode[FilePatchReq](encoded) {
         Ok(d) => d
         Err(e) => {
-            println("decode error: " ++ e.message)
+            io.println("decode error: " ++ e.message)
             return 3
         }
     }
@@ -353,7 +353,7 @@ pub fn main() Int {
     assert env_map.get("MISSING").is_none()
 
     // 6. Layer 3: `dyn FileSystem` with BOTH pure in-memory `MemFs.new()` AND real `OsFs.new()`!
-    var mem dyn FileSystem = MemFs.new()
+    var mem dyn fs.FileSystem = fs.MemFs.new()
     let mem_res = match roundtrip_fs(mem, "virtual/hello.txt", "sandboxed") {
         Ok(txt) => txt
         Err(e) => e.message()
@@ -361,14 +361,14 @@ pub fn main() Int {
     assert mem_res == "sandboxed"
 
     let ws = "/tmp/taut_stdlib_v3_test_ws"
-    let _ = Process.exec("mkdir -p " ++ Path.shell_quote(ws))
-    var real_fs dyn FileSystem = OsFs.new()
-    let os_res = match roundtrip_fs(real_fs, Path.join(ws, "real.txt"), "from os_fs") {
+    let _ = process.Process.exec("mkdir -p " ++ path.Path.shell_quote(ws))
+    var real_fs dyn fs.FileSystem = fs.OsFs.new()
+    let os_res = match roundtrip_fs(real_fs, path.Path.join(ws, "real.txt"), "from os_fs") {
         Ok(txt) => txt
         Err(e) => e.message()
     }
     assert os_res == "from os_fs"
-    let _ = Process.exec("rm -rf " ++ Path.shell_quote(ws))
+    let _ = process.Process.exec("rm -rf " ++ path.Path.shell_quote(ws))
 
     // 7. IEEE-754 `Float` + JSON `JFloat` + `@derive(ToJson, FromJson, JsonSchema)` with `Float`
     var fval = 1.5
@@ -385,7 +385,7 @@ pub fn main() Int {
     assert "-0.5".parse_float().unwrap_or(0.0) == -0.5
     assert "not-a-float".parse_float().is_err()
 
-    let jfloat_doc = match JsonValue.parse("{\"pi\":3.14,\"whole\":3.0,\"sci\":1.5e2}") {
+    let jfloat_doc = match json.JsonValue.parse("{\"pi\":3.14,\"whole\":3.0,\"sci\":1.5e2}") {
         Ok(v) => v
         Err(_) => { return 4 }
     }
@@ -472,7 +472,7 @@ pub fn main() Int {
     }
     assert word_concat == "abc"
 
-    var kv_map = Map[Text, Int].new()
+    var kv_map = map.Map[Text, Int].new()
     kv_map.set("alpha", 10)
     kv_map.set("beta", 20)
     var kv_sum = 0
@@ -547,13 +547,13 @@ pub fn main() Int {
     assert p1 == p2
     assert p1 != p3
 
-    var pmap = Map[Point, Text].new()
+    var pmap = map.Map[Point, Text].new()
     pmap.set(p1, "first")
     pmap.set(p3, "second")
     assert pmap.get(p2).unwrap_or("") == "first"
     assert pmap.len() == 2
 
-    var iset = Set[Int].new()
+    var iset = set.Set[Int].new()
     assert iset.insert(10)
     assert !iset.insert(10)
     assert iset.insert(20)
@@ -562,19 +562,19 @@ pub fn main() Int {
     iset.clear()
     assert iset.is_empty()
 
-    var tset = Set[Text].with_capacity(8)
+    var tset = set.Set[Text].with_capacity(8)
     assert tset.insert("rust")
     assert tset.insert("taut")
     assert !tset.insert("taut")
     assert tset.len() == 2 && tset.contains("taut")
     assert tset.items().len() == 2
 
-    var pset = Set[Point].new()
+    var pset = set.Set[Point].new()
     assert pset.insert(p1)
     assert !pset.insert(p2)
     assert pset.insert(p3)
     assert pset.len() == 2 && pset.contains(p2)
 
-    println("PASS: Taut 4-Layer OOP Standard Library + Complete Expressiveness Suite verified!")
+    io.println("PASS: Taut 4-Layer OOP Standard Library + Complete Expressiveness Suite verified!")
     0
 }

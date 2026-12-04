@@ -1,6 +1,6 @@
 // Taut Standard Library — Compact 1-Byte `Bytes` & Zero-Copy RC `BytesSlice`
 
-import "std/core/types.taut"
+import std.core.types
 
 pub fn bytes_with_capacity(cap Int) Bytes {
     bytes_new(cap)
@@ -11,11 +11,11 @@ pub fn bytes_zeroed(n Int) Bytes {
 }
 
 impl Bytes {
-    pub fn new(cap NonNegative) Bytes {
+    pub fn new(cap types.NonNegative) Bytes {
         bytes_new(cap)
     }
 
-    pub fn zeroed(n NonNegative) Bytes {
+    pub fn zeroed(n types.NonNegative) Bytes {
         bytes_filled(n, 0)
     }
 
@@ -76,12 +76,12 @@ impl Bytes {
         true
     }
 
-    pub pure fn find_byte(self, target UInt8) Option[NonNegative] {
+    pub pure fn find_byte(self, target UInt8) Option[types.NonNegative] {
         let n = bytes_len(self)
         var i = 0
         while i < n {
             if bytes_get(self, i) == target {
-                return Some(clamp_non_neg(i))
+                return Some(types.clamp_non_neg(i))
             }
             i += 1
         }
@@ -111,8 +111,8 @@ impl Bytes {
         var out = bytes_new(n >> 1)
         var i = 0
         while i < n {
-            let hi = parse_hex_digit_raw(byte_at(s, i))
-            let lo = parse_hex_digit_raw(byte_at(s, i + 1))
+            let hi = types.parse_hex_digit_raw(byte_at(s, i))
+            let lo = types.parse_hex_digit_raw(byte_at(s, i + 1))
             if hi < 0 || lo < 0 {
                 return Err("invalid hex digit")
             }

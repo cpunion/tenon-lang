@@ -2,13 +2,13 @@
 // Taut AI Studio — Verified OpenAI-Compatible API Codecs, Diffusion Worker Bridge, & Interactive Web UI
 // Cross-platform pure Taut (zero GPU FFI here so Linux/macOS CI both verify & test with `live=0`!).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/encoding/json.taut"
-import "std/crypto/crypto.taut"
-import "std/net/http.taut"
-import "native_image.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.encoding.json
+import std.crypto.crypto
+import std.net.http
+import native_image
 
 // =========================================================================
 // 1. Formally Verified AI Service Refinement Types & OpenAI DTOs
@@ -35,8 +35,8 @@ pub record ChatRequest {
 pub record ImageGenRequest {
     prompt Text
     model  Text
-    width  ImageDim
-    height ImageDim
+    width  native_image.ImageDim
+    height native_image.ImageDim
     steps  StepCountPts
 }
 
@@ -52,7 +52,7 @@ pub record ImageGenItem {
 // =========================================================================
 
 pub pure fn ai_json_escape(s Text) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     let n = len(s)
     var i = 0
     while i < n {
@@ -71,27 +71,27 @@ pub pure fn ai_json_escape(s Text) Text {
 /// Extracts user prompt from EITHER OpenAI `{"messages":[{"role":"user","content":"..."}]}`
 /// OR simplified `{"prompt":"..."}` requests, plus `max_tokens` (clamped 1..2048) and `stream`.
 pub pure fn parse_chat_payload(body Text) (Text, Text, MaxTokensPts, Bool, Text) {
-    let jv = match json_parse(body) {
+    let jv = match json.json_parse(body) {
         Ok(v) => v
         Err(_) => { return ("", "", 128, false, "invalid JSON") }
     }
-    let model = match json_get_str(jv, "model") { Some(s) => s None => "taut-metal-llm" }
-    let stream = match json_get_bool(jv, "stream") { Some(b) => b None => false }
-    let raw_max = match json_get_int(jv, "max_tokens") { Some(n) => n None => 128 }
+    let model = match json.json_get_str(jv, "model") { Some(s) => s None => "taut-metal-llm" }
+    let stream = match json.json_get_bool(jv, "stream") { Some(b) => b None => false }
+    let raw_max = match json.json_get_int(jv, "max_tokens") { Some(n) => n None => 128 }
     let max_toks MaxTokensPts = if raw_max < 1 { 1 } else if raw_max > 2048 { 2048 } else { raw_max }
 
     // Check OpenAI `messages` array first
     var sys_msg = "You are Taut AI Studio, a concise and helpful AI assistant running natively on Apple Silicon Metal."
     var user_msg = ""
-    match json_get(jv, "messages") {
+    match json.json_get(jv, "messages") {
         Some(arr_v) => {
-            let n_msgs = json_len(arr_v)
-            var i NonNegative = 0
+            let n_msgs = json.json_len(arr_v)
+            var i types.NonNegative = 0
             while i < n_msgs {
-                match json_at(arr_v, i) {
+                match json.json_at(arr_v, i) {
                     Some(item) => {
-                        let r = match json_get_str(item, "role") { Some(s) => s None => "user" }
-                        let c = match json_get_str(item, "content") { Some(s) => s None => "" }
+                        let r = match json.json_get_str(item, "role") { Some(s) => s None => "user" }
+                        let c = match json.json_get_str(item, "content") { Some(s) => s None => "" }
                         if r == "system" && len(c) > 0 { sys_msg = c }
                         else if r == "user" && len(c) > 0 { user_msg = c }
                     }
@@ -103,7 +103,7 @@ pub pure fn parse_chat_payload(body Text) (Text, Text, MaxTokensPts, Bool, Text)
         None => {}
     }
     if len(user_msg) == 0 {
-        match json_get_str(jv, "prompt") { Some(s) => { user_msg = s } None => {} }
+        match json.json_get_str(jv, "prompt") { Some(s) => { user_msg = s } None => {} }
     }
     if len(user_msg) == 0 {
         return (model, "", max_toks, stream, "missing messages[].content or prompt")
@@ -133,8 +133,8 @@ pub pure fn format_sse_delta_chunk(req_id Text, model Text, piece Text) Text {
 pub pure fn format_sse_done_chunk(req_id Text, model Text, prompt_toks Int, gen_toks Int, ttft_ms Int, tps_x10 Int) Text {
     "data: {\"id\":\"" ++ req_id ++ "\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++
     ai_json_escape(model) ++ "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]," ++
-    "\"usage\":{\"prompt_tokens\":" ++ int_to_text(prompt_toks) ++ ",\"completion_tokens\":" ++ int_to_text(gen_toks) ++
-    ",\"ttft_ms\":" ++ int_to_text(ttft_ms) ++ ",\"tok_per_sec\":" ++ int_to_text(tps_x10 / 10) ++ "." ++ int_to_text(tps_x10 % 10) ++ "}}\n\n" ++
+    "\"usage\":{\"prompt_tokens\":" ++ text.int_to_text(prompt_toks) ++ ",\"completion_tokens\":" ++ text.int_to_text(gen_toks) ++
+    ",\"ttft_ms\":" ++ text.int_to_text(ttft_ms) ++ ",\"tok_per_sec\":" ++ text.int_to_text(tps_x10 / 10) ++ "." ++ text.int_to_text(tps_x10 % 10) ++ "}}\n\n" ++
     "data: [DONE]\n\n"
 }
 
@@ -149,26 +149,26 @@ pub pure fn format_chat_completion_json(
 ) Text {
     "{\"id\":\"" ++ req_id ++ "\",\"object\":\"chat.completion\",\"model\":\"" ++ ai_json_escape(model) ++
     "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" ++ ai_json_escape(content) ++
-    "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" ++ int_to_text(prompt_toks) ++
-    ",\"completion_tokens\":" ++ int_to_text(gen_toks) ++ ",\"total_tokens\":" ++ int_to_text(prompt_toks + gen_toks) ++
-    "},\"telemetry\":{\"ttft_ms\":" ++ int_to_text(ttft_ms) ++ ",\"tok_per_sec\":" ++
-    int_to_text(tps_x10 / 10) ++ "." ++ int_to_text(tps_x10 % 10) ++ "}}"
+    "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" ++ text.int_to_text(prompt_toks) ++
+    ",\"completion_tokens\":" ++ text.int_to_text(gen_toks) ++ ",\"total_tokens\":" ++ text.int_to_text(prompt_toks + gen_toks) ++
+    "},\"telemetry\":{\"ttft_ms\":" ++ text.int_to_text(ttft_ms) ++ ",\"tok_per_sec\":" ++
+    text.int_to_text(tps_x10 / 10) ++ "." ++ text.int_to_text(tps_x10 % 10) ++ "}}"
 }
 
-pub pure fn parse_image_payload(body Text) (Text, Text, ImageDim, ImageDim, StepCountPts, Text) {
-    let jv = match json_parse(body) {
+pub pure fn parse_image_payload(body Text) (Text, Text, native_image.ImageDim, native_image.ImageDim, StepCountPts, Text) {
+    let jv = match json.json_parse(body) {
         Ok(v) => v
         Err(_) => { return ("", "auto", 256, 256, 4, "invalid JSON") }
     }
-    let prompt = match json_get_str(jv, "prompt") { Some(s) => s None => "" }
+    let prompt = match json.json_get_str(jv, "prompt") { Some(s) => s None => "" }
     if len(prompt) == 0 {
         return ("", "auto", 256, 256, 4, "missing prompt")
     }
-    let model = match json_get_str(jv, "model") { Some(s) => s None => "auto" }
-    var rw = match json_get_int(jv, "width") { Some(n) => n None => 512 }
-    var rh = match json_get_int(jv, "height") { Some(n) => n None => 512 }
+    let model = match json.json_get_str(jv, "model") { Some(s) => s None => "auto" }
+    var rw = match json.json_get_int(jv, "width") { Some(n) => n None => 512 }
+    var rh = match json.json_get_int(jv, "height") { Some(n) => n None => 512 }
     // Also support OpenAI `size`: "256x256" / "512x512"
-    match json_get_str(jv, "size") {
+    match json.json_get_str(jv, "size") {
         Some(sz) => {
             if sz == "256x256" { rw = 256; rh = 256 }
             else if sz == "384x384" { rw = 384; rh = 384 }
@@ -176,9 +176,9 @@ pub pure fn parse_image_payload(body Text) (Text, Text, ImageDim, ImageDim, Step
         }
         None => {}
     }
-    let w ImageDim = if rw < 64 { 64 } else if rw > 512 { 512 } else { rw }
-    let h ImageDim = if rh < 64 { 64 } else if rh > 512 { 512 } else { rh }
-    let raw_st = match json_get_int(jv, "steps") { Some(n) => n None => 4 }
+    let w native_image.ImageDim = if rw < 64 { 64 } else if rw > 512 { 512 } else { rw }
+    let h native_image.ImageDim = if rh < 64 { 64 } else if rh > 512 { 512 } else { rh }
+    let raw_st = match json.json_get_int(jv, "steps") { Some(n) => n None => 4 }
     let steps StepCountPts = if raw_st < 1 { 1 } else if raw_st > 12 { 12 } else { raw_st }
     (prompt, model, w, h, steps, "")
 }
@@ -187,38 +187,38 @@ pub pure fn parse_image_payload(body Text) (Text, Text, ImageDim, ImageDim, Step
 pub fn call_diffusion_worker(
     worker_addr Text,
     prompt Text,
-    width ImageDim,
-    height ImageDim,
+    width native_image.ImageDim,
+    height native_image.ImageDim,
     steps StepCountPts,
     save_path Text,
 ) Result[Text, Text] {
-    var conn = match http_connect(worker_addr) {
+    var conn = match http.http_connect(worker_addr) {
         Ok(c) => c
         Err(e) => { return Err(e) }
     }
     let payload = "{\"prompt\":\"" ++ ai_json_escape(prompt) ++
-        "\",\"width\":" ++ int_to_text(width) ++
-        ",\"height\":" ++ int_to_text(height) ++
-        ",\"steps\":" ++ int_to_text(steps) ++
+        "\",\"width\":" ++ text.int_to_text(width) ++
+        ",\"height\":" ++ text.int_to_text(height) ++
+        ",\"steps\":" ++ text.int_to_text(steps) ++
         ",\"save_path\":\"" ++ ai_json_escape(save_path) ++ "\"}"
-    let hdrs = [HttpHeader { name = "Content-Type", value = "application/json" }]
+    let hdrs = [http.HttpHeader { name = "Content-Type", value = "application/json" }]
     let res = conn.send_request("POST", "/generate", hdrs, payload, false)
     let _ = net_close(conn.fd)
     match res {
         Ok(r) => {
             if r.status == 200 { Ok(r.body) }
-            else { Err("diffusion worker returned HTTP " ++ int_to_text(r.status)) }
+            else { Err("diffusion worker returned HTTP " ++ text.int_to_text(r.status)) }
         }
         Err(e) => Err(e)
     }
 }
 
 /// Pure-Taut Zero-Dependency Image Generation Response Builder (valid RFC 2083 PNG + Base64).
-pub pure fn generate_native_image_json(prompt Text, width ImageDim, height ImageDim, img_url Text) (Bytes, Text) {
-    let png = render_prompt_pbr_png(prompt, width, height)
-    let b64 = crypto_base64_encode(png)
-    let resp = "{\"created\":1764660000,\"backend\":\"taut-native-pbr-raytracer\",\"width\":" ++ int_to_text(width) ++
-        ",\"height\":" ++ int_to_text(height) ++ ",\"bytes\":" ++ int_to_text(bytes_len(png)) ++
+pub pure fn generate_native_image_json(prompt Text, width native_image.ImageDim, height native_image.ImageDim, img_url Text) (Bytes, Text) {
+    let png = native_image.render_prompt_pbr_png(prompt, width, height)
+    let b64 = crypto.crypto_base64_encode(png)
+    let resp = "{\"created\":1764660000,\"backend\":\"taut-native-pbr-raytracer\",\"width\":" ++ text.int_to_text(width) ++
+        ",\"height\":" ++ text.int_to_text(height) ++ ",\"bytes\":" ++ text.int_to_text(bytes_len(png)) ++
         ",\"data\":[{\"b64_json\":\"" ++ b64 ++ "\",\"url\":\"" ++ ai_json_escape(img_url) ++
         "\",\"revised_prompt\":\"" ++ ai_json_escape(prompt) ++ "\"}]}"
     (png, resp)

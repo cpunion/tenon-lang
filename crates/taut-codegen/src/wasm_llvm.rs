@@ -96,6 +96,10 @@ int64_t taut_rt_print_int(int64_t v) { return v; }
 int64_t taut_rt_print_float(int64_t bits) { (void)bits; return 0; }
 int64_t taut_rt_print_bool(int64_t v) { (void)v; return 0; }
 int64_t taut_rt_print_text(int64_t s) { (void)s; return 0; }
+int64_t taut_rt_print_int_part(int64_t v) { return v; }
+int64_t taut_rt_print_float_part(int64_t bits) { (void)bits; return 0; }
+int64_t taut_rt_print_bool_part(int64_t v) { (void)v; return 0; }
+int64_t taut_rt_print_text_part(int64_t s) { (void)s; return 0; }
 
 static int g_arena_depth = 0;
 static uintptr_t g_arena_marks[32];

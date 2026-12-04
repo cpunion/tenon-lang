@@ -2,10 +2,10 @@
 // Supports O(depth) dispatch for static segments (`/health`), named params (`/users/:id`),
 // and wildcards (`/files/*path`), plus zero-dependency typed JSON/param extraction.
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/encoding/json.taut"
-import "std/net/http.taut"
+import std.core.types
+import std.text.text
+import std.encoding.json
+import std.net.http
 
 pub record RouteParam {
     name  Text
@@ -262,7 +262,7 @@ pub pure fn match_route_pattern(pattern Text, path Text) RouteMatch {
 }
 
 pub record Context {
-    req    HttpRequest
+    req    http.HttpRequest
     params List[RouteParam]
 }
 
@@ -324,32 +324,32 @@ impl Context {
         self.req.body
     }
 
-    pub pure fn json_body[T FromJson](self) Result[T, JsonError] {
-        let jv = json_parse(self.req.body)?
+    pub pure fn json_body[T json.FromJson](self) Result[T, json.JsonError] {
+        let jv = json.json_parse(self.req.body)?
         T.from_json(jv)
     }
 
-    pub pure fn ok(self, body Text) HttpResponse {
-        http_ok(body)
+    pub pure fn ok(self, body Text) http.HttpResponse {
+        http.http_ok(body)
     }
 
-    pub pure fn text(self, status Int, body Text) HttpResponse {
-        http_text(status, body)
+    pub pure fn text(self, status Int, body Text) http.HttpResponse {
+        http.http_text(status, body)
     }
 
-    pub pure fn json_raw(self, status Int, raw Text) HttpResponse {
-        http_json(status, raw)
+    pub pure fn json_raw(self, status Int, raw Text) http.HttpResponse {
+        http.http_json(status, raw)
     }
 
-    pub pure fn json[T ToJson](self, status Int, val T) HttpResponse {
-        http_json(status, json_stringify(val.to_json()))
+    pub pure fn json[T json.ToJson](self, status Int, val T) http.HttpResponse {
+        http.http_json(status, json.json_stringify(val.to_json()))
     }
 
-    pub pure fn bad_request(self, msg Text) HttpResponse {
-        http_bad_request(msg)
+    pub pure fn bad_request(self, msg Text) http.HttpResponse {
+        http.http_bad_request(msg)
     }
 
-    pub pure fn not_found(self, msg Text) HttpResponse {
-        http_not_found(msg)
+    pub pure fn not_found(self, msg Text) http.HttpResponse {
+        http.http_not_found(msg)
     }
 }

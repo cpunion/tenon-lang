@@ -11,11 +11,11 @@
 //   [s]        Replay live progressive OpenUI Lang LLM streaming animation!
 //   [q] / Esc  Restore terminal and exit cleanly with 0 leaks
 
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/ui/vdom.taut"
-import "std/ui/openui.taut"
-import "std/ui/tui.taut"
+import std.os.io
+import std.text.text
+import std.ui.vdom as vd
+import std.ui.openui
+import std.ui.tui
 
 @c_src("../../std/os/term_shim.c")
 extern "C" {
@@ -41,7 +41,7 @@ pub fn main() Int {
     var view_mode = 1
     var stream_chars = 9999
     var last_diff_bytes = 0
-    var prev_buf = tui_buffer_new(66, 15)
+    var prev_buf = tui.tui_buffer_new(66, 15)
     var first_frame = true
     var frame = 0
 
@@ -53,20 +53,20 @@ pub fn main() Int {
         } else {
             full_src
         }
-        let doc = openui_parse_stream(cur_src, stream_chars >= len(full_src))
-        var store = ui_store_new()
-        store = ui_store_set(store, "tps", int_to_text(tps) ++ "k/s")
-        store = ui_store_set(store, "diff_b", int_to_text(last_diff_bytes) ++ " B")
-        store = ui_store_set(store, "b1", int_to_text(tps / 2))
-        store = ui_store_set(store, "b2", int_to_text((tps * 3) / 4))
-        store = ui_store_set(store, "b3", int_to_text(tps))
+        let doc = openui.openui_parse_stream(cur_src, stream_chars >= len(full_src))
+        var store = vd.ui_store_new()
+        store = vd.ui_store_set(store, "tps", text.int_to_text(tps) ++ "k/s")
+        store = vd.ui_store_set(store, "diff_b", text.int_to_text(last_diff_bytes) ++ " B")
+        store = vd.ui_store_set(store, "b1", text.int_to_text(tps / 2))
+        store = vd.ui_store_set(store, "b2", text.int_to_text((tps * 3) / 4))
+        store = vd.ui_store_set(store, "b3", text.int_to_text(tps))
 
-        let vdom = openui_to_vdom(doc, store)
-        let next_buf = render_vdom_to_tui(vdom, 66, 15)
+        let vdom = openui.openui_to_vdom(doc, store)
+        let next_buf = tui.render_vdom_to_tui(vdom, 66, 15)
         let diff = if first_frame {
-            tui_diff_ansi(tui_buffer_new(66, 15), next_buf)
+            tui.tui_diff_ansi(tui.tui_buffer_new(66, 15), next_buf)
         } else {
-            tui_diff_ansi(prev_buf, next_buf)
+            tui.tui_diff_ansi(prev_buf, next_buf)
         }
         last_diff_bytes = len(diff)
         prev_buf = next_buf
@@ -74,7 +74,7 @@ pub fn main() Int {
 
         if is_tty {
             if len(diff) > 0 {
-                print(diff)
+                io.print(diff)
                 let _ = unsafe { tn_term_flush() }
             }
             let wait_ms = if stream_chars < len(full_src) { 25 } else { 60 }
@@ -98,8 +98,8 @@ pub fn main() Int {
         } else {
             // Non-interactive preview / CI smoke mode
             if frame == 0 || frame == 3 {
-                println("--- TUI Frame " ++ int_to_text(frame) ++ " (ANSI diff=" ++ int_to_text(last_diff_bytes) ++ " B) ---")
-                print(tui_buffer_to_plain_text(prev_buf))
+                io.println("--- TUI Frame " ++ text.int_to_text(frame) ++ " (ANSI diff=" ++ text.int_to_text(last_diff_bytes) ++ " B) ---")
+                io.print(tui.tui_buffer_to_plain_text(prev_buf))
             }
             tps += 20
             frame += 1

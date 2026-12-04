@@ -1,21 +1,21 @@
 // Taut Standard Library — Layer 2: std/encoding/dotenv.taut
 // Pure `.env` parser returning structured `Map[Text, Text]` (`Dotenv.parse` & aliased `dotenv.parse`).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.text.text
+import std.collections.map
 
 pub record Dotenv {
-    entries Map[Text, Text]
+    entries map.Map[Text, Text]
 }
 
 impl Dotenv {
-    pub pure fn parse(content Text) Map[Text, Text] {
-        var out = Map[Text, Text].new()
+    pub pure fn parse(content Text) map.Map[Text, Text] {
+        var out = map.Map[Text, Text].new()
         let n = content.len()
         var pos = 0
         while pos < n {
-            let p_ok = clamp_non_neg(pos)
+            let p_ok = types.clamp_non_neg(pos)
             let nl = content.find_from("\n", p_ok).unwrap_or(n)
             let line = str_slice(content, p_ok, nl).trim()
             pos = nl + 1
@@ -54,7 +54,7 @@ impl Dotenv {
     }
 }
 
-pub pure fn dotenv_parse(content Text) Map[Text, Text] {
+pub pure fn dotenv_parse(content Text) map.Map[Text, Text] {
     Dotenv.parse(content)
 }
 

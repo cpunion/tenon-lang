@@ -811,7 +811,7 @@ pub fn expand_comptime_and_macros(program: &mut Program) -> Result<(), String> {
                                     dname, gen_fn.name, tname, span, e
                                 )
                             })?;
-                            let items = splice_items_from_ctval(&val, span.file_id)?;
+                            let items = splice_items_from_ctval(&val, 0)?;
                             if !items.is_empty() {
                                 existing_explicit_impls.insert((tname.clone(), dname.clone()));
                                 existing_explicit_impls.insert((tname.clone(), canonical.to_string()));
@@ -925,7 +925,7 @@ fn expand_top_level_macro(
             ct_args.push(eval.eval_expr(a)?);
         }
         let val = eval.call_fn(fdecl, ct_args)?;
-        return splice_items_from_ctval(&val, span.file_id);
+        return splice_items_from_ctval(&val, 0);
     }
     if let Some(mdecl) = ctx.macros.get(name) {
         if mdecl.params.len() != args.len() {
@@ -966,7 +966,7 @@ fn expand_top_level_macro(
         subst_expr_params(&mut body, &subst);
         let mut eval = Evaluator::new(ctx);
         let val = eval.eval_expr(&body)?;
-        return splice_items_from_ctval(&val, span.file_id);
+        return splice_items_from_ctval(&val, 0);
     }
     Err(format!("unknown top-level macro `{}!` at {}", name, span))
 }

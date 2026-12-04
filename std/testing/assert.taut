@@ -1,78 +1,78 @@
 // Taut Standard Library — Layer 2: std/testing/assert.taut
 // Structured test assertion helpers with clear failure diagnostics for `taut test` and test binaries.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/math/math.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
+import std.core.types
+import std.core.ops
+import std.math.math
+import std.text.text
+import std.os.io
 
 pub fn assert_true(cond Bool, msg Text) {
     if !cond {
-        let _ = println("ASSERTION FAILED: " ++ msg)
+        let _ = io.println("ASSERTION FAILED: " ++ msg)
         assert false
     }
 }
 
 pub fn assert_false(cond Bool, msg Text) {
     if cond {
-        let _ = println("ASSERTION FAILED (expected false): " ++ msg)
+        let _ = io.println("ASSERTION FAILED (expected false): " ++ msg)
         assert false
     }
 }
 
-pub fn assert_eq[T Eq](actual T, expected T, label Text) {
+pub fn assert_eq[T ops.Eq](actual T, expected T, label Text) {
     if !(actual == expected) {
-        let _ = println("ASSERT_EQ FAILED: " ++ label)
+        let _ = io.println("ASSERT_EQ FAILED: " ++ label)
         assert false
     }
 }
 
-pub fn assert_ne[T Eq](actual T, unexpected T, label Text) {
+pub fn assert_ne[T ops.Eq](actual T, unexpected T, label Text) {
     if actual == unexpected {
-        let _ = println("ASSERT_NE FAILED: " ++ label)
+        let _ = io.println("ASSERT_NE FAILED: " ++ label)
         assert false
     }
 }
 
 pub fn assert_eq_int(actual Int, expected Int, label Text) {
     if actual != expected {
-        let _ = println("ASSERT_EQ_INT FAILED [" ++ label ++ "]: actual=" ++ int_to_text(actual) ++ ", expected=" ++ int_to_text(expected))
+        let _ = io.println("ASSERT_EQ_INT FAILED [" ++ label ++ "]: actual=" ++ text.int_to_text(actual) ++ ", expected=" ++ text.int_to_text(expected))
         assert false
     }
 }
 
 pub fn assert_eq_text(actual Text, expected Text, label Text) {
     if actual != expected {
-        let _ = println("ASSERT_EQ_TEXT FAILED [" ++ label ++ "]: actual=`" ++ actual ++ "`, expected=`" ++ expected ++ "`")
+        let _ = io.println("ASSERT_EQ_TEXT FAILED [" ++ label ++ "]: actual=`" ++ actual ++ "`, expected=`" ++ expected ++ "`")
         assert false
     }
 }
 
 pub fn assert_approx_eq(actual Float, expected Float, eps Float, label Text) {
-    if !approx_eq(actual, expected, eps) {
-        let _ = println("ASSERT_APPROX_EQ FAILED [" ++ label ++ "]: actual=" ++ float_to_text(actual) ++ ", expected=" ++ float_to_text(expected))
+    if !math.approx_eq(actual, expected, eps) {
+        let _ = io.println("ASSERT_APPROX_EQ FAILED [" ++ label ++ "]: actual=" ++ float_to_text(actual) ++ ", expected=" ++ float_to_text(expected))
         assert false
     }
 }
 
 pub fn assert_some[T](opt Option[T], label Text) {
     if opt.is_none() {
-        let _ = println("ASSERT_SOME FAILED (got None): " ++ label)
+        let _ = io.println("ASSERT_SOME FAILED (got None): " ++ label)
         assert false
     }
 }
 
-pub fn assert_some_eq[T Eq](opt Option[T], expected T, label Text) {
+pub fn assert_some_eq[T ops.Eq](opt Option[T], expected T, label Text) {
     match opt {
         Some(v) => {
             if !(v == expected) {
-                let _ = println("ASSERT_SOME_EQ FAILED (value mismatch): " ++ label)
+                let _ = io.println("ASSERT_SOME_EQ FAILED (value mismatch): " ++ label)
                 assert false
             }
         }
         None => {
-            let _ = println("ASSERT_SOME_EQ FAILED (got None): " ++ label)
+            let _ = io.println("ASSERT_SOME_EQ FAILED (got None): " ++ label)
             assert false
         }
     }
@@ -80,28 +80,28 @@ pub fn assert_some_eq[T Eq](opt Option[T], expected T, label Text) {
 
 pub fn assert_none[T](opt Option[T], label Text) {
     if opt.is_some() {
-        let _ = println("ASSERT_NONE FAILED (got Some): " ++ label)
+        let _ = io.println("ASSERT_NONE FAILED (got Some): " ++ label)
         assert false
     }
 }
 
 pub fn assert_ok[T, E](res Result[T, E], label Text) {
     if res.is_err() {
-        let _ = println("ASSERT_OK FAILED (got Err): " ++ label)
+        let _ = io.println("ASSERT_OK FAILED (got Err): " ++ label)
         assert false
     }
 }
 
-pub fn assert_ok_eq[T Eq, E](res Result[T, E], expected T, label Text) {
+pub fn assert_ok_eq[T ops.Eq, E](res Result[T, E], expected T, label Text) {
     match res {
         Ok(v) => {
             if !(v == expected) {
-                let _ = println("ASSERT_OK_EQ FAILED (value mismatch): " ++ label)
+                let _ = io.println("ASSERT_OK_EQ FAILED (value mismatch): " ++ label)
                 assert false
             }
         }
         Err(_) => {
-            let _ = println("ASSERT_OK_EQ FAILED (got Err): " ++ label)
+            let _ = io.println("ASSERT_OK_EQ FAILED (got Err): " ++ label)
             assert false
         }
     }
@@ -109,29 +109,29 @@ pub fn assert_ok_eq[T Eq, E](res Result[T, E], expected T, label Text) {
 
 pub fn assert_err[T, E](res Result[T, E], label Text) {
     if res.is_ok() {
-        let _ = println("ASSERT_ERR FAILED (got Ok): " ++ label)
+        let _ = io.println("ASSERT_ERR FAILED (got Ok): " ++ label)
         assert false
     }
 }
 
 pub fn assert_contains_text(haystack Text, needle Text, label Text) {
     if !haystack.contains(needle) {
-        let _ = println("ASSERT_CONTAINS FAILED [" ++ label ++ "]: `" ++ needle ++ "` not in `" ++ haystack ++ "`")
+        let _ = io.println("ASSERT_CONTAINS FAILED [" ++ label ++ "]: `" ++ needle ++ "` not in `" ++ haystack ++ "`")
         assert false
     }
 }
 
-pub fn assert_list_eq[T Eq](actual List[T], expected List[T], label Text) {
+pub fn assert_list_eq[T ops.Eq](actual List[T], expected List[T], label Text) {
     let na = len(actual)
     let ne = len(expected)
     if na != ne {
-        let _ = println("ASSERT_LIST_EQ FAILED [" ++ label ++ "]: len actual=" ++ int_to_text(na) ++ ", expected=" ++ int_to_text(ne))
+        let _ = io.println("ASSERT_LIST_EQ FAILED [" ++ label ++ "]: len actual=" ++ text.int_to_text(na) ++ ", expected=" ++ text.int_to_text(ne))
         assert false
     }
     var i = 0
     while i < na {
         if !(actual[i] == expected[i]) {
-            let _ = println("ASSERT_LIST_EQ FAILED [" ++ label ++ "] at index " ++ int_to_text(i))
+            let _ = io.println("ASSERT_LIST_EQ FAILED [" ++ label ++ "] at index " ++ text.int_to_text(i))
             assert false
         }
         i += 1

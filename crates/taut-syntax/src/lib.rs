@@ -151,7 +151,7 @@ fn eval_cfg_attr(attr: &Attr) -> bool {
 }
 
 /// Load a `.taut` source file or package directory and recursively resolve all imports
-/// (`import "path.taut"`, `import pkg.subpkg [as alias]`, `import pkg.subpkg.*`,
+/// (`import pkg.subpkg [as alias]`, `import pkg.subpkg.*`,
 /// `import pkg.subpkg.{A, B as C}`), then evaluate `@cfg`, expand `comptime`/macros, and `@derive(...)`.
 pub fn load_program_with_imports(entry: &Path) -> Result<Program, String> {
     load_package(entry, LoadMode::Production)
@@ -247,21 +247,21 @@ view TasksListView from TaskAuthority {
     fn resolves_recursive_imports_utf8_and_loop_control() {
         let dir = std::env::temp_dir().join(format!("taut_import_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("std")).unwrap();
+        fs::create_dir_all(dir.join("mylib")).unwrap();
         fs::write(
-            dir.join("std/base.taut"),
+            dir.join("mylib/base.taut"),
             "pub fn greet() Text { \"你好 Taut\" }\n",
         )
         .unwrap();
         fs::write(
-            dir.join("std/helper.taut"),
-            "import \"std/base.taut\"\npub fn count_to(n Int) Int {\n  var i = 0\n  while i < n {\n    i += 1\n    if i == 2 { continue }\n    if i == 5 { break }\n  }\n  i\n}\n",
+            dir.join("mylib/helper.taut"),
+            "import mylib.base\npub fn count_to(n Int) Int {\n  var i = 0\n  while i < n {\n    i += 1\n    if i == 2 { continue }\n    if i == 5 { break }\n  }\n  i\n}\n",
         )
         .unwrap();
         let entry = dir.join("app.taut");
         fs::write(
             &entry,
-            "import \"std/helper.taut\"\nimport \"std/base.taut\"\npub fn main() Int { count_to(10) }\n",
+            "import mylib.helper\nimport mylib.base\npub fn main() Int { helper.count_to(10) }\n",
         )
         .unwrap();
 
@@ -689,44 +689,38 @@ comptime {
 
         // 2. Pure-Taut `@derive(Eq, Hash, Display)` on generic Record + Enum via std/core/ops.taut
         //    AND `@derive(ToJson, FromJson, JsonSchema)` on Record + Enum via std/encoding/json.taut!
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let tmp = std::env::temp_dir().join(format!("taut_pure_derive_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let entry = tmp.join("main.taut");
-        let ops_path = repo_root.join("std/core/ops.taut").canonicalize().unwrap();
-        let json_path = repo_root.join("std/encoding/json.taut").canonicalize().unwrap();
         std::fs::write(
             &entry,
-            format!(
-                r#"import "{}"
-import "{}"
+            r#"import std.core.ops
+import std.core.types.{Positive}
+import std.encoding.json
 
 @derive(Eq, Hash, Display)
-pub record Pair[A, B] {{
+pub record Pair[A, B] {
     first A
     second B
-}}
+}
 
 @derive(Eq, Hash, Display, ToJson, FromJson)
 @tag("kind")
-pub enum Shape {{
+pub enum Shape {
     Empty
     Circle(Int)
-}}
+}
 
 @derive(ToJson, FromJson, JsonSchema)
-pub record Config {{
+pub record Config {
     @rename("max_retries")
     @doc("Retry cap")
     retries Positive
     @skip_if_none
     label Option[Text]
-}}
+}
 "#,
-                ops_path.display(),
-                json_path.display()
-            ),
         )
         .unwrap();
         let loaded = load_package(&entry, LoadMode::Production).expect("pure-Taut derives must load cleanly");

@@ -1,5 +1,8 @@
 // Colocated tests for OS `kqueue`/`epoll` Reactor + HTTP/1.1 Server & Client!
 
+import std.text.text
+import std.sync.sync
+
 test fn http_parser_chunked_and_query_params() {
     let raw = "POST /items?limit=25&tag=fast HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
     let parsed = parse_http_request(raw)
@@ -31,7 +34,7 @@ test fn os_reactor_kqueue_readiness_loopback() {
         }
     }
     assert r.register(lfd, EVENT_READ, 42)
-    let addr = f"127.0.0.1:{int_to_text(port)}"
+    let addr = f"127.0.0.1:{text.int_to_text(port)}"
     let cfd = net_tcp_connect(addr)
     assert cfd >= 0
     let evs = r.wait(500, 8)
@@ -51,7 +54,7 @@ test fn http_reactor_server_and_keepalive_client_zero_leaks() {
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
 
-    let srv = thread_start(|| {
+    let srv = sync.thread_start(|| {
         http_serve_reactor("127.0.0.1:0", 2, port_box, stop_flag, |req| {
             if req.path == "/ping" {
                 http_ok("pong")
@@ -66,13 +69,13 @@ test fn http_reactor_server_and_keepalive_client_zero_leaks() {
     // Wait for server socket bind
     var port = 0
     while port == 0 {
-        port = port_box.load(ORDER_SEQ_CST)
+        port = port_box.load(sync.ORDER_SEQ_CST)
         if port == 0 {
             thread_sleep_ms(2)
         }
     }
     assert port > 0
-    let host = f"127.0.0.1:{int_to_text(port)}"
+    let host = f"127.0.0.1:{text.int_to_text(port)}"
 
     // 1. Persistent Keep-Alive client sending 10 requests over a single TCP connection!
     var conn = match http_connect(host) {
@@ -108,7 +111,7 @@ test fn http_reactor_server_and_keepalive_client_zero_leaks() {
         Err(_) => { assert false }
     }
 
-    stop_flag.store(1, ORDER_SEQ_CST)
+    stop_flag.store(1, sync.ORDER_SEQ_CST)
     let served = srv.join()
     assert served == 12
 }
@@ -117,7 +120,7 @@ test fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
 
-    let srv = thread_start(|| {
+    let srv = sync.thread_start(|| {
         http_serve_multiplexed("127.0.0.1:0", port_box, stop_flag, |req| {
             http_ok("mux:" ++ req.path)
         })
@@ -125,13 +128,13 @@ test fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
 
     var port = 0
     while port == 0 {
-        port = port_box.load(ORDER_SEQ_CST)
+        port = port_box.load(sync.ORDER_SEQ_CST)
         if port == 0 {
             thread_sleep_ms(2)
         }
     }
     assert port > 0
-    let host = f"127.0.0.1:{int_to_text(port)}"
+    let host = f"127.0.0.1:{text.int_to_text(port)}"
 
     // Open 3 simultaneous Keep-Alive connections and interleave requests across ALL 3
     // concurrently — proves the single-threaded Reactor truly multiplexes non-blocking sockets!
@@ -150,7 +153,7 @@ test fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
     c2.close()
     c3.close()
 
-    stop_flag.store(1, ORDER_SEQ_CST)
+    stop_flag.store(1, sync.ORDER_SEQ_CST)
     let served = srv.join()
     assert served == 12
 }

@@ -1,6 +1,6 @@
 // apps/prism-tempo/prism_test.taut — Verified 3D Game Core & Autonomous Bot Balance Test Suite
 
-import "std/core/types.taut"
+import std.core.types
 
 test fn test_prism_tempo_3d_core_shatter_slowmo_and_bot_campaign() {
     // 1. Verify portable zero-libm math precision

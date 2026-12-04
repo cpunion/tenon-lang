@@ -873,6 +873,7 @@ struct CheckerCtx {
     cur_file_id: u32,
     file_packages: Vec<u32>,
     test_file_ids: BTreeSet<u32>,
+    file_visibility: Vec<FileVisibility>,
     proved_safe_indices: BTreeSet<usize>,
     proved_no_overflow: BTreeSet<usize>,
     proved_nonzero_divs: BTreeSet<usize>,
@@ -1496,6 +1497,7 @@ impl CheckerCtx {
             cur_file_id: 0,
             file_packages: program.file_packages.clone(),
             test_file_ids: program.test_file_ids.iter().copied().collect(),
+            file_visibility: program.file_visibility.clone(),
             proved_safe_indices: BTreeSet::new(),
             proved_no_overflow: BTreeSet::new(),
             proved_nonzero_divs: BTreeSet::new(),
@@ -1518,6 +1520,125 @@ impl CheckerCtx {
         let pa = self.file_packages.get(file_a as usize).copied().unwrap_or(0);
         let pb = self.file_packages.get(file_b as usize).copied().unwrap_or(0);
         pa != 0 && pa == pb
+    }
+
+    fn lookup_type_def_file_id(&self, name: &str) -> Option<u32> {
+        if let Some(r) = self.records.get(name) {
+            return Some(r.span.file_id);
+        }
+        if let Some(e) = self.enums.get(name) {
+            return Some(e.span.file_id);
+        }
+        if let Some(u) = self.unions.get(name) {
+            return Some(u.span.file_id);
+        }
+        if let Some(b) = self.bitfields.get(name) {
+            return Some(b.span.file_id);
+        }
+        if let Some(t) = self.type_aliases.get(name) {
+            return Some(t.span.file_id);
+        }
+        if let Some(i) = self.interfaces.get(name) {
+            return Some(i.span.file_id);
+        }
+        None
+    }
+
+    fn is_symbol_visible_quiet(&self, sym_name: &str, def_file_id: u32, use_span: Span) -> bool {
+        if self.file_visibility.is_empty() {
+            return true;
+        }
+        let use_file_id = if use_span.file_id != 0 {
+            use_span.file_id
+        } else {
+            self.cur_file_id
+        };
+        if use_file_id == 0 || def_file_id == 0 {
+            return true;
+        }
+        let Some(vis) = self.file_visibility.get(use_file_id as usize) else {
+            return true;
+        };
+        let def_pkg = self
+            .file_packages
+            .get(def_file_id as usize)
+            .copied()
+            .unwrap_or(0);
+        if def_pkg == 0 {
+            return true;
+        }
+        // Explicit qualified namespace access (e.g. `types.Positive`, `math.min`):
+        // strictly scoped to the qualified namespace's defining package(s)!
+        if let Some(qpkgs) = vis.qualified_spans.get(&(use_span.start, use_span.end)) {
+            return qpkgs.contains(&def_pkg);
+        }
+        if self.same_package(use_file_id, def_file_id) {
+            return true;
+        }
+        if vis.glob_pkgs.contains(&def_pkg) {
+            return true;
+        }
+        if vis
+            .direct_items
+            .get(sym_name)
+            .is_some_and(|pkgs| pkgs.contains(&def_pkg))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn check_symbol_visible(&mut self, sym_name: &str, def_file_id: u32, use_span: Span) -> bool {
+        if self.is_symbol_visible_quiet(sym_name, def_file_id, use_span) {
+            return true;
+        }
+        let use_file_id = if use_span.file_id != 0 {
+            use_span.file_id
+        } else {
+            self.cur_file_id
+        };
+        let def_pkg = self
+            .file_packages
+            .get(def_file_id as usize)
+            .copied()
+            .unwrap_or(0);
+        let ns_hint = self
+            .file_visibility
+            .get(use_file_id as usize)
+            .and_then(|vis| {
+                vis.imported_namespaces
+                    .iter()
+                    .find(|(_, (pkgs, _))| pkgs.contains(&def_pkg))
+                    .map(|(ns, (_, imp_path))| (ns.clone(), imp_path.clone()))
+            });
+        let (msg, note) = if let Some((ns, imp_path)) = ns_hint {
+            (
+                format!(
+                    "symbol `{}` from `{}` must be qualified as `{}.{}`",
+                    sym_name, imp_path, ns, sym_name
+                ),
+                format!(
+                    "use `{}.{}`, or explicitly import it with `import {}.{{{}}}` or `import {}.*`",
+                    ns, sym_name, imp_path, sym_name, imp_path
+                ),
+            )
+        } else {
+            (
+                format!("symbol `{}` is not imported into this file's scope", sym_name),
+                format!(
+                    "import its module (e.g. `import <pkg>`) and qualify it, or use `import <pkg>.{{{}}}` / `import <pkg>.*`",
+                    sym_name
+                ),
+            )
+        };
+        self.diagnostics.push(Diagnostic {
+            code: "E0108".into(),
+            message: msg,
+            span: use_span,
+            notes: vec![note],
+            counterexample: BTreeMap::new(),
+        });
+        false
     }
 
     fn check_all(&mut self, program: &Program) {
@@ -1584,6 +1705,10 @@ impl CheckerCtx {
             }
             match item {
                 Item::Record(r) => {
+                    let prev_fid = self.cur_file_id;
+                    if r.span.file_id != 0 {
+                        self.cur_file_id = r.span.file_id;
+                    }
                     self.check_gpu_struct_decl(r);
                     let prev_tp = self.cur_type_params.clone();
                     let prev_bounds = self.cur_type_param_bounds.clone();
@@ -1598,8 +1723,13 @@ impl CheckerCtx {
                     }
                     self.cur_type_params = prev_tp;
                     self.cur_type_param_bounds = prev_bounds;
+                    self.cur_file_id = prev_fid;
                 }
                 Item::Enum(e) => {
+                    let prev_fid = self.cur_file_id;
+                    if e.span.file_id != 0 {
+                        self.cur_file_id = e.span.file_id;
+                    }
                     let prev_tp = self.cur_type_params.clone();
                     let prev_bounds = self.cur_type_param_bounds.clone();
                     for tp in &e.type_params {
@@ -1615,8 +1745,13 @@ impl CheckerCtx {
                     }
                     self.cur_type_params = prev_tp;
                     self.cur_type_param_bounds = prev_bounds;
+                    self.cur_file_id = prev_fid;
                 }
                 Item::TypeAlias(ta) => {
+                    let prev_fid = self.cur_file_id;
+                    if ta.span.file_id != 0 {
+                        self.cur_file_id = ta.span.file_id;
+                    }
                     let prev_tp = self.cur_type_params.clone();
                     let prev_bounds = self.cur_type_param_bounds.clone();
                     for tp in &ta.type_params {
@@ -1628,6 +1763,7 @@ impl CheckerCtx {
                     self.check_type_bounds(&ta.base, ta.span);
                     self.cur_type_params = prev_tp;
                     self.cur_type_param_bounds = prev_bounds;
+                    self.cur_file_id = prev_fid;
                 }
                 Item::Bitfield(bf) => self.check_bitfield_decl(bf),
                 Item::Const(c) => self.check_const_decl(c),
@@ -2134,28 +2270,37 @@ impl CheckerCtx {
             }
 
             // Compute call-order rank for each explicitly passed arg
-            let mut ranks = Vec::with_capacity(args.len());
+            let has_var = eff_params.last().is_some_and(|p| p.is_variadic);
+            let fixed_n = if has_var {
+                eff_params.len() - 1
+            } else {
+                eff_params.len()
+            };
+            let mut ranks = Vec::with_capacity(args.len() + 1);
             let mut unify_map = BTreeMap::new();
             let mut ok = true;
             let mut next_pos = 0usize;
             for a in args {
-                let p_idx = if let Some(ref k) = a.name {
-                    eff_params.iter().position(|p| p.name == *k)
-                } else {
+                let p_ty_opt: Option<&TypeExpr> = if let Some(ref k) = a.name {
+                    eff_params[..fixed_n]
+                        .iter()
+                        .find(|p| p.name == *k)
+                        .map(|p| &p.ty)
+                } else if next_pos < fixed_n {
                     let idx = next_pos;
                     next_pos += 1;
-                    Some(idx)
+                    eff_params.get(idx).map(|p| &p.ty)
+                } else if has_var {
+                    eff_params.get(fixed_n).map(|p| &p.ty)
+                } else {
+                    None
                 };
-                let Some(idx) = p_idx else {
-                    ok = false;
-                    break;
-                };
-                let Some(p) = eff_params.get(idx) else {
+                let Some(pty) = p_ty_opt else {
                     ok = false;
                     break;
                 };
                 if let Some(rank) = self.match_overload_arg_rank(
-                    &p.ty,
+                    pty,
                     &a.value,
                     &rem_tps,
                     &mut unify_map,
@@ -2168,6 +2313,8 @@ impl CheckerCtx {
                 }
             }
             if ok {
+                // Non-variadic exact arity overload strictly preferred over variadic overload!
+                ranks.push(if has_var { 0 } else { 1 });
                 matches.push((cand.clone(), ranks));
             }
         }
@@ -2248,10 +2395,19 @@ impl CheckerCtx {
         type_args: &[TypeExpr],
         args: &[CallArg],
         var_types: &BTreeMap<String, TypeExpr>,
-        span: Span,
+        callee_span: Span,
+        call_span: Span,
     ) -> Option<Result<FnDecl, Diagnostic>> {
         let cands = self.fn_overloads.get(fname)?;
-        Some(self.select_overload(fname, cands, false, type_args, args, var_types, span))
+        let visible: Vec<FnDecl> = cands
+            .iter()
+            .filter(|c| self.is_symbol_visible_quiet(fname, c.span.file_id, callee_span))
+            .cloned()
+            .collect();
+        if visible.is_empty() {
+            return None;
+        }
+        Some(self.select_overload(fname, &visible, false, type_args, args, var_types, call_span))
     }
 
     fn resolve_fn_overload_best(
@@ -2260,11 +2416,18 @@ impl CheckerCtx {
         type_args: &[TypeExpr],
         args: &[CallArg],
         var_types: &BTreeMap<String, TypeExpr>,
+        callee_span: Span,
     ) -> Option<FnDecl> {
         let cands = self.fn_overloads.get(fname)?;
-        self.select_overload(fname, cands, false, type_args, args, var_types, Span::default())
+        let visible: Vec<FnDecl> = cands
+            .iter()
+            .filter(|c| self.is_symbol_visible_quiet(fname, c.span.file_id, callee_span))
+            .cloned()
+            .collect();
+        let pool = if visible.is_empty() { cands } else { &visible };
+        self.select_overload(fname, pool, false, type_args, args, var_types, Span::default())
             .ok()
-            .or_else(|| cands.first().cloned())
+            .or_else(|| pool.first().cloned())
     }
 
     fn resolve_method_overload(
@@ -2601,7 +2764,17 @@ impl CheckerCtx {
 
     fn check_type_bounds(&mut self, ty: &TypeExpr, span: Span) {
         match ty {
-            TypeExpr::Named { name, args, .. } => {
+            TypeExpr::Named { name, args, span: ty_span, .. } => {
+                if !self.cur_type_params.contains(name) {
+                    if let Some(def_fid) = self.lookup_type_def_file_id(name) {
+                        let eff_span = if ty_span.file_id != 0 || ty_span.start != 0 || ty_span.end != 0 {
+                            *ty_span
+                        } else {
+                            span
+                        };
+                        self.check_symbol_visible(name, def_fid, eff_span);
+                    }
+                }
                 if let Some(rec) = self.records.get(name).cloned() {
                     for (tp, ta) in rec.type_params.iter().zip(args.iter()) {
                         let ta_name = ta.display_name();
@@ -2738,7 +2911,15 @@ impl CheckerCtx {
                     self.check_type_bounds(r, span);
                 }
             }
-            TypeExpr::Dyn { args, .. } => {
+            TypeExpr::Dyn { interface, args, span: ty_span } => {
+                if let Some(def_fid) = self.lookup_type_def_file_id(interface) {
+                    let eff_span = if ty_span.file_id != 0 || ty_span.start != 0 || ty_span.end != 0 {
+                        *ty_span
+                    } else {
+                        span
+                    };
+                    self.check_symbol_visible(interface, def_fid, eff_span);
+                }
                 for a in args {
                     self.check_type_bounds(a, span);
                 }
@@ -2783,6 +2964,10 @@ impl CheckerCtx {
     }
 
     fn check_impl(&mut self, imp: &ImplDecl) {
+        let prev_file_id = self.cur_file_id;
+        if imp.span.file_id != 0 {
+            self.cur_file_id = imp.span.file_id;
+        }
         let tname = type_head_name(&imp.target_ty);
         let prev_tp = self.cur_type_params.clone();
         let prev_bounds = self.cur_type_param_bounds.clone();
@@ -2791,6 +2976,10 @@ impl CheckerCtx {
         }
         for (k, v) in &imp.type_param_bounds {
             self.cur_type_param_bounds.insert(k.clone(), v.clone());
+        }
+        self.check_type_bounds(&imp.target_ty, imp.span);
+        if let Some(iface_ty) = &imp.interface {
+            self.check_type_bounds(iface_ty, imp.span);
         }
 
         if let Some(iface_ty) = &imp.interface {
@@ -2805,6 +2994,7 @@ impl CheckerCtx {
                 });
                 self.cur_type_params = prev_tp;
                 self.cur_type_param_bounds = prev_bounds;
+                self.cur_file_id = prev_file_id;
                 return;
             };
 
@@ -3009,6 +3199,7 @@ impl CheckerCtx {
 
         self.cur_type_params = prev_tp;
         self.cur_type_param_bounds = prev_bounds;
+        self.cur_file_id = prev_file_id;
     }
 
     fn resolve_base_type(&self, ty: &TypeExpr) -> TypeExpr {
@@ -3830,7 +4021,7 @@ impl CheckerCtx {
                                 }
                             };
                         }
-                        if let Some(fdecl) = self.resolve_fn_overload_best(fname, type_args, args, var_types) {
+                        if let Some(fdecl) = self.resolve_fn_overload_best(fname, type_args, args, var_types, inner.span) {
                             if let Some(rt) = &fdecl.ret_ty {
                                 let mut subst = BTreeMap::new();
                                 for (tp, ta) in fdecl.type_params.iter().zip(type_args.iter()) {
@@ -4027,7 +4218,7 @@ impl CheckerCtx {
                     if fname == "block_on" && args.len() == 1 {
                         return self.infer_expr_type(&args[0].value, var_types);
                     }
-                    if let Some(fdecl) = self.resolve_fn_overload_best(fname, &[], args, var_types) {
+                    if let Some(fdecl) = self.resolve_fn_overload_best(fname, &[], args, var_types, callee.span) {
                         let inst = self.instantiate_method_from_args(&fdecl, false, args, var_types);
                         return inst.ret_ty.unwrap_or_else(|| named_ty("Any"));
                     }
@@ -4860,6 +5051,19 @@ impl CheckerCtx {
             .map(|(k, (c, iv, fv))| (k.clone(), c.clone(), *iv, *fv))
             .collect();
         for (cname, cdecl, iv, fv) in const_entries {
+            let def_pkg = self
+                .file_packages
+                .get(cdecl.span.file_id as usize)
+                .copied()
+                .unwrap_or(0);
+            let reachable = self.is_symbol_visible_quiet(&cname, cdecl.span.file_id, Span::default())
+                || self
+                    .file_visibility
+                    .get(self.cur_file_id as usize)
+                    .is_some_and(|vis| vis.qualified_spans.values().any(|pkgs| pkgs.contains(&def_pkg)));
+            if !reachable {
+                continue;
+            }
             if raw_param_names.contains(&cname) {
                 self.cur_shadowed_consts.insert(cname);
                 continue;
@@ -5032,14 +5236,15 @@ impl CheckerCtx {
 
         // 1. Register parameters, mutability, dyn object-safety, refinements, `old(...)` snapshots & record invariants
         for p in &f_canon.params {
-            self.check_dyn_type_valid(&p.ty, p.span);
-            var_types.insert(p.name.clone(), p.ty.clone());
+            let eff_ty = p.effective_type();
+            self.check_dyn_type_valid(&eff_ty, p.span);
+            var_types.insert(p.name.clone(), eff_ty.clone());
             if p.is_inout {
                 mutable_vars.insert(p.name.clone());
             }
             self.assume_type_facts(
                 &p.name,
-                &p.ty,
+                &eff_ty,
                 &mut env,
                 &mut smt_int_vars,
                 &mut smt_premises,
@@ -9287,8 +9492,36 @@ impl CheckerCtx {
             }
             ExprKind::Field { target, field } => {
                 if let ExprKind::Ident(ename) = &target.kind {
-                    if self.enum_variants.contains_key(&format!("{}.{}", ename, field)) {
-                        return;
+                    if !var_types.contains_key(ename) {
+                        if self.enum_variants.contains_key(&format!("{}.{}", ename, field)) {
+                            if let Some(ed) = self.enums.get(ename) {
+                                self.check_symbol_visible(ename, ed.span.file_id, target.span);
+                            }
+                            return;
+                        }
+                        let use_fid = if target.span.file_id != 0 {
+                            target.span.file_id
+                        } else {
+                            self.cur_file_id
+                        };
+                        if let Some(imp_path) = self
+                            .file_visibility
+                            .get(use_fid as usize)
+                            .and_then(|v| v.imported_namespaces.get(ename))
+                            .map(|(_, p)| p.clone())
+                        {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0106".into(),
+                                message: format!(
+                                    "item `{}` not found in module `{}` (`{}`)",
+                                    field, ename, imp_path
+                                ),
+                                span: expr.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                            return;
+                        }
                     }
                 }
                 self.check_expr(
@@ -9349,6 +9582,10 @@ impl CheckerCtx {
                 }
             }
             ExprKind::RecordLit { name, fields, .. } => {
+                if let Some(rec) = self.records.get(name) {
+                    let def_fid = rec.span.file_id;
+                    self.check_symbol_visible(name, def_fid, expr.span);
+                }
                 for (_, val) in fields {
                     self.check_expr(
                         val,
@@ -9832,6 +10069,27 @@ impl CheckerCtx {
                     saw_return,
                 );
             }
+            ExprKind::Ident(name) => {
+                if !self.cur_shadowed_consts.contains(name) {
+                    if let Some((cdecl, _, _)) = self.consts.get(name) {
+                        let def_fid = cdecl.span.file_id;
+                        self.check_symbol_visible(name, def_fid, expr.span);
+                    }
+                }
+                if !var_types.contains_key(name) {
+                    if let Some(cands) = self.fn_overloads.get(name) {
+                        let any_vis = cands
+                            .iter()
+                            .any(|c| self.is_symbol_visible_quiet(name, c.span.file_id, expr.span));
+                        if !any_vis {
+                            if let Some(pub_c) = cands.iter().find(|c| c.is_pub) {
+                                let def_fid = pub_c.span.file_id;
+                                self.check_symbol_visible(name, def_fid, expr.span);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -9907,8 +10165,13 @@ impl CheckerCtx {
                 } else if let ExprKind::GenericInst { expr: inner, type_args } = &target.kind {
                     if let ExprKind::Ident(tname) = &inner.kind {
                         if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
-                            let inst_ty = generic_ty(tname, type_args.clone());
-                            self.check_type_bounds(&inst_ty, expr.span);
+                            let inst_ty = TypeExpr::Named {
+                                name: tname.clone(),
+                                version: None,
+                                args: type_args.clone(),
+                                span: inner.span,
+                            };
+                            self.check_type_bounds(&inst_ty, inner.span);
                             let raw_cands = self.resolve_assoc_method_candidates(tname, field);
                             if !raw_cands.is_empty() {
                                 let inst_cands: Vec<FnDecl> = raw_cands
@@ -9990,6 +10253,9 @@ impl CheckerCtx {
                     }
                 } else if let ExprKind::Ident(tname) = &target.kind {
                     if !var_types.contains_key(tname) && self.is_known_type_name(tname) {
+                        if let Some(def_fid) = self.lookup_type_def_file_id(tname) {
+                            self.check_symbol_visible(tname, def_fid, target.span);
+                        }
                         // Bitfield `from_raw(val)` constructor
                         if field == "from_raw" && self.bitfields.contains_key(tname) {
                             if args.len() != 1 {
@@ -10041,6 +10307,37 @@ impl CheckerCtx {
                                 counterexample: BTreeMap::new(),
                             });
                         }
+                    } else if !var_types.contains_key(tname)
+                        && self
+                            .file_visibility
+                            .get(if target.span.file_id != 0 {
+                                target.span.file_id as usize
+                            } else {
+                                self.cur_file_id as usize
+                            })
+                            .is_some_and(|v| v.imported_namespaces.contains_key(tname))
+                    {
+                        let use_fid = if target.span.file_id != 0 {
+                            target.span.file_id
+                        } else {
+                            self.cur_file_id
+                        };
+                        let imp_path = self.file_visibility[use_fid as usize]
+                            .imported_namespaces
+                            .get(tname)
+                            .map(|(_, p)| p.clone())
+                            .unwrap_or_default();
+                        self.diagnostics.push(Diagnostic {
+                            code: "E0106".into(),
+                            message: format!(
+                                "item `{}` not found in module `{}` (`{}`)",
+                                field, tname, imp_path
+                            ),
+                            span: expr.span,
+                            notes: vec![],
+                            counterexample: BTreeMap::new(),
+                        });
+                        lambdas_checked = true;
                     } else {
                         // Receiver method call on variable `target.field(args)` (or callable record field!)
                         self.check_expr(
@@ -10280,7 +10577,7 @@ impl CheckerCtx {
                                 });
                             }
                         }
-                    } else if let Some(res) = self.resolve_fn_overload(fname, type_args, args, var_types, expr.span) {
+                    } else if let Some(res) = self.resolve_fn_overload(fname, type_args, args, var_types, inner.span, expr.span) {
                         match res {
                             Ok(fdecl) => {
                                 let mut tsubst = BTreeMap::new();
@@ -10557,7 +10854,7 @@ impl CheckerCtx {
                             Err(diag) => self.diagnostics.push(diag),
                         }
                         lambdas_checked = true;
-                    } else if let Some(res) = self.resolve_fn_overload(fname, &[], args, var_types, expr.span) {
+                    } else if let Some(res) = self.resolve_fn_overload(fname, &[], args, var_types, callee.span, expr.span) {
                         match res {
                             Ok(fdecl) => {
                                 self.cur_resolved_calls.insert((expr.span.start, expr.span.end), fdecl.clone());
@@ -10591,7 +10888,7 @@ impl CheckerCtx {
                             counterexample: BTreeMap::new(),
                         });
                     }
-                } else if let Some(res) = self.resolve_fn_overload(fname, &[], args, var_types, expr.span) {
+                } else if let Some(res) = self.resolve_fn_overload(fname, &[], args, var_types, callee.span, expr.span) {
                     let is_overloaded = self.fn_overloads.get(fname).is_some_and(|v| v.len() > 1);
                     match res {
                         Ok(fdecl) => {
@@ -10928,66 +11225,90 @@ impl CheckerCtx {
                             }
                         }
                     }
-                    if args.len() != b.arity {
-                        self.diagnostics.push(Diagnostic {
-                            code: "E0202".into(),
-                            message: format!(
-                                "builtin `{}` expects {} argument(s), found {}",
-                                fname,
-                                b.arity,
-                                args.len()
-                            ),
-                            span: expr.span,
-                            notes: vec![],
-                            counterexample: BTreeMap::new(),
-                        });
-                    }
-                    if fname == "print" && args.len() == 1 {
-                        let actual = self.infer_expr_type(&args[0].value, var_types);
-                        let base = self.resolve_base_type(&actual);
-                        let supported = match &base {
-                            TypeExpr::Named { name, args: ta, .. } if ta.is_empty() => {
-                                name == "Any"
-                                    || name == "Bool"
-                                    || name == "Text"
-                                    || ScalarKind::from_name(name).is_some()
-                                    || self.cur_type_params.contains(name)
-                            }
-                            _ => false,
-                        };
-                        if !supported {
+                    if fname == "print" {
+                        if args.is_empty() {
                             self.diagnostics.push(Diagnostic {
-                                code: "E0205".into(),
-                                message: format!(
-                                    "builtin `print` expects `Int`, `Float`, `Bool`, or `Text`, found `{}`",
-                                    actual.display_name()
-                                ),
-                                span: args[0].value.span,
+                                code: "E0202".into(),
+                                message: "builtin `print` expects at least 1 argument, found 0".into(),
+                                span: expr.span,
                                 notes: vec![],
                                 counterexample: BTreeMap::new(),
                             });
                         }
-                    }
-                    for (pt, a) in b.param_types.iter().zip(args.iter()) {
-                        let expected = named_ty(pt);
-                        let actual =
-                            self.infer_expr_type_expected(&a.value, Some(&expected), var_types);
-                        if !self.types_compatible(&expected, &actual) {
+                        for a in args {
+                            if let Some(ref k) = a.name {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0202".into(),
+                                    message: format!("unknown named argument `{}` for builtin `print`", k),
+                                    span: a.value.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                            let actual = self.infer_expr_type(&a.value, var_types);
+                            let base = self.resolve_base_type(&actual);
+                            let supported = match &base {
+                                TypeExpr::Named { name, args: ta, .. } if ta.is_empty() => {
+                                    name == "Any"
+                                        || name == "Bool"
+                                        || name == "Text"
+                                        || ScalarKind::from_name(name).is_some()
+                                        || self.cur_type_params.contains(name)
+                                }
+                                _ => false,
+                            };
+                            if !supported {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0205".into(),
+                                    message: format!(
+                                        "builtin `print` expects `Int`, `Float`, `Bool`, or `Text`, found `{}`",
+                                        actual.display_name()
+                                    ),
+                                    span: a.value.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
+                        }
+                    } else {
+                        if args.len() != b.arity {
                             self.diagnostics.push(Diagnostic {
-                                code: "E0205".into(),
+                                code: "E0202".into(),
                                 message: format!(
-                                    "builtin `{}` argument expects `{}`, found `{}`",
+                                    "builtin `{}` expects {} argument(s), found {}",
                                     fname,
-                                    pt,
-                                    actual.display_name()
+                                    b.arity,
+                                    args.len()
                                 ),
-                                span: a.value.span,
+                                span: expr.span,
                                 notes: vec![],
                                 counterexample: BTreeMap::new(),
                             });
+                        }
+                        for (pt, a) in b.param_types.iter().zip(args.iter()) {
+                            let expected = named_ty(pt);
+                            let actual =
+                                self.infer_expr_type_expected(&a.value, Some(&expected), var_types);
+                            if !self.types_compatible(&expected, &actual) {
+                                self.diagnostics.push(Diagnostic {
+                                    code: "E0205".into(),
+                                    message: format!(
+                                        "builtin `{}` argument expects `{}`, found `{}`",
+                                        fname,
+                                        pt,
+                                        actual.display_name()
+                                    ),
+                                    span: a.value.span,
+                                    notes: vec![],
+                                    counterexample: BTreeMap::new(),
+                                });
+                            }
                         }
                     }
                 } else if self.is_known_type_name(fname) {
+                    if let Some(def_fid) = self.lookup_type_def_file_id(fname) {
+                        self.check_symbol_visible(fname, def_fid, callee.span);
+                    }
                     if let Some(res) = self.resolve_assoc_method_overload(fname, "new", &[], args, var_types, expr.span) {
                         match res {
                             Ok(mdecl) => {
@@ -11023,6 +11344,13 @@ impl CheckerCtx {
                             counterexample: BTreeMap::new(),
                         });
                     }
+                } else if let Some(hidden_fid) = self
+                    .fn_overloads
+                    .get(fname)
+                    .and_then(|cs| cs.iter().find(|c| c.is_pub).or_else(|| cs.first()))
+                    .map(|c| c.span.file_id)
+                {
+                    self.check_symbol_visible(fname, hidden_fid, callee.span);
                 } else {
                     self.diagnostics.push(Diagnostic {
                         code: "E0201".into(),
@@ -11891,6 +12219,18 @@ impl CheckerCtx {
                                     ),
                                     s,
                                 )
+                            } else if expected_max == usize::MAX {
+                                (
+                                    format!(
+                                        "{} `{}` missing required argument(s) `{}` (expects at least {} argument(s), found {})",
+                                        kind_word,
+                                        label,
+                                        missing.join("`, `"),
+                                        expected_min,
+                                        found
+                                    ),
+                                    s,
+                                )
                             } else {
                                 (
                                     format!(
@@ -12072,10 +12412,11 @@ impl CheckerCtx {
                 }
                 continue;
             }
+            let eff_pty = p.effective_type();
             if let ExprKind::Lambda { params, ret_ty, body } = &a.value.kind {
-                self.check_lambda(params, ret_ty.as_ref(), body, Some(&p.ty), var_types, a.value.span);
+                self.check_lambda(params, ret_ty.as_ref(), body, Some(&eff_pty), var_types, a.value.span);
             }
-            let actual_ty = self.infer_expr_type_expected(&a.value, Some(&p.ty), var_types);
+            let actual_ty = self.infer_expr_type_expected(&a.value, Some(&eff_pty), var_types);
             if let Some(ap) = extract_access_path(&a.value) {
                 if p.is_inout {
                     for (prev_p, _, prev_lbl) in &excl_inout_paths {
@@ -12101,7 +12442,7 @@ impl CheckerCtx {
                     excl_read_paths.push((ap, a.value.span, actual_ty.clone()));
                 }
             }
-            if let TypeExpr::Dyn { interface, .. } = &p.ty {
+            if let TypeExpr::Dyn { interface, .. } = &eff_pty {
                 if !self.type_implements(&actual_ty, interface) {
                     self.diagnostics.push(Diagnostic {
                         code: "E0505".into(),
@@ -12117,14 +12458,44 @@ impl CheckerCtx {
                         counterexample: BTreeMap::new(),
                     });
                 }
-            } else if !self.types_compatible(&p.ty, &actual_ty) {
+            } else if p.is_variadic {
+                if let ExprKind::List(ref elems) = a.value.kind {
+                    for elem in elems {
+                        let ety = self.infer_expr_type_expected(elem, Some(&p.ty), var_types);
+                        if !self.types_compatible(&p.ty, &ety) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "type mismatch for variadic argument `{}` of `{}`: expected `{}`, found `{}`",
+                                    p.name,
+                                    label,
+                                    p.ty.display_name(),
+                                    ety.display_name()
+                                ),
+                                span: elem.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                        self.check_expr_satisfies_type(
+                            elem,
+                            &p.ty,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            &format!("variadic argument `{}` of `{}`", p.name, label),
+                            elem.span,
+                        );
+                    }
+                }
+            } else if !self.types_compatible(&eff_pty, &actual_ty) {
                 self.diagnostics.push(Diagnostic {
                     code: "E0205".into(),
                     message: format!(
                         "type mismatch for argument `{}` of `{}`: expected `{}`, found `{}`",
                         p.name,
                         label,
-                        p.ty.display_name(),
+                        eff_pty.display_name(),
                         actual_ty.display_name()
                     ),
                     span: a.value.span,
@@ -12163,15 +12534,17 @@ impl CheckerCtx {
                     mutated_inout_targets.push((tpath, p.ty.clone()));
                 }
             }
-            self.check_expr_satisfies_type(
-                &a.value,
-                &p.ty,
-                env,
-                smt_int_vars,
-                smt_premises,
-                &format!("argument `{}` of `{}`", p.name, label),
-                a.value.span,
-            );
+            if !p.is_variadic {
+                self.check_expr_satisfies_type(
+                    &a.value,
+                    &eff_pty,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    &format!("argument `{}` of `{}`", p.name, label),
+                    a.value.span,
+                );
+            }
             if let Some(pred) = &p.predicate {
                 self.check_predicate_obligation(
                     pred,
@@ -12331,7 +12704,13 @@ impl CheckerCtx {
                 a.value.clone()
             };
             param_arg_map.insert(p.name.clone(), eff_arg);
+            let raw_eff_pty = p.effective_type();
             let expected_pty = if inferred_tp.is_empty() {
+                raw_eff_pty
+            } else {
+                subst_type_expr(&raw_eff_pty, &inferred_tp)
+            };
+            let expected_elem_pty = if inferred_tp.is_empty() {
                 p.ty.clone()
             } else {
                 subst_type_expr(&p.ty, &inferred_tp)
@@ -12396,6 +12775,36 @@ impl CheckerCtx {
                         counterexample: BTreeMap::new(),
                     });
                 }
+            } else if p.is_variadic {
+                if let ExprKind::List(ref elems) = a.value.kind {
+                    for elem in elems {
+                        let ety = self.infer_expr_type_expected(elem, Some(&expected_elem_pty), var_types);
+                        if !self.types_compatible(&expected_elem_pty, &ety) {
+                            self.diagnostics.push(Diagnostic {
+                                code: "E0205".into(),
+                                message: format!(
+                                    "type mismatch for variadic argument `{}` of `{}`: expected `{}`, found `{}`",
+                                    p.name,
+                                    fname,
+                                    expected_elem_pty.display_name(),
+                                    ety.display_name()
+                                ),
+                                span: elem.span,
+                                notes: vec![],
+                                counterexample: BTreeMap::new(),
+                            });
+                        }
+                        self.check_expr_satisfies_type(
+                            elem,
+                            &expected_elem_pty,
+                            env,
+                            smt_int_vars,
+                            smt_premises,
+                            &format!("variadic argument `{}` of `{}`", p.name, fname),
+                            elem.span,
+                        );
+                    }
+                }
             } else if !self.types_compatible(&expected_pty, &actual_ty) {
                 self.diagnostics.push(Diagnostic {
                     code: "E0205".into(),
@@ -12454,15 +12863,17 @@ impl CheckerCtx {
                     mutated_inout_targets.push((tpath, expected_pty.clone()));
                 }
             }
-            self.check_expr_satisfies_type(
-                &a.value,
-                &p.ty,
-                env,
-                smt_int_vars,
-                smt_premises,
-                &format!("argument `{}` of `{}`", p.name, fname),
-                a.value.span,
-            );
+            if !p.is_variadic {
+                self.check_expr_satisfies_type(
+                    &a.value,
+                    &expected_pty,
+                    env,
+                    smt_int_vars,
+                    smt_premises,
+                    &format!("argument `{}` of `{}`", p.name, fname),
+                    a.value.span,
+                );
+            }
             if let Some(pred) = &p.predicate {
                 self.check_predicate_obligation(
                     pred,

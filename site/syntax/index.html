@@ -91,7 +91,7 @@
 import mathlib.vec as v
 import std.text.text.*
 import demo.util.strings.{tag_label, shout as loud}</code></pre>
-          <p>Import a source file, package, wildcard or selected names. Use a dotted qualifier for names from a package. File imports also accept an alias. A declaration can expose a public name with <code>pub</code>. Package layout and dependency resolution come from taut.toml.</p>
+          <p>Dotted imports are <strong>default-qualified</strong>: <code>import std.core.types</code> binds only the namespace <code>types</code> (access <code>types.Positive</code>; unqualified access fails with <code>E0108</code>). Use <code>import pkg.mod.*</code> or <code>import pkg.mod.{Name1, Name2 as Alias}</code> to bring specific names into scope, and <code>import pkg.mod as alias</code> to rename a namespace. Legacy string-path imports (<code>import "..."</code>) are rejected with <code>E0109</code>. Variadic trailing parameters (<code>fn sum(...xs Int) Int</code>, <code>fn min(first Int, ...rest Int) Int</code>) pack trailing arguments into a typed <code>List[T]</code> with per-element L0/L1 refinement checks.</p>
         </div>
         <div class="syntax-entry" id="const">
           <h3><a href="#const">Constants and type names</a></h3>

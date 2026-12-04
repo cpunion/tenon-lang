@@ -9,9 +9,9 @@
 //      pre-tokenizer, integer-hashed rank-ordered BPE encoder, SmolVLM2 single-image chat
 //      template expander (64 `<image>` slots), and UTF-8 ByteLevel BPE decoder!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
 
 // =========================================================================
 // 1. Pure-Taut RGB Image Container, PPM (P6) & BMP (24/32-bit) Decoders

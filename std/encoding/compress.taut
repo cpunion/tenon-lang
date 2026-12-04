@@ -2,7 +2,7 @@
 // Zero C library dependencies: works identically on Cranelift JIT, LLVM AOT, and Wasm32,
 // and interoperates directly with standard `gzip`/`gunzip` and `zlib`.
 
-import "std/core/types.taut"
+import std.core.types
 
 /// IEEE 802.3 CRC-32 checksum (used by GZIP & ZIP).
 pub pure fn crc32(data Bytes) Int {

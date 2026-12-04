@@ -1,9 +1,9 @@
 // packages/taut-desktop/desktop_test.taut — Verification & Zero-Leak Tests for `taut_desktop`
 
-import "std/core/ops.taut"
-import "std/encoding/json.taut"
-import "std/ui/scene.taut"
-import "std/ui/font_raster.taut"
+import std.core.ops
+import std.encoding.json
+import std.ui.scene
+import std.ui.font_raster
 
 test fn test_webview_ipc_and_state_machine_zero_leaks() {
     let rect = NativeWindowRect { x = 0 as Int32, y = 0 as Int32, width = 1280 as Int32, height = 720 as Int32 }
@@ -20,7 +20,7 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
 
     // 1. StateMachine deterministic replay
     let s0 = DesktopState.initial()
-    match replay(s0, [Increment(5), SwitchView("editor"), ToggleTheme]) {
+    match ops.replay(s0, [Increment(5), SwitchView("editor"), ToggleTheme]) {
         Ok(s1) => {
             assert s1.counter == 5 && s1.active_view == "editor" && s1.theme_dark
         }
@@ -34,26 +34,26 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
 
     // 2. Typed WebView <-> Native JSON-RPC IPC roundtrip
     let req1 = IpcRequest { id = 1, cmd = "increment", payload = "" }
-    let (s1, resp1_json) = dispatch_webview_ipc(s0, json_encode(req1))
+    let (s1, resp1_json) = dispatch_webview_ipc(s0, json.json_encode(req1))
     assert s1.counter == 1
-    match json_decode[IpcResponse](resp1_json) {
+    match json.json_decode[IpcResponse](resp1_json) {
         Ok(r1) => { assert r1.id == 1 && r1.ok && r1.result == "1" }
         Err(_) => { assert false }
     }
 
     let req2 = IpcRequest { id = 2, cmd = "switch_view", payload = "settings" }
-    let (s2, resp2_json) = dispatch_webview_ipc(s1, json_encode(req2))
+    let (s2, resp2_json) = dispatch_webview_ipc(s1, json.json_encode(req2))
     assert s2.active_view == "settings"
-    match json_decode[IpcResponse](resp2_json) {
+    match json.json_decode[IpcResponse](resp2_json) {
         Ok(r2) => { assert r2.id == 2 && r2.ok && r2.result == "settings" }
         Err(_) => { assert false }
     }
 
     // Unknown command rejected safely without mutating state
     let req3 = IpcRequest { id = 3, cmd = "drop_table", payload = "" }
-    let (s3, resp3_json) = dispatch_webview_ipc(s2, json_encode(req3))
+    let (s3, resp3_json) = dispatch_webview_ipc(s2, json.json_encode(req3))
     assert s3.active_view == "settings"
-    match json_decode[IpcResponse](resp3_json) {
+    match json.json_decode[IpcResponse](resp3_json) {
         Ok(r3) => { assert !r3.ok && len(r3.error) > 0 }
         Err(_) => { assert false }
     }
@@ -62,9 +62,9 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
     let cmds = registered_ipc_commands()
     assert len(cmds) == 4 && cmds[0] == "increment" && cmds[3] == "reset"
     let req4 = IpcRequest { id = 4, cmd = "reset", payload = "" }
-    let (s4, resp4_json) = dispatch_webview_ipc(s3, json_encode(req4))
+    let (s4, resp4_json) = dispatch_webview_ipc(s3, json.json_encode(req4))
     assert s4.counter == 0 && s4.active_view == "home"
-    match json_decode[IpcResponse](resp4_json) {
+    match json.json_decode[IpcResponse](resp4_json) {
         Ok(r4) => { assert r4.ok && r4.result == "reset" }
         Err(_) => { assert false }
     }
@@ -84,7 +84,7 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
     }
 
     // 5. Native GPU UI 2D scissor clipping, verified shelf GlyphAtlasPacker & A11y tree
-    let packer0 = GlyphAtlasPacker.new(64, 64)
+    let packer0 = scene.GlyphAtlasPacker.new(64, 64)
     match packer0.alloc_glyph(65, 32, 16) {
         Ok((p1, g1)) => {
             assert g1.x == 0 && g1.y == 0
@@ -95,17 +95,17 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
         }
         Err(_) => { assert false }
     }
-    let q0 = SceneQuad {
+    let q0 = scene.SceneQuad {
         x = 0.0 as Float32, y = 0.0 as Float32, w = 100.0 as Float32, h = 100.0 as Float32,
         r = 1.0 as Float32, g = 1.0 as Float32, b = 1.0 as Float32, a = 1.0 as Float32,
         radius = 0.0 as Float32, border_w = 0.0 as Float32, br = 0.0 as Float32, bg = 0.0 as Float32,
     }
-    let clipped = scene_clip_quads(SceneGraph { width = 200, height = 200, quads = [q0] }, ClipRect { x = 50.0, y = 50.0, w = 100.0, h = 100.0 })
+    let clipped = scene.scene_clip_quads(scene.SceneGraph { width = 200, height = 200, quads = [q0] }, scene.ClipRect { x = 50.0, y = 50.0, w = 100.0, h = 100.0 })
     assert len(clipped.quads) == 1 && (clipped.quads[0].w as Float) == 50.0
 
     // 6. Verified Glyph Bitmap Rasterizer & Pixel Atlas Blitting (`std/ui/font_raster.taut`)
-    let atlas0 = glyph_atlas_buffer_new(64, 64)
-    match rasterize_text_run(atlas0, "HI HAT", 10.0, 20.0, 2.0) {
+    let atlas0 = font_raster.glyph_atlas_buffer_new(64, 64)
+    match font_raster.rasterize_text_run(atlas0, "HI HAT", 10.0, 20.0, 2.0) {
         Ok(run) => {
             assert len(run.quads) == 6
             // 'H' appears twice -> deduplicated into only 5 unique glyph rects in shelf packer!
@@ -123,8 +123,8 @@ test fn test_webview_ipc_and_state_machine_zero_leaks() {
         Ok(a) => { assert a.body.contains("bridge.js") }
         Err(_) => { assert false }
     }
-    let (sess1, _) = desktop_session_handle_ipc(sess0, json_encode(IpcRequest { id = 10, cmd = "increment", payload = "" }))
-    let (sess2, _) = desktop_session_handle_ipc(sess1, json_encode(IpcRequest { id = 11, cmd = "switch_view", payload = "inspector" }))
+    let (sess1, _) = desktop_session_handle_ipc(sess0, json.json_encode(IpcRequest { id = 10, cmd = "increment", payload = "" }))
+    let (sess2, _) = desktop_session_handle_ipc(sess1, json.json_encode(IpcRequest { id = 11, cmd = "switch_view", payload = "inspector" }))
     assert sess2.ipc_handled == 2 && sess2.state.counter == 1 && sess2.state.active_view == "inspector"
     assert len(sess2.js_eval_log) == 2 && sess2.js_eval_log[0].contains("window.__tautOnReply(")
 }

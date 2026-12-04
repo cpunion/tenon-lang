@@ -432,11 +432,34 @@ fn discover_packages_rec(dir: &Path, is_root: bool, out: &mut Vec<PathBuf>) -> R
 struct PackageExports {
     #[allow(dead_code)]
     package_id: u32,
+    /// All package IDs whose files belong to this logical package (includes preloaded sibling files).
+    included_pkgs: BTreeSet<u32>,
     stem: String,
     /// Publicly exported symbol name -> actual lowered/resolved symbol name in merged `Program`.
     pub_symbols: BTreeMap<String, String>,
+    /// Publicly exported symbol name -> defining package ID(s) for strict visibility checking.
+    pub_symbol_pkgs: BTreeMap<String, BTreeSet<u32>>,
     /// All top-level symbol names defined in this package (pub + private) for clearer diagnostics.
     all_symbols: BTreeSet<String>,
+}
+
+impl PackageExports {
+    fn included_pkgs_vec(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.included_pkgs.iter().copied().collect();
+        if out.is_empty() && self.package_id != 0 {
+            out.push(self.package_id);
+        }
+        out
+    }
+
+    fn pkgs_for_symbol(&self, sym: &str) -> Vec<u32> {
+        if let Some(ps) = self.pub_symbol_pkgs.get(sym) {
+            if !ps.is_empty() {
+                return ps.iter().copied().collect();
+            }
+        }
+        self.included_pkgs_vec()
+    }
 }
 
 /// Per-file namespace bindings created by its `import` statements.
@@ -446,8 +469,8 @@ struct LocalBindings {
     /// -> `(stem, pub_symbol_map, all_symbols)`
     namespaces: BTreeMap<String, PackageExports>,
     /// Direct unqualified symbol aliases (from `import pkg.{A as B}` or collision-mangled imports):
-    /// local_name -> target_name
-    direct_aliases: BTreeMap<String, String>,
+    /// local_name -> (target_name, allowed_pkg_ids; empty = same-package collision rename)
+    direct_aliases: BTreeMap<String, (String, Vec<u32>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -463,6 +486,7 @@ struct ProjectLoader {
     source_files: Vec<String>,
     file_packages: Vec<u32>,
     test_file_ids: Vec<u32>,
+    file_visibility: Vec<FileVisibility>,
     next_package_id: u32,
     /// Tracks already-claimed global function overload signatures in `out_items` so distinct
     /// packages defining identical `(fn_name, erased_param_sig)` don't collide at codegen time,
@@ -545,6 +569,7 @@ pub fn load_package_with_overlays(
         source_files: vec!["<inline>".to_string()],
         file_packages: vec![0],
         test_file_ids: Vec::new(),
+        file_visibility: vec![FileVisibility::default()],
         next_package_id: 1,
         global_fn_sigs: BTreeMap::new(),
         global_const_names: BTreeSet::new(),
@@ -581,6 +606,7 @@ pub fn load_package_with_overlays(
         source_files: loader.source_files,
         file_packages: loader.file_packages,
         test_file_ids: loader.test_file_ids,
+        file_visibility: loader.file_visibility,
         build_config: loader.build_config,
         comptime_items: Vec::new(),
     };
@@ -713,6 +739,7 @@ impl ProjectLoader {
     ) -> Result<PackageExports, String> {
         // Phase 1: parse all files in this package and collect imports + local items per file.
         struct ParsedFile {
+            file_id: u32,
             path: PathBuf,
             is_test: bool,
             imports: Vec<(String, Option<String>, ImportKind, crate::span::Span)>,
@@ -735,6 +762,10 @@ impl ProjectLoader {
             let file_id = self.source_files.len() as u32;
             self.source_files.push(canon.to_string_lossy().into_owned());
             self.file_packages.push(pkg_id);
+            self.file_visibility.push(FileVisibility {
+                own_pkg_id: pkg_id,
+                ..Default::default()
+            });
             let is_test = is_test_source_file(&canon);
             if is_test {
                 self.test_file_ids.push(file_id);
@@ -768,6 +799,7 @@ impl ProjectLoader {
                 }
             }
             parsed_files.push(ParsedFile {
+                file_id,
                 path: canon,
                 is_test,
                 imports,
@@ -775,25 +807,70 @@ impl ProjectLoader {
             });
         }
 
+        // Phase 1b: pre-index sibling files within this directory package so `import sibling`
+        // resolves directly to the sibling's exports without re-entering `load_single_file`.
+        let mut sibling_file_exports: BTreeMap<PathBuf, PackageExports> = BTreeMap::new();
+        if parsed_files.len() > 1 {
+            for pf in &parsed_files {
+                let mut sexp = PackageExports::default();
+                sexp.stem = pf
+                    .path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                sexp.included_pkgs.insert(pkg_id);
+                for item in &pf.items {
+                    let (name, is_pub) = match item {
+                        Item::Fn(f) => (Some(f.name.as_str()), f.is_pub && !pf.is_test),
+                        Item::Const(c) => (Some(c.name.as_str()), c.is_pub && !pf.is_test),
+                        Item::ExternFn(ef) => (Some(ef.name.as_str()), ef.is_pub && !pf.is_test),
+                        Item::Record(r) => (Some(r.name.as_str()), r.is_pub && !pf.is_test),
+                        Item::Enum(e) => (Some(e.name.as_str()), e.is_pub && !pf.is_test),
+                        Item::Bitfield(b) => (Some(b.name.as_str()), b.is_pub && !pf.is_test),
+                        Item::Union(u) => (Some(u.name.as_str()), u.is_pub && !pf.is_test),
+                        Item::TypeAlias(t) => (Some(t.name.as_str()), t.is_pub && !pf.is_test),
+                        Item::Interface(i) => (Some(i.name.as_str()), i.is_pub && !pf.is_test),
+                        Item::Macro(m) => (Some(m.name.as_str()), m.is_pub && !pf.is_test),
+                        Item::AttrDecl(a) => (Some(a.name.as_str()), a.is_pub && !pf.is_test),
+                        _ => (None, false),
+                    };
+                    if let Some(nm) = name {
+                        sexp.all_symbols.insert(nm.to_string());
+                        if is_pub {
+                            sexp.pub_symbols.insert(nm.to_string(), nm.to_string());
+                            sexp.pub_symbol_pkgs.entry(nm.to_string()).or_default().insert(pkg_id);
+                        }
+                    }
+                }
+                sibling_file_exports.insert(pf.path.clone(), sexp);
+            }
+        }
+
         // Phase 2: resolve & load all imported dependency packages (ALWAYS in Production mode!)
         let mut file_bindings: Vec<LocalBindings> = Vec::with_capacity(parsed_files.len());
         for pf in &parsed_files {
             let mut bindings = LocalBindings::default();
+            let mut glob_pkgs: Vec<u32> = Vec::new();
+            let mut direct_items: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+            let mut imported_namespaces: BTreeMap<String, (Vec<u32>, String)> = BTreeMap::new();
+
             for (raw_path, alias, kind, _span) in &pf.imports {
                 match kind {
                     ImportKind::FilePath(rel) => {
-                        let target = resolve_legacy_import_path(&pf.path, rel)?;
-                        let target_canon =
-                            fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-                        let dep_exp = self.load_single_file(
-                            &target_canon,
-                            LoadMode::Production,
-                            manifest,
-                            false,
-                        )?;
-                        if let Some(a) = alias {
-                            bindings.namespaces.insert(a.clone(), dep_exp);
-                        }
+                        let suggested = rel
+                            .trim_start_matches("./")
+                            .trim_start_matches("../")
+                            .trim_end_matches(".taut")
+                            .replace('/', ".");
+                        return Err(format!(
+                            "error[E0109]: string-path import `import \"{}\"` in `{}` is removed; use dotted module import `import {}` (access via `mod.sym`), `import {}.*`, or `import {}.{{Name}}`",
+                            rel,
+                            pf.path.display(),
+                            suggested,
+                            suggested,
+                            suggested
+                        ));
                     }
                     ImportKind::Package(segments) => {
                         let resolved = resolve_dotted_import(
@@ -813,27 +890,41 @@ impl ProjectLoader {
                                     manifest,
                                     false,
                                 )?;
+                                let imp_path = segments.join(".");
                                 let ns = alias
                                     .clone()
                                     .unwrap_or_else(|| segments.last().cloned().unwrap_or_default());
+                                imported_namespaces.insert(
+                                    ns.clone(),
+                                    (dep_exp.included_pkgs_vec(), imp_path.clone()),
+                                );
                                 bindings.namespaces.insert(ns, dep_exp.clone());
-                                if segments.len() > 1 {
-                                    bindings.namespaces.insert(segments.join("."), dep_exp);
+                                if alias.is_none() && segments.len() > 1 {
+                                    bindings.namespaces.insert(imp_path, dep_exp);
                                 }
                             }
                             ResolvedImportTarget::File(f) => {
-                                let dep_exp = self.load_single_file(
-                                    &f,
-                                    LoadMode::Production,
-                                    manifest,
-                                    false,
-                                )?;
+                                let dep_exp = if let Some(sib) = sibling_file_exports.get(&f) {
+                                    sib.clone()
+                                } else {
+                                    self.load_single_file(
+                                        &f,
+                                        LoadMode::Production,
+                                        manifest,
+                                        false,
+                                    )?
+                                };
+                                let imp_path = segments.join(".");
                                 let ns = alias
                                     .clone()
                                     .unwrap_or_else(|| segments.last().cloned().unwrap_or_default());
+                                imported_namespaces.insert(
+                                    ns.clone(),
+                                    (dep_exp.included_pkgs_vec(), imp_path.clone()),
+                                );
                                 bindings.namespaces.insert(ns, dep_exp.clone());
-                                if segments.len() > 1 {
-                                    bindings.namespaces.insert(segments.join("."), dep_exp);
+                                if alias.is_none() && segments.len() > 1 {
+                                    bindings.namespaces.insert(imp_path, dep_exp);
                                 }
                             }
                             ResolvedImportTarget::ItemInDir { dir: d, item } => {
@@ -844,40 +935,36 @@ impl ProjectLoader {
                                     false,
                                 )?;
                                 let target_sym = resolve_imported_item(&dep_exp, &item, raw_path)?;
+                                let pkgs = dep_exp.pkgs_for_symbol(&item);
                                 let local_name = alias.clone().unwrap_or_else(|| item.clone());
                                 if local_name != target_sym {
-                                    bindings.direct_aliases.insert(local_name, target_sym);
-                                }
-                                let pkg_ns = segments[..segments.len() - 1].join(".");
-                                if !pkg_ns.is_empty() {
-                                    bindings.namespaces.insert(pkg_ns, dep_exp.clone());
-                                }
-                                if segments.len() >= 2 {
                                     bindings
-                                        .namespaces
-                                        .insert(segments[segments.len() - 2].clone(), dep_exp);
+                                        .direct_aliases
+                                        .insert(local_name, (target_sym, pkgs));
+                                } else {
+                                    extend_direct_items(&mut direct_items, &target_sym, &pkgs);
                                 }
                             }
                             ResolvedImportTarget::ItemInFile { file: f, item } => {
-                                let dep_exp = self.load_single_file(
-                                    &f,
-                                    LoadMode::Production,
-                                    manifest,
-                                    false,
-                                )?;
+                                let dep_exp = if let Some(sib) = sibling_file_exports.get(&f) {
+                                    sib.clone()
+                                } else {
+                                    self.load_single_file(
+                                        &f,
+                                        LoadMode::Production,
+                                        manifest,
+                                        false,
+                                    )?
+                                };
                                 let target_sym = resolve_imported_item(&dep_exp, &item, raw_path)?;
+                                let pkgs = dep_exp.pkgs_for_symbol(&item);
                                 let local_name = alias.clone().unwrap_or_else(|| item.clone());
                                 if local_name != target_sym {
-                                    bindings.direct_aliases.insert(local_name, target_sym);
-                                }
-                                let pkg_ns = segments[..segments.len() - 1].join(".");
-                                if !pkg_ns.is_empty() {
-                                    bindings.namespaces.insert(pkg_ns, dep_exp.clone());
-                                }
-                                if segments.len() >= 2 {
                                     bindings
-                                        .namespaces
-                                        .insert(segments[segments.len() - 2].clone(), dep_exp);
+                                        .direct_aliases
+                                        .insert(local_name, (target_sym, pkgs));
+                                } else {
+                                    extend_direct_items(&mut direct_items, &target_sym, &pkgs);
                                 }
                             }
                         }
@@ -899,12 +986,18 @@ impl ProjectLoader {
                                 manifest,
                                 false,
                             )?,
-                            ResolvedImportTarget::File(f) => self.load_single_file(
-                                &f,
-                                LoadMode::Production,
-                                manifest,
-                                false,
-                            )?,
+                            ResolvedImportTarget::File(f) => {
+                                if let Some(sib) = sibling_file_exports.get(&f) {
+                                    sib.clone()
+                                } else {
+                                    self.load_single_file(
+                                        &f,
+                                        LoadMode::Production,
+                                        manifest,
+                                        false,
+                                    )?
+                                }
+                            }
                             _ => {
                                 return Err(format!(
                                     "wildcard import `{}.*` must target a package",
@@ -912,9 +1005,17 @@ impl ProjectLoader {
                                 ));
                             }
                         };
+                        for pid in dep_exp.included_pkgs_vec() {
+                            if !glob_pkgs.contains(&pid) {
+                                glob_pkgs.push(pid);
+                            }
+                        }
                         for (orig, actual) in &dep_exp.pub_symbols {
                             if orig != actual {
-                                bindings.direct_aliases.insert(orig.clone(), actual.clone());
+                                bindings.direct_aliases.insert(
+                                    orig.clone(),
+                                    (actual.clone(), dep_exp.pkgs_for_symbol(orig)),
+                                );
                             }
                         }
                     }
@@ -935,12 +1036,18 @@ impl ProjectLoader {
                                 manifest,
                                 false,
                             )?,
-                            ResolvedImportTarget::File(f) => self.load_single_file(
-                                &f,
-                                LoadMode::Production,
-                                manifest,
-                                false,
-                            )?,
+                            ResolvedImportTarget::File(f) => {
+                                if let Some(sib) = sibling_file_exports.get(&f) {
+                                    sib.clone()
+                                } else {
+                                    self.load_single_file(
+                                        &f,
+                                        LoadMode::Production,
+                                        manifest,
+                                        false,
+                                    )?
+                                }
+                            }
                             _ => {
                                 return Err(format!(
                                     "selective import `{}.{{...}}` must target a package",
@@ -951,16 +1058,26 @@ impl ProjectLoader {
                         for named in names {
                             let target_sym =
                                 resolve_imported_item(&dep_exp, &named.name, raw_path)?;
+                            let pkgs = dep_exp.pkgs_for_symbol(&named.name);
                             let local_name = named
                                 .alias
                                 .clone()
                                 .unwrap_or_else(|| named.name.clone());
                             if local_name != target_sym {
-                                bindings.direct_aliases.insert(local_name, target_sym);
+                                bindings
+                                    .direct_aliases
+                                    .insert(local_name, (target_sym, pkgs));
+                            } else {
+                                extend_direct_items(&mut direct_items, &target_sym, &pkgs);
                             }
                         }
                     }
                 }
+            }
+            if let Some(vis) = self.file_visibility.get_mut(pf.file_id as usize) {
+                vis.glob_pkgs = glob_pkgs;
+                vis.direct_items = direct_items;
+                vis.imported_namespaces = imported_namespaces;
             }
             file_bindings.push(bindings);
         }
@@ -974,13 +1091,19 @@ impl ProjectLoader {
         let mut pkg_renames: BTreeMap<String, String> = BTreeMap::new();
         let mut exports = PackageExports {
             package_id: pkg_id,
+            included_pkgs: BTreeSet::from([pkg_id]),
             stem: stem.to_string(),
             pub_symbols: BTreeMap::new(),
+            pub_symbol_pkgs: BTreeMap::new(),
             all_symbols: BTreeSet::new(),
         };
         for prev in preloaded_exports {
+            exports.included_pkgs.extend(prev.included_pkgs);
             for (k, v) in prev.pub_symbols {
                 exports.pub_symbols.entry(k).or_insert(v);
+            }
+            for (k, ps) in prev.pub_symbol_pkgs {
+                exports.pub_symbol_pkgs.entry(k).or_default().extend(ps);
             }
             for s in prev.all_symbols {
                 exports.all_symbols.insert(s);
@@ -1003,7 +1126,7 @@ impl ProjectLoader {
         for pf in &parsed_files {
             for item in &pf.items {
                 if let Item::Fn(f) = item {
-                    if !is_root && f.name != "main" && !f.is_test {
+                    if (!is_root || !f.is_pub) && f.name != "main" && !f.is_test {
                         let sig = overload_sig_key(&f.params, &f.type_params, &pkg_type_aliases);
                         let collides_const = self.global_const_names.contains(&f.name);
                         let collides_fn = self
@@ -1038,6 +1161,7 @@ impl ProjectLoader {
                         newly_claimed_fns.push((actual.clone(), sig));
                         if f.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(f.name.clone(), actual);
+                            exports.pub_symbol_pkgs.entry(f.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Const(c) => {
@@ -1054,36 +1178,42 @@ impl ProjectLoader {
                         newly_claimed_consts.push(actual.clone());
                         if c.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(c.name.clone(), actual);
+                            exports.pub_symbol_pkgs.entry(c.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::ExternFn(ef) => {
                         exports.all_symbols.insert(ef.name.clone());
                         if ef.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(ef.name.clone(), ef.name.clone());
+                            exports.pub_symbol_pkgs.entry(ef.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Record(r) => {
                         exports.all_symbols.insert(r.name.clone());
                         if r.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(r.name.clone(), r.name.clone());
+                            exports.pub_symbol_pkgs.entry(r.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Enum(e) => {
                         exports.all_symbols.insert(e.name.clone());
                         if e.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(e.name.clone(), e.name.clone());
+                            exports.pub_symbol_pkgs.entry(e.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Bitfield(b) => {
                         exports.all_symbols.insert(b.name.clone());
                         if b.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(b.name.clone(), b.name.clone());
+                            exports.pub_symbol_pkgs.entry(b.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Union(u) => {
                         exports.all_symbols.insert(u.name.clone());
                         if u.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(u.name.clone(), u.name.clone());
+                            exports.pub_symbol_pkgs.entry(u.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::TypeAlias(t) => {
@@ -1100,24 +1230,28 @@ impl ProjectLoader {
                         newly_claimed_type_aliases.push((actual.clone(), ta_reg));
                         if t.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(t.name.clone(), actual);
+                            exports.pub_symbol_pkgs.entry(t.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Interface(i) => {
                         exports.all_symbols.insert(i.name.clone());
                         if i.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(i.name.clone(), i.name.clone());
+                            exports.pub_symbol_pkgs.entry(i.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::Macro(m) => {
                         exports.all_symbols.insert(m.name.clone());
                         if m.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(m.name.clone(), m.name.clone());
+                            exports.pub_symbol_pkgs.entry(m.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     Item::AttrDecl(a) => {
                         exports.all_symbols.insert(a.name.clone());
                         if a.is_pub && !pf.is_test {
                             exports.pub_symbols.insert(a.name.clone(), a.name.clone());
+                            exports.pub_symbol_pkgs.entry(a.name.clone()).or_default().insert(pkg_id);
                         }
                     }
                     _ => {}
@@ -1136,14 +1270,30 @@ impl ProjectLoader {
             self.global_type_aliases.insert(tname, ta);
         }
 
-        // Phase 4: rewrite namespace qualifiers & local/collision aliases inside each file's items.
+        // Phase 4: rewrite namespace qualifiers & local/collision aliases inside each file's items,
+        // recording every qualified access span into `self.file_visibility[pf.file_id]`.
         for (mut pf, mut bindings) in parsed_files.into_iter().zip(file_bindings.into_iter()) {
             for (orig, mangled) in &pkg_renames {
+                for ns_exp in bindings.namespaces.values_mut() {
+                    if ns_exp.included_pkgs.contains(&pkg_id) {
+                        if let Some(actual) = ns_exp.pub_symbols.get_mut(orig) {
+                            if actual == orig {
+                                *actual = mangled.clone();
+                            }
+                        }
+                    }
+                }
+                for (mapped, pkgs) in bindings.direct_aliases.values_mut() {
+                    if pkgs.contains(&pkg_id) && mapped == orig {
+                        *mapped = mangled.clone();
+                    }
+                }
                 bindings
                     .direct_aliases
                     .entry(orig.clone())
-                    .or_insert_with(|| mangled.clone());
+                    .or_insert_with(|| (mangled.clone(), Vec::new()));
             }
+            let vis = &mut self.file_visibility[pf.file_id as usize];
             for item in &mut pf.items {
                 if let Item::Fn(f) = item {
                     if let Some(mangled) = pkg_renames.get(&f.name) {
@@ -1159,13 +1309,26 @@ impl ProjectLoader {
                     }
                 }
                 if !bindings.namespaces.is_empty() || !bindings.direct_aliases.is_empty() {
-                    rewrite_item_bindings(item, &bindings);
+                    rewrite_item_bindings(item, &bindings, vis);
                 }
             }
             self.out_items.extend(pf.items);
         }
 
         Ok(exports)
+    }
+}
+
+fn extend_direct_items(
+    direct_items: &mut BTreeMap<String, Vec<u32>>,
+    sym: &str,
+    pkgs: &[u32],
+) {
+    let entry = direct_items.entry(sym.to_string()).or_default();
+    for &p in pkgs {
+        if !entry.contains(&p) {
+            entry.push(p);
+        }
     }
 }
 
@@ -1186,53 +1349,6 @@ fn resolve_imported_item(
     Err(format!(
         "error[E0106]: item `{}` not found in package `{}`",
         item_name, import_path
-    ))
-}
-
-fn resolve_legacy_import_path(current_file: &Path, import_rel: &str) -> Result<PathBuf, String> {
-    let candidates: Vec<PathBuf> = if import_rel.ends_with(".taut") {
-        vec![PathBuf::from(import_rel)]
-    } else {
-        vec![PathBuf::from(import_rel), PathBuf::from(format!("{}.taut", import_rel))]
-    };
-    let parent = current_file.parent().unwrap_or_else(|| Path::new("."));
-    for rel in &candidates {
-        if rel.is_absolute() && rel.is_file() {
-            return Ok(rel.clone());
-        }
-        let direct = parent.join(rel);
-        if direct.is_file() {
-            return Ok(direct);
-        }
-        let mut cur = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-        for _ in 0..10 {
-            let cand = cur.join(rel);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-            if !cur.pop() {
-                break;
-            }
-        }
-        if let Ok(cwd) = std::env::current_dir() {
-            let cand = cwd.join(rel);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-        if let Some(rest) = rel.to_str().and_then(|s| s.strip_prefix("std/")) {
-            if let Some(std_root) = find_std_root(current_file) {
-                let cand = std_root.join(rest);
-                if cand.is_file() {
-                    return Ok(cand);
-                }
-            }
-        }
-    }
-    Err(format!(
-        "cannot resolve import `{}` from `{}`",
-        import_rel,
-        current_file.display()
     ))
 }
 
@@ -1330,7 +1446,7 @@ fn resolve_under_base(
         ));
     }
     // 3. Item-leaf match (e.g. `import std.text.contains` or `import codec.parser.answer`)
-    if allow_item_leaf && !tail.is_empty() {
+    if allow_item_leaf && tail.len() >= 2 {
         let item = tail.last()?.clone();
         let parent_tail = &tail[..tail.len() - 1];
         let mut parent_p = base.to_path_buf();
@@ -1445,12 +1561,21 @@ fn resolve_dotted_import(
 }
 
 // =========================================================================
-// AST Namespace & Selective-Import Rewriter
+// AST Namespace & Selective-Import Rewriter (with Strict Span Visibility)
 // =========================================================================
 
-fn resolve_qualified_symbol(full: &str, bindings: &LocalBindings) -> Option<String> {
-    if let Some(direct) = bindings.direct_aliases.get(full) {
-        return Some(direct.clone());
+fn record_qualified_span(vis: &mut FileVisibility, span: crate::span::Span, pkgs: Vec<u32>) {
+    if !pkgs.is_empty() {
+        vis.qualified_spans.insert((span.start, span.end), pkgs);
+    }
+}
+
+fn resolve_qualified_symbol(
+    full: &str,
+    bindings: &LocalBindings,
+) -> Option<(String, Vec<u32>)> {
+    if let Some((direct, pkgs)) = bindings.direct_aliases.get(full) {
+        return Some((direct.clone(), pkgs.clone()));
     }
     // Try longest matching namespace prefix (supports both `subpkg.Foo` and `pkg.subpkg.Foo`)
     if let Some(dot) = full.rfind('.') {
@@ -1458,19 +1583,19 @@ fn resolve_qualified_symbol(full: &str, bindings: &LocalBindings) -> Option<Stri
         let leaf = &full[dot + 1..];
         if let Some(exp) = bindings.namespaces.get(prefix) {
             if let Some(actual) = exp.pub_symbols.get(leaf) {
-                return Some(actual.clone());
+                return Some((actual.clone(), exp.pkgs_for_symbol(leaf)));
             }
             let prefixed = format!("{}_{}", exp.stem, leaf);
             if let Some(actual) = exp.pub_symbols.get(&prefixed) {
-                return Some(actual.clone());
+                return Some((actual.clone(), exp.pkgs_for_symbol(&prefixed)));
             }
             if exp.all_symbols.contains(leaf) {
                 // Keep leaf so verifier emits E0105 on cross-package private access!
-                return Some(leaf.to_string());
+                return Some((leaf.to_string(), exp.included_pkgs_vec()));
             }
         }
     }
-    // Check enum variant prefix like `subpkg.Color.Red` -> `Color.Red`
+    // Check enum variant or static type-method prefix like `subpkg.Color.Red` -> `Color.Red`
     let parts: Vec<&str> = full.split('.').collect();
     if parts.len() >= 3 {
         for split in (1..parts.len() - 1).rev() {
@@ -1479,7 +1604,7 @@ fn resolve_qualified_symbol(full: &str, bindings: &LocalBindings) -> Option<Stri
             if let Some(exp) = bindings.namespaces.get(&ns) {
                 if let Some(actual_ty) = exp.pub_symbols.get(ty_name) {
                     let rest = parts[split + 1..].join(".");
-                    return Some(format!("{}.{}", actual_ty, rest));
+                    return Some((format!("{}.{}", actual_ty, rest), exp.pkgs_for_symbol(ty_name)));
                 }
             }
         }
@@ -1487,205 +1612,315 @@ fn resolve_qualified_symbol(full: &str, bindings: &LocalBindings) -> Option<Stri
     None
 }
 
-fn rewrite_type_bindings(ty: &mut TypeExpr, bindings: &LocalBindings) {
+fn rewrite_type_bindings(
+    ty: &mut TypeExpr,
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+) {
     match ty {
-        TypeExpr::Named { name, args, .. } => {
-            if let Some(resolved) = resolve_qualified_symbol(name, bindings) {
+        TypeExpr::Named { name, args, span, .. } => {
+            if let Some((resolved, pkgs)) = resolve_qualified_symbol(name, bindings) {
                 *name = resolved;
+                record_qualified_span(vis, *span, pkgs);
             }
             for a in args {
-                rewrite_type_bindings(a, bindings);
+                rewrite_type_bindings(a, bindings, vis);
             }
         }
-        TypeExpr::Dyn { interface, args, .. } => {
-            if let Some(resolved) = resolve_qualified_symbol(interface, bindings) {
+        TypeExpr::Dyn { interface, args, span } => {
+            if let Some((resolved, pkgs)) = resolve_qualified_symbol(interface, bindings) {
                 *interface = resolved;
+                record_qualified_span(vis, *span, pkgs);
             }
             for a in args {
-                rewrite_type_bindings(a, bindings);
+                rewrite_type_bindings(a, bindings, vis);
             }
         }
         TypeExpr::Tuple(es, _) => {
             for e in es {
-                rewrite_type_bindings(e, bindings);
+                rewrite_type_bindings(e, bindings, vis);
             }
         }
         TypeExpr::Fn { params, ret, .. } => {
             for p in params {
-                rewrite_type_bindings(p, bindings);
+                rewrite_type_bindings(p, bindings, vis);
             }
             if let Some(r) = ret {
-                rewrite_type_bindings(r, bindings);
+                rewrite_type_bindings(r, bindings, vis);
             }
         }
-        TypeExpr::Array { elem, .. } => rewrite_type_bindings(elem, bindings),
+        TypeExpr::Array { elem, .. } => rewrite_type_bindings(elem, bindings, vis),
     }
 }
 
-fn rewrite_pattern_bindings(pat: &mut Pattern, bindings: &LocalBindings) {
+fn collect_pattern_bindings(pat: &Pattern, out: &mut BTreeSet<String>) {
     match pat {
-        Pattern::Variant { name, .. } => {
-            if let Some(resolved) = resolve_qualified_symbol(name, bindings) {
-                *name = resolved;
-            }
+        Pattern::Ident(s, _) => {
+            out.insert(s.clone());
         }
-        Pattern::VariantMulti { name, patterns, .. } => {
-            if let Some(resolved) = resolve_qualified_symbol(name, bindings) {
-                *name = resolved;
-            }
+        Pattern::Variant { binding: Some(b), .. } if b != "_" => {
+            out.insert(b.clone());
+        }
+        Pattern::VariantMulti { patterns, .. } | Pattern::Tuple(patterns, _) => {
             for p in patterns {
-                rewrite_pattern_bindings(p, bindings);
-            }
-        }
-        Pattern::Tuple(ps, _) => {
-            for p in ps {
-                rewrite_pattern_bindings(p, bindings);
+                collect_pattern_bindings(p, out);
             }
         }
         _ => {}
     }
 }
 
-fn rewrite_item_bindings(item: &mut Item, bindings: &LocalBindings) {
+fn rewrite_pattern_bindings(
+    pat: &mut Pattern,
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+) {
+    match pat {
+        Pattern::Variant { name, span, .. } => {
+            if let Some((resolved, pkgs)) = resolve_qualified_symbol(name, bindings) {
+                *name = resolved;
+                record_qualified_span(vis, *span, pkgs);
+            }
+        }
+        Pattern::VariantMulti { name, patterns, span } => {
+            if let Some((resolved, pkgs)) = resolve_qualified_symbol(name, bindings) {
+                *name = resolved;
+                record_qualified_span(vis, *span, pkgs);
+            }
+            for p in patterns {
+                rewrite_pattern_bindings(p, bindings, vis);
+            }
+        }
+        Pattern::Tuple(ps, _) => {
+            for p in ps {
+                rewrite_pattern_bindings(p, bindings, vis);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_item_bindings(
+    item: &mut Item,
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+) {
+    let empty_locals = BTreeSet::new();
     match item {
-        Item::Fn(f) => rewrite_fn_bindings(f, bindings),
+        Item::Fn(f) => rewrite_fn_bindings(f, bindings, vis),
         Item::ExternFn(ef) => {
             for p in &mut ef.params {
-                rewrite_type_bindings(&mut p.ty, bindings);
+                rewrite_type_bindings(&mut p.ty, bindings, vis);
             }
             if let Some(rt) = &mut ef.ret_ty {
-                rewrite_type_bindings(rt, bindings);
+                rewrite_type_bindings(rt, bindings, vis);
             }
         }
         Item::TypeAlias(ta) => {
-            rewrite_type_bindings(&mut ta.base, bindings);
+            rewrite_type_bindings(&mut ta.base, bindings, vis);
             if let Some(p) = &mut ta.predicate {
-                rewrite_expr_bindings(p, bindings);
+                let mut locals = BTreeSet::from(["self".to_string()]);
+                for tp in &ta.type_params {
+                    locals.insert(tp.clone());
+                }
+                rewrite_expr_bindings(p, bindings, vis, &locals);
             }
         }
         Item::Record(r) => {
+            rewrite_type_param_bounds(&mut r.type_param_bounds, bindings);
+            let mut field_locals = BTreeSet::from(["self".to_string()]);
+            for f in &r.fields {
+                field_locals.insert(f.name.clone());
+            }
             for f in &mut r.fields {
-                rewrite_type_bindings(&mut f.ty, bindings);
+                rewrite_type_bindings(&mut f.ty, bindings, vis);
                 if let Some(p) = &mut f.predicate {
-                    rewrite_expr_bindings(p, bindings);
+                    rewrite_expr_bindings(p, bindings, vis, &field_locals);
                 }
                 if let Some(d) = &mut f.default {
-                    rewrite_expr_bindings(d, bindings);
+                    rewrite_expr_bindings(d, bindings, vis, &empty_locals);
                 }
             }
             for w in &mut r.where_clauses {
-                rewrite_expr_bindings(w, bindings);
+                rewrite_expr_bindings(w, bindings, vis, &field_locals);
             }
         }
         Item::Enum(e) => {
+            rewrite_type_param_bounds(&mut e.type_param_bounds, bindings);
             for v in &mut e.variants {
                 for p in &mut v.fields {
-                    rewrite_type_bindings(&mut p.ty, bindings);
+                    rewrite_type_bindings(&mut p.ty, bindings, vis);
                 }
             }
         }
         Item::Union(u) => {
             for f in &mut u.fields {
-                rewrite_type_bindings(&mut f.ty, bindings);
+                rewrite_type_bindings(&mut f.ty, bindings, vis);
             }
         }
         Item::Interface(iface) => {
+            rewrite_type_param_bounds(&mut iface.type_param_bounds, bindings);
             for m in &mut iface.methods {
+                rewrite_type_param_bounds(&mut m.type_param_bounds, bindings);
+                let mut locals = BTreeSet::new();
                 for p in &mut m.params {
-                    rewrite_type_bindings(&mut p.ty, bindings);
+                    rewrite_type_bindings(&mut p.ty, bindings, vis);
                     if let Some(def) = &mut p.default {
-                        rewrite_expr_bindings(def, bindings);
+                        rewrite_expr_bindings(def, bindings, vis, &empty_locals);
                     }
+                    locals.insert(p.name.clone());
                 }
                 if let Some(rt) = &mut m.ret_ty {
-                    rewrite_type_bindings(rt, bindings);
+                    rewrite_type_bindings(rt, bindings, vis);
                 }
                 if let Some(b) = &mut m.default_body {
-                    rewrite_block_bindings(b, bindings);
+                    rewrite_block_bindings(b, bindings, vis, &locals);
                 }
             }
         }
         Item::Impl(imp) => {
+            rewrite_type_param_bounds(&mut imp.type_param_bounds, bindings);
             if let Some(i) = &mut imp.interface {
-                rewrite_type_bindings(i, bindings);
+                rewrite_type_bindings(i, bindings, vis);
             }
-            rewrite_type_bindings(&mut imp.target_ty, bindings);
+            rewrite_type_bindings(&mut imp.target_ty, bindings, vis);
             for (_, ty) in &mut imp.assoc_bindings {
-                rewrite_type_bindings(ty, bindings);
+                rewrite_type_bindings(ty, bindings, vis);
             }
             for m in &mut imp.methods {
-                rewrite_fn_bindings(m, bindings);
+                rewrite_fn_bindings(m, bindings, vis);
             }
         }
         Item::Const(c) => {
-            rewrite_type_bindings(&mut c.ty, bindings);
-            rewrite_expr_bindings(&mut c.value, bindings);
+            rewrite_type_bindings(&mut c.ty, bindings, vis);
+            rewrite_expr_bindings(&mut c.value, bindings, vis, &empty_locals);
         }
-        Item::ComptimeBlock(b) => rewrite_block_bindings(b, bindings),
-        Item::Macro(m) => rewrite_expr_bindings(&mut m.body, bindings),
+        Item::ComptimeBlock(b) => rewrite_block_bindings(b, bindings, vis, &empty_locals),
+        Item::Macro(m) => {
+            let locals: BTreeSet<String> = m.params.iter().cloned().collect();
+            rewrite_expr_bindings(&mut m.body, bindings, vis, &locals);
+        }
         Item::MacroCall { args, .. } => {
             for a in args {
-                rewrite_expr_bindings(a, bindings);
+                rewrite_expr_bindings(a, bindings, vis, &empty_locals);
             }
         }
         _ => {}
     }
 }
 
-fn rewrite_fn_bindings(f: &mut FnDecl, bindings: &LocalBindings) {
-    for p in &mut f.params {
-        rewrite_type_bindings(&mut p.ty, bindings);
-        if let Some(pr) = &mut p.predicate {
-            rewrite_expr_bindings(pr, bindings);
+fn rewrite_type_param_bounds(
+    bounds: &mut BTreeMap<String, Vec<String>>,
+    bindings: &LocalBindings,
+) {
+    for blist in bounds.values_mut() {
+        for b in blist.iter_mut() {
+            if let Some((resolved, _)) = resolve_qualified_symbol(b, bindings) {
+                *b = resolved;
+            }
         }
-        if let Some(def) = &mut p.default {
-            rewrite_expr_bindings(def, bindings);
-        }
     }
-    if let Some(rt) = &mut f.ret_ty {
-        rewrite_type_bindings(rt, bindings);
-    }
-    for r in &mut f.requires {
-        rewrite_expr_bindings(r, bindings);
-    }
-    for e in &mut f.ensures {
-        rewrite_expr_bindings(e, bindings);
-    }
-    rewrite_block_bindings(&mut f.body, bindings);
 }
 
-fn rewrite_block_bindings(blk: &mut Block, bindings: &LocalBindings) {
+fn rewrite_fn_bindings(
+    f: &mut FnDecl,
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+) {
+    rewrite_type_param_bounds(&mut f.type_param_bounds, bindings);
+    let mut locals = BTreeSet::new();
+    for p in &mut f.params {
+        rewrite_type_bindings(&mut p.ty, bindings, vis);
+        if let Some(pr) = &mut p.predicate {
+            let mut pl = locals.clone();
+            pl.insert("self".into());
+            pl.insert(p.name.clone());
+            rewrite_expr_bindings(pr, bindings, vis, &pl);
+        }
+        if let Some(def) = &mut p.default {
+            rewrite_expr_bindings(def, bindings, vis, &locals);
+        }
+        locals.insert(p.name.clone());
+    }
+    if let Some(rt) = &mut f.ret_ty {
+        rewrite_type_bindings(rt, bindings, vis);
+    }
+    for r in &mut f.requires {
+        rewrite_expr_bindings(r, bindings, vis, &locals);
+    }
+    let mut ensures_locals = locals.clone();
+    ensures_locals.insert("result".into());
+    for e in &mut f.ensures {
+        rewrite_expr_bindings(e, bindings, vis, &ensures_locals);
+    }
+    rewrite_block_bindings(&mut f.body, bindings, vis, &locals);
+}
+
+fn rewrite_block_bindings(
+    blk: &mut Block,
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+    outer_locals: &BTreeSet<String>,
+) {
+    let mut locals = outer_locals.clone();
     for s in &mut blk.stmts {
         match s {
-            Stmt::Let { ty, value, .. } | Stmt::LetTuple { ty, value, .. } => {
+            Stmt::Let { name, ty, value, .. } => {
                 if let Some(t) = ty {
-                    rewrite_type_bindings(t, bindings);
+                    rewrite_type_bindings(t, bindings, vis);
                 }
-                rewrite_expr_bindings(value, bindings);
+                rewrite_expr_bindings(value, bindings, vis, &locals);
+                locals.insert(name.clone());
+            }
+            Stmt::LetTuple { names, ty, value, .. } => {
+                if let Some(t) = ty {
+                    rewrite_type_bindings(t, bindings, vis);
+                }
+                rewrite_expr_bindings(value, bindings, vis, &locals);
+                for n in names {
+                    locals.insert(n.clone());
+                }
             }
             Stmt::Assign { target, value, .. } => {
-                rewrite_expr_bindings(target, bindings);
-                rewrite_expr_bindings(value, bindings);
+                rewrite_expr_bindings(target, bindings, vis, &locals);
+                rewrite_expr_bindings(value, bindings, vis, &locals);
             }
             Stmt::Return { value: Some(e), .. }
             | Stmt::Assert { cond: e, .. }
-            | Stmt::Expr { expr: e, .. } => rewrite_expr_bindings(e, bindings),
+            | Stmt::Expr { expr: e, .. } => rewrite_expr_bindings(e, bindings, vis, &locals),
             Stmt::Mutate { body, .. } | Stmt::Defer { body, .. } | Stmt::Ghost { body, .. } => {
-                rewrite_block_bindings(body, bindings)
+                rewrite_block_bindings(body, bindings, vis, &locals)
             }
-            Stmt::While { cond, body, .. } => {
-                rewrite_expr_bindings(cond, bindings);
-                rewrite_block_bindings(body, bindings);
+            Stmt::While { cond, invariants, decreases, body, .. } => {
+                rewrite_expr_bindings(cond, bindings, vis, &locals);
+                for inv in invariants {
+                    rewrite_expr_bindings(inv, bindings, vis, &locals);
+                }
+                if let Some(dec) = decreases {
+                    rewrite_expr_bindings(dec, bindings, vis, &locals);
+                }
+                rewrite_block_bindings(body, bindings, vis, &locals);
             }
-            Stmt::For { iter, body, .. } => {
-                rewrite_expr_bindings(iter, bindings);
-                rewrite_block_bindings(body, bindings);
+            Stmt::For { binding, iter, body, .. } => {
+                rewrite_expr_bindings(iter, bindings, vis, &locals);
+                let mut inner = locals.clone();
+                match binding {
+                    ForBinding::Ident(v) => {
+                        inner.insert(v.clone());
+                    }
+                    ForBinding::Tuple(vs) => {
+                        for v in vs {
+                            inner.insert(v.clone());
+                        }
+                    }
+                }
+                rewrite_block_bindings(body, bindings, vis, &inner);
             }
             _ => {}
         }
     }
     if let Some(t) = &mut blk.tail {
-        rewrite_expr_bindings(t, bindings);
+        rewrite_expr_bindings(t, bindings, vis, &locals);
     }
 }
 
@@ -1702,58 +1937,72 @@ fn flatten_field_chain(expr: &Expr) -> Option<String> {
     }
 }
 
-fn rewrite_expr_bindings(expr: &mut Expr, bindings: &LocalBindings) {
-    // First try full dotted-chain namespace resolution (e.g. `subpkg.add` or `pkg.subpkg.add`)
+fn rewrite_expr_bindings(
+    expr: &mut Expr,
+    bindings: &LocalBindings,
+    vis: &mut FileVisibility,
+    locals: &BTreeSet<String>,
+) {
+    // First try full dotted-chain namespace resolution (e.g. `subpkg.add` or `pkg.subpkg.add`),
+    // UNLESS the root identifier is shadowed by a local variable/parameter (e.g. `text.trim()`).
     if matches!(&expr.kind, ExprKind::Field { .. }) {
         if let Some(full) = flatten_field_chain(expr) {
-            if let Some(resolved) = resolve_qualified_symbol(&full, bindings) {
-                if let Some((head, tail)) = resolved.split_once('.') {
-                    expr.kind = ExprKind::Field {
-                        target: Box::new(Expr {
-                            kind: ExprKind::Ident(head.to_string()),
-                            span: expr.span,
-                        }),
-                        field: tail.to_string(),
-                    };
-                } else {
-                    expr.kind = ExprKind::Ident(resolved);
+            let root_ident = full.split('.').next().unwrap_or("");
+            if !locals.contains(root_ident) {
+                if let Some((resolved, pkgs)) = resolve_qualified_symbol(&full, bindings) {
+                    record_qualified_span(vis, expr.span, pkgs);
+                    if let Some((head, tail)) = resolved.split_once('.') {
+                        expr.kind = ExprKind::Field {
+                            target: Box::new(Expr {
+                                kind: ExprKind::Ident(head.to_string()),
+                                span: expr.span,
+                            }),
+                            field: tail.to_string(),
+                        };
+                    } else {
+                        expr.kind = ExprKind::Ident(resolved);
+                    }
+                    return;
                 }
-                return;
             }
         }
     }
     match &mut expr.kind {
         ExprKind::Ident(s) => {
-            if let Some(mapped) = bindings.direct_aliases.get(s.as_str()) {
-                *s = mapped.clone();
+            if !locals.contains(s.as_str()) {
+                if let Some((mapped, pkgs)) = bindings.direct_aliases.get(s.as_str()) {
+                    *s = mapped.clone();
+                    record_qualified_span(vis, expr.span, pkgs.clone());
+                }
             }
         }
         ExprKind::Field { target, .. } => {
-            rewrite_expr_bindings(target, bindings);
+            rewrite_expr_bindings(target, bindings, vis, locals);
         }
         ExprKind::GenericInst { expr: inner, type_args } => {
-            rewrite_expr_bindings(inner, bindings);
+            rewrite_expr_bindings(inner, bindings, vis, locals);
             for ta in type_args {
-                rewrite_type_bindings(ta, bindings);
+                rewrite_type_bindings(ta, bindings, vis);
             }
         }
         ExprKind::Call { callee, args } => {
-            rewrite_expr_bindings(callee, bindings);
+            rewrite_expr_bindings(callee, bindings, vis, locals);
             for a in args {
-                rewrite_expr_bindings(&mut a.value, bindings);
+                rewrite_expr_bindings(&mut a.value, bindings, vis, locals);
             }
         }
         ExprKind::MacroCall { name, args } => {
-            if let Some(resolved) = resolve_qualified_symbol(name, bindings) {
+            if let Some((resolved, pkgs)) = resolve_qualified_symbol(name, bindings) {
                 *name = resolved;
+                record_qualified_span(vis, expr.span, pkgs);
             }
             for a in args {
-                rewrite_expr_bindings(a, bindings);
+                rewrite_expr_bindings(a, bindings, vis, locals);
             }
         }
         ExprKind::Binary { left, right, .. } => {
-            rewrite_expr_bindings(left, bindings);
-            rewrite_expr_bindings(right, bindings);
+            rewrite_expr_bindings(left, bindings, vis, locals);
+            rewrite_expr_bindings(right, bindings, vis, locals);
         }
         ExprKind::Unary { expr: inner, .. }
         | ExprKind::Await(inner)
@@ -1761,42 +2010,45 @@ fn rewrite_expr_bindings(expr: &mut Expr, bindings: &LocalBindings) {
         | ExprKind::Try(inner)
         | ExprKind::ArrayRepeat { value: inner, .. }
         | ExprKind::TupleIndex { target: inner, .. } => {
-            rewrite_expr_bindings(inner, bindings);
+            rewrite_expr_bindings(inner, bindings, vis, locals);
         }
         ExprKind::Cast { expr: inner, ty } | ExprKind::TryCast { expr: inner, ty } => {
-            rewrite_expr_bindings(inner, bindings);
-            rewrite_type_bindings(ty, bindings);
+            rewrite_expr_bindings(inner, bindings, vis, locals);
+            rewrite_type_bindings(ty, bindings, vis);
         }
         ExprKind::Range { start, end } => {
-            rewrite_expr_bindings(start, bindings);
-            rewrite_expr_bindings(end, bindings);
+            rewrite_expr_bindings(start, bindings, vis, locals);
+            rewrite_expr_bindings(end, bindings, vis, locals);
         }
         ExprKind::Lambda { params, ret_ty, body } => {
+            let mut inner = locals.clone();
             for p in params {
                 if let Some(t) = &mut p.ty {
-                    rewrite_type_bindings(t, bindings);
+                    rewrite_type_bindings(t, bindings, vis);
                 }
+                inner.insert(p.name.clone());
             }
             if let Some(rt) = ret_ty {
-                rewrite_type_bindings(rt, bindings);
+                rewrite_type_bindings(rt, bindings, vis);
             }
-            rewrite_expr_bindings(body, bindings);
+            rewrite_expr_bindings(body, bindings, vis, &inner);
         }
         ExprKind::Index { target, index } => {
-            rewrite_expr_bindings(target, bindings);
-            rewrite_expr_bindings(index, bindings);
+            rewrite_expr_bindings(target, bindings, vis, locals);
+            rewrite_expr_bindings(index, bindings, vis, locals);
         }
         ExprKind::RecordLit { name, fields, .. } => {
-            if let Some(resolved) = resolve_qualified_symbol(name, bindings) {
+            if let Some((resolved, pkgs)) = resolve_qualified_symbol(name, bindings) {
                 *name = resolved;
+                record_qualified_span(vis, expr.span, pkgs);
             }
             for (_, v) in fields {
-                rewrite_expr_bindings(v, bindings);
+                rewrite_expr_bindings(v, bindings, vis, locals);
             }
         }
         ExprKind::Tuple(es) | ExprKind::List(es) => {
             for e in es {
-                rewrite_expr_bindings(e, bindings);
+                rewrite_expr_bindings(e, bindings, vis, locals);
             }
         }
         ExprKind::If {
@@ -1809,30 +2061,34 @@ fn rewrite_expr_bindings(expr: &mut Expr, bindings: &LocalBindings) {
             then_block,
             else_branch,
         } => {
-            rewrite_expr_bindings(cond, bindings);
-            rewrite_block_bindings(then_block, bindings);
+            rewrite_expr_bindings(cond, bindings, vis, locals);
+            rewrite_block_bindings(then_block, bindings, vis, locals);
             if let Some(eb) = else_branch {
-                rewrite_expr_bindings(eb, bindings);
+                rewrite_expr_bindings(eb, bindings, vis, locals);
             }
         }
-        ExprKind::ComptimeFor { iter, body, .. } => {
-            rewrite_expr_bindings(iter, bindings);
-            rewrite_block_bindings(body, bindings);
+        ExprKind::ComptimeFor { binding, iter, body, .. } => {
+            rewrite_expr_bindings(iter, bindings, vis, locals);
+            let mut inner = locals.clone();
+            inner.insert(binding.clone());
+            rewrite_block_bindings(body, bindings, vis, &inner);
         }
         ExprKind::Match { scrutinee, arms } => {
-            rewrite_expr_bindings(scrutinee, bindings);
+            rewrite_expr_bindings(scrutinee, bindings, vis, locals);
             for a in arms {
+                let mut arm_locals = locals.clone();
                 for p in &mut a.patterns {
-                    rewrite_pattern_bindings(p, bindings);
+                    rewrite_pattern_bindings(p, bindings, vis);
+                    collect_pattern_bindings(p, &mut arm_locals);
                 }
                 if let Some(g) = &mut a.guard {
-                    rewrite_expr_bindings(g, bindings);
+                    rewrite_expr_bindings(g, bindings, vis, &arm_locals);
                 }
-                rewrite_expr_bindings(&mut a.body, bindings);
+                rewrite_expr_bindings(&mut a.body, bindings, vis, &arm_locals);
             }
         }
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Comptime(b) => {
-            rewrite_block_bindings(b, bindings)
+            rewrite_block_bindings(b, bindings, vis, locals)
         }
         _ => {}
     }

@@ -1,13 +1,13 @@
 // Benchmark 14 (Taut): 300,000-op Priority Queue (`std/collections/heap.taut` `MinHeap[Int]`)
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/collections/heap.taut"
-import "std/random/rng.taut"
+import std.core.types
+import std.core.ops
+import std.collections.heap
+import std.random.rng as rngmod
 
 pub fn main() Int {
-    var rng = Rng.from_seed(246813579)
-    var h = MinHeap[Int].new()
+    var rng = rngmod.Rng.from_seed(246813579)
+    var h = heap.MinHeap[Int].new()
     var i = 0
     while i < 100000 {
         h.push(rng.next_int() & 1073741823)

@@ -2,8 +2,8 @@
 // Combines CFG stackless coroutines (`async`/`await`) with a non-blocking single-Reactor event loop,
 // timer multiplexing, `CancelToken`, `join2`, `select2`, `with_timeout`, and `run_all` (`live_objects == 0`).
 
-import "std/core/ops.taut"
-import "std/net/reactor.taut"
+import std.core.ops
+import std.net.reactor as rct
 
 // =========================================================================
 // 1. Structured Wait Hints (Packed into `yield_val(hint)` for AsyncExecutor)
@@ -128,7 +128,7 @@ pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
     var client_fd = net_tcp_accept(listen_fd)
     while client_fd < 0 && time_now_ms() < deadline {
         let _ = await yield_val(wait_read(listen_fd))
-        let _ = poll_fd_ready(rfd, listen_fd, EVENT_READ, 20)
+        let _ = poll_fd_ready(rfd, listen_fd, rct.EVENT_READ, 20)
         client_fd = net_tcp_accept(listen_fd)
     }
     if client_fd >= 0 {
@@ -141,13 +141,13 @@ pub async fn async_accept(rfd Int, listen_fd Int, timeout_ms Int) Int {
 pub async fn async_wait_readable(rfd Int, fd Int, timeout_ms Int) Int {
     let y = await yield_val(wait_read(fd))
     let _ = y
-    poll_fd_ready(rfd, fd, EVENT_READ, timeout_ms)
+    poll_fd_ready(rfd, fd, rct.EVENT_READ, timeout_ms)
 }
 
 pub async fn async_wait_writable(rfd Int, fd Int, timeout_ms Int) Int {
     let y = await yield_val(wait_write(fd))
     let _ = y
-    poll_fd_ready(rfd, fd, EVENT_WRITE, timeout_ms)
+    poll_fd_ready(rfd, fd, rct.EVENT_WRITE, timeout_ms)
 }
 
 /// Multiplexes readiness across two descriptors in a single OS `kqueue`/`epoll`/`WSAPoll` wait.
@@ -155,13 +155,13 @@ pub async fn async_wait_writable(rfd Int, fd Int, timeout_ms Int) Int {
 pub async fn async_select_readable2(rfd Int, fd1 Int, fd2 Int, timeout_ms Int) Int {
     let y = await yield_val(wait_read(fd1))
     let _ = y
-    let _ = reactor_add(rfd, fd1, EVENT_READ, fd1)
-    let _ = reactor_add(rfd, fd2, EVENT_READ, fd2)
+    let _ = reactor_add(rfd, fd1, rct.EVENT_READ, fd1)
+    let _ = reactor_add(rfd, fd2, rct.EVENT_READ, fd2)
     let evs = reactor_wait(rfd, timeout_ms, 8)
     let _ = reactor_del(rfd, fd1)
     let _ = reactor_del(rfd, fd2)
     if len(evs) > 0 {
-        event_token(evs[0])
+        rct.event_token(evs[0])
     } else {
         -1
     }
@@ -172,10 +172,10 @@ pub async fn async_select_readable2(rfd Int, fd1 Int, fd2 Int, timeout_ms Int) I
 // =========================================================================
 
 pub record AsyncExecutor {
-    reactor Reactor
+    reactor rct.Reactor
 }
 
-fn park_on_hints(reactor Reactor, hints List[Int]) {
+fn park_on_hints(reactor rct.Reactor, hints List[Int]) {
     var reg_fds List[Int] = []
     var min_wait = 50
     var has_yield = false
@@ -190,10 +190,10 @@ fn park_on_hints(reactor Reactor, hints List[Int]) {
         if kind == WAIT_KIND_YIELD {
             has_yield = true
         } else if kind == WAIT_KIND_READ {
-            let _ = reactor.register(payload, EVENT_READ, payload)
+            let _ = reactor.register(payload, rct.EVENT_READ, payload)
             reg_fds = push(reg_fds, payload)
         } else if kind == WAIT_KIND_WRITE {
-            let _ = reactor.register(payload, EVENT_WRITE, payload)
+            let _ = reactor.register(payload, rct.EVENT_WRITE, payload)
             reg_fds = push(reg_fds, payload)
         } else if kind == WAIT_KIND_TIMER {
             has_timer = true
@@ -224,7 +224,7 @@ fn park_on_hints(reactor Reactor, hints List[Int]) {
 
 impl AsyncExecutor {
     pub fn new() Result[AsyncExecutor, Text] {
-        match reactor_open() {
+        match rct.reactor_open() {
             Ok(r) => Ok(AsyncExecutor { reactor = r })
             Err(e) => Err(e)
         }

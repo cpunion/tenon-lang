@@ -7,10 +7,10 @@
 //   1. Verified Taut LLVM -O3 CPU kernel
 //   2. Compiler-Generated 16x16 Shared-Memory Tiled Apple Silicon Metal GPU kernel + AST-Fused Bias+ReLU (`gpu_embedded_msl()`)
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
-import "std/gpu/metal/gpu.taut"
+import std.core.types
+import std.text.text
+import std.os.io
+import std.gpu.metal.gpu
 
 @gpu_struct("std430")
 pub record GemmDims {
@@ -138,12 +138,12 @@ pure fn cpu_matmul_bias_relu(
 
 pure fn fmt_ms_x10(ns Int) Text {
     let tenths = ns / 100000
-    int_to_text(tenths / 10) ++ "." ++ int_to_text(tenths % 10) ++ " ms"
+    text.int_to_text(tenths / 10) ++ "." ++ text.int_to_text(tenths % 10) ++ " ms"
 }
 
 pub fn main() Int {
-    if !gpu_init() {
-        println("ERROR: Metal GPU unavailable")
+    if !gpu.gpu_init() {
+        io.println("ERROR: Metal GPU unavailable")
         return 1
     }
     let msl_src = gpu_embedded_msl()
@@ -168,15 +168,15 @@ pub fn main() Int {
     let cpu_ns = time_now_ns() - t_cpu0
 
     // 2. Apple Silicon Metal 16x16 Shared-Memory Tiled GEMM + AST-Fused Bias+ReLU
-    var pipe_mm = GpuComputePipeline.compile_msl(msl_src, "tiled_gemm_16x16")
-    var pipe_fused = GpuComputePipeline.compile_msl(msl_src, "add_bias_gemm__fused__relu_gemm")
-    var buf_a = GpuBuffer.from_f32_list(a)
-    var buf_b = GpuBuffer.from_f32_list(b)
-    var buf_mm = GpuBuffer.uninit(nbytes)
-    var buf_dims = GpuBuffer.from_bytes(pack_u32_le(n, n / 16, 0, 0))
-    var buf_bias = GpuBuffer.from_f32_list(bias)
-    var buf_out = GpuBuffer.uninit(nbytes)
-    var buf_total = GpuBuffer.from_bytes(pack_u32_le(total, 0, 0, 0))
+    var pipe_mm = gpu.GpuComputePipeline.compile_msl(msl_src, "tiled_gemm_16x16")
+    var pipe_fused = gpu.GpuComputePipeline.compile_msl(msl_src, "add_bias_gemm__fused__relu_gemm")
+    var buf_a = gpu.GpuBuffer.from_f32_list(a)
+    var buf_b = gpu.GpuBuffer.from_f32_list(b)
+    var buf_mm = gpu.GpuBuffer.uninit(nbytes)
+    var buf_dims = gpu.GpuBuffer.from_bytes(pack_u32_le(n, n / 16, 0, 0))
+    var buf_bias = gpu.GpuBuffer.from_f32_list(bias)
+    var buf_out = gpu.GpuBuffer.uninit(nbytes)
+    var buf_total = gpu.GpuBuffer.from_bytes(pack_u32_le(total, 0, 0, 0))
 
     // Warmup 1 pass
     let _ = pipe_mm.dispatch_tiled4(buf_a, buf_b, buf_mm, buf_dims, 16, 16, 1, 16, 16, 1)
@@ -223,12 +223,12 @@ pub fn main() Int {
     let gflops_x10 = if gpu_avg_ns > 0 { (flops * 10) / gpu_avg_ns } else { 0 }
     let speedup_x10 = if gpu_avg_ns > 0 { (cpu_ns * 10) / gpu_avg_ns } else { 0 }
 
-    println("=== Taut I1 Zero-Glue GPU Benchmark: 256x256 Tiled GEMM + AST-Fused Bias+ReLU ===")
-    println("GPU Device       : " ++ gpu_device_name())
-    println("Embedded MSL     : " ++ int_to_text(len(msl_src)) ++ " bytes (0 --emit-msl, 0 --c-src!)")
-    println("Taut CPU (-O3)  : " ++ fmt_ms_x10(cpu_ns))
-    println("Metal Tiled GPU  : " ++ fmt_ms_x10(gpu_avg_ns) ++ " avg (" ++ int_to_text(gflops_x10 / 10) ++ "." ++ int_to_text(gflops_x10 % 10) ++ " GFLOPS incl. host sync)")
-    println("Speedup          : " ++ int_to_text(speedup_x10 / 10) ++ "." ++ int_to_text(speedup_x10 % 10) ++ "x faster on Metal GPU")
-    println("Parity Check     : " ++ int_to_text(total - mismatches) ++ "/" ++ int_to_text(total) ++ " elements match (max_err=" ++ int_to_text(max_err_x10000) ++ "e-4)")
+    io.println("=== Taut I1 Zero-Glue GPU Benchmark: 256x256 Tiled GEMM + AST-Fused Bias+ReLU ===")
+    io.println("GPU Device       : " ++ gpu.gpu_device_name())
+    io.println("Embedded MSL     : " ++ text.int_to_text(len(msl_src)) ++ " bytes (0 --emit-msl, 0 --c-src!)")
+    io.println("Taut CPU (-O3)  : " ++ fmt_ms_x10(cpu_ns))
+    io.println("Metal Tiled GPU  : " ++ fmt_ms_x10(gpu_avg_ns) ++ " avg (" ++ text.int_to_text(gflops_x10 / 10) ++ "." ++ text.int_to_text(gflops_x10 % 10) ++ " GFLOPS incl. host sync)")
+    io.println("Speedup          : " ++ text.int_to_text(speedup_x10 / 10) ++ "." ++ text.int_to_text(speedup_x10 % 10) ++ "x faster on Metal GPU")
+    io.println("Parity Check     : " ++ text.int_to_text(total - mismatches) ++ "/" ++ text.int_to_text(total) ++ " elements match (max_err=" ++ text.int_to_text(max_err_x10000) ++ "e-4)")
     if mismatches == 0 { 0 } else { 1 }
 }

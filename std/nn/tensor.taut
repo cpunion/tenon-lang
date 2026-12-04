@@ -6,9 +6,9 @@
 //   3. Pure-Taut deterministic IEEE-754 elementary math (`nn_sqrt`, `nn_exp`, `nn_ln`, `nn_tanh`)
 //   4. Verified low-level `AdamWParamState` / `adamw_step` / `sgd_step` kernels (shared by OOP `nn.AdamW`/`nn.SGD` and `std/nn/train.taut`)
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.text.text
+import std.gpu.tensor
 
 pub type Dim          = Int   where self >= 1
 pub type PosFloat     = Float where is_finite(self) && self > 0.0
@@ -168,7 +168,7 @@ pub pure fn sgd_step(
     inout param List[Float],
     grad List[Float],
     lr PosFloat,
-    weight_decay NonNegFloat,
+    weight_decay types.NonNegFloat,
 ) {
     let decay = 1.0 - lr * weight_decay
     var i = 0
@@ -188,7 +188,7 @@ pub pure fn adamw_step(
     beta1 UnitInterval,
     beta2 UnitInterval,
     eps PosFloat,
-    weight_decay NonNegFloat,
+    weight_decay types.NonNegFloat,
 ) {
     st.step += 1
     let b1_corr = nn_max(0.0001, 1.0 - nn_pow_f(beta1, st.step))

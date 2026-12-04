@@ -1,8 +1,8 @@
 // packages/taut-game/engine.taut — Zero-GC Generational ECS World, Fixed-Timestep & RenderGraph Core
 // Built on `std/collections/store.taut` (ABA-safe generational handles) with deterministic Perceus RC.
 
-import "std/core/types.taut"
-import "std/collections/store.taut"
+import std.core.types
+import std.collections.store
 
 pub record Transform2D {
     x Float
@@ -17,35 +17,35 @@ pub record Velocity2D {
 }
 
 pub record Entity2D {
-    id  Handle
+    id  store.Handle
     pos Transform2D
     vel Velocity2D
 }
 
 /// Zero-GC, ABA-safe Generational ECS World for 2D/3D game loops.
 pub record GameWorld {
-    transforms Store[Transform2D]
-    velocities Store[Velocity2D]
-    entities   List[Handle]
-    tick       NonNegative
+    transforms store.Store[Transform2D]
+    velocities store.Store[Velocity2D]
+    entities   List[store.Handle]
+    tick       types.NonNegative
 }
 
 impl GameWorld {
     pub pure fn new() GameWorld {
         GameWorld {
-            transforms = Store.new(),
-            velocities = Store.new(),
+            transforms = store.Store.new(),
+            velocities = store.Store.new(),
             entities = [],
             tick = 0,
         }
     }
 
-    pub pure fn entity_count(self) NonNegative {
+    pub pure fn entity_count(self) types.NonNegative {
         self.transforms.len()
     }
 
-    pub fn spawn(inout self, pos Transform2D, vel Velocity2D) Handle {
-        var h = Handle { index = 0, gen = 0 }
+    pub fn spawn(inout self, pos Transform2D, vel Velocity2D) store.Handle {
+        var h = store.Handle { index = 0, gen = 0 }
         mutate self {
             h = self.transforms.insert(pos)
             let _ = self.velocities.insert(vel)
@@ -54,7 +54,7 @@ impl GameWorld {
         h
     }
 
-    pub fn despawn(inout self, h Handle) Bool {
+    pub fn despawn(inout self, h store.Handle) Bool {
         var removed = false
         mutate self {
             removed = self.transforms.remove(h)
@@ -63,19 +63,19 @@ impl GameWorld {
         removed
     }
 
-    pub pure fn is_alive(self, h Handle) Bool {
+    pub pure fn is_alive(self, h store.Handle) Bool {
         self.transforms.is_valid(h)
     }
 
-    pub pure fn get_transform(self, h Handle) Option[Transform2D] {
+    pub pure fn get_transform(self, h store.Handle) Option[Transform2D] {
         self.transforms.get(h)
     }
 
     /// Advances all living entities by one fixed physics timestep `dt` (pure COW in-place reuse).
-    pub fn step_physics(inout self, dt Float) NonNegative
+    pub fn step_physics(inout self, dt Float) types.NonNegative
         requires dt >= 0.0
     {
-        var updated NonNegative = 0
+        var updated types.NonNegative = 0
         mutate self {
             var i = 0
             let n = len(self.entities)
@@ -107,8 +107,8 @@ impl GameWorld {
     }
 
     /// Broad-phase pairwise AABB collision count across active entities (calls `@no_heap_alloc` kernel).
-    pub pure fn count_aabb_collisions(self) NonNegative {
-        var hits NonNegative = 0
+    pub pure fn count_aabb_collisions(self) types.NonNegative {
+        var hits types.NonNegative = 0
         let n = len(self.entities)
         var i = 0
         while i < n {
@@ -140,8 +140,8 @@ impl GameWorld {
 /// Verified GPU RenderPass descriptor (prevents zero-sized viewport or invalid MSAA sample count).
 pub record RenderPassSpec {
     name     Text
-    width    Positive
-    height   Positive
+    width    types.Positive
+    height   types.Positive
     samples  Int where self == 1 || self == 2 || self == 4 || self == 8
     clear_r  Float
     clear_g  Float
@@ -151,14 +151,14 @@ pub record RenderPassSpec {
 pub attr ecs_system(stage Text)
 
 @ecs_system("fixed_update")
-pub fn sys_integrate_physics(inout w GameWorld, dt Float) NonNegative
+pub fn sys_integrate_physics(inout w GameWorld, dt Float) types.NonNegative
     requires dt >= 0.0
 {
     w.step_physics(dt)
 }
 
 @ecs_system("collision")
-pub pure fn sys_broadphase_aabb(w GameWorld) NonNegative {
+pub pure fn sys_broadphase_aabb(w GameWorld) types.NonNegative {
     w.count_aabb_collisions()
 }
 

@@ -3,27 +3,27 @@
 // Defines `interface LlmProvider` (static `[P LlmProvider]` & `dyn LlmProvider`)
 // and OOP `OpenAIProvider` built on generic `HttpStream` + `JsonValue`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/encoding/json.taut" as json
-import "std/os/io.taut"
-import "std/os/http.taut"
+import std.core.types
+import std.core.ops
+import std.text.text as txt
+import std.encoding.json
+import std.os.io
+import std.os.http
 
 pub record ToolCall {
     call_id   Text
     name      Text
-    arguments JsonValue
+    arguments json.JsonValue
 }
 
 pub record TokenUsage {
-    input_tokens  NonNegative
-    cached_tokens NonNegative
-    output_tokens NonNegative
+    input_tokens  types.NonNegative
+    cached_tokens types.NonNegative
+    output_tokens types.NonNegative
 }
 
 pub record LlmTurn {
-    output_items List[JsonValue]
+    output_items List[json.JsonValue]
     tool_calls   List[ToolCall]
     usage        TokenUsage
 }
@@ -31,24 +31,24 @@ pub record LlmTurn {
 pub record LlmRequest {
     session_id   Text
     instructions Text
-    input_items  List[JsonValue]
-    tools        JsonValue
+    input_items  List[json.JsonValue]
+    tools        json.JsonValue
     stream       Bool
 }
 
 impl LlmRequest {
-    pub pure fn user_item(text Text) JsonValue {
-        let part = JsonValue.object()
+    pub pure fn user_item(text Text) json.JsonValue {
+        let part = json.JsonValue.object()
             .set("type", JStr("input_text"))
             .set("text", JStr(text))
-        let content = JsonValue.array().push(part)
-        JsonValue.object()
+        let content = json.JsonValue.array().push(part)
+        json.JsonValue.object()
             .set("role", JStr("user"))
             .set("content", content)
     }
 
-    pub pure fn tool_output_item(call_id Text, tool_output Text) JsonValue {
-        JsonValue.object()
+    pub pure fn tool_output_item(call_id Text, tool_output Text) json.JsonValue {
+        json.JsonValue.object()
             .set("type", JStr("function_call_output"))
             .set("call_id", JStr(call_id))
             .set("output", JStr(tool_output))
@@ -126,10 +126,10 @@ impl OpenAIProvider {
         }
     }
 
-    pub pure fn build_payload(self, req LlmRequest) JsonValue {
-        let reasoning = JsonValue.object().set("effort", JStr(self.effort))
-        let include = JsonValue.array().push(JStr("reasoning.encrypted_content"))
-        JsonValue.object()
+    pub pure fn build_payload(self, req LlmRequest) json.JsonValue {
+        let reasoning = json.JsonValue.object().set("effort", JStr(self.effort))
+        let include = json.JsonValue.array().push(JStr("reasoning.encrypted_content"))
+        json.JsonValue.object()
             .set("model", JStr(self.model))
             .set("instructions", JStr(req.instructions))
             .set("input", JArr(req.input_items))
@@ -149,9 +149,9 @@ impl LlmProvider for OpenAIProvider {
     pub fn stream_turn(self, req LlmRequest) Result[LlmTurn, Text] {
         let body = self.build_payload(req).stringify()
         let headers = "Content-Type: application/json\nAccept: text/event-stream\nAuthorization: Bearer " ++ self.api_key ++ "\n"
-        let stream = HttpStream.open("POST", self.endpoint, headers, body)
+        let stream = http.HttpStream.open("POST", self.endpoint, headers, body)
 
-        var out_items List[JsonValue] = []
+        var out_items List[json.JsonValue] = []
         var calls List[ToolCall] = []
         var in_tok = 0
         var cached_tok = 0
@@ -179,7 +179,7 @@ impl LlmProvider for OpenAIProvider {
                         match ev.get_str("delta") {
                             Some(delta) => {
                                 if req.stream && !delta.is_empty() {
-                                    print(delta)
+                                    io.print(delta)
                                     printed_any = true
                                 }
                             }
@@ -198,9 +198,9 @@ impl LlmProvider for OpenAIProvider {
                                     let parsed_args = match item.get_str("arguments") {
                                         Some(raw_args) => match json.parse(raw_args) {
                                             Ok(v) => v
-                                            Err(_) => JsonValue.object()
+                                            Err(_) => json.JsonValue.object()
                                         }
-                                        None => JsonValue.object()
+                                        None => json.JsonValue.object()
                                     }
                                     calls.push(ToolCall {
                                         call_id = cid,
@@ -251,7 +251,7 @@ impl LlmProvider for OpenAIProvider {
 
         let close_res = stream.close()
         if printed_any && req.stream {
-            println("")
+            io.println("")
         }
         if !err_msg.is_empty() {
             return Err(err_msg)
@@ -265,9 +265,9 @@ impl LlmProvider for OpenAIProvider {
             output_items = out_items,
             tool_calls = calls,
             usage = TokenUsage {
-                input_tokens = clamp_non_neg(in_tok),
-                cached_tokens = clamp_non_neg(cached_tok),
-                output_tokens = clamp_non_neg(out_tok)
+                input_tokens = types.clamp_non_neg(in_tok),
+                cached_tokens = types.clamp_non_neg(cached_tok),
+                output_tokens = types.clamp_non_neg(out_tok)
             }
         })
     }

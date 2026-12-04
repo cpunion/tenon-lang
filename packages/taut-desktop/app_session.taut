@@ -2,16 +2,16 @@
 // Combines `taut://` virtual asset hosting, typed JSON-RPC IPC event loop, JS state push scripts,
 // and GPU glyph-atlas rendering into a verified desktop application shell.
 
-import "std/core/types.taut"
-import "std/encoding/json.taut"
-import "std/ui/font_raster.taut"
+import std.core.types
+import std.encoding.json
+import std.ui.font_raster
 
 pub record DesktopAppSession {
     config       WebViewConfig
     state        DesktopState
     assets       List[VirtualAsset]
     js_eval_log  List[Text]
-    ipc_handled  NonNegative
+    ipc_handled  types.NonNegative
 }
 
 pub pure fn desktop_app_session_new(title Text) DesktopAppSession {

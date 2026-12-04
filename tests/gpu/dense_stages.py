@@ -112,7 +112,7 @@ def execute(directory, args):
         params = ', '.join(f'{p} Matrix[{r},{cols}]' for p, r, cols, _ in c['params'])
         rows, cols = c['shape']
         src = directory / (name + '.taut')
-        src.write_text(f'import "std/gpu/tensor.taut"\n@gpu_graph\npub fn {name}({params}) Matrix[{rows},{cols}] {{ {c["body"]} }}\npub fn main() Int {{ 0 }}\n')
+        src.write_text(f'import std.gpu.tensor\n@gpu_graph\npub fn {name}({params}) tensor.Matrix[{rows},{cols}] {{ {c["body"]} }}\npub fn main() Int {{ 0 }}\n')
         mlir = src.with_suffix('.mlir')
         subprocess.run([args.taut.resolve(), 'build', src, '-o', directory/'host', '--emit-msl', src.with_suffix('.metal'),
                         '--emit-cuda', src.with_suffix('.cu'), '--emit-stablehlo', mlir], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)

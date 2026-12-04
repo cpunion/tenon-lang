@@ -7,7 +7,7 @@
 //   - Zero-copy `memoryview` sharing of Taut `Bytes` / `List[Float32]` buffers directly with Python/NumPy/PyTorch
 //   - Subclassing ANY Python class inside Taut and injecting native LLVM-compiled Taut methods!
 
-import "std/core/types.taut"
+import std.core.types
 
 @c_src("python_shim.c")
 extern "C" {

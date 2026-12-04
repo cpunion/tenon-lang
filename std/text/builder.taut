@@ -1,8 +1,8 @@
 // Taut Standard Library — Layer 1: std/text/builder.taut
 // O(n) buffered `TextBuilder` with clean OOP methods & `Writer` impl (static `[W Writer]` + `dyn Writer`).
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
+import std.core.types
+import std.core.ops
 
 pub record TextBuilder {
     handle Int
@@ -17,7 +17,7 @@ impl TextBuilder {
         let _ = buf_push_str(self.handle, s)
     }
 
-    pub pure fn push_byte(self, b ByteVal) {
+    pub pure fn push_byte(self, b types.ByteVal) {
         let _ = buf_push_byte(self.handle, b)
     }
 
@@ -26,8 +26,8 @@ impl TextBuilder {
         let _ = buf_push_byte(self.handle, 10)
     }
 
-    pub pure fn push_str(self, s Text) NonNegative {
-        clamp_non_neg(buf_push_str(self.handle, s))
+    pub pure fn push_str(self, s Text) types.NonNegative {
+        types.clamp_non_neg(buf_push_str(self.handle, s))
     }
 
     pub pure fn finish(self) Text {
@@ -35,12 +35,12 @@ impl TextBuilder {
     }
 }
 
-impl Writer for TextBuilder {
+impl ops.Writer for TextBuilder {
     fn write_str(inout self, s Text) Int {
-        clamp_non_neg(buf_push_str(self.handle, s))
+        types.clamp_non_neg(buf_push_str(self.handle, s))
     }
 
-    fn write_byte(inout self, b ByteVal) Int {
-        clamp_non_neg(buf_push_byte(self.handle, b))
+    fn write_byte(inout self, b types.ByteVal) Int {
+        types.clamp_non_neg(buf_push_byte(self.handle, b))
     }
 }

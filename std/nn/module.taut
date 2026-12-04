@@ -10,23 +10,23 @@
 // Every layer statically enforces input/output dimensions at compile time (`E0440` on layer mismatch)
 // and every optimizer statically enforces `lr: PosFloat`, `weight_decay: NonNegFloat`, `beta1/beta2: UnitInterval`, `eps: PosFloat`!
 
-import "std/core/types.taut"
-import "std/nn/tensor.taut"
-import "std/nn/autograd.taut"
+import std.core.types
+import std.nn.tensor
+import std.nn.autograd
 
-pure fn init_xavier_weights(in_features Dim, out_features Dim, seed Int) List[Float] {
-    let scale = nn_sqrt(2.0 / int_to_float(in_features + out_features))
+pure fn init_xavier_weights(in_features tensor.Dim, out_features tensor.Dim, seed Int) List[Float] {
+    let scale = tensor.nn_sqrt(2.0 / int_to_float(in_features + out_features))
     var w List[Float] = []
     let total = in_features * out_features
     var i = 0
     while i < total {
-        w = push(w, nn_det_weight(seed, i, scale))
+        w = push(w, tensor.nn_det_weight(seed, i, scale))
         i += 1
     }
     w
 }
 
-pure fn init_zero_bias(out_features Dim) List[Float] {
+pure fn init_zero_bias(out_features tensor.Dim) List[Float] {
     var b List[Float] = []
     var j = 0
     while j < out_features {
@@ -42,15 +42,15 @@ pure fn init_zero_bias(out_features Dim) List[Float] {
 
 /// Callable Linear layer (`y = x @ W + b`) with compile-time `x.cols == self.in_features` verification.
 pub record Linear {
-    in_features  Dim
-    out_features Dim
-    weight       Parameter
-    bias         Parameter
+    in_features  tensor.Dim
+    out_features tensor.Dim
+    weight       autograd.Parameter
+    bias         autograd.Parameter
     where weight.rows == in_features && weight.cols == out_features && bias.rows == 1 && bias.cols == out_features
 }
 
 impl Linear {
-    pub fn new(in_features Dim, out_features Dim, seed Int = 42) Linear
+    pub fn new(in_features tensor.Dim, out_features tensor.Dim, seed Int = 42) Linear
         ensures result.in_features == in_features && result.out_features == out_features
     {
         let w = init_xavier_weights(in_features, out_features, seed)
@@ -58,34 +58,34 @@ impl Linear {
         Linear {
             in_features = in_features,
             out_features = out_features,
-            weight = Parameter.new(in_features, out_features, w),
-            bias = Parameter.new(1, out_features, b),
+            weight = autograd.Parameter.new(in_features, out_features, w),
+            bias = autograd.Parameter.new(1, out_features, b),
         }
     }
 
-    pub fn forward(self, x GradTensor) GradTensor
+    pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.in_features
         ensures result.rows == x.rows && result.cols == self.out_features
     {
         x @ self.weight.tensor() + self.bias.tensor()
     }
 
-    pub fn call(self, x GradTensor) GradTensor
+    pub fn call(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.in_features
         ensures result.rows == x.rows && result.cols == self.out_features
     {
         self.forward(x)
     }
 
-    pub pure fn parameters(self) ParamGroup {
-        ParamGroup { items = [self.weight, self.bias] }
+    pub pure fn parameters(self) autograd.ParamGroup {
+        autograd.ParamGroup { items = [self.weight, self.bias] }
     }
 }
 
 /// Callable Scaled Dot-Product Self-Attention (`Q = X @ W_Q`, `Attn = Softmax((Q @ K^T) / sqrt(d)) @ V @ W_O`)
 /// with compile-time `x.cols == self.d_model` shape proof.
 pub record SelfAttention {
-    d_model Dim
+    d_model tensor.Dim
     wq      Linear
     wk      Linear
     wv      Linear
@@ -94,7 +94,7 @@ pub record SelfAttention {
 }
 
 impl SelfAttention {
-    pub fn new(d_model Dim, seed Int = 42) SelfAttention
+    pub fn new(d_model tensor.Dim, seed Int = 42) SelfAttention
         ensures result.d_model == d_model
     {
         SelfAttention {
@@ -107,37 +107,37 @@ impl SelfAttention {
     }
 
     /// Returns the `[T, T]` normalized self-attention probability matrix `Softmax((Q @ K^T) / sqrt(d_model))`.
-    pub fn attention_weights(self, x GradTensor) GradTensor
+    pub fn attention_weights(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.d_model
         ensures result.rows == x.rows && result.cols == x.rows
     {
         let q = self.wq(x)
         let k = self.wk(x)
-        let inv_sqrt = 1.0 / nn_sqrt(int_to_float(self.d_model))
+        let inv_sqrt = 1.0 / tensor.nn_sqrt(int_to_float(self.d_model))
         (q @ k.transpose()).scale(inv_sqrt).softmax()
     }
 
-    pub fn forward(self, x GradTensor) GradTensor
+    pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.d_model
         ensures result.rows == x.rows && result.cols == self.d_model
     {
         let q = self.wq(x)
         let k = self.wk(x)
         let v = self.wv(x)
-        let inv_sqrt = 1.0 / nn_sqrt(int_to_float(self.d_model))
+        let inv_sqrt = 1.0 / tensor.nn_sqrt(int_to_float(self.d_model))
         let scores = (q @ k.transpose()).scale(inv_sqrt)
         let attn = scores.softmax()
         self.wo(attn @ v)
     }
 
-    pub fn call(self, x GradTensor) GradTensor
+    pub fn call(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.d_model
         ensures result.rows == x.rows && result.cols == self.d_model
     {
         self.forward(x)
     }
 
-    pub pure fn parameters(self) ParamGroup {
+    pub pure fn parameters(self) autograd.ParamGroup {
         self.wq.parameters() + self.wk.parameters() + self.wv.parameters() + self.wo.parameters()
     }
 }
@@ -145,8 +145,8 @@ impl SelfAttention {
 /// Callable Pre-Norm Residual Transformer Encoder Layer (`nn.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)`)
 /// statically enforcing `x.cols == self.d_model` and preserving `[T, d_model]` across residual/FFN paths!
 pub record TransformerEncoderLayer {
-    d_model         Dim
-    dim_feedforward Dim
+    d_model         tensor.Dim
+    dim_feedforward tensor.Dim
     attn            SelfAttention
     ff1             Linear
     ff2             Linear
@@ -154,7 +154,7 @@ pub record TransformerEncoderLayer {
 }
 
 impl TransformerEncoderLayer {
-    pub fn new(d_model Dim, dim_feedforward Dim = 16, seed Int = 42) TransformerEncoderLayer
+    pub fn new(d_model tensor.Dim, dim_feedforward tensor.Dim = 16, seed Int = 42) TransformerEncoderLayer
         ensures result.d_model == d_model && result.dim_feedforward == dim_feedforward
     {
         TransformerEncoderLayer {
@@ -166,7 +166,7 @@ impl TransformerEncoderLayer {
         }
     }
 
-    pub fn forward(self, x GradTensor) GradTensor
+    pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.d_model
         ensures result.rows == x.rows && result.cols == self.d_model
     {
@@ -174,14 +174,14 @@ impl TransformerEncoderLayer {
         h + self.ff2(self.ff1(h.layer_norm()).gelu())
     }
 
-    pub fn call(self, x GradTensor) GradTensor
+    pub fn call(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.d_model
         ensures result.rows == x.rows && result.cols == self.d_model
     {
         self.forward(x)
     }
 
-    pub pure fn parameters(self) ParamGroup {
+    pub pure fn parameters(self) autograd.ParamGroup {
         self.attn.parameters() + self.ff1.parameters() + self.ff2.parameters()
     }
 }
@@ -190,17 +190,17 @@ impl TransformerEncoderLayer {
 /// Runs forward matmul with compact 2-byte `Float16` shadow weights while binding reverse-mode gradients
 /// directly to full-precision master `Parameter` weights for stable AdamW updates!
 pub record MixedPrecisionLinear {
-    in_features  Dim
-    out_features Dim
-    weight       Parameter
-    bias         Parameter
+    in_features  tensor.Dim
+    out_features tensor.Dim
+    weight       autograd.Parameter
+    bias         autograd.Parameter
     weight_f16   Mutex[List[Float16]]
     bias_f16     Mutex[List[Float16]]
     where weight.rows == in_features && weight.cols == out_features && bias.rows == 1 && bias.cols == out_features
 }
 
 impl MixedPrecisionLinear {
-    pub fn new(in_features Dim, out_features Dim, seed Int = 42) MixedPrecisionLinear
+    pub fn new(in_features tensor.Dim, out_features tensor.Dim, seed Int = 42) MixedPrecisionLinear
         ensures result.in_features == in_features && result.out_features == out_features
     {
         let w = init_xavier_weights(in_features, out_features, seed)
@@ -220,8 +220,8 @@ impl MixedPrecisionLinear {
         MixedPrecisionLinear {
             in_features = in_features,
             out_features = out_features,
-            weight = Parameter.new(in_features, out_features, w),
-            bias = Parameter.new(1, out_features, b),
+            weight = autograd.Parameter.new(in_features, out_features, w),
+            bias = autograd.Parameter.new(1, out_features, b),
             weight_f16 = mutex_new(wf16),
             bias_f16 = mutex_new(bf16),
         }
@@ -253,7 +253,7 @@ impl MixedPrecisionLinear {
     }
 
     /// Forward pass using quantized `Float16` weights while routing gradients back into master `Parameter`s.
-    pub fn forward(self, x GradTensor) GradTensor
+    pub fn forward(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.in_features
         ensures result.rows == x.rows && result.cols == self.out_features
     {
@@ -274,15 +274,15 @@ impl MixedPrecisionLinear {
         x @ self.weight.tensor_with_values(w_up) + self.bias.tensor_with_values(b_up)
     }
 
-    pub fn call(self, x GradTensor) GradTensor
+    pub fn call(self, x autograd.GradTensor) autograd.GradTensor
         requires x.cols == self.in_features
         ensures result.rows == x.rows && result.cols == self.out_features
     {
         self.forward(x)
     }
 
-    pub pure fn parameters(self) ParamGroup {
-        ParamGroup { items = [self.weight, self.bias] }
+    pub pure fn parameters(self) autograd.ParamGroup {
+        autograd.ParamGroup { items = [self.weight, self.bias] }
     }
 }
 
@@ -292,29 +292,29 @@ impl MixedPrecisionLinear {
 
 /// Verified OOP PyTorch-style `AdamW` optimizer with statically checked `PosFloat`/`UnitInterval`/`NonNegFloat` hyperparameters.
 pub record AdamW {
-    params       List[Parameter]
-    states       List[AdamWParamState]
-    lr           PosFloat
-    weight_decay NonNegFloat
-    beta1        UnitInterval
-    beta2        UnitInterval
-    eps          PosFloat
+    params       List[autograd.Parameter]
+    states       List[tensor.AdamWParamState]
+    lr           tensor.PosFloat
+    weight_decay types.NonNegFloat
+    beta1        tensor.UnitInterval
+    beta2        tensor.UnitInterval
+    eps          tensor.PosFloat
 }
 
 impl AdamW {
     pub fn new(
-        params ParamGroup = ParamGroup.empty(),
-        lr PosFloat = 0.001,
-        weight_decay NonNegFloat = 0.01,
-        beta1 UnitInterval = 0.9,
-        beta2 UnitInterval = 0.999,
-        eps PosFloat = 0.00000001,
+        params autograd.ParamGroup = autograd.ParamGroup.empty(),
+        lr tensor.PosFloat = 0.001,
+        weight_decay types.NonNegFloat = 0.01,
+        beta1 tensor.UnitInterval = 0.9,
+        beta2 tensor.UnitInterval = 0.999,
+        eps tensor.PosFloat = 0.00000001,
     ) AdamW {
-        var sts List[AdamWParamState] = []
+        var sts List[tensor.AdamWParamState] = []
         var i = 0
         while i < len(params.items) {
             let pd = mutex_get(params.items[i].cell)
-            sts = push(sts, adamw_state_new(len(pd.data)))
+            sts = push(sts, tensor.adamw_state_new(len(pd.data)))
             i += 1
         }
         AdamW {
@@ -328,12 +328,12 @@ impl AdamW {
         }
     }
 
-    pub fn add_params(inout self, group ParamGroup) {
+    pub fn add_params(inout self, group autograd.ParamGroup) {
         var i = 0
         while i < len(group.items) {
             let p = group.items[i]
             let pd = mutex_get(p.cell)
-            let st = adamw_state_new(len(pd.data))
+            let st = tensor.adamw_state_new(len(pd.data))
             mutate self {
                 self.params = push(self.params, p)
                 self.states = push(self.states, st)
@@ -355,8 +355,8 @@ impl AdamW {
         while i < len(self.params) && i < len(self.states) {
             var pd = mutex_get(self.params[i].cell)
             var st = self.states[i]
-            let wd NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
-            adamw_step(pd.data, pd.grad, st, self.lr, self.beta1, self.beta2, self.eps, wd)
+            let wd types.NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
+            tensor.adamw_step(pd.data, pd.grad, st, self.lr, self.beta1, self.beta2, self.eps, wd)
             self.states[i] = st
             let _ = mutex_set(self.params[i].cell, pd)
             i += 1
@@ -366,16 +366,16 @@ impl AdamW {
 
 /// Verified OOP PyTorch-style `SGD` optimizer with optional weight decay.
 pub record SGD {
-    params       List[Parameter]
-    lr           PosFloat
-    weight_decay NonNegFloat
+    params       List[autograd.Parameter]
+    lr           tensor.PosFloat
+    weight_decay types.NonNegFloat
 }
 
 impl SGD {
     pub fn new(
-        params ParamGroup = ParamGroup.empty(),
-        lr PosFloat = 0.01,
-        weight_decay NonNegFloat = 0.0,
+        params autograd.ParamGroup = autograd.ParamGroup.empty(),
+        lr tensor.PosFloat = 0.01,
+        weight_decay types.NonNegFloat = 0.0,
     ) SGD {
         SGD {
             params = params.items,
@@ -384,7 +384,7 @@ impl SGD {
         }
     }
 
-    pub fn add_params(inout self, group ParamGroup) {
+    pub fn add_params(inout self, group autograd.ParamGroup) {
         var i = 0
         while i < len(group.items) {
             let p = group.items[i]
@@ -407,8 +407,8 @@ impl SGD {
         var i = 0
         while i < len(self.params) {
             var pd = mutex_get(self.params[i].cell)
-            let wd NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
-            sgd_step(pd.data, pd.grad, self.lr, wd)
+            let wd types.NonNegFloat = if pd.rows == 1 { 0.0 } else { self.weight_decay }
+            tensor.sgd_step(pd.data, pd.grad, self.lr, wd)
             let _ = mutex_set(self.params[i].cell, pd)
             i += 1
         }
@@ -418,14 +418,14 @@ impl SGD {
 /// Verified PyTorch-style AMP Dynamic Loss Scaler (`nn.GradScaler`):
 /// `current_scale: PosFloat` statically guarantees unscaling `grad / scale` can NEVER divide by zero or produce NaN!
 pub record GradScaler {
-    current_scale  PosFloat
-    growth_factor  PosFloat
-    backoff_factor PosFloat
-    growth_steps   Positive
-    steps_since    NonNegative
+    current_scale  tensor.PosFloat
+    growth_factor  tensor.PosFloat
+    backoff_factor tensor.PosFloat
+    growth_steps   types.Positive
+    steps_since    types.NonNegative
 }
 
-fn unscale_param_list(params List[Parameter], cur_scale PosFloat) Bool {
+fn unscale_param_list(params List[autograd.Parameter], cur_scale tensor.PosFloat) Bool {
     let inv = 1.0 / cur_scale
     var overflow = false
     var i = 0
@@ -446,10 +446,10 @@ fn unscale_param_list(params List[Parameter], cur_scale PosFloat) Bool {
 
 impl GradScaler {
     pub pure fn new(
-        init_scale PosFloat = 1024.0,
-        growth_factor PosFloat = 2.0,
-        backoff_factor PosFloat = 0.5,
-        growth_steps Positive = 8,
+        init_scale tensor.PosFloat = 1024.0,
+        growth_factor tensor.PosFloat = 2.0,
+        backoff_factor tensor.PosFloat = 0.5,
+        growth_steps types.Positive = 8,
     ) GradScaler {
         GradScaler {
             current_scale = init_scale,
@@ -460,12 +460,12 @@ impl GradScaler {
         }
     }
 
-    pub pure fn get_scale(self) PosFloat {
+    pub pure fn get_scale(self) tensor.PosFloat {
         self.current_scale
     }
 
     /// Scales a loss tensor by `self.current_scale` prior to `backward()`.
-    pub fn scale(self, loss GradTensor) GradTensor
+    pub fn scale(self, loss autograd.GradTensor) autograd.GradTensor
         ensures result.rows == loss.rows && result.cols == loss.cols
     {
         loss.scale(self.current_scale)
@@ -474,13 +474,13 @@ impl GradScaler {
     /// Unscales gradients across `opt.params`, skips on any non-finite overflow (backing off scale),
     /// otherwise commits `opt.step()` and grows the scale after `growth_steps` clean steps.
     pub fn step(inout self, inout opt AdamW) Bool {
-        let cur_s PosFloat = if self.current_scale > 0.0 && is_finite(self.current_scale) { self.current_scale } else { 1024.0 }
-        let gf PosFloat = if self.growth_factor > 0.0 && is_finite(self.growth_factor) { self.growth_factor } else { 2.0 }
-        let bf PosFloat = if self.backoff_factor > 0.0 && is_finite(self.backoff_factor) { self.backoff_factor } else { 0.5 }
+        let cur_s tensor.PosFloat = if self.current_scale > 0.0 && is_finite(self.current_scale) { self.current_scale } else { 1024.0 }
+        let gf tensor.PosFloat = if self.growth_factor > 0.0 && is_finite(self.growth_factor) { self.growth_factor } else { 2.0 }
+        let bf tensor.PosFloat = if self.backoff_factor > 0.0 && is_finite(self.backoff_factor) { self.backoff_factor } else { 0.5 }
         if !unscale_param_list(opt.params, cur_s) {
             opt.zero_grad()
             let next_s = cur_s * bf
-            let safe_s PosFloat = if next_s > 0.0 && is_finite(next_s) { next_s } else { cur_s }
+            let safe_s tensor.PosFloat = if next_s > 0.0 && is_finite(next_s) { next_s } else { cur_s }
             mutate self {
                 self.current_scale = safe_s
                 self.steps_since = 0
@@ -491,7 +491,7 @@ impl GradScaler {
         let next_steps = self.steps_since + 1
         if next_steps >= self.growth_steps {
             let next_s = cur_s * gf
-            let safe_s PosFloat = if next_s > 0.0 && next_s < 65536.0 && is_finite(next_s) { next_s } else { cur_s }
+            let safe_s tensor.PosFloat = if next_s > 0.0 && next_s < 65536.0 && is_finite(next_s) { next_s } else { cur_s }
             mutate self {
                 self.current_scale = safe_s
                 self.steps_since = 0
@@ -506,13 +506,13 @@ impl GradScaler {
 
     /// Overloaded AMP unscale + step for `SGD` optimizer.
     pub fn step(inout self, inout opt SGD) Bool {
-        let cur_s PosFloat = if self.current_scale > 0.0 && is_finite(self.current_scale) { self.current_scale } else { 1024.0 }
-        let gf PosFloat = if self.growth_factor > 0.0 && is_finite(self.growth_factor) { self.growth_factor } else { 2.0 }
-        let bf PosFloat = if self.backoff_factor > 0.0 && is_finite(self.backoff_factor) { self.backoff_factor } else { 0.5 }
+        let cur_s tensor.PosFloat = if self.current_scale > 0.0 && is_finite(self.current_scale) { self.current_scale } else { 1024.0 }
+        let gf tensor.PosFloat = if self.growth_factor > 0.0 && is_finite(self.growth_factor) { self.growth_factor } else { 2.0 }
+        let bf tensor.PosFloat = if self.backoff_factor > 0.0 && is_finite(self.backoff_factor) { self.backoff_factor } else { 0.5 }
         if !unscale_param_list(opt.params, cur_s) {
             opt.zero_grad()
             let next_s = cur_s * bf
-            let safe_s PosFloat = if next_s > 0.0 && is_finite(next_s) { next_s } else { cur_s }
+            let safe_s tensor.PosFloat = if next_s > 0.0 && is_finite(next_s) { next_s } else { cur_s }
             mutate self {
                 self.current_scale = safe_s
                 self.steps_since = 0
@@ -523,7 +523,7 @@ impl GradScaler {
         let next_steps = self.steps_since + 1
         if next_steps >= self.growth_steps {
             let next_s = cur_s * gf
-            let safe_s PosFloat = if next_s > 0.0 && next_s < 65536.0 && is_finite(next_s) { next_s } else { cur_s }
+            let safe_s tensor.PosFloat = if next_s > 0.0 && next_s < 65536.0 && is_finite(next_s) { next_s } else { cur_s }
             mutate self {
                 self.current_scale = safe_s
                 self.steps_since = 0

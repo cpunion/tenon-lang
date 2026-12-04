@@ -1,7 +1,7 @@
 // Taut Standard Library — Layer 0: std/core/ops.taut
 // Foundational interfaces (`Display`, `Hash`, `Writer`) and O(1) OOP container methods (`List[T]`, `Option[T]`, `Result[T, E]`).
 
-import "std/core/types.taut"
+import std.core.types
 
 pub interface Display {
     pure fn display(self) Text
@@ -12,7 +12,7 @@ pub interface Eq {
 }
 
 pub interface Hash {
-    pure fn hash(self) NonNegative
+    pure fn hash(self) types.NonNegative
 }
 
 /// Additive zero identity interface (ADR-0004 generic refinements).
@@ -337,7 +337,7 @@ impl Eq for Float {
 }
 
 impl Hash for Int {
-    pub pure fn hash(self) NonNegative {
+    pub pure fn hash(self) types.NonNegative {
         var h = self
         h = (h ^ (h >> 30)) * 490278349
         h = (h ^ (h >> 27)) * 16777619
@@ -347,14 +347,14 @@ impl Hash for Int {
 }
 
 impl Hash for Bool {
-    pub pure fn hash(self) NonNegative {
+    pub pure fn hash(self) types.NonNegative {
         if self { 1 } else { 0 }
     }
 }
 
 impl Hash for Text {
     /// 63-bit FNV-1a + SplitMix avalanche finalizer (pure Taut, zero heap allocation).
-    pub pure fn hash(self) NonNegative {
+    pub pure fn hash(self) types.NonNegative {
         let n = len(self)
         var h = 2166136261
         var i = 0
@@ -369,7 +369,7 @@ impl Hash for Text {
 }
 
 impl Hash for Float {
-    pub pure fn hash(self) NonNegative {
+    pub pure fn hash(self) types.NonNegative {
         var h = float_bits(self)
         h = (h ^ (h >> 30)) * 490278349
         h = (h ^ (h >> 27)) * 16777619
@@ -413,7 +413,7 @@ impl Float {
 pub interface Writer {
     fn write_str(inout self, s Text) Int
         ensures result >= 0
-    fn write_byte(inout self, b ByteVal) Int
+    fn write_byte(inout self, b types.ByteVal) Int
         ensures result >= 0
     fn write_line(inout self, s Text) Int {
         let a = self.write_str(s)
@@ -433,11 +433,11 @@ pub interface ByteWriter {
 }
 
 impl[T] List[T] {
-    pub pure fn filled(count NonNegative, init T) List[T] {
+    pub pure fn filled(count types.NonNegative, init T) List[T] {
         list_filled(count, init)
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         len(self)
     }
 
@@ -445,14 +445,14 @@ impl[T] List[T] {
         len(self) == 0
     }
 
-    pub pure fn get(self, idx NonNegative) Option[T] {
+    pub pure fn get(self, idx types.NonNegative) Option[T] {
         if idx >= len(self) {
             return None
         }
         Some(self[idx])
     }
 
-    pub pure fn set(inout self, idx NonNegative, item T) Bool {
+    pub pure fn set(inout self, idx types.NonNegative, item T) Bool {
         if idx >= len(self) {
             return false
         }
@@ -547,29 +547,29 @@ impl[T] List[T] {
         None
     }
 
-    pub pure fn find_index(self, pred fn(T) Bool) Option[NonNegative] {
+    pub pure fn find_index(self, pred fn(T) Bool) Option[types.NonNegative] {
         let n = len(self)
         var i = 0
         while i < n {
             if pred(self[i]) {
-                return Some(clamp_non_neg(i))
+                return Some(types.clamp_non_neg(i))
             }
             i += 1
         }
         None
     }
 
-    pub pure fn count_by(self, pred fn(T) Bool) NonNegative {
+    pub pure fn count_by(self, pred fn(T) Bool) types.NonNegative {
         var c = 0
         for x in self {
             if pred(x) {
                 c += 1
             }
         }
-        clamp_non_neg(c)
+        types.clamp_non_neg(c)
     }
 
-    pub pure fn swap(inout self, i NonNegative, j NonNegative) Bool {
+    pub pure fn swap(inout self, i types.NonNegative, j types.NonNegative) Bool {
         let n = len(self)
         if i >= n || j >= n {
             return false
@@ -608,7 +608,7 @@ impl[T] List[T] {
         out
     }
 
-    pub pure fn slice(self, start NonNegative, end NonNegative) List[T] {
+    pub pure fn slice(self, start types.NonNegative, end types.NonNegative) List[T] {
         let n = len(self)
         let s = if start > n { n } else { start }
         let e = if end > n { n } else { end }
@@ -621,11 +621,11 @@ impl[T] List[T] {
         out
     }
 
-    pub pure fn take(self, count NonNegative) List[T] {
+    pub pure fn take(self, count types.NonNegative) List[T] {
         self.slice(0, count)
     }
 
-    pub pure fn skip(self, count NonNegative) List[T] {
+    pub pure fn skip(self, count types.NonNegative) List[T] {
         self.slice(count, len(self))
     }
 

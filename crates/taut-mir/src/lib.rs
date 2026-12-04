@@ -376,7 +376,8 @@ struct FnLowerer<'a> {
     fn_ret_types: &'a BTreeMap<String, MirType>,
     fn_ret_int_specs: &'a BTreeMap<String, (u8, bool)>,
     fn_ret_records: &'a BTreeMap<String, String>,
-    fn_overloads: &'a BTreeMap<String, Vec<(String, Vec<MirType>)>>,
+    fn_overloads: &'a BTreeMap<String, Vec<(String, Vec<MirType>, Option<MirType>)>>,
+    fn_variadic: &'a BTreeMap<String, (usize, MirType)>,
     const_values: &'a BTreeMap<String, MirConst>,
     /// Maps unqualified variant name (e.g. `Takeover`, `TermNone`, `Ok`) or qualified
     /// `Enum.Variant` to `(enum_name, arity)`.
@@ -421,7 +422,8 @@ impl<'a> FnLowerer<'a> {
         fn_ret_types: &'a BTreeMap<String, MirType>,
         fn_ret_int_specs: &'a BTreeMap<String, (u8, bool)>,
         fn_ret_records: &'a BTreeMap<String, String>,
-        fn_overloads: &'a BTreeMap<String, Vec<(String, Vec<MirType>)>>,
+        fn_overloads: &'a BTreeMap<String, Vec<(String, Vec<MirType>, Option<MirType>)>>,
+    fn_variadic: &'a BTreeMap<String, (usize, MirType)>,
         const_values: &'a BTreeMap<String, MirConst>,
         enum_variants: &'a BTreeMap<String, (String, usize)>,
         known_type_names: &'a BTreeSet<String>,
@@ -450,6 +452,7 @@ impl<'a> FnLowerer<'a> {
             fn_ret_int_specs,
             fn_ret_records,
             fn_overloads,
+            fn_variadic,
             const_values,
             enum_variants,
             known_type_names,
@@ -1647,16 +1650,34 @@ impl<'a> FnLowerer<'a> {
                 }
                 let cname = if let Some(ref s) = raw_ident {
                     if let Some(ov_list) = self.fn_overloads.get(s) {
+                        // Prefer exact non-variadic matches over variadic matches
                         ov_list
                             .iter()
-                            .find(|(_, ptys)| {
-                                ptys.len() == arg_tys.len()
+                            .find(|(_, ptys, var_ty)| {
+                                var_ty.is_none()
+                                    && ptys.len() == arg_tys.len()
                                     && ptys.iter().zip(arg_tys.iter()).all(|(p, a)| {
                                         *p == *a || *p == MirType::Any || *a == MirType::Any
                                     })
                             })
-                            .or_else(|| ov_list.iter().find(|(_, ptys)| ptys.len() == arg_tys.len()))
-                            .map(|(m, _)| m.clone())
+                            .or_else(|| {
+                                ov_list.iter().find(|(_, ptys, var_ty)| {
+                                    if let Some(vt) = var_ty {
+                                        arg_tys.len() >= ptys.len()
+                                            && ptys.iter().zip(arg_tys.iter()).all(|(p, a)| {
+                                                *p == *a || *p == MirType::Any || *a == MirType::Any
+                                            })
+                                            && arg_tys[ptys.len()..].iter().all(|a| {
+                                                *vt == *a || *vt == MirType::Any || *a == MirType::Any
+                                            })
+                                    } else {
+                                        false
+                                    }
+                                })
+                            })
+                            .or_else(|| ov_list.iter().find(|(_, ptys, v)| v.is_none() && ptys.len() == arg_tys.len()))
+                            .or_else(|| ov_list.iter().find(|(_, ptys, v)| v.is_some() && arg_tys.len() >= ptys.len()))
+                            .map(|(m, _, _)| m.clone())
                             .unwrap_or_else(|| s.clone())
                     } else {
                         s.clone()
@@ -1664,6 +1685,19 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     "<indirect>".into()
                 };
+                if raw_ident.is_some() {
+                    if let Some(&(fixed_n, _)) = self.fn_variadic.get(&cname) {
+                        if avs.len() >= fixed_n {
+                            let tail = avs.split_off(fixed_n);
+                            let pack_v = self.fresh_val(MirType::Any);
+                            self.emit(MirInst::AllocList {
+                                dst: pack_v,
+                                elems: tail,
+                            });
+                            avs.push(pack_v);
+                        }
+                    }
+                }
                 let ret_ty = if raw_ident.is_some() {
                     self.fn_ret_types
                         .get(&cname)
@@ -2973,9 +3007,6 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
     let mut fn_ret_types: BTreeMap<String, MirType> = BTreeMap::new();
     for int_bi in [
         "len",
-        "min",
-        "max",
-        "abs",
         "wrapping_add",
         "wrapping_sub",
         "wrapping_mul",
@@ -2988,27 +3019,38 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
     fn_ret_types.insert("print".into(), MirType::Unit);
     let mut fn_ret_int_specs: BTreeMap<String, (u8, bool)> = BTreeMap::new();
     let mut fn_ret_records: BTreeMap<String, String> = BTreeMap::new();
-    let mut fn_overloads: BTreeMap<String, Vec<(String, Vec<MirType>)>> = BTreeMap::new();
+    let mut fn_overloads: BTreeMap<String, Vec<(String, Vec<MirType>, Option<MirType>)>> =
+        BTreeMap::new();
+    let mut fn_variadic: BTreeMap<String, (usize, MirType)> = BTreeMap::new();
     for item in &program.items {
         match item {
             Item::Fn(f) => {
                 let is_ov = fn_name_counts.get(&f.name).copied().unwrap_or(0) > 1;
+                let has_var = f.params.last().is_some_and(|p| p.is_variadic);
+                let fixed_n = if has_var { f.params.len() - 1 } else { f.params.len() };
+                let var_elem_ty = if has_var {
+                    Some(resolve_mir_type(&f.params[fixed_n].ty, &aliases))
+                } else {
+                    None
+                };
                 let mir_name = if is_ov {
                     let sig = overload_sig_key(&f.params, &f.type_params, &full_type_aliases);
                     let m = mangled_overload_name(&f.name, &sig);
-                    let ptys: Vec<MirType> = f
-                        .params
+                    let ptys: Vec<MirType> = f.params[..fixed_n]
                         .iter()
                         .map(|p| resolve_mir_type(&p.ty, &aliases))
                         .collect();
                     fn_overloads
                         .entry(f.name.clone())
                         .or_default()
-                        .push((m.clone(), ptys));
+                        .push((m.clone(), ptys, var_elem_ty));
                     m
                 } else {
                     f.name.clone()
                 };
+                if let Some(vt) = var_elem_ty {
+                    fn_variadic.insert(mir_name.clone(), (fixed_n, vt));
+                }
                 let rt = f
                     .ret_ty
                     .as_ref()
@@ -3114,6 +3156,7 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
             &fn_ret_int_specs,
             &fn_ret_records,
             &fn_overloads,
+            &fn_variadic,
             &const_values,
             &enum_variants,
             &known_type_names,
@@ -3121,11 +3164,14 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
         );
         let mut param_types = Vec::with_capacity(f.params.len());
         for p in &f.params {
-            let pty = resolve_mir_type(&p.ty, &aliases);
+            let eff_ty = p.effective_type();
+            let pty = resolve_mir_type(&eff_ty, &aliases);
             param_types.push(pty);
             let slot = lowerer.alloc_local_slot(&p.name, pty);
-            if let Some(spec) = resolve_int_cast_spec(&p.ty, &aliases, &refined_aliases) {
-                lowerer.local_int_specs.insert(slot.clone(), spec);
+            if !p.is_variadic {
+                if let Some(spec) = resolve_int_cast_spec(&p.ty, &aliases, &refined_aliases) {
+                    lowerer.local_int_specs.insert(slot.clone(), spec);
+                }
             }
             if p.name == "self" {
                 if let Some(sr) = &self_record_ty {
@@ -3133,8 +3179,10 @@ fn lower_program_core(program: &Program, hints: &MirProofHints, run_opts: bool) 
                         lowerer.local_records.insert(slot.clone(), sr.clone());
                     }
                 }
-            } else if let Some(rn) = resolve_record_name_ty(&p.ty, &aliases, &known_records) {
-                lowerer.local_records.insert(slot, rn);
+            } else if !p.is_variadic {
+                if let Some(rn) = resolve_record_name_ty(&p.ty, &aliases, &known_records) {
+                    lowerer.local_records.insert(slot, rn);
+                }
             }
             if p.is_inout {
                 lowerer.non_movable.insert(p.name.clone());

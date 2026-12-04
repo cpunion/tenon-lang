@@ -14,22 +14,22 @@
 //   - Compile-time verified `@linear` VRAM/Pipeline/KV-Cache ownership (`live_objects == 0`)
 //   - Exact CPU FP32 reference forward pass for numerical equivalence validation!
 
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
-import "std/gpu/metal/gpu.taut"
-import "std/gpu/metal/mps.taut"
-import "std/nn/safetensors.taut"
+import std.core.types
+import std.gpu.tensor
+import std.gpu.metal.gpu
+import std.gpu.metal.mps
+import std.nn.safetensors
 
 /// Compile-time refined Transformer architecture configuration (supports MHA & GQA!).
 pub record TransformerConfig {
-    vocab_size  Positive
-    d_model     Positive
-    n_layers    Positive
-    n_heads     Positive
-    n_kv_heads  Positive
-    d_head      Positive
-    d_ff        Positive
-    max_seq_len Positive
+    vocab_size  types.Positive
+    d_model     types.Positive
+    n_layers    types.Positive
+    n_heads     types.Positive
+    n_kv_heads  types.Positive
+    d_head      types.Positive
+    d_ff        types.Positive
+    max_seq_len types.Positive
 }
 
 // =========================================================================
@@ -344,24 +344,24 @@ pub fn transformer_export_safetensors(w TransformerWeightsF16) Bytes {
         w.tok_emb, w.norm1_w, w.wq, w.wk, w.wv, w.wo,
         w.norm2_w, w.w_gate, w.w_up, w.w_down, w.final_norm_w, w.lm_head_w,
     ]
-    safetensors_encode_f16(names, shapes, tensors)
+    safetensors.safetensors_encode_f16(names, shapes, tensors)
 }
 
 /// Zero-copy loads ALL Transformer FP16 weights back from `.safetensors` bytes!
 pub fn transformer_load_safetensors(cfg TransformerConfig, raw Bytes) Result[TransformerWeightsF16, Text] {
-    let sf = safetensors_parse(raw)?
-    let tok_emb = safetensors_get_f16(sf, "tok_emb")?
-    let norm1_w = safetensors_get_f16(sf, "norm1_w")?
-    let wq = safetensors_get_f16(sf, "wq")?
-    let wk = safetensors_get_f16(sf, "wk")?
-    let wv = safetensors_get_f16(sf, "wv")?
-    let wo = safetensors_get_f16(sf, "wo")?
-    let norm2_w = safetensors_get_f16(sf, "norm2_w")?
-    let w_gate = safetensors_get_f16(sf, "w_gate")?
-    let w_up = safetensors_get_f16(sf, "w_up")?
-    let w_down = safetensors_get_f16(sf, "w_down")?
-    let final_norm_w = safetensors_get_f16(sf, "final_norm_w")?
-    let lm_head_w = safetensors_get_f16(sf, "lm_head_w")?
+    let sf = safetensors.safetensors_parse(raw)?
+    let tok_emb = safetensors.safetensors_get_f16(sf, "tok_emb")?
+    let norm1_w = safetensors.safetensors_get_f16(sf, "norm1_w")?
+    let wq = safetensors.safetensors_get_f16(sf, "wq")?
+    let wk = safetensors.safetensors_get_f16(sf, "wk")?
+    let wv = safetensors.safetensors_get_f16(sf, "wv")?
+    let wo = safetensors.safetensors_get_f16(sf, "wo")?
+    let norm2_w = safetensors.safetensors_get_f16(sf, "norm2_w")?
+    let w_gate = safetensors.safetensors_get_f16(sf, "w_gate")?
+    let w_up = safetensors.safetensors_get_f16(sf, "w_up")?
+    let w_down = safetensors.safetensors_get_f16(sf, "w_down")?
+    let final_norm_w = safetensors.safetensors_get_f16(sf, "final_norm_w")?
+    let lm_head_w = safetensors.safetensors_get_f16(sf, "lm_head_w")?
     Ok(TransformerWeightsF16 {
         cfg = cfg,
         tok_emb = tok_emb, norm1_w = norm1_w, wq = wq, wk = wk, wv = wv, wo = wo,
@@ -381,49 +381,49 @@ pub record MpsTransformer {
     cfg          TransformerConfig
     kv_pos       Int
     // Weight VRAM buffers (2-byte FP16)
-    b_tok_emb    GpuBuffer
-    b_norm1      GpuBuffer
-    b_wq         GpuBuffer
-    b_wk         GpuBuffer
-    b_wv         GpuBuffer
-    b_wo         GpuBuffer
-    b_norm2      GpuBuffer
-    b_w_gate     GpuBuffer
-    b_w_up       GpuBuffer
-    b_w_down     GpuBuffer
-    b_final_norm GpuBuffer
-    b_lm_head    GpuBuffer
+    b_tok_emb    gpu.GpuBuffer
+    b_norm1      gpu.GpuBuffer
+    b_wq         gpu.GpuBuffer
+    b_wk         gpu.GpuBuffer
+    b_wv         gpu.GpuBuffer
+    b_wo         gpu.GpuBuffer
+    b_norm2      gpu.GpuBuffer
+    b_w_gate     gpu.GpuBuffer
+    b_w_up       gpu.GpuBuffer
+    b_w_down     gpu.GpuBuffer
+    b_final_norm gpu.GpuBuffer
+    b_lm_head    gpu.GpuBuffer
     // KV-Cache VRAM buffers: [n_layers, n_kv_heads, max_seq_len, d_head] (2-byte FP16)
-    b_k_cache    GpuBuffer
-    b_v_cache    GpuBuffer
+    b_k_cache    gpu.GpuBuffer
+    b_v_cache    gpu.GpuBuffer
     // Reusable scratch VRAM (ZERO allocs during prefill & decode!)
-    b_tok_ids    GpuBuffer
-    b_x          GpuBuffer
-    b_norm       GpuBuffer
-    b_q          GpuBuffer
-    b_k          GpuBuffer
-    b_v          GpuBuffer
-    b_q_heads    GpuBuffer
-    b_scores     GpuBuffer
-    b_probs      GpuBuffer
-    b_ctx_heads  GpuBuffer
-    b_ctx_flat   GpuBuffer
-    b_delta      GpuBuffer
-    b_gate       GpuBuffer
-    b_up         GpuBuffer
-    b_ffn        GpuBuffer
-    b_logits     GpuBuffer
-    b_params     GpuBuffer
+    b_tok_ids    gpu.GpuBuffer
+    b_x          gpu.GpuBuffer
+    b_norm       gpu.GpuBuffer
+    b_q          gpu.GpuBuffer
+    b_k          gpu.GpuBuffer
+    b_v          gpu.GpuBuffer
+    b_q_heads    gpu.GpuBuffer
+    b_scores     gpu.GpuBuffer
+    b_probs      gpu.GpuBuffer
+    b_ctx_heads  gpu.GpuBuffer
+    b_ctx_flat   gpu.GpuBuffer
+    b_delta      gpu.GpuBuffer
+    b_gate       gpu.GpuBuffer
+    b_up         gpu.GpuBuffer
+    b_ffn        gpu.GpuBuffer
+    b_logits     gpu.GpuBuffer
+    b_params     gpu.GpuBuffer
     // Compiled Metal pipelines (from `gpu_embedded_msl()`, zero external shader files!)
-    p_embed      GpuComputePipeline
-    p_rmsnorm    GpuComputePipeline
-    p_rope       GpuComputePipeline
-    p_to_heads   GpuComputePipeline
-    p_kv_write   GpuComputePipeline
-    p_mask       GpuComputePipeline
-    p_from_heads GpuComputePipeline
-    p_swiglu     GpuComputePipeline
-    p_res_add    GpuComputePipeline
+    p_embed      gpu.GpuComputePipeline
+    p_rmsnorm    gpu.GpuComputePipeline
+    p_rope       gpu.GpuComputePipeline
+    p_to_heads   gpu.GpuComputePipeline
+    p_kv_write   gpu.GpuComputePipeline
+    p_mask       gpu.GpuComputePipeline
+    p_from_heads gpu.GpuComputePipeline
+    p_swiglu     gpu.GpuComputePipeline
+    p_res_add    gpu.GpuComputePipeline
 }
 
 impl MpsTransformer {
@@ -442,46 +442,46 @@ impl MpsTransformer {
         MpsTransformer {
             cfg = c,
             kv_pos = 0,
-            b_tok_emb = GpuBuffer.from_f16_list(w.tok_emb),
-            b_norm1 = GpuBuffer.from_f16_list(w.norm1_w),
-            b_wq = GpuBuffer.from_f16_list(w.wq),
-            b_wk = GpuBuffer.from_f16_list(w.wk),
-            b_wv = GpuBuffer.from_f16_list(w.wv),
-            b_wo = GpuBuffer.from_f16_list(w.wo),
-            b_norm2 = GpuBuffer.from_f16_list(w.norm2_w),
-            b_w_gate = GpuBuffer.from_f16_list(w.w_gate),
-            b_w_up = GpuBuffer.from_f16_list(w.w_up),
-            b_w_down = GpuBuffer.from_f16_list(w.w_down),
-            b_final_norm = GpuBuffer.from_f16_list(w.final_norm_w),
-            b_lm_head = GpuBuffer.from_f16_list(w.lm_head_w),
-            b_k_cache = GpuBuffer.uninit(if kv_bytes > 0 { kv_bytes } else { 16 }),
-            b_v_cache = GpuBuffer.uninit(if kv_bytes > 0 { kv_bytes } else { 16 }),
-            b_tok_ids = GpuBuffer.uninit(if max_t * 4 > 0 { max_t * 4 } else { 16 }),
-            b_x = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_norm = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_q = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_k = GpuBuffer.uninit(if kv_act_bytes > 0 { kv_act_bytes } else { 16 }),
-            b_v = GpuBuffer.uninit(if kv_act_bytes > 0 { kv_act_bytes } else { 16 }),
-            b_q_heads = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_scores = GpuBuffer.uninit(if score_bytes > 0 { score_bytes } else { 16 }),
-            b_probs = GpuBuffer.uninit(if score_bytes > 0 { score_bytes } else { 16 }),
-            b_ctx_heads = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_ctx_flat = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_delta = GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
-            b_gate = GpuBuffer.uninit(if ffn_bytes > 0 { ffn_bytes } else { 16 }),
-            b_up = GpuBuffer.uninit(if ffn_bytes > 0 { ffn_bytes } else { 16 }),
-            b_ffn = GpuBuffer.uninit(if ffn_bytes > 0 { ffn_bytes } else { 16 }),
-            b_logits = GpuBuffer.uninit(if logit_bytes > 0 { logit_bytes } else { 16 }),
-            b_params = GpuBuffer.uninit(4096 * 16),
-            p_embed = GpuComputePipeline.compile_msl(msl, "tf_embed_lookup_f16"),
-            p_rmsnorm = GpuComputePipeline.compile_msl(msl, "tf_rmsnorm_f16"),
-            p_rope = GpuComputePipeline.compile_msl(msl, "tf_rope_f16"),
-            p_to_heads = GpuComputePipeline.compile_msl(msl, "tf_transpose_to_heads_f16"),
-            p_kv_write = GpuComputePipeline.compile_msl(msl, "tf_kv_cache_write_f16"),
-            p_mask = GpuComputePipeline.compile_msl(msl, "tf_causal_mask_f16"),
-            p_from_heads = GpuComputePipeline.compile_msl(msl, "tf_transpose_from_heads_f16"),
-            p_swiglu = GpuComputePipeline.compile_msl(msl, "tf_swiglu_f16"),
-            p_res_add = GpuComputePipeline.compile_msl(msl, "tf_residual_add_f16"),
+            b_tok_emb = gpu.GpuBuffer.from_f16_list(w.tok_emb),
+            b_norm1 = gpu.GpuBuffer.from_f16_list(w.norm1_w),
+            b_wq = gpu.GpuBuffer.from_f16_list(w.wq),
+            b_wk = gpu.GpuBuffer.from_f16_list(w.wk),
+            b_wv = gpu.GpuBuffer.from_f16_list(w.wv),
+            b_wo = gpu.GpuBuffer.from_f16_list(w.wo),
+            b_norm2 = gpu.GpuBuffer.from_f16_list(w.norm2_w),
+            b_w_gate = gpu.GpuBuffer.from_f16_list(w.w_gate),
+            b_w_up = gpu.GpuBuffer.from_f16_list(w.w_up),
+            b_w_down = gpu.GpuBuffer.from_f16_list(w.w_down),
+            b_final_norm = gpu.GpuBuffer.from_f16_list(w.final_norm_w),
+            b_lm_head = gpu.GpuBuffer.from_f16_list(w.lm_head_w),
+            b_k_cache = gpu.GpuBuffer.uninit(if kv_bytes > 0 { kv_bytes } else { 16 }),
+            b_v_cache = gpu.GpuBuffer.uninit(if kv_bytes > 0 { kv_bytes } else { 16 }),
+            b_tok_ids = gpu.GpuBuffer.uninit(if max_t * 4 > 0 { max_t * 4 } else { 16 }),
+            b_x = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_norm = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_q = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_k = gpu.GpuBuffer.uninit(if kv_act_bytes > 0 { kv_act_bytes } else { 16 }),
+            b_v = gpu.GpuBuffer.uninit(if kv_act_bytes > 0 { kv_act_bytes } else { 16 }),
+            b_q_heads = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_scores = gpu.GpuBuffer.uninit(if score_bytes > 0 { score_bytes } else { 16 }),
+            b_probs = gpu.GpuBuffer.uninit(if score_bytes > 0 { score_bytes } else { 16 }),
+            b_ctx_heads = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_ctx_flat = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_delta = gpu.GpuBuffer.uninit(if act_bytes > 0 { act_bytes } else { 16 }),
+            b_gate = gpu.GpuBuffer.uninit(if ffn_bytes > 0 { ffn_bytes } else { 16 }),
+            b_up = gpu.GpuBuffer.uninit(if ffn_bytes > 0 { ffn_bytes } else { 16 }),
+            b_ffn = gpu.GpuBuffer.uninit(if ffn_bytes > 0 { ffn_bytes } else { 16 }),
+            b_logits = gpu.GpuBuffer.uninit(if logit_bytes > 0 { logit_bytes } else { 16 }),
+            b_params = gpu.GpuBuffer.uninit(4096 * 16),
+            p_embed = gpu.GpuComputePipeline.compile_msl(msl, "tf_embed_lookup_f16"),
+            p_rmsnorm = gpu.GpuComputePipeline.compile_msl(msl, "tf_rmsnorm_f16"),
+            p_rope = gpu.GpuComputePipeline.compile_msl(msl, "tf_rope_f16"),
+            p_to_heads = gpu.GpuComputePipeline.compile_msl(msl, "tf_transpose_to_heads_f16"),
+            p_kv_write = gpu.GpuComputePipeline.compile_msl(msl, "tf_kv_cache_write_f16"),
+            p_mask = gpu.GpuComputePipeline.compile_msl(msl, "tf_causal_mask_f16"),
+            p_from_heads = gpu.GpuComputePipeline.compile_msl(msl, "tf_transpose_from_heads_f16"),
+            p_swiglu = gpu.GpuComputePipeline.compile_msl(msl, "tf_swiglu_f16"),
+            p_res_add = gpu.GpuComputePipeline.compile_msl(msl, "tf_residual_add_f16"),
         }
     }
 
@@ -514,17 +514,17 @@ impl MpsTransformer {
             tids[ti] = tokens[ti] as UInt32
             ti += 1
         }
-        let _ = mps_upload_u32_at(self.b_tok_ids.handle, 0, tids)
+        let _ = mps.mps_upload_u32_at(self.b_tok_ids.handle, 0, tids)
 
         let ph = self.b_params.handle
         var slot = 0
 
         // Open ONE single Metal/MPS command buffer for ALL layers!
-        let batch = MpsBatch.begin()
+        let batch = mps.MpsBatch.begin()
 
         // 0. Embedding Lookup: tok_ids[T] -> b_x[T, D]
-        let _ = mps_write_params4(ph, slot, seq_len, d_model, c.vocab_size, 0)
-        let _ = mps_dispatch6(
+        let _ = mps.mps_write_params4(ph, slot, seq_len, d_model, c.vocab_size, 0)
+        let _ = mps.mps_dispatch6(
             self.p_embed.handle,
             self.b_tok_ids.handle, 0,
             self.b_tok_emb.handle, 0,
@@ -547,8 +547,8 @@ impl MpsTransformer {
             let kv_layer_off = layer * n_kv * max_t * d_head * 2
 
             // 1a. Pre-Attention RMSNorm: b_x -> b_norm
-            let _ = mps_write_params4(ph, slot, seq_len, d_model, 0, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, d_model, 0, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_rmsnorm.handle,
                 self.b_x.handle, 0,
                 self.b_norm1.handle, norm_off,
@@ -560,19 +560,19 @@ impl MpsTransformer {
             slot += 1
 
             // 1b. Q, K, V Linear Projections via Apple MPS FP16 Hardware GEMM!
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_norm.handle, 0, d_model,
                 self.b_wq.handle, wq_off, d_model,
                 self.b_q.handle, 0, d_model,
                 seq_len, d_model, d_model, false, true, 1.0, 0.0,
             )
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_norm.handle, 0, d_model,
                 self.b_wk.handle, wkv_off, d_model,
                 self.b_k.handle, 0, kv_dim,
                 seq_len, kv_dim, d_model, false, true, 1.0, 0.0,
             )
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_norm.handle, 0, d_model,
                 self.b_wv.handle, wkv_off, d_model,
                 self.b_v.handle, 0, kv_dim,
@@ -580,8 +580,8 @@ impl MpsTransformer {
             )
 
             // 1c. Rotary Positional Embeddings (RoPE) in-place on Q and K
-            let _ = mps_write_params4(ph, slot, seq_len, n_heads, d_head, start_pos)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, n_heads, d_head, start_pos)
+            let _ = mps.mps_dispatch6(
                 self.p_rope.handle,
                 self.b_q.handle, 0,
                 ph, slot * 16,
@@ -590,8 +590,8 @@ impl MpsTransformer {
             )
             slot += 1
 
-            let _ = mps_write_params4(ph, slot, seq_len, n_kv, d_head, start_pos)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, n_kv, d_head, start_pos)
+            let _ = mps.mps_dispatch6(
                 self.p_rope.handle,
                 self.b_k.handle, 0,
                 ph, slot * 16,
@@ -601,8 +601,8 @@ impl MpsTransformer {
             slot += 1
 
             // 1d. Transpose Q -> [H, T, Dh] & Write K, V -> KV-Cache [H_kv, max_seq, Dh]
-            let _ = mps_write_params4(ph, slot, seq_len, n_heads, d_head, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, n_heads, d_head, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_to_heads.handle,
                 self.b_q.handle, 0,
                 self.b_q_heads.handle, 0,
@@ -613,8 +613,8 @@ impl MpsTransformer {
             slot += 1
 
             let packed_pos_max = max_t * 65536 + start_pos
-            let _ = mps_write_params4(ph, slot, seq_len, n_kv, d_head, packed_pos_max)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, n_kv, d_head, packed_pos_max)
+            let _ = mps.mps_dispatch6(
                 self.p_kv_write.handle,
                 self.b_k.handle, 0,
                 self.b_k_cache.handle, kv_layer_off,
@@ -622,7 +622,7 @@ impl MpsTransformer {
                 0, 0, 0, 0, 0, 0,
                 seq_len * kv_dim, 1, 1,
             )
-            let _ = mps_dispatch6(
+            let _ = mps.mps_dispatch6(
                 self.p_kv_write.handle,
                 self.b_v.handle, 0,
                 self.b_v_cache.handle, kv_layer_off,
@@ -639,7 +639,7 @@ impl MpsTransformer {
             let q_mat_bytes = gq_rows * d_head * 2
             let kv_mat_bytes = max_t * d_head * 2
             let sc_mat_bytes = gq_rows * max_t * 2
-            let _ = mps_batched_gemm_f16_raw(
+            let _ = mps.mps_batched_gemm_f16_raw(
                 self.b_q_heads.handle, 0, d_head, q_mat_bytes,
                 self.b_k_cache.handle, kv_layer_off, d_head, kv_mat_bytes,
                 self.b_scores.handle, 0, max_t, sc_mat_bytes,
@@ -647,8 +647,8 @@ impl MpsTransformer {
             )
 
             // 1f. Strict Causal Lower-Triangular Mask across ALL `[n_heads * seq_len, max_t]`
-            let _ = mps_write_params4(ph, slot, seq_len, max_t, n_heads, start_pos)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, max_t, n_heads, start_pos)
+            let _ = mps.mps_dispatch6(
                 self.p_mask.handle,
                 self.b_scores.handle, 0,
                 ph, slot * 16,
@@ -659,12 +659,12 @@ impl MpsTransformer {
 
             // 1g. ONE SINGLE Hardware Apple `MPSMatrixSoftMax` across ALL `n_heads * seq_len` rows
             //     + ONE SINGLE 3D Batched MPS FP16 GEMM (`Probs @ V_cache`) for ALL `n_heads`!
-            let _ = mps_softmax_f16_raw(
+            let _ = mps.mps_softmax_f16_raw(
                 self.b_scores.handle, 0, max_t,
                 self.b_probs.handle, 0, max_t,
                 n_heads * seq_len, max_t,
             )
-            let _ = mps_batched_gemm_f16_raw(
+            let _ = mps.mps_batched_gemm_f16_raw(
                 self.b_probs.handle, 0, max_t, sc_mat_bytes,
                 self.b_v_cache.handle, kv_layer_off, d_head, kv_mat_bytes,
                 self.b_ctx_heads.handle, 0, d_head, q_mat_bytes,
@@ -672,8 +672,8 @@ impl MpsTransformer {
             )
 
             // 1h. Merge Heads -> O-Projection MPS FP16 GEMM -> Residual Add!
-            let _ = mps_write_params4(ph, slot, seq_len, n_heads, d_head, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, n_heads, d_head, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_from_heads.handle,
                 self.b_ctx_heads.handle, 0,
                 self.b_ctx_flat.handle, 0,
@@ -683,15 +683,15 @@ impl MpsTransformer {
             )
             slot += 1
 
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_ctx_flat.handle, 0, d_model,
                 self.b_wo.handle, wo_off, d_model,
                 self.b_delta.handle, 0, d_model,
                 seq_len, d_model, d_model, false, true, 1.0, 0.0,
             )
 
-            let _ = mps_write_params4(ph, slot, seq_len * d_model, 0, 0, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len * d_model, 0, 0, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_res_add.handle,
                 self.b_x.handle, 0,
                 self.b_delta.handle, 0,
@@ -702,8 +702,8 @@ impl MpsTransformer {
             slot += 1
 
             // 1i. Pre-FFN RMSNorm -> Gate/Up MPS FP16 GEMM -> Fused SwiGLU -> Down MPS FP16 GEMM -> Residual!
-            let _ = mps_write_params4(ph, slot, seq_len, d_model, 0, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len, d_model, 0, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_rmsnorm.handle,
                 self.b_x.handle, 0,
                 self.b_norm2.handle, norm_off,
@@ -714,21 +714,21 @@ impl MpsTransformer {
             )
             slot += 1
 
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_norm.handle, 0, d_model,
                 self.b_w_gate.handle, wff_in_off, d_model,
                 self.b_gate.handle, 0, d_ff,
                 seq_len, d_ff, d_model, false, true, 1.0, 0.0,
             )
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_norm.handle, 0, d_model,
                 self.b_w_up.handle, wff_in_off, d_model,
                 self.b_up.handle, 0, d_ff,
                 seq_len, d_ff, d_model, false, true, 1.0, 0.0,
             )
 
-            let _ = mps_write_params4(ph, slot, seq_len * d_ff, 0, 0, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len * d_ff, 0, 0, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_swiglu.handle,
                 self.b_gate.handle, 0,
                 self.b_up.handle, 0,
@@ -739,15 +739,15 @@ impl MpsTransformer {
             )
             slot += 1
 
-            let _ = mps_gemm_f16_raw(
+            let _ = mps.mps_gemm_f16_raw(
                 self.b_ffn.handle, 0, d_ff,
                 self.b_w_down.handle, wff_out_off, d_ff,
                 self.b_delta.handle, 0, d_model,
                 seq_len, d_model, d_ff, false, true, 1.0, 0.0,
             )
 
-            let _ = mps_write_params4(ph, slot, seq_len * d_model, 0, 0, 0)
-            let _ = mps_dispatch6(
+            let _ = mps.mps_write_params4(ph, slot, seq_len * d_model, 0, 0, 0)
+            let _ = mps.mps_dispatch6(
                 self.p_res_add.handle,
                 self.b_x.handle, 0,
                 self.b_delta.handle, 0,
@@ -761,8 +761,8 @@ impl MpsTransformer {
         }
 
         // 2. Final RMSNorm + LM Head MPS FP16 GEMM (compute logits for all T tokens!)
-        let _ = mps_write_params4(ph, slot, seq_len, d_model, 0, 0)
-        let _ = mps_dispatch6(
+        let _ = mps.mps_write_params4(ph, slot, seq_len, d_model, 0, 0)
+        let _ = mps.mps_dispatch6(
             self.p_rmsnorm.handle,
             self.b_x.handle, 0,
             self.b_final_norm.handle, 0,
@@ -771,7 +771,7 @@ impl MpsTransformer {
             0, 0, 0, 0,
             seq_len, 1, 1,
         )
-        let _ = mps_gemm_f16_raw(
+        let _ = mps.mps_gemm_f16_raw(
             self.b_norm.handle, 0, d_model,
             self.b_lm_head.handle, 0, d_model,
             self.b_logits.handle, 0, c.vocab_size,
@@ -785,7 +785,7 @@ impl MpsTransformer {
         // Read back the last token's logits `[vocab_size]` (2B FP16)
         let last_off = (seq_len - 1) * c.vocab_size * 2
         var logits List[Float16] = list_filled(c.vocab_size, 0.0 as Float16)
-        let _ = mps_download_f16_at(self.b_logits.handle, last_off, logits)
+        let _ = mps.mps_download_f16_at(self.b_logits.handle, last_off, logits)
         logits
     }
 

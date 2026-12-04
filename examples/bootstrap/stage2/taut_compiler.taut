@@ -5,10 +5,10 @@
 //
 // Feeds its emitted `.ll` directly to `clang -O3` to build & execute a native binary with ZERO Rust!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/os/io.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.os.io
 
 // =========================================================================
 // 1. Lexer
@@ -430,7 +430,7 @@ pure fn verify_expr_div(e S2Expr, env List[S2Interval], depth Int) Option[Text] 
             if b.op == "/" || b.op == "%" {
                 let riv = eval_expr_iv(b.right, env, depth - 1)
                 if riv.lo <= 0 && riv.hi >= 0 {
-                    return Some("E0401: unproved division by zero (divisor interval [" ++ int_to_text(riv.lo) ++ ".." ++ int_to_text(riv.hi) ++ "] contains 0)")
+                    return Some("E0401: unproved division by zero (divisor interval [" ++ text.int_to_text(riv.lo) ++ ".." ++ text.int_to_text(riv.hi) ++ "] contains 0)")
                 }
             }
             None
@@ -523,20 +523,20 @@ pub pure fn s2_verify_program(fns List[S2Fn]) Result[Int, Text] {
 // =========================================================================
 
 record IrGen {
-    tb       TextBuilder
+    tb       builder.TextBuilder
     reg_seq  Int
     lbl_seq  Int
     locals   List[Text]
 }
 
 pure fn ir_fresh_reg(inout g IrGen) Text {
-    let r = "%t" ++ int_to_text(g.reg_seq)
+    let r = "%t" ++ text.int_to_text(g.reg_seq)
     g.reg_seq = g.reg_seq + 1
     r
 }
 
 pure fn ir_fresh_lbl(inout g IrGen, prefix Text) Text {
-    let l = prefix ++ "_" ++ int_to_text(g.lbl_seq)
+    let l = prefix ++ "_" ++ text.int_to_text(g.lbl_seq)
     g.lbl_seq = g.lbl_seq + 1
     l
 }
@@ -553,7 +553,7 @@ pure fn ir_has_local(g IrGen, name Text) Bool {
 pure fn ir_emit_expr(inout g IrGen, e S2Expr, depth Int) Text {
     if depth <= 0 { return "0" }
     match e {
-        EInt(v) => int_to_text(v)
+        EInt(v) => text.int_to_text(v)
         EVar(nm) => {
             let dst = ir_fresh_reg(g)
             g.tb.push_str("  " ++ dst ++ " = load i64, ptr %var_" ++ nm ++ ", align 8\n")
@@ -566,7 +566,7 @@ pure fn ir_emit_expr(inout g IrGen, e S2Expr, depth Int) Text {
                 avals = push(avals, "i64 " ++ ir_emit_expr(g, c.args[i], depth - 1))
                 i += 1
             }
-            var arg_s = TextBuilder.new()
+            var arg_s = builder.TextBuilder.new()
             var j = 0
             while j < len(avals) {
                 if j > 0 { arg_s.push_str(", ") }
@@ -669,14 +669,14 @@ pure fn ir_emit_stmts(inout g IrGen, stmts List[S2Stmt], depth Int) Bool {
 pub pure fn s2_compile_to_llvm_ir(src Text) Result[Text, Text] {
     let fns = s2_parse_program(src)
     let _ = s2_verify_program(fns)?
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     tb.push_str("; Emitted by Taut Stage-2 Self-Hosting Pure-Taut Compiler (0% Rust!)\n")
     tb.push_str("declare i32 @printf(ptr, ...)\n")
     tb.push_str("@.fmt = private unnamed_addr constant [32 x i8] c\"Stage-2 Bootstrap Result: %lld\\0A\\00\"\n\n")
     var i = 0
     while i < len(fns) {
         let f = fns[i]
-        var pstr = TextBuilder.new()
+        var pstr = builder.TextBuilder.new()
         var pi = 0
         while pi < len(f.params) {
             if pi > 0 { pstr.push_str(", ") }
@@ -708,12 +708,12 @@ pub fn main() Int {
     match s2_compile_to_llvm_ir(sample_src) {
         Ok(ll) => {
             let _ = sys_write_file("/tmp/taut_stage2_out.ll", ll)
-            println("=== Taut Stage-2 Self-Hosting Pure-Taut Compiler (0% Rust) ===")
-            println("Verified & emitted LLVM IR (" ++ int_to_text(len(ll)) ++ " bytes) -> /tmp/taut_stage2_out.ll")
+            io.println("=== Taut Stage-2 Self-Hosting Pure-Taut Compiler (0% Rust) ===")
+            io.println("Verified & emitted LLVM IR (" ++ text.int_to_text(len(ll)) ++ " bytes) -> /tmp/taut_stage2_out.ll")
             0
         }
         Err(e) => {
-            println("Stage-2 Compile Error: " ++ e)
+            io.println("Stage-2 Compile Error: " ++ e)
             1
         }
     }

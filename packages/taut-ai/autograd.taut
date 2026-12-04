@@ -3,9 +3,9 @@
 // formally verified forward/backward passes (Linear, GELU, Softmax+CrossEntropy, MLP AdamW step),
 // and deterministic byte-level tokenization with zero heap leaks (Perceus RC live=0).
 
-import "std/core/types.taut"
-import "std/math/math.taut"
-import "std/gpu/tensor.taut"
+import std.core.types
+import std.math
+import std.gpu.tensor
 
 pub enum DeviceBackend {
     Cpu
@@ -30,13 +30,13 @@ pub pure fn backend_name(b DeviceBackend) Text {
 }
 
 pub record DeviceTensor {
-    rows    Positive
-    cols    Positive
+    rows    types.Positive
+    cols    types.Positive
     backend DeviceBackend
     data    List[Float]
 }
 
-pub pure fn device_tensor_zeros(rows Positive, cols Positive, backend DeviceBackend) DeviceTensor
+pub pure fn device_tensor_zeros(rows types.Positive, cols types.Positive, backend DeviceBackend) DeviceTensor
     ensures result.rows == rows && result.cols == cols && len(result.data) == rows * cols
 {
     let buf = list_filled(rows * cols, 0.0)
@@ -48,7 +48,7 @@ pub pure fn device_tensor_zeros(rows Positive, cols Positive, backend DeviceBack
     }
 }
 
-pub pure fn device_tensor_from(rows Positive, cols Positive, backend DeviceBackend, data List[Float]) DeviceTensor
+pub pure fn device_tensor_from(rows types.Positive, cols types.Positive, backend DeviceBackend, data List[Float]) DeviceTensor
     requires len(data) == rows * cols
     ensures result.rows == rows && result.cols == cols && len(result.data) == rows * cols
 {
@@ -85,9 +85,9 @@ pub pure fn device_tensor_matmul(a DeviceTensor, b DeviceTensor) DeviceTensor
         bf[j] = b.data[j] as Float32
         j += 1
     }
-    let ta = tensor2d_from_data(a.rows, a.cols, af)
-    let tb = tensor2d_from_data(b.rows, b.cols, bf)
-    let tc = tg_matmul(ta, tb)
+    let ta = tensor.tensor2d_from_data(a.rows, a.cols, af)
+    let tb = tensor.tensor2d_from_data(b.rows, b.cols, bf)
+    let tc = tensor.tg_matmul(ta, tb)
     let out_len = a.rows * b.cols
     var out = list_filled(out_len, 0.0)
     var k = 0
@@ -110,9 +110,9 @@ pub pure fn linear_forward(
     x List[Float],
     w List[Float],
     b List[Float],
-    m Positive,
-    k Positive,
-    n Positive,
+    m types.Positive,
+    k types.Positive,
+    n types.Positive,
 ) List[Float]
     requires len(x) == m * k && len(w) == k * n && len(b) == n
     ensures len(result) == m * n
@@ -149,9 +149,9 @@ pub pure fn linear_backward(
     x List[Float],
     w List[Float],
     dy List[Float],
-    m Positive,
-    k Positive,
-    n Positive,
+    m types.Positive,
+    k types.Positive,
+    n types.Positive,
 ) LinearGrads
     requires len(x) == m * k && len(w) == k * n && len(dy) == m * n
     ensures len(result.dx) == m * k && len(result.dw) == k * n && len(result.db) == n
@@ -212,7 +212,7 @@ pub record LossAndGrad {
 /// Numerically stable fused Softmax + Cross-Entropy loss and analytical gradient `p - one_hot(target)`.
 pub pure fn softmax_cross_entropy_loss_and_grad(
     logits List[Float],
-    target NonNegative,
+    target types.NonNegative,
 ) LossAndGrad
     requires len(logits) > 0 && target < len(logits)
     ensures len(result.grad) == len(logits)
@@ -280,10 +280,10 @@ pub record LinearTrainStepResult {
 pub pure fn linear_classifier_train_step(
     w_state AdamWState,
     b_state AdamWState,
-    in_dim Positive,
-    out_dim Positive,
+    in_dim types.Positive,
+    out_dim types.Positive,
     x List[Float],
-    target NonNegative,
+    target types.NonNegative,
     lr Float,
 ) LinearTrainStepResult
     requires len(x) == in_dim && target < out_dim

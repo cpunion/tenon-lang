@@ -5,9 +5,9 @@
 //   - Zero hand-coded pixel `hit_rect(...)` math for `Button(..., @action)` / `Metric` / `Card`
 //   - Supports reverse-Z hit-testing (topmost widget wins), hover tracking, and keyboard focus cycling!
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/ui/layout.taut"
+import std.core.types
+import std.text.text
+import std.ui.layout
 
 pub record HitTarget {
     id     Text
@@ -29,7 +29,7 @@ pub pure fn gpui_point_in_target(t HitTarget, px Int, py Int) Bool {
 }
 
 /// Automatically extracts all interactive hit targets from a computed Flexbox `LayoutBox` list.
-pub pure fn gpui_extract_targets(boxes List[LayoutBox]) List[HitTarget] {
+pub pure fn gpui_extract_targets(boxes List[layout.LayoutBox]) List[HitTarget] {
     var out List[HitTarget] = []
     var i = 0
     while i < len(boxes) {
@@ -45,7 +45,7 @@ pub pure fn gpui_extract_targets(boxes List[LayoutBox]) List[HitTarget] {
         }
         let act = raw_act.strip_prefix("@").unwrap_or(raw_act)
         if bx.kind == "Button" || len(act) > 0 {
-            let tid = if len(bx.key) > 0 { bx.key } else { bx.kind ++ "_" ++ int_to_text(i) }
+            let tid = if len(bx.key) > 0 { bx.key } else { bx.kind ++ "_" ++ text.int_to_text(i) }
             out = push(out, HitTarget {
                 id = tid,
                 kind = bx.kind,

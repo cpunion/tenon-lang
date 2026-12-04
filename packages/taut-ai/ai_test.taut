@@ -1,14 +1,15 @@
 // packages/taut-ai/ai_test.taut — Verification & Zero-Leak Tests for `taut_ai`
 
-import "std/math/math.taut"
-import "std/gpu/tensor.taut"
+import std.math
+import std.gpu.tensor
+import std.core.types
 
 test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     assert AI_TILE_K == 4
 
     // 1. Dot product
     let d = ai_dot([1.0, 2.0, 3.0], [4.0, 5.0, 6.0])
-    assert abs(d - 32.0) < 0.000001
+    assert math.abs(d - 32.0) < 0.000001
 
     // 2. Matmul [2x3] * [3x2] => [2x2]
     let c = verified_matmul(
@@ -17,29 +18,29 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
         2, 3, 2
     )
     assert len(c) == 4
-    assert abs(c[0] - 58.0) < 0.000001
-    assert abs(c[1] - 64.0) < 0.000001
-    assert abs(c[2] - 139.0) < 0.000001
-    assert abs(c[3] - 154.0) < 0.000001
+    assert math.abs(c[0] - 58.0) < 0.000001
+    assert math.abs(c[1] - 64.0) < 0.000001
+    assert math.abs(c[2] - 139.0) < 0.000001
+    assert math.abs(c[3] - 154.0) < 0.000001
 
     // 3. RMSNorm preserves unit RMS scale
     let rn = ai_rmsnorm([3.0, 4.0], [1.0, 1.0], 0.000001)
-    let rms_out = sqrt(clamp_non_neg((rn[0] * rn[0] + rn[1] * rn[1]) / 2.0))
-    assert abs(rms_out - 1.0) < 0.001
+    let rms_out = math.sqrt(types.clamp_non_neg((rn[0] * rn[0] + rn[1] * rn[1]) / 2.0))
+    assert math.abs(rms_out - 1.0) < 0.001
 
     // 4. Softmax probabilities sum to 1.0 and preserve ordering
     let probs = ai_softmax([1.0, 2.0, 3.0])
-    assert abs(probs[0] + probs[1] + probs[2] - 1.0) < 0.000001
+    assert math.abs(probs[0] + probs[1] + probs[2] - 1.0) < 0.000001
     assert probs[2] > probs[1] && probs[1] > probs[0]
 
     // 5. LayerNorm zero mean & unit variance
     let ln = verified_layernorm([1.0, 2.0, 3.0, 4.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0], 0.000001)
     let mean_ln = (ln[0] + ln[1] + ln[2] + ln[3]) / 4.0
-    assert abs(mean_ln) < 0.0001
+    assert math.abs(mean_ln) < 0.0001
 
     // 6. GELU at 0 is 0 and positive for x > 0
     let g = ai_gelu([0.0, 2.0])
-    assert abs(g[0]) < 0.000001 && g[1] > 1.9
+    assert math.abs(g[0]) < 0.000001 && g[1] > 1.9
 
     // 7. AdamW descends quadratic objective f(w) = (w - 3)^2
     let st0 = AdamWState { param = [0.0], m = [0.0], v = [0.0], step = 1 }
@@ -48,82 +49,82 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
 
     // 8. Verified Quantized INT8 dot & matmul
     let qd = ai_q8_dot([10, -20, 30], [2, 3, 4], 0.1, 0.5)
-    assert abs(qd - 4.0) < 0.000001
+    assert math.abs(qd - 4.0) < 0.000001
     let qm = ai_q8_matmul([1, 2, 3, 4], [5, 6, 7, 8], 2, 2, 2, 0.5, 0.5)
-    assert len(qm) == 4 && abs(qm[0] - 4.75) < 0.000001 && abs(qm[3] - 12.5) < 0.000001
+    assert len(qm) == 4 && math.abs(qm[0] - 4.75) < 0.000001 && math.abs(qm[3] - 12.5) < 0.000001
 
     // 9. std/gpu/tensor.taut CPU host references (softmax, layernorm, silu, gelu, transpose, scan)
-    let t1 = tensor2d_from_data(1, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32])
-    let sm = tg_softmax(t1)
-    assert abs((sm.data[0] as Float) + (sm.data[1] as Float) + (sm.data[2] as Float) - 1.0) < 0.001
-    let si = tg_silu(t1)
+    let t1 = tensor.tensor2d_from_data(1, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32])
+    let sm = tensor.tg_softmax(t1)
+    assert math.abs((sm.data[0] as Float) + (sm.data[1] as Float) + (sm.data[2] as Float) - 1.0) < 0.001
+    let si = tensor.tg_silu(t1)
     assert (si.data[0] as Float) > 0.72 && (si.data[0] as Float) < 0.74
-    let ge = tg_gelu(t1)
+    let ge = tensor.tg_gelu(t1)
     assert (ge.data[1] as Float) > 1.9
-    let m23 = tensor2d_from_data(2, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32, 5.0 as Float32, 6.0 as Float32])
-    let tr = tg_transpose(m23)
-    assert tr.rows == 3 && tr.cols == 2 && abs((tr.data[1] as Float) - 4.0) < 0.0001
-    let sc_a = tensor2d_from_data(1, 3, [0.5 as Float32, 0.5 as Float32, 0.5 as Float32])
-    let sc_b = tensor2d_from_data(1, 3, [2.0 as Float32, 2.0 as Float32, 2.0 as Float32])
-    let sc = tg_scan(sc_a, sc_b)
-    assert abs((sc.data[0] as Float) - 2.0) < 0.001 && abs((sc.data[1] as Float) - 3.0) < 0.001 && abs((sc.data[2] as Float) - 3.5) < 0.001
+    let m23 = tensor.tensor2d_from_data(2, 3, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32, 5.0 as Float32, 6.0 as Float32])
+    let tr = tensor.tg_transpose(m23)
+    assert tr.rows == 3 && tr.cols == 2 && math.abs((tr.data[1] as Float) - 4.0) < 0.0001
+    let sc_a = tensor.tensor2d_from_data(1, 3, [0.5 as Float32, 0.5 as Float32, 0.5 as Float32])
+    let sc_b = tensor.tensor2d_from_data(1, 3, [2.0 as Float32, 2.0 as Float32, 2.0 as Float32])
+    let sc = tensor.tg_scan(sc_a, sc_b)
+    assert math.abs((sc.data[0] as Float) - 2.0) < 0.001 && math.abs((sc.data[1] as Float) - 3.0) < 0.001 && math.abs((sc.data[2] as Float) - 3.5) < 0.001
 
     // 10. All 8 newly implemented std/gpu/tensor.taut CPU host references:
     //     tg_qmatmul (dense float/int), tg_rope, tg_gqa_attention, tg_paged_attention,
     //     tg_conv2d, tg_conv2d_3x3, tg_ragged_matmul, tg_block_sparse_matmul!
-    let qa = tensor2d_of(1, 2, [2.0 as Float32, 3.0 as Float32])
-    let qb = tensor2d_of(2, 1, [4 as Int8, 5 as Int8])
-    let qc = tg_qmatmul(qa, qb)
-    assert qc.rows == 1 && qc.cols == 1 && abs((qc.data[0] as Float) - 23.0) < 0.001
+    let qa = tensor.tensor2d_of(1, 2, [2.0 as Float32, 3.0 as Float32])
+    let qb = tensor.tensor2d_of(2, 1, [4 as Int8, 5 as Int8])
+    let qc = tensor.tg_qmatmul(qa, qb)
+    assert qc.rows == 1 && qc.cols == 1 && math.abs((qc.data[0] as Float) - 23.0) < 0.001
 
-    let rx = tensor2d_from_data(2, 4, [
+    let rx = tensor.tensor2d_from_data(2, 4, [
         1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
         1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32
     ])
-    let r_out = tg_rope(rx)
+    let r_out = tensor.tg_rope(rx)
     // Row 0 has theta=0 -> exact identity; row 1 rotates (1, 0) -> (cos(1), sin(1))
-    assert abs((r_out.data[0] as Float) - 1.0) < 0.0001
-    assert abs((r_out.data[4] as Float) - 0.540302) < 0.001
-    assert abs((r_out.data[5] as Float) - 0.841471) < 0.001
+    assert math.abs((r_out.data[0] as Float) - 1.0) < 0.0001
+    assert math.abs((r_out.data[4] as Float) - 0.540302) < 0.001
+    assert math.abs((r_out.data[5] as Float) - 0.841471) < 0.001
 
-    let q_att = tensor2d_from_data(2, 4, [
+    let q_att = tensor.tensor2d_from_data(2, 4, [
         1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 1.0 as Float32,
         0.0 as Float32, 1.0 as Float32, 1.0 as Float32, 0.0 as Float32
     ])
-    let k_att = tensor2d_from_data(2, 2, [
+    let k_att = tensor.tensor2d_from_data(2, 2, [
         1.0 as Float32, 0.0 as Float32,
         0.0 as Float32, 1.0 as Float32
     ])
-    let v_att = tensor2d_from_data(2, 2, [
+    let v_att = tensor.tensor2d_from_data(2, 2, [
         10.0 as Float32, 20.0 as Float32,
         30.0 as Float32, 40.0 as Float32
     ])
-    let gqa_out = tg_gqa_attention(q_att, k_att, v_att)
-    let paged_out = tg_paged_attention(q_att, k_att, v_att)
+    let gqa_out = tensor.tg_gqa_attention(q_att, k_att, v_att)
+    let paged_out = tensor.tg_paged_attention(q_att, k_att, v_att)
     assert gqa_out.rows == 2 && gqa_out.cols == 4
     // Row 0 causal attention only sees t=0 -> exact v[0] = (10, 20)
-    assert abs((gqa_out.data[0] as Float) - 10.0) < 0.001
-    assert abs((gqa_out.data[1] as Float) - 20.0) < 0.001
-    assert abs((gqa_out.data[4] as Float) - (paged_out.data[4] as Float)) < 0.0001
+    assert math.abs((gqa_out.data[0] as Float) - 10.0) < 0.001
+    assert math.abs((gqa_out.data[1] as Float) - 20.0) < 0.001
+    assert math.abs((gqa_out.data[4] as Float) - (paged_out.data[4] as Float)) < 0.0001
 
-    let conv_a = tensor2d_from_data(2, 2, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
-    let conv_w = tensor2d_from_data(2, 1, [2.0 as Float32, 1.0 as Float32])
-    let conv_out = tg_conv2d(conv_a, conv_w)
-    let rag_out = tg_ragged_matmul(conv_a, conv_w, 80)
-    let bsp_out = tg_block_sparse_matmul(conv_a, conv_w, 50, 2)
-    assert abs((conv_out.data[0] as Float) - 4.0) < 0.001
-    assert abs((rag_out.data[1] as Float) - 10.0) < 0.001
-    assert abs((bsp_out.data[1] as Float) - 10.0) < 0.001
+    let conv_a = tensor.tensor2d_from_data(2, 2, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
+    let conv_w = tensor.tensor2d_from_data(2, 1, [2.0 as Float32, 1.0 as Float32])
+    let conv_out = tensor.tg_conv2d(conv_a, conv_w)
+    let rag_out = tensor.tg_ragged_matmul(conv_a, conv_w, 80)
+    let bsp_out = tensor.tg_block_sparse_matmul(conv_a, conv_w, 50, 2)
+    assert math.abs((conv_out.data[0] as Float) - 4.0) < 0.001
+    assert math.abs((rag_out.data[1] as Float) - 10.0) < 0.001
+    assert math.abs((bsp_out.data[1] as Float) - 10.0) < 0.001
 
     // 3x3 Conv2d on 2x2 image (C_in=1, C_out=1) with center-impulse kernel (slot 4 = 2.0)
-    let img2x2 = tensor2d_from_data(4, 1, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
-    let k3x3 = tensor2d_from_data(9, 1, [
+    let img2x2 = tensor.tensor2d_from_data(4, 1, [1.0 as Float32, 2.0 as Float32, 3.0 as Float32, 4.0 as Float32])
+    let k3x3 = tensor.tensor2d_from_data(9, 1, [
         0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
         0.0 as Float32, 2.0 as Float32, 0.0 as Float32,
         0.0 as Float32, 0.0 as Float32, 0.0 as Float32
     ])
-    let c3 = tg_conv2d_3x3(img2x2, k3x3, 2, 2)
-    assert c3.rows == 4 && c3.cols == 1 && abs((c3.data[3] as Float) - 8.0) < 0.001
+    let c3 = tensor.tg_conv2d_3x3(img2x2, k3x3, 2, 2)
+    assert c3.rows == 4 && c3.cols == 1 && math.abs((c3.data[3] as Float) - 8.0) < 0.001
 
     // 11. Verified Multi-Backend DeviceTensor, Analytical Autograd (finite-diff check) & Training Convergence!
     let dt0 = device_tensor_zeros(2, 3, Cpu)
@@ -137,7 +138,7 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     let lg_p = softmax_cross_entropy_loss_and_grad([0.5 + eps, -0.2, 1.1], 2)
     let lg_m = softmax_cross_entropy_loss_and_grad([0.5 - eps, -0.2, 1.1], 2)
     let fd_g0 = (lg_p.loss - lg_m.loss) / (2.0 * eps)
-    assert abs(lg0.grad[0] - fd_g0) < 0.001
+    assert math.abs(lg0.grad[0] - fd_g0) < 0.001
 
     // Finite-difference check on GELU backward
     let gx = [0.75]
@@ -145,7 +146,7 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     let gp = ai_gelu([0.75 + eps])
     let gm = ai_gelu([0.75 - eps])
     let fd_gelu = (gp[0] - gm[0]) / (2.0 * eps)
-    assert abs(g_bwd[0] - fd_gelu) < 0.001
+    assert math.abs(g_bwd[0] - fd_gelu) < 0.001
 
     // Multi-step verified Linear classifier AdamW training -> loss monotonically decreases!
     let w0 = AdamWState { param = [0.1, -0.1, 0.2, -0.2], m = [0.0, 0.0, 0.0, 0.0], v = [0.0, 0.0, 0.0, 0.0], step = 1 }
@@ -177,7 +178,7 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     let dtb = device_tensor_from(3, 2, Metal, [7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
     let dtc = device_tensor_matmul(dta, dtb)
     assert dtc.rows == 2 && dtc.cols == 2 && backend_name(dtc.backend) == "metal"
-    assert abs(dtc.data[0] - 58.0) < 0.001 && abs(dtc.data[3] - 154.0) < 0.001
+    assert math.abs(dtc.data[0] - 58.0) < 0.001 && math.abs(dtc.data[3] - 154.0) < 0.001
 
     // 13. Hardware-budget verified Kernel Auto-Tuner (CUDA/Metal/WebGPU)
     let cuda_tile = autotune_gemm_tile(512, 512, 512, Cuda)
@@ -191,18 +192,18 @@ test fn test_verified_matmul_rmsnorm_softmax_gelu_adamw() {
     // 14. Distributed Ring-AllReduce (Sum/Mean), Broadcast, AllGather & 2-Rank Data-Parallel Training!
     let rank_grads = [1.0, 2.0, 3.0, 5.0, 6.0, 7.0]
     let sum_g = ring_allreduce_sum_flat(rank_grads, 2, 3)
-    assert abs(sum_g[0] - 6.0) < 0.0001 && abs(sum_g[3] - 6.0) < 0.0001
+    assert math.abs(sum_g[0] - 6.0) < 0.0001 && math.abs(sum_g[3] - 6.0) < 0.0001
     let mean_g = ring_allreduce_mean_flat(rank_grads, 2, 3)
-    assert abs(mean_g[0] - 3.0) < 0.0001 && abs(mean_g[5] - 5.0) < 0.0001
+    assert math.abs(mean_g[0] - 3.0) < 0.0001 && math.abs(mean_g[5] - 5.0) < 0.0001
     let bcast = ring_broadcast_flat([9.0, 8.0, 0.0, 0.0], 2, 2, 0)
-    assert abs(bcast[2] - 9.0) < 0.0001 && abs(bcast[3] - 8.0) < 0.0001
+    assert math.abs(bcast[2] - 9.0) < 0.0001 && math.abs(bcast[3] - 8.0) < 0.0001
     let gathered = ring_allgather_slice([1.0, 2.0, 3.0, 4.0], 2, 2)
-    assert len(gathered) == 4 && abs(gathered[3] - 4.0) < 0.0001
+    assert len(gathered) == 4 && math.abs(gathered[3] - 4.0) < 0.0001
 
     let dp_w0 = AdamWState { param = [0.1, -0.1, 0.2, -0.2], m = [0.0, 0.0, 0.0, 0.0], v = [0.0, 0.0, 0.0, 0.0], step = 1 }
     let dp_b0 = AdamWState { param = [0.0, 0.0], m = [0.0, 0.0], v = [0.0, 0.0], step = 1 }
     let dp_xs = [1.0, -1.0, 0.8, -1.2]
-    let dp_ts List[NonNegative] = [1, 1]
+    let dp_ts List[types.NonNegative] = [1, 1]
     let dp0 = dp_allreduce_train_step(dp_w0, dp_b0, 2, 2, dp_xs, dp_ts, 2, 0.2)
     assert dp0.max_skew < 0.000001
     let dpw1 = dp0.w_state

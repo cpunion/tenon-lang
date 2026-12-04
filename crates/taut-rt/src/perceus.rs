@@ -679,6 +679,43 @@ pub extern "C" fn taut_rt_print_text(ptr: i64) -> i64 {
     0
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_int_part(val: i64) -> i64 {
+    use std::io::Write;
+    LAST_PRINTED.store(val, Ordering::SeqCst);
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "{} ", val);
+    val
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_float_part(bits: i64) -> i64 {
+    use std::io::Write;
+    let v = f64::from_bits(bits as u64);
+    let clean = if v == 0.0 { 0.0 } else { v };
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "{} ", clean);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_bool_part(val: i64) -> i64 {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    let _ = write!(stdout, "{} ", if val != 0 { "true" } else { "false" });
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn taut_rt_print_text_part(ptr: i64) -> i64 {
+    use std::io::Write;
+    let bytes = read_text_bytes(ptr);
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.write_all(b" ");
+    0
+}
+
 #[repr(C)]
 pub(crate) struct ObjHeader {
     pub(crate) rc: AtomicUsize,

@@ -7,8 +7,8 @@
 //   - Overloaded `nn.tensor(data)` (1D `[1, N]`) & `nn.tensor(rows, cols, data)` (2D `[R, C]`)
 //   - Private internal computation tape — zero public `tape_*` boilerplate, acyclic Perceus RC (`live_objects == 0`)!
 
-import "std/core/types.taut"
-import "std/nn/tensor.taut"
+import std.core.types
+import std.nn.tensor as tns
 
 // =========================================================================
 // 1. Private Internal Reverse-Mode Tape (Zero Public Tape Boilerplate)
@@ -224,7 +224,7 @@ pure fn tape_div(inout tape AutogradTape, a_id Int, b_id Int) Int {
     var i = 0
     while i < sz && i < len(b.data) {
         let bv = b.data[i]
-        out[i] = if nn_abs(bv) > 0.000000000001 { a.data[i] / bv } else { 0.0 }
+        out[i] = if tns.nn_abs(bv) > 0.000000000001 { a.data[i] / bv } else { 0.0 }
         i += 1
     }
     let id = len(tape.nodes)
@@ -369,7 +369,7 @@ pure fn tape_gelu(inout tape AutogradTape, x_id Int) Int {
     while i < sz {
         let v = x.data[i]
         let inner = k * (v + 0.044715 * v * v * v)
-        out[i] = 0.5 * v * (1.0 + nn_tanh(inner))
+        out[i] = 0.5 * v * (1.0 + tns.nn_tanh(inner))
         i += 1
     }
     let id = len(tape.nodes)
@@ -406,7 +406,7 @@ pure fn tape_softmax(inout tape AutogradTape, x_id Int) Int {
         while c2 < x.cols {
             let idx = r * x.cols + c2
             if idx < sz {
-                let e = nn_exp(x.data[idx] - mx)
+                let e = tns.nn_exp(x.data[idx] - mx)
                 out[idx] = e
                 sum_e += e
             }
@@ -436,7 +436,7 @@ pure fn tape_softmax(inout tape AutogradTape, x_id Int) Int {
     id
 }
 
-pure fn tape_layer_norm(inout tape AutogradTape, x_id Int, eps PosFloat) Int {
+pure fn tape_layer_norm(inout tape AutogradTape, x_id Int, eps tns.PosFloat) Int {
     if x_id < 0 || x_id >= len(tape.nodes) { return -1 }
     let x = tape.nodes[x_id]
     let sz = len(x.data)
@@ -462,7 +462,7 @@ pure fn tape_layer_norm(inout tape AutogradTape, x_id Int, eps PosFloat) Int {
             }
             c2 += 1
         }
-        let inv_std = 1.0 / nn_sqrt(var_acc / d_f + eps)
+        let inv_std = 1.0 / tns.nn_sqrt(var_acc / d_f + eps)
         var c3 = 0
         while c3 < x.cols {
             let idx = r * x.cols + c3
@@ -508,10 +508,10 @@ pure fn tape_cross_entropy(inout tape AutogradTape, logits_id Int, targets List[
         var c2 = 0
         while c2 < cols {
             let idx = r * cols + c2
-            if idx < sz { sum_e += nn_exp(lg.data[idx] - mx) }
+            if idx < sz { sum_e += tns.nn_exp(lg.data[idx] - mx) }
             c2 += 1
         }
-        let log_z = mx + nn_ln(sum_e)
+        let log_z = mx + tns.nn_ln(sum_e)
         let tgt = targets[r]
         if tgt >= 0 && tgt < cols {
             let tidx = r * cols + tgt
@@ -683,7 +683,7 @@ pure fn tape_backward(inout tape AutogradTape, loss_id Int) {
                     var i = 0
                     while i < len(dout) && i < len(a.data) && i < len(b.data) {
                         let bv = b.data[i]
-                        if nn_abs(bv) > 0.000000000001 {
+                        if tns.nn_abs(bv) > 0.000000000001 {
                             da[i] = dout[i] / bv
                             db[i] = (0.0 - dout[i]) * a.data[i] / (bv * bv)
                         }
@@ -759,7 +759,7 @@ pure fn tape_backward(inout tape AutogradTape, loss_id Int) {
                     while i < len(dout) && i < len(x.data) {
                         let v = x.data[i]
                         let inner = k * (v + 0.044715 * v * v * v)
-                        let th = nn_tanh(inner)
+                        let th = tns.nn_tanh(inner)
                         let sech2 = 1.0 - th * th
                         let d_inner = k * (1.0 + 3.0 * 0.044715 * v * v)
                         let dgelu = 0.5 * (1.0 + th) + 0.5 * v * sech2 * d_inner
@@ -820,7 +820,7 @@ pure fn tape_backward(inout tape AutogradTape, loss_id Int) {
                             }
                             c2 += 1
                         }
-                        let inv_std = 1.0 / nn_sqrt(var_acc / d_f + eps)
+                        let inv_std = 1.0 / tns.nn_sqrt(var_acc / d_f + eps)
                         var sum_dy = 0.0
                         var sum_dy_xh = 0.0
                         var c3 = 0
@@ -867,7 +867,7 @@ pure fn tape_backward(inout tape AutogradTape, loss_id Int) {
                         while c2 < cols {
                             let io = r * cols + c2
                             if io < sz {
-                                let e = nn_exp(lg.data[io] - mx)
+                                let e = tns.nn_exp(lg.data[io] - mx)
                                 dx[io] = e
                                 sum_e += e
                             }
@@ -923,13 +923,13 @@ pub record ParamData {
 
 /// Learnable weight/bias tensor cell (mirrors `torch.nn.Parameter`) carrying static `rows`/`cols: Dim`.
 pub record Parameter {
-    rows Dim
-    cols Dim
+    rows tns.Dim
+    cols tns.Dim
     cell Mutex[ParamData]
 }
 
 impl Parameter {
-    pub fn new(rows Dim, cols Dim, data List[Float]) Parameter
+    pub fn new(rows tns.Dim, cols tns.Dim, data List[Float]) Parameter
         ensures result.rows == rows && result.cols == cols
     {
         Parameter {
@@ -1038,8 +1038,8 @@ record AutogradGraph {
 
 /// Differentiable 2D tensor with compile-time verified `rows`/`cols: Dim` and acyclic Perceus autograd graph.
 pub record GradTensor {
-    rows          Dim
-    cols          Dim
+    rows          tns.Dim
+    cols          tns.Dim
     id            Int
     leaf_data     List[Float]
     use_leaf_data Bool
@@ -1156,7 +1156,7 @@ fn ag_ensure_pair(a GradTensor, b GradTensor) (Mutex[AutogradGraph], Int, Int) {
     (g, aid, bid)
 }
 
-fn ag_make_node(g Mutex[AutogradGraph], id Int, rows Dim, cols Dim) GradTensor
+fn ag_make_node(g Mutex[AutogradGraph], id Int, rows tns.Dim, cols tns.Dim) GradTensor
     ensures result.rows == rows && result.cols == cols
 {
     GradTensor {
@@ -1301,7 +1301,7 @@ impl GradTensor {
         ag_make_node(g, id, self.rows, self.cols)
     }
 
-    pub fn layer_norm(self, eps PosFloat = 0.00001) GradTensor
+    pub fn layer_norm(self, eps tns.PosFloat = 0.00001) GradTensor
         ensures result.rows == self.rows && result.cols == self.cols
     {
         let (g, aid) = ag_ensure_unary(self)
@@ -1438,7 +1438,7 @@ pub fn tensor(data List[Float]) GradTensor
 }
 
 /// Overloaded 2D tensor constructor `nn.tensor(rows, cols, data)` -> `Tensor[rows, cols]`.
-pub fn tensor(rows Dim, cols Dim, data List[Float]) GradTensor
+pub fn tensor(rows tns.Dim, cols tns.Dim, data List[Float]) GradTensor
     ensures result.rows == rows && result.cols == cols
 {
     GradTensor {
@@ -1452,7 +1452,7 @@ pub fn tensor(rows Dim, cols Dim, data List[Float]) GradTensor
     }
 }
 
-pub fn parameter(rows Dim, cols Dim, data List[Float]) Parameter
+pub fn parameter(rows tns.Dim, cols tns.Dim, data List[Float]) Parameter
     ensures result.rows == rows && result.cols == cols
 {
     Parameter.new(rows, cols, data)
@@ -1490,7 +1490,7 @@ pub fn softmax(x GradTensor) GradTensor
     x.softmax()
 }
 
-pub fn layer_norm(x GradTensor, eps PosFloat = 0.00001) GradTensor
+pub fn layer_norm(x GradTensor, eps tns.PosFloat = 0.00001) GradTensor
     ensures result.rows == x.rows && result.cols == x.cols
 {
     x.layer_norm(eps=eps)

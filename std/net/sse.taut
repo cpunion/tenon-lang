@@ -1,8 +1,8 @@
 // std/net/sse.taut — Unified Server-Sent Events (`text/event-stream`) Parser & Formatter
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/net/http.taut"
+import std.text.text
+import std.text.builder
+import std.net.http
 
 pub record SseEvent {
     event Text
@@ -11,7 +11,7 @@ pub record SseEvent {
 }
 
 pub pure fn sse_format_event(ev SseEvent) Text {
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     if len(ev.id) > 0 {
         b.push("id: ")
         b.push(ev.id)
@@ -28,19 +28,19 @@ pub pure fn sse_format_event(ev SseEvent) Text {
     b.finish()
 }
 
-pub pure fn sse_http_response(events List[SseEvent]) HttpResponse {
-    var b = TextBuilder.new()
+pub pure fn sse_http_response(events List[SseEvent]) http.HttpResponse {
+    var b = builder.TextBuilder.new()
     var i = 0
     while i < len(events) {
         b.push(sse_format_event(events[i]))
         i += 1
     }
-    HttpResponse {
+    http.HttpResponse {
         status = 200
         reason = "OK"
         headers = [
-            HttpHeader { name = "Content-Type", value = "text/event-stream" },
-            HttpHeader { name = "Cache-Control", value = "no-cache" }
+            http.HttpHeader { name = "Content-Type", value = "text/event-stream" },
+            http.HttpHeader { name = "Cache-Control", value = "no-cache" }
         ]
         body = b.finish()
         keep_alive = true

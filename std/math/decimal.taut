@@ -2,8 +2,8 @@
 // Eliminates IEEE-754 binary floating-point rounding drift for financial / crypto / orderbook math.
 // Zero external dependencies; Perceus RC leak-free (`live_objects == 0`).
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 pub const DEC_SCALE Int = 100000000
 pub const DEC_HALF_SCALE Int = 10000
@@ -151,7 +151,7 @@ pub pure fn dec_parse(s Text) Result[Decimal64, Text] {
 
 /// Formats `Decimal64` with stripped trailing fractional zeros (e.g. `12.5`, `-0.0001`, `42`).
 pub pure fn dec_to_text(d Decimal64) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var mag = d.raw
     if mag < 0 {
         tb.push_byte(45)
@@ -159,7 +159,7 @@ pub pure fn dec_to_text(d Decimal64) Text {
     }
     let whole = mag / DEC_SCALE
     let frac = mag % DEC_SCALE
-    tb.push_str(int_to_text(whole))
+    tb.push_str(text.int_to_text(whole))
     if frac > 0 {
         tb.push_byte(46)
         var digs List[Int] = list_filled(8, 0)

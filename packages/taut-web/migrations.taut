@@ -1,18 +1,19 @@
 // packages/taut-web/migrations.taut — Verified Schema Migration Runner (Bridging `@derive(SqlDdl)` + SQLite)
 // Tracks applied migration versions idempotently in `_taut_migrations` and executes DDL inside transactions.
 
-import "std/core/types.taut"
-import "std/db/sqlite.taut"
-import "std/text/builder.taut"
+import std.core.types
+import std.db.sqlite
+import std.text.text
+import std.text.builder
 
 pub record MigrationStep {
-    version Positive
+    version types.Positive
     name    Text
     up_sql  Text
 }
 
 pure fn _sql_escape_single_quotes(s Text) Text {
-    var b = TextBuilder.new()
+    var b = builder.TextBuilder.new()
     var i = 0
     let n = len(s)
     while i < n {
@@ -26,14 +27,14 @@ pure fn _sql_escape_single_quotes(s Text) Text {
     b.finish()
 }
 
-pub fn run_sqlite_migrations(db SqliteDb, steps List[MigrationStep]) Result[Int, Text] {
+pub fn run_sqlite_migrations(db sqlite.SqliteDb, steps List[MigrationStep]) Result[Int, Text] {
     let _ = db.exec("CREATE TABLE IF NOT EXISTS _taut_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     var applied = 0
     var i = 0
     while i < len(steps) {
         let st = steps[i]
         let cnt = db.query_int(
-            "SELECT COUNT(*) FROM _taut_migrations WHERE version = " ++ int_to_text(st.version)
+            "SELECT COUNT(*) FROM _taut_migrations WHERE version = " ++ text.int_to_text(st.version)
         )?
         if cnt == 0 {
             let _ = db.exec("BEGIN IMMEDIATE")?
@@ -42,14 +43,14 @@ pub fn run_sqlite_migrations(db SqliteDb, steps List[MigrationStep]) Result[Int,
                     let safe_name = _sql_escape_single_quotes(st.name)
                     let _ = db.exec(
                         "INSERT INTO _taut_migrations (version, name) VALUES (" ++
-                            int_to_text(st.version) ++ ", '" ++ safe_name ++ "')"
+                            text.int_to_text(st.version) ++ ", '" ++ safe_name ++ "')"
                     )?
                     let _ = db.exec("COMMIT")?
                     applied += 1
                 }
                 Err(e) => {
                     let _ = db.exec("ROLLBACK")
-                    return Err("migration v" ++ int_to_text(st.version) ++ " (" ++ st.name ++ ") failed: " ++ e)
+                    return Err("migration v" ++ text.int_to_text(st.version) ++ " (" ++ st.name ++ ") failed: " ++ e)
                 }
             }
         }

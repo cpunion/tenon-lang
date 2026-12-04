@@ -4,7 +4,7 @@
 // via `std/gpu/metal_shim.m` and enforces leak-free VRAM/Pipeline lifecycles at compile time
 // using Taut's `@linear` typestate verifier (`inout self` borrow vs by-value `self` consume)!
 
-import "std/core/types.taut"
+import std.core.types
 
 @c_src("metal_shim.m")
 @link(framework = "Metal")

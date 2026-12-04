@@ -5,21 +5,21 @@
 // XOR MLP convergence, Transformer Encoder convergence, FP16 AMP (`MixedPrecisionLinear` + `GradScaler`),
 // and deterministic Perceus zero-leak (`live_objects == 0`) execution!
 
-import "std/core/types.taut"
-import "std/gpu/tensor.taut"
-import "std/nn/tensor.taut"
-import "std/nn/autograd.taut"
-import "std/nn/module.taut"
+import std.core.types
+import std.gpu.tensor
+import std.nn.tensor as tns
+import std.nn.autograd
+import std.nn.module
 
-pure fn verified_matmul_op(a Matrix[2, 3], b Matrix[3, 2]) Matrix[2, 2] {
+pure fn verified_matmul_op(a tensor.Matrix[2, 3], b tensor.Matrix[3, 2]) tensor.Matrix[2, 2] {
     a @ b
 }
 
-pure fn verified_chained_matmul_op(a Matrix[2, 3], b Matrix[3, 4], c Matrix[4, 2]) Matrix[2, 2] {
+pure fn verified_chained_matmul_op(a tensor.Matrix[2, 3], b tensor.Matrix[3, 4], c tensor.Matrix[4, 2]) tensor.Matrix[2, 2] {
     (a @ b) @ c
 }
 
-fn verified_grad_chain(x Tensor[3, 4], blk TransformerEncoderLayer, head Linear) Tensor[3, 2]
+fn verified_grad_chain(x autograd.Tensor[3, 4], blk module.TransformerEncoderLayer, head module.Linear) autograd.Tensor[3, 2]
     requires blk.d_model == 4 && head.in_features == 4 && head.out_features == 2
 {
     head(blk(x))
@@ -27,82 +27,82 @@ fn verified_grad_chain(x Tensor[3, 4], blk TransformerEncoderLayer, head Linear)
 
 test fn test_compile_time_verified_matrix_and_tensor_shapes() {
     // 1. Static `Matrix[R, C]` operator proofs (`@`, `+`, `-`, `*`, chained `(a @ b) @ c`)
-    let a Matrix[2, 3] = tensor2d_from_data(2, 3, [
+    let a tensor.Matrix[2, 3] = tensor.tensor2d_from_data(2, 3, [
         1.0 as Float32, 2.0 as Float32, 3.0 as Float32,
         4.0 as Float32, 5.0 as Float32, 6.0 as Float32,
     ])
-    let b Matrix[3, 2] = tensor2d_from_data(3, 2, [
+    let b tensor.Matrix[3, 2] = tensor.tensor2d_from_data(3, 2, [
         7.0 as Float32, 8.0 as Float32,
         9.0 as Float32, 10.0 as Float32,
         11.0 as Float32, 12.0 as Float32,
     ])
-    let c Matrix[2, 2] = verified_matmul_op(a, b)
+    let c tensor.Matrix[2, 2] = verified_matmul_op(a, b)
     assert c.rows == 2 && c.cols == 2
     assert float_to_int(c.data[0] as Float) == 58
     assert float_to_int(c.data[3] as Float) == 154
 
-    let d Matrix[2, 2] = tensor2d_from_data(2, 2, [
+    let d tensor.Matrix[2, 2] = tensor.tensor2d_from_data(2, 2, [
         2.0 as Float32, 4.0 as Float32,
         1.0 as Float32, 6.0 as Float32,
     ])
-    let sum_m Matrix[2, 2] = c + d
-    let diff_m Matrix[2, 2] = c - d
-    let prod_m Matrix[2, 2] = d * d
+    let sum_m tensor.Matrix[2, 2] = c + d
+    let diff_m tensor.Matrix[2, 2] = c - d
+    let prod_m tensor.Matrix[2, 2] = d * d
     assert float_to_int(sum_m.data[0] as Float) == 60
     assert float_to_int(diff_m.data[3] as Float) == 148
     assert float_to_int(prod_m.data[1] as Float) == 16
 
-    let m34 Matrix[3, 4] = tensor2d_from_data(3, 4, [
+    let m34 tensor.Matrix[3, 4] = tensor.tensor2d_from_data(3, 4, [
         1.0 as Float32, 0.0 as Float32, 0.0 as Float32, 0.0 as Float32,
         0.0 as Float32, 1.0 as Float32, 0.0 as Float32, 0.0 as Float32,
         0.0 as Float32, 0.0 as Float32, 1.0 as Float32, 0.0 as Float32,
     ])
-    let m42 Matrix[4, 2] = tensor2d_from_data(4, 2, [
+    let m42 tensor.Matrix[4, 2] = tensor.tensor2d_from_data(4, 2, [
         7.0 as Float32, 8.0 as Float32,
         9.0 as Float32, 10.0 as Float32,
         11.0 as Float32, 12.0 as Float32,
         0.0 as Float32, 0.0 as Float32,
     ])
-    let ch Matrix[2, 2] = verified_chained_matmul_op(a, m34, m42)
+    let ch tensor.Matrix[2, 2] = verified_chained_matmul_op(a, m34, m42)
     assert float_to_int(ch.data[0] as Float) == 58
     assert float_to_int(ch.data[3] as Float) == 154
 
     // 2. Overloaded `tensor(data)` (1D `[1, N]`) & `tensor(rows, cols, data)` (2D `[R, C]`) + `Tensor[R, C]` proofs
-    let v Tensor[1, 3] = tensor([1.0, 2.0, 3.0])
-    let w Tensor[3, 2] = tensor(3, 2, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-    let vw Tensor[1, 2] = v @ w
-    let vwt Tensor[2, 1] = vw.t()
+    let v autograd.Tensor[1, 3] = autograd.tensor([1.0, 2.0, 3.0])
+    let w autograd.Tensor[3, 2] = autograd.tensor(3, 2, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
+    let vw autograd.Tensor[1, 2] = v @ w
+    let vwt autograd.Tensor[2, 1] = vw.t()
     assert vw.rows == 1 && vw.cols == 2 && vwt.rows == 2 && vwt.cols == 1
-    assert nn_abs(vw.data()[0] - 22.0) < 0.0001
-    assert nn_abs(vw.data()[1] - 28.0) < 0.0001
+    assert tns.nn_abs(vw.data()[0] - 22.0) < 0.0001
+    assert tns.nn_abs(vw.data()[1] - 28.0) < 0.0001
 }
 
 test fn test_autograd_operators_and_finite_difference_gradcheck() {
     // 1. Exact analytical gradients through `@`, `+`, `-`, `*`, `/`, unary `-`, and repeated param use
-    let p = Parameter.new(1, 2, [2.0, -3.0])
-    let q = Parameter.new(1, 2, [4.0, 2.0])
-    let target Tensor[1, 2] = tensor([0.0, 0.0])
+    let p = autograd.Parameter.new(1, 2, [2.0, -3.0])
+    let q = autograd.Parameter.new(1, 2, [4.0, 2.0])
+    let target autograd.Tensor[1, 2] = autograd.tensor([0.0, 0.0])
     let pt = p.tensor()
     let qt = q.tensor()
     let expr = (pt * pt + pt - (-qt)) / qt
-    let loss = mse_loss(expr, target)
+    let loss = autograd.mse_loss(expr, target)
     loss.backward()
     let gp = p.grad()
-    assert nn_abs(gp[0] - 3.125) < 0.0001
-    assert nn_abs(gp[1] - (-10.0)) < 0.0001
+    assert tns.nn_abs(gp[0] - 3.125) < 0.0001
+    assert tns.nn_abs(gp[1] - (-10.0)) < 0.0001
 
     // 2. Finite-difference gradient check on callable `Linear` layers + GELU + CrossEntropy
-    let x Tensor[4, 2] = tensor(4, 2, [
+    let x autograd.Tensor[4, 2] = autograd.tensor(4, 2, [
         -1.0, -1.0,
         -1.0,  1.0,
          1.0, -1.0,
          1.0,  1.0,
     ])
     let y List[Int] = [0, 1, 1, 0]
-    let l1 = Linear(2, 4, seed=7)
-    let l2 = Linear(4, 2, seed=19)
-    let logits Tensor[4, 2] = l2(l1(x).gelu())
-    let ce = cross_entropy(logits, y)
+    let l1 = module.Linear(2, 4, seed=7)
+    let l2 = module.Linear(4, 2, seed=19)
+    let logits autograd.Tensor[4, 2] = l2(l1(x).gelu())
+    let ce = autograd.cross_entropy(logits, y)
     ce.backward()
     let g_w1 = l1.weight.grad()
     let base_w = l1.weight.data()
@@ -114,60 +114,60 @@ test fn test_autograd_operators_and_finite_difference_gradcheck() {
         wp[wi] = base_w[wi] + eps
         wm[wi] = base_w[wi] - eps
         l1.weight.set_data(wp)
-        let lp = cross_entropy(l2(l1(x).gelu()), y).item()
+        let lp = autograd.cross_entropy(l2(l1(x).gelu()), y).item()
         l1.weight.set_data(wm)
-        let lm = cross_entropy(l2(l1(x).gelu()), y).item()
+        let lm = autograd.cross_entropy(l2(l1(x).gelu()), y).item()
         l1.weight.set_data(base_w)
         let num_g = (lp - lm) / (2.0 * eps)
-        assert nn_abs(g_w1[wi] - num_g) < 0.001
+        assert tns.nn_abs(g_w1[wi] - num_g) < 0.001
         wi += 1
     }
 }
 
 test fn test_mlp_xor_convergence_with_adamw() {
-    let x Tensor[4, 2] = tensor(4, 2, [
+    let x autograd.Tensor[4, 2] = autograd.tensor(4, 2, [
         -1.0, -1.0,
         -1.0,  1.0,
          1.0, -1.0,
          1.0,  1.0,
     ])
     let y List[Int] = [0, 1, 1, 0]
-    let l1 = Linear(2, 8, seed=42)
-    let l2 = Linear(8, 2, seed=99)
-    var opt = AdamW(l1.parameters() + l2.parameters(), lr=0.08, weight_decay=0.001)
+    let l1 = module.Linear(2, 8, seed=42)
+    let l2 = module.Linear(8, 2, seed=99)
+    var opt = module.AdamW(l1.parameters() + l2.parameters(), lr=0.08, weight_decay=0.001)
 
-    let init_loss = cross_entropy(l2(l1(x).gelu()), y).item()
+    let init_loss = autograd.cross_entropy(l2(l1(x).gelu()), y).item()
     var ep = 0
     while ep < 60 {
         opt.zero_grad()
-        let loss = cross_entropy(l2(l1(x).gelu()), y)
+        let loss = autograd.cross_entropy(l2(l1(x).gelu()), y)
         loss.backward()
         opt.step()
         ep += 1
     }
-    let final_loss = cross_entropy(l2(l1(x).gelu()), y).item()
+    let final_loss = autograd.cross_entropy(l2(l1(x).gelu()), y).item()
     assert final_loss < init_loss * 0.25
     assert final_loss < 0.15
 }
 
 test fn test_transformer_encoder_convergence_and_sgd() {
-    let seq Tensor[3, 4] = tensor(3, 4, [
+    let seq autograd.Tensor[3, 4] = autograd.tensor(3, 4, [
         1.0,  0.2, -0.5,  0.3,
        -0.4,  1.1,  0.2, -0.8,
         0.5, -0.6,  1.2,  0.4,
     ])
     let targets List[Int] = [0, 1, 0]
-    let encoder = TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
-    let head    = Linear(4, 2, seed=71)
-    var opt     = AdamW(encoder.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
+    let encoder = module.TransformerEncoderLayer(d_model=4, dim_feedforward=8, seed=17)
+    let head    = module.Linear(4, 2, seed=71)
+    var opt     = module.AdamW(encoder.parameters() + head.parameters(), lr=0.05, weight_decay=0.001)
 
     var first_loss = 0.0
     var last_loss = 0.0
     var ep = 0
     while ep < 25 {
         opt.zero_grad()
-        let logits Tensor[3, 2] = verified_grad_chain(seq, encoder, head)
-        let loss = cross_entropy(logits, targets)
+        let logits autograd.Tensor[3, 2] = verified_grad_chain(seq, encoder, head)
+        let loss = autograd.cross_entropy(logits, targets)
         let lval = loss.item()
         if ep == 0 { first_loss = lval }
         last_loss = lval
@@ -178,41 +178,41 @@ test fn test_transformer_encoder_convergence_and_sgd() {
     assert last_loss < first_loss * 0.4
 
     // Also test SGD with `add_params` and default args
-    let lin = Linear(2, 2)
-    var sgd = SGD(lr=0.1)
+    let lin = module.Linear(2, 2)
+    var sgd = module.SGD(lr=0.1)
     sgd.add_params(lin.parameters())
-    let x2 Tensor[2, 2] = tensor(2, 2, [1.0, -1.0, -1.0, 1.0])
+    let x2 autograd.Tensor[2, 2] = autograd.tensor(2, 2, [1.0, -1.0, -1.0, 1.0])
     let y2 List[Int] = [0, 1]
-    let l0 = cross_entropy(lin.forward(x2), y2).item()
+    let l0 = autograd.cross_entropy(lin.forward(x2), y2).item()
     var step = 0
     while step < 15 {
         sgd.zero_grad()
-        let loss2 = cross_entropy(lin(x2), y2)
+        let loss2 = autograd.cross_entropy(lin(x2), y2)
         loss2.backward()
         sgd.step()
         step += 1
     }
-    let l1_end = cross_entropy(lin(x2), y2).item()
+    let l1_end = autograd.cross_entropy(lin(x2), y2).item()
     assert l1_end < l0 * 0.5
 }
 
 test fn test_mixed_precision_fp16_amp_and_grad_scaler() {
-    let x Tensor[4, 2] = tensor(4, 2, [
+    let x autograd.Tensor[4, 2] = autograd.tensor(4, 2, [
         -1.0, -1.0,
         -1.0,  1.0,
          1.0, -1.0,
          1.0,  1.0,
     ])
     let y List[Int] = [0, 1, 1, 0]
-    let mp = MixedPrecisionLinear(2, 2, seed=31)
-    var opt = AdamW(mp.parameters(), lr=0.05, weight_decay=0.001)
-    var scaler = GradScaler(init_scale=1024.0)
+    let mp = module.MixedPrecisionLinear(2, 2, seed=31)
+    var opt = module.AdamW(mp.parameters(), lr=0.05, weight_decay=0.001)
+    var scaler = module.GradScaler(init_scale=1024.0)
 
     var step = 0
     while step < 10 {
         opt.zero_grad()
-        let logits Tensor[4, 2] = mp(x)
-        let loss = cross_entropy(logits, y)
+        let logits autograd.Tensor[4, 2] = mp(x)
+        let loss = autograd.cross_entropy(logits, y)
         scaler.scale(loss).backward()
         let ok = scaler.step(opt)
         assert ok

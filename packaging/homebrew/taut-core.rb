@@ -40,11 +40,12 @@ class Taut < Formula
 
     (testpath/"percent.taut").write <<~TAUT
       import std.core.types
+      import std.math
 
       pub type Percent = Int where 0 <= self && self <= 100
 
-      pub pure fn remaining(used Percent) Percent {
-          100 - used
+      pub pure fn remaining(used Percent) types.NonNegative {
+          math.min(100 - used, 100)
       }
 
       pub fn main() Int {

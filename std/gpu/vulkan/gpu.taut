@@ -3,7 +3,7 @@
 // Shares the exact same `@linear` resource discipline as `std/gpu/metal/gpu.taut` for Linux/Windows/MoltenVK,
 // with real GPU SPIR-V pipelines (Q4_0 GEMV, RMSNorm, SwiGLU, Paged FlashAttention-2, Vulkan 1.3 DP4A & CoopMat).
 
-import "std/core/types.taut"
+import std.core.types
 
 @c_src("vulkan_shim.c")
 

@@ -2,6 +2,26 @@ use crate::span::Span;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// Per-file module visibility metadata recorded by `project.rs` when loading multi-file programs.
+/// Enforces default-qualified dotted imports (`import std.core.types` -> `types.xxx`) unless
+/// explicitly brought into unqualified scope via `import mod.*` or `import mod.{a, b}`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileVisibility {
+    /// Package ID owning this file (same-package items are always visible unqualified).
+    pub own_pkg_id: u32,
+    /// Package IDs imported via wildcard `import pkg.*`.
+    pub glob_pkgs: Vec<u32>,
+    /// Explicitly imported unqualified symbol names (`import pkg.{a, b}` or `import pkg.a`)
+    /// mapping canonical symbol name -> allowed defining package IDs (supports complementary overloads).
+    pub direct_items: BTreeMap<String, Vec<u32>>,
+    /// Spans `(start, end)` inside this file resolved from an explicit qualified namespace access
+    /// (e.g. `types.Positive`, `math.min`, `nn.Linear`) -> allowed defining package IDs.
+    pub qualified_spans: BTreeMap<(usize, usize), Vec<u32>>,
+    /// Imported module namespaces in this file (`ns_alias -> (included_pkg_ids, import_path)`)
+    /// for actionable `E0108`/`E0106` diagnostics.
+    pub imported_namespaces: BTreeMap<String, (Vec<u32>, String)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -14,6 +34,9 @@ pub struct Program {
     /// File IDs that came from `*_test.taut` files (production files may never depend on them).
     #[serde(default)]
     pub test_file_ids: Vec<u32>,
+    /// Per-file strict import visibility table indexed by `file_id` (empty for single-file parses).
+    #[serde(default)]
+    pub file_visibility: Vec<FileVisibility>,
     /// `[configuration]` key-value map from `taut.toml` for compile-time queries.
     #[serde(default)]
     pub build_config: BTreeMap<String, String>,
@@ -333,12 +356,30 @@ pub struct ConstDecl {
 pub struct ParamDecl {
     pub is_inout: bool,
     pub is_comptime: bool,
+    #[serde(default)]
+    pub is_variadic: bool,
     pub name: String,
     pub ty: TypeExpr,
     pub predicate: Option<Expr>,
     #[serde(default)]
     pub default: Option<Expr>,
     pub span: Span,
+}
+
+impl ParamDecl {
+    /// Inside a function body/contract and after variadic lowering, `...xs T` has type `List[T]`.
+    pub fn effective_type(&self) -> TypeExpr {
+        if self.is_variadic {
+            TypeExpr::Named {
+                name: "List".into(),
+                version: None,
+                args: vec![self.ty.clone()],
+                span: self.span,
+            }
+        } else {
+            self.ty.clone()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -921,14 +962,22 @@ pub enum CallArgError {
     },
 }
 
-/// Canonicalizes positional, keyword-named (`seed = 71`), and default (`seed Int = 42`)
-/// call arguments into parameter declaration order.
+/// Canonicalizes positional, keyword-named (`seed = 71`), default (`seed Int = 42`),
+/// and variadic (`...rest T`, packed into `ExprKind::List(...)`) call arguments into
+/// parameter declaration order.
 pub fn resolve_call_args(
     params: &[ParamDecl],
     args: &[CallArg],
     call_span: Span,
 ) -> Result<Vec<ResolvedCallArg>, Vec<CallArgError>> {
+    let has_variadic = params.last().is_some_and(|p| p.is_variadic);
+    let fixed_count = if has_variadic {
+        params.len() - 1
+    } else {
+        params.len()
+    };
     let mut slots: Vec<Option<ResolvedCallArg>> = vec![None; params.len()];
+    let mut var_items: Vec<Expr> = Vec::new();
     let mut errors: Vec<CallArgError> = Vec::new();
     let mut seen_named = false;
     let mut next_pos = 0usize;
@@ -936,7 +985,7 @@ pub fn resolve_call_args(
     for a in args {
         if let Some(ref k) = a.name {
             seen_named = true;
-            if let Some(idx) = params.iter().position(|p| p.name == *k) {
+            if let Some(idx) = params[..fixed_count].iter().position(|p| p.name == *k) {
                 if slots[idx].is_some() {
                     errors.push(CallArgError::DuplicateArg {
                         name: k.clone(),
@@ -959,22 +1008,27 @@ pub fn resolve_call_args(
             }
         } else if seen_named {
             errors.push(CallArgError::PositionalAfterNamed { span: a.value.span });
+        } else if next_pos < fixed_count {
+            slots[next_pos] = Some(ResolvedCallArg {
+                arg: CallArg {
+                    name: None,
+                    value: a.value.clone(),
+                },
+                is_default: false,
+            });
+            next_pos += 1;
+        } else if has_variadic {
+            var_items.push(a.value.clone());
         } else {
-            if next_pos < params.len() {
-                slots[next_pos] = Some(ResolvedCallArg {
-                    arg: CallArg {
-                        name: None,
-                        value: a.value.clone(),
-                    },
-                    is_default: false,
-                });
-            }
             next_pos += 1;
         }
     }
 
-    let expected_min = params.iter().filter(|p| p.default.is_none()).count();
-    if next_pos > params.len() {
+    let expected_min = params[..fixed_count]
+        .iter()
+        .filter(|p| p.default.is_none())
+        .count();
+    if !has_variadic && next_pos > params.len() {
         errors.push(CallArgError::TooManyPositional {
             expected_min,
             expected_max: params.len(),
@@ -983,8 +1037,26 @@ pub fn resolve_call_args(
         });
     }
 
+    if has_variadic {
+        let pack_span = var_items
+            .first()
+            .zip(var_items.last())
+            .map(|(a, b)| a.span.merge(b.span))
+            .unwrap_or(call_span);
+        slots[fixed_count] = Some(ResolvedCallArg {
+            arg: CallArg {
+                name: None,
+                value: Expr {
+                    kind: ExprKind::List(var_items),
+                    span: pack_span,
+                },
+            },
+            is_default: false,
+        });
+    }
+
     let mut missing = Vec::new();
-    for (idx, p) in params.iter().enumerate() {
+    for (idx, p) in params[..fixed_count].iter().enumerate() {
         if slots[idx].is_none() {
             if let Some(ref def) = p.default {
                 slots[idx] = Some(ResolvedCallArg {
@@ -1004,7 +1076,7 @@ pub fn resolve_call_args(
         errors.push(CallArgError::MissingRequired {
             missing,
             expected_min,
-            expected_max: params.len(),
+            expected_max: if has_variadic { usize::MAX } else { params.len() },
             found: args.len(),
             span: call_span,
         });
@@ -1018,18 +1090,25 @@ pub fn resolve_call_args(
 }
 
 /// Best-effort canonicalization for type inference / error recovery: places positional and
-/// matching named arguments into parameter order and fills available defaults without failing.
+/// matching named arguments into parameter order, packs variadic args, and fills available defaults.
 pub fn resolve_call_args_best_effort(
     params: &[ParamDecl],
     args: &[CallArg],
 ) -> Vec<Option<ResolvedCallArg>> {
+    let has_variadic = params.last().is_some_and(|p| p.is_variadic);
+    let fixed_count = if has_variadic {
+        params.len() - 1
+    } else {
+        params.len()
+    };
     let mut slots: Vec<Option<ResolvedCallArg>> = vec![None; params.len()];
+    let mut var_items: Vec<Expr> = Vec::new();
     let mut next_pos = 0usize;
     let mut seen_named = false;
     for a in args {
         if let Some(ref k) = a.name {
             seen_named = true;
-            if let Some(idx) = params.iter().position(|p| p.name == *k) {
+            if let Some(idx) = params[..fixed_count].iter().position(|p| p.name == *k) {
                 if slots[idx].is_none() {
                     slots[idx] = Some(ResolvedCallArg {
                         arg: CallArg {
@@ -1040,7 +1119,7 @@ pub fn resolve_call_args_best_effort(
                     });
                 }
             }
-        } else if !seen_named && next_pos < params.len() {
+        } else if !seen_named && next_pos < fixed_count {
             slots[next_pos] = Some(ResolvedCallArg {
                 arg: CallArg {
                     name: None,
@@ -1049,9 +1128,28 @@ pub fn resolve_call_args_best_effort(
                 is_default: false,
             });
             next_pos += 1;
+        } else if !seen_named && has_variadic {
+            var_items.push(a.value.clone());
         }
     }
-    for (idx, p) in params.iter().enumerate() {
+    if has_variadic {
+        let pack_span = var_items
+            .first()
+            .zip(var_items.last())
+            .map(|(a, b)| a.span.merge(b.span))
+            .unwrap_or_default();
+        slots[fixed_count] = Some(ResolvedCallArg {
+            arg: CallArg {
+                name: None,
+                value: Expr {
+                    kind: ExprKind::List(var_items),
+                    span: pack_span,
+                },
+            },
+            is_default: false,
+        });
+    }
+    for (idx, p) in params[..fixed_count].iter().enumerate() {
         if slots[idx].is_none() {
             if let Some(ref def) = p.default {
                 slots[idx] = Some(ResolvedCallArg {
@@ -1203,6 +1301,8 @@ pub fn overload_sig_key(
         .map(|p| {
             if p.name == "self" {
                 "self".to_string()
+            } else if p.is_variadic {
+                format!("Var__{}", erased_type_key_rec(&p.ty, type_aliases, type_params, 0))
             } else {
                 erased_type_key_rec(&p.ty, type_aliases, type_params, 0)
             }
@@ -1216,13 +1316,15 @@ pub fn mangled_overload_name(base_name: &str, sig_key: &str) -> String {
     format!("{}__ov__{}", base_name, sig_key)
 }
 
-/// Human-readable parameter type list for overload diagnostics (e.g. `(Int, Int)`).
+/// Human-readable parameter type list for overload diagnostics (e.g. `(Int, Int)` or `(Int, ...Int)`).
 pub fn format_overload_param_sig(params: &[ParamDecl]) -> String {
     let parts: Vec<String> = params
         .iter()
         .filter(|p| p.name != "self")
         .map(|p| {
-            if p.default.is_some() {
+            if p.is_variadic {
+                format!("...{}: {}", p.name, p.ty.display_name())
+            } else if p.default.is_some() {
                 format!("{}: {} = ...", p.name, p.ty.display_name())
             } else {
                 format!("{}: {}", p.name, p.ty.display_name())

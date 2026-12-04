@@ -14,11 +14,11 @@
 // Headless Retina PNG preview:
 //   TAUT_KLINE_SMOKE=1 /tmp/taut_quant_kline -> /tmp/taut_quant_kline.png
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
-import "std/gpu/metal/gpu.taut"
-import "std/gpu/window/window.taut"
+import std.core.types
+import std.text.text
+import std.os.io
+import std.gpu.metal.gpu as gpumod
+import std.gpu.window.window
 
 pub record Candle {
     open  Float
@@ -171,9 +171,9 @@ pure fn fmt_usd(v Float) Text {
     let rem = a % 1000
     let body = if thou > 0 {
         let pad = if rem < 10 { "00" } else if rem < 100 { "0" } else { "" }
-        int_to_text(thou) ++ "," ++ pad ++ int_to_text(rem)
+        text.int_to_text(thou) ++ "," ++ pad ++ text.int_to_text(rem)
     } else {
-        int_to_text(a)
+        text.int_to_text(a)
     }
     if neg { "-$" ++ body } else { "$" ++ body }
 }
@@ -185,7 +185,7 @@ pure fn fmt_pct(pct Float) Text {
     let whole = a / 10
     let frac = a % 10
     let sign = if neg { "-" } else { "+" }
-    sign ++ int_to_text(whole) ++ "." ++ int_to_text(frac) ++ "%"
+    sign ++ text.int_to_text(whole) ++ "." ++ text.int_to_text(frac) ++ "%"
 }
 
 pure fn generate_candles(asset Int) List[Candle] {
@@ -335,13 +335,13 @@ fn run_gpu_grid_sweep(candles List[Candle], gpu_ready Bool) GridSweepResult {
     var elapsed_us = 0
     if gpu_ready && len(closes) > 0 {
         let msl = gpu_embedded_msl()
-        var pipe = GpuComputePipeline.compile_msl(msl, "sweep_dual_ma_grid")
+        var pipe = gpumod.GpuComputePipeline.compile_msl(msl, "sweep_dual_ma_grid")
         let t0 = time_now_ns()
-        var buf_c = GpuBuffer.from_f32_list(closes)
+        var buf_c = gpumod.GpuBuffer.from_f32_list(closes)
         var scratch List[Float32] = list_filled(4, 0.0 as Float32)
-        var buf_s = GpuBuffer.from_f32_list(scratch)
-        var buf_out = GpuBuffer.uninit(400)
-        var buf_cfg = GpuBuffer.from_bytes(pack_u32_le(len(closes), 2, 10, 2))
+        var buf_s = gpumod.GpuBuffer.from_f32_list(scratch)
+        var buf_out = gpumod.GpuBuffer.uninit(400)
+        var buf_cfg = gpumod.GpuBuffer.from_bytes(pack_u32_le(len(closes), 2, 10, 2))
         let ok = pipe.dispatch4(buf_c, buf_s, buf_out, buf_cfg, 100, 1, 1)
         let rb = buf_out.read_into_f32(out_f32)
         elapsed_us = (time_now_ns() - t0) / 1000
@@ -698,11 +698,11 @@ fn render_quant_frame(
     qcount += 1
 
     // === Pass 2: Dynamic R8 GPU Glyph Atlas Instanced Typography ===
-    win_begin_text()
+    window.win_begin_text()
 
-    win_draw_text("Taut Quant Studio | 零 Rust Metal K 线 + 100 组 GPU 并行网格回测", pad + 18, hdr_y + 7, 17, true, 255, 255, 255)
-    let sub_txt = sym ++ " 4H  ·  Dual-MA(" ++ int_to_text(fast_w) ++ "/" ++ int_to_text(slow_w) ++ ")  ·  Embedded MSL Compute + R8 Glyph Atlas  ·  Click Heatmap Cell to Apply!"
-    win_draw_text(sub_txt, pad + 18, hdr_y + 31, 12, false, 186, 230, 253)
+    window.win_draw_text("Taut Quant Studio | 零 Rust Metal K 线 + 100 组 GPU 并行网格回测", pad + 18, hdr_y + 7, 17, true, 255, 255, 255)
+    let sub_txt = sym ++ " 4H  ·  Dual-MA(" ++ text.int_to_text(fast_w) ++ "/" ++ text.int_to_text(slow_w) ++ ")  ·  Embedded MSL Compute + R8 Glyph Atlas  ·  Click Heatmap Cell to Apply!"
+    window.win_draw_text(sub_txt, pad + 18, hdr_y + 31, 12, false, 186, 230, 253)
 
     // KPI Cards
     let last_c = if n > 0 { candles[n - 1] } else { Candle { open = 0.0, high = 0.0, low = 0.0, close = 0.0, vol = 0.0 } }
@@ -715,40 +715,40 @@ fn render_quant_frame(
     let k2x = pad + 2 * (kpi_w + kpi_gap)
     let k3x = pad + 3 * (kpi_w + kpi_gap)
 
-    win_draw_text(sym ++ " Last Price", k0x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text(fmt_usd(last_c.close), k0x + 20, kpi_y + 24, 20, true, 248, 250, 252)
-    win_draw_text(fmt_pct(asset_ret) ++ " Spot", k0x + 20, kpi_y + 49, 11, true, 56, 189, 248)
+    window.win_draw_text(sym ++ " Last Price", k0x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text(fmt_usd(last_c.close), k0x + 20, kpi_y + 24, 20, true, 248, 250, 252)
+    window.win_draw_text(fmt_pct(asset_ret) ++ " Spot", k0x + 20, kpi_y + 49, 11, true, 56, 189, 248)
 
-    win_draw_text("Strategy Equity", k1x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text(fmt_usd(bt.final_eq), k1x + 20, kpi_y + 24, 20, true, 248, 250, 252)
+    window.win_draw_text("Strategy Equity", k1x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text(fmt_usd(bt.final_eq), k1x + 20, kpi_y + 24, 20, true, 248, 250, 252)
     let eq_r = if bt.ret_pct >= 0.0 { 52 } else { 251 }
     let eq_g = if bt.ret_pct >= 0.0 { 211 } else { 113 }
     let eq_b = if bt.ret_pct >= 0.0 { 153 } else { 133 }
-    win_draw_text(fmt_pct(bt.ret_pct) ++ " Net", k1x + 20, kpi_y + 49, 11, true, eq_r, eq_g, eq_b)
+    window.win_draw_text(fmt_pct(bt.ret_pct) ++ " Net", k1x + 20, kpi_y + 49, 11, true, eq_r, eq_g, eq_b)
 
-    win_draw_text("Max Drawdown", k2x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text("-" ++ fmt_pct(bt.max_dd).strip_prefix("+").unwrap_or("0.0%"), k2x + 20, kpi_y + 24, 20, true, 251, 113, 133)
-    win_draw_text("Zero NaN Proved", k2x + 20, kpi_y + 49, 11, true, 248, 180, 196)
+    window.win_draw_text("Max Drawdown", k2x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text("-" ++ fmt_pct(bt.max_dd).strip_prefix("+").unwrap_or("0.0%"), k2x + 20, kpi_y + 24, 20, true, 251, 113, 133)
+    window.win_draw_text("Zero NaN Proved", k2x + 20, kpi_y + 49, 11, true, 248, 180, 196)
 
-    win_draw_text("GPU Optimal Grid", k3x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text("MA(" ++ int_to_text(sweep.best_fast) ++ "/" ++ int_to_text(sweep.best_slow) ++ ") " ++ fmt_pct(sweep.best_ret), k3x + 20, kpi_y + 25, 17, true, 52, 211, 153)
-    win_draw_text("100 runs in " ++ int_to_text(sweep.gpu_us) ++ " us (Metal)", k3x + 20, kpi_y + 49, 11, true, 251, 191, 36)
+    window.win_draw_text("GPU Optimal Grid", k3x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text("MA(" ++ text.int_to_text(sweep.best_fast) ++ "/" ++ text.int_to_text(sweep.best_slow) ++ ") " ++ fmt_pct(sweep.best_ret), k3x + 20, kpi_y + 25, 17, true, 52, 211, 153)
+    window.win_draw_text("100 runs in " ++ text.int_to_text(sweep.gpu_us) ++ " us (Metal)", k3x + 20, kpi_y + 49, 11, true, 251, 191, 36)
 
     // Chart Header OHLCV + Color Legend
     let fc = if focus_idx < n { candles[focus_idx] } else { last_c }
-    let ohlc_txt = sym ++ " #" ++ int_to_text(focus_idx + 1) ++ "  O:" ++ fmt_usd(fc.open) ++ "  H:" ++ fmt_usd(fc.high) ++ "  L:" ++ fmt_usd(fc.low) ++ "  C:" ++ fmt_usd(fc.close)
-    win_draw_text(ohlc_txt, pad + 14, chart_y + 8, 12, true, 226, 232, 240)
-    win_draw_text("━ MA" ++ int_to_text(fast_w), pad + left_w - 252, chart_y + 8, 11, true, 56, 189, 248)
-    win_draw_text("━ MA" ++ int_to_text(slow_w), pad + left_w - 190, chart_y + 8, 11, true, 245, 158, 11)
-    win_draw_text("● Buy", pad + left_w - 122, chart_y + 8, 11, true, 52, 211, 153)
-    win_draw_text("● Sell", pad + left_w - 74, chart_y + 8, 11, true, 251, 113, 133)
+    let ohlc_txt = sym ++ " #" ++ text.int_to_text(focus_idx + 1) ++ "  O:" ++ fmt_usd(fc.open) ++ "  H:" ++ fmt_usd(fc.high) ++ "  L:" ++ fmt_usd(fc.low) ++ "  C:" ++ fmt_usd(fc.close)
+    window.win_draw_text(ohlc_txt, pad + 14, chart_y + 8, 12, true, 226, 232, 240)
+    window.win_draw_text("━ MA" ++ text.int_to_text(fast_w), pad + left_w - 252, chart_y + 8, 11, true, 56, 189, 248)
+    window.win_draw_text("━ MA" ++ text.int_to_text(slow_w), pad + left_w - 190, chart_y + 8, 11, true, 245, 158, 11)
+    window.win_draw_text("● Buy", pad + left_w - 122, chart_y + 8, 11, true, 52, 211, 153)
+    window.win_draw_text("● Sell", pad + left_w - 74, chart_y + 8, 11, true, 251, 113, 133)
 
     // Price Axis Labels
     var li = 0
     while li < 4 {
         let lvl_p = max_p - (p_span * int_to_float(li)) / 3.0
         let ly = plot_y + (plot_h * li) / 3 - 7
-        win_draw_text(fmt_usd(lvl_p), plot_x + plot_w + 8, ly, 11, false, 148, 163, 184)
+        window.win_draw_text(fmt_usd(lvl_p), plot_x + plot_w + 8, ly, 11, false, 148, 163, 184)
         li += 1
     }
 
@@ -763,30 +763,30 @@ fn render_quant_frame(
             let lo_y = float_to_int(plot_yf + ((max_p - c.low) / p_span) * candle_hf)
             if sig == 1 {
                 let by = if lo_y + 4 < plot_y + plot_h - 16 { lo_y + 4 } else { plot_y + plot_h - 16 }
-                win_draw_text("B", cx - 3, by - 1, 10, true, 10, 20, 20)
+                window.win_draw_text("B", cx - 3, by - 1, 10, true, 10, 20, 20)
             } else {
                 let sy = if hi_y - 16 > plot_y + 2 { hi_y - 16 } else { plot_y + 2 }
-                win_draw_text("S", cx - 3, sy - 1, 10, true, 255, 255, 255)
+                window.win_draw_text("S", cx - 3, sy - 1, 10, true, 255, 255, 255)
             }
         }
         si += 1
     }
 
     // Equity Panel Labels
-    win_draw_text("Strategy Equity ($100k Capital · Trades: " ++ int_to_text(bt.trades) ++ " · Win: " ++ int_to_text(win_rate) ++ "%)", pad + 14, eq_y + 7, 11, true, 226, 232, 240)
-    win_draw_text("Final " ++ fmt_usd(bt.final_eq) ++ " (" ++ fmt_pct(bt.ret_pct) ++ ")", pad + left_w - 190, eq_y + 7, 11, true, eq_r, eq_g, eq_b)
+    window.win_draw_text("Strategy Equity ($100k Capital · Trades: " ++ text.int_to_text(bt.trades) ++ " · Win: " ++ text.int_to_text(win_rate) ++ "%)", pad + 14, eq_y + 7, 11, true, 226, 232, 240)
+    window.win_draw_text("Final " ++ fmt_usd(bt.final_eq) ++ " (" ++ fmt_pct(bt.ret_pct) ++ ")", pad + left_w - 190, eq_y + 7, 11, true, eq_r, eq_g, eq_b)
 
     // Heatmap Panel Labels
-    win_draw_text("Metal GPU 10x10 策略热力图", heat_x + 14, chart_y + 9, 13, true, 248, 250, 252)
-    win_draw_text("Slow MA: 10 14 18 22 26 (Cols)", heat_x + 34, chart_y + 32, 10, false, 148, 163, 184)
+    window.win_draw_text("Metal GPU 10x10 策略热力图", heat_x + 14, chart_y + 9, 13, true, 248, 250, 252)
+    window.win_draw_text("Slow MA: 10 14 18 22 26 (Cols)", heat_x + 34, chart_y + 32, 10, false, 148, 163, 184)
     var rlab = 0
     while rlab < 10 {
         let fy = grid_y + rlab * (cell_sz + cell_gap) + 6
-        win_draw_text("F" ++ int_to_text(2 + rlab), heat_x + 10, fy, 10, false, 148, 163, 184)
+        window.win_draw_text("F" ++ text.int_to_text(2 + rlab), heat_x + 10, fy, 10, false, 148, 163, 184)
         rlab += 1
     }
-    win_draw_text("GPU Best: MA(" ++ int_to_text(sweep.best_fast) ++ "/" ++ int_to_text(sweep.best_slow) ++ ") -> " ++ fmt_pct(sweep.best_ret), heat_x + 22, opt_y + 8, 12, true, 255, 255, 255)
-    win_draw_text("Click here or any cell to apply live", heat_x + 22, opt_y + 26, 11, false, 186, 247, 218)
+    window.win_draw_text("GPU Best: MA(" ++ text.int_to_text(sweep.best_fast) ++ "/" ++ text.int_to_text(sweep.best_slow) ++ ") -> " ++ fmt_pct(sweep.best_ret), heat_x + 22, opt_y + 8, 12, true, 255, 255, 255)
+    window.win_draw_text("Click here or any cell to apply live", heat_x + 22, opt_y + 26, 11, false, 186, 247, 218)
 
     // Toolbar Labels
     let b0x = pad
@@ -795,25 +795,25 @@ fn render_quant_frame(
     let b3x = pad + 3 * (b_w + b_gap)
     let b4x = pad + 4 * (b_w + b_gap)
     let b5x = pad + 5 * (b_w + b_gap)
-    win_draw_text("[1] Fast MA -", b0x + 28, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text("[2] Fast MA +", b1x + 26, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text("[3] Slow MA -", b2x + 26, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text("[4] Slow MA +", b3x + 24, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text(if asset == 0 { "Switch -> ETH" } else { "Switch -> BTC" }, b4x + 26, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text("Toggle Theme", b5x + 30, btn_y + 10, 13, true, 226, 232, 240)
+    window.win_draw_text("[1] Fast MA -", b0x + 28, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text("[2] Fast MA +", b1x + 26, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text("[3] Slow MA -", b2x + 26, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text("[4] Slow MA +", b3x + 24, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text(if asset == 0 { "Switch -> ETH" } else { "Switch -> BTC" }, b4x + 26, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text("Toggle Theme", b5x + 30, btn_y + 10, 13, true, 226, 232, 240)
 
     // Footer
     let mode_tag = if sweep.used_gpu { "Metal Compute + GPUI" } else { "CPU Sweep + GPUI" }
-    let foot_txt = "GPU: " ++ gpu_name ++ "  |  " ++ mode_tag ++ "  |  " ++ int_to_text(qcount) ++ " SDF Quads (1 Draw Call)  |  0 --c-src / 0 Leaks"
-    win_draw_text(foot_txt, pad + 14, foot_y + 6, 11, false, 148, 163, 184)
+    let foot_txt = "GPU: " ++ gpu_name ++ "  |  " ++ mode_tag ++ "  |  " ++ text.int_to_text(qcount) ++ " SDF Quads (1 Draw Call)  |  0 --c-src / 0 Leaks"
+    window.win_draw_text(foot_txt, pad + 14, foot_y + 6, 11, false, 148, 163, 184)
 
     let bg_r = if theme == 1 { 7 } else { 9 }
     let bg_g = if theme == 1 { 20 } else { 14 }
     let bg_b = if theme == 1 { 18 } else { 27 }
     if len(save_png_path) > 0 {
-        let _ = win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
+        let _ = window.win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
     } else {
-        let _ = win_present(qf, qcount, bg_r, bg_g, bg_b)
+        let _ = window.win_present(qf, qcount, bg_r, bg_g, bg_b)
     }
 }
 
@@ -821,12 +821,12 @@ pub fn main() Int {
     let smoke = sys_env("TAUT_KLINE_SMOKE") == "1"
     var cur_w = 1120
     var cur_h = 640
-    let gpu_ready = gpu_init()
-    if !win_open("Taut Quant Studio — Metal K-Line + 100-Strategy GPU Grid Heatmap", cur_w, cur_h, smoke) {
-        println("ERROR: Failed to initialize Metal GPU window")
+    let gpu_ready = gpumod.gpu_init()
+    if !window.win_open("Taut Quant Studio — Metal K-Line + 100-Strategy GPU Grid Heatmap", cur_w, cur_h, smoke) {
+        io.println("ERROR: Failed to initialize Metal GPU window")
         return 1
     }
-    let gpu = win_gpu_name()
+    let gpu = window.win_gpu_name()
     var asset = 0
     var sweep = run_gpu_grid_sweep(generate_candles(asset), gpu_ready)
     var fast_w = sweep.best_fast
@@ -834,11 +834,11 @@ pub fn main() Int {
     if smoke {
         let out_png = "/tmp/taut_quant_kline.png"
         render_quant_frame(cur_w, cur_h, asset, fast_w, slow_w, 0, -1, -1, 0, sweep, gpu, out_png)
-        println("Taut Quant K-Line + 100-Strategy GPU Grid Smoke OK -> " ++ out_png ++ " (Best MA(" ++ int_to_text(sweep.best_fast) ++ "/" ++ int_to_text(sweep.best_slow) ++ ")=" ++ fmt_pct(sweep.best_ret) ++ " in " ++ int_to_text(sweep.gpu_us) ++ "us on " ++ gpu ++ ")")
+        io.println("Taut Quant K-Line + 100-Strategy GPU Grid Smoke OK -> " ++ out_png ++ " (Best MA(" ++ text.int_to_text(sweep.best_fast) ++ "/" ++ text.int_to_text(sweep.best_slow) ++ ")=" ++ fmt_pct(sweep.best_ret) ++ " in " ++ text.int_to_text(sweep.gpu_us) ++ "us on " ++ gpu ++ ")")
         return 0
     }
 
-    println("Opened Taut Quant Studio on " ++ gpu ++ " (GPU swept 100 MA pairs in " ++ int_to_text(sweep.gpu_us) ++ " us; click heatmap cells or press 1/2/3/4/Tab/T/Esc).")
+    io.println("Opened Taut Quant Studio on " ++ gpu ++ " (GPU swept 100 MA pairs in " ++ text.int_to_text(sweep.gpu_us) ++ " us; click heatmap cells or press 1/2/3/4/Tab/T/Esc).")
     var theme = 0
     var hover_x = -1
     var hover_y = -1
@@ -851,7 +851,7 @@ pub fn main() Int {
             render_quant_frame(cur_w, cur_h, asset, fast_w, slow_w, theme, hover_x, hover_y, hover_btn, sweep, gpu, "")
             dirty = false
         }
-        let ev = win_poll_event(16)
+        let ev = window.win_poll_event(16)
         if ev.kind == 3 {
             running = false
         } else if ev.kind == 4 {

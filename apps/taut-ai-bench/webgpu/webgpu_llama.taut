@@ -9,10 +9,10 @@
 //   - Tokenizes prompts and decodes generated token IDs to UTF-8 in Pure-Taut WASM!
 //   - Calls ONLY 5 generic WebGPU HAL imports (`webgpu_hal.mjs`, ~160 lines, zero AI knowledge).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "../formats/pure_gguf.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import formats.pure_gguf
 
 extern "C" {
     fn tn_wgpu_buf_alloc(byte_len Int) Int
@@ -37,10 +37,10 @@ fn wgpu_pipe(name Text) Int {
     unsafe { tn_wgpu_pipe_get(text_cstr_ptr(name), len(name)) }
 }
 
-fn wgpu_reg_tensor(meta GgufModelMeta, name Text) (Int, Int) {
-    match gguf_find_tensor_info(meta, name) {
+fn wgpu_reg_tensor(meta pure_gguf.GgufModelMeta, name Text) (Int, Int) {
+    match pure_gguf.gguf_find_tensor_info(meta, name) {
         Some(info) => {
-            let blen = gguf_tensor_byte_len(info)
+            let blen = pure_gguf.gguf_tensor_byte_len(info)
             let h = unsafe { tn_wgpu_tensor_register(info.byte_off, blen) }
             (h, info.ggml_ty)
         }
@@ -87,7 +87,7 @@ pub record WgpuLayer {
 
 pub record WgpuLlamaModel {
     valid      Bool
-    meta       GgufModelMeta
+    meta       pure_gguf.GgufModelMeta
     pipes      WgpuPipelines
     embd       Int
     embd_ty    Int
@@ -114,7 +114,7 @@ pub record WgpuLlamaModel {
 }
 
 fn empty_wgpu_model() WgpuLlamaModel {
-    let empty_meta = GgufModelMeta {
+    let empty_meta = pure_gguf.GgufModelMeta {
         arch = "", n_layers = 0, d_model = 0, d_ff = 0, n_heads = 0, n_kv = 0,
         n_experts = 0, n_experts_used = 0, d_ff_expert = 0, d_ff_shared = 0,
         vocab_size = 0, bos_id = 0, eos_id = 0, rope_theta = 0.0, rms_eps = 0.0,
@@ -135,7 +135,7 @@ fn empty_wgpu_model() WgpuLlamaModel {
 
 /// Initializes a WebGPU Llama model directly from the GGUF header `Bytes` in Pure-Taut WASM!
 pub fn wgpu_llama_init(hdr_bytes Bytes, max_ctx Int) WgpuLlamaModel {
-    let meta = match parse_gguf_full(hdr_bytes) {
+    let meta = match pure_gguf.parse_gguf_full(hdr_bytes) {
         Ok(m) => m
         Err(_) => { return empty_wgpu_model() }
     }
@@ -177,7 +177,7 @@ pub fn wgpu_llama_init(hdr_bytes Bytes, max_ctx Int) WgpuLlamaModel {
     var layers List[WgpuLayer] = []
     var l = 0
     while l < meta.n_layers {
-        let pfx = "blk." ++ int_to_text(l) ++ "."
+        let pfx = "blk." ++ text.int_to_text(l) ++ "."
         let (attn_norm, _) = wgpu_reg_tensor(meta, pfx ++ "attn_norm.weight")
         let (wq, wq_ty) = wgpu_reg_tensor(meta, pfx ++ "attn_q.weight")
         let (wk, wk_ty) = wgpu_reg_tensor(meta, pfx ++ "attn_k.weight")
@@ -294,13 +294,13 @@ pub fn wgpu_llama_encode_step(m WgpuLlamaModel, tok_id Int, pos Int, compute_log
 
 /// Tokenizes a raw prompt string (with BOS prepended) into comma-separated token IDs in Pure-Taut WASM!
 pub pure fn wgpu_llama_encode_prompt(m WgpuLlamaModel, prompt Text) Text {
-    let ids = gguf_encode_segment(m.meta, prompt)
-    let tb = TextBuilder.new()
-    tb.push(int_to_text(m.meta.bos_id))
+    let ids = pure_gguf.gguf_encode_segment(m.meta, prompt)
+    let tb = builder.TextBuilder.new()
+    tb.push(text.int_to_text(m.meta.bos_id))
     var i = 0
     while i < len(ids) {
         tb.push(",")
-        tb.push(int_to_text(ids[i]))
+        tb.push(text.int_to_text(ids[i]))
         i += 1
     }
     tb.finish()
@@ -308,12 +308,12 @@ pub pure fn wgpu_llama_encode_prompt(m WgpuLlamaModel, prompt Text) Text {
 
 /// Tokenizes a Llama-3 Instruct chat turn into comma-separated token IDs in Pure-Taut WASM!
 pub pure fn wgpu_llama_encode_chat(m WgpuLlamaModel, sys_msg Text, user_msg Text) Text {
-    let ids = gguf_encode_llama3_chat(m.meta, sys_msg, user_msg)
-    let tb = TextBuilder.new()
+    let ids = pure_gguf.gguf_encode_llama3_chat(m.meta, sys_msg, user_msg)
+    let tb = builder.TextBuilder.new()
     var i = 0
     while i < len(ids) {
         if i > 0 { tb.push(",") }
-        tb.push(int_to_text(ids[i]))
+        tb.push(text.int_to_text(ids[i]))
         i += 1
     }
     tb.finish()
@@ -321,17 +321,17 @@ pub pure fn wgpu_llama_encode_chat(m WgpuLlamaModel, sys_msg Text, user_msg Text
 
 /// Decodes a token ID back to clean UTF-8 text in Pure-Taut WASM!
 pub pure fn wgpu_llama_decode_token(m WgpuLlamaModel, tok_id Int) Text {
-    gguf_decode_token(m.meta, tok_id)
+    pure_gguf.gguf_decode_token(m.meta, tok_id)
 }
 
 /// Returns compact JSON model metadata extracted by Pure-Taut GGUF parser!
 pub pure fn wgpu_llama_meta_json(m WgpuLlamaModel) Text {
     "{\"valid\":" ++ (if m.valid { "true" } else { "false" }) ++
         ",\"arch\":\"" ++ m.meta.arch ++
-        "\",\"nLayers\":" ++ int_to_text(m.meta.n_layers) ++
-        ",\"d\":" ++ int_to_text(m.meta.d_model) ++
-        ",\"vocabSize\":" ++ int_to_text(m.meta.vocab_size) ++
-        ",\"bos\":" ++ int_to_text(m.meta.bos_id) ++
-        ",\"eos\":" ++ int_to_text(m.meta.eos_id) ++
-        ",\"embdTy\":" ++ int_to_text(m.embd_ty) ++ "}"
+        "\",\"nLayers\":" ++ text.int_to_text(m.meta.n_layers) ++
+        ",\"d\":" ++ text.int_to_text(m.meta.d_model) ++
+        ",\"vocabSize\":" ++ text.int_to_text(m.meta.vocab_size) ++
+        ",\"bos\":" ++ text.int_to_text(m.meta.bos_id) ++
+        ",\"eos\":" ++ text.int_to_text(m.meta.eos_id) ++
+        ",\"embdTy\":" ++ text.int_to_text(m.embd_ty) ++ "}"
 }

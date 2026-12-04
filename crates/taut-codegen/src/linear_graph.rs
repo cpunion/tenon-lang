@@ -228,7 +228,7 @@ mod tests {
             (
                 src.replace(
                     "tensor2d_add_relu(tmp",
-                    "print_int(1); tensor2d_add_relu(tmp",
+                    "print(1); tensor2d_add_relu(tmp",
                 ),
                 false,
             ),

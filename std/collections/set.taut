@@ -6,21 +6,21 @@
 //   - Complete set algebra: `union_with`, `intersection`, `difference`, `symmetric_difference`,
 //     `is_subset`, `is_superset`, `is_disjoint`, `from_list`, `extend`, `retain`, `for_each`.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/core/iter.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.core.ops
+import std.core.iter
+import std.collections.map
 
-pub record Set[T Hash + Eq] {
+pub record Set[T ops.Hash + ops.Eq] {
     buckets List[Int32]
     items   List[T]
     hashes  List[Int]
-    count   NonNegative
-    used    NonNegative
+    count   types.NonNegative
+    used    types.NonNegative
     seed    Int
 }
 
-impl[T Hash + Eq] Set[T] {
+impl[T ops.Hash + ops.Eq] Set[T] {
     pub pure fn new() Set[T] {
         let empty_buckets List[Int32] = []
         let empty_items List[T] = []
@@ -52,12 +52,12 @@ impl[T Hash + Eq] Set[T] {
 
     /// Creates a HashDoS-hardened `Set` keyed from runtime monotonic entropy.
     pub fn with_random_seed() Set[T] {
-        Set[T].with_seed(map_random_seed())
+        Set[T].with_seed(map.map_random_seed())
     }
 
-    pub pure fn with_capacity(expected_items NonNegative) Set[T] {
-        let needed = clamp_non_neg((expected_items * 10) / 7 + 1)
-        let cap = map_next_pow2_cap(needed)
+    pub pure fn with_capacity(expected_items types.NonNegative) Set[T] {
+        let needed = types.clamp_non_neg((expected_items * 10) / 7 + 1)
+        let cap = map.map_next_pow2_cap(needed)
         let empty_items List[T] = []
         let empty_hashes List[Int] = []
         Set {
@@ -71,14 +71,14 @@ impl[T Hash + Eq] Set[T] {
     }
 
     pub pure fn from_list(xs List[T]) Set[T] {
-        var s = Set[T].with_capacity(clamp_non_neg(len(xs)))
+        var s = Set[T].with_capacity(types.clamp_non_neg(len(xs)))
         for x in xs {
             let _ = s.insert(x)
         }
         s
     }
 
-    pub pure fn len(self) NonNegative {
+    pub pure fn len(self) types.NonNegative {
         self.count
     }
 
@@ -86,7 +86,7 @@ impl[T Hash + Eq] Set[T] {
         self.count == 0
     }
 
-    pub pure fn capacity(self) NonNegative {
+    pub pure fn capacity(self) types.NonNegative {
         len(self.buckets)
     }
 
@@ -96,7 +96,7 @@ impl[T Hash + Eq] Set[T] {
             return false
         }
         let mask = cap - 1
-        let h = map_mix_hash(item.hash(), self.seed)
+        let h = map.map_mix_hash(item.hash(), self.seed)
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
@@ -114,8 +114,8 @@ impl[T Hash + Eq] Set[T] {
     }
 
     @cold
-    pub pure fn rehash(inout self, target_cap NonNegative) {
-        let cap = map_next_pow2_cap(target_cap)
+    pub pure fn rehash(inout self, target_cap types.NonNegative) {
+        let cap = map.map_next_pow2_cap(target_cap)
         let mask = cap - 1
         var new_buckets = list_filled(cap, -1 as Int32)
         let total = len(self.hashes)
@@ -128,7 +128,7 @@ impl[T Hash + Eq] Set[T] {
             new_buckets[slot] = i as Int32
             i += 1
         }
-        let live_ok = clamp_non_neg(total)
+        let live_ok = types.clamp_non_neg(total)
         mutate self {
             self.buckets = new_buckets
             self.count = live_ok
@@ -136,8 +136,8 @@ impl[T Hash + Eq] Set[T] {
         }
     }
 
-    pub pure fn reserve(inout self, additional NonNegative) {
-        let needed = clamp_non_neg(((self.count + additional) * 10) / 7 + 1)
+    pub pure fn reserve(inout self, additional types.NonNegative) {
+        let needed = types.clamp_non_neg(((self.count + additional) * 10) / 7 + 1)
         if needed > len(self.buckets) {
             self.rehash(needed)
         }
@@ -150,14 +150,14 @@ impl[T Hash + Eq] Set[T] {
             self.rehash(8)
         } else if (self.used + 1) * 10 >= cur_cap * 7 {
             if (self.count + 1) * 2 >= cur_cap {
-                self.rehash(clamp_non_neg(cur_cap * 2))
+                self.rehash(types.clamp_non_neg(cur_cap * 2))
             } else {
                 self.rehash(cur_cap)
             }
         }
         let cap = len(self.buckets)
         let mask = cap - 1
-        let h = map_mix_hash(item.hash(), self.seed)
+        let h = map.map_mix_hash(item.hash(), self.seed)
         var slot Int = h & mask
         var first_tombstone = -1
         var probes = 0
@@ -203,7 +203,7 @@ impl[T Hash + Eq] Set[T] {
             return false
         }
         let mask = cap - 1
-        let h = map_mix_hash(item.hash(), self.seed)
+        let h = map.map_mix_hash(item.hash(), self.seed)
         var slot Int = h & mask
         var probes = 0
         while probes < cap {
@@ -356,7 +356,7 @@ impl[T Hash + Eq] Set[T] {
             }
             i += 1
         }
-        let keep = clamp_non_neg(len(new_items))
+        let keep = types.clamp_non_neg(len(new_items))
         mutate self {
             self.items = new_items
             self.hashes = new_hashes
@@ -369,7 +369,7 @@ impl[T Hash + Eq] Set[T] {
                 self.buckets = empty_buckets
             }
         } else {
-            let needed = clamp_non_neg((keep * 10) / 7 + 1)
+            let needed = types.clamp_non_neg((keep * 10) / 7 + 1)
             self.rehash(needed)
         }
     }
@@ -379,8 +379,8 @@ impl[T Hash + Eq] Set[T] {
     }
 
     /// Zero-allocation lazy iterator over set elements.
-    pub pure fn iter(self) ListIter[T] {
-        list_iter(self.items)
+    pub pure fn iter(self) iter.ListIter[T] {
+        iter.list_iter(self.items)
     }
 
     pub pure fn clear(inout self) {

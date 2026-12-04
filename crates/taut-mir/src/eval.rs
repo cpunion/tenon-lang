@@ -230,7 +230,7 @@ pub fn eval_mir_fn(
 }
 
 /// Evaluates `fn_name(args)` on `MirProgram`, capturing any stdout lines emitted via
-/// `print_int`, `sys_write_stdout`, or `sys_write_stderr` (used by the browser WASM playground
+/// `print`, `sys_write_stdout`, or `sys_write_stderr` (used by the browser WASM playground
 /// and MIR execution tests).
 pub fn eval_mir_fn_with_output(
     prog: &MirProgram,
@@ -692,24 +692,22 @@ fn try_eval_builtin_call(
     output: &mut Vec<String>,
 ) -> Result<Option<MirValue>, String> {
     match fn_name {
-        "print" if args.len() == 1 => {
-            let text = match &args[0] {
-                MirValue::Int(n) => n.to_string(),
-                MirValue::Float(x) => {
-                    let clean = if *x == 0.0 { 0.0 } else { *x };
-                    format!("{}", clean)
-                }
-                MirValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
-                MirValue::Text(s) => s.clone(),
-                other => other.format_taut_expr(),
-            };
-            output.push(text);
+        "print" if !args.is_empty() => {
+            let parts: Vec<String> = args
+                .iter()
+                .map(|a| match a {
+                    MirValue::Int(n) => n.to_string(),
+                    MirValue::Float(x) => {
+                        let clean = if *x == 0.0 { 0.0 } else { *x };
+                        format!("{}", clean)
+                    }
+                    MirValue::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
+                    MirValue::Text(s) => s.clone(),
+                    other => other.format_taut_expr(),
+                })
+                .collect();
+            output.push(parts.join(" "));
             Ok(Some(MirValue::Unit))
-        }
-        "print_int" if args.len() == 1 => {
-            let n = args[0].as_i64()?;
-            output.push(n.to_string());
-            Ok(Some(MirValue::Int(n)))
         }
         "sys_write_stdout" | "sys_write_stderr" if args.len() == 1 => {
             let text = match &args[0] {
@@ -837,18 +835,6 @@ fn try_eval_builtin_call(
             }
             Ok(Some(MirValue::List(vec![args[1].clone(); n as usize])))
         }
-        "min" if args.len() == 2 => match (&args[0], &args[1]) {
-            (MirValue::Int(a), MirValue::Int(b)) => Ok(Some(MirValue::Int((*a).min(*b)))),
-            _ => Ok(None),
-        },
-        "max" if args.len() == 2 => match (&args[0], &args[1]) {
-            (MirValue::Int(a), MirValue::Int(b)) => Ok(Some(MirValue::Int((*a).max(*b)))),
-            _ => Ok(None),
-        },
-        "abs" if args.len() == 1 => match &args[0] {
-            MirValue::Int(a) => Ok(Some(MirValue::Int(a.wrapping_abs()))),
-            _ => Ok(None),
-        },
         "wrapping_add" if args.len() == 2 => match (&args[0], &args[1]) {
             (MirValue::Int(a), MirValue::Int(b)) => Ok(Some(MirValue::Int(a.wrapping_add(*b)))),
             _ => Ok(None),

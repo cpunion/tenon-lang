@@ -1,14 +1,14 @@
 // Benchmark 04: 50,000-key String HashMap (insert, overwrite, lookup, delete 25k, re-lookup)
 // Pure-Taut `std/collections/map.taut` (Compact Open-Addressing HashMap + Perceus COW)
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/text/text.taut"
-import "std/collections/map.taut"
+import std.core.types
+import std.core.ops
+import std.text.text
+import std.collections.map
 
 pub fn main() Int {
     let n = 50000
-    var m = Map[Text, Text].new()
+    var m = map.Map[Text, Text].new()
     var i = 0
     while i < n {
         let k = "key_" ++ i.to_text()

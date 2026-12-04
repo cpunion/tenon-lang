@@ -4,10 +4,10 @@
 // 2D cell grid (`cells[y * width + x]`) and emits minimal ANSI cursor + SGR diff escapes
 // comparing `prev` vs `next` buffers (zero flicker, zero heap leaks).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/ui/vdom.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.ui.vdom
 
 pub record TuiCell {
     ch   Int   // ASCII / Unicode codepoint (32 = space)
@@ -97,7 +97,7 @@ pure fn tui_cell_eq(a TuiCell, b TuiCell) Bool {
 /// Computes minimal ANSI escape sequence diff transforming `prev` buffer into `next` buffer.
 /// Emits cursor moves (`ESC[row;colH`) and SGR style codes ONLY for changed cells!
 pub pure fn tui_diff_ansi(prev TuiBuffer, next TuiBuffer) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     let w = next.width
     let h = next.height
     let same_dims = prev.width == w && prev.height == h && len(prev.cells) == len(next.cells)
@@ -122,9 +122,9 @@ pub pure fn tui_diff_ansi(prev TuiBuffer, next TuiBuffer) Text {
                     if y != last_y || x != last_x + 1 {
                         tb.push_byte(27) // ESC
                         tb.push_byte(91) // '['
-                        tb.push_str(int_to_text(y + 1))
+                        tb.push_str(text.int_to_text(y + 1))
                         tb.push_byte(59) // ';'
-                        tb.push_str(int_to_text(x + 1))
+                        tb.push_str(text.int_to_text(x + 1))
                         tb.push_byte(72) // 'H'
                     }
                     if nc.fg != cur_fg || nc.bold != cur_bold {
@@ -135,7 +135,7 @@ pub pure fn tui_diff_ansi(prev TuiBuffer, next TuiBuffer) Text {
                         }
                         if nc.fg > 0 {
                             tb.push_byte(59)
-                            tb.push_str(int_to_text(nc.fg))
+                            tb.push_str(text.int_to_text(nc.fg))
                         }
                         tb.push_byte(109) // 'm'
                         cur_fg = nc.fg
@@ -159,7 +159,7 @@ pub pure fn tui_diff_ansi(prev TuiBuffer, next TuiBuffer) Text {
 
 /// Renders a `TuiBuffer` into plain multi-line ASCII text (ideal for snapshot testing & logs).
 pub pure fn tui_buffer_to_plain_text(buf TuiBuffer) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var y = 0
     while y < buf.height {
         var x = 0
@@ -213,7 +213,7 @@ pure fn parse_positive_int_prefix(s Text) Int {
     val
 }
 
-pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w Int, h Int, depth Int) Int {
+pure fn render_vnode_tui_rec(inout buf TuiBuffer, node vdom.VNode, x Int, y Int, w Int, h Int, depth Int) Int {
     if depth <= 0 || w <= 0 || h <= 0 || y >= buf.height {
         return 0
     }
@@ -223,7 +223,7 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w In
             1
         }
         VEl(el) => {
-            let ui_kind = vnode_prop_or(el, "data-ui", el.tag)
+            let ui_kind = vdom.vnode_prop_or(el, "data-ui", el.tag)
             if ui_kind == "Card" {
                 tui_draw_box(buf, x, y, w, h, el.key, 36)
                 var cy = y + 1
@@ -236,8 +236,8 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w In
                 }
                 h
             } else if ui_kind == "Header" {
-                let title = vnode_prop_or(el, "title", "")
-                let sub = vnode_prop_or(el, "subtitle", "")
+                let title = vdom.vnode_prop_or(el, "title", "")
+                let sub = vdom.vnode_prop_or(el, "subtitle", "")
                 tui_draw_text(buf, x, y, title, 96, true, w)
                 if len(sub) > 0 && h >= 2 {
                     tui_draw_text(buf, x, y + 1, sub, 90, false, w)
@@ -260,9 +260,9 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w In
                 }
                 max_h
             } else if ui_kind == "Metric" {
-                let label = vnode_prop_or(el, "label", "")
-                let value = vnode_prop_or(el, "value", "")
-                let delta = vnode_prop_or(el, "delta", "")
+                let label = vdom.vnode_prop_or(el, "label", "")
+                let value = vdom.vnode_prop_or(el, "value", "")
+                let delta = vdom.vnode_prop_or(el, "delta", "")
                 if h >= 3 && w >= 12 {
                     tui_draw_box(buf, x, y, w, 3, label, 33)
                     tui_draw_text(buf, x + 2, y + 1, value ++ " (" ++ delta ++ ")", 92, true, w - 4)
@@ -272,8 +272,8 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w In
                     1
                 }
             } else if ui_kind == "BarChart" {
-                let labels = split_csv_simple(vnode_prop_or(el, "labels", ""))
-                let vals = split_csv_simple(vnode_prop_or(el, "values", ""))
+                let labels = split_csv_simple(vdom.vnode_prop_or(el, "labels", ""))
+                let vals = split_csv_simple(vdom.vnode_prop_or(el, "values", ""))
                 var max_v = 1
                 var vi = 0
                 while vi < len(vals) {
@@ -287,7 +287,7 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w In
                 while bi < len(labels) && bi < len(vals) && rows < h {
                     let pv = parse_positive_int_prefix(vals[bi])
                     let blen = if max_v > 0 { (pv * bar_max) / max_v } else { 0 }
-                    var bar = TextBuilder.new()
+                    var bar = builder.TextBuilder.new()
                     var k = 0
                     while k < blen {
                         bar.push_byte(35) // '#'
@@ -324,7 +324,7 @@ pure fn render_vnode_tui_rec(inout buf TuiBuffer, node VNode, x Int, y Int, w In
 }
 
 /// Renders a unified `VNode` tree into a `TuiBuffer` of size `w x h`.
-pub pure fn render_vdom_to_tui(node VNode, w Int where 1 <= self && self <= 512, h Int where 1 <= self && self <= 256) TuiBuffer {
+pub pure fn render_vdom_to_tui(node vdom.VNode, w Int where 1 <= self && self <= 512, h Int where 1 <= self && self <= 256) TuiBuffer {
     var buf = tui_buffer_new(w, h)
     let _ = render_vnode_tui_rec(buf, node, 0, 0, w, h, 32)
     buf

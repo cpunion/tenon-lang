@@ -1,8 +1,8 @@
 // std/encoding/csv.taut — Pure Taut RFC 4180 CSV Parser & Encoder
 // Handles quoted fields, escaped `""` quotes, embedded commas, and `\r\n` / `\n` line endings.
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 /// Parses full RFC 4180 CSV text into `List[List[Text]]` rows.
 pub pure fn csv_parse(src Text) List[List[Text]] {
@@ -16,7 +16,7 @@ pub pure fn csv_parse(src Text) List[List[Text]] {
         var row List[Text] = []
         var in_row = true
         while in_row {
-            var tb = TextBuilder.new()
+            var tb = builder.TextBuilder.new()
             if i < n && byte_at(src, i) == 34 { // quoted field '"'
                 i += 1
                 while i < n {
@@ -83,7 +83,7 @@ pure fn csv_needs_quotes(field Text) Bool {
 
 /// Encodes a single CSV row according to RFC 4180 (quoting fields containing `,`, `"`, or newlines).
 pub pure fn csv_encode_row(row List[Text]) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < len(row) {
         if i > 0 {
@@ -114,7 +114,7 @@ pub pure fn csv_encode_row(row List[Text]) Text {
 
 /// Encodes `List[List[Text]]` rows into RFC 4180 CSV text joined by `\n`.
 pub pure fn csv_encode(rows List[List[Text]]) Text {
-    var tb = TextBuilder.new()
+    var tb = builder.TextBuilder.new()
     var i = 0
     while i < len(rows) {
         if i > 0 {

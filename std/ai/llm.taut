@@ -15,12 +15,12 @@
 //   - Pure-Taut greedy argmax & temperature / top-k / top-p sampling
 //   - Pure-Taut Sparse MoE with bounded GPU LRU cache + uncached SSD `pread` streaming
 
-import "std/core/types.taut"
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/ai/gguf.taut"
-import "std/ai/hal.taut"
+import std.core.types
+import std.os.io
+import std.text.text
+import std.text.builder
+import std.ai.gguf
+import std.ai.hal
 
 pub record LayerWeights {
     attn_norm Int
@@ -54,8 +54,8 @@ pub record LLM {
     ready       Bool
     err_msg     Text
     mmap_buf    Int
-    pipes       LlmPipelines
-    meta        GgufModelMeta
+    pipes       hal.LlmPipelines
+    meta        gguf.GgufModelMeta
     embd_off    Int
     embd_ty     Int
     lm_off      Int
@@ -84,8 +84,8 @@ pub record LLM {
     max_ctx     Int
 }
 
-fn empty_pipelines() LlmPipelines {
-    LlmPipelines {
+fn empty_pipelines() hal.LlmPipelines {
+    hal.LlmPipelines {
         lib = 0, embed_q8_0 = 0, embed_q4_0 = 0, embed_q6_k = 0, embed_q8_0_batch = 0,
         rmsnorm = 0, rmsnorm_f16 = 0, q8_0_gemv = 0, q4_0_gemv = 0, q4_1_gemv = 0, q6_k_gemv = 0,
         gemv_f32 = 0, q8_0_gemm_mma = 0, splitk_reduce = 0, rope_kv = 0, rope_kv_batch = 0,
@@ -95,11 +95,11 @@ fn empty_pipelines() LlmPipelines {
     }
 }
 
-pub fn now_ms() Float { ai_now_ms() }
-pub fn write_file_bytes(path Text, data Bytes) Bool { ai_write_file_bytes(path, data) }
+pub fn now_ms() Float { hal.ai_now_ms() }
+pub fn write_file_bytes(path Text, data Bytes) Bool { hal.ai_write_file_bytes(path, data) }
 
-fn empty_meta() GgufModelMeta {
-    GgufModelMeta {
+fn empty_meta() gguf.GgufModelMeta {
+    gguf.GgufModelMeta {
         arch = "", n_layers = 0, d_model = 0, d_ff = 0, n_heads = 0, n_kv = 0,
         n_experts = 0, n_experts_used = 0, d_ff_expert = 0, d_ff_shared = 0,
         vocab_size = 0, bos_id = 1, eos_id = 2, rope_theta = 10000.0, rms_eps = 0.00001,
@@ -117,20 +117,20 @@ fn failed_llm(msg Text) LLM {
     }
 }
 
-fn encode_quant_embed(p LlmPipelines, wbuf Int, w_off Int, w_ty Int, tok_id Int, d Int, outbuf Int) {
+fn encode_quant_embed(p hal.LlmPipelines, wbuf Int, w_off Int, w_ty Int, tok_id Int, d Int, outbuf Int) {
     let pipe = if w_ty == 2 { p.embed_q4_0 } else if w_ty == 14 { p.embed_q6_k } else { p.embed_q8_0 }
     let _ = unsafe {
         tn_gpu_dispatch(
             pipe,
             wbuf, w_off, outbuf, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
             tok_id, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ai_ceil_div(d, 256), 1, 1, 256, 1, 1,
+            hal.ai_ceil_div(d, 256), 1, 1, 256, 1, 1,
         )
     }
 }
 
 fn encode_quant_gemv(
-    p LlmPipelines,
+    p hal.LlmPipelines,
     wbuf Int,
     w_off Int,
     w_ty Int,
@@ -146,7 +146,7 @@ fn encode_quant_gemv(
                 p.q4_0_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
+                hal.ai_ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
             )
         }
     } else if w_ty == 3 {
@@ -155,7 +155,7 @@ fn encode_quant_gemv(
                 p.q4_1_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
+                hal.ai_ceil_div(n_rows, 8), 1, 1, 64, 1, 1,
             )
         }
     } else if w_ty == 14 {
@@ -164,7 +164,7 @@ fn encode_quant_gemv(
                 p.q6_k_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
+                hal.ai_ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
             )
         }
     } else {
@@ -173,14 +173,14 @@ fn encode_quant_gemv(
                 p.q8_0_gemv,
                 wbuf, w_off, xbuf, 0, outbuf, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_rows, k_dim, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
+                hal.ai_ceil_div(n_rows, 4), 1, 1, 128, 1, 1,
             )
         }
     }
 }
 
 fn encode_q8_mma_sk(
-    p LlmPipelines,
+    p hal.LlmPipelines,
     wbuf Int,
     w_off Int,
     x_f16 Int,
@@ -192,8 +192,8 @@ fn encode_q8_mma_sk(
     add_out Int,
     k_splits Int,
 ) {
-    let gm = ai_ceil_div(m_dim, 64)
-    let gn = ai_ceil_div(n_dim, 16)
+    let gm = hal.ai_ceil_div(m_dim, 64)
+    let gn = hal.ai_ceil_div(n_dim, 16)
     let use_sk = if k_splits > 1 && (k_dim % (32 * k_splits)) == 0 { k_splits } else { 1 }
     if use_sk > 1 {
         let _ = unsafe {
@@ -207,7 +207,7 @@ fn encode_q8_mma_sk(
                 p.splitk_reduce,
                 split_buf, 0, out_f32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
                 m_dim * n_dim, use_sk, add_out, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(m_dim * n_dim, 256), 1, 1, 256, 1, 1,
+                hal.ai_ceil_div(m_dim * n_dim, 256), 1, 1, 256, 1, 1,
             )
         }
     } else {
@@ -266,7 +266,7 @@ fn encode_step_internal(m LLM, tok_id Int, pos Int, compute_logits Bool) {
                 p.gqa_attn,
                 m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
                 pos + 1, nh, nkv, hd, 0, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                ai_ceil_div(nh, 4), 1, 1, 128, 1, 1,
+                hal.ai_ceil_div(nh, 4), 1, 1, 128, 1, 1,
             )
         }
         encode_quant_gemv(p, m.mmap_buf, lo.wo, lo.wo_ty, m.b_attn, m.b_x, d, d, 1)
@@ -285,7 +285,7 @@ fn encode_step_internal(m LLM, tok_id Int, pos Int, compute_logits Bool) {
                 p.swiglu_mul,
                 m.b_gate, 0, m.b_up, 0, m.b_gate, 0, 0, 0, 0, 0, 0, 0, 3,
                 dff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(dff, 256), 1, 1, 256, 1, 1,
+                hal.ai_ceil_div(dff, 256), 1, 1, 256, 1, 1,
             )
         }
         encode_quant_gemv(p, m.mmap_buf, lo.wdown, lo.wdown_ty, m.b_gate, m.b_x, d, dff, 1)
@@ -339,7 +339,7 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
             p.embed_q8_0_batch,
             m.mmap_buf, m.embd_off, m.b_pids, 0, m.b_x, 0, 0, 0, 0, 0, 0, 0, 3,
             n_prompt, d, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-            ai_ceil_div(n_prompt * d, 256), 1, 1, 256, 1, 1,
+            hal.ai_ceil_div(n_prompt * d, 256), 1, 1, 256, 1, 1,
         )
     }
 
@@ -369,7 +369,7 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
                 p.gqa_prefill_attn,
                 m.b_q, 0, m.b_kcache, kv_off, m.b_vcache, kv_off, m.b_attn, 0, 0, 0, 0, 0, 4,
                 0, nh, nkv, hd, n_prompt, 0, 0, 0, attn_scale, 0.0, 0.0, 0.0,
-                ai_ceil_div(n_prompt, 4), nh, 1, 128, 1, 1,
+                hal.ai_ceil_div(n_prompt, 4), nh, 1, 128, 1, 1,
             )
         }
         encode_q8_mma_sk(p, m.mmap_buf, lo.wo, m.b_attn, m.b_x, m.b_split, n_prompt, d, d, 1, 4)
@@ -388,7 +388,7 @@ fn encode_prefill_mma(m LLM, n_prompt Int) {
                 p.swiglu_mul_f16,
                 m.b_gate, 0, m.b_up, 0, m.b_act_f16, 0, 0, 0, 0, 0, 0, 0, 3,
                 n_prompt * dff, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0,
-                ai_ceil_div(n_prompt * dff, 256), 1, 1, 256, 1, 1,
+                hal.ai_ceil_div(n_prompt * dff, 256), 1, 1, 256, 1, 1,
             )
         }
         encode_q8_mma_sk(p, m.mmap_buf, lo.wdown, m.b_act_f16, m.b_x, m.b_split, n_prompt, d, dff, 1, 8)
@@ -436,34 +436,34 @@ pure fn sample_exp_approx(x Float) Float {
 }
 
 impl LLM {
-    pub fn load(path Text, max_ctx Positive = 2048) Result[LLM, Text] {
-        let pipes = match ai_compile_llm_pipelines() {
+    pub fn load(path Text, max_ctx types.Positive = 2048) Result[LLM, Text] {
+        let pipes = match hal.ai_compile_llm_pipelines() {
             Ok(p) => p
             Err(e) => { return Err(e) }
         }
-        let mmap_buf = ai_mmap_file(path)
+        let mmap_buf = hal.ai_mmap_file(path)
         if mmap_buf == 0 {
             return Err("Failed to load GGUF model: " ++ path)
         }
-        let fsize = ai_mmap_size(mmap_buf)
+        let fsize = hal.ai_mmap_size(mmap_buf)
         let hdr_len = if fsize < 12582912 { fsize } else { 12582912 }
-        let hdr_bytes = ai_mmap_read_bytes(mmap_buf, 0, hdr_len)
-        let meta = match parse_gguf_full(hdr_bytes) {
+        let hdr_bytes = hal.ai_mmap_read_bytes(mmap_buf, 0, hdr_len)
+        let meta = match gguf.parse_gguf_full(hdr_bytes) {
             Ok(m) => m
             Err(e) => {
-                ai_buf_free(mmap_buf)
+                hal.ai_buf_free(mmap_buf)
                 return Err(e)
             }
         }
-        let embd_off = gguf_find_tensor_off(meta, "token_embd.weight")
-        let embd_ty = gguf_find_tensor_type(meta, "token_embd.weight")
-        let raw_lm = gguf_find_tensor_off(meta, "output.weight")
+        let embd_off = gguf.gguf_find_tensor_off(meta, "token_embd.weight")
+        let embd_ty = gguf.gguf_find_tensor_type(meta, "token_embd.weight")
+        let raw_lm = gguf.gguf_find_tensor_off(meta, "output.weight")
         let lm_off = if raw_lm >= 0 { raw_lm } else { embd_off }
-        let lm_ty = if raw_lm >= 0 { gguf_find_tensor_type(meta, "output.weight") } else { embd_ty }
-        let out_norm = gguf_find_tensor_off(meta, "output_norm.weight")
-        let rope_freqs = gguf_find_tensor_off(meta, "rope_freqs.weight")
+        let lm_ty = if raw_lm >= 0 { gguf.gguf_find_tensor_type(meta, "output.weight") } else { embd_ty }
+        let out_norm = gguf.gguf_find_tensor_off(meta, "output_norm.weight")
+        let rope_freqs = gguf.gguf_find_tensor_off(meta, "rope_freqs.weight")
         if embd_off < 0 || out_norm < 0 {
-            ai_buf_free(mmap_buf)
+            hal.ai_buf_free(mmap_buf)
             return Err("Missing token_embd.weight or output_norm.weight in GGUF")
         }
 
@@ -471,38 +471,38 @@ impl LLM {
         var layers List[LayerWeights] = []
         var l = 0
         while l < meta.n_layers {
-            let pfx = "blk." ++ int_to_text(l) ++ "."
-            let wq_ty = gguf_find_tensor_type(meta, pfx ++ "attn_q.weight")
-            let wk_ty = gguf_find_tensor_type(meta, pfx ++ "attn_k.weight")
-            let wv_ty = gguf_find_tensor_type(meta, pfx ++ "attn_v.weight")
-            let wo_ty = gguf_find_tensor_type(meta, pfx ++ "attn_output.weight")
-            let wgate_ty = gguf_find_tensor_type(meta, pfx ++ "ffn_gate.weight")
-            let wup_ty = gguf_find_tensor_type(meta, pfx ++ "ffn_up.weight")
-            let wdown_ty = gguf_find_tensor_type(meta, pfx ++ "ffn_down.weight")
+            let pfx = "blk." ++ text.int_to_text(l) ++ "."
+            let wq_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "attn_q.weight")
+            let wk_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "attn_k.weight")
+            let wv_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "attn_v.weight")
+            let wo_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "attn_output.weight")
+            let wgate_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_gate.weight")
+            let wup_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_up.weight")
+            let wdown_ty = gguf.gguf_find_tensor_type(meta, pfx ++ "ffn_down.weight")
             if wq_ty != 8 || wk_ty != 8 || wv_ty != 8 || wo_ty != 8 || wgate_ty != 8 || wup_ty != 8 || wdown_ty != 8 {
                 all_q8 = false
             }
             let lo = LayerWeights {
-                attn_norm = gguf_find_tensor_off(meta, pfx ++ "attn_norm.weight"),
-                wq        = gguf_find_tensor_off(meta, pfx ++ "attn_q.weight"),
+                attn_norm = gguf.gguf_find_tensor_off(meta, pfx ++ "attn_norm.weight"),
+                wq        = gguf.gguf_find_tensor_off(meta, pfx ++ "attn_q.weight"),
                 wq_ty     = wq_ty,
-                wk        = gguf_find_tensor_off(meta, pfx ++ "attn_k.weight"),
+                wk        = gguf.gguf_find_tensor_off(meta, pfx ++ "attn_k.weight"),
                 wk_ty     = wk_ty,
-                wv        = gguf_find_tensor_off(meta, pfx ++ "attn_v.weight"),
+                wv        = gguf.gguf_find_tensor_off(meta, pfx ++ "attn_v.weight"),
                 wv_ty     = wv_ty,
-                wo        = gguf_find_tensor_off(meta, pfx ++ "attn_output.weight"),
+                wo        = gguf.gguf_find_tensor_off(meta, pfx ++ "attn_output.weight"),
                 wo_ty     = wo_ty,
-                ffn_norm  = gguf_find_tensor_off(meta, pfx ++ "ffn_norm.weight"),
-                wgate     = gguf_find_tensor_off(meta, pfx ++ "ffn_gate.weight"),
+                ffn_norm  = gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_norm.weight"),
+                wgate     = gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_gate.weight"),
                 wgate_ty  = wgate_ty,
-                wup       = gguf_find_tensor_off(meta, pfx ++ "ffn_up.weight"),
+                wup       = gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_up.weight"),
                 wup_ty    = wup_ty,
-                wdown     = gguf_find_tensor_off(meta, pfx ++ "ffn_down.weight"),
+                wdown     = gguf.gguf_find_tensor_off(meta, pfx ++ "ffn_down.weight"),
                 wdown_ty  = wdown_ty,
             }
             if lo.wq < 0 || lo.wdown < 0 {
-                ai_buf_free(mmap_buf)
-                return Err("Missing layer weight in GGUF at blk." ++ int_to_text(l))
+                hal.ai_buf_free(mmap_buf)
+                return Err("Missing layer weight in GGUF at blk." ++ text.int_to_text(l))
             }
             layers = push(layers, lo)
             l += 1
@@ -530,28 +530,28 @@ impl LLM {
             out_norm   = out_norm,
             rope_freqs = rope_freqs,
             layers     = layers,
-            b_x        = ai_buf_alloc(max_ctx * d * 4),
-            b_xn       = ai_buf_alloc(max_ctx * d * 4),
-            b_q        = ai_buf_alloc(max_ctx * d * 4),
-            b_k        = ai_buf_alloc(max_ctx * kv_dim * 4),
-            b_v        = ai_buf_alloc(max_ctx * kv_dim * 4),
-            b_attn     = ai_buf_alloc(max_ctx * d * 4),
-            b_gate     = ai_buf_alloc(max_ctx * meta.d_ff * 4),
-            b_up       = ai_buf_alloc(max_ctx * meta.d_ff * 4),
-            b_logits   = ai_buf_alloc(meta.vocab_size * 4),
-            b_pv       = ai_buf_alloc(256 * 4),
-            b_pi       = ai_buf_alloc(256 * 4),
-            b_tok      = ai_buf_alloc(16),
-            b_kcache   = ai_buf_alloc(kv_bytes),
-            b_vcache   = ai_buf_alloc(kv_bytes),
-            b_pids     = ai_buf_alloc(max_ctx * 4),
-            b_split    = ai_buf_alloc(sk_elems * 4),
-            b_act_f16  = ai_buf_alloc(max_ctx * meta.d_ff * 2),
+            b_x        = hal.ai_buf_alloc(max_ctx * d * 4),
+            b_xn       = hal.ai_buf_alloc(max_ctx * d * 4),
+            b_q        = hal.ai_buf_alloc(max_ctx * d * 4),
+            b_k        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
+            b_v        = hal.ai_buf_alloc(max_ctx * kv_dim * 4),
+            b_attn     = hal.ai_buf_alloc(max_ctx * d * 4),
+            b_gate     = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
+            b_up       = hal.ai_buf_alloc(max_ctx * meta.d_ff * 4),
+            b_logits   = hal.ai_buf_alloc(meta.vocab_size * 4),
+            b_pv       = hal.ai_buf_alloc(256 * 4),
+            b_pi       = hal.ai_buf_alloc(256 * 4),
+            b_tok      = hal.ai_buf_alloc(16),
+            b_kcache   = hal.ai_buf_alloc(kv_bytes),
+            b_vcache   = hal.ai_buf_alloc(kv_bytes),
+            b_pids     = hal.ai_buf_alloc(max_ctx * 4),
+            b_split    = hal.ai_buf_alloc(sk_elems * 4),
+            b_act_f16  = hal.ai_buf_alloc(max_ctx * meta.d_ff * 2),
             max_ctx    = max_ctx,
         })
     }
 
-    pub fn new(path Text, max_ctx Positive = 2048) LLM {
+    pub fn new(path Text, max_ctx types.Positive = 2048) LLM {
         match LLM.load(path, max_ctx=max_ctx) {
             Ok(m) => m
             Err(e) => failed_llm(e)
@@ -569,16 +569,16 @@ impl LLM {
     pub pure fn vocab_size(self) Int { self.meta.vocab_size }
     pub pure fn bos_id(self) Int { self.meta.bos_id }
     pub pure fn eos_id(self) Int { self.meta.eos_id }
-    pub fn device_name(self) Text { ai_gpu_device_name() }
-    pub fn rss_mb(self) Int { ai_rss_mb() }
-    pub fn vram_mb(self) Int { ai_gpu_vram_mb() }
+    pub fn device_name(self) Text { hal.ai_gpu_device_name() }
+    pub fn rss_mb(self) Int { hal.ai_rss_mb() }
+    pub fn vram_mb(self) Int { hal.ai_gpu_vram_mb() }
 
     pub fn tokenize(self, prompt Text, add_bos Bool = true) List[Int] {
         var toks List[Int] = []
         if add_bos && self.meta.bos_id >= 0 {
             toks = push(toks, self.meta.bos_id)
         }
-        let body = gguf_encode_segment(self.meta, prompt)
+        let body = gguf.gguf_encode_segment(self.meta, prompt)
         var i = 0
         while i < len(body) {
             toks = push(toks, body[i])
@@ -588,7 +588,7 @@ impl LLM {
     }
 
     pub fn detokenize(self, tok_id Int) Text {
-        gguf_decode_token(self.meta, tok_id)
+        gguf.gguf_decode_token(self.meta, tok_id)
     }
 
     pub fn prefill(self, tokens List[Int]) Int {
@@ -601,47 +601,47 @@ impl LLM {
                 p32 = push(p32, tokens[i] as Int32)
                 i += 1
             }
-            ai_buf_write_i32(self.b_pids, 0, p32)
-            let _ = ai_cmd_begin()
+            hal.ai_buf_write_i32(self.b_pids, 0, p32)
+            let _ = hal.ai_cmd_begin()
             encode_prefill_mma(self, n_p)
-            let _ = ai_cmd_commit_wait()
-            let r = ai_buf_read_i32(self.b_tok, 0, 1)
+            let _ = hal.ai_cmd_commit_wait()
+            let r = hal.ai_buf_read_i32(self.b_tok, 0, 1)
             return r[0] as Int
         }
-        let _ = ai_cmd_begin()
+        let _ = hal.ai_cmd_begin()
         var i = 0
         while i < n_p {
             encode_step_internal(self, tokens[i], i, i == n_p - 1)
             i += 1
         }
-        let _ = ai_cmd_commit_wait()
-        let r = ai_buf_read_i32(self.b_tok, 0, 1)
+        let _ = hal.ai_cmd_commit_wait()
+        let r = hal.ai_buf_read_i32(self.b_tok, 0, 1)
         r[0] as Int
     }
 
     pub fn step(self, tok_id Int, pos Int) Int {
         if !self.ready { return -1 }
-        let _ = ai_cmd_begin()
+        let _ = hal.ai_cmd_begin()
         encode_step_internal(self, tok_id, pos, true)
-        let _ = ai_cmd_commit_wait()
-        let r = ai_buf_read_i32(self.b_tok, 0, 1)
+        let _ = hal.ai_cmd_commit_wait()
+        let r = hal.ai_buf_read_i32(self.b_tok, 0, 1)
         r[0] as Int
     }
 
     pub fn sample(
         self,
-        temperature NonNegFloat = 0.0,
-        top_k NonNegative = 40,
-        top_p UnitFloat = 0.9,
+        temperature types.NonNegFloat = 0.0,
+        top_k types.NonNegative = 40,
+        top_p types.UnitFloat = 0.9,
         seed Int = 42,
     ) Int {
         if !self.ready { return -1 }
         if temperature <= 0.0001 {
-            let r = ai_buf_read_i32(self.b_tok, 0, 1)
+            let r = hal.ai_buf_read_i32(self.b_tok, 0, 1)
             return r[0] as Int
         }
         let v = self.meta.vocab_size
-        let logits = ai_buf_read_f32(self.b_logits, 0, v)
+        let logits = hal.ai_buf_read_f32(self.b_logits, 0, v)
         let k = if top_k > 0 && top_k < 64 { top_k } else { 40 }
         var top_ids List[Int] = list_filled(k, 0)
         var top_vals List[Float] = list_filled(k, -1000000000.0)
@@ -686,10 +686,10 @@ impl LLM {
     pub fn generate(
         self,
         prompt Text,
-        max_tokens Positive = 64,
-        temperature NonNegFloat = 0.0,
-        top_k NonNegative = 40,
-        top_p UnitFloat = 0.9,
+        max_tokens types.Positive = 64,
+        temperature types.NonNegFloat = 0.0,
+        top_k types.NonNegative = 40,
+        top_p types.UnitFloat = 0.9,
     ) GenerateResult {
         if !self.ready {
             return GenerateResult {
@@ -698,15 +698,15 @@ impl LLM {
         }
         let ptoks = self.tokenize(prompt, add_bos=true)
         let n_p = len(ptoks)
-        let t0 = ai_now_ms()
+        let t0 = hal.ai_now_ms()
         var next_tok = self.prefill(ptoks)
         if temperature > 0.0001 {
             next_tok = self.sample(temperature=temperature, top_k=top_k, top_p=top_p, seed=42)
         }
-        let t1 = ai_now_ms()
+        let t1 = hal.ai_now_ms()
 
         var out_toks List[Int] = []
-        var tb = TextBuilder.new()
+        var tb = builder.TextBuilder.new()
         var pos = n_p
         var g = 0
         while g < max_tokens && pos < self.max_ctx {
@@ -725,7 +725,7 @@ impl LLM {
                 g += 1
             }
         }
-        let t2 = ai_now_ms()
+        let t2 = hal.ai_now_ms()
         let dec_ms = t2 - t1
         let n_gen = len(out_toks)
         let tps = if dec_ms > 0.0 && n_gen > 1 { ((n_gen - 1) as Float) * 1000.0 / dec_ms } else { 0.0 }
@@ -741,24 +741,24 @@ impl LLM {
 
     pub fn free(self) {
         if !self.ready { return }
-        ai_buf_free(self.b_x)
-        ai_buf_free(self.b_xn)
-        ai_buf_free(self.b_q)
-        ai_buf_free(self.b_k)
-        ai_buf_free(self.b_v)
-        ai_buf_free(self.b_attn)
-        ai_buf_free(self.b_gate)
-        ai_buf_free(self.b_up)
-        ai_buf_free(self.b_logits)
-        ai_buf_free(self.b_pv)
-        ai_buf_free(self.b_pi)
-        ai_buf_free(self.b_tok)
-        ai_buf_free(self.b_kcache)
-        ai_buf_free(self.b_vcache)
-        ai_buf_free(self.b_pids)
-        ai_buf_free(self.b_split)
-        ai_buf_free(self.b_act_f16)
-        ai_buf_free(self.mmap_buf)
+        hal.ai_buf_free(self.b_x)
+        hal.ai_buf_free(self.b_xn)
+        hal.ai_buf_free(self.b_q)
+        hal.ai_buf_free(self.b_k)
+        hal.ai_buf_free(self.b_v)
+        hal.ai_buf_free(self.b_attn)
+        hal.ai_buf_free(self.b_gate)
+        hal.ai_buf_free(self.b_up)
+        hal.ai_buf_free(self.b_logits)
+        hal.ai_buf_free(self.b_pv)
+        hal.ai_buf_free(self.b_pi)
+        hal.ai_buf_free(self.b_tok)
+        hal.ai_buf_free(self.b_kcache)
+        hal.ai_buf_free(self.b_vcache)
+        hal.ai_buf_free(self.b_pids)
+        hal.ai_buf_free(self.b_split)
+        hal.ai_buf_free(self.b_act_f16)
+        hal.ai_buf_free(self.mmap_buf)
     }
 }
 
@@ -767,29 +767,29 @@ impl LLM {
 // =========================================================================
 
 pub record MoECache {
-    n_slots         Positive
-    slot_bytes      Positive
-    expert_stride   Positive
+    n_slots         types.Positive
+    slot_bytes      types.Positive
+    expert_stride   types.Positive
     gpu_slab        Int
     ssd_fd          Int
     slot_eids       List[Int]
     slot_stamp      List[Int]
-    clock           NonNegative
-    hits            NonNegative
-    misses          NonNegative
-    evictions       NonNegative
-    ssd_bytes_read  NonNegative
+    clock           types.NonNegative
+    hits            types.NonNegative
+    misses          types.NonNegative
+    evictions       types.NonNegative
+    ssd_bytes_read  types.NonNegative
 }
 
 impl MoECache {
-    pub fn new(n_slots Positive, expert_bytes Positive, ssd_path Text) MoECache {
+    pub fn new(n_slots types.Positive, expert_bytes types.Positive, ssd_path Text) MoECache {
         let stride = ((expert_bytes + 255) / 256) * 256
         MoECache {
             n_slots        = n_slots,
             slot_bytes     = stride,
             expert_stride  = expert_bytes,
-            gpu_slab       = ai_buf_alloc(n_slots * stride),
-            ssd_fd         = ai_fd_open(ssd_path, true),
+            gpu_slab       = hal.ai_buf_alloc(n_slots * stride),
+            ssd_fd         = hal.ai_fd_open(ssd_path, true),
             slot_eids      = list_filled(n_slots, -1),
             slot_stamp     = list_filled(n_slots, 0),
             clock          = 0,
@@ -800,7 +800,7 @@ impl MoECache {
         }
     }
 
-    pub fn acquire(inout self, eid NonNegative) NonNegative
+    pub fn acquire(inout self, eid types.NonNegative) types.NonNegative
         ensures result >= 0 && result < self.n_slots
     {
         let next_clk = self.clock + 1
@@ -841,7 +841,7 @@ impl MoECache {
         }
         let safe_victim = if victim >= 0 && victim < self.n_slots { victim } else { 0 }
         let evicted = if self.slot_eids[safe_victim] != -1 { 1 } else { 0 }
-        let got = ai_fd_pread_buf(
+        let got = hal.ai_fd_pread_buf(
             self.ssd_fd,
             eid * self.expert_stride,
             self.gpu_slab,
@@ -866,7 +866,7 @@ impl MoECache {
     }
 
     pub fn free(self) {
-        ai_fd_close(self.ssd_fd)
-        ai_buf_free(self.gpu_slab)
+        hal.ai_fd_close(self.ssd_fd)
+        hal.ai_buf_free(self.gpu_slab)
     }
 }

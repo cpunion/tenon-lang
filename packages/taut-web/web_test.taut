@@ -1,15 +1,16 @@
 // packages/taut-web/web_test.taut — Verification & Zero-Leak Tests for `taut_web`
 
-import "std/core/ops.taut"
-import "std/encoding/json.taut"
-import "std/db/pool.taut"
-import "std/db/postgres.taut"
-import "std/db/sqlite.taut"
-import "std/net/http2.taut"
-import "std/net/tls.taut"
-import "std/net/ws.taut"
+import std.core.ops
+import std.encoding.json
+import std.db.pool as dbpool
+import std.db.postgres
+import std.db.sqlite
+import std.net.http2
+import std.net.tls
+import std.net.ws
+import std.core.types
 
-fn borrow_and_auto_return(pool ConnPool[Int]) Int {
+fn borrow_and_auto_return(pool dbpool.ConnPool[Int]) Int {
     match pool.acquire_guard() {
         Some(guard) => {
             let v = guard.get()
@@ -37,25 +38,25 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
 
     // 3. Derived JSON + JsonSchema on refined ApiEnvelope
     let env = ApiEnvelope { status = 200, code = "OK", message = "ready" }
-    let encoded = json_encode(env)
-    match json_decode[ApiEnvelope](encoded) {
+    let encoded = json.json_encode(env)
+    match json.json_decode[ApiEnvelope](encoded) {
         Ok(dec) => {
             assert dec.status == 200 && dec.code == "OK" && dec.message == "ready"
         }
         Err(_) => { assert false }
     }
-    let schema = json_stringify(ApiEnvelope.json_schema())
+    let schema = json.json_stringify(ApiEnvelope.json_schema())
     assert len(schema) > 20
 
     // 4. Deterministic StateMachine replay for order lifecycle
     let w0 = OrderWorkflow { order_id = 101, stage = Pending }
-    match replay(w0, [Authorize, Capture]) {
+    match ops.replay(w0, [Authorize, Capture]) {
         Ok(wf) => {
             assert match wf.stage { Captured => true _ => false }
         }
         Err(_) => { assert false }
     }
-    match replay(w0, [Capture]) {
+    match ops.replay(w0, [Capture]) {
         Ok(_) => { assert false }
         Err(_) => {}
     }
@@ -75,7 +76,7 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     assert spec.contains("3.1.0") && spec.contains("GET /health") && spec.contains("POST /v1/orders")
 
     // 7. RAII `PooledConn[T]` automatically returns connection on scope exit + health check
-    let pool = conn_pool_new([10, 20])
+    let pool = dbpool.conn_pool_new([10, 20])
     assert borrow_and_auto_return(pool) == 10
     assert pool.active_count() == 0
     match pool.acquire_healthy(|c| c >= 20) {
@@ -89,13 +90,13 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     pool.close()
 
     // 8. PostgreSQL v3.0 `SSLRequest` wire packet encoding & SCRAM-SHA-256 auth handshake
-    let ssl_pkt = pg_encode_ssl_request()
+    let ssl_pkt = postgres.pg_encode_ssl_request()
     assert bytes_len(ssl_pkt) == 8 && (bytes_get(ssl_pkt, 3) as Int) == 8 && (bytes_get(ssl_pkt, 4) as Int) == 4
-    let scram_c1 = pg_scram_client_first("postgres", "rOprNGfwEbeRWgbNEkqO")
+    let scram_c1 = postgres.pg_scram_client_first("postgres", "rOprNGfwEbeRWgbNEkqO")
     assert scram_c1.contains("n=postgres") && scram_c1.contains("r=rOprNGfwEbeRWgbNEkqO")
     let c1_bare = "n=postgres,r=rOprNGfwEbeRWgbNEkqO"
     let s1 = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4"
-    match pg_scram_client_final("pencil", c1_bare, s1) {
+    match postgres.pg_scram_client_final("pencil", c1_bare, s1) {
         Ok(cf) => { assert cf.contains("c=biws") && cf.contains(",p=") }
         Err(_) => { assert false }
     }
@@ -115,7 +116,7 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     }
 
     // 10. Live SQLite Migration Runner applying `@derive(SqlDdl)` + CHECK constraint enforcement!
-    match sqlite_open(":memory:") {
+    match sqlite.sqlite_open(":memory:") {
         Ok(db) => {
             let steps = [
                 MigrationStep {
@@ -149,16 +150,16 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     }
 
     // 11. RFC 9113 HTTP/2 binary frame encode/decode round-trip (SETTINGS ACK, WINDOW_UPDATE, GOAWAY, DATA)
-    let h2_ack = h2_encode_settings_ack()
+    let h2_ack = http2.h2_encode_settings_ack()
     assert bytes_len(h2_ack) == 9
-    let h2_win = h2_encode_window_update(3, 65536)
-    match h2_decode_frame(h2_win, 0) {
-        Ok(f) => { assert f.frame_type == H2_FRAME_WINDOW_UPDATE && f.stream_id == 3 && bytes_len(f.payload) == 4 }
+    let h2_win = http2.h2_encode_window_update(3, 65536)
+    match http2.h2_decode_frame(h2_win, 0) {
+        Ok(f) => { assert f.frame_type == http2.H2_FRAME_WINDOW_UPDATE && f.stream_id == 3 && bytes_len(f.payload) == 4 }
         Err(_) => { assert false }
     }
-    let h2_go = h2_encode_goaway(7, 0)
-    match h2_decode_frame(h2_go, 0) {
-        Ok(f) => { assert f.frame_type == H2_FRAME_GOAWAY && bytes_len(f.payload) == 8 }
+    let h2_go = http2.h2_encode_goaway(7, 0)
+    match http2.h2_decode_frame(h2_go, 0) {
+        Ok(f) => { assert f.frame_type == http2.H2_FRAME_GOAWAY && bytes_len(f.payload) == 8 }
         Err(_) => { assert false }
     }
 
@@ -179,11 +180,11 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     }
 
     // 13. WebSocket RFC 6455 accept key & frame round-trip
-    let ws_acc = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    let ws_acc = ws.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
     assert ws_acc == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
     // 14. TLS ALPN RFC 7301 wire-format encoding (`["h2", "http/1.1"]`)
-    match tls_encode_alpn_wire(["h2", "http/1.1"]) {
+    match tls.tls_encode_alpn_wire(["h2", "http/1.1"]) {
         Ok(wire) => {
             assert bytes_len(wire) == 12
             assert (bytes_get(wire, 0) as Int) == 2 && (bytes_get(wire, 1) as Int) == 104
@@ -193,24 +194,24 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     }
 
     // 15. RFC 7541 HPACK Static + Bounded Dynamic Table Round-Trip & Eviction Invariant
-    let enc_tbl0 = hpack_table_new(128)
-    let dec_tbl0 = hpack_table_new(128)
+    let enc_tbl0 = http2.hpack_table_new(128)
+    let dec_tbl0 = http2.hpack_table_new(128)
     let req_hdrs = [
-        H2Header { name = ":method", value = "POST" },
-        H2Header { name = ":path", value = "/v1/orders" },
-        H2Header { name = "x-tenant", value = "acme" }
+        http2.H2Header { name = ":method", value = "POST" },
+        http2.H2Header { name = ":path", value = "/v1/orders" },
+        http2.H2Header { name = "x-tenant", value = "acme" }
     ]
-    let he1 = hpack_encode_headers(enc_tbl0, req_hdrs)
-    match hpack_decode_headers(dec_tbl0, he1.block) {
+    let he1 = http2.hpack_encode_headers(enc_tbl0, req_hdrs)
+    match http2.hpack_decode_headers(dec_tbl0, he1.block) {
         Ok(hd1) => {
             assert len(hd1.headers) == 3
             assert hd1.headers[0].name == ":method" && hd1.headers[0].value == "POST"
             assert hd1.headers[1].value == "/v1/orders" && hd1.headers[2].value == "acme"
             assert hd1.table.current_bytes <= hd1.table.max_bytes
             // Second request reuses dynamic table entries (much smaller wire size!)
-            let he2 = hpack_encode_headers(he1.table, req_hdrs)
+            let he2 = http2.hpack_encode_headers(he1.table, req_hdrs)
             assert bytes_len(he2.block) < bytes_len(he1.block)
-            match hpack_decode_headers(hd1.table, he2.block) {
+            match http2.hpack_decode_headers(hd1.table, he2.block) {
                 Ok(hd2) => { assert len(hd2.headers) == 3 && hd2.headers[2].value == "acme" }
                 Err(_) => { assert false }
             }
@@ -219,14 +220,14 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     }
 
     // 16. Full RFC 9113 HTTP/2 Multiplexed Connection State Machine + 32-Stream Concurrency Stress Test!
-    var srv = h2_conn_new()
-    var cli_hpack = hpack_table_new(4096)
+    var srv = http2.h2_conn_new()
+    var cli_hpack = http2.hpack_table_new(4096)
 
     // Handshake SETTINGS + PING ACK
-    let set_bytes = h2_encode_setting(H2_SETTING_MAX_CONCURRENT_STREAMS, 64)
-    match h2_decode_frame(set_bytes, 0) {
+    let set_bytes = http2.h2_encode_setting(http2.H2_SETTING_MAX_CONCURRENT_STREAMS, 64)
+    match http2.h2_decode_frame(set_bytes, 0) {
         Ok(sf) => {
-            match h2_conn_process_frame(srv, sf) {
+            match http2.h2_conn_process_frame(srv, sf) {
                 Ok(sr) => {
                     srv = sr.conn
                     assert srv.max_concurrent_streams == 64 && bytes_len(sr.outbound_frames) == 9
@@ -236,10 +237,10 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
         }
         Err(_) => { assert false }
     }
-    let ping_bytes = h2_encode_ping(false, text_to_bytes("12345678"))
-    match h2_decode_frame(ping_bytes, 0) {
+    let ping_bytes = http2.h2_encode_ping(false, text_to_bytes("12345678"))
+    match http2.h2_decode_frame(ping_bytes, 0) {
         Ok(pf) => {
-            match h2_conn_process_frame(srv, pf) {
+            match http2.h2_conn_process_frame(srv, pf) {
                 Ok(pr) => {
                     srv = pr.conn
                     assert bytes_len(pr.outbound_frames) == 17
@@ -253,26 +254,26 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
     // Multiplex 32 concurrent streams (interleaved HEADERS + DATA + flow-control WINDOW_UPDATE + responses)
     var s_idx = 0
     while s_idx < 32 {
-        let sid Positive = 1 + s_idx * 2
-        let he = hpack_encode_headers(cli_hpack, [
-            H2Header { name = ":method", value = "GET" },
-            H2Header { name = ":path", value = "/health" }
+        let sid types.Positive = 1 + s_idx * 2
+        let he = http2.hpack_encode_headers(cli_hpack, [
+            http2.H2Header { name = ":method", value = "GET" },
+            http2.H2Header { name = ":path", value = "/health" }
         ])
         cli_hpack = he.table
-        let hf_bytes = h2_encode_frame(H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, sid, he.block)
-        let df_bytes = h2_encode_frame(H2_FRAME_DATA, H2_FLAG_END_STREAM, sid, text_to_bytes("ping"))
-        match h2_decode_frame(hf_bytes, 0) {
+        let hf_bytes = http2.h2_encode_frame(http2.H2_FRAME_HEADERS, http2.H2_FLAG_END_HEADERS, sid, he.block)
+        let df_bytes = http2.h2_encode_frame(http2.H2_FRAME_DATA, http2.H2_FLAG_END_STREAM, sid, text_to_bytes("ping"))
+        match http2.h2_decode_frame(hf_bytes, 0) {
             Ok(hf) => {
-                match h2_conn_process_frame(srv, hf) {
+                match http2.h2_conn_process_frame(srv, hf) {
                     Ok(r1) => { srv = r1.conn }
                     Err(_) => { assert false }
                 }
             }
             Err(_) => { assert false }
         }
-        match h2_decode_frame(df_bytes, 0) {
+        match http2.h2_decode_frame(df_bytes, 0) {
             Ok(df) => {
-                match h2_conn_process_frame(srv, df) {
+                match http2.h2_conn_process_frame(srv, df) {
                     Ok(r2) => {
                         srv = r2.conn
                         assert r2.completed_sid == sid && bytes_len(r2.outbound_frames) == 26
@@ -282,8 +283,8 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
             }
             Err(_) => { assert false }
         }
-        let resp_hdrs = [H2Header { name = ":status", value = "200" }]
-        match h2_conn_encode_response(srv, sid, resp_hdrs, text_to_bytes("ok")) {
+        let resp_hdrs = [http2.H2Header { name = ":status", value = "200" }]
+        match http2.h2_conn_encode_response(srv, sid, resp_hdrs, text_to_bytes("ok")) {
             Ok(r3) => {
                 srv = r3.conn
                 assert bytes_len(r3.outbound_frames) > 18
@@ -292,5 +293,5 @@ test fn test_rate_limiter_sql_safety_json_and_workflow() {
         }
         s_idx += 1
     }
-    assert srv.last_stream_id == 63 && h2_count_active_streams(srv.streams) == 0
+    assert srv.last_stream_id == 63 && http2.h2_count_active_streams(srv.streams) == 0
 }

@@ -234,10 +234,11 @@ for _ in range(25):
                   <span>Taut <code>std/nn</code> &mdash; static shape proofs + PyTorch-style autograd</span>
                   <span class="badge badge-ok">Verified L0/L1</span>
                 </div>
-                <pre><code data-lang="taut">import std.nn as nn
+                <pre><code data-lang="taut">import std.gpu.tensor
+import std.nn as nn
 
 // Changing Matrix[8, 2] -&gt; Matrix[6, 2] fails AT COMPILE TIME (E0440)!
-pub pure fn verified_proj(x Matrix[4, 8], w Matrix[8, 2]) Matrix[4, 2] {
+pub pure fn verified_proj(x tensor.Matrix[4, 8], w tensor.Matrix[8, 2]) tensor.Matrix[4, 2] {
     x @ w
 }
 
@@ -300,24 +301,25 @@ model.forward_argmax(ctx, x_in, logits_dst, true)</code></pre>
                   <span>LLM Training: <code>@gpu_graph</code> FP16 AdamW &amp; Verified VJP</span>
                   <span class="badge badge-ok">std/nn/train.taut</span>
                 </div>
-                <pre><code data-lang="taut">import std.nn.train
+                <pre><code data-lang="taut">import std.gpu.tensor
+import std.nn as nn
 
 // Declarative GPU training graph (Philox SR FP16 AdamW, -50% VRAM)
 @gpu_graph("tensor_dataflow")
 pub pure fn llm_adamw_fp16(
-    p Matrix[1024, 4096, DType = Float16],
-    g Matrix[1024, 4096, DType = Float16],
-    m Matrix[1024, 4096, DType = Float16],
-    v Matrix[1024, 4096, DType = Float16],
-) Matrix[1024, 4096, DType = Float16] {
-    tg_adamw_step(p, g, m, v)
+    p tensor.Matrix[1024, 4096, DType = Float16],
+    g tensor.Matrix[1024, 4096, DType = Float16],
+    m tensor.Matrix[1024, 4096, DType = Float16],
+    v tensor.Matrix[1024, 4096, DType = Float16],
+) tensor.Matrix[1024, 4096, DType = Float16] {
+    tensor.tg_adamw_step(p, g, m, v)
 }
 
 // Analytical RMSNorm reverse VJP + stateless RNG recomputation + overflow skip
-rmsnorm_amp_train_step(
+nn.rmsnorm_amp_train_step(
     x, target, 1, 4, 0.00001,
     weight, adam, scale, batches, steps,
-    rng_key_new(42), 0.9, 0.01, false,
+    nn.rng_key_new(42), 0.9, 0.01, false,
 )</code></pre>
               </div>
             </div>
@@ -340,20 +342,20 @@ rmsnorm_amp_train_step(
                 <pre><code data-lang="taut">import std.interop.python
 
 pub fn main() Int {
-    assert py_init()
+    assert python.py_init()
 
     // 1. Dynamically import math / numpy / torch at runtime
-    let math_mod = py_import("math")
-    let arg = py_float(144.0)
+    let math_mod = python.py_import("math")
+    let arg = python.py_float(144.0)
     let res = math_mod.method1("sqrt", arg)
-    println(float_to_text(res.to_float()))   // 12.0
+    print(res.to_float())   // 12.0
 
     // 2. Zero-copy buffer sharing with Python / NumPy
     var buf List[Float32] = [1.5 as Float32, 2.5 as Float32, 3.5 as Float32, 4.5 as Float32]
-    let mv = py_memoryview_from_f32_list(buf, true)
-    let _ = py_set_global("taut_mv", mv)
+    let mv = python.py_memoryview_from_f32_list(buf, true)
+    let _ = python.py_set_global("taut_mv", mv)
     // Python mutates Taut memory in-place (zero bytes copied!)
-    let _ = py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
+    let _ = python.py_exec("import struct; struct.pack_into('f', taut_mv, 8, 99.25)")
     assert (buf[2] as Float) &gt; 99.2
     0
 }</code></pre>
@@ -367,7 +369,7 @@ pub fn main() Int {
                 <pre><code data-lang="taut">// Compiled by LLVM to native machine code, attached to a Python class!
 @export
 pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
-    let self_obj = PyObj { handle = py_self }
+    let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
     let mult = mult_obj.to_int()
     mult_obj.drop()

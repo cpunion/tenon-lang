@@ -1,22 +1,23 @@
-import "std/gpu/runtime.taut"
+import std.gpu.runtime
+import std.gpu.tensor
 
 @gpu_graph
-pub fn layer(a Tensor2D, b Tensor2D, bias Tensor2D) Tensor2D
+pub fn layer(a tensor.Tensor2D, b tensor.Tensor2D, bias tensor.Tensor2D) tensor.Tensor2D
     requires a.rows <= 4096 && a.cols <= 4096 && b.cols <= 4096
     requires a.cols == b.rows && bias.rows == a.rows && bias.cols == b.cols
     requires len(a.data) == a.rows * a.cols && len(b.data) == b.rows * b.cols
     requires len(bias.data) == bias.rows * bias.cols
 {
-    let product = tensor2d_matmul(a, b)
-    tensor2d_add_relu(product, bias)
+    let product = tensor.tensor2d_matmul(a, b)
+    tensor.tensor2d_add_relu(product, bias)
 }
 
 pub fn main() Int {
-    let a = tensor2d_from_data(2, 3, [1.0 as Float32, -2.0 as Float32, 0.5 as Float32, 4.0 as Float32, 1.0 as Float32, -1.0 as Float32])
-    let b = tensor2d_from_data(3, 2, [2.0 as Float32, -1.0 as Float32, 3.0 as Float32, 0.5 as Float32, 4.0 as Float32, 2.0 as Float32])
-    let bias = tensor2d_from_data(2, 2, [1.0 as Float32, 2.0 as Float32, 0.25 as Float32, 1.0 as Float32])
+    let a = tensor.tensor2d_from_data(2, 3, [1.0 as Float32, -2.0 as Float32, 0.5 as Float32, 4.0 as Float32, 1.0 as Float32, -1.0 as Float32])
+    let b = tensor.tensor2d_from_data(3, 2, [2.0 as Float32, -1.0 as Float32, 3.0 as Float32, 0.5 as Float32, 4.0 as Float32, 2.0 as Float32])
+    let bias = tensor.tensor2d_from_data(2, 2, [1.0 as Float32, 2.0 as Float32, 0.25 as Float32, 1.0 as Float32])
     let output = layer(a, b, bias)
-    let backend = match gpu_last_linear_relu_trace() {
+    let backend = match runtime.gpu_last_linear_relu_trace() {
         Some(trace) => match trace.actual_backend {
             MetalBackend => if trace.fused_passes == 1 && trace.fallback_reason == "" { 1 } else { -1 }
             CudaBackend => if trace.fused_passes == 1 { 2 } else { -1 }
@@ -24,7 +25,7 @@ pub fn main() Int {
         }
         None => -1
     }
-    let correct = match gpu_run_linear_relu(a,b,bias,CpuOnly) {
+    let correct = match runtime.gpu_run_linear_relu(a,b,bias,CpuOnly) {
         Err(_) => false
         Ok(cpu) => {
             var i = 0
@@ -37,9 +38,9 @@ pub fn main() Int {
             ok
         }
     }
-    let strict = match gpu_run_linear_relu(a,b,bias,RequireGpu) {
+    let strict = match runtime.gpu_run_linear_relu(a,b,bias,RequireGpu) {
         Ok(run) => (match run.trace.actual_backend { CpuBackend => false _ => true }) && run.trace.fused_passes == 1 && backend > 0
-        Err(reason) => len(reason) > 0 && backend == 0 && (match gpu_last_linear_relu_trace() { None => true _ => false })
+        Err(reason) => len(reason) > 0 && backend == 0 && (match runtime.gpu_last_linear_relu_trace() { None => true _ => false })
     }
     print(backend)
     if correct && strict && backend >= 0 { 0 } else { 1 }

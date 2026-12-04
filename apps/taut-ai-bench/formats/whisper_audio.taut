@@ -8,12 +8,12 @@
 //   4. Exact GPT-2 byte-level BPE vocab.json parser & UTF-8 multi-byte token decoder
 //   5. Safetensors F32 -> F16 index rescaler for zero-overhead `VarBuilder.from_safetensors(...)`
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "std/math/math.taut"
-import "std/math/fft.taut"
-import "pure_safetensors.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import std.math
+import std.math.fft
+import pure_safetensors
 
 pub const WHISPER_SAMPLE_RATE Int = 16000
 pub const WHISPER_N_FFT       Int = 400
@@ -60,7 +60,7 @@ pub pure fn ln_f64(x Float) Float {
     acc = acc + p / 13.0
     p = p * t2
     acc = acc + p / 15.0
-    2.0 * acc + int_to_float(k) * LN2
+    2.0 * acc + int_to_float(k) * math.LN2
 }
 
 /// Base-10 logarithm `log10(x)` accurate to `< 1e-14`.
@@ -72,9 +72,9 @@ pub pure fn log10_f64(x Float) Float {
 pub pure fn exp_f64(x Float) Float {
     if x > 700.0 { return 1.0e300 }
     if x < -700.0 { return 0.0 }
-    let kf = round(x / LN2)
+    let kf = math.round(x / math.LN2)
     let k = float_to_int(kf)
-    let r = x - kf * LN2
+    let r = x - kf * math.LN2
     var term = 1.0
     var sum = 1.0
     var i = 1
@@ -173,9 +173,9 @@ pub pure fn parse_wav_pcm16_mono(raw Bytes) Result[WavAudio, Text] {
         return Err("WAV missing fmt chunk")
     }
     if audio_fmt != 1 || channels != 1 || sample_rate != 16000 || bits_per_sample != 16 {
-        return Err("WAV must be 16 kHz mono 16-bit PCM (got fmt=" ++ int_to_text(audio_fmt) ++
-            " ch=" ++ int_to_text(channels) ++ " sr=" ++ int_to_text(sample_rate) ++
-            " bits=" ++ int_to_text(bits_per_sample) ++ ")")
+        return Err("WAV must be 16 kHz mono 16-bit PCM (got fmt=" ++ text.int_to_text(audio_fmt) ++
+            " ch=" ++ text.int_to_text(channels) ++ " sr=" ++ text.int_to_text(sample_rate) ++
+            " bits=" ++ text.int_to_text(bits_per_sample) ++ ")")
     }
     if data_off < 0 || data_sz < 2 {
         return Err("WAV missing data chunk")
@@ -291,7 +291,7 @@ pub pure fn build_whisper_hann_window() List[Float32] {
     var win List[Float32] = list_filled(WHISPER_N_FFT, 0.0 as Float32)
     var i = 0
     while i < WHISPER_N_FFT {
-        let v = 0.5 * (1.0 - cos_f64(TAU * int_to_float(i) / 400.0))
+        let v = 0.5 * (1.0 - fft.cos_f64(math.TAU * int_to_float(i) / 400.0))
         win[i] = v as Float32
         i += 1
     }
@@ -313,9 +313,9 @@ pub pure fn compute_whisper_log_mel_cpu(samples List[Float32]) List[Float32] {
     var w16_im List[Float] = list_filled(16, 0.0)
     var i16 = 0
     while i16 < 16 {
-        let ang = -TAU * int_to_float(i16) / 16.0
-        w16_re[i16] = cos_f64(ang)
-        w16_im[i16] = sin_f64(ang)
+        let ang = -math.TAU * int_to_float(i16) / 16.0
+        w16_re[i16] = fft.cos_f64(ang)
+        w16_im[i16] = fft.sin_f64(ang)
         i16 += 1
     }
 
@@ -326,9 +326,9 @@ pub pure fn compute_whisper_log_mel_cpu(samples List[Float32]) List[Float32] {
     while k1 < 16 {
         var n2 = 0
         while n2 < 25 {
-            let ang = -TAU * int_to_float(k1 * n2) / 400.0
-            tw_re[k1 * 25 + n2] = cos_f64(ang)
-            tw_im[k1 * 25 + n2] = sin_f64(ang)
+            let ang = -math.TAU * int_to_float(k1 * n2) / 400.0
+            tw_re[k1 * 25 + n2] = fft.cos_f64(ang)
+            tw_im[k1 * 25 + n2] = fft.sin_f64(ang)
             n2 += 1
         }
         k1 += 1
@@ -341,9 +341,9 @@ pub pure fn compute_whisper_log_mel_cpu(samples List[Float32]) List[Float32] {
     while k2 < 13 {
         var n2 = 0
         while n2 < 25 {
-            let ang = -TAU * int_to_float((k2 * n2) % 25) / 25.0
-            w25_re[k2 * 25 + n2] = cos_f64(ang)
-            w25_im[k2 * 25 + n2] = sin_f64(ang)
+            let ang = -math.TAU * int_to_float((k2 * n2) % 25) / 25.0
+            w25_re[k2 * 25 + n2] = fft.cos_f64(ang)
+            w25_im[k2 * 25 + n2] = fft.sin_f64(ang)
             n2 += 1
         }
         k2 += 1
@@ -664,14 +664,14 @@ pub pure fn whisper_decode_tokens(vocab WhisperVocab, tokens List[Int]) Text {
 
 /// Rescales an F32 `SafetensorsIndex` so every tensor's `byte_off` and `byte_len` points into a
 /// contiguous GPU FP16 buffer converted via `k_f32_to_f16` from `[header_end .. file_end]`.
-pub pure fn st_rescale_f32_to_f16(st SafetensorsIndex) SafetensorsIndex {
+pub pure fn st_rescale_f32_to_f16(st pure_safetensors.SafetensorsIndex) pure_safetensors.SafetensorsIndex {
     let n = len(st.tensors)
-    var out List[StTensor] = []
+    var out List[pure_safetensors.StTensor] = []
     var i = 0
     while i < n {
         let t = st.tensors[i]
         let rel = t.byte_off - st.header_end
-        out = push(out, StTensor {
+        out = push(out, pure_safetensors.StTensor {
             name = t.name,
             byte_off = rel / 2,
             byte_len = t.byte_len / 2,
@@ -682,7 +682,7 @@ pub pure fn st_rescale_f32_to_f16(st SafetensorsIndex) SafetensorsIndex {
         })
         i += 1
     }
-    SafetensorsIndex {
+    pure_safetensors.SafetensorsIndex {
         header_end = 0,
         tensors = out,
         buckets = st.buckets,

@@ -3,9 +3,9 @@
 // + Iterative Radix-2 Cooley-Tukey FFT/IFFT + Parseval Energy Verification
 // (docs/numerics-and-ml-portability.md Stage 2, 100% pure Taut, zero libm).
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.text.text
+import std.math.math
 
 pub record Complex {
     re Float
@@ -41,16 +41,16 @@ pub pure fn c_abs2(a Complex) Float {
 
 /// Range-reduced pure-Taut `sin(x)` accurate to `< 1e-13` across all finite angles.
 pub pure fn sin_f64(x Float) Float {
-    let k = float_to_int(x / TAU)
-    var r = x - int_to_float(k) * TAU
-    while r > PI { r = r - TAU }
-    while r < (0.0 - PI) { r = r + TAU }
+    let k = float_to_int(x / math.TAU)
+    var r = x - int_to_float(k) * math.TAU
+    while r > math.PI { r = r - math.TAU }
+    while r < (0.0 - math.PI) { r = r + math.TAU }
     // Fold to [-PI/2, PI/2]
     let half_pi = 1.5707963267948966
     if r > half_pi {
-        r = PI - r
+        r = math.PI - r
     } else if r < (0.0 - half_pi) {
-        r = (0.0 - PI) - r
+        r = (0.0 - math.PI) - r
     }
     let r2 = r * r
     // 8-term Horner Taylor expansion on |r| <= PI/2 (max error < 1e-14)
@@ -95,7 +95,7 @@ pub pure fn dft_reference(xs List[Complex], inverse Bool) List[Complex] {
         var im = 0.0
         var t = 0
         while t < n {
-            let angle = sign * TAU * int_to_float((k * t) % n) / nf
+            let angle = sign * math.TAU * int_to_float((k * t) % n) / nf
             let c = cos_f64(angle)
             let s = sin_f64(angle)
             let xt = xs[t]
@@ -120,8 +120,8 @@ pub pure fn fft_radix2(xs List[Complex], inverse Bool) Result[List[Complex], Tex
     if n == 0 {
         return Ok([])
     }
-    if !is_pow2(n) {
-        return Err("fft_radix2 requires power-of-2 length; got " ++ int_to_text(n))
+    if !math.is_pow2(n) {
+        return Err("fft_radix2 requires power-of-2 length; got " ++ text.int_to_text(n))
     }
     var buf = xs
     // Bit-reversal permutation
@@ -146,7 +146,7 @@ pub pure fn fft_radix2(xs List[Complex], inverse Bool) Result[List[Complex], Tex
     var stage_len = 2
     while stage_len <= n {
         let half = stage_len >> 1
-        let ang_step = sign * TAU / int_to_float(stage_len)
+        let ang_step = sign * math.TAU / int_to_float(stage_len)
         var start = 0
         while start < n {
             var k = 0

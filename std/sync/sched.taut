@@ -3,7 +3,7 @@
 // Combines Go-style M:N work-stealing + 0.5ms `sysmon` preemptive scheduling with ZERO cgo stack-switch
 // overhead: Taut tasks execute directly on native OS worker stacks so `extern "C"` calls take ~1ns!
 
-import "std/core/types.taut"
+import std.core.types
 
 pub fn spawn(f fn() Int) Int {
     task_spawn(f)

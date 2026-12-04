@@ -1,8 +1,8 @@
 // Taut Standard Library — Layer 3: std/os/path.taut
 // Refined `SafeRelPath` domain type (`SafeRelPath.parse`) & OOP `Path` utilities.
 
-import "std/core/types.taut"
-import "std/text/text.taut"
+import std.core.types
+import std.text.text
 
 pub pure fn is_safe_rel_path(path Text) Bool {
     if path.is_empty() {
@@ -173,7 +173,7 @@ impl Path {
             }
             i += 1
         }
-        let joined = join_text(stk, "/")
+        let joined = text.join_text(stk, "/")
         if abs {
             if joined.is_empty() { "/" } else { "/" ++ joined }
         } else {

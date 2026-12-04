@@ -1,15 +1,16 @@
 // std/web/static.taut — OS Filesystem Static Asset Serving for `std/web`
 // Opt-in module so pure HTTP microservices don't pull OS file syscalls unless static files are served.
 
-import "std/web/app.taut"
-import "std/os/fs.taut" as fs
+import std.web.app
+import std.os.fs
+import std.net.http
 
-pub fn serve_static_file(root_dir Text, rel_path Text) HttpResponse {
-    if !static_path_is_safe(rel_path) {
-        return http_bad_request("invalid static file path")
+pub fn serve_static_file(root_dir Text, rel_path Text) http.HttpResponse {
+    if !app.static_path_is_safe(rel_path) {
+        return http.http_bad_request("invalid static file path")
     }
     match fs.read(root_dir ++ "/" ++ rel_path) {
-        Ok(content) => http_response(200, infer_mime_type(rel_path), content)
-        Err(_) => http_not_found("static file not found")
+        Ok(content) => http.http_response(200, app.infer_mime_type(rel_path), content)
+        Err(_) => http.http_not_found("static file not found")
     }
 }

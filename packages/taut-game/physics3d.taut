@@ -2,8 +2,8 @@
 // Statically proven zero-heap-allocation hot-path collision primitives (Sphere, Capsule, AABB3)
 // and Newtonian impulse resolution for jitter-free 60/120fps physics ticks.
 
-import "std/core/types.taut"
-import "std/math/math.taut"
+import std.core.types
+import std.math
 
 /// `@no_heap_alloc` 3D sphere-sphere overlap test (squared distance avoids sqrt).
 @no_heap_alloc
@@ -36,7 +36,7 @@ pub pure fn sphere_sphere_penetration(
     if d2 >= rsum * rsum {
         0.0
     } else {
-        rsum - sqrt(clamp_non_neg(d2))
+        rsum - math.sqrt(types.clamp_non_neg(d2))
     }
 }
 

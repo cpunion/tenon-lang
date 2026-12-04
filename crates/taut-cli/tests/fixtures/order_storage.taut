@@ -1,7 +1,7 @@
 // Test driver for the order example. The harness supplies up, down, reup,
 // the verified expansion DDL, and a fresh on-disk SQLite path.
 fn exercise(path Text, ddl Text) Result[Int, Text] {
-    let db = sqlite_open(path)?
+    let db = sqlite.sqlite_open(path)?
     let _ = db.exec("CREATE TABLE [order](id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)")?
     let _ = db.exec("INSERT INTO [order] VALUES (1, 0)")?
     let _ = db.exec(ddl)?
@@ -10,26 +10,26 @@ fn exercise(path Text, ddl Text) Result[Int, Text] {
     let (v2, saved) = up(OldOrder { amount = old })
     let residual = match saved { Some(a) => a.original_amount None => { return Err("missing archive") } }
     let _ = db.exec("BEGIN")?
-    let _ = db.exec("UPDATE [order] SET amount=" ++ int_to_text(v2.amount) ++ ",note='vip' WHERE id=1")?
-    let _ = db.exec("INSERT INTO order_evolution_archive(entity_id,payload) VALUES (1," ++ int_to_text(residual) ++ ")")?
+    let _ = db.exec("UPDATE [order] SET amount=" ++ text.int_to_text(v2.amount) ++ ",note='vip' WHERE id=1")?
+    let _ = db.exec("INSERT INTO order_evolution_archive(entity_id,payload) VALUES (1," ++ text.int_to_text(residual) ++ ")")?
     let _ = db.exec("COMMIT")?
     db.close()
 
-    let rollback = sqlite_open(path)?
+    let rollback = sqlite.sqlite_open(path)?
     let current = rollback.query_int("SELECT amount FROM [order] WHERE id=1")?
     let note = rollback.query_text("SELECT note FROM [order] WHERE id=1")?
     let original = rollback.query_int("SELECT CAST(payload AS INTEGER) FROM order_evolution_archive WHERE entity_id=1")?
     if !(original == 0 && current > 0) { return Err("invalid persisted original") }
     let v1 = down(NewOrder { amount = current, note = Some(note) }, Some(LegacyZero { original_amount = original }))
-    let _ = rollback.exec("UPDATE [order] SET amount=" ++ int_to_text(v1.amount) ++ " WHERE id=1")?
+    let _ = rollback.exec("UPDATE [order] SET amount=" ++ text.int_to_text(v1.amount) ++ " WHERE id=1")?
     assert v1.amount == 0
     rollback.close()
 
-    let writer = sqlite_open(path)?
+    let writer = sqlite.sqlite_open(path)?
     let _ = writer.exec("UPDATE [order] SET amount=5 WHERE id=1")?
     writer.close()
 
-    let again = sqlite_open(path)?
+    let again = sqlite.sqlite_open(path)?
     let amount = again.query_int("SELECT amount FROM [order] WHERE id=1")?
     let retained = again.query_text("SELECT note FROM [order] WHERE id=1")?
     let prev = again.query_int("SELECT CAST(payload AS INTEGER) FROM order_evolution_archive WHERE entity_id=1")?
@@ -40,7 +40,7 @@ fn exercise(path Text, ddl Text) Result[Int, Text] {
     assert merged.amount == 5
     let _ = again.exec("BEGIN")?
     // memo was checked above and is exactly the literal vip.
-    let _ = again.exec("UPDATE [order] SET amount=" ++ int_to_text(merged.amount) ++ ",note='" ++ memo ++ "' WHERE id=1")?
+    let _ = again.exec("UPDATE [order] SET amount=" ++ text.int_to_text(merged.amount) ++ ",note='" ++ memo ++ "' WHERE id=1")?
     match next {
         None => { let _ = again.exec("DELETE FROM order_evolution_archive WHERE entity_id=1")? }
         Some(_) => { return Err("stale residual archive") }
@@ -48,7 +48,7 @@ fn exercise(path Text, ddl Text) Result[Int, Text] {
     let _ = again.exec("COMMIT")?
     again.close()
 
-    let reader = sqlite_open(path)?
+    let reader = sqlite.sqlite_open(path)?
     let rows = reader.query_int("SELECT count(*) FROM [order] WHERE id=1 AND amount=5 AND note='vip' AND NOT EXISTS (SELECT 1 FROM order_evolution_archive WHERE entity_id=1)")?
     reader.close()
     Ok(rows)

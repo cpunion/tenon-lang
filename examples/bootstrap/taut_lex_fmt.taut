@@ -3,8 +3,8 @@
 // Tokenizes real Taut source (keywords, identifiers, integers, strings, comments, punctuation)
 // and formats brace-delimited Taut source with canonical 4-space indentation, `live_objects == 0`.
 
-import "std/text/text.taut"
-import "std/text/builder.taut"
+import std.text.text
+import std.text.builder
 
 pub const TOK_KW     Int = 1
 pub const TOK_IDENT  Int = 2
@@ -82,7 +82,7 @@ pub pure fn lex_taut(src Text) List[Token] {
 
 pub pure fn format_taut_self(src Text) Text {
     let n = len(src)
-    var out = TextBuilder.new()
+    var out = builder.TextBuilder.new()
     var indent = 0
     var pos = 0
     while pos < n {

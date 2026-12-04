@@ -5,7 +5,7 @@
 //   - GGML_TYPE_Q4_0 (2) : 18 bytes/32 elems (4.5 bits/weight)
 //   - GGML_TYPE_Q8_0 (8) : 34 bytes/32 elems (8.5 bits/weight)
 
-import "std/core/types.taut"
+import std.core.types
 
 pub const GGUF_MAGIC_LE Int = 1179993927 // "GGUF" = 0x46554747
 pub const GGUF_VERSION_3 Int = 3

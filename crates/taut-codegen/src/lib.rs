@@ -1087,6 +1087,10 @@ impl JitProgram {
         jit_builder.symbol("taut_rt_print_float", taut_rt_print_float as *const u8);
         jit_builder.symbol("taut_rt_print_bool", taut_rt_print_bool as *const u8);
         jit_builder.symbol("taut_rt_print_text", taut_rt_print_text as *const u8);
+        jit_builder.symbol("taut_rt_print_int_part", taut_rt_print_int_part as *const u8);
+        jit_builder.symbol("taut_rt_print_float_part", taut_rt_print_float_part as *const u8);
+        jit_builder.symbol("taut_rt_print_bool_part", taut_rt_print_bool_part as *const u8);
+        jit_builder.symbol("taut_rt_print_text_part", taut_rt_print_text_part as *const u8);
         jit_builder.symbol("taut_rc_alloc", taut_rc_alloc as *const u8);
         jit_builder.symbol("taut_rc_set_rc_mask", taut_rc_set_rc_mask as *const u8);
         jit_builder.symbol("taut_rc_inc", taut_rc_inc as *const u8);
@@ -1383,6 +1387,10 @@ impl JitProgram {
         let print_float_id = declare_sig(&mut module, "taut_rt_print_float", 1, true)?;
         let print_bool_id = declare_sig(&mut module, "taut_rt_print_bool", 1, true)?;
         let print_text_id = declare_sig(&mut module, "taut_rt_print_text", 1, true)?;
+        let print_int_part_id = declare_sig(&mut module, "taut_rt_print_int_part", 1, true)?;
+        let print_float_part_id = declare_sig(&mut module, "taut_rt_print_float_part", 1, true)?;
+        let print_bool_part_id = declare_sig(&mut module, "taut_rt_print_bool_part", 1, true)?;
+        let print_text_part_id = declare_sig(&mut module, "taut_rt_print_text_part", 1, true)?;
 
         // Collect type aliases (bases & predicates)
         let mut alias_preds: BTreeMap<String, Expr> = BTreeMap::new();
@@ -1532,16 +1540,23 @@ impl JitProgram {
 
         let mut func_ids = BTreeMap::new();
         let mut fn_metas: BTreeMap<String, FnMeta> = BTreeMap::new();
-        func_ids.insert("print_int".into(), print_int_id);
         func_ids.insert("__print_int".into(), print_int_id);
         func_ids.insert("__print_float".into(), print_float_id);
         func_ids.insert("__print_bool".into(), print_bool_id);
         func_ids.insert("__print_text".into(), print_text_id);
+        func_ids.insert("__print_int_part".into(), print_int_part_id);
+        func_ids.insert("__print_float_part".into(), print_float_part_id);
+        func_ids.insert("__print_bool_part".into(), print_bool_part_id);
+        func_ids.insert("__print_text_part".into(), print_text_part_id);
         for (pname, pty) in [
             ("__print_int", "Int"),
             ("__print_float", "Float"),
             ("__print_bool", "Bool"),
             ("__print_text", "Text"),
+            ("__print_int_part", "Int"),
+            ("__print_float_part", "Float"),
+            ("__print_bool_part", "Bool"),
+            ("__print_text_part", "Text"),
         ] {
             fn_metas.insert(
                 pname.to_string(),

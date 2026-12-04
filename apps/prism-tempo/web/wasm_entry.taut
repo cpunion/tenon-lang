@@ -3,10 +3,10 @@
 // Compiles to `dist/prism_tempo.wasm` + `dist/prism_tempo.mjs` via:
 //   ./target/release/taut build --target wasm32 --emit-mjs apps/prism-tempo/dist/prism_tempo.mjs -o apps/prism-tempo/dist/prism_tempo.wasm apps/prism-tempo/web/wasm_entry.taut
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/text/builder.taut"
-import "../core.taut"
+import std.core.types
+import std.text.text
+import std.text.builder
+import core
 
 // =========================================================================
 // Fast Lossless Milli-Fixed Integer State Codec (Zero Float Parser, Zero Leaks!)
@@ -21,34 +21,34 @@ pure fn m2f(m Int) Float {
     int_to_float(m) / 1000.0
 }
 
-pure fn clamp_arena(a Int) ArenaId {
+pure fn clamp_arena(a Int) core.ArenaId {
     if a < 1 { 1 } else if a > 5 { 5 } else { a }
 }
 
-pure fn clamp_hp(v Int) HealthPts {
+pure fn clamp_hp(v Int) core.HealthPts {
     if v < 0 { 0 } else if v > 10 { 10 } else { v }
 }
 
-pure fn clamp_ammo(v Int) AmmoPts {
+pure fn clamp_ammo(v Int) core.AmmoPts {
     if v < 0 { 0 } else if v > 8 { 8 } else { v }
 }
 
-pure fn clamp_nn(v Int) NonNegative {
+pure fn clamp_nn(v Int) types.NonNegative {
     if v < 0 { 0 } else { v }
 }
 
-pure fn push_i(tb TextBuilder, v Int) {
-    tb.push(int_to_text(v))
+pure fn push_i(tb builder.TextBuilder, v Int) {
+    tb.push(text.int_to_text(v))
     tb.push(",")
 }
 
-pure fn push_f(tb TextBuilder, v Float) {
-    tb.push(int_to_text(f2m(v)))
+pure fn push_f(tb builder.TextBuilder, v Float) {
+    tb.push(text.int_to_text(f2m(v)))
     tb.push(",")
 }
 
-pure fn prism_encode_state(w PrismWorld) Text {
-    let tb = TextBuilder.new()
+pure fn prism_encode_state(w core.PrismWorld) Text {
+    let tb = builder.TextBuilder.new()
     // World header
     push_i(tb, w.seed)
     push_i(tb, w.phase)
@@ -218,10 +218,10 @@ pure fn get_num(nums List[Int], idx Int) Int {
     if idx >= 0 && idx < len(nums) { nums[idx] } else { 0 }
 }
 
-pure fn prism_decode_state(s Text) PrismWorld {
+pure fn prism_decode_state(s Text) core.PrismWorld {
     let nums = parse_csv_ints(s)
     if len(nums) < 38 {
-        return prism_new_world(202604, 1)
+        return core.prism_new_world(202604, 1)
     }
     let seed = get_num(nums, 0)
     let phase = get_num(nums, 1)
@@ -236,9 +236,9 @@ pure fn prism_decode_state(s Text) PrismWorld {
     let flash_t = m2f(get_num(nums, 10))
 
     // Rebuild static architectural arena geometry (obstacles + room bounds + glass coordinates)
-    let base = build_arena_world(seed, arena, 0, 0, 0, 0, 0, relics)
+    let base = core.build_arena_world(seed, arena, 0, 0, 0, 0, 0, relics)
 
-    let p = PlayerState {
+    let p = core.PlayerState {
         x = m2f(get_num(nums, 11)),
         y = m2f(get_num(nums, 12)),
         z = m2f(get_num(nums, 13)),
@@ -268,22 +268,22 @@ pure fn prism_decode_state(s Text) PrismWorld {
     }
 
     let gmask = get_num(nums, 37)
-    var glass List[GlassPane] = []
+    var glass List[core.GlassPane] = []
     var gi = 0
     while gi < len(base.glass_walls) {
         let gp = base.glass_walls[gi]
         let ok = if gi < 30 { ((gmask >> gi) & 1) != 0 } else { gp.intact }
-        glass = push(glass, GlassPane { cx = gp.cx, cy = gp.cy, cz = gp.cz, sx = gp.sx, sy = gp.sy, sz = gp.sz, intact = ok })
+        glass = push(glass, core.GlassPane { cx = gp.cx, cy = gp.cy, cz = gp.cz, sx = gp.sx, sy = gp.sy, sz = gp.sz, intact = ok })
         gi += 1
     }
 
     var cur = 38
     let ne = get_num(nums, cur)
     cur += 1
-    var enemies List[EnemyUnit] = []
+    var enemies List[core.EnemyUnit] = []
     var ei = 0
     while ei < ne && cur + 18 <= len(nums) {
-        enemies = push(enemies, EnemyUnit {
+        enemies = push(enemies, core.EnemyUnit {
             id = get_num(nums, cur),
             kind = get_num(nums, cur + 1),
             weapon = get_num(nums, cur + 2),
@@ -309,10 +309,10 @@ pure fn prism_decode_state(s Text) PrismWorld {
 
     let nw = get_num(nums, cur)
     cur += 1
-    var weapons List[WorldWeapon] = []
+    var weapons List[core.WorldWeapon] = []
     var wi = 0
     while wi < nw && cur + 13 <= len(nums) {
-        weapons = push(weapons, WorldWeapon {
+        weapons = push(weapons, core.WorldWeapon {
             id = get_num(nums, cur),
             kind = get_num(nums, cur + 1),
             ammo = clamp_ammo(get_num(nums, cur + 2)),
@@ -333,10 +333,10 @@ pure fn prism_decode_state(s Text) PrismWorld {
 
     let nb = get_num(nums, cur)
     cur += 1
-    var bullets List[Bullet] = []
+    var bullets List[core.Bullet] = []
     var bi = 0
     while bi < nb && cur + 13 <= len(nums) {
-        bullets = push(bullets, Bullet {
+        bullets = push(bullets, core.Bullet {
             id = get_num(nums, cur),
             owner = get_num(nums, cur + 1),
             x = m2f(get_num(nums, cur + 2)),
@@ -357,10 +357,10 @@ pure fn prism_decode_state(s Text) PrismWorld {
 
     let ns = get_num(nums, cur)
     cur += 1
-    var shards List[Shard] = []
+    var shards List[core.Shard] = []
     var si = 0
     while si < ns && cur + 11 <= len(nums) {
-        shards = push(shards, Shard {
+        shards = push(shards, core.Shard {
             x = m2f(get_num(nums, cur)),
             y = m2f(get_num(nums, cur + 1)),
             z = m2f(get_num(nums, cur + 2)),
@@ -377,7 +377,7 @@ pure fn prism_decode_state(s Text) PrismWorld {
         si += 1
     }
 
-    PrismWorld {
+    core.PrismWorld {
         seed = seed,
         phase = phase,
         arena = arena,
@@ -402,8 +402,8 @@ pure fn prism_decode_state(s Text) PrismWorld {
     }
 }
 
-pure fn pack_response(w PrismWorld) Text {
-    prism_encode_state(w) ++ "\n" ++ prism_render_json(w)
+pure fn pack_response(w core.PrismWorld) Text {
+    prism_encode_state(w) ++ "\n" ++ core.prism_render_json(w)
 }
 
 // =========================================================================
@@ -411,7 +411,7 @@ pure fn pack_response(w PrismWorld) Text {
 // =========================================================================
 
 pub fn wasm_init(seed Int, arena Int) Text {
-    let w = prism_new_world(seed, clamp_arena(arena))
+    let w = core.prism_new_world(seed, clamp_arena(arena))
     pack_response(w)
 }
 
@@ -426,14 +426,14 @@ pub fn wasm_step(
     bot_mode Int,
 ) Text {
     let w0 = prism_decode_state(state_str)
-    let dt = pt_clamp(int_to_float(dt_ms) / 1000.0, 0.004, 0.05)
-    let w1 = if w0.phase == PHASE_RELIC && bot_mode != 0 {
-        prism_pick_relic(w0, 1)
-    } else if w0.phase == PHASE_PLAYING {
+    let dt = core.pt_clamp(int_to_float(dt_ms) / 1000.0, 0.004, 0.05)
+    let w1 = if w0.phase == core.PHASE_RELIC && bot_mode != 0 {
+        core.prism_pick_relic(w0, 1)
+    } else if w0.phase == core.PHASE_PLAYING {
         let fi = if bot_mode != 0 {
-            prism_bot_input(w0, dt)
+            core.prism_bot_input(w0, dt)
         } else {
-            FrameInput {
+            core.FrameInput {
                 dt = dt,
                 move_x = int_to_float(mx_pct) / 100.0,
                 move_z = int_to_float(mz_pct) / 100.0,
@@ -442,7 +442,7 @@ pub fn wasm_step(
                 buttons = btns,
             }
         }
-        prism_step(w0, fi)
+        core.prism_step(w0, fi)
     } else {
         w0
     }
@@ -451,7 +451,7 @@ pub fn wasm_step(
 
 pub fn wasm_pick_relic(state_str Text, choice Int) Text {
     let w0 = prism_decode_state(state_str)
-    let w1 = prism_pick_relic(w0, choice)
+    let w1 = core.prism_pick_relic(w0, choice)
     pack_response(w1)
 }
 

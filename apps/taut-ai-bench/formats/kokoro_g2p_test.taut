@@ -1,8 +1,8 @@
 // apps/taut-ai-bench/formats/kokoro_g2p_test.taut
 // Unit tests for 100% Pure-Taut Kokoro-82M English G2P & Vocab Tokenizer (`taut test`)
 
-import "std/core/types.taut"
-import "kokoro_g2p.taut"
+import std.core.types
+import kokoro_g2p
 
 pure fn str_to_bytes(s Text) Bytes {
     let n = len(s)
@@ -43,51 +43,51 @@ pure fn sample_lexicon_bytes() Bytes {
 }
 
 test fn test_kokoro_vocab_parse_and_unicode_escapes() {
-    let v = match parse_kokoro_vocab(sample_config_bytes()) {
+    let v = match kokoro_g2p.parse_kokoro_vocab(sample_config_bytes()) {
         Ok(x) => x
         Err(_) => { assert(false); return }
     }
-    assert(kokoro_vocab_lookup(v, " ") == 16)
-    assert(kokoro_vocab_lookup(v, ",") == 3)
-    assert(kokoro_vocab_lookup(v, ".") == 4)
-    assert(kokoro_vocab_lookup(v, "ð") == 81)
-    assert(kokoro_vocab_lookup(v, "ˈ") == 156)
-    assert(kokoro_vocab_lookup(v, "T") == 36)
-    assert(kokoro_vocab_lookup(v, "—") == 9)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, " ") == 16)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, ",") == 3)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, ".") == 4)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, "ð") == 81)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, "ˈ") == 156)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, "T") == 36)
+    assert(kokoro_g2p.kokoro_vocab_lookup(v, "—") == 9)
     // Verify `\u0303` decoded to UTF-8 combining tilde
-    let ids = kokoro_phonemes_to_ids(v, "ðə.")
+    let ids = kokoro_g2p.kokoro_phonemes_to_ids(v, "ðə.")
     assert(len(ids) == 5)
     assert(ids[0] == 0 && ids[1] == 81 && ids[2] == 83 && ids[3] == 4 && ids[4] == 0)
 }
 
 test fn test_kokoro_g2p_context_morph_numbers_acronyms() {
-    let vocab = match parse_kokoro_vocab(sample_config_bytes()) {
+    let vocab = match kokoro_g2p.parse_kokoro_vocab(sample_config_bytes()) {
         Ok(x) => x
         Err(_) => { assert(false); return }
     }
-    let lex = parse_kokoro_lexicon(sample_lexicon_bytes())
+    let lex = kokoro_g2p.parse_kokoro_lexicon(sample_lexicon_bytes())
     assert(lex.count == 20)
 
     // 1. Context-aware `the` (`ðə` before consonant, `ði` before vowel) + flap `ɾ -> T` + morphology (`-s`, `-ied`)
-    let r1 = kokoro_english_g2p(vocab, lex, "The quick fox jumps; the apple compiles verified native Metal.")
+    let r1 = kokoro_g2p.kokoro_english_g2p(vocab, lex, "The quick fox jumps; the apple compiles verified native Metal.")
     assert(r1.phonemes == "ðə kwˈɪk fˈɑks ʤˈʌmps; ði ˈæpᵊl kəmpˈIlz vˈɛɹᵻfˌId nˈATɪv mˈɛTᵊl.")
     assert(r1.token_ids[0] == 0)
     assert(r1.token_ids[len(r1.token_ids) - 1] == 0)
     assert(r1.phoneme_len == len(r1.token_ids) - 2)
 
     // 2. Year number (`2026`), contraction (`doesn't`), function words (`to`, `a`, `In`), acronym (`GPU`)
-    let r2 = kokoro_english_g2p(vocab, lex, "In 2026, Taut doesn't need a GPU to welcome.")
+    let r2 = kokoro_g2p.kokoro_english_g2p(vocab, lex, "In 2026, Taut doesn't need a GPU to welcome.")
     assert(r2.phonemes == "ɪn twˈɛnti twˈɛnti sˈɪks, tˈɛnən dˈʌzᵊnt nˈid ɐ ʤˌipˌijˈu tə wˈɛlkəm.")
 }
 
 test fn test_kokoro_number_to_words_and_lts_oov() {
-    let w2026 = number_str_to_words("2026")
+    let w2026 = kokoro_g2p.number_str_to_words("2026")
     assert(len(w2026) == 3 && w2026[0] == "twenty" && w2026[1] == "twenty" && w2026[2] == "six")
-    let w82 = number_str_to_words("82")
+    let w82 = kokoro_g2p.number_str_to_words("82")
     assert(len(w82) == 2 && w82[0] == "eighty" && w82[1] == "two")
-    let w2005 = number_str_to_words("2005")
+    let w2005 = kokoro_g2p.number_str_to_words("2005")
     assert(len(w2005) == 3 && w2005[0] == "two" && w2005[1] == "thousand" && w2005[2] == "five")
     // OOV letter-to-sound fallback produces non-empty valid IPA
-    let oov = english_lts_fallback("shimmering")
+    let oov = kokoro_g2p.english_lts_fallback("shimmering")
     assert(len(oov) > 0)
 }

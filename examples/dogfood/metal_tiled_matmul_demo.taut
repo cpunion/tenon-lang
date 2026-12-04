@@ -7,10 +7,10 @@
 //   - Emits Apple Metal MSL (`--emit-msl`), WebGPU WGSL (`--emit-wgsl`), and Browser WebGPU ESM Host (`--emit-webgpu`)
 //   - Executes live on Apple Silicon Metal hardware & verifies 16/16 bit-exact match vs CPU!
 
-import "std/os/io.taut"
-import "std/text/text.taut"
-import "std/gpu/tensor.taut"
-import "std/gpu/metal/gpu.taut"
+import std.os.io
+import std.text.text
+import std.gpu.tensor
+import std.gpu.metal.gpu
 
 @gpu_struct("std430")
 pub record TiledDims {
@@ -89,14 +89,14 @@ pure fn pack_u32_le(v0 Int, v1 Int, v2 Int, v3 Int) Bytes {
 }
 
 pub fn main() Int {
-    if !gpu_init() {
-        println("ERROR: Metal GPU unavailable")
+    if !gpu.gpu_init() {
+        io.println("ERROR: Metal GPU unavailable")
         return 1
     }
     // Zero-glue embedded MSL! Compiler automatically embeds compiled `@kernel` + AST-fused `@gpu_graph` MSL right into the binary!
     let msl_src = gpu_embedded_msl()
     if len(msl_src) < 64 {
-        println("ERROR: Embedded MSL shader unavailable")
+        io.println("ERROR: Embedded MSL shader unavailable")
         return 1
     }
 
@@ -113,20 +113,20 @@ pub fn main() Int {
     }
 
     // Verified CPU Reference: ReLU(2.0 * (A * B) + bias)
-    let ta = tensor2d_from_data(4, 4, a_data)
-    let tb = tensor2d_from_data(4, 4, b_data)
-    let cpu_mm = tensor2d_matmul(ta, tb)
+    let ta = tensor.tensor2d_from_data(4, 4, a_data)
+    let tb = tensor.tensor2d_from_data(4, 4, b_data)
+    let cpu_mm = tensor.tensor2d_matmul(ta, tb)
 
     // Live Apple Silicon Metal Dispatch of Compiler-Generated Tiled Shared-Memory MSL + AST-Fused Kernel!
-    var pipe_mm = GpuComputePipeline.compile_msl(msl_src, "tiled_matmul_4x4")
-    var pipe_fused = GpuComputePipeline.compile_msl(msl_src, "scale_bias__fused__relu_act")
-    var buf_a = GpuBuffer.from_f32_list(a_data)
-    var buf_b = GpuBuffer.from_f32_list(b_data)
-    var buf_mm = GpuBuffer.uninit(64)
-    var buf_dims = GpuBuffer.from_bytes(pack_u32_le(4, 4, 4, 0))
-    var buf_bias = GpuBuffer.from_f32_list(bias_data)
-    var buf_out = GpuBuffer.uninit(64)
-    var buf_total = GpuBuffer.from_bytes(pack_u32_le(16, 0, 0, 0))
+    var pipe_mm = gpu.GpuComputePipeline.compile_msl(msl_src, "tiled_matmul_4x4")
+    var pipe_fused = gpu.GpuComputePipeline.compile_msl(msl_src, "scale_bias__fused__relu_act")
+    var buf_a = gpu.GpuBuffer.from_f32_list(a_data)
+    var buf_b = gpu.GpuBuffer.from_f32_list(b_data)
+    var buf_mm = gpu.GpuBuffer.uninit(64)
+    var buf_dims = gpu.GpuBuffer.from_bytes(pack_u32_le(4, 4, 4, 0))
+    var buf_bias = gpu.GpuBuffer.from_f32_list(bias_data)
+    var buf_out = gpu.GpuBuffer.uninit(64)
+    var buf_total = gpu.GpuBuffer.from_bytes(pack_u32_le(16, 0, 0, 0))
 
     let ok1 = pipe_mm.dispatch_tiled4(buf_a, buf_b, buf_mm, buf_dims, 1, 1, 1, 4, 4, 1)
     let ok2 = pipe_fused.dispatch4(buf_mm, buf_bias, buf_out, buf_total, 16, 1, 1)
@@ -145,7 +145,7 @@ pub fn main() Int {
     pipe_fused.destroy()
 
     if !ok1 || !ok2 || rb != 64 {
-        println("ERROR: Metal tiled dispatch failed")
+        io.println("ERROR: Metal tiled dispatch failed")
         return 2
     }
 
@@ -156,16 +156,16 @@ pub fn main() Int {
         let expected = if raw > 0.0 { float_to_int(raw) } else { 0 }
         let actual = float_to_int(gpu_out[k] as Float)
         if expected != actual {
-            println("MISMATCH[" ++ int_to_text(k) ++ "]: cpu=" ++ int_to_text(expected) ++ " gpu=" ++ int_to_text(actual))
+            io.println("MISMATCH[" ++ text.int_to_text(k) ++ "]: cpu=" ++ text.int_to_text(expected) ++ " gpu=" ++ text.int_to_text(actual))
             return 3
         }
         matches += 1
         k += 1
     }
-    println("=== Taut H1/I1 Zero-Glue Tiled Metal + AST-Fused @gpu_graph Demo ===")
-    println("Metal GPU Device : " ++ gpu_device_name())
-    println("Embedded MSL     : " ++ int_to_text(len(msl_src)) ++ " bytes (0 external shader files, 0 --c-src flags!)")
-    println("Verified Proofs  : E0842 barrier-uniform + E0843 race-free + AST-fused scale_bias__fused__relu_act")
-    println("CPU == Metal GPU : " ++ int_to_text(matches) ++ "/16 bit-exact! [0]=" ++ int_to_text(float_to_int(gpu_out[0] as Float)) ++ ", [1]=" ++ int_to_text(float_to_int(gpu_out[1] as Float)) ++ ", [15]=" ++ int_to_text(float_to_int(gpu_out[15] as Float)))
+    io.println("=== Taut H1/I1 Zero-Glue Tiled Metal + AST-Fused @gpu_graph Demo ===")
+    io.println("Metal GPU Device : " ++ gpu.gpu_device_name())
+    io.println("Embedded MSL     : " ++ text.int_to_text(len(msl_src)) ++ " bytes (0 external shader files, 0 --c-src flags!)")
+    io.println("Verified Proofs  : E0842 barrier-uniform + E0843 race-free + AST-fused scale_bias__fused__relu_act")
+    io.println("CPU == Metal GPU : " ++ text.int_to_text(matches) ++ "/16 bit-exact! [0]=" ++ text.int_to_text(float_to_int(gpu_out[0] as Float)) ++ ", [1]=" ++ text.int_to_text(float_to_int(gpu_out[1] as Float)) ++ ", [15]=" ++ text.int_to_text(float_to_int(gpu_out[15] as Float)))
     0
 }

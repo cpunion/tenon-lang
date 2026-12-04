@@ -15,13 +15,13 @@
 // Headless Retina PNG preview:
 //   TAUT_TORCH_SMOKE=1 /tmp/taut_torch_studio -> /tmp/taut_torch_studio.png
 
-import "std/core/types.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
-import "std/gpu/metal/gpu.taut"
-import "std/gpu/window/window.taut"
-import std.nn as nn
-import "std/nn/gpu/gpu_ops.taut"
+import std.core.types
+import std.text.text
+import std.os.io
+import std.gpu.metal.gpu as gpumod
+import std.gpu.window.window
+import std.nn
+import std.nn.gpu.gpu_ops
 
 pub record TorchDataset {
     x      List[Float] // [N, 2]
@@ -74,12 +74,12 @@ pure fn fmt_f2(v Float) Text {
     let w = a / 100
     let f = a % 100
     let pad = if f < 10 { "0" } else { "" }
-    (if neg { "-" } else { "" }) ++ int_to_text(w) ++ "." ++ pad ++ int_to_text(f)
+    (if neg { "-" } else { "" }) ++ text.int_to_text(w) ++ "." ++ pad ++ text.int_to_text(f)
 }
 
 pure fn fmt_pct1(v Float) Text {
     let sc = float_to_int(v * 10.0 + 0.5)
-    int_to_text(sc / 10) ++ "." ++ int_to_text(sc % 10) ++ "%"
+    text.int_to_text(sc / 10) ++ "." ++ text.int_to_text(sc % 10) ++ "%"
 }
 
 /// Generates 48 nonlinear 2D points across 4 swirled classes (requires deep nonlinear decision boundary!).
@@ -269,7 +269,7 @@ fn eval_decision_grid(st TorchState, use_gpu Bool, gpu_ready Bool) GridEvalResul
     var used_gpu = false
     var elapsed_us = 0
     if use_gpu && gpu_ready {
-        match metal_mlp2_forward_timed(grid_x, st.l1.weight.data(), st.l1.bias.data(), st.l2.weight.data(), st.l2.bias.data(), 400, 2, 16, 4) {
+        match gpu_ops.metal_mlp2_forward_timed(grid_x, st.l1.weight.data(), st.l1.bias.data(), st.l2.weight.data(), st.l2.bias.data(), 400, 2, 16, 4) {
             Ok((gpu_logits, us)) => {
                 elapsed_us = us
                 final_logits = gpu_logits
@@ -508,10 +508,10 @@ fn render_torch_frame(
     qcount += 1
 
     // === Pass 2: Dynamic R8 GPU Glyph Atlas Typography ===
-    win_begin_text()
+    window.win_begin_text()
 
-    win_draw_text("Taut-Torch Studio | PyTorch 风格精化验证 AI 库 + Apple Silicon Metal", pad + 18, hdr_y + 7, 17, true, 255, 255, 255)
-    win_draw_text("GradTensor Autograd · AdamW · TransformerEncoderLayer · Embedded Fused Metal MSL · Compile-Time Tensor[R, C]", pad + 18, hdr_y + 31, 12, false, 224, 231, 255)
+    window.win_draw_text("Taut-Torch Studio | PyTorch 风格精化验证 AI 库 + Apple Silicon Metal", pad + 18, hdr_y + 7, 17, true, 255, 255, 255)
+    window.win_draw_text("GradTensor Autograd · AdamW · TransformerEncoderLayer · Embedded Fused Metal MSL · Compile-Time Tensor[R, C]", pad + 18, hdr_y + 31, 12, false, 224, 231, 255)
 
     // KPI Cards
     let init_l = if len(st.loss_hist) > 0 { st.loss_hist[0] } else { 1.39 }
@@ -523,35 +523,35 @@ fn render_torch_frame(
     let k2x = pad + 2 * (kpi_w + kpi_gap)
     let k3x = pad + 3 * (kpi_w + kpi_gap)
 
-    win_draw_text("Cross-Entropy Loss", k0x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text(fmt_f2(cur_l), k0x + 20, kpi_y + 24, 20, true, 248, 250, 252)
-    win_draw_text("From " ++ fmt_f2(init_l) ++ " (" ++ int_to_text(st.epochs) ++ " ep)", k0x + 20, kpi_y + 49, 11, true, 251, 113, 133)
+    window.win_draw_text("Cross-Entropy Loss", k0x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text(fmt_f2(cur_l), k0x + 20, kpi_y + 24, 20, true, 248, 250, 252)
+    window.win_draw_text("From " ++ fmt_f2(init_l) ++ " (" ++ text.int_to_text(st.epochs) ++ " ep)", k0x + 20, kpi_y + 49, 11, true, 251, 113, 133)
 
-    win_draw_text("Train Accuracy", k1x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text(fmt_pct1(cur_acc), k1x + 20, kpi_y + 24, 20, true, 52, 211, 153)
-    win_draw_text("48 Nonlinear Swirl Pts", k1x + 20, kpi_y + 49, 11, true, 167, 243, 208)
+    window.win_draw_text("Train Accuracy", k1x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text(fmt_pct1(cur_acc), k1x + 20, kpi_y + 24, 20, true, 52, 211, 153)
+    window.win_draw_text("48 Nonlinear Swirl Pts", k1x + 20, kpi_y + 49, 11, true, 167, 243, 208)
 
-    win_draw_text("Autograd GradCheck", k2x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text("Autograd GradCheck", k2x + 20, kpi_y + 8, 11, false, 148, 163, 184)
     let g_ok = st.grad_err < 0.001
-    win_draw_text(if g_ok { "PASS (<1e-4)" } else { "CHECK" }, k2x + 20, kpi_y + 25, 18, true, 56, 189, 248)
-    win_draw_text("Analytical == FiniteDiff", k2x + 20, kpi_y + 49, 11, true, 186, 230, 253)
+    window.win_draw_text(if g_ok { "PASS (<1e-4)" } else { "CHECK" }, k2x + 20, kpi_y + 25, 18, true, 56, 189, 248)
+    window.win_draw_text("Analytical == FiniteDiff", k2x + 20, kpi_y + 49, 11, true, 186, 230, 253)
 
-    win_draw_text("Metal GPU Inference", k3x + 20, kpi_y + 8, 11, false, 148, 163, 184)
-    win_draw_text(int_to_text(grid.parity_ok) ++ "/400 Exact", k3x + 20, kpi_y + 25, 18, true, 192, 132, 252)
-    let g_sub = if grid.used_gpu { "Fused ReLU · " ++ int_to_text(grid.gpu_us) ++ " us" } else { "CPU Eval Mode" }
-    win_draw_text(g_sub, k3x + 20, kpi_y + 49, 11, true, 233, 213, 255)
+    window.win_draw_text("Metal GPU Inference", k3x + 20, kpi_y + 8, 11, false, 148, 163, 184)
+    window.win_draw_text(text.int_to_text(grid.parity_ok) ++ "/400 Exact", k3x + 20, kpi_y + 25, 18, true, 192, 132, 252)
+    let g_sub = if grid.used_gpu { "Fused ReLU · " ++ text.int_to_text(grid.gpu_us) ++ " us" } else { "CPU Eval Mode" }
+    window.win_draw_text(g_sub, k3x + 20, kpi_y + 49, 11, true, 233, 213, 255)
 
     // Left Top Chart Header
-    win_draw_text("Training Convergence (AdamW · lr=" ++ (if lr_high { "0.10" } else { "0.05" }) ++ ")", pad + 16, main_y + 10, 12, true, 248, 250, 252)
-    win_draw_text("━ Loss", pad + left_w - 148, main_y + 10, 11, true, 251, 113, 133)
-    win_draw_text("■ Accuracy", pad + left_w - 92, main_y + 10, 11, true, 52, 211, 153)
+    window.win_draw_text("Training Convergence (AdamW · lr=" ++ (if lr_high { "0.10" } else { "0.05" }) ++ ")", pad + 16, main_y + 10, 12, true, 248, 250, 252)
+    window.win_draw_text("━ Loss", pad + left_w - 148, main_y + 10, 11, true, 251, 113, 133)
+    window.win_draw_text("■ Accuracy", pad + left_w - 92, main_y + 10, 11, true, 52, 211, 153)
 
     // Left Bottom Attention Header & Labels
-    win_draw_text("Transformer Self-Attention 4x4 (Softmax(Q·K^T / √d))", pad + 16, attn_y + 9, 12, true, 248, 250, 252)
+    window.win_draw_text("Transformer Self-Attention 4x4 (Softmax(Q·K^T / √d))", pad + 16, attn_y + 9, 12, true, 248, 250, 252)
     let t_labels List[Text] = ["Qnt", "Mtl", "Tch", "Prf"]
     var tl = 0
     while tl < 4 {
-        win_draw_text(t_labels[tl], pad + 18, am_y + tl * (acell + agap) + 7, 10, true, 148, 163, 184)
+        window.win_draw_text(t_labels[tl], pad + 18, am_y + tl * (acell + agap) + 7, 10, true, 148, 163, 184)
         tl += 1
     }
     var ar2 = 0
@@ -561,27 +561,27 @@ fn render_torch_frame(
             let idx = ar2 * 4 + ac2
             let wv = if idx < len(st.attn_mat) { st.attn_mat[idx] } else { 0.25 }
             let pct = float_to_int(wv * 100.0 + 0.5)
-            win_draw_text(int_to_text(pct), am_x + ac2 * (acell + agap) + 5, am_y + ar2 * (acell + agap) + 7, 10, true, 248, 250, 252)
+            window.win_draw_text(text.int_to_text(pct), am_x + ac2 * (acell + agap) + 5, am_y + ar2 * (acell + agap) + 7, 10, true, 248, 250, 252)
             ac2 += 1
         }
         ar2 += 1
     }
 
     // Architecture summary inside bottom-left card
-    win_draw_text("Taut-Torch Verified Stack (std/nn)", arch_x + 12, attn_y + 42, 12, true, 248, 250, 252)
-    win_draw_text("• Model : Linear(2→16) → Fused ReLU → Linear(16→4)", arch_x + 12, attn_y + 62, 11, false, 186, 230, 253)
-    win_draw_text("• Attn  : Pre-Norm TransformerEncoderLayer(d=4, ff=8, GELU)", arch_x + 12, attn_y + 80, 11, false, 196, 181, 253)
-    win_draw_text("• Safety: Tensor[R,C] Compile-Time Shape · Zero NaN", arch_x + 12, attn_y + 98, 11, false, 110, 231, 183)
-    win_draw_text("• GPU   : @gpu_graph Fused MSL Embedded (0 Leaks)", arch_x + 12, attn_y + 116, 11, false, 253, 224, 71)
-    win_draw_text("• Mem   : Acyclic GradTensor + Perceus RC (0 GC Pauses)", arch_x + 12, attn_y + 134, 11, false, 148, 163, 184)
+    window.win_draw_text("Taut-Torch Verified Stack (std/nn)", arch_x + 12, attn_y + 42, 12, true, 248, 250, 252)
+    window.win_draw_text("• Model : Linear(2→16) → Fused ReLU → Linear(16→4)", arch_x + 12, attn_y + 62, 11, false, 186, 230, 253)
+    window.win_draw_text("• Attn  : Pre-Norm TransformerEncoderLayer(d=4, ff=8, GELU)", arch_x + 12, attn_y + 80, 11, false, 196, 181, 253)
+    window.win_draw_text("• Safety: Tensor[R,C] Compile-Time Shape · Zero NaN", arch_x + 12, attn_y + 98, 11, false, 110, 231, 183)
+    window.win_draw_text("• GPU   : @gpu_graph Fused MSL Embedded (0 Leaks)", arch_x + 12, attn_y + 116, 11, false, 253, 224, 71)
+    window.win_draw_text("• Mem   : Acyclic GradTensor + Perceus RC (0 GC Pauses)", arch_x + 12, attn_y + 134, 11, false, 148, 163, 184)
 
     // Right Panel Decision Boundary Title & Color-Coded Class Legend
-    win_draw_text("Metal GPU 20x20 决策边界 (400 Grid Pts)", right_x + 18, main_y + 11, 13, true, 248, 250, 252)
-    win_draw_text("● C0", right_x + 24, gy0 + g_size + 12, 11, true, 56, 189, 248)
-    win_draw_text("● C1", right_x + 70, gy0 + g_size + 12, 11, true, 52, 211, 153)
-    win_draw_text("● C2", right_x + 116, gy0 + g_size + 12, 11, true, 251, 191, 36)
-    win_draw_text("● C3", right_x + 162, gy0 + g_size + 12, 11, true, 251, 113, 133)
-    win_draw_text("(Fused Bias+ReLU)", right_x + 210, gy0 + g_size + 12, 11, false, 148, 163, 184)
+    window.win_draw_text("Metal GPU 20x20 决策边界 (400 Grid Pts)", right_x + 18, main_y + 11, 13, true, 248, 250, 252)
+    window.win_draw_text("● C0", right_x + 24, gy0 + g_size + 12, 11, true, 56, 189, 248)
+    window.win_draw_text("● C1", right_x + 70, gy0 + g_size + 12, 11, true, 52, 211, 153)
+    window.win_draw_text("● C2", right_x + 116, gy0 + g_size + 12, 11, true, 251, 191, 36)
+    window.win_draw_text("● C3", right_x + 162, gy0 + g_size + 12, 11, true, 251, 113, 133)
+    window.win_draw_text("(Fused Bias+ReLU)", right_x + 210, gy0 + g_size + 12, 11, false, 148, 163, 184)
 
     // Toolbar Labels
     let b0x = pad
@@ -589,23 +589,23 @@ fn render_torch_frame(
     let b2x = pad + 2 * (b_w + b_gap)
     let b3x = pad + 3 * (b_w + b_gap)
     let b4x = pad + 4 * (b_w + b_gap)
-    win_draw_text("[1] Train +20 Ep", b0x + 42, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text("[2] Reset Model", b1x + 44, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text(if lr_high { "[3] LR: 0.10" } else { "[3] LR: 0.05" }, b2x + 56, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text(if use_gpu { "[4] Device: Metal" } else { "[4] Device: CPU" }, b3x + 40, btn_y + 10, 13, true, 255, 255, 255)
-    win_draw_text("[T] Toggle Theme", b4x + 42, btn_y + 10, 13, true, 226, 232, 240)
+    window.win_draw_text("[1] Train +20 Ep", b0x + 42, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text("[2] Reset Model", b1x + 44, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text(if lr_high { "[3] LR: 0.10" } else { "[3] LR: 0.05" }, b2x + 56, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text(if use_gpu { "[4] Device: Metal" } else { "[4] Device: CPU" }, b3x + 40, btn_y + 10, 13, true, 255, 255, 255)
+    window.win_draw_text("[T] Toggle Theme", b4x + 42, btn_y + 10, 13, true, 226, 232, 240)
 
     // Footer
-    let foot_txt = "GPU: " ++ gpu_name ++ "  |  Taut-Torch std/nn (PyTorch API + Z3 Shape Proofs)  |  " ++ int_to_text(qcount) ++ " SDF Quads  |  Perceus 0 Leaks"
-    win_draw_text(foot_txt, pad + 14, foot_y + 6, 11, false, 148, 163, 184)
+    let foot_txt = "GPU: " ++ gpu_name ++ "  |  Taut-Torch std/nn (PyTorch API + Z3 Shape Proofs)  |  " ++ text.int_to_text(qcount) ++ " SDF Quads  |  Perceus 0 Leaks"
+    window.win_draw_text(foot_txt, pad + 14, foot_y + 6, 11, false, 148, 163, 184)
 
     let bg_r = if theme == 1 { 7 } else { 9 }
     let bg_g = if theme == 1 { 20 } else { 14 }
     let bg_b = if theme == 1 { 18 } else { 27 }
     if len(save_png_path) > 0 {
-        let _ = win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
+        let _ = window.win_save_png(qf, qcount, bg_r, bg_g, bg_b, save_png_path)
     } else {
-        let _ = win_present(qf, qcount, bg_r, bg_g, bg_b)
+        let _ = window.win_present(qf, qcount, bg_r, bg_g, bg_b)
     }
 }
 
@@ -613,12 +613,12 @@ pub fn main() Int {
     let smoke = sys_env("TAUT_TORCH_SMOKE") == "1"
     var cur_w = 1120
     var cur_h = 640
-    let gpu_ready = gpu_init()
-    if !win_open("Taut-Torch Studio — PyTorch-Style Verified AI + Apple Silicon Metal", cur_w, cur_h, smoke) {
-        println("ERROR: Failed to initialize Metal GPU window")
+    let gpu_ready = gpumod.gpu_init()
+    if !window.win_open("Taut-Torch Studio — PyTorch-Style Verified AI + Apple Silicon Metal", cur_w, cur_h, smoke) {
+        io.println("ERROR: Failed to initialize Metal GPU window")
         return 1
     }
-    let gpu = win_gpu_name()
+    let gpu = window.win_gpu_name()
     let ds = make_nonlinear_dataset()
     var st = torch_state_init(ds)
     train_epochs(st, ds, 80, 0.06)
@@ -631,11 +631,11 @@ pub fn main() Int {
         render_torch_frame(cur_w, cur_h, st, ds, grid, use_gpu, lr_high, 0, 0, gpu, out_png)
         let cur_l = if len(st.loss_hist) > 0 { st.loss_hist[len(st.loss_hist) - 1] } else { 0.0 }
         let cur_a = if len(st.acc_hist) > 0 { st.acc_hist[len(st.acc_hist) - 1] } else { 0.0 }
-        println("Taut-Torch Studio Smoke OK -> " ++ out_png ++ " (epochs=" ++ int_to_text(st.epochs) ++ ", loss=" ++ fmt_f2(cur_l) ++ ", acc=" ++ fmt_pct1(cur_a) ++ ", Metal parity=" ++ int_to_text(grid.parity_ok) ++ "/400 in " ++ int_to_text(grid.gpu_us) ++ "us on " ++ gpu ++ ")")
+        io.println("Taut-Torch Studio Smoke OK -> " ++ out_png ++ " (epochs=" ++ text.int_to_text(st.epochs) ++ ", loss=" ++ fmt_f2(cur_l) ++ ", acc=" ++ fmt_pct1(cur_a) ++ ", Metal parity=" ++ text.int_to_text(grid.parity_ok) ++ "/400 in " ++ text.int_to_text(grid.gpu_us) ++ "us on " ++ gpu ++ ")")
         return 0
     }
 
-    println("Opened Taut-Torch Studio on " ++ gpu ++ " (press 1=Train +20, 2=Reset, 3=LR, 4=GPU/CPU, T=Theme, Esc/Q=Quit).")
+    io.println("Opened Taut-Torch Studio on " ++ gpu ++ " (press 1=Train +20, 2=Reset, 3=LR, 4=GPU/CPU, T=Theme, Esc/Q=Quit).")
     var theme = 0
     var hover_btn = 0
     var dirty = true
@@ -646,7 +646,7 @@ pub fn main() Int {
             render_torch_frame(cur_w, cur_h, st, ds, grid, use_gpu, lr_high, theme, hover_btn, gpu, "")
             dirty = false
         }
-        let ev = win_poll_event(16)
+        let ev = window.win_poll_event(16)
         if ev.kind == 3 {
             running = false
         } else if ev.kind == 4 {

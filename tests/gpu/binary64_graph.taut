@@ -1,9 +1,9 @@
-import "std/gpu/tensor.taut"
+import std.gpu.tensor
 @gpu_graph
-pub fn wide(a Matrix[1,1,Float64], b Matrix[1,1,Float64]) Matrix[1,1,Float64] { tg_matmul(a,b) }
+pub fn wide(a tensor.Matrix[1,1,Float64], b tensor.Matrix[1,1,Float64]) tensor.Matrix[1,1,Float64] { tensor.tg_matmul(a,b) }
 pub fn main() Int {
-    let a Matrix[1,1,Float64] = tensor2d_of(1,1,[16777217.0])
-    let b Matrix[1,1,Float64] = tensor2d_of(1,1,[1.0])
+    let a tensor.Matrix[1,1,Float64] = tensor.tensor2d_of(1,1,[16777217.0])
+    let b tensor.Matrix[1,1,Float64] = tensor.tensor2d_of(1,1,[1.0])
     let c = wide(a,b)
     (c.data[0] - 16777216.0) as Int
 }

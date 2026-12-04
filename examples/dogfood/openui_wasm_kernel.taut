@@ -4,27 +4,27 @@
 // `.wasm` module + zero-boilerplate `.mjs` ESM auto-object bridge (`--emit-mjs`), driving
 // streaming OpenUI Lang -> keyed VDOM JSON patches + SSR HTML in browsers & Node.js V8 with 0 leaks.
 
-import "std/ui/vdom.taut"
-import "std/ui/openui.taut"
+import std.ui.vdom
+import std.ui.openui
 
 pub pure fn render_openui_html(openui_src Text, users_val Text) Text {
-    let doc = openui_parse_stream(openui_src, true)
-    let store = ui_store_set(ui_store_new(), "users", users_val)
-    let tree = openui_to_vdom(doc, store)
-    vnode_to_html(tree)
+    let doc = openui.openui_parse_stream(openui_src, true)
+    let store = vdom.ui_store_set(vdom.ui_store_new(), "users", users_val)
+    let tree = openui.openui_to_vdom(doc, store)
+    vdom.vnode_to_html(tree)
 }
 
 pub pure fn diff_openui_patches(openui_src Text, prev_users Text, next_users Text) Text {
-    let doc = openui_parse_stream(openui_src, true)
-    let prev_store = ui_store_set(ui_store_new(), "users", prev_users)
-    let next_store = ui_store_set(ui_store_new(), "users", next_users)
-    let prev_tree = openui_to_vdom(doc, prev_store)
-    let next_tree = openui_to_vdom(doc, next_store)
-    patches_to_json(diff_vdom(prev_tree, next_tree))
+    let doc = openui.openui_parse_stream(openui_src, true)
+    let prev_store = vdom.ui_store_set(vdom.ui_store_new(), "users", prev_users)
+    let next_store = vdom.ui_store_set(vdom.ui_store_new(), "users", next_users)
+    let prev_tree = openui.openui_to_vdom(doc, prev_store)
+    let next_tree = openui.openui_to_vdom(doc, next_store)
+    vdom.patches_to_json(vdom.diff_vdom(prev_tree, next_tree))
 }
 
 pub pure fn get_openui_prompt() Text {
-    openui_generate_system_prompt(openui_default_schemas())
+    openui.openui_generate_system_prompt(openui.openui_default_schemas())
 }
 
 pub fn main() Int {

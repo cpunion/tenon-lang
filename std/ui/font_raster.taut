@@ -2,12 +2,12 @@
 // Packs glyphs via `GlyphAtlasPacker`, rasterizes crisp 5x7 bitmaps into a verified linear
 // `[atlas_w * atlas_h]` coverage buffer, and emits UV-mapped `GlyphQuad` runs for GPU instancing.
 
-import "std/core/types.taut"
-import "std/ui/scene.taut"
+import std.core.types
+import std.ui.scene
 
-pub const GLYPH_CELL_W Positive = 5
-pub const GLYPH_CELL_H Positive = 7
-pub const GLYPH_PAD_X  Positive = 1
+pub const GLYPH_CELL_W types.Positive = 5
+pub const GLYPH_CELL_H types.Positive = 7
+pub const GLYPH_PAD_X  types.Positive = 1
 
 /// Deterministic 5-bit row bitmask for crisp built-in 5x7 ASCII font (rows 0..6).
 pub pure fn bitmap_5x7_row(cp Int, row Int where self >= 0 && self < 7) Int {
@@ -45,20 +45,20 @@ pub pure fn bitmap_5x7_row(cp Int, row Int where self >= 0 && self < 7) Int {
 }
 
 pub record GlyphAtlasBuffer {
-    atlas_w Positive
-    atlas_h Positive
-    packer  GlyphAtlasPacker
+    atlas_w types.Positive
+    atlas_h types.Positive
+    packer  scene.GlyphAtlasPacker
     pixels  List[Int]
 }
 
-pub pure fn glyph_atlas_buffer_new(atlas_w Positive, atlas_h Positive) GlyphAtlasBuffer
+pub pure fn glyph_atlas_buffer_new(atlas_w types.Positive, atlas_h types.Positive) GlyphAtlasBuffer
     ensures result.atlas_w == atlas_w && result.atlas_h == atlas_h && len(result.pixels) == atlas_w * atlas_h
 {
     let px = list_filled(atlas_w * atlas_h, 0)
     GlyphAtlasBuffer {
         atlas_w = atlas_w,
         atlas_h = atlas_h,
-        packer = GlyphAtlasPacker.new(atlas_w, atlas_h),
+        packer = scene.GlyphAtlasPacker.new(atlas_w, atlas_h),
         pixels = px,
     }
 }
@@ -81,7 +81,7 @@ pub record TextRasterResult {
 }
 
 /// Looks up an already-packed glyph rect in `packer.glyphs`.
-pub pure fn find_packed_glyph(glyphs List[GlyphAtlasRect], cp Int) Option[GlyphAtlasRect] {
+pub pure fn find_packed_glyph(glyphs List[scene.GlyphAtlasRect], cp Int) Option[scene.GlyphAtlasRect] {
     var i = 0
     while i < len(glyphs) {
         if glyphs[i].codepoint == cp {
@@ -95,10 +95,10 @@ pub pure fn find_packed_glyph(glyphs List[GlyphAtlasRect], cp Int) Option[GlyphA
 /// Blits a single 5x7 glyph bitmap into `pixels` at `(gx, gy)` with compile-time bounds safety.
 pub pure fn blit_glyph_5x7(
     pixels List[Int],
-    atlas_w Positive,
-    atlas_h Positive,
-    gx NonNegative,
-    gy NonNegative,
+    atlas_w types.Positive,
+    atlas_h types.Positive,
+    gx types.NonNegative,
+    gy types.NonNegative,
     cp Int,
 ) List[Int]
     requires len(pixels) == atlas_w * atlas_h && gx + 5 <= atlas_w && gy + 7 <= atlas_h
@@ -125,10 +125,10 @@ pub pure fn blit_glyph_5x7(
 
 pub pure fn maybe_blit_glyph_5x7(
     pixels List[Int],
-    atlas_w Positive,
-    atlas_h Positive,
-    gx NonNegative,
-    gy NonNegative,
+    atlas_w types.Positive,
+    atlas_h types.Positive,
+    gx types.NonNegative,
+    gy types.NonNegative,
     cp Int,
 ) List[Int]
     requires len(pixels) == atlas_w * atlas_h

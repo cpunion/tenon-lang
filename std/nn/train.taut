@@ -4,8 +4,9 @@
 // Versioned Checkpoint Save/Restore, and Two-Rank Weighted Data-Parallel AllReduce + Recovery
 // (docs/numerics-and-ml-portability.md Stages 3 & 4).
 
-import "std/core/types.taut"
-import "std/nn/tensor.taut"
+import std.core.types
+import std.nn.tensor
+import std.text.text
 
 // =========================================================================
 // 1. Custom Operator Descriptor & RMSNorm Forward + Analytical Reverse VJP
@@ -13,7 +14,7 @@ import "std/nn/tensor.taut"
 
 pub record OpRegistration {
     name         Text
-    version      Positive
+    version      types.Positive
     has_vjp      Bool
     supports_f32 Bool
     supports_f64 Bool
@@ -35,7 +36,7 @@ pub pure fn validate_training_ops(ops List[OpRegistration]) Result[Int, Text] {
     while i < len(ops) {
         let op = ops[i]
         if !op.has_vjp {
-            return Err("training graph node " ++ int_to_text(i) ++ " (" ++ op.name ++ "): missing backward VJP rule")
+            return Err("training graph node " ++ text.int_to_text(i) ++ " (" ++ op.name ++ "): missing backward VJP rule")
         }
         i += 1
     }
@@ -48,9 +49,9 @@ pub pure fn validate_training_ops(ops List[OpRegistration]) Result[Int, Text] {
 pub pure fn rmsnorm_forward(
     x List[Float],
     weight List[Float],
-    rows Positive,
-    k Positive,
-    eps PosFloat,
+    rows types.Positive,
+    k types.Positive,
+    eps tensor.PosFloat,
 ) Result[List[Float], Text] {
     if len(x) != rows * k {
         return Err("rmsnorm_forward: x length mismatch")
@@ -70,7 +71,7 @@ pub pure fn rmsnorm_forward(
             sq_sum = sq_sum + v * v
             j += 1
         }
-        let inv_rms = 1.0 / nn_sqrt(sq_sum / kf + eps)
+        let inv_rms = 1.0 / tensor.nn_sqrt(sq_sum / kf + eps)
         var j2 = 0
         while j2 < k {
             out[base + j2] = x[base + j2] * inv_rms * weight[j2]
@@ -94,9 +95,9 @@ pub pure fn rmsnorm_vjp(
     x List[Float],
     weight List[Float],
     dy List[Float],
-    rows Positive,
-    k Positive,
-    eps PosFloat,
+    rows types.Positive,
+    k types.Positive,
+    eps tensor.PosFloat,
 ) Result[RmsNormGrad, Text] {
     if len(x) != rows * k || len(dy) != rows * k || len(weight) != k {
         return Err("rmsnorm_vjp: input dimension mismatch")
@@ -114,7 +115,7 @@ pub pure fn rmsnorm_vjp(
             sq_sum = sq_sum + v * v
             j += 1
         }
-        let inv_rms = 1.0 / nn_sqrt(sq_sum / kf + eps)
+        let inv_rms = 1.0 / tensor.nn_sqrt(sq_sum / kf + eps)
         let inv_rms2 = inv_rms * inv_rms
         var dot_ux = 0.0
         var j1 = 0
@@ -173,7 +174,7 @@ pub pure fn key_uniform01(key RngKey, elem_idx Int) Float {
 }
 
 /// Deterministic inverted dropout mask generated solely from `(key, elem_idx)` — identical under recomputation!
-pub pure fn apply_stateless_dropout(xs List[Float], key RngKey, keep_prob UnitInterval) List[Float] {
+pub pure fn apply_stateless_dropout(xs List[Float], key RngKey, keep_prob tensor.UnitInterval) List[Float] {
     var out List[Float] = list_filled(len(xs), 0.0)
     if keep_prob <= 0.0 {
         return out
@@ -196,23 +197,23 @@ pub pure fn apply_stateless_dropout(xs List[Float], key RngKey, keep_prob UnitIn
 // =========================================================================
 
 pub record TrainStepReceipt {
-    consumed_batches NonNegative
-    committed_steps  NonNegative
+    consumed_batches types.NonNegative
+    committed_steps  types.NonNegative
     skipped_overflow Bool
     scale            Float
     loss             Float
 }
 
 pub record TrainCheckpoint {
-    schema_version   Positive
-    committed_steps  NonNegative
-    consumed_batches NonNegative
+    schema_version   types.Positive
+    committed_steps  types.NonNegative
+    consumed_batches types.NonNegative
     scale            Float
     rng_seed         Int
     weights          List[Float]
     adam_m           List[Float]
     adam_v           List[Float]
-    adam_step        NonNegative
+    adam_step        types.NonNegative
 }
 
 pub pure fn grads_all_finite(gs List[Float]) Bool {
@@ -233,17 +234,17 @@ pub pure fn grads_all_finite(gs List[Float]) Bool {
 pub pure fn rmsnorm_amp_train_step(
     x List[Float],
     target List[Float],
-    rows Positive,
-    k Positive,
-    eps PosFloat,
+    rows types.Positive,
+    k types.Positive,
+    eps tensor.PosFloat,
     inout weight List[Float],
-    inout adam_st AdamWParamState,
+    inout adam_st tensor.AdamWParamState,
     inout scale Float,
-    inout consumed_batches NonNegative,
-    inout committed_steps NonNegative,
+    inout consumed_batches types.NonNegative,
+    inout committed_steps types.NonNegative,
     root_key RngKey,
-    keep_prob UnitInterval,
-    lr PosFloat,
+    keep_prob tensor.UnitInterval,
+    lr tensor.PosFloat,
     inject_grad_overflow Bool,
 ) Result[TrainStepReceipt, Text] {
     let step_key = split_step_key(root_key, consumed_batches, 0, 101)
@@ -283,9 +284,9 @@ pub pure fn rmsnorm_amp_train_step(
         wi += 1
     }
 
-    consumed_batches = clamp_non_neg(consumed_batches + 1)
+    consumed_batches = types.clamp_non_neg(consumed_batches + 1)
     if !grads_all_finite(unscaled_dw) {
-        scale = nn_max(1.0, scale * 0.5)
+        scale = tensor.nn_max(1.0, scale * 0.5)
         return Ok(TrainStepReceipt {
             consumed_batches = consumed_batches,
             committed_steps = committed_steps,
@@ -294,8 +295,8 @@ pub pure fn rmsnorm_amp_train_step(
             loss = loss,
         })
     }
-    adamw_step(weight, unscaled_dw, adam_st, lr, 0.9, 0.999, 0.00000001, 0.0)
-    committed_steps = clamp_non_neg(committed_steps + 1)
+    tensor.adamw_step(weight, unscaled_dw, adam_st, lr, 0.9, 0.999, 0.00000001, 0.0)
+    committed_steps = types.clamp_non_neg(committed_steps + 1)
     Ok(TrainStepReceipt {
         consumed_batches = consumed_batches,
         committed_steps = committed_steps,
@@ -306,12 +307,12 @@ pub pure fn rmsnorm_amp_train_step(
 }
 
 pub pure fn checkpoint_save(
-    committed_steps NonNegative,
-    consumed_batches NonNegative,
+    committed_steps types.NonNegative,
+    consumed_batches types.NonNegative,
     scale Float,
     rng_seed Int,
     weights List[Float],
-    adam_st AdamWParamState,
+    adam_st tensor.AdamWParamState,
 ) TrainCheckpoint {
     TrainCheckpoint {
         schema_version = 1,
@@ -322,13 +323,13 @@ pub pure fn checkpoint_save(
         weights = weights,
         adam_m = adam_st.m,
         adam_v = adam_st.v,
-        adam_step = clamp_non_neg(adam_st.step),
+        adam_step = types.clamp_non_neg(adam_st.step),
     }
 }
 
-pub pure fn checkpoint_validate_restore(ckpt TrainCheckpoint, expected_params Positive) Result[TrainCheckpoint, Text] {
+pub pure fn checkpoint_validate_restore(ckpt TrainCheckpoint, expected_params types.Positive) Result[TrainCheckpoint, Text] {
     if ckpt.schema_version != 1 {
-        return Err("unsupported checkpoint schema_version: " ++ int_to_text(ckpt.schema_version))
+        return Err("unsupported checkpoint schema_version: " ++ text.int_to_text(ckpt.schema_version))
     }
     if len(ckpt.weights) != expected_params || len(ckpt.adam_m) != expected_params || len(ckpt.adam_v) != expected_params {
         return Err("checkpoint parameter/optimizer length mismatch")
@@ -344,8 +345,8 @@ pub pure fn checkpoint_validate_restore(ckpt TrainCheckpoint, expected_params Po
 // =========================================================================
 
 pub record RankGrad {
-    rank          NonNegative
-    valid_samples NonNegative
+    rank          types.NonNegative
+    valid_samples types.NonNegative
     grads         List[Float]
     has_overflow  Bool
     device_lost   Bool

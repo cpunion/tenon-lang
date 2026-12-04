@@ -2,11 +2,11 @@
 // Structured Leveled Logger supporting human-readable Text and machine-readable JSON formats
 // with RFC 3339 timestamps (`std/time/time.taut`) and safe JSON string escaping.
 
-import "std/core/types.taut"
-import "std/core/ops.taut"
-import "std/time/time.taut"
-import "std/text/text.taut"
-import "std/os/io.taut"
+import std.core.types
+import std.core.ops
+import std.time.time
+import std.text.text
+import std.os.io
 
 pub const LOG_DEBUG Int = 10
 pub const LOG_INFO  Int = 20
@@ -88,7 +88,7 @@ impl Logger {
     /// Formats a structured log line deterministically for a given Unix epoch second `unix_secs`
     /// and key-value `fields` (`List[(Text, Text)]`).
     pub pure fn format_record(self, unix_secs Int, level Int, msg Text, fields List[(Text, Text)]) Text {
-        let ts = format_rfc3339(unix_secs_to_datetime(unix_secs))
+        let ts = time.format_rfc3339(time.unix_secs_to_datetime(unix_secs))
         let lvl = log_level_name(level)
         let nf = len(fields)
         let b = buf_new()
@@ -139,7 +139,7 @@ impl Logger {
             return
         }
         let now_s = time_now_ms() / 1000
-        let _ = println(self.format_record(now_s, level, msg, fields))
+        let _ = io.println(self.format_record(now_s, level, msg, fields))
     }
 
     pub fn debug(self, msg Text) {
