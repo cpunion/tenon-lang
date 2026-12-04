@@ -1577,6 +1577,14 @@ impl CheckerCtx {
                         continue;
                     }
 
+                    {
+                        let disp = effective_ty.display_name();
+                        if !disp.is_empty() && !matches!(disp.as_str(), "Unknown" | "?" | "_") {
+                            self.semantic_local_types
+                                .insert(SemanticIndex::span_key(span.file_id, span.start), disp);
+                        }
+                    }
+
                     let was_shadowed = var_types.contains_key(name);
                     let old_var_ty = var_types.get(name).cloned();
                     let target_fscalar = self.float_scalar_of_ty(&effective_ty);

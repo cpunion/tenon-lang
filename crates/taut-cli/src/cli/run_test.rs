@@ -2,6 +2,7 @@ use super::common::{load_and_parse, verify_program_cached};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(feature = "jit")]
 use taut_codegen::JitProgram;
 use taut_syntax::{Item, discover_test_packages, load_program_for_test};
 
@@ -30,8 +31,25 @@ pub(crate) fn cmd_run(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    taut_codegen::perceus::reset_stats();
-    let jit = match JitProgram::compile(&prog) {
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = (&prog, &report);
+        eprintln!(
+            "error: `taut run` requires the Cranelift `jit` feature (rebuild with `--features jit`, or compile natively via `taut build {}`).",
+            file
+        );
+        return ExitCode::from(1);
+    }
+
+    #[cfg(feature = "jit")]
+    {
+    let mut jit_prog = prog.clone();
+    if let Err(e) = taut_gpu::gpu_shader::inline_embedded_gpu_shaders(&mut jit_prog) {
+        eprintln!("gpu shader inline error: {}", e);
+        return ExitCode::from(1);
+    }
+    taut_rt::perceus::reset_stats();
+    let jit = match JitProgram::compile(&jit_prog) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("codegen error: {}", e);
@@ -44,12 +62,12 @@ pub(crate) fn cmd_run(args: &[String]) -> ExitCode {
         jit.compiled_fns.len(),
         jit.derived_parsers
     );
-    taut_codegen::perceus::set_abort_on_host_error(true);
+    taut_rt::perceus::set_abort_on_host_error(true);
     let call_res = jit.call_0("main");
-    taut_codegen::perceus::set_abort_on_host_error(false);
+    taut_rt::perceus::set_abort_on_host_error(false);
     match call_res {
         Ok(val) => {
-            let st = taut_codegen::perceus::snapshot_stats();
+            let st = taut_rt::perceus::snapshot_stats();
             println!("main() => {}", val);
             if st.total_allocs > 0 || st.async_polls > 0 {
                 println!(
@@ -68,6 +86,7 @@ pub(crate) fn cmd_run(args: &[String]) -> ExitCode {
             eprintln!("runtime error: {}", e);
             ExitCode::from(1)
         }
+    }
     }
 }
 
@@ -214,7 +233,26 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
             continue;
         }
 
-        let jit = match JitProgram::compile(&prog) {
+        #[cfg(not(feature = "jit"))]
+        {
+            let _ = (&prog, &report, check_leaks, &mut total_passed);
+            eprintln!(
+                "FAIL `{}`: `taut test` JIT execution requires the `jit` feature (rebuild with `--features jit`)",
+                pkg.display()
+            );
+            total_failed += selected.len();
+            continue;
+        }
+
+        #[cfg(feature = "jit")]
+        {
+        let mut jit_prog = prog.clone();
+        if let Err(e) = taut_gpu::gpu_shader::inline_embedded_gpu_shaders(&mut jit_prog) {
+            eprintln!("FAIL `{}` gpu shader inline error: {}", pkg.display(), e);
+            total_failed += selected.len();
+            continue;
+        }
+        let jit = match JitProgram::compile(&jit_prog) {
             Ok(j) => j,
             Err(e) => {
                 eprintln!("FAIL `{}` codegen error: {}", pkg.display(), e);
@@ -231,11 +269,11 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
         );
         for name in &selected {
             let t0 = std::time::Instant::now();
-            taut_codegen::perceus::reset_stats();
+            taut_rt::perceus::reset_stats();
             match jit.call_0(name) {
                 Ok(_) => {
                     let elapsed = t0.elapsed();
-                    let st = taut_codegen::perceus::snapshot_stats();
+                    let st = taut_rt::perceus::snapshot_stats();
                     if check_leaks && st.live_objects != 0 {
                         eprintln!(
                             "  test {} ... FAILED (Perceus memory leak: live_objects={})",
@@ -257,6 +295,7 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
                     total_failed += 1;
                 }
             }
+        }
         }
     }
 
@@ -309,11 +348,11 @@ pub(crate) fn cmd_bench(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
     let bin = std::env::temp_dir().join(format!("taut_bench_{}", std::process::id()));
-    let mut opts = taut_codegen::llvm_aot::BuildOptions::default();
+    let mut opts = taut_llvm::llvm_aot::BuildOptions::default();
     opts.apply_verified_mir(&report.mir);
     let ssa_mir = taut_mir::lower_program_to_ssa_mir(&prog, &report.mir.to_mir_hints());
     opts.apply_ssa_mir(&ssa_mir);
-    let art = match taut_codegen::llvm_aot::compile_with_options(&prog, &bin, &opts) {
+    let art = match taut_llvm::llvm_aot::compile_with_options(&prog, &bin, &opts) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("benchmark build failed: {}", e);

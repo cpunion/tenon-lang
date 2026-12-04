@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "jit")]
 use taut_codegen::JitProgram;
 use taut_syntax::{
     DocBlockMode, DocCodeBlock, Item, LoadMode, extract_html_blocks, extract_markdown_blocks,
@@ -409,6 +410,17 @@ fn execute_program_tests_or_main(
         return Ok(());
     }
 
+    #[cfg(not(feature = "jit"))]
+    {
+        let _ = (prog, did_exec, &test_fns, &main_info);
+        return Err(
+            "doctest JIT execution requires the `jit` feature (rebuild with `--features jit` or pass `--check-only`)"
+                .to_string(),
+        );
+    }
+
+    #[cfg(feature = "jit")]
+    {
     let jit = JitProgram::compile(prog).map_err(|e| format!("JIT compile failed: {}", e))?;
     for (tf, returns_int) in &test_fns {
         *did_exec = true;
@@ -429,6 +441,7 @@ fn execute_program_tests_or_main(
         }
     }
     Ok(())
+    }
 }
 
 fn verify_positive_snippet(

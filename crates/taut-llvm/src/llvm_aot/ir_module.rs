@@ -31,7 +31,10 @@ pub fn emit_llvm_ir_units_with_build_options(
     let last_use_move_spans = &opts.last_use_move_spans;
     let checked_overflow = opts.checked_overflow;
     let target_triple = opts.target_triple.as_deref();
-    let prepared = prepare_program_for_codegen(program)?;
+    let prepared = crate::lower_interfaces::prepare_program_for_codegen_with(
+        program,
+        crate::gpu_shader::inline_embedded_gpu_shaders,
+    )?;
     let program = &prepared.program;
     let layout_engine = LayoutEngine::from_program(program);
     let vtable_ifaces: BTreeMap<String, String> = prepared

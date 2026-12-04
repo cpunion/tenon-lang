@@ -6,7 +6,7 @@
 //! `.wasm` binary with Perceus `live_objects == 0` tracking and JS/TS linear-memory string bridge.
 
 use crate::llvm_aot::{BuildArtifact, BuildOptions, emit_llvm_ir_with_build_options};
-use crate::lower_interfaces::prepare_program_for_codegen;
+use crate::lower_interfaces::prepare_program_for_codegen_with;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -905,7 +905,10 @@ pub fn compile_program_to_wasm32_llvm(
         .replace("call i32 @memcmp(ptr %ba, ptr %bb, i64 %la)", "call i32 @taut_memcmp_i64(ptr %ba, ptr %bb, i64 %la)");
 
     // Collect exported `pub fn`s and `main` so C wrappers can re-export them with Wasm `export_name`.
-    let prepared = prepare_program_for_codegen(program)?;
+    let prepared = prepare_program_for_codegen_with(
+        program,
+        crate::gpu_shader::inline_embedded_gpu_shaders,
+    )?;
     let mut exports_c = String::new();
     for item in &prepared.program.items {
         if let Item::Fn(f) = item {

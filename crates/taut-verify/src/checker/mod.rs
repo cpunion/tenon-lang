@@ -52,6 +52,32 @@ pub enum CastVerdict {
     Disjoint(String),
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SemanticIndex {
+    /// Keyed by `((file_id as u64) << 32) | (span.start as u32 as u64)` -> authoritative
+    /// compiler-inferred display type for `let`/`var` bindings.
+    #[serde(default)]
+    pub local_types: BTreeMap<u64, String>,
+}
+
+impl SemanticIndex {
+    #[inline]
+    pub fn span_key(file_id: u32, byte_start: usize) -> u64 {
+        ((file_id as u64) << 32) | ((byte_start as u32) as u64)
+    }
+
+    pub fn insert_local(&mut self, span: Span, ty_display: String) {
+        self.local_types
+            .insert(Self::span_key(span.file_id, span.start), ty_display);
+    }
+
+    pub fn local_type(&self, file_id: u32, byte_start: usize) -> Option<&str> {
+        self.local_types
+            .get(&Self::span_key(file_id, byte_start))
+            .map(|s| s.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckReport {
     pub ok: bool,
@@ -70,6 +96,9 @@ pub struct CheckReport {
     /// Unified verified middle-end IR facts (bounds elision, overflow-free ops, Tier-2 escape analysis, `@mem.fip`).
     #[serde(default)]
     pub mir: VerifiedMir,
+    /// Authoritative compiler-resolved semantic index for LSP inlay hints, hover, and tooling.
+    #[serde(default)]
+    pub semantic: SemanticIndex,
 }
 
 use crate::checker_builtins::{BUILTIN_SIGS, is_unsafe_builtin, lookup_builtin};
@@ -288,6 +317,9 @@ pub(crate) fn check_program_with_options(
         infallible_casts: ctx.infallible_casts,
         refine_cast_types,
         mir,
+        semantic: SemanticIndex {
+            local_types: ctx.semantic_local_types,
+        },
     }
 }
 
@@ -871,6 +903,8 @@ pub(crate) struct ItemCheckDelta {
     pub proved_nonzero_divs: BTreeSet<usize>,
     pub infallible_casts: BTreeSet<usize>,
     pub refine_cast_types: BTreeMap<usize, TypeExpr>,
+    #[serde(default)]
+    pub semantic_local_types: BTreeMap<u64, String>,
     pub non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     pub stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     pub gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
@@ -935,6 +969,7 @@ struct CheckerCtx {
     proved_nonzero_divs: BTreeSet<usize>,
     infallible_casts: BTreeSet<usize>,
     refine_cast_types: BTreeMap<usize, TypeExpr>,
+    semantic_local_types: BTreeMap<u64, String>,
     non_escaping_vars: BTreeMap<String, BTreeSet<String>>,
     stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
     gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
@@ -1612,6 +1647,7 @@ impl CheckerCtx {
             proved_nonzero_divs: BTreeSet::new(),
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
+            semantic_local_types: BTreeMap::new(),
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
@@ -1678,6 +1714,7 @@ impl CheckerCtx {
             proved_nonzero_divs: BTreeSet::new(),
             infallible_casts: BTreeSet::new(),
             refine_cast_types: BTreeMap::new(),
+            semantic_local_types: BTreeMap::new(),
             non_escaping_vars: BTreeMap::new(),
             stack_promotable_vars: BTreeMap::new(),
             gpu_graphs: Vec::new(),
@@ -1698,6 +1735,7 @@ impl CheckerCtx {
             proved_nonzero_divs: std::mem::take(&mut self.proved_nonzero_divs),
             infallible_casts: std::mem::take(&mut self.infallible_casts),
             refine_cast_types: std::mem::take(&mut self.refine_cast_types),
+            semantic_local_types: std::mem::take(&mut self.semantic_local_types),
             non_escaping_vars: std::mem::take(&mut self.non_escaping_vars),
             stack_promotable_vars: std::mem::take(&mut self.stack_promotable_vars),
             gpu_graphs: std::mem::take(&mut self.gpu_graphs),
@@ -1717,6 +1755,7 @@ impl CheckerCtx {
         self.proved_nonzero_divs.extend(d.proved_nonzero_divs);
         self.infallible_casts.extend(d.infallible_casts);
         self.refine_cast_types.extend(d.refine_cast_types);
+        self.semantic_local_types.extend(d.semantic_local_types);
         self.non_escaping_vars.extend(d.non_escaping_vars);
         self.stack_promotable_vars.extend(d.stack_promotable_vars);
         self.gpu_graphs.extend(d.gpu_graphs);

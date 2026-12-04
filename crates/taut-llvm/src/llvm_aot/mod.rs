@@ -7,7 +7,7 @@ use crate::llvm_runtime::{
     TAUT_AOT_NET_C, TAUT_AOT_SYNC_C, TAUT_AOT_SYSTEMS_CORE_C, TAUT_ATOMIC_RC_IR_HELPERS,
 };
 pub use crate::llvm_runtime::emit_c_header;
-use crate::lower_interfaces::{DynInterfaceLayout, prepare_program_for_codegen};
+use crate::lower_interfaces::DynInterfaceLayout;
 use crate::perceus::{
     RC_MASK_ALL, RC_MASK_OVERFLOW, TAG_CLOSURE, TAG_CSTRUCT, TAG_DYN, TAG_ENUM_BASE, TAG_ERR,
     TAG_LIST, TAG_NONE, TAG_OK, TAG_RECORD_BASE, TAG_SOME, TAG_TUPLE,

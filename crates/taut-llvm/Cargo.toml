@@ -11,5 +11,6 @@ sha2.workspace = true
 taut-syntax.workspace = true
 taut-mir.workspace = true
 taut-rt.workspace = true
+taut-lower.workspace = true
 taut-verify.workspace = true
 taut-gpu.workspace = true

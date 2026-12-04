@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use taut_codegen::llvm_aot::*;
+use taut_llvm::llvm_aot::*;
 use taut_syntax::*;
 
 static PERCEUS_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -1021,7 +1021,7 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
 
             for (target_name, ext) in [("windows-x86_64-cuda", "bat"), ("linux-x86_64-cuda", "sh")] {
                 let out_path = tmp_dir.join(format!("srv_{}", target_name));
-                let target = taut_codegen::targets::resolve_target(target_name).expect("resolve target");
+                let target = taut_llvm::targets::resolve_target(target_name).expect("resolve target");
                 let is_native_host = target.is_host();
                 let opts = BuildOptions {
                     opt_level: "O2".into(),
@@ -1114,7 +1114,7 @@ fn cross_gpu_link_bundle_uses_strictly_relative_paths_and_copies_local_headers()
             // (`mn_preempt_sched_demo.taut`) compiles and full-links cleanly under `zig cc -target x86_64-windows-gnu`!
             let sched_src = repo_root.join("examples/dogfood/mn_preempt_sched_demo.taut");
             let sched_prog = taut_syntax::load_program_with_imports(&sched_src).expect("load sched demo");
-            let sched_target = taut_codegen::targets::resolve_target("windows-x86_64-cuda").expect("resolve win target");
+            let sched_target = taut_llvm::targets::resolve_target("windows-x86_64-cuda").expect("resolve win target");
             if !sched_target.is_host() {
                 let sched_out = tmp_dir.join("sched_win");
                 let sched_opts = BuildOptions {
@@ -1836,7 +1836,7 @@ pub fn main() Int {
              printf(\"fs_main() => %lld, live=%lld\\n\", (long long)r, (long long)g_tn_live);\n\
              return (r == 111111 && g_tn_live == 0) ? 0 : 1;\n\
          }}\n",
-        taut_codegen::targets::TAUT_AOT_FREESTANDING_RT_C
+        taut_llvm::targets::TAUT_AOT_FREESTANDING_RT_C
     );
     fs::write(&fs_c, fs_driver).expect("write freestanding test C driver");
     let link = Command::new("clang")
@@ -2096,7 +2096,7 @@ pub fn main() Int {
                  (long long)r_main, (long long)g_tn_live, g_tn_heap_off);\n\
              return (r_main == 33024 && g_tn_live == 0 && g_tn_heap_off <= 32768) ? 0 : 1;\n\
          }}\n",
-        taut_codegen::targets::TAUT_AOT_FREESTANDING_RT_C
+        taut_llvm::targets::TAUT_AOT_FREESTANDING_RT_C
     );
     fs::write(&fs_c, fs_driver).expect("write freestanding narrow-cow C driver");
     let link = Command::new("clang")

@@ -8,10 +8,19 @@ license.workspace = true
 name = "taut"
 path = "src/main.rs"
 
+[features]
+default = ["jit"]
+jit = ["dep:taut-codegen"]
+
 [dependencies]
 taut-syntax = { workspace = true }
 taut-verify = { workspace = true }
 taut-evolve = { workspace = true }
 taut-mir = { workspace = true }
-taut-codegen = { workspace = true }
+taut-rt = { workspace = true }
+taut-lower = { workspace = true }
+taut-gpu = { workspace = true }
+taut-wasm-client = { workspace = true }
+taut-llvm = { workspace = true }
+taut-codegen = { workspace = true, optional = true }
 serde_json = { workspace = true }

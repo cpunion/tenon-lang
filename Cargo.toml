@@ -6,6 +6,7 @@ members = [
     "crates/taut-evolve",
     "crates/taut-mir",
     "crates/taut-rt",
+    "crates/taut-lower",
     "crates/taut-gpu",
     "crates/taut-wasm-client",
     "crates/taut-llvm",
@@ -69,6 +70,7 @@ taut-verify = { path = "crates/taut-verify" }
 taut-evolve = { path = "crates/taut-evolve" }
 taut-mir = { path = "crates/taut-mir" }
 taut-rt = { path = "crates/taut-rt" }
+taut-lower = { path = "crates/taut-lower" }
 taut-gpu = { path = "crates/taut-gpu" }
 taut-wasm-client = { path = "crates/taut-wasm-client" }
 taut-llvm = { path = "crates/taut-llvm" }

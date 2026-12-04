@@ -1388,9 +1388,14 @@ dependencies = [
  "serde_json",
  "taut-codegen",
  "taut-evolve",
+ "taut-gpu",
+ "taut-llvm",
+ "taut-lower",
  "taut-mir",
+ "taut-rt",
  "taut-syntax",
  "taut-verify",
+ "taut-wasm-client",
 ]
 
 [[package]]
@@ -1406,6 +1411,7 @@ dependencies = [
  "taut-evolve",
  "taut-gpu",
  "taut-llvm",
+ "taut-lower",
  "taut-mir",
  "taut-rt",
  "taut-syntax",
@@ -1466,8 +1472,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "taut-gpu",
+ "taut-lower",
  "taut-mir",
  "taut-rt",
+ "taut-syntax",
+ "taut-verify",
+]
+
+[[package]]
+name = "taut-lower"
+version = "0.3.0"
+dependencies = [
  "taut-syntax",
  "taut-verify",
 ]
