@@ -1,10 +1,10 @@
-//! Single-Source `@kernel` + `@gpu_struct` + `@gpu_graph` -> Apple Metal (MSL), WebGPU (WGSL),
+//! Single-Source `@gpu.kernel` + `@gpu.struct` + `@gpu.graph` -> Apple Metal (MSL), WebGPU (WGSL),
 //! and Browser WebGPU ESM Host Dispatcher (`--emit-msl`, `--emit-wgsl`, `--emit-webgpu`).
 //!
-//! Zero new keywords: lowers pure Taut `@gpu_struct` records and `@kernel` functions (including
+//! Zero new keywords: lowers pure Taut `@gpu.struct` records and `@gpu.kernel` functions (including
 //! `gpu_shared_f32(N)` threadgroup/workgroup memory and `gpu_barrier()` synchronization) directly
 //! into BOTH native Apple Silicon Metal Shading Language (`.metal`) AND portable WebGPU Shading
-//! Language (`.wgsl`), with real AST-level producer-consumer kernel fusion for `@gpu_graph`!
+//! Language (`.wgsl`), with real AST-level producer-consumer kernel fusion for `@gpu.graph`!
 
 mod pointwise_hlo;
 
@@ -1576,7 +1576,7 @@ impl<'a> ShaderEmitCtx<'a> {
 }
 
 /// Extracts the inner elementwise computation statements & stored RHS expression targeting `out_buf`
-/// from a `@kernel("elementwise")` function body (unwrapping its outer `if i < n { ... }` guard).
+/// from a `@gpu.kernel("elementwise")` function body (unwrapping its outer `if i < n { ... }` guard).
 fn extract_elementwise_stage<'a>(
     blk: &'a Block,
     out_buf: &str,
@@ -1754,7 +1754,7 @@ fn emit_ast_fused_kernel(
     k2_buf_reads.insert(k2_in.clone(), fused_tmp.clone());
 
     out.push_str(&format!(
-        "// Auto-fused (AST inlined) by @gpu_graph `{}`: `{}` + `{}` (eliminates transient VRAM buffer `{}`)\n",
+        "// Auto-fused (AST inlined) by @gpu.graph `{}`: `{}` + `{}` (eliminates transient VRAM buffer `{}`)\n",
         plan_fn, k1.name, k2.name, eliminated_buf
     ));
 
@@ -1946,7 +1946,7 @@ fn emit_ast_fused_chain(
     let fused_tmp = fusion_temp_prefix(&fused_params);
     let names_joined: Vec<&str> = stages.iter().map(|s| s.name.as_str()).collect();
     out.push_str(&format!(
-        "// Auto-fused {}-stage chain by @gpu_graph `{}`: `{}` (eliminates VRAM buffers: {})\n",
+        "// Auto-fused {}-stage chain by @gpu.graph `{}`: `{}` (eliminates VRAM buffers: {})\n",
         stages.len(),
         plan_fn,
         names_joined.join(" -> "),
@@ -2087,15 +2087,15 @@ fn emit_ast_fused_chain(
     }
 }
 
-/// Emits Apple Metal Shading Language (`.metal`) for all `@gpu_struct` records,
-/// `@kernel` compute functions (including `threadgroup` shared memory & barriers),
-/// and AST-fused `@gpu_graph` kernels in `program`.
+/// Emits Apple Metal Shading Language (`.metal`) for all `@gpu.struct` records,
+/// `@gpu.kernel` compute functions (including `threadgroup` shared memory & barriers),
+/// and AST-fused `@gpu.graph` kernels in `program`.
 pub fn emit_msl(program: &Program, verified: &VerifiedMir) -> String {
     let msl = emit_shaders(program, verified, ShaderTarget::Msl);
     let wants_mma = msl.contains("_tn_mma_c")
         || program.items.iter().any(|it| match it {
         Item::Fn(f) => f.attrs.iter().any(|a| {
-            a.name == "kernel"
+            a.name == "gpu.kernel"
                 && a.args.iter().any(|arg| {
                     arg.key.as_deref() == Some("simdgroup_mma")
                         || arg.key.as_deref() == Some("mma")
@@ -2227,7 +2227,7 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
         out.push('\n');
     }
 
-    // Emit `@gpu_struct` POD definitions
+    // Emit `@gpu.struct` POD definitions
     for item in &program.items {
         if let Item::Record(r) = item {
             if taut_syntax::has_gpu_struct(&r.attrs) {
@@ -2256,7 +2256,7 @@ pub fn emit_cuda(program: &Program, verified: &VerifiedMir) -> String {
     let struct_fields = collect_gpu_struct_field_types(program, ShaderTarget::Msl);
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if !f.attrs.iter().any(|a| a.name == "kernel") {
+            if !f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                 continue;
             }
             // Metal `simdgroup_half8x8` AMX kernels are Apple-Silicon-specific; skip cleanly in portable NVRTC output.
@@ -2364,9 +2364,9 @@ pub fn emit_stablehlo(program: &Program, _verified: &VerifiedMir) -> Result<Stri
     let mut has_entry = false;
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if f.attrs.iter().any(|attr| attr.name == "kernel") {
+            if f.attrs.iter().any(|attr| attr.name == "gpu.kernel") {
                 let body = pointwise_hlo::emit(f).ok_or_else(|| format!(
-                    "StableHLO cannot lower @kernel `{}` as a full one-dimensional Float32 elementwise write", f.name
+                    "StableHLO cannot lower @gpu.kernel `{}` as a full one-dimensional Float32 elementwise write", f.name
                 ))?;
                 module.push_str(&body);
                 has_entry = true;
@@ -2374,7 +2374,7 @@ pub fn emit_stablehlo(program: &Program, _verified: &VerifiedMir) -> Result<Stri
         }
     }
     if !has_entry {
-        return Err("no supported @gpu_graph or @kernel for StableHLO export".into());
+        return Err("no supported @gpu.graph or @gpu.kernel for StableHLO export".into());
     }
     module.push_str("}\n");
     Ok(module)
@@ -2387,7 +2387,7 @@ fn bounded_workgroup(f: &FnDecl) -> Option<[i64; 3]> {
         }
     }
     for attr in &f.attrs {
-        if attr.name != "kernel" {
+        if attr.name != "gpu.kernel" {
             continue;
         }
         for arg in &attr.args {
@@ -2446,7 +2446,7 @@ pub fn emit_spirv_glsl(program: &Program, _verified: &VerifiedMir) -> String {
     let struct_fields = collect_gpu_struct_field_types(program, ShaderTarget::Msl);
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if !f.attrs.iter().any(|a| a.name == "kernel") {
+            if !f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                 continue;
             }
             body.push_str(&format!("// Vulkan Compute Entry: `{}`\n", f.name));
@@ -2536,9 +2536,9 @@ pub fn validate_graph_export_precision(mir: &VerifiedMir) -> Result<(), String> 
     Ok(())
 }
 
-/// Emits portable WebGPU Shading Language (`.wgsl`) for all `@gpu_struct` records,
-/// `@kernel` compute functions (including `var<workgroup>` shared memory & `workgroupBarrier()`),
-/// and AST-fused `@gpu_graph` kernels in `program`.
+/// Emits portable WebGPU Shading Language (`.wgsl`) for all `@gpu.struct` records,
+/// `@gpu.kernel` compute functions (including `var<workgroup>` shared memory & `workgroupBarrier()`),
+/// and AST-fused `@gpu.graph` kernels in `program`.
 pub fn emit_wgsl(program: &Program, verified: &VerifiedMir) -> Result<String, String> {
     let checked;
     let mir = if verified.bf16_shader_items.is_some() { verified } else {
@@ -2588,7 +2588,7 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
     let mut kernel_fns: BTreeMap<String, &FnDecl> = BTreeMap::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if f.attrs.iter().any(|a| a.name == "kernel") {
+            if f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                 kernel_fns.insert(f.name.clone(), f);
             }
         }
@@ -2598,7 +2598,7 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
     for plan in &verified.gpu_graphs {
         wgsl_globals.extend(plan.fusions.iter().map(|fusion| fusion.fused_name.clone()));
     }
-    // 1. Emit `@gpu_struct` POD definitions
+    // 1. Emit `@gpu.struct` POD definitions
     for item in &program.items {
         if let Item::Record(r) = item {
             if taut_syntax::has_gpu_struct(&r.attrs) {
@@ -2619,12 +2619,12 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
         }
     }
 
-    // 2. Emit `@kernel` compute functions
+    // 2. Emit `@gpu.kernel` compute functions
     let empty_reads = BTreeMap::new();
     let struct_fields = collect_gpu_struct_field_types(program, target);
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if !f.attrs.iter().any(|a| a.name == "kernel") {
+            if !f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                 continue;
             }
             let uses_local =
@@ -2758,7 +2758,7 @@ fn emit_shaders(program: &Program, verified: &VerifiedMir, target: ShaderTarget)
         }
     }
 
-    // 3. Emit REAL AST-Fused `@gpu_graph` Kernels (BOTH MSL and WGSL, 2-stage and multi-stage N-kernel chains!)
+    // 3. Emit REAL AST-Fused `@gpu.graph` Kernels (BOTH MSL and WGSL, 2-stage and multi-stage N-kernel chains!)
     let mut wgsl_group = 0usize;
     for plan in &verified.gpu_graphs {
         for fusion in &plan.fusions {
@@ -2829,7 +2829,7 @@ fn bounded_contracts(program: &Program, verified: &VerifiedMir) -> BTreeMap<Stri
 }
 
 /// Emits a zero-boilerplate Browser WebGPU ESM Host Dispatcher (`--emit-webgpu <file.mjs>`)
-/// embedding the compiled WGSL module, typed kernel dispatchers, and auto-fused `@gpu_graph` runners!
+/// embedding the compiled WGSL module, typed kernel dispatchers, and auto-fused `@gpu.graph` runners!
 pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> Result<String, String> {
     let wgsl = emit_wgsl(program, verified)?;
     let escaped_wgsl = wgsl.replace('\\', "\\\\").replace('`', "\\`").replace("${", "\\${");
@@ -2948,7 +2948,7 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> Result
     readFloat32,
 "#,
     );
-    // Emit zero-boilerplate `@gpu_graph` DAG descriptors & auto-fused runners
+    // Emit zero-boilerplate `@gpu.graph` DAG descriptors & auto-fused runners
     for plan in &verified.gpu_graphs {
         let passes_json: Vec<String> = plan
             .nodes
@@ -2980,7 +2980,7 @@ pub fn emit_webgpu_host_mjs(program: &Program, verified: &VerifiedMir) -> Result
     Ok(out)
 }
 
-/// Emits Universal Tile-IR Metal MSL + Execution Plan under `cfg` for all `@gpu_graph` functions.
+/// Emits Universal Tile-IR Metal MSL + Execution Plan under `cfg` for all `@gpu.graph` functions.
 pub fn emit_universal_msl_and_plan(program: &Program, cfg: crate::tile_ir::GpuOptConfig) -> (String, String) {
     let graphs = crate::tile_ir::compile_universal_graphs(program, cfg);
     let mut msl = String::from(
@@ -3357,13 +3357,13 @@ mod tests {
     #[test]
     fn validates_wgsl_block_temps_range_snapshots_and_tuple_match() {
         let source = r#"
-@kernel
+@gpu.kernel
 pub fn load(x__y UInt32, inout sink List[Float32]) { sink[gpu_global_id_x()] = x__y as Float32 }
-@kernel
+@gpu.kernel
 pub fn load__x(y UInt32, inout sink List[Float32]) { sink[gpu_global_id_x()] = y as Float32 }
-@kernel
+@gpu.kernel
 pub fn load__x__y() {}
-@kernel
+@gpu.kernel
 pub fn bound(inout out List[Float32]) {
     var start = 0
     let tn_blk_0 = 7
@@ -3373,7 +3373,7 @@ pub fn bound(inout out List[Float32]) {
     }
     out[gpu_global_id_x()] = x as Float32
 }
-@kernel
+@gpu.kernel
 pub fn pairs(inout out List[Float32]) {
     let x = gpu_local_id_x() as Int
     let v = match (x, (true, 3)) {
@@ -3396,7 +3396,7 @@ pub fn pairs(inout out List[Float32]) {
     #[test]
     fn compiles_single_source_kernel_and_gpu_graph_to_msl_and_wgsl() {
         let src = r#"
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record MatMulDims {
     m UInt32
     n UInt32
@@ -3404,7 +3404,7 @@ pub record MatMulDims {
     _pad UInt32
 }
 
-@kernel
+@gpu.kernel
 pub fn matmul_kernel(
     a List[Float32],
     b List[Float32],
@@ -3424,7 +3424,7 @@ pub fn matmul_kernel(
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn tiled_shared_matmul(
     a List[Float32],
     b List[Float32],
@@ -3449,7 +3449,7 @@ pub fn tiled_shared_matmul(
     c[row * (dims.n as Int) + col] = acc
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn scale_bias(x List[Float32], bias List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3457,7 +3457,7 @@ pub fn scale_bias(x List[Float32], bias List[Float32], inout out List[Float32], 
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn relu_act(x List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3466,7 +3466,7 @@ pub fn relu_act(x List[Float32], inout out List[Float32], n UInt32) {
     }
 }
 
-@gpu_graph
+@gpu.graph
 pub fn mlp_layer(a List[Float32], b List[Float32], bias List[Float32], dims MatMulDims, n UInt32) List[Float32] {
     var mm List[Float32] = list_filled(16, 0.0 as Float32)
     var biased List[Float32] = list_filled(16, 0.0 as Float32)
@@ -3506,7 +3506,7 @@ pub fn mlp_layer(a List[Float32], b List[Float32], bias List[Float32], dims MatM
 
         // Negative control 1: Divergent `gpu_barrier()` inside thread-dependent branch -> E0842!
         let bad_barrier = r#"
-@kernel
+@gpu.kernel
 pub fn bad_div_barrier(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3524,7 +3524,7 @@ pub fn bad_div_barrier(inout out List[Float32], n UInt32) {
 
         // Negative control 2: Data race writing thread-invariant index `out[0]` -> E0843!
         let bad_race = r#"
-@kernel
+@gpu.kernel
 pub fn bad_race_write(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[0] = x[i]
@@ -3555,7 +3555,7 @@ pub fn bad_race_write(x List[Float32], inout out List[Float32]) {
 
         // FP16 (`Float16` -> Metal `half` / WGSL `enable f16;` + `f16`) & BF16 (`BFloat16` -> Metal `bfloat`) shader emission
         let fp16_src = r#"
-@kernel(workgroup_size = (8, 8, 1))
+@gpu.kernel(workgroup_size = (8, 8, 1))
 pub fn fp16_mixed_dot(a List[Float16], b List[BFloat16], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3576,9 +3576,9 @@ pub fn fp16_mixed_dot(a List[Float16], b List[BFloat16], inout out List[Float32]
         assert!(emit_webgpu_host_mjs(&fp16_prog, &fp16_rep.mir).is_err());
 
         for source in [
-            "type Weight = BFloat16\n@kernel\npub fn copy(inout out List[Weight]) { let i = gpu_global_id_x(); out[i] = i as BFloat16 }",
-            "@gpu_struct\npub record Pair { a BFloat16, b BFloat16 }\n@kernel\npub fn read(xs List[Pair]) {}",
-            "@kernel\npub fn narrow(inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = (i as BFloat16) as Float32 }",
+            "type Weight = BFloat16\n@gpu.kernel\npub fn copy(inout out List[Weight]) { let i = gpu_global_id_x(); out[i] = i as BFloat16 }",
+            "@gpu.struct\npub record Pair { a BFloat16, b BFloat16 }\n@gpu.kernel\npub fn read(xs List[Pair]) {}",
+            "@gpu.kernel\npub fn narrow(inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = (i as BFloat16) as Float32 }",
         ] {
             let prog = taut_syntax::parse(source).unwrap();
             let mir = taut_verify::check_program(&prog).mir;
@@ -3590,9 +3590,9 @@ pub fn fp16_mixed_dot(a List[Float16], b List[BFloat16], inout out List[Float32]
         let source = emit_wgsl(&half_only, &taut_verify::check_program(&half_only).mir).unwrap();
         assert!(source.contains("enable f16;") && source.contains("array<f16>"));
 
-        // J3: `gpu_shared_f16` (`threadgroup half` / `var<workgroup> array<f16>`) + GPU math (`gpu_rsqrt`, `gpu_exp`) + 3-stage `@gpu_graph` fusion!
+        // J3: `gpu_shared_f16` (`threadgroup half` / `var<workgroup> array<f16>`) + GPU math (`gpu_rsqrt`, `gpu_exp`) + 3-stage `@gpu.graph` fusion!
         let j3_src = r#"
-@kernel
+@gpu.kernel
 pub fn tiled_f16_norm(x List[Float16], inout out List[Float16], n UInt32) {
     var tile = gpu_shared_f16(16)
     let tid = gpu_global_id_x()
@@ -3607,7 +3607,7 @@ pub fn tiled_f16_norm(x List[Float16], inout out List[Float16], n UInt32) {
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn st_scale(x List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3615,7 +3615,7 @@ pub fn st_scale(x List[Float32], inout out List[Float32], n UInt32) {
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn st_bias(x List[Float32], b List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3623,7 +3623,7 @@ pub fn st_bias(x List[Float32], b List[Float32], inout out List[Float32], n UInt
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn st_silu(x List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -3632,7 +3632,7 @@ pub fn st_silu(x List[Float32], inout out List[Float32], n UInt32) {
     }
 }
 
-@gpu_graph
+@gpu.graph
 pub fn three_stage_chain(x List[Float32], b List[Float32], n UInt32) List[Float32] {
     var t1 List[Float32] = list_filled(16, 0.0 as Float32)
     var t2 List[Float32] = list_filled(16, 0.0 as Float32)
@@ -3676,7 +3676,7 @@ pub fn three_stage_chain(x List[Float32], b List[Float32], n UInt32) List[Float3
     #[test]
     fn emits_cuda_spirv_glsl_and_metal_simdgroup_mma_kernels() {
         let src = r#"
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn mma_tile_f16(x List[Float16], inout out List[Float16], n UInt32) {
     var tile = gpu_shared_f16(16)
     let tid = gpu_global_id_x()
@@ -3728,7 +3728,7 @@ pub fn mma_tile_f16(x List[Float16], inout out List[Float16], n UInt32) {
         );
 
         let mma_src = r#"
-@kernel
+@gpu.kernel
 pub fn k_test_mma(a List[Float32], b List[Float16], inout out List[Float32], n UInt32) {
     var sa = gpu_shared_f16(64)
     var sb = gpu_shared_f16(64)
@@ -3780,7 +3780,7 @@ pub fn k_test_mma(a List[Float32], b List[Float16], inout out List[Float32], n U
     #[test]
     fn preserves_block_expr_statements_shadowing_and_mutations_across_backends() {
         let src = r#"
-@kernel
+@gpu.kernel
 pub fn shadow_block_barrier(inout out List[Float32]) {
     let lane = gpu_local_id_x() as Int
     let v Int = {
@@ -3793,7 +3793,7 @@ pub fn shadow_block_barrier(inout out List[Float32]) {
     out[gpu_global_id_x()] = (v + lane) as Float32
 }
 
-@kernel
+@gpu.kernel
 pub fn block_outer_mutation(inout out List[Float32]) {
     var x = 0
     let v Int = {
@@ -3807,7 +3807,7 @@ pub fn block_outer_mutation(inout out List[Float32]) {
     out[gpu_global_id_x()] = (v + y + x) as Float32
 }
 
-@kernel
+@gpu.kernel
 pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
     var acc = 0
     let chosen Int = if flag == (0 as UInt32) {
@@ -3950,7 +3950,7 @@ pub fn control_flow_exprs(flag UInt32, inout out List[Float32]) {
     #[test]
     fn wgsl_supports_subword_unpacking_subgroups_workgroup_size_and_reserved_words() {
         let src = r#"
-@kernel(workgroup_size = (128, 1, 1))
+@gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_subword_subgroup_demo(
     w_u8 List[UInt8],
     w_u16 List[UInt16],
@@ -3978,7 +3978,7 @@ pub fn k_subword_subgroup_demo(
         );
         assert!(
             wgsl.contains("@workgroup_size(128, 1, 1)"),
-            "expected `@workgroup_size(128, 1, 1)` from `@kernel(workgroup_size = ...)`: \n{}",
+            "expected `@workgroup_size(128, 1, 1)` from `@gpu.kernel(workgroup_size = ...)`: \n{}",
             wgsl
         );
         assert!(

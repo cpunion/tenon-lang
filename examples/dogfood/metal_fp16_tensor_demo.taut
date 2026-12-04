@@ -4,7 +4,7 @@
 //   1. Keyword-named optional DType generics: `Matrix[4, 8, DType = Float16]` (2-byte unboxed flat `List[Float16]`)
 //   2. Variadic dependent-shape tensors: `Tensor[1, 1, 2, 3, 4, DType = Float16]` -> `Tensor[6, 4, DType = Float16]`
 //      (rank = 5 -> 2 and element conservation `1*1*2*3*4 == 6*4 == 24` statically proved by L0/Z3!)
-//   3. Single-source `@kernel` compiled to Apple Metal MSL with native `device const half*` buffers
+//   3. Single-source `@gpu.kernel` compiled to Apple Metal MSL with native `device const half*` buffers
 //      (50% VRAM bandwidth!), FP32 accumulation, and embedded shader source via `gpu_embedded_msl()`
 //   4. `@linear` leak-free Metal VRAM & pipeline lifecycles + Perceus `live_objects == 0`!
 //
@@ -18,7 +18,7 @@ import std.gpu.tensor
 import std.gpu.metal.gpu
 
 /// Single-source Mixed-Precision FP16 GEMM kernel (`device const half*` -> FP32 accum -> `device float*`).
-@kernel(workgroup_size = (8, 8, 1))
+@gpu.kernel(workgroup_size = (8, 8, 1))
 fn gemm_fp16_mixed(
     a List[Float16],
     b List[Float16],

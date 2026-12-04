@@ -2,7 +2,7 @@
 // Compiles to a C-ABI static library (`libquant.a` + `quant.h` + `quant_cgo.go`) called directly
 // from Go/Wails applications with ZERO runtime overhead and statically proved safety:
 //  - Const `Range[LO, HI]` parameter refinements (positive prices, bounded leverage/BPS)
-//  - `@checkfree` + `@no_heap_alloc` register-only fee/risk math proved 100% check-free & overflow-free (`nsw`)
+//  - `@verify.checkfree` + `@mem.no_heap` register-only fee/risk math proved 100% check-free & overflow-free (`nsw`)
 //  - Exact `Decimal64` fixed-point notional math (10^8 scale, zero binary float rounding drift)
 //  - Flat unboxed `Float64x4` SIMD 4-bar momentum/dot-product signal kernel
 
@@ -13,11 +13,11 @@ pub type PriceCents = Range[1, 1000000000]
 pub type QtyUnits   = Range[1, 1000000]
 pub type FeeBps     = Range[0, 500]
 
-/// Verified order notional & fee check (`@checkfree` + `@no_heap_alloc`, zero runtime checks!).
+/// Verified order notional & fee check (`@verify.checkfree` + `@mem.no_heap`, zero runtime checks!).
 /// Returns `1` if order notional + fee fits within `max_notional`, else `0`.
-@export("quant_verify_order_risk")
-@checkfree
-@no_heap_alloc
+@ffi.export("quant_verify_order_risk")
+@verify.checkfree
+@mem.no_heap
 pub pure fn quant_verify_order_risk(
     price PriceCents,
     qty QtyUnits,
@@ -29,10 +29,10 @@ pub pure fn quant_verify_order_risk(
     if notional + fee <= max_notional { 1 } else { 0 }
 }
 
-/// Verified EMA step in basis points (`alpha_bps` in `[1, 10000]`, `@checkfree` + `@no_heap_alloc`).
-@export("quant_ema_bps")
-@checkfree
-@no_heap_alloc
+/// Verified EMA step in basis points (`alpha_bps` in `[1, 10000]`, `@verify.checkfree` + `@mem.no_heap`).
+@ffi.export("quant_ema_bps")
+@verify.checkfree
+@mem.no_heap
 pub pure fn quant_ema_bps(
     prev_ema Range[0, 1000000000],
     price PriceCents,
@@ -42,7 +42,7 @@ pub pure fn quant_ema_bps(
 }
 
 /// Exact `Decimal64` (10^8 fixed-point) notional computation exposed over C-ABI to Go/Wails!
-@export("quant_decimal_notional_scaled")
+@ffi.export("quant_decimal_notional_scaled")
 pub pure fn quant_decimal_notional_scaled(price_scaled Int, qty_scaled Int) Int {
     let p = decimal.dec_from_scaled(price_scaled)
     let q = decimal.dec_from_scaled(qty_scaled)
@@ -50,7 +50,7 @@ pub pure fn quant_decimal_notional_scaled(price_scaled Int, qty_scaled Int) Int 
 }
 
 /// 4-wide SIMD `Float64x4` weighted factor signal score (returns score scaled by 100).
-@export("quant_simd_signal_score")
+@ffi.export("quant_simd_signal_score")
 pub fn quant_simd_signal_score(p0 Float, p1 Float, p2 Float, p3 Float) Int {
     let bars = simd_f64x4_new(p0, p1, p2, p3)
     let weights = simd_f64x4_new(0.10, 0.20, 0.30, 0.40)
@@ -59,7 +59,7 @@ pub fn quant_simd_signal_score(p0 Float, p1 Float, p2 Float, p3 Float) Int {
 }
 
 /// Verified deterministic trend-following backtest over `n` synthetic bars (zero negative cash!).
-@export("quant_backtest_pnl")
+@ffi.export("quant_backtest_pnl")
 pub fn quant_backtest_pnl(initial_cash Range[10000, 100000000], bars Range[4, 256]) Int {
     var cash Int = initial_cash
     var pos = 0

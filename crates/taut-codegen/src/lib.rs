@@ -1353,7 +1353,7 @@ impl JitProgram {
         jit_builder.symbol("taut_simd_u8x16_binop", systems::taut_simd_u8x16_binop as *const u8);
         jit_builder.symbol("taut_simd_u8x16_reduce_sum", systems::taut_simd_u8x16_reduce_sum as *const u8);
 
-        // Register dynamic C `extern "C"` symbols via dlsym / lazy `@link` dlopen!
+        // Register dynamic C `extern "C"` symbols via dlsym / lazy `@ffi.link` dlopen!
         let mut extern_fns: BTreeMap<String, ExternFnDecl> = BTreeMap::new();
         let mut resolved_externs: BTreeSet<String> = BTreeSet::new();
         for item in &program.items {
@@ -1576,7 +1576,7 @@ impl JitProgram {
         declare_core_syscalls(&mut module, rt.str_concat, rt.raw_memcpy, &mut func_ids, &mut fn_metas)?;
 
         // Declare resolved `extern "C"` functions with exact C ABI Cranelift signatures
-        // (including by-value `@repr(C)` structs: AAPCS64 HFA/16B/sret, SysV x86_64 eightbyte pairs/byval/sret, Win64)!
+        // (including by-value `@ffi.repr(C)` structs: AAPCS64 HFA/16B/sret, SysV x86_64 eightbyte pairs/byval/sret, Win64)!
         let mut extern_func_ids: BTreeMap<String, FuncId> = BTreeMap::new();
         for (ename, ef) in &extern_fns {
             let ret_cstruct = ef.ret_ty.as_ref().and_then(|rt| {
@@ -7688,7 +7688,7 @@ pub fn main() Int {
     #[test]
     fn stackless_async_state_machine_suspends_resumes_and_frees_zero_leaks() {
         let src = r#"
-@no_heap_alloc
+@mem.no_heap
 pub pure fn combine(a Int, b Int) Int { a * 2 + b }
 
 pub async fn step(seed Int) Int {
@@ -8549,7 +8549,7 @@ pub record Vec2 {
     y Int
 }
 
-@arena
+@mem.arena
 pub fn compute_in_arena(n Int where self >= 1 && self <= 64) Int {
     var xs = list_filled(n, 2)
     var total = 0
@@ -8601,8 +8601,8 @@ pub fn main() Int {
         let (_art, out) = llvm_aot::compile_and_run_for_test(&prog, &bin_path, &opts).unwrap();
 
         let ir = std::fs::read_to_string(&ll_path).unwrap();
-        assert!(ir.contains("@taut_arena_enter"), "expected @arena enter in LLVM IR");
-        assert!(ir.contains("@taut_arena_exit"), "expected @arena exit in LLVM IR");
+        assert!(ir.contains("@taut_arena_enter"), "expected @mem.arena enter in LLVM IR");
+        assert!(ir.contains("@taut_arena_exit"), "expected @mem.arena exit in LLVM IR");
         assert!(ir.contains("%stkrec_"), "expected stack-promoted record alloca in LLVM IR");
         assert!(ir.contains("@taut_flat_list_filled"), "expected flat unboxed SIMD list in LLVM IR");
 

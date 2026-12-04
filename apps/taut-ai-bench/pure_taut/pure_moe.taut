@@ -3,9 +3,9 @@
 //
 // Replaces legacy monolithic C/ObjC MoE shims with 100% Pure Taut on top of the razor-thin
 // ~320-line generic Metal HAL (`metal_compute.m`):
-//   - Pure-Taut GPU `@kernel` `k_moe_topk_router` (Softmax OR Sigmoid + Expert Bias + Renorm)
-//   - Pure-Taut GPU `@kernel` `k_q4_0_gemv` / `k_q4_1_gemv` / `k_q8_0_gemv` / `k_q6_k_gemv`
-//   - Pure-Taut GPU `@kernel` `k_moe_expert_accum` (GPU-side weighted expert accumulation)
+//   - Pure-Taut GPU `@gpu.kernel` `k_moe_topk_router` (Softmax OR Sigmoid + Expert Bias + Renorm)
+//   - Pure-Taut GPU `@gpu.kernel` `k_q4_0_gemv` / `k_q4_1_gemv` / `k_q8_0_gemv` / `k_q6_k_gemv`
+//   - Pure-Taut GPU `@gpu.kernel` `k_moe_expert_accum` (GPU-side weighted expert accumulation)
 //   - Pure-Taut Bounded Per-Layer LRU Expert Cache with `F_NOCACHE` NVMe SSD `pread()` streaming!
 //   - Zero AI/model/math/shader code in Objective-C!
 
@@ -143,10 +143,10 @@ pub record MoeLayerDesc {
 
 /// Runs ONE complete Sparse MoE layer in Pure Taut:
 ///   1. GPU Router GEMV (`x -> router_logits[n_experts]`)
-///   2. Pure-Taut `@kernel` `k_moe_topk_router` -> GPU `out_ids[top_k]`, `out_wts[top_k]`
+///   2. Pure-Taut `@gpu.kernel` `k_moe_topk_router` -> GPU `out_ids[top_k]`, `out_wts[top_k]`
 ///   3. Pure-Taut LRU Cache acquisition + `F_NOCACHE` SSD `pread` on miss
-///   4. Pure-Taut `@kernel` Expert SwiGLU FFN (`gate`, `up`, `k_swiglu_mul`, `down`)
-///   5. Pure-Taut `@kernel` `k_moe_expert_accum` (`y += wts[k] * expert_out`)
+///   4. Pure-Taut `@gpu.kernel` Expert SwiGLU FFN (`gate`, `up`, `k_swiglu_mul`, `down`)
+///   5. Pure-Taut `@gpu.kernel` `k_moe_expert_accum` (`y += wts[k] * expert_out`)
 pub fn run_pure_moe_layer(
     p gpu_rt.AiPipelines,
     desc MoeLayerDesc,

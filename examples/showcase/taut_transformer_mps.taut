@@ -1,6 +1,6 @@
 // examples/showcase/taut_transformer_mps.taut — Complete Llama-3 GQA Transformer on Apple Silicon MPS!
 //
-// Zero `--c-src`, zero external `.metal` files (`gpu_embedded_msl()` + `@c_src` auto-link!):
+// Zero `--c-src`, zero external `.metal` files (`gpu_embedded_msl()` + `@ffi.c_src` auto-link!):
 //   1. Full Llama-3 architecture: Token Embedding + RMSNorm + RoPE + Grouped-Query Attention (GQA)
 //      + `@linear` KV-Cache + SwiGLU FFN + Residual Stream + LM Head (all 2-byte `Float16`!)
 //   2. Apple `MetalPerformanceShaders.framework` (`MPSMatrixMultiplication` FP16 + `MPSMatrixSoftMax` FP16)

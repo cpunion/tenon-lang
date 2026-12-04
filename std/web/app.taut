@@ -9,13 +9,13 @@ import std.web.router
 import std.web.middleware
 
 // First-class typed HTTP/WebSocket/SSE route attributes (scanned at compile time by `routes_of()`).
-pub attr get(path Text)
-pub attr post(path Text)
-pub attr put(path Text)
-pub attr delete(path Text)
-pub attr patch(path Text)
-pub attr ws(path Text)
-pub attr sse(path Text)
+pub attr web.get(path Text)
+pub attr web.post(path Text)
+pub attr web.put(path Text)
+pub attr web.delete(path Text)
+pub attr web.patch(path Text)
+pub attr web.ws(path Text)
+pub attr web.sse(path Text)
 
 pub record RouteEntry {
     method  Text
@@ -169,7 +169,7 @@ impl WebApp {
 ///   1. `pub pure fn mount_routes(app WebApp) WebApp` (zero-reflection compiled Radix router wiring)
 ///   2. `pub pure fn generated_openapi_json() Text` (compile-time OpenAPI 3.1 specification!)
 pub comptime fn mount_annotated_routes() Text {
-    let verb_attrs = ["get", "post", "put", "delete", "patch", "head", "ws", "sse"]
+    let verb_attrs = ["web.get", "web.post", "web.put", "web.delete", "web.patch", "web.head", "web.ws", "web.sse"]
     let verb_methods = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "GET", "GET"]
     var mount_body = "    var out = app\n"
     var spec = "{\\\"openapi\\\":\\\"3.1.0\\\",\\\"info\\\":{\\\"title\\\":\\\"Taut Web API\\\",\\\"version\\\":\\\"1.0.0\\\"},\\\"paths\\\":{"

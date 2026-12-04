@@ -48,7 +48,7 @@
     <header class="guide-intro syntax-intro">
       <h1>Syntax quick-reference</h1>
       <p>Compact source-linked inventory of Taut grammar forms. For the normative full specification (including executable <code>StateMachine</code>, <code>ghost</code> fields &amp; <code>E0703</code>, Tarjan-SCC <code>WF</code>/<code>SF</code> liveness, and unified protocol desugaring), see the <a href="../spec/">Language Specification</a> or try syntax live in the <a href="../playground/">Playground</a>.</p>
-      <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@model_check</code>, contextual <code>ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and unified legacy <code>protocol</code> desugaring are now implemented on <code>main</code>.</p>
+      <p class="reference-note">Synced with <code>main</code>: hygienic <code>quote</code>, generic refinements, executable <code>StateMachine</code> + <code>@verify.model_check</code>, contextual <code>ghost</code> fields with compile-time non-interference (<code>E0703</code>) &amp; runtime erasure, and unified legacy <code>protocol</code> desugaring are now implemented on <code>main</code>.</p>
     </header>
     <nav class="syntax-index" aria-label="Reference sections">
       <h2>In this reference</h2>
@@ -111,7 +111,7 @@ distinct type UserId = Int</code></pre>
           <h3><a href="#records">Records, fields and methods</a></h3>
           <pre><code>record Point { x Int, y Int = 0 }
 Point { x = 3, y = 4 }</code></pre>
-          <p>Fields have names and types, optional defaults, attributes and inline where predicates. A record can contain methods, a record-wide where predicate, named invariants and groups of fields under <code>@axis(...)</code>. Field access uses a dot.</p>
+          <p>Fields have names and types, optional defaults, attributes and inline where predicates. A record can contain methods, a record-wide where predicate, named invariants and groups of fields under <code>@sync.axis(...)</code>. Field access uses a dot.</p>
         </div>
         <div class="syntax-entry" id="enums">
           <h3><a href="#enums">Enums and payloads</a></h3>
@@ -128,7 +128,7 @@ type Tensor[...Shape Int, DType = Float32] = …</code></pre>
           <h3><a href="#functions">Functions, parameters and effects</a></h3>
           <pre><code>pub pure fn double(x Int) Int { x + x }
 fn bump(inout x Int) { x += 1 }</code></pre>
-          <p>The test runner discovers <code>test fn</code> declarations. Functions may be private or public, generic, pure, async, test, unsafe, comptime or ghost. The return type follows the parameter list, for example <code>fn f(x Int) Bool</code>. Parameters can be inout, comptime or refined inline. An effect list follows a slash. A generic function can declare <code>[effect E]</code>. The parser accepts a slash clause in function types but discards its effect names from the function-type AST.</p>
+          <p>The test runner discovers <code>@test fn</code> declarations. Functions may be private or public, generic, <code>pure</code>, <code>async</code>, <code>unsafe</code>, or <code>comptime</code>, and may carry core/domain attributes such as <code>@test</code>, <code>@ghost</code>, or <code>@verify.lemma</code>. The return type follows the parameter list, for example <code>fn f(x Int) Bool</code>. Parameters can be <code>inout</code>, <code>comptime</code> or refined inline. An effect list follows a slash. A generic function can declare <code>[effect E]</code>. The parser accepts a slash clause in function types but discards its effect names from the function-type AST.</p>
         </div>
         <div class="syntax-entry" id="interfaces">
           <h3><a href="#interfaces">Interfaces, implementations and dynamic dispatch</a></h3>
@@ -223,7 +223,7 @@ pub fn value() NonNegative[Int] { 3 }</code></pre>
           <pre><code>forall i in 0..n: p(i)
 exists i in 0..n: p(i)
 forall x Int where x &gt; 0 =&gt; q(x)</code></pre>
-          <p>The range forms bind one index. The typed universal form accepts multiple binders and an optional guard. lemma declarations, ghost fn and ghost blocks express proof steps. The parser also accepts the single-statement forms <code>ghost let</code> and <code>ghost assert</code>.</p>
+          <p>The range forms bind one index. The typed universal form accepts multiple binders and an optional guard. <code>@verify.lemma pure fn</code>, <code>@ghost</code> fields/functions, and <code>ghost { ... }</code> blocks express proof steps. The parser also accepts the single-statement forms <code>ghost let</code> and <code>ghost assert</code>.</p>
         </div>
         <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/refinements/advanced_verification.taut">Contract examples</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L1018">Alias parser</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/core/ops.taut">Standard interfaces</a></p>
       </section>
@@ -249,11 +249,11 @@ answer!()</code></pre>
           <p>At item scope a generator or comptime block can return Text or a list of source strings. The compiler parses those strings as declarations. In expressions, a typed generator can inspect argument TypeInfo and return a source template such as "$0 + 1". The expander substitutes printed argument text and reparses the expression. Repeating a placeholder can evaluate the argument more than once.</p>
         </div>
         <div class="syntax-entry" id="attributes">
-          <h3><a href="#attributes">Attributes and derivation</a></h3>
-          <pre><code>pub attr get(path Text)
-@get("/orders")
+          <h3><a href="#attributes">Namespaced attributes and derivation</a></h3>
+          <pre><code>pub attr web.get(path Text)
+@web.get("/orders")
 @derive(Eq, Hash, ToJson, FromJson, JsonSchema)</code></pre>
-          <p>The three lines above illustrate separate annotation forms. The attribute grammar accepts @name with optional positional or named arguments. A user-declared attribute supplies metadata. The standard web library declares get, post, put, delete, patch, ws and sse this way. The compiler supplies the implementations of derive. Record derives include Eq, Hash and JsonSchema. Records and enums have JSON derives with the Serialize and Deserialize aliases. Attributes such as @rename, @tag and @skip_if_none customize serialization. Reflection and routing consume designated attributes.</p>
+          <p>The attribute grammar accepts <code>@name</code> and dotted domain-namespaced paths <code>@domain.name</code> (<code>@gpu.*</code>, <code>@mem.*</code>, <code>@ffi.*</code>, <code>@verify.*</code>, <code>@lock.*</code>, <code>@evolve.*</code>, <code>@sync.*</code>, <code>@web.*</code>, <code>@db.*</code>) with optional positional or named arguments. A user-declared <code>pub attr</code> supplies metadata. The standard web library declares <code>web.get</code>, <code>web.post</code>, <code>web.put</code>, <code>web.delete</code>, <code>web.patch</code>, <code>web.ws</code> and <code>web.sse</code> this way. Record derives include <code>Eq</code>, <code>Hash</code> and <code>JsonSchema</code>, plus JSON serialization derives customized by <code>@rename</code>, <code>@tag</code> and <code>@skip_if_none</code>.</p>
         </div>
         <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/parser.rs#L390">Macro syntax</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/comptime.rs#L391">Expansion</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/modules_demo/app/main.taut">Working generators</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-syntax/src/derive.rs#L202">Built-in derives</a></p>
       </section>
@@ -262,64 +262,71 @@ answer!()</code></pre>
         <div class="syntax-entry" id="abi">
           <h3><a href="#abi">Foreign calls, layout and unsafe operations</a></h3>
           <pre><code>extern "C" { fn strlen(s CStr) USize }
-bitfield Flags : UInt16 { enabled : 1 }
+@bitfield(UInt16) pub record Flags { @bits(1) enabled UInt16 }
 union Word { f Float32, u UInt32 }</code></pre>
-          <p>Extern functions can be declared singly or in a block. The C signature grammar accepts inout and trailing variadic arguments (...). unsafe fn and unsafe blocks mark low-level operations. @link, @c_src and @export control linkage and export. @repr(C), @packed and @align configure layouts. Raw pointers, volatile access, size_of, align_of, offset_of and SIMD operations use types or calls.</p>
+          <p>Extern functions can be declared singly or in a block. The C signature grammar accepts inout and trailing variadic arguments (...). unsafe fn and unsafe blocks mark low-level operations. @ffi.link, @ffi.c_src and @ffi.export control linkage and export. @ffi.repr(C), @ffi.packed and @ffi.align configure layouts. Raw pointers, volatile access, size_of, align_of, offset_of and SIMD operations use types or calls.</p>
         </div>
         <div class="syntax-entry" id="resources">
           <h3><a href="#resources">Resources, scheduling and target attributes</a></h3>
-          <pre><code>@must_use    @must_use("reason")    @linear    @arena    @fip    @no_heap_alloc    @checkfree
+          <pre><code>@must_use    @must_use("reason")    @linear    @mem.arena    @mem.fip    @mem.no_heap    @verify.checkfree
 @preemptible    @cfg(target_arch = "aarch64")
 @inline(always)    @cold</code></pre>
           <p>These are attributes on declarations. Their consumers check resource usage, control allocation, insert preemption points, select target code or pass optimization hints to a backend. Changing a hint and changing a verifier obligation have different observable effects.</p>
         </div>
         <div class="syntax-entry" id="kernel">
           <h3><a href="#kernel">Raw GPU kernels</a></h3>
-          <pre><code>@kernel(grid_x = 8, grid_y = 2, grid_z = 1)
+          <pre><code>@gpu.kernel(grid_x = 8, grid_y = 2, grid_z = 1)
 pub fn clear(inout out List[Float32]) {
     out[gpu_global_id_y() * 8 + gpu_global_id_x()] = 0.0 as Float32
 }</code></pre>
-          <p>@kernel marks ordinary functions for shader lowering. @gpu_struct describes shader data. Thread coordinates and gpu_barrier are calls. E0842 checks barrier participation. With explicit bounds, E0843 checks pairs of writes to one buffer across invocations. Unbounded grids retain a precheck. The proof scope excludes read/write races. A portable raw kernel requesting Float64 is rejected with E0844.</p>
+          <p>@gpu.kernel marks ordinary functions for shader lowering. @gpu.struct describes shader data. Thread coordinates and gpu_barrier are calls. E0842 checks barrier participation. With explicit bounds, E0843 checks pairs of writes to one buffer across invocations. Unbounded grids retain a precheck. The proof scope excludes read/write races. A portable raw kernel requesting Float64 is rejected with E0844.</p>
         </div>
         <div class="syntax-entry" id="gpu-graph">
           <h3><a href="#gpu-graph">Tensor graphs and execution</a></h3>
-          <pre><code>@gpu_graph("tensor_dataflow")</code></pre>
+          <pre><code>@gpu.graph("tensor_dataflow")</code></pre>
           <p>A graph attribute selects a compiler-recognized graph form. Matrix dimensions use existing generic syntax. tg_* operators are calls with per-operator CPU and shader support. The hosted runtime recognizes particular one- and two-layer Float32 graph shapes and offers Metal, CUDA and CPU policies with execution traces. Source export, hardware execution and numerical agreement are separate milestones for each target.</p>
         </div>
         <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/systems_test.taut">Systems example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/gpu-bounded-execution.md">Kernel proof scope</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/docs/cross-target-semantics.md">Target evidence</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/std/gpu/runtime.taut">Hosted graph runtime</a></p>
       </section>
       <section class="guide-section" aria-labelledby="domains">
-        <h2 id="domains">Domain-specific declarations</h2>
+        <h2 id="domains">Domain attributes (zero dedicated DSL keywords)</h2>
         <div class="syntax-entry" id="protocol">
-          <h3><a href="#protocol">Protocols and state machines</a></h3>
-          <pre><code>protocol state_machine Counter {
-    state { n Int = 0 }
-    action One when n == 0 { n = 1 }
-    laws { invariant Small: n &lt; 2 }
+          <h3><a href="#protocol">Executable state machines (<code>@verify.model_check</code>)</a></h3>
+          <pre><code>@verify.model_check(name = "safe", init = init_s, events = evs, invariants = [inv], max_states = 256)
+impl StateMachine for Counter {
+    type Event = CounterEvent
+    type Rejection = CounterReject
+    pub pure fn step(self, ev CounterEvent) Result[Counter, CounterReject] { … }
 }</code></pre>
-          <p>The protocol grammar admits a protocol kind, generic parameters, satisfies, laws and fault_model. A state machine has named initial state, guarded actions, fault actions and named invariants. taut modelcheck explores transitions. At this revision an unsupported call on an assignment RHS can be skipped, and the 50,000-state cutoff can still yield PASS. Treat these outcomes as incomplete evidence. For application state, an enum and a match already express a transition function.</p>
+          <p>All protocol verification uses ordinary executable <code>impl StateMachine</code> code annotated with <code>@verify.model_check(...)</code>. <code>taut modelcheck</code> explores transitions directly on Shared-MIR with fail-closed 4-state verdicts (<code>ExhaustiveInModel</code>, <code>InductivelyProved</code>, <code>CounterexampleFound</code>, <code>Unknown</code>) and exports standard <code>.tla</code> + <code>.cfg</code> modules.</p>
         </div>
         <div class="syntax-entry" id="locks">
-          <h3><a href="#locks">Lock orders</a></h3>
-          <pre><code>lock_lattice KernelLocks { SessionLock &lt; StorageTxnLock &lt; ReceiptLock }
-@acquires("SessionLock", "StorageTxnLock")</code></pre>
-          <p>A lattice declaration names a lock order. The verifier consumes acquisition annotations. Removing the surface syntax would still require a way to pass orders and acquisitions to the checker.</p>
+          <h3><a href="#locks">Lock orders (<code>@lock.*</code>)</a></h3>
+          <pre><code>@lock.lattice
+pub enum KernelLocks { SessionLock, StorageTxnLock, ReceiptLock }
+@lock.acquires("SessionLock", "StorageTxnLock")
+pub fn step(x Int) Int { x }</code></pre>
+          <p><code>@lock.lattice</code> marks an enum whose declaration order defines a strict deadlock-free lock hierarchy. Functions annotated with <code>@lock.acquires(...)</code> are verified against this order (<code>E0953</code> on inversion).</p>
         </div>
         <div class="syntax-entry" id="evolution">
-          <h3><a href="#evolution">Schema evolution</a></h3>
-          <pre><code>evolution Order: v1 &lt;-&gt; v2
-…
-Order@v2 { amount = 1, note = None }</code></pre>
-          <p>An evolution declaration describes versions, a policy block, archive data, up/down functions and retain or allow_loss clauses. Records can carry @evolve, @field, @axis and capability annotations. The version suffix also appears on types and literals. Migrations and loss checks need both versions as input.</p>
+          <h3><a href="#evolution">Schema evolution (<code>@evolve.*</code>)</a></h3>
+          <pre><code>@evolve.schema("shop.Order")
+pub record Order { @evolve.field(1) id Int }
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down_order)
+pub pure fn up_order(old Order@v1) Order@v2 { … }</code></pre>
+          <p>Versioned records carry <code>@evolve.schema</code> and optional <code>@evolve.field(N)</code>; pure migration lenses use <code>@evolve.migration</code>, <code>@evolve.archive</code>, <code>@evolve.retain(...)</code>, and <code>@evolve.allow_loss(...)</code>. The version suffix (<code>Order@v1</code>, <code>Order@v2</code>) appears on lens types and literals, and <code>taut evolve check</code> proves all 4 lens laws via SMT.</p>
         </div>
         <div class="syntax-entry" id="reactive">
-          <h3><a href="#reactive">Streams, views and subscribers</a></h3>
-          <pre><code>stream Events(id Text) Text { … }
-reactive view Timeline(id Text) { … }
-subscriber Feed(id Text) { … }</code></pre>
-          <p>A stream carries parameters, an item type and named properties. A view (optionally reactive) can have a from source, bounds, local bindings and output. A subscriber can bind a view and declare pacing and local_storage. Dotted keys and unit literals express policies. @partition, @reconciled, @sync_view, @client_binding and @channel_binding supply related metadata.</p>
+          <h3><a href="#reactive">Streams, views and subscribers (<code>@sync.*</code>)</a></h3>
+          <pre><code>@sync.stream(durability = "Durable", partition_key = "id")
+pub record Events { id Text }
+@sync.view(name = "timeline", offline_recovery = "BoundedReset", max_items = 50)
+pub record Timeline { id Text }
+@sync.subscriber(bind = "Timeline", pacing_ms = 200)
+pub record Feed { id Text }</code></pre>
+          <p>Distributed reactive topology is declared purely on records via <code>@sync.stream</code>, <code>@sync.view</code>, <code>@sync.subscriber</code>, <code>@sync.channel</code>, <code>@sync.client</code>, <code>@sync.partition</code>, <code>@sync.reconciled</code>, and <code>@sync.axis</code> — verified statically for bounded recovery and dead-stream elimination.</p>
         </div>
-        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/protocols/fenced_lease.taut">Protocol and locking example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/crates/taut-verify/src/modelcheck.rs#L342">State explorer</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/evolution/order_v2.taut">Evolution example</a> · <a href="https://github.com/taut-lang/taut/blob/1605c1a1a7e8985e722f045d71d25bb47b118532/examples/dast_mini/app.taut">Reactive example</a></p>
+        <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/examples/protocols/fenced_lease.taut">Protocol and locking example</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/modelcheck.rs">State explorer</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/evolution/order_v2.taut">Evolution example</a> · <a href="https://github.com/taut-lang/taut/blob/main/examples/dast_mini/app.taut">Reactive example</a></p>
       </section>
       <section class="guide-section" aria-labelledby="review">
         <h2 id="review">Implemented ADR-0004 &amp; Code-as-Verification Milestones</h2>
@@ -329,11 +336,11 @@ subscriber Feed(id Text) { … }</code></pre>
           <pre><code>// Contextual ghost field (erased in JIT/AOT, checked by E0703)
 pub record Lease {
     owner Int
-    ghost ever_revoked Bool
+    @ghost ever_revoked Bool
 }
 
 // Executable Shared-MIR model checking with WF/SF fairness
-@model_check(
+@verify.model_check(
     init = init_safe,
     events = lease_events,
     invariants = [revoked_never_reacquires],
@@ -343,7 +350,7 @@ pub record Lease {
     max_states = 20000
 )
 pub pure fn verify_lease() Bool { true }</code></pre>
-          <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), contextual <code>ghost</code> fields with <code>E0703</code> non-interference &amp; runtime erasure, and unified legacy <code>protocol state_machine</code> desugaring onto Shared-MIR are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the Playground &rarr;</a></p>
+          <p>Hygienic <code>quote</code>/splice, parameterized refinement aliases, executable <code>impl StateMachine</code> + <code>@verify.model_check</code> (with 4-state verdicts, paired <code>baseline = ...</code> negative controls verifying <code>fault_traversed = true</code>, and Tarjan-SCC <code>WF</code>/<code>SF</code> liveness), <code>@ghost</code> fields/functions with <code>E0703</code> non-interference &amp; runtime erasure, and domain-namespaced attributes (<code>@gpu.*</code>, <code>@mem.*</code>, <code>@ffi.*</code>, <code>@verify.*</code>, <code>@lock.*</code>, <code>@evolve.*</code>, <code>@sync.*</code>) with zero legacy DSL keywords are all active on <code>main</code>. <a href="../playground/#preset=state-machine">Try it live in the Playground &rarr;</a></p>
         </div>
         <p class="reference-sources"><a href="https://github.com/taut-lang/taut/blob/main/crates/taut-syntax/src/comptime.rs">Macro &amp; quote expansion</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/ghost.rs">Ghost E0703 checker</a> · <a href="https://github.com/taut-lang/taut/blob/main/crates/taut-verify/src/modelcheck.rs">Shared-MIR model checker</a></p>
       </section>

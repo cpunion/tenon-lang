@@ -1,8 +1,8 @@
 // examples/dogfood/metal_tensor_demo.taut — Live Apple Silicon Metal GPU Compute Demo!
 //
 // Zero new keywords, zero Rust runtime:
-//   1. Single-source `@gpu_struct MatMulDims`, `@kernel matmul_kernel`, `@kernel add_bias`, `@kernel relu_act`
-//      and declarative `@gpu_graph mlp_layer` (verified DAG + auto kernel fusion + MSL/WGSL emission!)
+//   1. Single-source `@gpu.struct MatMulDims`, `@gpu.kernel matmul_kernel`, `@gpu.kernel add_bias`, `@gpu.kernel relu_act`
+//      and declarative `@gpu.graph mlp_layer` (verified DAG + auto kernel fusion + MSL/WGSL emission!)
 //   2. Compiles generated Metal MSL LIVE on the Apple Silicon Metal GPU driver!
 //   3. Executes `C = ReLU(A[4x4] * B[4x4] + bias)` ON REAL METAL HARDWARE using `@linear` GpuBuffer handles
 //      and asserts BIT-EXACT match against CPU `tensor2d_matmul` + `tensor2d_add_relu`!
@@ -12,7 +12,7 @@ import std.text.text
 import std.gpu.tensor
 import std.gpu.metal.gpu
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record MatMulDims {
     m    UInt32
     n    UInt32
@@ -20,7 +20,7 @@ pub record MatMulDims {
     _pad UInt32
 }
 
-@kernel
+@gpu.kernel
 pub fn matmul_kernel(
     a List[Float32],
     b List[Float32],
@@ -40,7 +40,7 @@ pub fn matmul_kernel(
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn add_bias(x List[Float32], bias List[Float32], inout out List[Float32], total UInt32) {
     let i = gpu_global_id_x()
     if i < (total as Int) {
@@ -48,7 +48,7 @@ pub fn add_bias(x List[Float32], bias List[Float32], inout out List[Float32], to
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn relu_act(x List[Float32], inout out List[Float32], total UInt32) {
     let i = gpu_global_id_x()
     if i < (total as Int) {
@@ -57,9 +57,9 @@ pub fn relu_act(x List[Float32], inout out List[Float32], total UInt32) {
     }
 }
 
-/// Declarative `@gpu_graph` — Taut's compiler proves DAG safety, inserts minimal barriers,
+/// Declarative `@gpu.graph` — Taut's compiler proves DAG safety, inserts minimal barriers,
 /// aliases transient VRAM buffers, and fuses `add_bias + relu_act` into a single MSL/WGSL kernel!
-@gpu_graph
+@gpu.graph
 pub fn mlp_layer_graph(
     a List[Float32],
     b List[Float32],

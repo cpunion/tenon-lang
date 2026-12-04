@@ -50,16 +50,16 @@ pub struct VerifiedMir {
     /// Per-function local immutable scalar-only records proved safe for zero-malloc LLVM stack `alloca` promotion.
     #[serde(default)]
     pub stack_promotable_vars: BTreeMap<String, BTreeSet<String>>,
-    /// Functions verified to satisfy `@fip` (Functional-In-Place: zero net heap allocation).
+    /// Functions verified to satisfy `@mem.fip` (Functional-In-Place: zero net heap allocation).
     #[serde(default)]
     pub fip_verified_fns: BTreeSet<String>,
-    /// Functions verified to satisfy `@arena` (Tier-2 scoped 64 KiB Slab Arena, no escaping arena handles).
+    /// Functions verified to satisfy `@mem.arena` (Tier-2 scoped 64 KiB Slab Arena, no escaping arena handles).
     #[serde(default)]
     pub arena_verified_fns: BTreeSet<String>,
-    /// Functions verified to satisfy `@checkfree` (100% zero runtime bounds/overflow/div-zero/cast checks).
+    /// Functions verified to satisfy `@verify.checkfree` (100% zero runtime bounds/overflow/div-zero/cast checks).
     #[serde(default)]
     pub checkfree_verified_fns: BTreeSet<String>,
-    /// Verified `@gpu_graph` pass DAGs, barrier schedules, VRAM aliasing, and kernel fusion plans.
+    /// Verified `@gpu.graph` pass DAGs, barrier schedules, VRAM aliasing, and kernel fusion plans.
     #[serde(default)]
     pub gpu_graphs: Vec<crate::gpu_graph::GpuGraphPlan>,
     /// Compact per-function verification summaries.
@@ -478,9 +478,9 @@ fn mark_escapes_expr(
     }
 }
 
-/// Verifies the `@fip` (Functional-In-Place) contract: a `@fip` function must achieve
+/// Verifies the `@mem.fip` (Functional-In-Place) contract: a `@mem.fip` function must achieve
 /// zero net heap allocations by reusing owned same-type parameters in place rather than
-/// performing unbounded dynamic allocations (`List`, `Text` concat, `list_filled`, non-`@fip` calls).
+/// performing unbounded dynamic allocations (`List`, `Text` concat, `list_filled`, non-`@mem.fip` calls).
 pub fn verify_fip_function(
     f: &FnDecl,
     fip_fns: &BTreeSet<String>,
@@ -568,9 +568,9 @@ fn check_fip_expr(
         ExprKind::List(_) => {
             diags.push(Diagnostic {
                 code: "E0620".into(),
-                message: format!("`@fip` contract violated in `{}`: fresh heap `List` allocation", fn_name),
+                message: format!("`@mem.fip` contract violated in `{}`: fresh heap `List` allocation", fn_name),
                 span: expr.span,
-                notes: vec!["`@fip` functions must have zero net heap allocations; mutate an `inout` buffer or reuse an owned parameter".into()],
+                notes: vec!["`@mem.fip` functions must have zero net heap allocations; mutate an `inout` buffer or reuse an owned parameter".into()],
                 counterexample: BTreeMap::new(),
             });
         }
@@ -585,7 +585,7 @@ fn check_fip_expr(
                 diags.push(Diagnostic {
                     code: "E0620".into(),
                     message: format!(
-                        "`@fip` contract violated in `{}`: constructing `{}` exceeds reusable parameter credit ({} > {})",
+                        "`@mem.fip` contract violated in `{}`: constructing `{}` exceeds reusable parameter credit ({} > {})",
                         fn_name, name, *cnt, avail
                     ),
                     span: expr.span,
@@ -598,9 +598,9 @@ fn check_fip_expr(
             if *op == BinOp::Concat {
                 diags.push(Diagnostic {
                     code: "E0620".into(),
-                    message: format!("`@fip` contract violated in `{}`: heap string concatenation `++`", fn_name),
+                    message: format!("`@mem.fip` contract violated in `{}`: heap string concatenation `++`", fn_name),
                     span: expr.span,
-                    notes: vec!["string concatenation allocates on the heap and violates `@fip`".into()],
+                    notes: vec!["string concatenation allocates on the heap and violates `@mem.fip`".into()],
                     counterexample: BTreeMap::new(),
                 });
             }
@@ -619,11 +619,11 @@ fn check_fip_expr(
                     diags.push(Diagnostic {
                         code: "E0620".into(),
                         message: format!(
-                            "`@fip` contract violated in `{}`: call to non-`@fip` function `{}` may allocate",
+                            "`@mem.fip` contract violated in `{}`: call to non-`@mem.fip` function `{}` may allocate",
                             fn_name, cname
                         ),
                         span: expr.span,
-                        notes: vec![format!("annotate `{}` with `@fip` or `@no_heap_alloc`", cname)],
+                        notes: vec![format!("annotate `{}` with `@mem.fip` or `@mem.no_heap`", cname)],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -838,7 +838,7 @@ fn check_stack_uses_expr(
     }
 }
 
-/// Verifies that an `@arena` function safely uses a scoped Tier-2 64 KiB Slab Arena:
+/// Verifies that an `@mem.arena` function safely uses a scoped Tier-2 64 KiB Slab Arena:
 /// 1. Cannot return a heap-allocated (RC) value (arena objects are bulk-freed on function exit).
 /// 2. Cannot accept `inout` RC parameters (mutating them could store arena pointers outside the arena).
 /// 3. Cannot spawn threads or send objects over channels inside the arena frame.
@@ -852,13 +852,13 @@ pub fn verify_arena_function(
             diags.push(Diagnostic {
                 code: "E0621".into(),
                 message: format!(
-                    "`@arena` contract violated in `{}`: cannot return heap type `{}` from a scoped slab arena",
+                    "`@mem.arena` contract violated in `{}`: cannot return heap type `{}` from a scoped slab arena",
                     f.name,
                     rt.display_name()
                 ),
                 span: f.span,
                 notes: vec![
-                    "Tier-2 `@arena` bulk-frees all allocations on function exit; return a scalar/primitive summary or remove `@arena`".into(),
+                    "Tier-2 `@mem.arena` bulk-frees all allocations on function exit; return a scalar/primitive summary or remove `@mem.arena`".into(),
                 ],
                 counterexample: BTreeMap::new(),
             });
@@ -869,11 +869,11 @@ pub fn verify_arena_function(
             diags.push(Diagnostic {
                 code: "E0621".into(),
                 message: format!(
-                    "`@arena` contract violated in `{}`: `inout` heap parameter `{}` could escape arena pointers",
+                    "`@mem.arena` contract violated in `{}`: `inout` heap parameter `{}` could escape arena pointers",
                     f.name, p.name
                 ),
                 span: p.span,
-                notes: vec!["only read-only or scalar `inout` parameters are allowed in `@arena` functions".into()],
+                notes: vec!["only read-only or scalar `inout` parameters are allowed in `@mem.arena` functions".into()],
                 counterexample: BTreeMap::new(),
             });
         }
@@ -922,11 +922,11 @@ fn check_arena_escape_expr(expr: &Expr, fn_name: &str, diags: &mut Vec<Diagnosti
                     diags.push(Diagnostic {
                         code: "E0621".into(),
                         message: format!(
-                            "`@arena` contract violated in `{}`: `{}` may escape arena-allocated values across threads",
+                            "`@mem.arena` contract violated in `{}`: `{}` may escape arena-allocated values across threads",
                             fn_name, c
                         ),
                         span: expr.span,
-                        notes: vec!["do not spawn threads or send values on channels inside an `@arena` scope".into()],
+                        notes: vec!["do not spawn threads or send values on channels inside an `@mem.arena` scope".into()],
                         counterexample: BTreeMap::new(),
                     });
                 }
@@ -954,7 +954,7 @@ fn check_arena_escape_expr(expr: &Expr, fn_name: &str, diags: &mut Vec<Diagnosti
     }
 }
 
-/// Verifies that a `@checkfree` function has ZERO unproved runtime checks:
+/// Verifies that a `@verify.checkfree` function has ZERO unproved runtime checks:
 /// - Every `xs[i]` index read/write must be in `proved_safe_indices`
 /// - Every integer `+`, `-`, `*` must be in `proved_no_overflow`
 /// - Every integer `/`, `%` must be in `proved_nonzero_divs`
@@ -1050,7 +1050,7 @@ fn check_checkfree_expr(
                 diags.push(Diagnostic {
                     code: "E0622".into(),
                     message: format!(
-                        "`@checkfree` contract violated in `{}`: unproved runtime bounds check on index access",
+                        "`@verify.checkfree` contract violated in `{}`: unproved runtime bounds check on index access",
                         fn_name
                     ),
                     span: expr.span,
@@ -1069,7 +1069,7 @@ fn check_checkfree_expr(
                 diags.push(Diagnostic {
                     code: "E0622".into(),
                     message: format!(
-                        "`@checkfree` contract violated in `{}`: integer `{:?}` is not statically proved overflow-free",
+                        "`@verify.checkfree` contract violated in `{}`: integer `{:?}` is not statically proved overflow-free",
                         fn_name, op
                     ),
                     span: expr.span,
@@ -1083,7 +1083,7 @@ fn check_checkfree_expr(
                 diags.push(Diagnostic {
                     code: "E0622".into(),
                     message: format!(
-                        "`@checkfree` contract violated in `{}`: divisor is not statically proved non-zero",
+                        "`@verify.checkfree` contract violated in `{}`: divisor is not statically proved non-zero",
                         fn_name
                     ),
                     span: expr.span,
@@ -1099,7 +1099,7 @@ fn check_checkfree_expr(
                 diags.push(Diagnostic {
                     code: "E0622".into(),
                     message: format!(
-                        "`@checkfree` contract violated in `{}`: fallible runtime refinement cast `as?` cannot be eliminated",
+                        "`@verify.checkfree` contract violated in `{}`: fallible runtime refinement cast `as?` cannot be eliminated",
                         fn_name
                     ),
                     span: expr.span,

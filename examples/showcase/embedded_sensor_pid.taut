@@ -5,7 +5,7 @@
 //   macOS / Linux / Windows (arm64, x86_64, riscv64), iOS, Android, Wasm32,
 //   ARM Cortex-M0/M4/M7, RP2040, STM32F4, RISC-V ESP32-C3!
 
-@export
+@ffi.export
 pub fn clamp_pwm(duty Int, lo Int, hi Int) Int {
     if duty < lo {
         return lo
@@ -16,7 +16,7 @@ pub fn clamp_pwm(duty Int, lo Int, hi Int) Int {
     duty
 }
 
-@export
+@ffi.export
 pub fn pid_step(setpoint Int, measured Int, integral Int, prev_err Int, kp Int, ki Int, kd Int) Int {
     let err = setpoint - measured
     let deriv = err - prev_err
@@ -24,7 +24,7 @@ pub fn pid_step(setpoint Int, measured Int, integral Int, prev_err Int, kp Int, 
     clamp_pwm(raw, -1000, 1000)
 }
 
-@export
+@ffi.export
 pub fn crc16_step(crc Int, byte_val Int) Int {
     var c = crc ^ (byte_val & 255)
     var b = 0

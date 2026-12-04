@@ -114,7 +114,7 @@ pub record Date {
 
 ### 3. Code-as-Verification: model-check real code, erase `ghost` history
 
-External TLA+ models easily drift from production code. In Taut, `@model_check` exhaustively explores the **exact `impl StateMachine` MIR** that compiles to Cranelift and LLVM. History variables needed only for invariants are marked `ghost`: the compiler forbids production branches from reading them (`E0703`) and **erases them to 0 bytes** in native binaries.
+External TLA+ models easily drift from production code. In Taut, `@verify.model_check` exhaustively explores the **exact `impl StateMachine` MIR** that compiles to Cranelift and LLVM. History variables needed only for invariants are marked `ghost`: the compiler forbids production branches from reading them (`E0703`) and **erases them to 0 bytes** in native binaries.
 
 ```taut
 import std.core.ops
@@ -125,7 +125,7 @@ pub enum LeaseReject { Disabled }
 pub record Lease {
     owner Int
     epoch Int
-    ghost ever_revoked Bool   // proof-only: 0 bytes in Cranelift & LLVM binaries
+    @ghost ever_revoked Bool   // proof-only: 0 bytes in Cranelift & LLVM binaries
 }
 
 impl ops.StateMachine for Lease {
@@ -162,7 +162,7 @@ pub pure fn init_lease() Lease { Lease { owner = 0, epoch = 0, ever_revoked = fa
 pub pure fn lease_events(s Lease) List[LeaseEvent] { [Acquire, Revoke] }
 pub pure fn revoked_never_reacquires(s Lease) Bool { !(s.ever_revoked && s.owner == 1) }
 
-@model_check(init = init_lease, events = lease_events, invariants = [revoked_never_reacquires], max_states = 64)
+@verify.model_check(init = init_lease, events = lease_events, invariants = [revoked_never_reacquires], max_states = 64)
 pub pure fn verify_lease() Bool { true }
 ```
 
@@ -172,12 +172,12 @@ If production code ever branches on `s.ever_revoked` (e.g. `if s.ever_revoked { 
 
 ---
 
-### 4. Single-source GPU kernels & zero-allocation systems (`@kernel`, `@repr(C)`)
+### 4. Single-source GPU kernels & zero-allocation systems (`@gpu.kernel`, `@ffi.repr(C)`)
 
 Write a GPU kernel once with static bounds and cross-thread write-disjointness checks, and emit **Metal, CUDA, Vulkan SPIR-V, WGSL, and ROCm HIP** from the same source:
 
 ```taut
-@kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
+@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn saxpy(x List[Float32], y List[Float32], inout out List[Float32], alpha Float32) {
     let i = gpu_global_id_x()
     out[i] = alpha * x[i] + y[i]
@@ -187,10 +187,10 @@ pub fn saxpy(x List[Float32], y List[Float32], inout out List[Float32], alpha Fl
 For low-level CPU systems code, combine deterministic C-ABI structs with statically verified zero-allocation functions:
 
 ```taut
-@repr(C)
+@ffi.repr(C)
 pub record PacketHeader { magic Int, length Int, checksum Int }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn checksum_series(n Int where 0 <= self && self <= 1000) Int {
     var acc = 0
     var i = 1
@@ -289,7 +289,7 @@ pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
 }
 ```
 
-For LLM **training & fine-tuning**, Taut pairs declarative `@gpu_graph` optimizer/cross-entropy graphs (master-weight-free FP16 AdamW with Philox stochastic rounding & auto-padded vocab) with verified analytical reverse-mode VJP, stateless RNG activation recomputation, overflow-skip, and multi-rank AllReduce in [`std/nn/train.taut`](std/nn/train.taut) and [`examples/showcase/taut_stage5_llmc_bench.taut`](examples/showcase/taut_stage5_llmc_bench.taut):
+For LLM **training & fine-tuning**, Taut pairs declarative `@gpu.graph` optimizer/cross-entropy graphs (master-weight-free FP16 AdamW with Philox stochastic rounding & auto-padded vocab) with verified analytical reverse-mode VJP, stateless RNG activation recomputation, overflow-skip, and multi-rank AllReduce in [`std/nn/train.taut`](std/nn/train.taut) and [`examples/showcase/taut_stage5_llmc_bench.taut`](examples/showcase/taut_stage5_llmc_bench.taut):
 
 ```taut
 import std.core.types
@@ -297,7 +297,7 @@ import std.gpu.tensor
 import std.nn as nn
 
 // Declarative GPU training op: master-weight-free FP16 AdamW (zero hand-written GPU kernels)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn llm_adamw_fp16(
     p tensor.Matrix[1024, 4096, DType = Float16],
     g tensor.Matrix[1024, 4096, DType = Float16],
@@ -330,14 +330,14 @@ Want to try a real multilingual quantized small LLM right in your browser? Open 
 
 ### 7. Calling Python, NumPy & PyTorch from Taut — zero-copy & zero link flags (`std/interop/python`)
 
-Reuse the entire Python ML/data ecosystem from native Taut binaries without extra linker flags (`libpython3` is loaded dynamically at runtime). Share `List[Float32]` buffers **zero-copy** via Python `memoryview`, and even subclass Python classes with native LLVM-compiled `@export` Taut methods ([`examples/showcase/python_and_objc_interop.taut`](examples/showcase/python_and_objc_interop.taut)):
+Reuse the entire Python ML/data ecosystem from native Taut binaries without extra linker flags (`libpython3` is loaded dynamically at runtime). Share `List[Float32]` buffers **zero-copy** via Python `memoryview`, and even subclass Python classes with native LLVM-compiled `@ffi.export` Taut methods ([`examples/showcase/python_and_objc_interop.taut`](examples/showcase/python_and_objc_interop.taut)):
 
 ```taut,no_run
 import std.os.io
 import std.interop.python
 
 // Inject a native LLVM-compiled Taut method directly onto a Python subclass!
-@export
+@ffi.export
 pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
     let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
@@ -378,18 +378,18 @@ pub fn main() Int {
 
 ### Progressive Formal Verification (Pay Only for What You Prove)
 - **Tier L0 + L1 Contracts**: Instant algebraic proofs (`L0Fast`) + Fail-Closed **Z3 / cvc5** SMT solving (`L1Smt`) with standalone `.smt2` proof certificate export & independent replay (`taut verify-proofs`) and counterexample-to-test synthesis (`--emit-repro-test`).
-- **Executable Model Checking**: Exhaustive Shared-MIR BFS safety, **Tarjan-SCC temporal liveness** (`leads_to`, `weak_fair`, `strong_fair`), non-vacuous negative controls (`fault_traversed = true`), contextual `ghost` fields (`E0703` non-interference + 0-byte runtime erasure), and unified `protocol state_machine` desugaring + TLA+ export. Verified 1:1 against TLC 2.19 on the 1,846-state industrial [`EffectBudgetProtocol`](examples/protocols/effect_budget_protocol.taut).
-- **Concurrency & Schema Safety**: Static deadlock freedom via `lock_lattice` + `@acquires`; SMT-verified lossless bidirectional schema migrations (`evolution` lenses + expand/contract SQL).
+- **Executable Model Checking**: Exhaustive Shared-MIR BFS safety, **Tarjan-SCC temporal liveness** (`leads_to`, `weak_fair`, `strong_fair`), non-vacuous negative controls (`fault_traversed = true`), `@ghost` proof-only fields (`E0703` non-interference + 0-byte runtime erasure), and TLA+ export via `impl StateMachine` + `@verify.model_check`. Verified 1:1 against TLC 2.19 on the 1,846-state industrial [`EffectBudgetProtocol`](examples/protocols/effect_budget_protocol.taut).
+- **Concurrency & Schema Safety**: Static deadlock freedom via `@lock.lattice` + `@lock.acquires`; SMT-verified lossless bidirectional schema migrations (`@evolve.schema` + `@evolve.migration` + expand/contract SQL).
 
 ### Zero-GC Systems, Compilers & Self-Hosting
-- **Memory & Layout**: Deterministic Perceus RC with compile-time Functional-In-Place reuse (`@fip`), escape-analyzed stack promotion, `@no_heap_alloc`, `@arena`, `@repr(C)` / `@packed` / `bitfield` / `union`, and hardware `SimdVec[T, N]`.
+- **Memory & Layout**: Deterministic Perceus RC with compile-time Functional-In-Place reuse (`@mem.fip`), escape-analyzed stack promotion, `@mem.no_heap`, `@mem.arena`, `@ffi.repr(C)` / `@ffi.packed` / `@bitfield(UInt16)` / `union`, and hardware `SimdVec[T, N]`.
 - **Multiple Backends**: Fast **Cranelift JIT** (`taut run`), optimizing **LLVM AOT** (`taut build --opt O3`), **WebAssembly** (`taut build-wasm`), plus a **Stage-3 → Stage-4 bit-exact self-hosting compiler bootstrap (0% Rust)**.
 - **C-Class Performance (`benchmarks/README.md`)**: Geometric mean **1.00× C (`clang -O3`)** across 9 CPU/stdlib/concurrency workloads on Apple M4 Max with **33–51 KB** native binaries (9–14× smaller than Rust, 50–100× smaller than Go) and `live_objects = 0`.
 
 ![Taut vs C, Rust, and Go CPU benchmark runtime and binary size comparison](site/charts/bench_cpu_languages.svg)
 
 ### Verified GPU & Pure-Taut Multimodal AI
-- **5 GPU Backends**: Single-source `@kernel` + `@gpu_struct` + `@gpu_graph` targeting Metal (MSL), CUDA, Vulkan SPIR-V, WebGPU (WGSL), and AMD ROCm (HIPRTC).
+- **5 GPU Backends**: Single-source `@gpu.kernel` + `@gpu.struct` + `@gpu.graph` targeting Metal (MSL), CUDA, Vulkan SPIR-V, WebGPU (WGSL), and AMD ROCm (HIPRTC).
 - **Real-World Proof Point (`apps/taut-ai-bench/`)**: One **1.16 MiB** Pure-Taut Metal native binary (`Perceus live_objects = 0`, zero Python/PyTorch/ONNX runtime) running LLM serving, Whisper ASR, Kokoro-82M TTS, and SmolVLM2-500M VLM on Apple M4 Max:
 
 ![Pure-Taut Metal AI benchmarks across LLM serving, Whisper ASR, Kokoro TTS, and SmolVLM2 VLM](site/charts/bench_ai_multimodal.svg)

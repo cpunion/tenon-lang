@@ -45,17 +45,17 @@
 ### 3.1 防双 Worker 执行 + Branch-Aware Interrupt / Steering / Followup
 
 ```taut,ignore
-@partition(key = self.id, consistency = LinearizablePerShard, fencing = StorageAndProxyEpoch)
-@reconciled(lock_class = KernelLocks.L3_Control)
+@sync.partition(key = self.id, consistency = LinearizablePerShard, fencing = StorageAndProxyEpoch)
+@sync.reconciled(lock_class = KernelLocks.L3_Control)
 pub record AgentSession {
-    @axis(Intent) {
+    @sync.axis(Intent) {
         conv_gen       MonotonicU64
         active_branch  BranchId
         steering_inbox BoundedQueue[SteerMsg, 64]     // P0: 当前 Run 下一安全点折叠注入
         followup_inbox BoundedQueue[UserMsg, 64]      // P1: 当前 Run 闭合后开启下一 Run
     }
 
-    @axis(Authority) {
+    @sync.axis(Authority) {
         model          ModelSpec
         grants         Set[GrantProof]
         budget         Ref[BudgetPermit]
@@ -72,7 +72,7 @@ pub record AgentSession {
         closed   Bool                                 // 仅闭合轮次可作新分支祖先
     }
 
-    @axis(Observed) {
+    @sync.axis(Observed) {
         phase         SessionPhase                    // Idle | Runnable | Executing(exec_epoch) | Waiting(WaitSet)
         active_stream Option[StreamLineage]           // (conv_gen, active_branch, run_id, stream_id)
     }
@@ -114,7 +114,7 @@ pub record AgentSession {
 
 ```taut,ignore
 // Step 1: 易失热流（零 DB 写，绑定精确谱系，丢尾可自愈）
-@stream(durability = Volatile, db_writes = 0, slow_consumer = DropAndResync)
+@sync.stream(durability = Volatile, db_writes = 0, slow_consumer = DropAndResync)
 stream ActiveTurnStream(sid SessionId) Delta[PartDelta] {
     source     = llm_proxy.token_stream(sid) | fabric_proxy.tool_progress(sid)
     lineage    = (conv_gen, branch_id, run_id, stream_id)
@@ -124,7 +124,7 @@ stream ActiveTurnStream(sid SessionId) Delta[PartDelta] {
 }
 
 // Step 2: 声明式定义 `msg_list` —— 持久分支历史 ⊕ 易失覆盖层 ⊕ 排队输入 ⋈ 可见卡片
-@sync_view("session.msg_list")
+@sync.view("session.msg_list")
 reactive view SessionMsgList(sid SessionId)
     scope  = (deploy_id, principal, sid)
     bounds = { window = 50 turns, max_frame = 4 MiB, offline_recovery = BoundedReset }
@@ -157,7 +157,7 @@ reactive view SessionMsgList(sid SessionId)
 }
 
 // Step 3a: 多端前端执行核 —— 单源编译为 Web Wasm (+薄 TS) 与 Native C-ABI (+薄 Swift/Kotlin)
-@client_binding(web = WasmThinTS, native = StaticCAbiSwiftKotlin)
+@sync.client(web = WasmThinTS, native = StaticCAbiSwiftKotlin)
 subscriber SessionChatStore(sid SessionId) {
     bind view = SessionMsgList(sid)
     pacing {
@@ -173,9 +173,9 @@ subscriber SessionChatStore(sid SessionId) {
 }
 
 // Step 3b: 外部 IM 多渠道适配器 —— 复用同一 SessionMsgList + 编译期死流消除！
-@channel_binding("feishu",   rate_limit = 1 edit / 1000ms, max_bytes = 30 KiB, supports_edit = true)
-@channel_binding("telegram", rate_limit = 1 edit / 1200ms, max_bytes = 4 KiB,  supports_edit = true)
-@channel_binding("email",    supports_edit = false)
+@sync.channel("feishu",   rate_limit = 1 edit / 1000ms, max_bytes = 30 KiB, supports_edit = true)
+@sync.channel("telegram", rate_limit = 1 edit / 1200ms, max_bytes = 4 KiB,  supports_edit = true)
+@sync.channel("email",    supports_edit = false)
 subscriber OutboundChannelSink(ch ChannelRef, sid SessionId) {
     bind view = SessionMsgList(sid)
     pacing {
@@ -194,12 +194,12 @@ subscriber OutboundChannelSink(ch ChannelRef, sid SessionId) {
 ### 3.3 Fabric Sandbox 三层零密钥沙箱一体化
 
 ```taut,ignore
-@partition(key = self.uid, fencing = StorageAndProxyEpoch)
-@reconciled(lock_class = KernelLocks.L4_Authority.Runtime, conflict_key = self.uid)
+@sync.partition(key = self.uid, fencing = StorageAndProxyEpoch)
+@sync.reconciled(lock_class = KernelLocks.L4_Authority.Runtime, conflict_key = self.uid)
 pub record FabricSandbox {
-    @axis(Intent)    { desired_state SandboxDesired, image_digest VerifiedDigest }
-    @axis(Authority) { seed_sha256 Digest, user_layer_rev MonotonicU64, workspace_rev MonotonicU64 }
-    @axis(Observed)  { actual_state SandboxPhase, active_execs Set[AttemptId], last_used_at MonotonicTime }
+    @sync.axis(Intent)    { desired_state SandboxDesired, image_digest VerifiedDigest }
+    @sync.axis(Authority) { seed_sha256 Digest, user_layer_rev MonotonicU64, workspace_rev MonotonicU64 }
+    @sync.axis(Observed)  { actual_state SandboxPhase, active_execs Set[AttemptId], last_used_at MonotonicTime }
 
     // 声明式空闲挂起：编译器自动维护 DueIndex(uid, max(last_used_at + 30m, busy_until))，零全表扫描！
     temporal auto_suspend when self.active_execs.is_empty()

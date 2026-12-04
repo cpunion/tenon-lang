@@ -3,7 +3,8 @@ import std.ui.vdom
 import std.ui.openui
 import std.ui.tui
 
-test fn test_vdom_keyed_diff_and_json_patches() {
+@test
+fn test_vdom_keyed_diff_and_json_patches() {
     let old_tree = vdom.vel("ul", [vdom.vprop("class", "list")], [
         vdom.vel_keyed("li", "a", [], [vdom.vtext("Alpha")]),
         vdom.vel_keyed("li", "b", [], [vdom.vtext("Beta")]),
@@ -25,7 +26,8 @@ test fn test_vdom_keyed_diff_and_json_patches() {
     assert html.contains("Beta Updated")
 }
 
-test fn test_openui_streaming_hoisting_state_cycle_and_prompt() {
+@test
+fn test_openui_streaming_hoisting_state_cycle_and_prompt() {
     // 1. Partial streaming chunk (last line truncated mid-string) must parse completed lines cleanly!
     let chunk1 = "root = Card([hdr, kpis])\nhdr = Header(\"Revenue\", \"Live\")\nkpis = Row([m1])\nm1 = Metric(\"MRR\", \"$42k\", \"+18%\")\nm2 = Metric(\"Truncated"
     let doc1 = openui.openui_parse_stream(chunk1, false)
@@ -64,7 +66,8 @@ test fn test_openui_streaming_hoisting_state_cycle_and_prompt() {
     assert prompt.contains("$var")
 }
 
-test fn test_tui_double_buffered_grid_and_ansi_diff() {
+@test
+fn test_tui_double_buffered_grid_and_ansi_diff() {
     let src = "root = Card([hdr, kpis, chart, btn])\nhdr = Header(\"Taut TUI\", \"OpenUI -> VDOM -> ANSI\")\nkpis = Row([m1, m2])\nm1 = Metric(\"TPS\", $tps, \"+12%\")\nm2 = Metric(\"Leaks\", \"0\", \"100%\")\nchart = BarChart([\"Jan\", \"Feb\"], [80, 160])\nbtn = Button(\"Run\", @run)\n"
     let doc = openui.openui_parse_stream(src, true)
     let s1 = vdom.ui_store_set(vdom.ui_store_new(), "tps", "145k")

@@ -2,7 +2,7 @@
 // Cross-Platform 100% Pure-Taut Native Streaming LLM CLI (Apple Metal + NVIDIA CUDA)!
 //
 // Zero monolithic C/ObjC LLM shim — GGUF v3 parsing, 128k tokenization, Transformer scheduling,
-// and single-source `@kernel` GPU shaders (Q4_0 / Q4_1 / Q6_K / Q8_0) are ALL Pure Taut (`std/ai`).
+// and single-source `@gpu.kernel` GPU shaders (Q4_0 / Q4_1 / Q6_K / Q8_0) are ALL Pure Taut (`std/ai`).
 //
 // Build & Run:
 //   taut build --opt O2 examples/showcase/taut_llm_cli.taut -o /tmp/taut_llm_cli

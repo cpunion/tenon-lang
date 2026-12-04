@@ -9,7 +9,8 @@ pub fn main() Int {
     0
 }
 
-test fn remaining_at_the_boundaries() {
+@test
+fn remaining_at_the_boundaries() {
     assert remaining(0) == 100
     assert remaining(100) == 0
 }

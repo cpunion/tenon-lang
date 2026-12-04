@@ -2,8 +2,8 @@
 
 import std.core.types
 
-@link(framework = "Foundation")
-@c_src("objc_shim.m")
+@ffi.link(framework = "Foundation")
+@ffi.c_src("objc_shim.m")
 extern "C" {
     fn tn_objc_class(name CStr) Int
     fn tn_objc_nsstring(s CStr, n Int) Int

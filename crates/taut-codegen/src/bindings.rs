@@ -34,7 +34,7 @@ fn collect_aliases(program: &Program) -> BTreeMap<String, TypeExpr> {
 
 fn export_symbol_name(f: &FnDecl) -> String {
     for a in &f.attrs {
-        if a.name == "export" {
+        if a.name == "ffi.export" {
             if let Some(arg) = a.args.first() {
                 if let ExprKind::Str(s) = &arg.value.kind {
                     return s.clone();
@@ -375,7 +375,7 @@ pub fn emit_swift_bindings(program: &Program) -> String {
     }
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if (f.is_pub || f.attrs.iter().any(|a| a.name == "export"))
+            if (f.is_pub || f.attrs.iter().any(|a| a.name == "ffi.export"))
                 && !f.is_ghost
                 && !f.is_test
                 && f.type_params.is_empty()
@@ -422,7 +422,7 @@ pub fn emit_kotlin_bindings(program: &Program, package_name: &str) -> String {
     out.push_str("object TautNative {\n    init { System.loadLibrary(\"taut_native\") }\n\n");
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if (f.is_pub || f.attrs.iter().any(|a| a.name == "export"))
+            if (f.is_pub || f.attrs.iter().any(|a| a.name == "ffi.export"))
                 && !f.is_ghost
                 && !f.is_test
                 && f.type_params.is_empty()
@@ -459,7 +459,7 @@ pub fn emit_go_cgo_bindings(program: &Program, package_name: &str, header_name: 
     );
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if f.attrs.iter().any(|a| a.name == "export")
+            if f.attrs.iter().any(|a| a.name == "ffi.export")
                 && !f.is_ghost
                 && !f.is_test
                 && f.type_params.is_empty()
@@ -519,7 +519,7 @@ pub record Tick {
     qty   Int
 }
 
-@export("taut_calc_fee")
+@ffi.export("taut_calc_fee")
 pub pure fn calc_fee(px Price, bps Int) Int {
     (px * bps) / 10000
 }

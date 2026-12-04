@@ -12,7 +12,7 @@ import std.text.text
 import std.os.io
 import std.gpu.metal.gpu
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record GemmDims {
     n    UInt32
     tiles UInt32
@@ -21,7 +21,7 @@ pub record GemmDims {
 }
 
 /// 16x16 Shared-Memory Tiled GEMM (`threadgroup float[256]` + `gpu_barrier()`, proved E0842 uniform & E0843 race-free!)
-@kernel
+@gpu.kernel
 pub fn tiled_gemm_16x16(
     a List[Float32],
     b List[Float32],
@@ -58,7 +58,7 @@ pub fn tiled_gemm_16x16(
     c[row * n + col] = acc
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn add_bias_gemm(x List[Float32], bias List[Float32], inout out List[Float32], total UInt32) {
     let i = gpu_global_id_x()
     if i < (total as Int) {
@@ -66,7 +66,7 @@ pub fn add_bias_gemm(x List[Float32], bias List[Float32], inout out List[Float32
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn relu_gemm(x List[Float32], inout out List[Float32], total UInt32) {
     let i = gpu_global_id_x()
     if i < (total as Int) {
@@ -76,7 +76,7 @@ pub fn relu_gemm(x List[Float32], inout out List[Float32], total UInt32) {
 }
 
 /// Automatically fuses `add_bias_gemm` + `relu_gemm` -> `add_bias_gemm__fused__relu_gemm` in embedded MSL!
-@gpu_graph
+@gpu.graph
 pub fn gemm_mlp_graph(
     a List[Float32],
     b List[Float32],

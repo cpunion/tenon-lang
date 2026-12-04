@@ -96,7 +96,7 @@ async fn cmd_serve(args: &[String]) -> ExitCode {
     }
 
     let Some(manifest) = report.manifest else {
-        eprintln!("error: `{}` defines no distributed `@sync_view`/`@stream`/`@partition` items.", file);
+        eprintln!("error: `{}` defines no distributed `@sync.view`/`@sync.stream`/`@sync.partition` items.", file);
         return ExitCode::from(1);
     };
 

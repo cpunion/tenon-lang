@@ -8,7 +8,8 @@ import std.sync.sync
 import std.net.http
 import std.web.app as webapp
 
-test fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
+@test
+fn test_ai_studio_png_encoder_pbr_raytracer_and_openai_api() {
     // 1. Verify Pure-Taut RFC 2083 PNG Encoder + 3D PBR Raytracer!
     let png = render_prompt_pbr_png("cyber neon futuristic gallery", 64, 64)
     assert bytes_len(png) > 64 * 64 * 3

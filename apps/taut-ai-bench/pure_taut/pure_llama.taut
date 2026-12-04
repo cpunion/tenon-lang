@@ -5,7 +5,7 @@
 //   - Pure-Taut GGUF v3 binary parser (`pure_gguf.taut`)
 //   - Pure-Taut O(1) hash-indexed Llama-3 tokenizer & detokenizer
 //   - Zero-copy page-aligned mmap directly into Apple Silicon Metal unified memory (< 15ms cold load!)
-//   - ALL GPU compute shaders compiled directly from pure-Taut `@kernel` via `gpu_embedded_msl()`
+//   - ALL GPU compute shaders compiled directly from pure-Taut `@gpu.kernel` via `gpu_embedded_msl()`
 //   - Single Metal CommandBuffer per token (all 16 layers + LM head + 2-stage GPU Argmax!)
 //
 // Build & Run:
@@ -302,7 +302,7 @@ fn encode_llama_step(m PureLlamaModel, tok_id Int, pos Int, compute_logits Bool)
                 1, 1, 1, 256, 1, 1,
             )
         }
-        // Q, K, V projections (auto-dispatched to Q4_0 / Q4_1 / Q6_K / Q8_0 Pure-Taut @kernel!)
+        // Q, K, V projections (auto-dispatched to Q4_0 / Q4_1 / Q6_K / Q8_0 Pure-Taut @gpu.kernel!)
         encode_quant_gemv(p, m.mmap_buf, lo.wq, lo.wq_ty, m.b_xn, m.b_q, d, d, 0)
         encode_quant_gemv(p, m.mmap_buf, lo.wk, lo.wk_ty, m.b_xn, m.b_k, kv_dim, d, 0)
         encode_quant_gemv(p, m.mmap_buf, lo.wv, lo.wv_ty, m.b_xn, m.b_v, kv_dim, d, 0)
@@ -636,7 +636,7 @@ pub fn run_pure_llama_bench() Int {
     let rss = gpu_rt.gpu_rss_mb()
 
     let qlabel = if m.all_q8_0 { "Q8_0" } else { "Q4_0" }
-    io.println("=== 100% PURE-TAUT LLAMA-3.2-1B-INSTRUCT (" ++ qlabel ++ " GGUF + TAUT @kernel MSL) ===")
+    io.println("=== 100% PURE-TAUT LLAMA-3.2-1B-INSTRUCT (" ++ qlabel ++ " GGUF + TAUT @gpu.kernel MSL) ===")
     io.println("GPU: " ++ gpu_rt.gpu_device_name() ++ " | Layers: " ++ text.int_to_text(m.meta.n_layers) ++
         " | Dim: " ++ text.int_to_text(m.meta.d_model) ++ " | Vocab: " ++ text.int_to_text(m.meta.vocab_size))
     io.println("Load (mmap + GGUF parse + MSL compile): " ++ llama_fmt1(load_ms) ++ " ms | RSS: " ++ text.int_to_text(rss) ++ " MiB")

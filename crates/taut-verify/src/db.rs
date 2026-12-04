@@ -278,24 +278,6 @@ pub fn program_signature_hash(prog: &Program) -> String {
                     hash_fn_signature(m, &mut sig_buf);
                 }
             }
-            Item::Evolution(ev) => {
-                sig_buf.push_str(&format!("evol:{:?}\n", ev));
-            }
-            Item::LockLattice(ll) => {
-                sig_buf.push_str(&format!("lock_lattice:{:?}\n", ll));
-            }
-            Item::Protocol(pr) => {
-                sig_buf.push_str(&format!("protocol:{:?}\n", pr));
-            }
-            Item::Stream(st) => {
-                sig_buf.push_str(&format!("stream:{:?}\n", st));
-            }
-            Item::View(vw) => {
-                sig_buf.push_str(&format!("view:{:?}\n", vw));
-            }
-            Item::Subscriber(sub) => {
-                sig_buf.push_str(&format!("subscriber:{:?}\n", sub));
-            }
         }
     }
     sha256_hex(sig_buf.as_bytes())
@@ -546,17 +528,17 @@ mod tests {
     #[test]
     fn reactive_view_bounds_change_invalidates_disk_and_memory_cache() {
         let ok_src = r#"
-@sync_view("session.msg_list")
-pub reactive view SyncView(session_id Text) {
-    durability = Reconstructible
-    bounds = {
-        max_items = 50 turns
-        max_payload = 16 MiB
-        max_frame = 4 MiB
-        journal_budget = 16 MiB
-        offline_recovery = BoundedReset
-    }
-    output committed_turns(session_id)
+@sync.view(
+    "session.msg_list",
+    durability = "Reconstructible",
+    max_items = 50,
+    max_payload = 16 MiB,
+    max_frame = 4 MiB,
+    journal_budget = 16 MiB,
+    offline_recovery = "BoundedReset"
+)
+pub record SyncView {
+    session_id Text
 }
 "#;
         let bad_src = ok_src.replace("BoundedReset", "NeverReset");
@@ -565,7 +547,7 @@ pub reactive view SyncView(session_id Text) {
         assert_ne!(
             program_full_hash(&ok_prog),
             program_full_hash(&bad_prog),
-            "reactive view declaration edits must change program_full_hash"
+            "@sync.view declaration edits must change program_full_hash"
         );
 
         let cache_dir = std::env::temp_dir().join(format!(

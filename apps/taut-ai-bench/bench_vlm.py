@@ -7,7 +7,7 @@ Compares on IDENTICAL fixed 512x512 images (`do_image_splitting=False`, `size={"
 64 visual tokens), IDENTICAL prompts, and IDENTICAL greedy decoding (`temperature=0.0`, `do_sample=False`,
 `max_new_tokens=64`):
 
-  1. 100% Pure-Taut Metal (FP16 safetensors + Pure-Taut PPM/BMP + BPE + `@kernel` MSL)
+  1. 100% Pure-Taut Metal (FP16 safetensors + Pure-Taut PPM/BMP + BPE + `@gpu.kernel` MSL)
   2. Apple MLX (`mlx_vlm`, FP16)
   3. PyTorch MPS (FP16, `transformers.AutoModelForImageTextToText`)
   4. PyTorch CPU (FP32, `transformers.AutoModelForImageTextToText`)

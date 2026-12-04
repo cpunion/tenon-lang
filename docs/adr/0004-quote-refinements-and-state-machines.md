@@ -3,7 +3,7 @@
 2026-12-01 · **已实现并定稿**（原设计评审于 2026-11-30）。以下核心能力均已在前端解析、静态检查、Cranelift JIT 与 LLVM AOT `-O2` 上端到端验收：
 - 卫生 `quote expr { ... }` / `quote items { ... }` / `unquote(x)` 及片段类别不匹配拒绝；
 - 泛型精化别名接口约束保留与实例化检查（`type NonNegativeOf[T Zero + PartialOrd] = T where self >= 0`，`E0505`）；
-- Maranget 模式矩阵元组/嵌套/守卫 `match` 穷尽性检查（`E0301`）与 `@strict_match`（`E0302` 禁用兜底通配）；
+- Maranget 模式矩阵元组/嵌套/守卫 `match` 穷尽性检查（`E0301`）与 `@verify.strict_match`（`E0302` 禁用兜底通配）；
 - 接口关联类型替换与泛型单态化（`Self.Event`、`M.Event`、`E0501`）以及 `std/core/ops.taut` 中的 `Zero`、`PartialOrd`、`StateMachine`、`replay`。
 
 本记录延续 ADR-0002 的 `interface` 与显式 `impl`。[接口设计](0002-interfaces-comptime-and-stdlib.md)
@@ -88,7 +88,7 @@ pub fn open_then_close(door Door) Result[Door, DoorError] {
 
 **已确认的覆盖要求。** 普通 `match` 检查器需要对元组和嵌套模式给出缺失组合。在上例中加入事件 `Timeout` 后，应指出 `(Closed, Timeout)` 和 `(Open, Timeout)`。开发者可分别补上 `Ok(Closed)`，表达“忽略已关闭门的超时”和“超时自动关门”。基线上，在四格中漏掉一格仍可通过元组检查；改写成两层枚举匹配就会报 E0301。[当前穷尽性检查](https://github.com/taut-lang/taut/blob/17807b950006805f5f18d63e86d00365014e41e0/crates/taut-verify/src/checker.rs#L9572)
 
-普通 `match` 可使用通配分支。严格转换表通过函数级属性 `@strict_match` 启用：在 `@strict_match` 函数内禁止顶层兜底通配 `_`（违规报 `E0302`），新增事件时会提示所有缺失组合。对于带数据的 `Pay(amount)`，仅覆盖 `amount > 0` 仍需处理其余值（未覆盖报 `E0301` 并指出 `Pay(_)`）。
+普通 `match` 可使用通配分支。严格转换表通过函数级属性 `@verify.strict_match` 启用：在 `@verify.strict_match` 函数内禁止顶层兜底通配 `_`（违规报 `E0302`），新增事件时会提示所有缺失组合。对于带数据的 `Pay(amount)`，仅覆盖 `amount > 0` 仍需处理其余值（未覆盖报 `E0301` 并指出 `Pay(_)`）。
 
 ### 通用工具通过关联类型描述一台机器
 

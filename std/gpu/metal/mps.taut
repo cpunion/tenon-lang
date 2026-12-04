@@ -1,19 +1,19 @@
 // std/gpu/metal/mps.taut — Native Apple Metal Performance Shaders (MPS) Hardware Acceleration
 //
-// Zero Rust dependencies: auto-links `MetalPerformanceShaders.framework` + `mps_shim.m` via `@c_src`
+// Zero Rust dependencies: auto-links `MetalPerformanceShaders.framework` + `mps_shim.m` via `@ffi.c_src`
 // and shares the exact same `@linear GpuBuffer` & `GpuComputePipeline` handles with `std/gpu/metal/gpu.taut`!
 //
 // Provides:
 //   - `@linear MpsCommandBatch`: encodes an ENTIRE multi-layer Transformer forward pass (MPS FP16/FP32
-//     `MPSMatrixMultiplication` + `MPSMatrixSoftMax` + Taut `@kernel` compute shaders + Blit copies)
+//     `MPSMatrixMultiplication` + `MPSMatrixSoftMax` + Taut `@gpu.kernel` compute shaders + Blit copies)
 //     into ONE single Metal command buffer with ZERO intermediate CPU synchronization!
 //   - Strided/offset GEMM & SoftMax directly over preallocated `@linear` KV-Cache VRAM buffers!
 
 import std.core.types
 import std.gpu.metal.gpu
 
-@c_src("mps_shim.m")
-@link(framework = "MetalPerformanceShaders")
+@ffi.c_src("mps_shim.m")
+@ffi.link(framework = "MetalPerformanceShaders")
 extern "C" {
     fn tn_mps_available() Int
     fn tn_mps_batch_begin() Int
@@ -79,7 +79,7 @@ impl MpsBatch {
         MpsBatch { active = ok }
     }
 
-    /// Consumes `self`, commits all encoded MPS + `@kernel` ops to Apple Silicon GPU, and waits.
+    /// Consumes `self`, commits all encoded MPS + `@gpu.kernel` ops to Apple Silicon GPU, and waits.
     pub fn commit_and_wait(self) Bool {
         if self.active == 0 { return false }
         unsafe { tn_mps_batch_commit() != 0 }
@@ -177,7 +177,7 @@ pub fn mps_softmax_f32_raw(
     }
 }
 
-/// Encodes a Taut `@kernel` compute shader into the active MPS command buffer (up to 6 offset bindings).
+/// Encodes a Taut `@gpu.kernel` compute shader into the active MPS command buffer (up to 6 offset bindings).
 pub fn mps_dispatch6(
     pipe_h Int,
     b0 Int, o0 Int,

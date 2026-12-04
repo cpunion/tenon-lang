@@ -16,7 +16,8 @@ import std.web.app as webapp
 
 const TEST_SECRET Text = "test-forge-hs256-secret"
 
-test fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
+@test
+fn test_forge_rate_limiter_jwt_rbac_sqlite_and_protocols() {
     // 1. Formally verified token-bucket rate limiter calculation & exhaustion
     assert compute_refilled_tokens(2, 500, 10, 5) == 5
     assert compute_refilled_tokens(1, 200, 10, 5) == 3

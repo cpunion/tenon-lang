@@ -38,12 +38,11 @@ pub use smt::{
 };
 pub use modelcheck::{
     FairnessConstraint, FairnessKind, LabeledEdge, LassoCounterexample, LivenessCheckResult,
-    ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict, ProtocolTransitionGraph,
+    ModelCheckCaseResult, ModelCheckSuiteReport, ModelCheckVerdict,
     TraceEvent, TraceRefinementReport, check_builtin_liveness, check_liveness_leads_to,
-    check_program_protocols, desugar_protocol_to_state_machine, export_program_tla_specs,
-    export_tla_specs, extract_ast_protocol_graph, extract_desugared_mir_protocol_graph,
-    find_fair_liveness_counterexample, render_program_tla_specs, replay_trace_jsonl_file,
-    run_all_protocol_checks, verify_runtime_trace,
+    check_program_protocols, export_program_tla_specs,
+    export_tla_specs, find_fair_liveness_counterexample, render_program_tla_specs,
+    replay_trace_jsonl_file, run_all_protocol_checks, verify_runtime_trace,
 };
 pub use sync_solver::{
     DistributedAppManifest, ResolvedStreamSpec, ResolvedSubscriberSpec, ResolvedViewSpec,
@@ -144,11 +143,11 @@ pub pure fn days_in_month(y Int, m Int) Int {
         _ => 31
     }
 }
-@evolve("calendar.Date")
+@evolve.schema("calendar.Date")
 pub record Date {
-    @field(1) year  Int where 1 <= self && self <= 9999
-    @field(2) month Int where 1 <= self && self <= 12
-    @field(3) day   Int where 1 <= self && self <= days_in_month(year, month)
+    @evolve.field(1) year  Int where 1 <= self && self <= 9999
+    @evolve.field(2) month Int where 1 <= self && self <= 12
+    @evolve.field(3) day   Int where 1 <= self && self <= days_in_month(year, month)
 }
 "#).unwrap();
         let v2 = parse(r#"
@@ -160,11 +159,11 @@ pub pure fn days_in_month(y Int, m Int) Int {
         _ => 31
     }
 }
-@evolve("calendar.Date")
+@evolve.schema("calendar.Date")
 pub record Date {
-    @field(1) year  Int where 1 <= self && self <= 9999
-    @field(2) month Int where 1 <= self && self <= 12
-    @field(3) day   Int where 1 <= self && self <= days_in_month(year, month)
+    @evolve.field(1) year  Int where 1 <= self && self <= 9999
+    @evolve.field(2) month Int where 1 <= self && self <= 12
+    @evolve.field(3) day   Int where 1 <= self && self <= days_in_month(year, month)
 }
 "#).unwrap();
         let rep = check_evolution(&v1, &v2);
@@ -247,42 +246,63 @@ pub fn shift_safe(inout d Date)
     #[test]
     fn custom_tn_protocol_ast_bfs_lock_lattice_and_trace_refinement() {
         let src = r#"
-pub lock_lattice KernelLocks {
-    SessionLock < StorageTxnLock < ReceiptLock
+@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
+    ReceiptLock
 }
 
-@acquires("SessionLock", "StorageTxnLock")
+@lock.acquires("SessionLock", "StorageTxnLock")
 pub fn ok_locks(x Int) Int { x }
 
-pub protocol state_machine CustomFencedLease {
-    state {
-        auth_epoch   Int  = 1
-        w1_epoch     Int  = 1
-        stale_commit Bool = false
-    }
-    action Takeover when auth_epoch < 3 {
-        auth_epoch = auth_epoch + 1
-    }
-    fault DropFence when w1_epoch < auth_epoch {
-        stale_commit = true
-    }
-    laws {
-        invariant NoStale: !stale_commit
+pub enum LeaseEv { Takeover, DropFence }
+pub enum LeaseRej { Disabled }
+
+pub record CustomFencedLease {
+    auth_epoch   Int
+    w1_epoch     Int
+    stale_commit Bool
+}
+
+pub pure fn init_custom_lease() CustomFencedLease {
+    CustomFencedLease { auth_epoch = 1, w1_epoch = 1, stale_commit = false }
+}
+pub pure fn safe_lease_evs(s CustomFencedLease) List[LeaseEv] { [Takeover] }
+pub pure fn fault_lease_evs(s CustomFencedLease) List[LeaseEv] { [Takeover, DropFence] }
+pub pure fn no_stale(s CustomFencedLease) Bool { !s.stale_commit }
+
+@verify.model_check(name = "safety_proof", init = init_custom_lease, events = safe_lease_evs, invariants = [no_stale], max_states = 64)
+@verify.model_check(name = "negative_fault_DropFence", baseline = safety_proof, fault_action = DropFence, init = init_custom_lease, events = fault_lease_evs, invariants = [no_stale], expect_violation = "no_stale", max_states = 64)
+impl StateMachine for CustomFencedLease {
+    type Event = LeaseEv
+    type Rejection = LeaseRej
+    pub pure fn step(self, ev LeaseEv) Result[CustomFencedLease, LeaseRej] {
+        match ev {
+            Takeover => if self.auth_epoch < 3 {
+                Ok(CustomFencedLease { auth_epoch = self.auth_epoch + 1, w1_epoch = self.w1_epoch, stale_commit = self.stale_commit })
+            } else { Err(Disabled) }
+            DropFence => if self.w1_epoch < self.auth_epoch {
+                Ok(CustomFencedLease { auth_epoch = self.auth_epoch, w1_epoch = self.w1_epoch, stale_commit = true })
+            } else { Err(Disabled) }
+        }
     }
 }
 "#;
         let prog = parse(src).unwrap();
         let rep = check_program_protocols(&prog);
-        assert!(rep.ok, "AST protocol checks failed: {:?}", rep.cases);
+        assert!(rep.ok, "StateMachine protocol checks failed: {:?}", rep.cases);
         assert!(rep.cases.iter().any(|c| c.protocol == "CustomFencedLease" && c.case_name == "safety_proof" && c.passed));
         assert!(rep.cases.iter().any(|c| c.protocol == "CustomFencedLease" && c.case_name == "negative_fault_DropFence" && c.passed));
 
         // Negative control: bad lock order MUST fail!
         let bad_lock = parse(r#"
-pub lock_lattice KernelLocks {
-    SessionLock < StorageTxnLock
+@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
 }
-@acquires("StorageTxnLock", "SessionLock")
+@lock.acquires("StorageTxnLock", "SessionLock")
 pub fn bad_fn(x Int) Int { x }
 "#).unwrap();
         let bad_rep = check_program_protocols(&bad_lock);
@@ -311,16 +331,18 @@ pub fn bad_fn(x Int) Int { x }
     fn p0_modelcheck_soundness_state_cap_unsupported_init_and_fault_targeting() {
         // 1. State cap exhaustion MUST return Unknown (NEVER false PASS!), even when violating state is just past the cap.
         let cap_src = r#"
-@max_states(50)
-pub protocol state_machine ReachPastCap {
-    state {
-        x Int = 0
-    }
-    action Inc when x < 100 {
-        x = x + 1
-    }
-    laws {
-        invariant BelowCap: x < 50
+pub enum CapEv { Inc }
+pub enum CapRej { Done }
+pub record ReachPastCap { x Int }
+pub pure fn init_cap() ReachPastCap { ReachPastCap { x = 0 } }
+pub pure fn cap_evs(s ReachPastCap) List[CapEv] { [Inc] }
+pub pure fn below_cap(s ReachPastCap) Bool { s.x < 50 }
+@verify.model_check(name = "cap_check", init = init_cap, events = cap_evs, invariants = [below_cap], max_states = 50)
+impl StateMachine for ReachPastCap {
+    type Event = CapEv
+    type Rejection = CapRej
+    pub pure fn step(self, ev CapEv) Result[ReachPastCap, CapRej] {
+        match ev { Inc => if self.x < 100 { Ok(ReachPastCap { x = self.x + 1 }) } else { Err(Done) } }
     }
 }
 "#;
@@ -333,45 +355,53 @@ pub protocol state_machine ReachPastCap {
         assert!(!cap_check.ok, "`taut check` must reject Unknown state-cap protocol");
         assert!(cap_check.diagnostics.iter().any(|d| d.code == "E0951"));
 
-        // 2. Unsupported RHS call `x = increment(x)` MUST NOT silently no-op to PASS!
+        // 2. Pure helper call `increment(self.x)` executes faithfully on Shared-MIR and catches the real violation!
         let call_src = r#"
 pub pure fn increment(v Int) Int { v + 1 }
-pub protocol state_machine UnsupportedCallProto {
-    state {
-        x Int = 0
-    }
-    action Step when x < 5 {
-        x = increment(x)
-    }
-    laws {
-        invariant Bounded: x < 2
+pub enum CallEv { Step }
+pub enum CallRej { Done }
+pub record HelperCallProto { x Int }
+pub pure fn init_call() HelperCallProto { HelperCallProto { x = 0 } }
+pub pure fn call_evs(s HelperCallProto) List[CallEv] { [Step] }
+pub pure fn bounded(s HelperCallProto) Bool { s.x < 2 }
+@verify.model_check(name = "helper_call", init = init_call, events = call_evs, invariants = [bounded], max_states = 32)
+impl StateMachine for HelperCallProto {
+    type Event = CallEv
+    type Rejection = CallRej
+    pub pure fn step(self, ev CallEv) Result[HelperCallProto, CallRej] {
+        match ev { Step => if self.x < 5 { Ok(HelperCallProto { x = increment(self.x) }) } else { Err(Done) } }
     }
 }
 "#;
         let call_prog = parse(call_src).unwrap();
         let call_rep = check_program_protocols(&call_prog);
-        assert!(!call_rep.ok, "unsupported call in protocol must fail closed: {:?}", call_rep);
-        assert_eq!(call_rep.cases[0].verdict, ModelCheckVerdict::Unknown);
-        assert!(call_rep.cases[0].diagnostic_span.is_some());
+        assert!(!call_rep.ok, "helper call reaching x=2 must violate bounded: {:?}", call_rep);
+        assert_eq!(call_rep.cases[0].verdict, ModelCheckVerdict::CounterexampleFound);
+        assert_eq!(call_rep.cases[0].violated_invariant.as_deref(), Some("bounded"));
         let call_check = check_program(&call_prog);
-        assert!(!call_check.ok, "`taut check` must fail on unsupported protocol expression");
-        assert!(call_check.diagnostics.iter().any(|d| d.code == "E0951"));
+        assert!(!call_check.ok);
+        assert!(call_check.diagnostics.iter().any(|d| d.code == "E0950"));
 
         // 3. Init-state invariant violation MUST fail BOTH `taut modelcheck` AND `taut check`,
-        //    and MUST NOT let a declared `fault` pass vacuously!
+        //    and MUST NOT let a paired fault case pass vacuously!
         let init_bad_src = r#"
-pub protocol state_machine BrokenInit {
-    state {
-        x Int = 10
-    }
-    action Reset when x > 0 {
-        x = 0
-    }
-    fault Bump when x >= 0 {
-        x = x + 1
-    }
-    laws {
-        invariant Small: x < 5
+pub enum InitEv { Reset, Bump }
+pub enum InitRej { Done }
+pub record BrokenInit { x Int }
+pub pure fn init_bad() BrokenInit { BrokenInit { x = 10 } }
+pub pure fn safe_init_evs(s BrokenInit) List[InitEv] { [Reset] }
+pub pure fn fault_init_evs(s BrokenInit) List[InitEv] { [Reset, Bump] }
+pub pure fn small(s BrokenInit) Bool { s.x < 5 }
+@verify.model_check(name = "baseline_safe", init = init_bad, events = safe_init_evs, invariants = [small], max_states = 32)
+@verify.model_check(name = "negative_fault_Bump", baseline = baseline_safe, fault_action = Bump, init = init_bad, events = fault_init_evs, invariants = [small], expect_violation = "small", max_states = 32)
+impl StateMachine for BrokenInit {
+    type Event = InitEv
+    type Rejection = InitRej
+    pub pure fn step(self, ev InitEv) Result[BrokenInit, InitRej] {
+        match ev {
+            Reset => if self.x > 0 { Ok(BrokenInit { x = 0 }) } else { Err(Done) }
+            Bump => if self.x >= 0 { Ok(BrokenInit { x = self.x + 1 }) } else { Err(Done) }
+        }
     }
 }
 "#;
@@ -379,8 +409,7 @@ pub protocol state_machine BrokenInit {
         let init_rep = check_program_protocols(&init_prog);
         assert!(!init_rep.ok);
         assert_eq!(init_rep.cases[0].verdict, ModelCheckVerdict::CounterexampleFound);
-        assert_eq!(init_rep.cases[0].violated_invariant.as_deref(), Some("Small"));
-        // Fault case must NOT pass when baseline is already broken!
+        assert_eq!(init_rep.cases[0].violated_invariant.as_deref(), Some("small"));
         let fault_case = init_rep.cases.iter().find(|c| c.case_name == "negative_fault_Bump").unwrap();
         assert!(!fault_case.passed, "fault cannot pass on broken baseline: {:?}", fault_case);
         assert_eq!(fault_case.verdict, ModelCheckVerdict::Unknown);
@@ -388,37 +417,40 @@ pub protocol state_machine BrokenInit {
         assert!(!init_check.ok, "`taut check` must fail on Init-violating protocol");
         assert!(init_check.diagnostics.iter().any(|d| d.code == "E0950"));
 
-        // 4. Fault targeting via `@expects("InvName")`: wrong invariant fails (`E0952`), exact target passes!
+        // 4. Fault targeting via `expect_violation`: wrong invariant fails (`E0952`), exact target passes!
         let wrong_target_src = r#"
-pub protocol state_machine TargetedFaults {
-    state {
-        a Int = 0
-        b Int = 0
-    }
-    action Tick when a < 1 {
-        a = 1
-    }
-    @expects("InvB")
-    fault BreakA when a == 1 {
-        a = 2
-    }
-    laws {
-        invariant InvA: a <= 1
-        invariant InvB: b == 0
+pub enum TargEv { Tick, BreakA }
+pub enum TargRej { Done }
+pub record TargetedFaults { a Int, b Int }
+pub pure fn init_t() TargetedFaults { TargetedFaults { a = 0, b = 0 } }
+pub pure fn safe_t_evs(s TargetedFaults) List[TargEv] { [Tick] }
+pub pure fn fault_t_evs(s TargetedFaults) List[TargEv] { [Tick, BreakA] }
+pub pure fn inv_a(s TargetedFaults) Bool { s.a <= 1 }
+pub pure fn inv_b(s TargetedFaults) Bool { s.b == 0 }
+@verify.model_check(name = "safe_t", init = init_t, events = safe_t_evs, invariants = [inv_a, inv_b], max_states = 32)
+@verify.model_check(name = "fault_break_a", baseline = safe_t, fault_action = BreakA, init = init_t, events = fault_t_evs, invariants = [inv_a, inv_b], expect_violation = "inv_b", max_states = 32)
+impl StateMachine for TargetedFaults {
+    type Event = TargEv
+    type Rejection = TargRej
+    pub pure fn step(self, ev TargEv) Result[TargetedFaults, TargRej] {
+        match ev {
+            Tick => if self.a < 1 { Ok(TargetedFaults { a = 1, b = self.b }) } else { Err(Done) }
+            BreakA => if self.a == 1 { Ok(TargetedFaults { a = 2, b = self.b }) } else { Err(Done) }
+        }
     }
 }
 "#;
         let wt_prog = parse(wrong_target_src).unwrap();
         let wt_rep = check_program_protocols(&wt_prog);
-        assert!(!wt_rep.ok, "fault violating InvA while expecting InvB must fail: {:?}", wt_rep);
+        assert!(!wt_rep.ok, "fault violating inv_a while expecting inv_b must fail: {:?}", wt_rep);
         let wt_check = check_program(&wt_prog);
         assert!(!wt_check.ok);
         assert!(wt_check.diagnostics.iter().any(|d| d.code == "E0952"));
 
-        let right_target_src = wrong_target_src.replace("@expects(\"InvB\")", "@expects(\"InvA\")");
+        let right_target_src = wrong_target_src.replace("expect_violation = \"inv_b\"", "expect_violation = \"inv_a\"");
         let rt_prog = parse(&right_target_src).unwrap();
         let rt_rep = check_program_protocols(&rt_prog);
-        assert!(rt_rep.ok, "fault violating expected InvA must pass: {:?}", rt_rep);
+        assert!(rt_rep.ok, "fault violating expected inv_a must pass: {:?}", rt_rep);
         assert_eq!(rt_rep.cases[0].verdict, ModelCheckVerdict::ExhaustiveInModel);
         assert_eq!(rt_rep.cases[1].verdict, ModelCheckVerdict::CounterexampleFound);
         assert_eq!(rt_rep.cases[1].fault_traversed, Some(true));
@@ -426,15 +458,18 @@ pub protocol state_machine TargetedFaults {
 
         // 5. MIR-aligned wrapping integer arithmetic (NOT saturating!): i64::MAX + 1 wraps to negative!
         let wrap_src = r#"
-pub protocol state_machine WrappingArith {
-    state {
-        x Int = 9223372036854775807
-    }
-    action Wrap when x > 0 {
-        x = x + 1
-    }
-    laws {
-        invariant NonNeg: x >= 0
+pub enum WrapEv { Wrap }
+pub enum WrapRej { Done }
+pub record WrappingArith { x Int }
+pub pure fn init_wrap() WrappingArith { WrappingArith { x = 9223372036854775807 } }
+pub pure fn wrap_evs(s WrappingArith) List[WrapEv] { [Wrap] }
+pub pure fn non_neg(s WrappingArith) Bool { s.x >= 0 }
+@verify.model_check(name = "wrap_check", init = init_wrap, events = wrap_evs, invariants = [non_neg], max_states = 16)
+impl StateMachine for WrappingArith {
+    type Event = WrapEv
+    type Rejection = WrapRej
+    pub pure fn step(self, ev WrapEv) Result[WrappingArith, WrapRej] {
+        match ev { Wrap => if self.x > 0 { Ok(WrappingArith { x = self.x + 1 }) } else { Err(Done) } }
     }
 }
 "#;
@@ -450,7 +485,7 @@ pub protocol state_machine WrappingArith {
 pub record Point { x Int, y Int }
 pub async fn a(v Int) Int { await yield_val(v) }
 pub fn bad_sync(v Int) Int { await a(v) }
-@no_heap_alloc
+@mem.no_heap
 pub fn bad_alloc(v Int) Point { Point { x = v, y = v } }
 "#).unwrap();
         let rep = check_program(&bad);
@@ -471,7 +506,7 @@ pub enum JsonVal {
     JStr(Text)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn clamp_non_neg(n Int) NonNegative
     ensures result >= 0
 {
@@ -575,7 +610,7 @@ pub pure fn truncate_output(s Text, max_bytes MaxBytes) Text {
     str_slice(s, 0, max_bytes)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn bad_no_heap(a Text, b Text) JsonValue {
     JStr(a ++ b)
 }
@@ -594,7 +629,7 @@ pub fn bad_uses(opt Option[Int]) Int {
         let rep = check_program(&bad);
         assert!(!rep.ok);
         let codes: Vec<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
-        assert!(codes.contains(&"E0701"), "expected E0701 @no_heap_alloc violation, got {:?}", codes);
+        assert!(codes.contains(&"E0701"), "expected E0701 @mem.no_heap violation, got {:?}", codes);
         assert!(codes.contains(&"E0414"), "expected E0414 SliceRange invariant violation, got {:?}", codes);
         assert!(codes.contains(&"E0204"), "expected E0204 missing record field, got {:?}", codes);
         assert!(codes.contains(&"E0410"), "expected E0410 HexNibble/MaxBytes violation, got {:?}", codes);
@@ -605,30 +640,30 @@ pub fn bad_uses(opt Option[Int]) Int {
     #[test]
     fn evolve_matches_by_field_name_and_from_rename_without_field_ids() {
         let v1 = parse(r#"
-@evolve
+@evolve.schema
 pub record Order {
     id     Int64
     amount Int64 where self >= 0
 }
 "#).unwrap();
         let v2_safe = parse(r#"
-@evolve
+@evolve.schema
 pub record Order {
     id Int64
-    @from("amount") total_cents Int64 where self >= 0
+    @evolve.from("amount") total_cents Int64 where self >= 0
     note Option[Text] = None
 }
 "#).unwrap();
         let rep_safe = check_evolution(&v1, &v2_safe);
-        assert!(rep_safe.safe_to_release, "name-first @evolve + @from rename + optional field must be upgrade-safe");
+        assert!(rep_safe.safe_to_release, "name-first @evolve.schema + @evolve.from rename + optional field must be upgrade-safe");
         assert_eq!(rep_safe.entities[0].verdict, CompatVerdict::WideningBackwardSafe);
         assert_eq!(rep_safe.entities[0].added_optional_fields, vec!["note".to_string()]);
 
         let v2_narrow = parse(r#"
-@evolve
+@evolve.schema
 pub record Order {
     id Int64
-    @from("amount") total_cents Int64 where self > 0
+    @evolve.from("amount") total_cents Int64 where self > 0
 }
 "#).unwrap();
         let rep_narrow = check_evolution(&v1, &v2_narrow);
@@ -638,7 +673,7 @@ pub record Order {
 
         // Version-first field base type change (`Int64 -> Text`) caught automatically!
         let v2_type_change = parse(r#"
-@evolve
+@evolve.schema
 pub record Order {
     id     Int64
     amount Text
@@ -1107,25 +1142,26 @@ pub fn bad_eq_and_tuple() Int {
 pub const MAX_N USize = 4
 pub type UnitFloat = Float where 0.0 <= self && self <= 1.0
 
-@repr(C)
+@ffi.repr(C)
 pub record CPoint {
     tag UInt8
     x   Int32
     y   Float32
 }
 
-@packed
+@ffi.packed
 pub record PackedHdr {
     ver  UInt8
     port UInt16
     seq  UInt32
 }
 
-pub bitfield Flags : UInt8 {
-    read  : 1
-    write : 1
-    exec  : 1
-    pad   : 5
+@bitfield(UInt8)
+pub record Flags {
+    @bits(1) read UInt8
+    @bits(1) write UInt8
+    @bits(1) exec UInt8
+    @bits(5) pad UInt8
 }
 
 pub union FloatBits {
@@ -1188,14 +1224,15 @@ pub fn ok_systems() Int {
         let bad = parse(r#"
 pub type UnitFloat = Float where 0.0 <= self && self <= 1.0
 
-@repr(C)
+@ffi.repr(C)
 pub record CPoint {
     x Int32
 }
 
-pub bitfield TooWide : UInt8 {
-    lo : 5
-    hi : 4
+@bitfield(UInt8)
+pub record TooWide {
+    @bits(5) lo UInt8
+    @bits(4) hi UInt8
 }
 
 pub union RawU {
@@ -1548,7 +1585,7 @@ pub pure fn bad_casts(x Range3to5) Int {
 pub type Small = Int where self >= 0 && self <= 1000
 pub record Pair { a Int  b Int }
 
-@fip
+@mem.fip
 pub pure fn swap_pair_in_place(p Pair) Pair {
     Pair { a = p.b, b = p.a }
 }
@@ -1560,10 +1597,10 @@ pub pure fn bounded_sum(a Small, b Small) Int {
 "#)
         .unwrap();
         let rep = check_program(&good);
-        assert!(rep.ok, "valid MIR/@fip program failed: {:?}", rep.diagnostics);
+        assert!(rep.ok, "valid MIR/@mem.fip program failed: {:?}", rep.diagnostics);
         assert!(
             rep.mir.fip_verified_fns.contains("swap_pair_in_place"),
-            "expected swap_pair_in_place to be @fip verified"
+            "expected swap_pair_in_place to be @mem.fip verified"
         );
         assert!(
             rep.mir.proved_no_overflow.len() >= 2,
@@ -1579,11 +1616,11 @@ pub pure fn bounded_sum(a Small, b Small) Int {
             rep.mir.non_escaping_vars
         );
 
-        // Negative `@fip` violations -> E0620
+        // Negative `@mem.fip` violations -> E0620
         let bad = parse(r#"
 pub record Pair { a Int  b Int }
 
-@fip
+@mem.fip
 pub pure fn bad_fip_alloc(x Int) Pair {
     let xs = [x, x]
     let _ = xs
@@ -1596,7 +1633,7 @@ pub pure fn bad_fip_alloc(x Int) Pair {
         let e0620_count = r_bad.diagnostics.iter().filter(|d| d.code == "E0620").count();
         assert!(
             e0620_count >= 2,
-            "expected >= 2 E0620 diagnostics for bad @fip (List + uncredited Record), got {:?}",
+            "expected >= 2 E0620 diagnostics for bad @mem.fip (List + uncredited Record), got {:?}",
             r_bad.diagnostics
         );
     }
@@ -1777,7 +1814,7 @@ pub record Pair {
     y Int
 }
 
-@arena
+@mem.arena
 pub fn arena_sum(n Int where self >= 0 && self <= 100) Int {
     var xs = list_filled(n, 3)
     var i = 0
@@ -1803,14 +1840,14 @@ pub fn arena_sum(n Int where self >= 0 && self <= 100) Int {
             rep.mir.stack_promotable_vars
         );
 
-        // Negative test: `@arena` function returning heap type `Pair` must fail with E0621
+        // Negative test: `@mem.arena` function returning heap type `Pair` must fail with E0621
         let src_bad = r#"
 pub record Pair {
     x Int
     y Int
 }
 
-@arena
+@mem.arena
 pub fn bad_arena_escape() Pair {
     Pair { x = 1, y = 2 }
 }
@@ -1819,7 +1856,7 @@ pub fn bad_arena_escape() Pair {
         assert!(!rep_bad.ok);
         assert!(
             rep_bad.diagnostics.iter().any(|d| d.code == "E0621"),
-            "expected E0621 for @arena returning heap type, got {:?}",
+            "expected E0621 for @mem.arena returning heap type, got {:?}",
             rep_bad.diagnostics
         );
 
@@ -1933,7 +1970,7 @@ pub pure fn illegal_pure(v Int) Int {
         assert!(!bad_rep.ok);
         let repro_src = emit_repro_test_from_diagnostics("bad.taut", Some(&bad_prog), &bad_rep.diagnostics);
         assert!(
-            repro_src.contains("test fn repro_bad_inc_1()")
+            repro_src.contains("@test fn repro_bad_inc_1()")
                 && repro_src.contains("bad_inc(ce_x)")
                 && !repro_src.contains("TODO"),
             "expected concrete runnable repro test without TODO, got:\n{}",
@@ -1967,10 +2004,10 @@ pub pure fn illegal_pure(v Int) Int {
 
     #[test]
     fn verifies_r2_checkfree_linear_tokens_exclusivity_no_await_in_locks_and_repro() {
-        // 1. `@checkfree` positive control: all indices proved safe & all ops proved overflow-free + nonzero div
+        // 1. `@verify.checkfree` positive control: all indices proved safe & all ops proved overflow-free + nonzero div
         let cf_ok = parse(
             r#"
-@checkfree
+@verify.checkfree
 pub pure fn safe_kernel(a Int where 0 <= self && self <= 100, b Int where 1 <= self && self <= 100) Int {
     let xs = list_filled(4, 1)
     var s = a + b
@@ -1988,13 +2025,13 @@ pub pure fn safe_kernel(a Int where 0 <= self && self <= 100, b Int where 1 <= s
         )
         .unwrap();
         let cf_ok_rep = check_program(&cf_ok);
-        assert!(cf_ok_rep.ok, "@checkfree positive failed: {:?}", cf_ok_rep.diagnostics);
+        assert!(cf_ok_rep.ok, "@verify.checkfree positive failed: {:?}", cf_ok_rep.diagnostics);
         assert!(cf_ok_rep.mir.checkfree_verified_fns.contains("safe_kernel"));
 
-        // 2. `@checkfree` negative control: unproved bounds & unproved overflow -> E0622
+        // 2. `@verify.checkfree` negative control: unproved bounds & unproved overflow -> E0622
         let cf_bad = parse(
             r#"
-@checkfree
+@verify.checkfree
 pub pure fn unsafe_kernel(xs List[Int], i Int, x Int, y Int) Int {
     let v = xs[i]
     v + x + y
@@ -2006,7 +2043,7 @@ pub pure fn unsafe_kernel(xs List[Int], i Int, x Int, y Int) Int {
         assert!(!cf_bad_rep.ok);
         assert!(
             cf_bad_rep.diagnostics.iter().any(|d| d.code == "E0622"),
-            "expected E0622 for unproved @checkfree ops, got {:?}",
+            "expected E0622 for unproved @verify.checkfree ops, got {:?}",
             cf_bad_rep.diagnostics
         );
 
@@ -2371,10 +2408,10 @@ pub pure fn sum_auto_inv(xs List[Int]) Int {
 
     #[test]
     fn verifies_g1_gpu_struct_pod_layout_finite_float_and_tensor_shape_proofs() {
-        // 1. `@gpu_struct` positive (POD layout proof) vs negative (RC field -> E0830)
+        // 1. `@gpu.struct` positive (POD layout proof) vs negative (RC field -> E0830)
         let gpu_ok = parse(
             r#"
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record QuadInstance {
     x      Float32
     y      Float32
@@ -2395,16 +2432,16 @@ pub pure fn ok_quad() Int { 48 }
         )
         .unwrap();
         let gpu_ok_rep = check_program(&gpu_ok);
-        assert!(gpu_ok_rep.ok, "@gpu_struct positive failed: {:?}", gpu_ok_rep.diagnostics);
+        assert!(gpu_ok_rep.ok, "@gpu.struct positive failed: {:?}", gpu_ok_rep.diagnostics);
         assert!(
-            gpu_ok_rep.proofs.iter().any(|p| p.obligation.contains("@gpu_struct(std430)") && p.obligation.contains("48B")),
-            "expected @gpu_struct 48B layout proof, got {:?}",
+            gpu_ok_rep.proofs.iter().any(|p| p.obligation.contains("@gpu.struct(std430)") && p.obligation.contains("48B")),
+            "expected @gpu.struct 48B layout proof, got {:?}",
             gpu_ok_rep.proofs
         );
 
         let gpu_bad = parse(
             r#"
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record BadGpuStruct {
     label Text
     items List[Float32]
@@ -2414,7 +2451,7 @@ pub record BadGpuStruct {
         .unwrap();
         let gpu_bad_rep = check_program(&gpu_bad);
         let e0830 = gpu_bad_rep.diagnostics.iter().filter(|d| d.code == "E0830").count();
-        assert!(e0830 >= 2, "expected >=2 E0830 diagnostics for RC fields in @gpu_struct, got {:?}", gpu_bad_rep.diagnostics);
+        assert!(e0830 >= 2, "expected >=2 E0830 diagnostics for RC fields in @gpu.struct, got {:?}", gpu_bad_rep.diagnostics);
 
         // 2. `is_finite(x)` / `FiniteFloat` NaN-freedom positive & negative
         let flt_ok = parse(
@@ -2461,16 +2498,16 @@ pub pure fn bad_dims() Int {
             "expected mismatched Tensor2D matmul dimensions (2x3 * 4x2) to fail at compile time!"
         );
 
-        // 4. `@gpu_graph` RAW/WAW hazard rejection (`E0841`)
+        // 4. `@gpu.graph` RAW/WAW hazard rejection (`E0841`)
         let gpu_hazard = parse(
             r#"
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn scale_buf(src List[Float32], inout dst List[Float32]) {
     let i = gpu_global_id_x()
     dst[i] = src[i]
 }
 
-@gpu_graph
+@gpu.graph
 pub fn bad_aliased_graph(a List[Float32]) List[Float32] {
     var buf = a
     scale_buf(buf, buf)
@@ -7106,7 +7143,7 @@ pub fn caller_impure_unsupported(x Int) Int
             ("let pair = (1, 2); let x = match pair { v => v.1 }; out[gpu_global_id_x()] = x as Float32", "E0844"),
         ];
         for (body, code) in cases {
-            let src = format!("@kernel\npub fn probe(inout out List[Float32]) {{ {body} }}");
+            let src = format!("@gpu.kernel\npub fn probe(inout out List[Float32]) {{ {body} }}");
             let report = check_program(&parse(&src).unwrap());
             assert!(report.diagnostics.iter().any(|d| d.code == code), "{body}: {:?}", report.diagnostics);
             if code == "E0842" {
@@ -7123,14 +7160,14 @@ pub fn caller_impure_unsupported(x Int) Int
             ("", "inout out List[Float32]", "out[gpu_global_id_x()] = (16777217.0 - 16777216.0) as Float32"),
             ("", "inout out List[Float32]", "let v Float64 = 2.0; out[gpu_global_id_x()] = v as Float32"),
             ("type Wide = Float", "input List[Wide], inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = input[i] as Float32"),
-            ("@gpu_struct(\"std430\")\npub record Cell { value Float64 }", "input List[Cell], inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = input[i].value as Float32"),
+            ("@gpu.struct(\"std430\")\npub record Cell { value Float64 }", "input List[Cell], inout out List[Float32]", "let i = gpu_global_id_x(); out[i] = input[i].value as Float32"),
         ];
         for (declarations, params, body) in fixtures {
-            let src = format!("{declarations}\n@kernel\npub fn probe({params}) {{ {body} }}");
+            let src = format!("{declarations}\n@gpu.kernel\npub fn probe({params}) {{ {body} }}");
             let report = check_program(&parse(&src).unwrap());
             assert!(report.diagnostics.iter().any(|d| d.code == "E0844" && d.message.contains("Float64")), "{src}: {:?}", report.diagnostics);
         }
-        let src = "@kernel\npub fn probe(input List[Float32], inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = input[i] + 1.0 }\npub fn host(x Float64) Float64 { x + 1.0 }";
+        let src = "@gpu.kernel\npub fn probe(input List[Float32], inout out List[Float32]) { let i = gpu_global_id_x(); out[i] = input[i] + 1.0 }\npub fn host(x Float64) Float64 { x + 1.0 }";
         let report = check_program(&parse(src).unwrap());
         assert!(report.ok, "{:?}", report.diagnostics);
     }
@@ -7140,7 +7177,7 @@ pub fn caller_impure_unsupported(x Int) Int
         // 1. Legitimate kernels pass check_program and MUST NOT emit any false disjoint-write
         //    race-freedom proof label (only separate barrier-uniformity check proof).
         let ok_src = r#"
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub pure fn ok_1d(x List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {
@@ -7148,7 +7185,7 @@ pub pure fn ok_1d(x List[Float32], inout out List[Float32], n UInt32) {
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn ok_2d_and_tiled(a List[Float32], inout c List[Float32], m UInt32, n UInt32) {
     var tile = gpu_shared_f32(16)
     let lx = gpu_local_id_x()
@@ -7162,7 +7199,7 @@ pub fn ok_2d_and_tiled(a List[Float32], inout c List[Float32], m UInt32, n UInt3
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn ok_uniform_return_and_group_barrier(inout out List[Float32], n UInt32) {
     if (n as Int) == 0 {
         return
@@ -7214,7 +7251,7 @@ pub fn ok_uniform_return_and_group_barrier(inout out List[Float32], n UInt32) {
             (
                 "const_zero",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_const(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[0] = x[i]
@@ -7224,7 +7261,7 @@ pub fn bad_const(x List[Float32], inout out List[Float32]) {
             (
                 "mod_two",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_mod(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i % 2] = x[i]
@@ -7234,7 +7271,7 @@ pub fn bad_mod(x List[Float32], inout out List[Float32]) {
             (
                 "div_two",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_div(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i / 2] = x[i]
@@ -7244,7 +7281,7 @@ pub fn bad_div(x List[Float32], inout out List[Float32]) {
             (
                 "scaled_div_two",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_scaled_div(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[(i / 2) * 2] = x[i]
@@ -7254,7 +7291,7 @@ pub fn bad_scaled_div(x List[Float32], inout out List[Float32]) {
             (
                 "zero_mul_i",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_zero_mul(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[0 * i] = x[i]
@@ -7264,7 +7301,7 @@ pub fn bad_zero_mul(x List[Float32], inout out List[Float32]) {
             (
                 "i_minus_i",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_sub_self(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i - i] = x[i]
@@ -7274,7 +7311,7 @@ pub fn bad_sub_self(x List[Float32], inout out List[Float32]) {
             (
                 "reassigned_to_const",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_reassigned(x List[Float32], inout out List[Float32]) {
     var i = gpu_global_id_x()
     i = 0
@@ -7285,7 +7322,7 @@ pub fn bad_reassigned(x List[Float32], inout out List[Float32]) {
             (
                 "local_id_cross_workgroup",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_lid(x List[Float32], inout out List[Float32]) {
     let lid = gpu_local_id_x()
     out[lid] = x[lid]
@@ -7295,7 +7332,7 @@ pub fn bad_lid(x List[Float32], inout out List[Float32]) {
             (
                 "cross_write_site_adjacent",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_cross_site(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i] = x[i]
@@ -7306,7 +7343,7 @@ pub fn bad_cross_site(x List[Float32], inout out List[Float32]) {
             (
                 "cross_write_site_scaled",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_cross_scaled(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i] = x[i]
@@ -7317,7 +7354,7 @@ pub fn bad_cross_scaled(x List[Float32], inout out List[Float32]) {
             (
                 "shadowed_inner_gid_leaves_outer_zero",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_shadow_outer_zero(x List[Float32], inout out List[Float32]) {
     let i = 0
     {
@@ -7331,7 +7368,7 @@ pub fn bad_shadow_outer_zero(x List[Float32], inout out List[Float32]) {
             (
                 "nested_block_unused_gid_no_varid_collision",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_nested_block_write(inout out List[Float32]) {
     let idx Int = {
         let x = 0
@@ -7348,7 +7385,7 @@ pub fn bad_nested_block_write(inout out List[Float32]) {
             (
                 "nested_block_direct_unused_gid_no_varid_collision",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_nested_block_write_direct(inout out List[Float32]) {
     let idx Int = {
         let x = 0
@@ -7365,7 +7402,7 @@ pub fn bad_nested_block_write_direct(inout out List[Float32]) {
             (
                 "assign_index_eval_before_rhs_mutation",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_assign_eval_order(inout out List[Float32]) {
     var i = 0
     out[i] = {
@@ -7392,7 +7429,7 @@ pub fn bad_assign_eval_order(inout out List[Float32]) {
             (
                 "else_if_barrier",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_else_if(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if (n as Int) == 0 {
@@ -7407,7 +7444,7 @@ pub fn bad_else_if(inout out List[Float32], n UInt32) {
             (
                 "match_barrier",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_match(inout out List[Float32]) {
     let i = gpu_global_id_x()
     match i {
@@ -7423,7 +7460,7 @@ pub fn bad_match(inout out List[Float32]) {
             (
                 "nested_expr_barrier",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_nested(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     let v Float32 = if i < (n as Int) {
@@ -7439,7 +7476,7 @@ pub fn bad_nested(inout out List[Float32], n UInt32) {
             (
                 "after_divergent_early_return",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_early_ret(inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i >= (n as Int) {
@@ -7453,7 +7490,7 @@ pub fn bad_early_ret(inout out List[Float32], n UInt32) {
             (
                 "loop_with_divergent_break",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_loop_break(inout out List[Float32]) {
     let i = gpu_global_id_x()
     var k = 0
@@ -7471,7 +7508,7 @@ pub fn bad_loop_break(inout out List[Float32]) {
             (
                 "loop_with_divergent_return",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_loop_ret(inout out List[Float32]) {
     let i = gpu_global_id_x()
     var k = 0
@@ -7489,7 +7526,7 @@ pub fn bad_loop_ret(inout out List[Float32]) {
             (
                 "multi_iter_two_backedge_loop_divergence",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_two_backedge_loop(inout out List[Float32]) {
     let lane = gpu_local_id_x()
     var limit = 2
@@ -7508,7 +7545,7 @@ pub fn bad_two_backedge_loop(inout out List[Float32]) {
             (
                 "multi_iter_four_hop_chain_divergence",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_four_hop_loop(inout out List[Float32]) {
     let lane = gpu_local_id_x()
     var a = 0
@@ -7533,7 +7570,7 @@ pub fn bad_four_hop_loop(inout out List[Float32]) {
             (
                 "continue_backedge_divergence",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_continue_backedge(inout out List[Float32]) {
     let lane = gpu_local_id_x()
     var x = 0
@@ -7557,7 +7594,7 @@ pub fn bad_continue_backedge(inout out List[Float32]) {
             (
                 "shared_mem_tainted_barrier",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_shared_mem_taint(inout out List[Float32]) {
     var tile = gpu_shared_f32(16)
     let lane = gpu_local_id_x()
@@ -7574,7 +7611,7 @@ pub fn bad_shared_mem_taint(inout out List[Float32]) {
                 r#"
 pure fn mystery(x Int) Int { x + 1 }
 
-@kernel
+@gpu.kernel
 pub fn bad_helper_cond_barrier(inout out List[Float32]) {
     if mystery(0) > 0 {
         let _ = gpu_barrier()
@@ -7586,7 +7623,7 @@ pub fn bad_helper_cond_barrier(inout out List[Float32]) {
             (
                 "shadow_let_in_both_if_else_branches",
                 r#"
-@kernel
+@gpu.kernel
 pub fn shadow_scope(flag UInt32) {
     let lane = gpu_local_id_x() as Int
     if flag == (0 as UInt32) {
@@ -7603,7 +7640,7 @@ pub fn shadow_scope(flag UInt32) {
             (
                 "shadow_let_in_inner_block",
                 r#"
-@kernel
+@gpu.kernel
 pub fn shadow_block_scope() {
     let lane = gpu_local_id_x() as Int
     {
@@ -7619,7 +7656,7 @@ pub fn shadow_block_scope() {
             (
                 "shadow_let_in_one_branch_assign_in_other",
                 r#"
-@kernel
+@gpu.kernel
 pub fn shadow_then_assign_else(flag UInt32) {
     var lane = gpu_local_id_x() as Int
     if flag == (0 as UInt32) {
@@ -7637,7 +7674,7 @@ pub fn shadow_then_assign_else(flag UInt32) {
             (
                 "shadow_for_binding_preserves_outer_lane",
                 r#"
-@kernel
+@gpu.kernel
 pub fn shadow_for_scope() {
     let lane = gpu_local_id_x() as Int
     for lane in 0..4 {
@@ -7652,7 +7689,7 @@ pub fn shadow_for_scope() {
             (
                 "shadow_match_pattern_preserves_outer_lane",
                 r#"
-@kernel
+@gpu.kernel
 pub fn shadow_match_scope(flag UInt32) {
     let lane = gpu_local_id_x() as Int
     match flag as Int {
@@ -7667,7 +7704,7 @@ pub fn shadow_match_scope(flag UInt32) {
             (
                 "divergent_branch_const_assign_outer_var",
                 r#"
-@kernel
+@gpu.kernel
 pub fn divergent_const_assign() {
     let lane = gpu_local_id_x() as Int
     var x = 0
@@ -7685,7 +7722,7 @@ pub fn divergent_const_assign() {
             (
                 "block_expr_shadow_let_reading_outer_lane",
                 r#"
-@kernel
+@gpu.kernel
 pub fn block_expr_reads_outer_lane() {
     let lane = gpu_local_id_x() as Int
     let v = {
@@ -7701,7 +7738,7 @@ pub fn block_expr_reads_outer_lane() {
             (
                 "nested_block_unused_zero_no_varid_collision",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_nested_block_barrier() {
     let v Int = {
         let x = gpu_local_id_x() as Int
@@ -7720,7 +7757,7 @@ pub fn bad_nested_block_barrier() {
             (
                 "nested_block_let_unused_zero_no_varid_collision",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_nested_block_let_barrier() {
     let v Int = {
         let x = gpu_local_id_x() as Int
@@ -7739,7 +7776,7 @@ pub fn bad_nested_block_let_barrier() {
             (
                 "opaque_diff_not_simplified_to_zero",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_opaque_sub_barrier(a List[Float32]) {
     let lane = gpu_local_id_x() as Int
     let d = a[lane] - a[lane + 1]
@@ -7752,7 +7789,7 @@ pub fn bad_opaque_sub_barrier(a List[Float32]) {
             (
                 "short_circuit_and_divergent_barrier",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_short_circuit_barrier() {
     let lane = gpu_local_id_x() as Int
     let _ = (lane == 0) && {
@@ -7765,7 +7802,7 @@ pub fn bad_short_circuit_barrier() {
             (
                 "short_circuit_and_divergent_mutation",
                 r#"
-@kernel
+@gpu.kernel
 pub fn bad_short_circuit_mutation() {
     let lane = gpu_local_id_x() as Int
     var x = 0
@@ -7798,7 +7835,7 @@ pub fn bad_short_circuit_mutation() {
 
         // 3b. Positive control: block expression shadowing `lane = 0` produces a uniform `v == 0`.
         let uniform_shadow_block = r#"
-@kernel
+@gpu.kernel
 pub fn ok_shadow_block_expr(inout out List[Float32]) {
     let lane = gpu_local_id_x() as Int
     let v Int = {
@@ -7819,11 +7856,11 @@ pub fn ok_shadow_block_expr(inout out List[Float32]) {
             ok_sb.proofs
         );
 
-        // 4. Unanalyzed callee inside `@kernel`: MUST NOT falsely claim `workgroup-uniform barriers`.
+        // 4. Unanalyzed callee inside `@gpu.kernel`: MUST NOT falsely claim `workgroup-uniform barriers`.
         let unproved_src = r#"
 pure fn helper_scale(x Float32) Float32 { x * (2.0 as Float32) }
 
-@kernel
+@gpu.kernel
 pub fn unproved_helper_kernel(x List[Float32], inout out List[Float32]) {
     let i = gpu_global_id_x()
     out[i] = helper_scale(x[i])
@@ -7977,7 +8014,7 @@ impl RetryJob {
 pure fn init_job() RetryJob { RetryJob { phase = Pending } }
 pure fn job_events() List[Ev] { [Crash, Recover, Finish] }
 
-@model_check(
+@verify.model_check(
     init = init_job,
     events = job_events,
     eventually = [is_done],
@@ -7985,7 +8022,7 @@ pure fn job_events() List[Ev] { [Crash, Recover, Finish] }
 )
 pure fn check_unfair_fails_stutter() Bool { true }
 
-@model_check(
+@verify.model_check(
     init = init_job,
     events = job_events,
     eventually = [is_done],
@@ -7994,7 +8031,7 @@ pure fn check_unfair_fails_stutter() Bool { true }
 )
 pure fn check_wf_still_starves_finish_via_crash_cycle() Bool { true }
 
-@model_check(
+@verify.model_check(
     init = init_job,
     events = job_events,
     eventually = [is_done],
@@ -8068,7 +8105,7 @@ pure fn init_tasks() TwoTasks { TwoTasks { t1 = false, t2 = false } }
 pure fn task_events() List[TaskEv] { [Step(1), Step(2), Reset1] }
 pure fn task2_done(s TwoTasks) Bool { s.t2 }
 
-@model_check(
+@verify.model_check(
     init = init_tasks,
     events = task_events,
     eventually = [task2_done],
@@ -8077,7 +8114,7 @@ pure fn task2_done(s TwoTasks) Bool { s.t2 }
 )
 pure fn existential_wf_allows_task2_starvation() Bool { true }
 
-@model_check(
+@verify.model_check(
     init = init_tasks,
     events = task_events,
     eventually = [task2_done],
@@ -8120,7 +8157,7 @@ pure fn mini_init() Mini { Mini { done = false } }
 pure fn mini_evs() List[MiniEv] { [Go] }
 pure fn mini_done(m Mini) Bool { m.done }
 
-@model_check(init = mini_init, events = mini_evs, eventually = [mini_done], weak_fair = [TypoAction])
+@verify.model_check(init = mini_init, events = mini_evs, eventually = [mini_done], weak_fair = [TypoAction])
 pure fn bad_fair_check() Bool { true }
 "#;
         let bad_fair_prog = parse(bad_fair_src).expect("parse bad_fair_src");
@@ -8137,7 +8174,7 @@ pure fn bad_fair_check() Bool { true }
 
     #[test]
     fn p0_modelcheck_negative_control_vs_fault_traversed_semantics() {
-        // 1. Exact user repro: standalone `@model_check(..., expect_violation = "non_neg")`
+        // 1. Exact user repro: standalone `@verify.model_check(..., expect_violation = "non_neg")`
         //    with NO paired baseline and Init ALREADY violating `non_neg` (0 steps executed).
         //    `expect_violation` accurately means "found specified counterexample", so
         //    `passed == true` AND `fault_traversed == None` (NEVER fabricated `Some(true)`!).
@@ -8154,7 +8191,7 @@ pure fn bad_init() Counter { Counter { n = -1 } }
 pure fn evs() List[Ev] { [Inc] }
 pure fn non_neg(c Counter) Bool { c.n >= 0 }
 
-@model_check(init = bad_init, events = evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+@verify.model_check(init = bad_init, events = evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
 pure fn only_negative_init_violates() Bool { true }
 "#;
         let p1 = parse(init_broken_standalone).unwrap();
@@ -8190,10 +8227,10 @@ pure fn safe_evs() List[Ev] { [Inc] }
 pure fn fault_evs() List[Ev] { [Inc, FaultDec] }
 pure fn non_neg(c Counter) Bool { c.n >= 0 }
 
-@model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 16)
+@verify.model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 16)
 pure fn safe_base() Bool { true }
 
-@model_check(baseline = safe_base, init = bad_init, events = fault_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+@verify.model_check(baseline = safe_base, init = bad_init, events = fault_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
 pure fn paired_bad_init_0_steps() Bool { true }
 "#;
         let p2 = parse(paired_init_broken).unwrap();
@@ -8225,10 +8262,10 @@ pure fn safe_evs() List[Ev] { [Inc] }
 pure fn bug_evs() List[Ev] { [Inc, OtherBug, UnusedFault] }
 pure fn non_neg(c Counter) Bool { c.n >= 0 }
 
-@model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 16)
+@verify.model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 16)
 pure fn safe_base() Bool { true }
 
-@model_check(baseline = safe_base, fault_action = UnusedFault, init = good_init, events = bug_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+@verify.model_check(baseline = safe_base, fault_action = UnusedFault, init = good_init, events = bug_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
 pure fn paired_unhit_fault_action() Bool { true }
 "#;
         let p3 = parse(paired_wrong_fault).unwrap();
@@ -8257,10 +8294,10 @@ pure fn safe_evs() List[Ev] { [Inc] }
 pure fn fault_evs() List[Ev] { [Inc, FaultDec] }
 pure fn non_neg(c Counter) Bool { c.n >= 0 }
 
-@model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 2)
+@verify.model_check(init = good_init, events = safe_evs, invariants = [non_neg], max_states = 2)
 pure fn capped_base() Bool { true }
 
-@model_check(baseline = capped_base, fault_action = FaultDec, init = good_init, events = fault_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
+@verify.model_check(baseline = capped_base, fault_action = FaultDec, init = good_init, events = fault_evs, invariants = [non_neg], expect_violation = "non_neg", max_states = 16)
 pure fn paired_against_incomplete_base() Bool { true }
 "#;
         let p4 = parse(paired_unknown_base).unwrap();
@@ -8285,7 +8322,7 @@ pure fn paired_against_incomplete_base() Bool { true }
     }
 
     #[test]
-    fn pilot_legacy_protocol_desugaring_differential_equivalence() {
+    fn executable_state_machine_and_lock_lattice_repo_examples_verify_cleanly() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -8294,107 +8331,11 @@ pure fn paired_against_incomplete_base() Bool { true }
         let fenced_src = std::fs::read_to_string(repo_root.join("examples/protocols/fenced_lease.taut"))
             .expect("read examples/protocols/fenced_lease.taut");
         let prog = parse(&fenced_src).expect("parse fenced_lease.taut");
-
-        let protos: Vec<&taut_syntax::ProtocolDecl> = prog
-            .items
-            .iter()
-            .filter_map(|it| match it {
-                taut_syntax::Item::Protocol(p) if !p.state_vars.is_empty() => Some(p),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            protos.len(),
-            2,
-            "expected CustomFencedLease and QuotaBudgetProtocol in fenced_lease.taut"
-        );
-
-        for proto in protos {
-            // 1. Exact reachable states & labeled transitions on safe baseline!
-            let ast_safe = extract_ast_protocol_graph(proto, None)
-                .expect("extract AST safe graph");
-            let mir_safe = extract_desugared_mir_protocol_graph(proto, None)
-                .expect("extract desugared MIR safe graph");
-            assert_eq!(
-                ast_safe.init, mir_safe.init,
-                "protocol `{}` init mismatch between AST and desugared MIR",
-                proto.name
-            );
-            assert_eq!(
-                ast_safe.states, mir_safe.states,
-                "protocol `{}` safe reachable states mismatch between AST and desugared MIR",
-                proto.name
-            );
-            assert_eq!(
-                ast_safe.transitions, mir_safe.transitions,
-                "protocol `{}` safe labeled transitions mismatch between AST and desugared MIR",
-                proto.name
-            );
-
-            // 2. Exact reachable states & labeled transitions with each injected fault!
-            for fault in &proto.fault_actions {
-                let ast_f = extract_ast_protocol_graph(proto, Some(fault))
-                    .expect("extract AST fault graph");
-                let mir_f = extract_desugared_mir_protocol_graph(proto, Some(fault))
-                    .expect("extract desugared MIR fault graph");
-                assert_eq!(
-                    ast_f.states, mir_f.states,
-                    "protocol `{}` fault `{}` reachable states mismatch",
-                    proto.name, fault.name
-                );
-                assert_eq!(
-                    ast_f.transitions, mir_f.transitions,
-                    "protocol `{}` fault `{}` labeled transitions mismatch",
-                    proto.name, fault.name
-                );
-            }
-
-            // 3. Desugared program must pass full `taut_verify::check_program` cleanly AND
-            //    produce identical verdicts, violated invariants, counterexample traces, and
-            //    `fault_traversed` flags as the legacy AST protocol checker!
-            let desugared = desugar_protocol_to_state_machine(proto)
-                .expect("desugar legacy protocol");
-            let vrep = check_program(&desugared);
-            assert!(
-                vrep.ok,
-                "desugared protocol `{}` failed static verification: {:?}",
-                proto.name, vrep.diagnostics
-            );
-
-            let ast_only = taut_syntax::Program {
-                items: vec![taut_syntax::Item::Protocol(proto.clone())],
-                source_files: Vec::new(),
-                file_packages: Vec::new(),
-                test_file_ids: Vec::new(),
-                file_visibility: Vec::new(),
-                build_config: std::collections::BTreeMap::new(),
-                comptime_items: Vec::new(),
-            };
-            let ast_mc = check_program_protocols(&ast_only);
-            let mir_mc = check_program_protocols(&desugared);
-            assert!(ast_mc.ok && mir_mc.ok);
-            assert_eq!(ast_mc.cases.len(), mir_mc.cases.len());
-            for (ac, mc) in ast_mc.cases.iter().zip(mir_mc.cases.iter()) {
-                assert_eq!(ac.case_name, mc.case_name, "case name mismatch for {}", proto.name);
-                assert_eq!(ac.verdict, mc.verdict, "verdict mismatch for {}::{}", proto.name, ac.case_name);
-                assert_eq!(ac.passed, mc.passed, "passed mismatch for {}::{}", proto.name, ac.case_name);
-                assert_eq!(
-                    ac.violated_invariant, mc.violated_invariant,
-                    "violated invariant mismatch for {}::{}",
-                    proto.name, ac.case_name
-                );
-                assert_eq!(
-                    ac.counterexample_trace, mc.counterexample_trace,
-                    "counterexample trace mismatch for {}::{}",
-                    proto.name, ac.case_name
-                );
-                assert_eq!(
-                    ac.fault_traversed, mc.fault_traversed,
-                    "fault_traversed mismatch for {}::{}",
-                    proto.name, ac.case_name
-                );
-            }
-        }
+        let vrep = check_program(&prog);
+        assert!(vrep.ok, "fenced_lease.taut must pass check_program: {:?}", vrep.diagnostics);
+        let mc = check_program_protocols(&prog);
+        assert!(mc.ok, "fenced_lease.taut must pass modelcheck: {:?}", mc.cases);
+        assert!(mc.cases.len() >= 4, "expected lock lattice + state machine cases, got {:?}", mc.cases);
     }
 
     #[test]
@@ -8473,12 +8414,12 @@ pub fn use_legacy(r LegacyNamedGhost) Int {
         assert_eq!(reopen_case.fault_traversed, Some(true));
 
         // 3. Allowed pure ghost patterns: multi-step ghost local flowing strictly to ghost field
-        //    + `ghost { assert ... }` + `@model_check` invariant reading ghost field.
+        //    + `ghost { assert ... }` + `@verify.model_check` invariant reading ghost field.
         let allowed_src = r#"
 pub record Ledger {
     settled Bool
     hold Int
-    ghost ever_settled Bool
+    @ghost ever_settled Bool
 }
 pub pure fn inv_no_reopen(s Ledger) Bool {
     if s.ever_settled { s.settled && s.hold == 0 } else { true }
@@ -8501,7 +8442,7 @@ pub pure fn settle(s Ledger) Ledger {
 }
 "#;
         let allowed_prog = parse(allowed_src).expect("parse allowed ghost patterns");
-        // Note: `inv_no_reopen` is NOT registered in `@model_check` here, so test BOTH:
+        // Note: `inv_no_reopen` is NOT registered in `@verify.model_check` here, so test BOTH:
         // (a) unregistered `inv_no_reopen` MUST be rejected as a production function leaking ghost!
         let unreg_diags = crate::ghost::check_ghost_field_non_interference(&allowed_prog);
         assert!(
@@ -8509,15 +8450,15 @@ pub pure fn settle(s Ledger) Ledger {
             "unregistered pure fn returning ghost-dependent value must be rejected with E0703, got: {:?}",
             unreg_diags
         );
-        // (b) When `inv_no_reopen` IS registered in `@model_check`, it is allowed as spec-only!
+        // (b) When `inv_no_reopen` IS registered in `@verify.model_check`, it is allowed as spec-only!
         let allowed_with_mc = format!(
-            "{allowed_src}\n@model_check(init = init_ledger, invariants = [inv_no_reopen])\npub pure fn check_l() Bool {{ true }}\n"
+            "{allowed_src}\n@verify.model_check(init = init_ledger, invariants = [inv_no_reopen])\npub pure fn check_l() Bool {{ true }}\n"
         );
-        let allowed_mc_prog = parse(&allowed_with_mc).expect("parse allowed with @model_check");
+        let allowed_mc_prog = parse(&allowed_with_mc).expect("parse allowed with @verify.model_check");
         let allowed_diags = crate::ghost::check_ghost_field_non_interference(&allowed_mc_prog);
         assert!(
             allowed_diags.is_empty(),
-            "valid pure ghost update + @model_check invariant must have 0 E0703 diagnostics, got: {:?}",
+            "valid pure ghost update + @verify.model_check invariant must have 0 E0703 diagnostics, got: {:?}",
             allowed_diags
         );
 
@@ -8527,7 +8468,7 @@ pub pure fn settle(s Ledger) Ledger {
 pub record Ledger {
     settled Bool
     hold Int
-    ghost ever_settled Bool
+    @ghost ever_settled Bool
 }
 pub pure fn inv_no_reopen(s Ledger) Bool {
     if s.ever_settled { s.settled && s.hold == 0 } else { true }
@@ -8535,7 +8476,7 @@ pub pure fn inv_no_reopen(s Ledger) Bool {
 pub pure fn init_ledger() Ledger {
     Ledger { settled = false, hold = 20, ever_settled = false }
 }
-@model_check(init = init_ledger, invariants = [inv_no_reopen])
+@verify.model_check(init = init_ledger, invariants = [inv_no_reopen])
 pub pure fn spec_reg() Bool { true }
 "#;
         let bad_cases: &[(&str, &str)] = &[
@@ -8668,208 +8609,84 @@ pub fn bad_runtime_assert(s Ledger) Int {
     }
 
     #[test]
-    fn unified_legacy_protocol_all_repo_examples_and_ghost_state_vars() {
+    fn unified_state_machine_and_ghost_non_interference_across_repo() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap();
 
-        // 1. Differential equivalence across ALL 5 real `protocol state_machine` declarations in the repo:
-        //    - examples/protocols/fenced_lease.taut (CustomFencedLease, QuotaBudgetProtocol)
-        //    - examples/agent/cli_agent.taut (TautCliAgentFence)
-        //    - examples/dast_os_kernel/kernel_v2.taut (DastFencedTurnDAG, DastAttemptDualFence)
-        let proto_files = [
-            ("examples/protocols/fenced_lease.taut", 2usize),
-            ("examples/agent/cli_agent.taut", 1usize),
-            ("examples/dast_os_kernel/kernel_v2.taut", 2usize),
-        ];
-        let mut total_checked = 0usize;
-        for (rel, expected_cnt) in proto_files {
+        for rel in [
+            "examples/protocols/fenced_lease.taut",
+            "examples/dast_os_kernel/kernel_v2.taut",
+        ] {
             let src = std::fs::read_to_string(repo_root.join(rel))
                 .unwrap_or_else(|e| panic!("read {rel}: {e}"));
             let prog = parse(&src).unwrap_or_else(|e| panic!("parse {rel}: {e}"));
-            let protos: Vec<&taut_syntax::ProtocolDecl> = prog
-                .items
-                .iter()
-                .filter_map(|it| match it {
-                    taut_syntax::Item::Protocol(p) if !p.state_vars.is_empty() => Some(p),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(protos.len(), expected_cnt, "unexpected protocol count in {rel}");
-
-            for proto in protos {
-                total_checked += 1;
-                // Exact reachable-state & labeled-transition parity on baseline AND every fault!
-                let ast_safe = extract_ast_protocol_graph(proto, None).unwrap();
-                let mir_safe = extract_desugared_mir_protocol_graph(proto, None).unwrap();
-                assert_eq!(ast_safe.init, mir_safe.init, "{} init mismatch", proto.name);
-                assert_eq!(ast_safe.states, mir_safe.states, "{} safe states mismatch", proto.name);
-                assert_eq!(
-                    ast_safe.transitions, mir_safe.transitions,
-                    "{} safe transitions mismatch",
-                    proto.name
-                );
-
-                for fault in &proto.fault_actions {
-                    let ast_f = extract_ast_protocol_graph(proto, Some(fault)).unwrap();
-                    let mir_f = extract_desugared_mir_protocol_graph(proto, Some(fault)).unwrap();
-                    assert_eq!(
-                        ast_f.states, mir_f.states,
-                        "{}::{} states mismatch",
-                        proto.name, fault.name
-                    );
-                    assert_eq!(
-                        ast_f.transitions, mir_f.transitions,
-                        "{}::{} transitions mismatch",
-                        proto.name, fault.name
-                    );
-                }
-
-                // Unified `check_program_protocols` now executes directly through Shared-MIR and
-                // populates Taut-replayable `counterexample_events` for every fault!
-                let single = taut_syntax::Program {
-                    items: vec![taut_syntax::Item::Protocol(proto.clone())],
-                    source_files: Vec::new(),
-                    file_packages: Vec::new(),
-                    test_file_ids: Vec::new(),
-                    file_visibility: Vec::new(),
-                    build_config: std::collections::BTreeMap::new(),
-                    comptime_items: Vec::new(),
-                };
-                let mc = check_program_protocols(&single);
-                assert!(mc.ok, "unified MIR protocol check failed for {}: {:?}", proto.name, mc.cases);
-                assert_eq!(mc.cases[0].verdict, ModelCheckVerdict::ExhaustiveInModel);
-                assert_eq!(mc.cases[0].states_explored, ast_safe.states.len());
-                for fcase in &mc.cases[1..] {
-                    assert!(fcase.passed);
-                    assert_eq!(fcase.verdict, ModelCheckVerdict::CounterexampleFound);
-                    assert_eq!(fcase.fault_traversed, Some(true));
-                    assert!(
-                        !fcase.counterexample_events.is_empty(),
-                        "unified MIR protocol fault `{}` should emit replayable counterexample_events",
-                        fcase.case_name
-                    );
-                }
-            }
+            let mc = check_program_protocols(&prog);
+            assert!(mc.ok, "modelcheck failed for {rel}: {:?}", mc.cases);
         }
-        assert_eq!(total_checked, 5);
 
-        // 2. Sequential init dependency, zero-action protocol, undeclared update, and unknown @expects!
-        let seq_init = parse(r#"
-pub protocol state_machine SeqInit {
-    state {
-        a Int = 2
-        b Int = a + 3
-    }
-    action Bump when a < 4 {
-        a = a + 1
-        b = a + 4
-    }
-    laws {
-        invariant SumBound: b >= 5 && b <= 7
+        // `@ghost` field non-interference on executable `StateMachine` (`E0703`)
+        let ghost_ok = parse(r#"
+pub enum Ev { Settle, Reopen }
+pub enum Rej { Already }
+pub record Hist {
+    settled Bool
+    hold Int
+    @ghost ever_settled Bool
+}
+pub pure fn init_h() Hist { Hist { settled = false, hold = 20, ever_settled = false } }
+pub pure fn safe_evs(s Hist) List[Ev] { [Settle] }
+pub pure fn fault_evs(s Hist) List[Ev] { [Settle, Reopen] }
+pub pure fn settled_never_reopens(s Hist) Bool { !s.ever_settled || (s.settled && s.hold == 0) }
+@verify.model_check(name = "safe", init = init_h, events = safe_evs, invariants = [settled_never_reopens], max_states = 32)
+@verify.model_check(name = "fault_reopen", baseline = safe, fault_action = Reopen, init = init_h, events = fault_evs, invariants = [settled_never_reopens], expect_violation = "settled_never_reopens", max_states = 32)
+impl StateMachine for Hist {
+    type Event = Ev
+    type Rejection = Rej
+    pub pure fn step(self, ev Ev) Result[Hist, Rej] {
+        match ev {
+            Settle => if !self.settled { Ok(Hist { settled = true, hold = 0, ever_settled = true }) } else { Err(Already) }
+            Reopen => if self.settled { Ok(Hist { settled = false, hold = 20, ever_settled = self.ever_settled }) } else { Err(Already) }
+        }
     }
 }
 "#).unwrap();
-        let seq_rep = check_program_protocols(&seq_init);
-        assert!(seq_rep.ok, "sequential init protocol must pass: {:?}", seq_rep.cases);
-        assert_eq!(seq_rep.cases[0].states_explored, 3);
+        let ok_rep = check_program(&ghost_ok);
+        assert!(ok_rep.ok, "valid @ghost state machine must pass: {:?}", ok_rep.diagnostics);
+        let ok_mc = check_program_protocols(&ghost_ok);
+        assert!(ok_mc.ok && ok_mc.cases[1].fault_traversed == Some(true));
 
-        let bad_expects = parse(r#"
-pub protocol state_machine BadExpects {
-    state { x Int = 0 }
-    action Step when x < 1 { x = 1 }
-    @expects("NoSuchInvariant")
-    fault Break when x == 1 { x = 2 }
-    laws { invariant Small: x <= 1 }
+        let ghost_bad_guard = parse(r#"
+pub record Hist {
+    settled Bool
+    @ghost ever_settled Bool
+}
+pub pure fn leak_guard(s Hist) Hist {
+    if !s.ever_settled { Hist { settled = true, ever_settled = true } } else { s }
 }
 "#).unwrap();
-        let be_rep = check_program_protocols(&bad_expects);
-        assert!(!be_rep.ok);
-        assert!(be_rep.cases[0].passed && be_rep.cases[0].verdict == ModelCheckVerdict::ExhaustiveInModel);
-        assert!(!be_rep.cases[1].passed && be_rep.cases[1].verdict == ModelCheckVerdict::Unknown);
-
-        let bad_upd = parse(r#"
-pub protocol state_machine BadUpdate {
-    state { x Int = 0 }
-    action Step when x < 1 { missing_var = 1 }
-    laws { invariant Small: x <= 1 }
-}
-"#).unwrap();
-        let bu_rep = check_program_protocols(&bad_upd);
-        assert!(!bu_rep.ok && bu_rep.cases[0].verdict == ModelCheckVerdict::Unknown);
-
-        // 3. `ghost` state variables inside `protocol state_machine`:
-        //    desugared directly to `record` `ghost` fields -> inherits `E0703` non-interference!
-        let proto_ghost_ok = parse(r#"
-pub protocol state_machine GhostHistoryProto {
-    state {
-        settled Bool = false
-        hold Int = 20
-        ghost ever_settled Bool = false
-    }
-    action Settle when !settled {
-        settled = true
-        hold = 0
-        ever_settled = ever_settled || true
-    }
-    @expects("SettledNeverReopens")
-    fault ReopenSettled when settled {
-        settled = false
-        hold = 20
-    }
-    laws {
-        invariant SettledNeverReopens: !ever_settled || (settled && hold == 0)
-    }
-}
-"#).unwrap();
-        let pg_ok_rep = check_program(&proto_ghost_ok);
-        assert!(pg_ok_rep.ok, "valid protocol with ghost state var must pass: {:?}", pg_ok_rep.diagnostics);
-        let pg_ok_mc = check_program_protocols(&proto_ghost_ok);
-        assert!(pg_ok_mc.ok && pg_ok_mc.cases[1].fault_traversed == Some(true));
-
-        let proto_ghost_bad_guard = parse(r#"
-pub protocol state_machine GhostBadGuard {
-    state {
-        settled Bool = false
-        ghost ever_settled Bool = false
-    }
-    action LeakGuard when !ever_settled {
-        settled = true
-        ever_settled = true
-    }
-    laws {
-        invariant Ok: !ever_settled || settled
-    }
-}
-"#).unwrap();
-        let pbg_rep = check_program(&proto_ghost_bad_guard);
+        let pbg_rep = check_program(&ghost_bad_guard);
         assert!(
             !pbg_rep.ok && pbg_rep.diagnostics.iter().any(|d| d.code == "E0703"),
-            "protocol action guard reading ghost var MUST fail with E0703, got: {:?}",
+            "branching on @ghost field MUST fail with E0703, got: {:?}",
             pbg_rep.diagnostics
         );
 
-        let proto_ghost_bad_write = parse(r#"
-pub protocol state_machine GhostBadWrite {
-    state {
-        settled Bool = false
-        ghost ever_settled Bool = false
-    }
-    action LeakWrite when !settled {
-        settled = ever_settled
-        ever_settled = true
-    }
-    laws {
-        invariant Ok: !ever_settled || settled
-    }
+        let ghost_bad_write = parse(r#"
+pub record Hist {
+    settled Bool
+    @ghost ever_settled Bool
+}
+pub pure fn leak_write(s Hist) Hist {
+    Hist { settled = s.ever_settled, ever_settled = true }
 }
 "#).unwrap();
-        let pbw_rep = check_program(&proto_ghost_bad_write);
+        let pbw_rep = check_program(&ghost_bad_write);
         assert!(
             !pbw_rep.ok && pbw_rep.diagnostics.iter().any(|d| d.code == "E0703"),
-            "protocol action writing ghost var into non-ghost var MUST fail with E0703, got: {:?}",
+            "writing @ghost field into non-ghost field MUST fail with E0703, got: {:?}",
             pbw_rep.diagnostics
         );
     }

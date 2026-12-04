@@ -9,7 +9,7 @@ pub enum TokenKind {
     Str(String),
     FStr(String),
 
-    // Core Keywords (38 pure, general-purpose keywords; domain/contract words are contextual!)
+    // Core Keywords (36 pure, general-purpose keywords; domain/contract words are attributes or contextual!)
     Import,
     As,
     Pub,
@@ -25,7 +25,6 @@ pub enum TokenKind {
     Pure,
     Async,
     Await,
-    Test,
     Inout,
     Comptime,
     Where,
@@ -39,7 +38,6 @@ pub enum TokenKind {
     Defer,
     Unsafe,
     Extern,
-    Bitfield,
     Union,
     Const,
     Match,
@@ -96,7 +94,6 @@ pub enum TokenKind {
     Shr,
     ShrEq,
     FatArrow,
-    Bidirectional, // <->
     Newline,
     Eof,
 }
@@ -489,7 +486,6 @@ pub fn lex_with_file_id(src: &str, file_id: u32) -> Result<Vec<Token>, ParseErro
                     "pure" => TokenKind::Pure,
                     "async" => TokenKind::Async,
                     "await" => TokenKind::Await,
-                    "test" => TokenKind::Test,
                     "inout" => TokenKind::Inout,
                     "comptime" => TokenKind::Comptime,
                     "where" => TokenKind::Where,
@@ -503,7 +499,6 @@ pub fn lex_with_file_id(src: &str, file_id: u32) -> Result<Vec<Token>, ParseErro
                     "defer" => TokenKind::Defer,
                     "unsafe" => TokenKind::Unsafe,
                     "extern" => TokenKind::Extern,
-                    "bitfield" => TokenKind::Bitfield,
                     "union" => TokenKind::Union,
                     "const" => TokenKind::Const,
                     "match" => TokenKind::Match,
@@ -523,9 +518,7 @@ pub fn lex_with_file_id(src: &str, file_id: u32) -> Result<Vec<Token>, ParseErro
                 let start = i;
                 let scol = col;
                 let rem = &src[i..];
-                let (kind, len) = if rem.starts_with("<->") {
-                    (TokenKind::Bidirectional, 3)
-                } else if rem.starts_with("...") {
+                let (kind, len) = if rem.starts_with("...") {
                     (TokenKind::DotDotDot, 3)
                 } else if rem.starts_with("<<=") {
                     (TokenKind::ShlEq, 3)

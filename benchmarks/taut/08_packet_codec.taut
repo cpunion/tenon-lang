@@ -1,11 +1,12 @@
-// Benchmark 08: 20M @packed + bitfield binary network frame encode/decode
-pub bitfield FrameCtrl : UInt16 {
-    ver   : 4
-    kind  : 4
-    flags : 8
+// Benchmark 08: 20M @ffi.packed + bitfield binary network frame encode/decode
+@bitfield(UInt16)
+pub record FrameCtrl {
+    @bits(4) ver UInt16
+    @bits(4) kind UInt16
+    @bits(8) flags UInt16
 }
 
-@packed
+@ffi.packed
 pub record FrameHdr {
     ctrl        UInt16
     seq         UInt32

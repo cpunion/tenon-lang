@@ -7,14 +7,13 @@
   "use strict";
 
   const TAUT_KEYWORDS = new Set([
-    "pub", "fn", "pure", "async", "await", "test", "let", "var", "const",
-    "type", "record", "enum", "union", "bitfield", "interface", "impl",
-    "for", "in", "if", "else", "match", "while", "loop", "return", "break",
-    "continue", "defer", "discard", "where", "requires", "ensures", "mutate", "ghost", "import",
-    "protocol", "state_machine", "state", "action", "fault", "laws",
-    "invariant", "when", "lock_lattice", "evolution", "forward", "backward",
-    "comptime", "macro", "quote", "unquote", "inout", "extern", "as",
-    "self", "result", "true", "false", "stream", "view", "subscriber"
+    "pub", "fn", "pure", "async", "await", "let", "var", "const",
+    "type", "record", "enum", "union", "interface", "impl",
+    "for", "in", "if", "else", "match", "while", "return", "break",
+    "continue", "defer", "discard", "where", "requires", "ensures", "decreases",
+    "invariant", "mutate", "ghost", "assert", "unsafe", "import", "as",
+    "comptime", "macro", "attr", "quote", "unquote", "inout", "extern", "dyn",
+    "forall", "exists", "old", "self", "result", "true", "false"
   ]);
 
   const TAUT_BUILTIN_TYPES = new Set([
@@ -99,10 +98,14 @@
         continue;
       }
 
-      // Attribute @name or schema version @v1
+      // Attribute @name, dotted @domain.name, or schema version @v1
       if (ch === "@" && i + 1 < n && /[A-Za-z_]/.test(code[i + 1])) {
         let j = i + 1;
         while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
+        while (j + 1 < n && code[j] === "." && /[A-Za-z_]/.test(code[j + 1])) {
+          j += 1;
+          while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
+        }
         out += span("hl-attr", code.slice(i, j));
         i = j;
         expectFnName = false;

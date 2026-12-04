@@ -128,12 +128,6 @@ pub enum Item {
     Bitfield(BitfieldDecl),
     Union(UnionDecl),
     Const(ConstDecl),
-    Evolution(EvolutionDecl),
-    LockLattice(LockLatticeDecl),
-    Protocol(ProtocolDecl),
-    Stream(StreamDecl),
-    View(ViewDecl),
-    Subscriber(SubscriberDecl),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -286,6 +280,27 @@ impl FnDecl {
             .collect()
     }
 
+    /// Returns true if this function is a schema-evolution lens (`@evolve.schema.migration` or carries `@vN` versioned parameter/return types).
+    pub fn is_evolution_lens_fn(&self) -> bool {
+        fn ty_has_version(ty: &TypeExpr) -> bool {
+            match ty {
+                TypeExpr::Named { version, args, .. } => {
+                    version.is_some() || args.iter().any(ty_has_version)
+                }
+                TypeExpr::Dyn { args, .. } => args.iter().any(ty_has_version),
+                TypeExpr::Tuple(ts, _) => ts.iter().any(ty_has_version),
+                TypeExpr::Fn { params, ret, .. } => {
+                    params.iter().any(ty_has_version)
+                        || ret.as_deref().is_some_and(ty_has_version)
+                }
+                TypeExpr::Array { elem, .. } => ty_has_version(elem),
+            }
+        }
+        self.attrs.iter().any(|a| a.name == "evolve.migration")
+            || self.params.iter().any(|p| ty_has_version(&p.ty))
+            || self.ret_ty.as_ref().is_some_and(ty_has_version)
+    }
+
     /// Returns declared effect names from trailing `/ E, io, async` clause on the function signature.
     pub fn declared_effects(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -380,129 +395,6 @@ impl ParamDecl {
             self.ty.clone()
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvolutionFieldPolicy {
-    /// Lens method the clause is attached to (`"up"`, `"down"`, `"reup"`).
-    pub method: String,
-    /// Optional receiver parameter identifier in `allow_loss(recv.field)` / `retain(recv.field)`.
-    pub receiver: Option<String>,
-    /// Dotted field/tuple-index path written in the clause (e.g. `"note"`, `"line.note"`, `"pair.2"`).
-    pub field: String,
-    /// Path segments after the optional receiver (e.g. `["line", "note"]` or `["pair", "2"]`).
-    #[serde(default)]
-    pub path: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EvolutionDecl {
-    pub attrs: Vec<Attr>,
-    pub entity: String,
-    pub from_ver: String,
-    pub to_ver: String,
-    pub policy: Vec<(String, Expr)>,
-    pub archives: Vec<RecordDecl>,
-    pub up: Option<FnDecl>,
-    pub down: Option<FnDecl>,
-    pub retain_fields: Vec<String>,
-    pub allow_loss_fields: Vec<String>,
-    #[serde(default)]
-    pub retain_policies: Vec<EvolutionFieldPolicy>,
-    #[serde(default)]
-    pub allow_loss_policies: Vec<EvolutionFieldPolicy>,
-    pub reup: Option<FnDecl>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LockLatticeDecl {
-    pub is_pub: bool,
-    pub name: String,
-    pub levels: Vec<String>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProtocolVarDecl {
-    #[serde(default)]
-    pub is_ghost: bool,
-    pub name: String,
-    pub ty: TypeExpr,
-    pub init: Expr,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProtocolActionDecl {
-    #[serde(default)]
-    pub attrs: Vec<Attr>,
-    pub name: String,
-    pub is_fault: bool,
-    #[serde(default)]
-    pub expected_invariant: Option<String>,
-    pub guard: Option<Expr>,
-    pub updates: Vec<(String, Expr)>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProtocolDecl {
-    pub attrs: Vec<Attr>,
-    pub is_pub: bool,
-    pub kind: Option<String>,
-    pub name: String,
-    pub type_params: Vec<String>,
-    pub state_vars: Vec<ProtocolVarDecl>,
-    pub actions: Vec<ProtocolActionDecl>,
-    pub fault_actions: Vec<ProtocolActionDecl>,
-    pub invariants: Vec<NamedExpr>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StreamDecl {
-    pub attrs: Vec<Attr>,
-    pub is_pub: bool,
-    pub name: String,
-    pub params: Vec<ParamDecl>,
-    pub item_ty: TypeExpr,
-    pub entries: Vec<(String, Expr)>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ViewDecl {
-    pub attrs: Vec<Attr>,
-    pub is_pub: bool,
-    pub is_reactive: bool,
-    pub name: String,
-    pub params: Vec<ParamDecl>,
-    pub source: Option<String>,
-    pub properties: Vec<(String, Expr)>,
-    pub bounds: Vec<(String, Expr)>,
-    pub body: Option<Block>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SubscriberDecl {
-    pub attrs: Vec<Attr>,
-    pub is_pub: bool,
-    pub name: String,
-    pub params: Vec<ParamDecl>,
-    pub view_name: Option<String>,
-    pub pacing: Vec<(String, Expr)>,
-    pub storage: Vec<(String, Expr)>,
-    pub properties: Vec<(String, Expr)>,
-    pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NamedExpr {
-    pub name: String,
-    pub expr: Expr,
-    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -6,9 +6,9 @@
 
 import std.core.types
 
-@c_src("metal_shim.m")
-@link(framework = "Metal")
-@link(framework = "Foundation")
+@ffi.c_src("metal_shim.m")
+@ffi.link(framework = "Metal")
+@ffi.link(framework = "Foundation")
 extern "C" {
     fn tn_metal_init() Int
     fn tn_metal_device_name_cstr() Ptr[UInt8]
@@ -58,7 +58,7 @@ extern "C" {
     fn tn_metal_plan_free(plan_h Int) Int
 }
 
-/// `@linear` Op-Agnostic Compiled `@gpu_graph` Execution Plan (Static Arena + PGO Auto-Tune + Single-CB + ICB Replay + Async Overlap).
+/// `@linear` Op-Agnostic Compiled `@gpu.graph` Execution Plan (Static Arena + PGO Auto-Tune + Single-CB + ICB Replay + Async Overlap).
 @linear
 pub record GpuGraphPlan {
     handle Int
@@ -111,7 +111,7 @@ impl GpuGraphPlan {
 }
 
 /// Bit-exact 48-byte GPU POD instance descriptor shared across CPU, Metal MSL, and WebGPU WGSL.
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record QuadInstance {
     x        Float32
     y        Float32

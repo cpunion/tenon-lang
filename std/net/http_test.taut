@@ -3,7 +3,8 @@
 import std.text.text
 import std.sync.sync
 
-test fn http_parser_chunked_and_query_params() {
+@test
+fn http_parser_chunked_and_query_params() {
     let raw = "POST /items?limit=25&tag=fast HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
     let parsed = parse_http_request(raw)
     match parsed {
@@ -20,7 +21,8 @@ test fn http_parser_chunked_and_query_params() {
     }
 }
 
-test fn os_reactor_kqueue_readiness_loopback() {
+@test
+fn os_reactor_kqueue_readiness_loopback() {
     let lfd = net_tcp_listen("127.0.0.1:0")
     assert lfd >= 0
     let port = net_tcp_local_port(lfd)
@@ -50,7 +52,8 @@ test fn os_reactor_kqueue_readiness_loopback() {
     net_close(lfd)
 }
 
-test fn http_reactor_server_and_keepalive_client_zero_leaks() {
+@test
+fn http_reactor_server_and_keepalive_client_zero_leaks() {
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
 
@@ -116,7 +119,8 @@ test fn http_reactor_server_and_keepalive_client_zero_leaks() {
     assert served == 12
 }
 
-test fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
+@test
+fn http_multiplexed_c10k_single_thread_concurrent_keepalive() {
     let port_box = atomic_new(0)
     let stop_flag = atomic_new(0)
 

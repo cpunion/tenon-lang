@@ -3,7 +3,7 @@
 //
 // ZERO Python, ZERO PyTorch, ZERO whisper.cpp, ZERO MPSGraph, ZERO external DSP/tokenizer libs:
 //   - Pure-Taut RIFF/WAVE 16-bit PCM loader & 30s reflect padder (`formats/whisper_audio.taut`)
-//   - Pure-Taut Metal `@kernel` GPU Log-Mel Spectrogram (STFT 400-pt + Slaney 80-mel + log10 + norm -> FP16)
+//   - Pure-Taut Metal `@gpu.kernel` GPU Log-Mel Spectrogram (STFT 400-pt + Slaney 80-mel + log10 + norm -> FP16)
 //   - Zero-copy `.safetensors` mmap + single-dispatch GPU F32->F16 weight cast (`VarBuilder.from_safetensors`)
 //   - Whisper Audio Encoder composed as ONE PyTorch-style `Sequential`:
 //       `Conv1d(80->384, s=1) -> GELUExact -> Conv1d(384->384, s=2) -> GELUExact -> WhisperPosAdd -> 4x WhisperEncoderBlock -> LayerNorm`

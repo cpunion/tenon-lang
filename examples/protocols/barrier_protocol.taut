@@ -130,7 +130,7 @@ impl ops.StateMachine for BarrierProtocol {
     type Event = BarrierEvent
     type Rejection = BarrierReject
 
-    @strict_match
+    @verify.strict_match
     pub pure fn step(self, event BarrierEvent) Result[BarrierProtocol, BarrierReject] {
         match event {
             ToolCompletes(tid) => {
@@ -326,7 +326,7 @@ pub pure fn witness_cancelled(s BarrierProtocol) Bool {
 
 // --- Exhaustive Shared-MIR Model Checking Registrations ---
 
-@model_check(
+@verify.model_check(
     init = init_barrier_safe,
     events = barrier_events,
     invariants = [no_partial_tool_results_to_llm, barrier_tracks_unrecorded, waiting_barrier_non_empty],
@@ -337,7 +337,7 @@ pub pure fn witness_cancelled(s BarrierProtocol) Bool {
 )
 pub pure fn verify_barrier_safe() Bool { true }
 
-@model_check(
+@verify.model_check(
     baseline = verify_barrier_safe,
     init = init_barrier_buggy_partial,
     events = barrier_events,
@@ -347,7 +347,7 @@ pub pure fn verify_barrier_safe() Bool { true }
 )
 pub pure fn verify_barrier_partial_emit_bug_caught() Bool { true }
 
-@model_check(
+@verify.model_check(
     init = init_barrier_safe,
     events = barrier_events,
     invariants = [no_partial_tool_results_to_llm],

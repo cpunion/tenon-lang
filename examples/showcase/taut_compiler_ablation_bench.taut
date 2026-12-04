@@ -3,7 +3,7 @@
 //
 // ZERO hand-written Metal kernels! ZERO op-specific shims!
 // 100% of GPU kernels & execution plans below are synthesized by Taut's GENERAL `tile_ir`
-// compiler directly from pure declarative dependent-typed `@gpu_graph` functions, with EVERY
+// compiler directly from pure declarative dependent-typed `@gpu.graph` functions, with EVERY
 // optimization pass individually toggled OFF vs ON and verified numerically against CPU FP64!
 
 import std.core.types
@@ -13,11 +13,11 @@ import std.gpu.tensor
 import std.gpu.metal.gpu
 
 // =========================================================================
-// 8 Pure Declarative Dependent-Typed `@gpu_graph` Workloads (ZERO GPU code!)
+// 8 Pure Declarative Dependent-Typed `@gpu.graph` Workloads (ZERO GPU code!)
 // =========================================================================
 
 // 1. Compute-Bound Dense GEMM (`2048 x 2048 x 2048` FP16 -> 17.18 GFLOPs)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn gemm_2048(
     a tensor.Matrix[2048, 2048, DType = Float16],
     b tensor.Matrix[2048, 2048, DType = Float16],
@@ -26,7 +26,7 @@ pub pure fn gemm_2048(
 }
 
 // 2. General Fused Prefill MLP/FFN (`512 x 2048 -> 8192 -> 2048` FP16, RMSNorm + Dual Gate||Up + SwiGLU + Down + Residual)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn mlp_prefill_512(
     x      tensor.Matrix[512, 2048, DType = Float16],
     nw     tensor.Matrix[1, 2048, DType = Float16],
@@ -43,7 +43,7 @@ pub pure fn mlp_prefill_512(
 }
 
 // 3. Short-Fat Contraction (`32 x 4096 @ 4096 x 512` FP16 — exposes Wave Quantization -> fixed by Stream-K/Split-K!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn short_fat_32(
     a tensor.Matrix[32, 4096, DType = Float16],
     b tensor.Matrix[4096, 512, DType = Float16],
@@ -52,7 +52,7 @@ pub pure fn short_fat_32(
 }
 
 // 4. Bottleneck / MLA / LoRA Matrix Chain (`([512, 256] @ [256, 2048]) @ [2048, 128]` -> Stage 2 E-Graph Reassociation!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn bottleneck_chain(
     x  tensor.Matrix[512, 256, DType = Float16],
     w1 tensor.Matrix[256, 2048, DType = Float16],
@@ -63,7 +63,7 @@ pub pure fn bottleneck_chain(
 }
 
 // 5. Long-Sequence Causal Attention (`S=1024, D=512`, 8 heads x 64d -> AMX FlashAttention-2 vs Lane-Flash vs Naive O(S^2)!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn long_flash_attn(
     q tensor.Matrix[1024, 512, DType = Float16],
     k tensor.Matrix[1024, 512, DType = Float16],
@@ -73,7 +73,7 @@ pub pure fn long_flash_attn(
 }
 
 // 5B. Longer-Sequence Causal Attention (`S=2048, D=512`, 8 heads x 64d -> stresses AMX FlashAttention-2 compute utilization!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn long_flash_attn_2k(
     q tensor.Matrix[2048, 512, DType = Float16],
     k tensor.Matrix[2048, 512, DType = Float16],
@@ -83,7 +83,7 @@ pub pure fn long_flash_attn_2k(
 }
 
 // 6. Memory-Bound `B=1` Decode (`[1, 8192] @ [8192, 8192]` = 128 MB FP16 exceeding M4 Max 48MB SLC -> TRUE DRAM Wall vs Stage 3 MXFP4 34 MB!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn decode_b1_8k(
     x tensor.Matrix[1, 8192, DType = Float16],
     w tensor.Matrix[8192, 8192, DType = Float16],
@@ -91,8 +91,8 @@ pub pure fn decode_b1_8k(
     tensor.tg_matmul(x, w)
 }
 
-// 7. General Non-LLM Training Forward + Compile-Time Reverse-Mode AD (`@gpu_graph("autograd")`, exact SiluBwd VJP fused into MatMul epilogue!)
-@gpu_graph("autograd")
+// 7. General Non-LLM Training Forward + Compile-Time Reverse-Mode AD (`@gpu.graph("autograd")`, exact SiluBwd VJP fused into MatMul epilogue!)
+@gpu.graph("autograd")
 pub pure fn train_mlp_ad(
     x  tensor.Matrix[512, 1024, DType = Float16],
     w1 tensor.Matrix[1024, 2048, DType = Float16],
@@ -104,7 +104,7 @@ pub pure fn train_mlp_ad(
 }
 
 // 8A. Stage 3 Dynamic Ragged Batch (`M=512` padded, 50% real valid tokens!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn ragged_batch_50(
     a tensor.Matrix[512, 1024, DType = Float16],
     b tensor.Matrix[1024, 1024, DType = Float16],
@@ -113,7 +113,7 @@ pub pure fn ragged_batch_50(
 }
 
 // 8B. Stage 3 Structured 75% Block-Sparse GEMM (25% dense `32x32` tiles -> True Compressed BSR-32 + Persistent Work-Stealing!)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn block_sparse_25(
     a tensor.Matrix[1024, 2048, DType = Float16],
     b tensor.Matrix[2048, 2048, DType = Float16],
@@ -608,7 +608,7 @@ fn main() Int {
     bdw.destroy()
 
     // --- 7. Stage 1 Pillar 6: Compile-Time Reverse-Mode AD Training Graph (Exact SiluBwd VJP Fused into MatMul Epilogue!) ---
-    io.println("\n--- [7/8] Compile-Time Reverse-Mode AD Training Graph (`@gpu_graph(\"autograd\")` 512x1024->2048->1024, Exact VJP Fusion!) ---")
+    io.println("\n--- [7/8] Compile-Time Reverse-Mode AD Training Graph (`@gpu.graph(\"autograd\")` 512x1024->2048->1024, Exact VJP Fusion!) ---")
     let tx = synth_f16(512 * 1024, 101, 0.15)
     let tw1 = synth_f16(1024 * 2048, 103, 0.05)
     let tw2 = synth_f16(2048 * 1024, 107, 0.05)

@@ -1,4 +1,4 @@
-//! Declarative Dependent-Type Tensor Dataflow Graph Compiler (`@gpu_graph`).
+//! Declarative Dependent-Type Tensor Dataflow Graph Compiler (`@gpu.graph`).
 //!
 //! Takes pure, declarative, dependent-typed Taut functions operating on `Matrix[R, C, DType]`
 //! (with ZERO manual thread indices, ZERO manual shared memory, ZERO backend-specific code!)
@@ -323,13 +323,13 @@ fn arg_ident(args: &[CallArg], idx: usize) -> Option<String> {
     }
 }
 
-/// Extracts all declarative dependent-typed `@gpu_graph` tensor dataflow functions from `program`,
+/// Extracts all declarative dependent-typed `@gpu.graph` tensor dataflow functions from `program`,
 /// runs automatic horizontal + vertical SRAM + epilogue fusion, and computes physical silicon rooflines!
 pub fn compile_tensor_graphs(program: &Program) -> Vec<CompiledTensorGraph> {
     let mut graphs = Vec::new();
     'functions: for item in &program.items {
         let Item::Fn(f) = item else { continue };
-        if !f.attrs.iter().any(|a| a.name == "gpu_graph") {
+        if !f.attrs.iter().any(|a| a.name == "gpu.graph") {
             continue;
         }
         let mut params = Vec::new();
@@ -1092,12 +1092,12 @@ pub(crate) fn gated_hlo(
 }
 
 /// Compiler Pass 4A: Emits directly executable **Google Cloud TPU / XLA StableHLO MLIR** from a
-/// declarative dependent-typed `@gpu_graph` function (zero hand-written MLIR by the user!).
+/// declarative dependent-typed `@gpu.graph` function (zero hand-written MLIR by the user!).
 pub fn emit_tensor_graph_stablehlo(g: &CompiledTensorGraph) -> String {
     let mut out = String::new();
     let r = &g.roofline;
     out.push_str(&format!(
-        "// Auto-Synthesized by Taut Declarative Tensor Dataflow Compiler (`@gpu_graph {}`)\n\
+        "// Auto-Synthesized by Taut Declarative Tensor Dataflow Compiler (`@gpu.graph {}`)\n\
          // Roofline: FLOPs={:.3}G | Naive={:.2}MB -> Fused={:.2}MB (saved {:.1}%) | AI={:.1} FLOPs/B\n\
          // Schedule: {}\n\
          // Silicon Ceiling T_min: M4_Max={:.4}ms | RTX4090={:.4}ms | TPU_v5e={:.4}ms\n",
@@ -1296,11 +1296,11 @@ fn emit_elementwise_stage(g: &CompiledTensorGraph, node: &DataflowNode, idx: usi
 }
 
 /// Compiler Pass 4B: Emits Roofline-scheduled fused **NVIDIA CUDA C++** kernels from the same
-/// declarative `@gpu_graph` function!
+/// declarative `@gpu.graph` function!
 pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
     let r = &g.roofline;
     let mut out = format!(
-        "// Auto-Synthesized by Taut Declarative Tensor Dataflow Compiler (`@gpu_graph {}`)\n\
+        "// Auto-Synthesized by Taut Declarative Tensor Dataflow Compiler (`@gpu.graph {}`)\n\
          // Roofline: FLOPs={:.3}G | Naive={:.2}MB -> Fused={:.2}MB (saved {:.1}%) | AI={:.1} FLOPs/B\n\
          // Schedule: {}\n\
          // RTX 4090 Silicon Ceiling T_min: {:.4} ms\n",
@@ -1431,11 +1431,11 @@ pub fn emit_tensor_graph_cuda(g: &CompiledTensorGraph) -> String {
 }
 
 /// Compiler Pass 4C: Emits Roofline-scheduled fused **Apple Metal MSL** kernels from the same
-/// declarative `@gpu_graph` function!
+/// declarative `@gpu.graph` function!
 pub fn emit_tensor_graph_msl(g: &CompiledTensorGraph) -> String {
     let r = &g.roofline;
     let mut out = format!(
-        "// Auto-Synthesized by Taut Declarative Tensor Dataflow Compiler (`@gpu_graph {}`)\n\
+        "// Auto-Synthesized by Taut Declarative Tensor Dataflow Compiler (`@gpu.graph {}`)\n\
          // Roofline: FLOPs={:.3}G | Naive={:.2}MB -> Fused={:.2}MB (saved {:.1}%) | AI={:.1} FLOPs/B\n\
          // Schedule: {}\n\
          // Apple M4 Max Silicon Ceiling T_min: {:.4} ms\n",
@@ -1539,7 +1539,7 @@ mod tests {
 
     #[test]
     fn row_bias_uses_the_column_for_both_rows_in_every_exporter() {
-        let src = "@gpu_graph pub fn linear(a Matrix[2,3], w Matrix[3,4], bias Matrix[1,4]) Matrix[2,4] { tg_add(tg_matmul(a,w),bias) }";
+        let src = "@gpu.graph pub fn linear(a Matrix[2,3], w Matrix[3,4], bias Matrix[1,4]) Matrix[2,4] { tg_add(tg_matmul(a,w),bias) }";
         let graphs = compile_tensor_graphs(&taut_syntax::parse(src).unwrap());
         let [g] = graphs.as_slice() else { panic!("expected one graph") };
         assert_eq!((g.return_shape.rows, g.return_shape.cols), (2, 4));
@@ -1559,7 +1559,7 @@ mod tests {
     #[test]
     fn fuses_declarative_dependent_typed_llama3_ffn_to_stablehlo_cuda_and_msl() {
         let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn llama3_ffn(
     x      Matrix[32, 2048, BFloat16],
     nw     Matrix[1, 2048, BFloat16],
@@ -1606,7 +1606,7 @@ pub fn llama3_ffn(
     #[test]
     fn fuses_full_declarative_llama3_gqa_block_int4_to_w4a8_sb8_and_metal() {
         let src = r#"
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub fn llama3_block_w4(
     x      Matrix[1, 2048, DType = BFloat16],
     n1     Matrix[1, 2048, DType = BFloat16],

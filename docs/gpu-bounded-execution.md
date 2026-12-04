@@ -5,7 +5,7 @@
 Declare the global invocation count along each axis. For example, this grid contains two rows of eight invocations.
 
 ```taut
-@kernel(grid_x = 8, grid_y = 2, grid_z = 1)
+@gpu.kernel(grid_x = 8, grid_y = 2, grid_z = 1)
 pub fn clear(inout out List[Float32]) {
     out[gpu_global_id_y() * 8 + gpu_global_id_x()] = 0.0 as Float32
 }
@@ -27,13 +27,13 @@ Export certificates with `taut check --emit-proofs DIR FILE` and replay them wit
 
 ## Automatic hosted Float32 execution
 
-Import `std.gpu.runtime` and `std.gpu.tensor`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu_graph` function can run through both Cranelift JIT and LLVM AOT. For example:
+Import `std.gpu.runtime` and `std.gpu.tensor`. A single-use chain of one or two dense Float32 layers in an ordinary `@gpu.graph` function can run through both Cranelift JIT and LLVM AOT. For example:
 
 ```taut
 import std.gpu.runtime
 import std.gpu.tensor
 
-@gpu_graph
+@gpu.graph
 pub fn two_layer_mlp(
     a tensor.Tensor2D,
     w tensor.Tensor2D,

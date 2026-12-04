@@ -5,6 +5,39 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use taut_syntax::*;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvolutionFieldPolicy {
+    /// Lens method the clause is attached to (`"up"`, `"down"`, `"reup"`).
+    pub method: String,
+    /// Optional receiver parameter identifier in `@evolve.schema.allow_loss(recv.field)` / `@evolve.schema.retain(recv.field)`.
+    pub receiver: Option<String>,
+    /// Dotted field/tuple-index path written in the clause (e.g. `"note"`, `"line.note"`, `"pair.2"`).
+    pub field: String,
+    /// Path segments after the optional receiver (e.g. `["line", "note"]` or `["pair", "2"]`).
+    #[serde(default)]
+    pub path: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvolutionDecl {
+    pub attrs: Vec<Attr>,
+    pub entity: String,
+    pub from_ver: String,
+    pub to_ver: String,
+    pub policy: Vec<(String, Expr)>,
+    pub archives: Vec<RecordDecl>,
+    pub up: Option<FnDecl>,
+    pub down: Option<FnDecl>,
+    pub retain_fields: Vec<String>,
+    pub allow_loss_fields: Vec<String>,
+    #[serde(default)]
+    pub retain_policies: Vec<EvolutionFieldPolicy>,
+    #[serde(default)]
+    pub allow_loss_policies: Vec<EvolutionFieldPolicy>,
+    pub reup: Option<FnDecl>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompatVerdict {
     HotfixCompatible,
@@ -82,27 +115,10 @@ pub fn check_evolution(v1: &Program, v2: &Program) -> EvolutionReport {
     let v1_hash = receipt_hash(v1);
     let v2_hash = receipt_hash(v2);
 
-    // Collect both traditional `evolution` blocks and pure-function `@migration(...)` registrations (ADR-0002 §3).
-    let (v2_attr_evolutions, migration_fn_names, mut frontend_diags) = collect_attr_migrations(v2);
-    let mut v2_evolutions = collect_evolutions(v2);
-    for (ent, ev) in v2_attr_evolutions {
-        if v2_evolutions.contains_key(&ent) {
-            frontend_diags.push(Diagnostic {
-                code: "E0901".into(),
-                message: format!(
-                    "duplicate migration registration for entity `{}` (both `evolution` block and `@migration` pure fn declared)",
-                    ent
-                ),
-                span: ev.span,
-                notes: vec!["keep either an `evolution` block or `@migration(...)` pure functions, not both".into()],
-                counterexample: BTreeMap::new(),
-            });
-        } else {
-            v2_evolutions.insert(ent, ev);
-        }
-    }
+    // Collect pure-function `@evolve.schema.migration(...)` registrations.
+    let (v2_evolutions, migration_fn_names, mut frontend_diags) = collect_attr_migrations(v2);
 
-    // Run the real compiler frontend static checker (`checker.rs`) on `v2` (excluding `@migration`
+    // Run the real compiler frontend static checker (`checker.rs`) on `v2` (excluding `@evolve.schema.migration`
     // functions that reference `T@v1` prior to version rewriting) and on each synthesized lens
     // (`up`/`down`/`reup`), so every helper, `impl`, `const`, `record`, and lens body obeys
     // identical E02xx/E03xx/E05xx rules.
@@ -613,10 +629,27 @@ fn audit_evolution_block_frontend(
         }
     }
 
+    let mut lens_raw_names: BTreeSet<&str> = BTreeSet::new();
+    if let Some(f) = &ev.up {
+        lens_raw_names.insert(f.name.as_str());
+    }
+    if let Some(f) = &ev.down {
+        lens_raw_names.insert(f.name.as_str());
+    }
+    if let Some(f) = &ev.reup {
+        lens_raw_names.insert(f.name.as_str());
+    }
     let mut items: Vec<Item> = v2
         .items
         .iter()
-        .filter(|it| !matches!(it, Item::Evolution(_)))
+        .filter(|it| {
+            !matches!(
+                it,
+                Item::Fn(f)
+                    if lens_raw_names.contains(f.name.as_str())
+                        || f.attrs.iter().any(|a| a.name == "evolve.migration")
+            )
+        })
         .cloned()
         .collect();
     // For evolved enums whose variant sets differ between V1 and V2, merge V1's variants into
@@ -2297,7 +2330,7 @@ fn types_structurally_compatible(
 }
 
 /// Recursively validates that every record and enum variant reachable from `rec` under `defs`
-/// has unique stable field identity slots (`@field(N)` / `@from` / field name).
+/// has unique stable field identity slots (`@evolve.field(N)` / `@evolve.from` / field name).
 /// Runs up front before any compatibility or lens SMT query so duplicate nested slots can never
 /// silently overwrite each other in `index_fields_by_identity`.
 fn validate_schema_slot_uniqueness(
@@ -3135,7 +3168,7 @@ impl<'a> LensEval<'a> {
     /// Constructs paired `(v1_view, v2_view)` symbolic values over the union domain of two
     /// structurally compatible types from V1 and V2. Both views share the exact same underlying
     /// SMT variables for every matched slot while indexing nested records by each version's own
-    /// field names (so renamed/swapped `@field(N)` slots are compared accurately).
+    /// field names (so renamed/swapped `@evolve.field(N)` slots are compared accurately).
     fn fresh_sym_for_union_type(
         &mut self,
         ty1: &TypeExpr,
@@ -5856,7 +5889,7 @@ impl<'a> LensEval<'a> {
                 } else if defs.archives.contains_key(name) {
                     None
                 } else if let Some(rec) = defs.records.get(name) {
-                    let is_evolve = rec.attrs.iter().any(|a| a.name == "evolve");
+                    let is_evolve = rec.attrs.iter().any(|a| a.name == "evolve.schema");
                     if rec.fields.len() == fields.len()
                         && rec
                             .fields
@@ -5870,7 +5903,7 @@ impl<'a> LensEval<'a> {
                         }
                     } else if self.allow_v1_unversioned_records {
                         if let Some(v1_rec) = self.v1_defs.records.get(name) {
-                            if v1_rec.attrs.iter().any(|a| a.name == "evolve") {
+                            if v1_rec.attrs.iter().any(|a| a.name == "evolve.schema") {
                                 self.v1_ver.map(str::to_string)
                             } else {
                                 None
@@ -5889,7 +5922,7 @@ impl<'a> LensEval<'a> {
                     self.v1_defs
                         .records
                         .get(name)
-                        .filter(|r| r.attrs.iter().any(|a| a.name == "evolve"))
+                        .filter(|r| r.attrs.iter().any(|a| a.name == "evolve.schema"))
                         .and_then(|_| self.v1_ver.map(str::to_string))
                 } else {
                     None
@@ -7803,7 +7836,7 @@ impl<'a> LensEval<'a> {
                         (arch.clone(), defs, None)
                     } else if let Some(rec) = defs.records.get(name).filter(|r| lit_exact_match(r))
                     {
-                        let ver_tag = if rec.attrs.iter().any(|a| a.name == "evolve") {
+                        let ver_tag = if rec.attrs.iter().any(|a| a.name == "evolve.schema") {
                             self.v2_ver.map(str::to_string)
                         } else {
                             None
@@ -7816,7 +7849,7 @@ impl<'a> LensEval<'a> {
                             .get(name)
                             .filter(|r| lit_exact_match(r))
                         {
-                            let ver_tag = if rec.attrs.iter().any(|a| a.name == "evolve") {
+                            let ver_tag = if rec.attrs.iter().any(|a| a.name == "evolve.schema") {
                                 self.v1_ver.map(str::to_string)
                             } else {
                                 None
@@ -8816,7 +8849,7 @@ fn verify_lens_core(
         return fail_lens(details, reup_fn.map(|_| false));
     };
 
-    // Reject duplicate `@field(n)` / field identities anywhere in V1, V2, or archive schemas
+    // Reject duplicate `@evolve.field(n)` / field identities anywhere in V1, V2, or archive schemas
     // BEFORE policy resolution or Z3 solving so duplicate slots can never silently shadow fields.
     if let Err(msg) = validate_schema_slot_uniqueness(rec1, v1_defs, "V1") {
         details.push(format!("Schema check FAILED: {msg}"));
@@ -10322,7 +10355,7 @@ fn verify_v2_getput_law(
 }
 
 fn check_capabilities(v1: &Program, v2: &Program) -> Vec<CapabilityCheckResult> {
-    // Collect `@requires_cap("op", "cap")` and `@supports_cap("op", "cap")`
+    // Collect `@evolve.schema.requires_cap("op", "cap")` and `@evolve.schema.supports_cap("op", "cap")`
     let mut reqs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut sups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for prog in [v1, v2] {
@@ -10333,13 +10366,13 @@ fn check_capabilities(v1: &Program, v2: &Program) -> Vec<CapabilityCheckResult> 
                 _ => continue,
             };
             for a in attrs {
-                if a.name == "requires_cap" && a.args.len() >= 2 {
+                if a.name == "evolve.requires_cap" && a.args.len() >= 2 {
                     if let (ExprKind::Str(op), ExprKind::Str(cap)) =
                         (&a.args[0].value.kind, &a.args[1].value.kind)
                     {
                         reqs.entry(op.clone()).or_default().insert(cap.clone());
                     }
-                } else if a.name == "supports_cap" && a.args.len() >= 2 {
+                } else if a.name == "evolve.supports_cap" && a.args.len() >= 2 {
                     if let (ExprKind::Str(op), ExprKind::Str(cap)) =
                         (&a.args[0].value.kind, &a.args[1].value.kind)
                     {
@@ -10364,11 +10397,11 @@ fn check_capabilities(v1: &Program, v2: &Program) -> Vec<CapabilityCheckResult> 
 }
 
 fn field_identity_key(f: &FieldDecl) -> String {
-    // Priority: explicit binary wire `@field(N)` -> explicit rename `@from("old")` / `@alias("old")` -> field name (default)
+    // Priority: explicit binary wire `@evolve.schema.field(N)` -> explicit rename `@evolve.schema.from("old")` / `@evolve.schema.alias("old")` -> field name (default)
     let explicit_slot = f
         .attrs
         .iter()
-        .find(|a| a.name == "field")
+        .find(|a| a.name == "evolve.field")
         .and_then(|a| a.args.first())
         .and_then(|arg| match &arg.value.kind {
             ExprKind::Int(n) => Some(format!("slot#{}", n)),
@@ -10377,7 +10410,7 @@ fn field_identity_key(f: &FieldDecl) -> String {
     let rename_from = f
         .attrs
         .iter()
-        .find(|a| a.name == "from" || a.name == "alias")
+        .find(|a| a.name == "evolve.from" || a.name == "evolve.alias")
         .and_then(|a| a.args.first())
         .and_then(|arg| match &arg.value.kind {
             ExprKind::Str(old) => Some(old.clone()),
@@ -10540,7 +10573,7 @@ fn collect_evolve_records(prog: &Program) -> BTreeMap<String, RecordDecl> {
     let mut map = BTreeMap::new();
     for item in &prog.items {
         if let Item::Record(r) = item {
-            if let Some(attr) = r.attrs.iter().find(|a| a.name == "evolve") {
+            if let Some(attr) = r.attrs.iter().find(|a| a.name == "evolve.schema") {
                 let id = attr
                     .args
                     .first()
@@ -10560,6 +10593,9 @@ fn collect_all_records(prog: &Program) -> BTreeMap<String, RecordDecl> {
     let mut map = BTreeMap::new();
     for item in &prog.items {
         if let Item::Record(r) = item {
+            if r.attrs.iter().any(|a| a.name == "evolve.archive") {
+                continue;
+            }
             map.insert(r.name.clone(), r.clone());
         }
     }
@@ -10576,14 +10612,22 @@ fn collect_enums(prog: &Program) -> BTreeMap<String, EnumDecl> {
     map
 }
 
-fn collect_evolutions(prog: &Program) -> BTreeMap<String, EvolutionDecl> {
-    let mut map = BTreeMap::new();
-    for item in &prog.items {
-        if let Item::Evolution(e) = item {
-            map.insert(e.entity.clone(), e.clone());
+fn expr_dotted_path(expr: &Expr) -> Option<Vec<String>> {
+    match &expr.kind {
+        ExprKind::Str(s) => Some(s.split('.').map(str::to_string).collect()),
+        ExprKind::Ident(s) => Some(vec![s.clone()]),
+        ExprKind::Field { target, field } => {
+            let mut segs = expr_dotted_path(target)?;
+            segs.push(field.clone());
+            Some(segs)
         }
+        ExprKind::TupleIndex { target, index } => {
+            let mut segs = expr_dotted_path(target)?;
+            segs.push(index.to_string());
+            Some(segs)
+        }
+        _ => None,
     }
-    map
 }
 
 fn attr_str_or_ident(expr: &Expr) -> Option<String> {
@@ -10596,10 +10640,13 @@ fn attr_str_or_ident(expr: &Expr) -> Option<String> {
 fn attr_str_list(expr: &Expr) -> Option<Vec<String>> {
     match &expr.kind {
         ExprKind::Str(s) | ExprKind::Ident(s) => Some(vec![s.clone()]),
+        ExprKind::Field { .. } | ExprKind::TupleIndex { .. } => {
+            Some(vec![expr_dotted_path(expr)?.join(".")])
+        }
         ExprKind::List(es) => {
             let mut out = Vec::with_capacity(es.len());
             for e in es {
-                out.push(attr_str_or_ident(e)?);
+                out.push(expr_dotted_path(e)?.join("."));
             }
             Some(out)
         }
@@ -10607,29 +10654,80 @@ fn attr_str_list(expr: &Expr) -> Option<Vec<String>> {
     }
 }
 
-/// Discovers pure-function migration registrations marked with `@migration(...)` (ADR-0002 §3):
+fn build_field_policy(method: &str, raw: &str, param_names: &[String]) -> EvolutionFieldPolicy {
+    let segs: Vec<String> = raw.split('.').map(str::to_string).collect();
+    if segs.len() >= 2 && param_names.iter().any(|p| p == &segs[0]) {
+        let rest = segs[1..].to_vec();
+        EvolutionFieldPolicy {
+            method: method.into(),
+            receiver: Some(segs[0].clone()),
+            field: rest.join("."),
+            path: rest,
+        }
+    } else {
+        EvolutionFieldPolicy {
+            method: method.into(),
+            receiver: None,
+            field: raw.to_string(),
+            path: segs,
+        }
+    }
+}
+
+fn collect_fn_policy_attrs(
+    f: &FnDecl,
+    method: &str,
+    attr_name: &str,
+    out_fields: &mut Vec<String>,
+    out_policies: &mut Vec<EvolutionFieldPolicy>,
+) {
+    let pnames: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+    for attr in &f.attrs {
+        if attr.name != attr_name {
+            continue;
+        }
+        for arg in &attr.args {
+            if let Some(items) = attr_str_list(&arg.value) {
+                for raw in items {
+                    let pol = build_field_policy(method, &raw, &pnames);
+                    out_fields.push(pol.field.clone());
+                    out_policies.push(pol);
+                }
+            }
+        }
+    }
+}
+
+/// Discovers pure-function migration registrations marked with `@evolve.schema.migration(...)`:
 /// ```taut
-/// @migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, reup = reupgrade_order, retain = ["note"])
+/// @evolve.schema.migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, reup = reupgrade_order, retain = ["note"])
 /// pub pure fn upgrade_order(old Order@v1) (Order@v2, Archive) { ... }
 /// ```
 /// Synthesizes canonical `EvolutionDecl` entries checked by the exact same Z3 + frontend engine.
 fn collect_attr_migrations(
     prog: &Program,
 ) -> (BTreeMap<String, EvolutionDecl>, BTreeSet<String>, Vec<Diagnostic>) {
-    let mut evs = BTreeMap::new();
+    let mut evs: BTreeMap<String, EvolutionDecl> = BTreeMap::new();
     let mut mig_fns = BTreeSet::new();
     let mut diags = Vec::new();
 
     let mut all_fns: BTreeMap<String, &FnDecl> = BTreeMap::new();
+    let mut archive_records: Vec<RecordDecl> = Vec::new();
     for item in &prog.items {
-        if let Item::Fn(f) = item {
-            all_fns.insert(f.name.clone(), f);
+        match item {
+            Item::Fn(f) => {
+                all_fns.insert(f.name.clone(), f);
+            }
+            Item::Record(r) if r.attrs.iter().any(|a| a.name == "evolve.archive") => {
+                archive_records.push(r.clone());
+            }
+            _ => {}
         }
     }
 
     for item in &prog.items {
         let Item::Fn(up_fn) = item else { continue };
-        let Some(attr) = up_fn.attrs.iter().find(|a| a.name == "migration") else {
+        let Some(attr) = up_fn.attrs.iter().find(|a| a.name == "evolve.migration") else {
             continue;
         };
         let mut entity: Option<String> = None;
@@ -10639,6 +10737,14 @@ fn collect_attr_migrations(
         let mut reup_name: Option<String> = None;
         let mut retain_fields: Vec<String> = Vec::new();
         let mut allow_loss_fields: Vec<String> = Vec::new();
+        let mut retain_policies: Vec<EvolutionFieldPolicy> = Vec::new();
+        let mut allow_loss_policies: Vec<EvolutionFieldPolicy> = Vec::new();
+        let mut raw_retain_down: Vec<String> = Vec::new();
+        let mut raw_retain_up: Vec<String> = Vec::new();
+        let mut raw_retain_reup: Vec<String> = Vec::new();
+        let mut raw_loss_down: Vec<String> = Vec::new();
+        let mut raw_loss_up: Vec<String> = Vec::new();
+        let mut raw_loss_reup: Vec<String> = Vec::new();
 
         for arg in &attr.args {
             match arg.key.as_deref() {
@@ -10661,14 +10767,34 @@ fn collect_attr_migrations(
                 Some("reup") => {
                     reup_name = attr_str_or_ident(&arg.value);
                 }
-                Some("retain") => {
+                Some("retain") | Some("retain_down") => {
                     if let Some(fs) = attr_str_list(&arg.value) {
-                        retain_fields.extend(fs);
+                        raw_retain_down.extend(fs);
                     }
                 }
-                Some("allow_loss") => {
+                Some("retain_up") => {
                     if let Some(fs) = attr_str_list(&arg.value) {
-                        allow_loss_fields.extend(fs);
+                        raw_retain_up.extend(fs);
+                    }
+                }
+                Some("retain_reup") => {
+                    if let Some(fs) = attr_str_list(&arg.value) {
+                        raw_retain_reup.extend(fs);
+                    }
+                }
+                Some("allow_loss") | Some("allow_loss_down") => {
+                    if let Some(fs) = attr_str_list(&arg.value) {
+                        raw_loss_down.extend(fs);
+                    }
+                }
+                Some("allow_loss_up") => {
+                    if let Some(fs) = attr_str_list(&arg.value) {
+                        raw_loss_up.extend(fs);
+                    }
+                }
+                Some("allow_loss_reup") => {
+                    if let Some(fs) = attr_str_list(&arg.value) {
+                        raw_loss_reup.extend(fs);
                     }
                 }
                 _ => {}
@@ -10686,7 +10812,7 @@ fn collect_attr_migrations(
             diags.push(Diagnostic {
                 code: "E0901".into(),
                 message: format!(
-                    "`@migration` on `{}` requires an `entity = \"RecordName\"` target",
+                    "`@evolve.schema.migration` on `{}` requires an `entity = \"RecordName\"` target",
                     up_fn.name
                 ),
                 span: attr.span,
@@ -10698,7 +10824,7 @@ fn collect_attr_migrations(
         if !up_fn.is_pure {
             diags.push(Diagnostic {
                 code: "E0901".into(),
-                message: format!("`@migration` upgrade function `{}` must be declared `pure fn`", up_fn.name),
+                message: format!("`@evolve.schema.migration` upgrade function `{}` must be declared `pure fn`", up_fn.name),
                 span: up_fn.span,
                 notes: vec![],
                 counterexample: BTreeMap::new(),
@@ -10715,7 +10841,7 @@ fn collect_attr_migrations(
                     Some(df) => {
                         diags.push(Diagnostic {
                             code: "E0901".into(),
-                            message: format!("`@migration` downgrade function `{}` must be declared `pure fn`", dn),
+                            message: format!("`@evolve.schema.migration` downgrade function `{}` must be declared `pure fn`", dn),
                             span: df.span,
                             notes: vec![],
                             counterexample: BTreeMap::new(),
@@ -10725,7 +10851,7 @@ fn collect_attr_migrations(
                     None => {
                         diags.push(Diagnostic {
                             code: "E0901".into(),
-                            message: format!("`@migration` references unknown `down` function `{}`", dn),
+                            message: format!("`@evolve.schema.migration` references unknown `down` function `{}`", dn),
                             span: attr.span,
                             notes: vec![],
                             counterexample: BTreeMap::new(),
@@ -10745,7 +10871,7 @@ fn collect_attr_migrations(
                     Some(rf) => {
                         diags.push(Diagnostic {
                             code: "E0901".into(),
-                            message: format!("`@migration` reup function `{}` must be declared `pure fn`", rn),
+                            message: format!("`@evolve.schema.migration` reup function `{}` must be declared `pure fn`", rn),
                             span: rf.span,
                             notes: vec![],
                             counterexample: BTreeMap::new(),
@@ -10755,7 +10881,7 @@ fn collect_attr_migrations(
                     None => {
                         diags.push(Diagnostic {
                             code: "E0901".into(),
-                            message: format!("`@migration` references unknown `reup` function `{}`", rn),
+                            message: format!("`@evolve.schema.migration` references unknown `reup` function `{}`", rn),
                             span: attr.span,
                             notes: vec![],
                             counterexample: BTreeMap::new(),
@@ -10767,24 +10893,68 @@ fn collect_attr_migrations(
             None => None,
         };
 
-        let retain_policies: Vec<EvolutionFieldPolicy> = retain_fields
-            .iter()
-            .map(|f| EvolutionFieldPolicy {
-                method: "down".into(),
-                receiver: None,
-                field: f.clone(),
-                path: f.split('.').map(str::to_string).collect(),
-            })
-            .collect();
-        let allow_loss_policies: Vec<EvolutionFieldPolicy> = allow_loss_fields
-            .iter()
-            .map(|f| EvolutionFieldPolicy {
-                method: "down".into(),
-                receiver: None,
-                field: f.clone(),
-                path: f.split('.').map(str::to_string).collect(),
-            })
-            .collect();
+        let up_pnames: Vec<String> = up_fn.params.iter().map(|p| p.name.clone()).collect();
+        let down_pnames: Vec<String> = down_fn
+            .as_ref()
+            .map(|f| f.params.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+        let reup_pnames: Vec<String> = reup_fn
+            .as_ref()
+            .map(|f| f.params.iter().map(|p| p.name.clone()).collect())
+            .unwrap_or_default();
+
+        for raw in raw_retain_up {
+            let pol = build_field_policy("up", &raw, &up_pnames);
+            retain_fields.push(pol.field.clone());
+            retain_policies.push(pol);
+        }
+        for raw in raw_retain_down {
+            let pol = build_field_policy("down", &raw, &down_pnames);
+            retain_fields.push(pol.field.clone());
+            retain_policies.push(pol);
+        }
+        for raw in raw_retain_reup {
+            let pol = build_field_policy("reup", &raw, &reup_pnames);
+            retain_fields.push(pol.field.clone());
+            retain_policies.push(pol);
+        }
+        for raw in raw_loss_up {
+            let pol = build_field_policy("up", &raw, &up_pnames);
+            allow_loss_fields.push(pol.field.clone());
+            allow_loss_policies.push(pol);
+        }
+        for raw in raw_loss_down {
+            let pol = build_field_policy("down", &raw, &down_pnames);
+            allow_loss_fields.push(pol.field.clone());
+            allow_loss_policies.push(pol);
+        }
+        for raw in raw_loss_reup {
+            let pol = build_field_policy("reup", &raw, &reup_pnames);
+            allow_loss_fields.push(pol.field.clone());
+            allow_loss_policies.push(pol);
+        }
+
+        collect_fn_policy_attrs(up_fn, "up", "evolve.retain", &mut retain_fields, &mut retain_policies);
+        collect_fn_policy_attrs(up_fn, "up", "evolve.allow_loss", &mut allow_loss_fields, &mut allow_loss_policies);
+        if let Some(df) = &down_fn {
+            collect_fn_policy_attrs(df, "down", "evolve.retain", &mut retain_fields, &mut retain_policies);
+            collect_fn_policy_attrs(df, "down", "evolve.allow_loss", &mut allow_loss_fields, &mut allow_loss_policies);
+        }
+        if let Some(rf) = &reup_fn {
+            collect_fn_policy_attrs(rf, "reup", "evolve.retain", &mut retain_fields, &mut retain_policies);
+            collect_fn_policy_attrs(rf, "reup", "evolve.allow_loss", &mut allow_loss_fields, &mut allow_loss_policies);
+        }
+
+        if evs.contains_key(&entity) {
+            diags.push(Diagnostic {
+                code: "E0901".into(),
+                message: format!("duplicate `@evolve.schema.migration` registration for entity `{}`", entity),
+                span: attr.span,
+                notes: vec!["declare only one `@evolve.schema.migration` per entity".into()],
+                counterexample: BTreeMap::new(),
+            });
+            continue;
+        }
 
         evs.insert(
             entity.clone(),
@@ -10794,7 +10964,7 @@ fn collect_attr_migrations(
                 from_ver,
                 to_ver,
                 policy: Vec::new(),
-                archives: Vec::new(),
+                archives: archive_records.clone(),
                 up: Some(up_fn.clone()),
                 down: down_fn,
                 retain_fields,
@@ -10996,29 +11166,31 @@ mod tests {
         loss: &[String],
     ) -> LensVerification {
         let statements = |old: &str, new: &str, pure: bool| {
-            let prefix = if pure { "pub pure fn " } else { "" };
-            let rules = if pure {
-                String::new()
-            } else {
-                retain
-                    .iter()
-                    .map(|f| format!(" retain(n.{f})"))
-                    .chain(loss.iter().map(|f| format!(" allow_loss(n.{f})")))
-                    .collect()
-            };
+            let mut mig_attr = String::new();
+            let mut down_attrs = String::new();
+            if !pure {
+                let reup_kv = if reup.is_some() { ", reup = reup" } else { "" };
+                mig_attr = format!(
+                    "@evolve.migration(entity = \"E\", from = \"v1\", to = \"v2\", down = down{reup_kv})\n"
+                );
+                for f in retain {
+                    down_attrs.push_str(&format!("@evolve.retain(n.{f})\n"));
+                }
+                for f in loss {
+                    down_attrs.push_str(&format!("@evolve.allow_loss(n.{f})\n"));
+                }
+            }
             let mut fns = format!(
-                "{prefix}up(o {old}) {new} {{ {up} }}
-                {prefix}down(n {new}) {old}{rules} {{ {down} }}"
+                "{mig_attr}pub pure fn up(o {old}) {new} {{ {up} }}\n{down_attrs}pub pure fn down(n {new}) {old} {{ {down} }}"
             );
             if let Some((args, body)) = reup {
-                fns.push_str(&format!(" {prefix}reup(o {old}{args}) {new} {{ {body} }}"));
+                fns.push_str(&format!("\npub pure fn reup(o {old}{args}) {new} {{ {body} }}"));
             }
             fns.replace("OLD", old).replace("NEW", new)
         };
-        let old = parse(&format!("@evolve(\"E\") pub record E {{ {old_fields} }}")).unwrap();
+        let old = parse(&format!("@evolve.schema(\"E\") pub record E {{ {old_fields} }}")).unwrap();
         let new = parse(&format!(
-            "@evolve(\"E\") pub record E {{ {new_fields} }}
-            {helpers} evolution E: v1 <-> v2 {{ {} }}",
+            "@evolve.schema(\"E\") pub record E {{ {new_fields} }}\n{helpers}\n{}",
             statements("E@v1", "E@v2", false)
         ))
         .unwrap();
@@ -11064,7 +11236,7 @@ mod tests {
     #[test]
     fn migration_keeps_machine_integer_width() {
         let schema =
-            |ty: &str| parse(&format!("@evolve(\"E\") pub record E {{ value {ty} }}")).unwrap();
+            |ty: &str| parse(&format!("@evolve.schema(\"E\") pub record E {{ value {ty} }}")).unwrap();
         assert!(!check_evolution(&schema("Int64"), &schema("Int8")).safe_to_release);
         assert!(check_evolution(&schema("Int"), &schema("Int64")).safe_to_release);
         for (domain, valid) in [("self == 256", false), ("self >= 0 && self <= 255", true)] {
@@ -11124,9 +11296,9 @@ mod tests {
             assert_eq!(lens.totality_proved, ok, "{lens:?}");
         }
         let helper = "pure fn f(x Int) Bool requires x != 3 { true }";
-        let v1 = parse("@evolve(\"E\") pub record E { value Int }").unwrap();
+        let v1 = parse("@evolve.schema(\"E\") pub record E { value Int }").unwrap();
         let v2 = parse(&format!(
-            "{helper} @evolve(\"E\") pub record E {{ value Int where f(self) }}"
+            "{helper} @evolve.schema(\"E\") pub record E {{ value Int where f(self) }}"
         ))
         .unwrap();
         assert!(!check_evolution(&v1, &v2).safe_to_release);
@@ -11218,9 +11390,9 @@ mod tests {
     fn rejects_missing_archive_lossy_rollback_with_zero_counterexample() {
         let v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
+    @evolve.field(1) amount Int64 where self >= 0
 }
 "#,
         )
@@ -11229,34 +11401,31 @@ pub record Order {
         // Exact ADR-0002 counterexample: `up` maps 0 -> 1 but omits the archive (`None` in both branches).
         let v2_lossy = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self > 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1, note = None }, None)
         } else {
             (Order@v2 { amount = old.amount, note = None }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1
-        retain(new.note)
-    {
+@evolve.retain(new.note)
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11289,9 +11458,9 @@ evolution Order: v1 <-> v2 {
     fn rejects_wrong_archive_payload_and_checks_archive_invariants() {
         let v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
+    @evolve.field(1) amount Int64 where self >= 0
 }
 "#,
         )
@@ -11300,31 +11469,29 @@ pub record Order {
         // Case A: archive has `where self == 0` and `up` writes `original_amount = 99` -> fails BOTH Law 1 and Law 2!
         let v2_bad_arch_inv = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1 }, Some(LegacyZero { original_amount = 99 }))
         } else {
             (Order@v2 { amount = old.amount }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11338,31 +11505,29 @@ evolution Order: v1 <-> v2 {
         // Case B: unconstrained archive field, `up` still stores wrong value `99` -> Law 1 passes, Law 2 catches `amount = 0`!
         let v2_bad_arch_rt = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1 }, Some(LegacyZero { original_amount = 99 }))
         } else {
             (Order@v2 { amount = old.amount }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11378,7 +11543,7 @@ evolution Order: v1 <-> v2 {
     fn checks_all_fields_renamed_fields_and_arbitrary_param_names() {
         let v1 = parse(
             r#"
-@evolve("billing.Invoice")
+@evolve.schema("billing.Invoice")
 pub record Invoice {
     id    Int64
     total Int64 where self >= 0
@@ -11390,32 +11555,30 @@ pub record Invoice {
         // Positive control: non-"amount" renamed field + extra `id` field + custom param names `src`/`dst`/`saved`.
         let v2_ok = parse(
             r#"
-@evolve("billing.Invoice")
+@evolve.schema("billing.Invoice")
 pub record Invoice {
     id Int64
-    @from("total") total_cents Int64 where self > 0
+    @evolve.from("total") total_cents Int64 where self > 0
 }
 
-evolution Invoice: v1 <-> v2 {
-    archive ZeroTotal {
+@evolve.archive
+pub record ZeroTotal {
         orig Int64 where self == 0
     }
-
-    up(src Invoice@v1) (Invoice@v2, Option[ZeroTotal]) {
+@evolve.migration(entity = "Invoice", from = "v1", to = "v2", down = down)
+pub pure fn up(src Invoice@v1) (Invoice@v2, Option[ZeroTotal]) {
         if src.total == 0 {
             (Invoice@v2 { id = src.id, total_cents = 1 }, Some(ZeroTotal { orig = src.total }))
         } else {
             (Invoice@v2 { id = src.id, total_cents = src.total }, None)
         }
     }
-
-    down(dst Invoice@v2, saved Option[ZeroTotal]) Invoice@v1 {
+pub pure fn down(dst Invoice@v2, saved Option[ZeroTotal]) Invoice@v1 {
         match saved {
             Some(z) if dst.total_cents == 1 => Invoice@v1 { id = dst.id, total = z.orig }
             _ => Invoice@v1 { id = dst.id, total = dst.total_cents }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11427,32 +11590,30 @@ evolution Invoice: v1 <-> v2 {
         // Negative control: `up()` corrupts `id = 0` while `total_cents` round-trips cleanly!
         let v2_corrupt_id = parse(
             r#"
-@evolve("billing.Invoice")
+@evolve.schema("billing.Invoice")
 pub record Invoice {
     id Int64
-    @from("total") total_cents Int64 where self > 0
+    @evolve.from("total") total_cents Int64 where self > 0
 }
 
-evolution Invoice: v1 <-> v2 {
-    archive ZeroTotal {
+@evolve.archive
+pub record ZeroTotal {
         orig Int64 where self == 0
     }
-
-    up(src Invoice@v1) (Invoice@v2, Option[ZeroTotal]) {
+@evolve.migration(entity = "Invoice", from = "v1", to = "v2", down = down)
+pub pure fn up(src Invoice@v1) (Invoice@v2, Option[ZeroTotal]) {
         if src.total == 0 {
             (Invoice@v2 { id = 0, total_cents = 1 }, Some(ZeroTotal { orig = src.total }))
         } else {
             (Invoice@v2 { id = 0, total_cents = src.total }, None)
         }
     }
-
-    down(dst Invoice@v2, saved Option[ZeroTotal]) Invoice@v1 {
+pub pure fn down(dst Invoice@v2, saved Option[ZeroTotal]) Invoice@v1 {
         match saved {
             Some(z) if dst.total_cents == 1 => Invoice@v1 { id = dst.id, total = z.orig }
             _ => Invoice@v1 { id = dst.id, total = dst.total_cents }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11471,9 +11632,9 @@ evolution Invoice: v1 <-> v2 {
     fn respects_match_arm_order_exhaustiveness_and_widening_broken_lens() {
         let v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
+    @evolve.field(1) amount Int64 where self >= 0
 }
 "#,
         )
@@ -11482,31 +11643,29 @@ pub record Order {
         // Swapped match arms: wildcard `_` comes BEFORE `Some(a)` -> `Some(a)` is dead -> loses 0!
         let v2_swapped = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1 }, Some(LegacyZero { original_amount = old.amount }))
         } else {
             (Order@v2 { amount = old.amount }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             _ => Order@v1 { amount = new.amount }
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11519,30 +11678,28 @@ evolution Order: v1 <-> v2 {
         // Widening schema with a BROKEN declared lens (missing `retain(new.note)`) MUST NOT pass!
         let v1_strict = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 "#,
         )
         .unwrap();
         let v2_wide_broken_lens = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self >= 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
-evolution Order: v1 <-> v2 {
-    up(old Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) Order@v2 {
         Order@v2 { amount = old.amount, note = None }
     }
-
-    down(new Order@v2) Order@v1 {
+pub pure fn down(new Order@v2) Order@v1 {
         Order@v1 { amount = new.amount }
     }
-}
 "#,
         )
         .unwrap();
@@ -11558,9 +11715,9 @@ evolution Order: v1 <-> v2 {
     fn verifies_option_a_reup_retains_new_fields_and_preserves_v1_writes() {
         let v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
+    @evolve.field(1) amount Int64 where self >= 0
 }
 "#,
         )
@@ -11569,44 +11726,38 @@ pub record Order {
         // Positive control: `reup` preserves BOTH `retained_note` (Option[Text]) AND v1's updated `current.amount`!
         let v2_good_reup = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self > 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1, note = None }, Some(LegacyZero { original_amount = old.amount }))
         } else {
             (Order@v2 { amount = old.amount, note = None }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1
-        retain(new.note)
-    {
+@evolve.retain(new.note)
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-
-    reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero])
-        (Order@v2, Option[LegacyZero])
-    {
+pub pure fn reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero]) (Order@v2, Option[LegacyZero]) {
         if current.amount == 0 {
             (Order@v2 { amount = 1, note = retained_note }, Some(LegacyZero { original_amount = current.amount }))
         } else {
             (Order@v2 { amount = current.amount, note = retained_note }, None)
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11618,44 +11769,38 @@ evolution Order: v1 <-> v2 {
         // Negative control 1: `reup` silently drops `retained_note` (sets `note = None`)!
         let v2_drops_note = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self > 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1, note = None }, Some(LegacyZero { original_amount = old.amount }))
         } else {
             (Order@v2 { amount = old.amount, note = None }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1
-        retain(new.note)
-    {
+@evolve.retain(new.note)
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-
-    reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero])
-        (Order@v2, Option[LegacyZero])
-    {
+pub pure fn reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero]) (Order@v2, Option[LegacyZero]) {
         if current.amount == 0 {
             (Order@v2 { amount = 1, note = None }, Some(LegacyZero { original_amount = current.amount }))
         } else {
             (Order@v2 { amount = current.amount, note = None }, None)
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11669,40 +11814,34 @@ evolution Order: v1 <-> v2 {
         // Negative control 2: `reup` clobbers v1's updated `amount = 5` back to `1`!
         let v2_clobbers_v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self > 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1, note = None }, Some(LegacyZero { original_amount = old.amount }))
         } else {
             (Order@v2 { amount = old.amount, note = None }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1
-        retain(new.note)
-    {
+@evolve.retain(new.note)
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-
-    reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero])
-        (Order@v2, Option[LegacyZero])
-    {
+pub pure fn reup(current Order@v1, retained_note Option[Text], prev_arch Option[LegacyZero]) (Order@v2, Option[LegacyZero]) {
         (Order@v2 { amount = 1, note = retained_note }, Some(LegacyZero { original_amount = 0 }))
     }
-}
 "#,
         )
         .unwrap();
@@ -11816,9 +11955,9 @@ pub pure fn downgrade(cur OrderV2, mark Archive) OrderV1 {
     fn fails_closed_on_unencodable_predicate_and_div_by_zero_in_lens() {
         let v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
+    @evolve.field(1) amount Int64 where self >= 0
 }
 "#,
         )
@@ -11827,20 +11966,18 @@ pub record Order {
         // Division by `old.amount` in `up` when `old.amount == 0` -> MUST fail Law 1!
         let v2_div0 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 
-evolution Order: v1 <-> v2 {
-    up(old Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) Order@v2 {
         Order@v2 { amount = 10 / old.amount }
     }
-
-    down(new Order@v2) Order@v1 {
+pub pure fn down(new Order@v2) Order@v1 {
         Order@v1 { amount = new.amount }
     }
-}
 "#,
         )
         .unwrap();
@@ -11853,9 +11990,9 @@ evolution Order: v1 <-> v2 {
         // Undefined predicate function in v2 -> MUST fail closed (NOT silently drop predicate)!
         let v2_undef_pred = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where unknown_validator(self)
+    @evolve.field(1) amount Int64 where unknown_validator(self)
 }
 "#,
         )
@@ -11870,32 +12007,30 @@ pub record Order {
         // `None` arm BEFORE `Some(a)` arm in `down()` is valid and MUST pass!
         let v2_none_first = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 
-evolution Order: v1 <-> v2 {
-    archive LegacyZero {
+@evolve.archive
+pub record LegacyZero {
         original_amount Int64 where self == 0
     }
-
-    up(old Order@v1) (Order@v2, Option[LegacyZero]) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(old Order@v1) (Order@v2, Option[LegacyZero]) {
         if old.amount == 0 {
             (Order@v2 { amount = 1 }, Some(LegacyZero { original_amount = old.amount }))
         } else {
             (Order@v2 { amount = old.amount }, None)
         }
     }
-
-    down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
+pub pure fn down(new Order@v2, arch Option[LegacyZero]) Order@v1 {
         match arch {
             None => Order@v1 { amount = new.amount }
             Some(a) if new.amount == 1 => Order@v1 { amount = a.original_amount }
             _ => Order@v1 { amount = new.amount }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -11912,9 +12047,9 @@ pub enum Mode {
     Current,
 }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 "#,
         )
@@ -11928,9 +12063,9 @@ pub enum Mode {
     Current,
 }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 "#,
         )
@@ -11959,20 +12094,18 @@ pub enum Mode {
     Current,
 }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 
-evolution Item: v1 <-> v2 {
-    up(old Item@v1) Item@v2 {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(old Item@v1) Item@v2 {
         Item@v2 { mode = Mode.Current }
     }
-
-    down(new Item@v2) Item@v1 {
+pub pure fn down(new Item@v2) Item@v1 {
         Item@v1 { mode = Mode.Current }
     }
-}
 "#,
         )
         .unwrap();
@@ -12003,20 +12136,18 @@ pub enum Mode {
     Current,
 }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 
-evolution Item: v1 <-> v2 {
-    up(old Item@v1) Item@v2 {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(old Item@v1) Item@v2 {
         Item@v2 { mode = old.mode }
     }
-
-    down(new Item@v2) Item@v1 {
+pub pure fn down(new Item@v2) Item@v1 {
         Item@v1 { mode = new.mode }
     }
-}
 "#,
         )
         .unwrap();
@@ -12040,30 +12171,28 @@ pub enum Mode {
     Current,
 }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 
-evolution Item: v1 <-> v2 {
-    archive WasLegacy {
+@evolve.archive
+pub record WasLegacy {
         preserved Bool where self == true
     }
-
-    up(old Item@v1) (Item@v2, Option[WasLegacy]) {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(old Item@v1) (Item@v2, Option[WasLegacy]) {
         match old.mode {
             Legacy => (Item@v2 { mode = Mode.Current }, Some(WasLegacy { preserved = true }))
             Current => (Item@v2 { mode = Mode.Current }, None)
         }
     }
-
-    down(new Item@v2, arch Option[WasLegacy]) Item@v1 {
+pub pure fn down(new Item@v2, arch Option[WasLegacy]) Item@v1 {
         match arch {
             Some(_) => Item@v1 { mode = Mode.Legacy }
             None => Item@v1 { mode = new.mode }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -12081,9 +12210,9 @@ evolution Item: v1 <-> v2 {
     fn p0_2_nested_refinements_in_option_and_unmodeled_payloads() {
         let v1 = parse(
             r#"
-@evolve("cfg.Box")
+@evolve.schema("cfg.Box")
 pub record Box {
-    @field(1) id Int64 where self >= 0
+    @evolve.field(1) id Int64 where self >= 0
 }
 "#,
         )
@@ -12094,23 +12223,20 @@ pub record Box {
                 r#"
 pub type Positive = Int64 where self > 0
 
-@evolve("cfg.Box")
+@evolve.schema("cfg.Box")
 pub record Box {{
-    @field(1) id Int64 where self >= 0
-    @field(2) x  Option[Positive] = None
+    @evolve.field(1) id Int64 where self >= 0
+    @evolve.field(2) x  Option[Positive] = None
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(old Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(old Box@v1) Box@v2 {{
         Box@v2 {{ id = old.id, x = {x_expr} }}
     }}
-
-    down(new Box@v2) Box@v1
-        retain(new.x)
-    {{
+@evolve.retain(new.x)
+pub pure fn down(new Box@v2) Box@v1 {{
         Box@v1 {{ id = new.id }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -12154,23 +12280,20 @@ evolution Box: v1 <-> v2 {{
         for unmodeled_ty in ["Option[Float64]", "Option[List[Int64]]"] {
             let v2_unmodeled = parse(&format!(
                 r#"
-@evolve("cfg.Box")
+@evolve.schema("cfg.Box")
 pub record Box {{
-    @field(1) id Int64 where self >= 0
-    @field(2) x  {unmodeled_ty} = None
+    @evolve.field(1) id Int64 where self >= 0
+    @evolve.field(2) x  {unmodeled_ty} = None
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(old Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(old Box@v1) Box@v2 {{
         Box@v2 {{ id = old.id, x = None }}
     }}
-
-    down(new Box@v2) Box@v1
-        retain(new.x)
-    {{
+@evolve.retain(new.x)
+pub pure fn down(new Box@v2) Box@v1 {{
         Box@v1 {{ id = new.id }}
     }}
-}}
 "#
             ))
             .unwrap();
@@ -12191,9 +12314,9 @@ evolution Box: v1 <-> v2 {{
         // Without lens: narrowing `Option[Int64]` -> `Option[Positive]` MUST be `NarrowingBreaking`!
         let v1_opt = parse(
             r#"
-@evolve("cfg.Opt")
+@evolve.schema("cfg.Opt")
 pub record Opt {
-    @field(1) x Option[Int64]
+    @evolve.field(1) x Option[Int64]
 }
 "#,
         )
@@ -12201,9 +12324,9 @@ pub record Opt {
         let v2_opt = parse(
             r#"
 pub type Positive = Int64 where self > 0
-@evolve("cfg.Opt")
+@evolve.schema("cfg.Opt")
 pub record Opt {
-    @field(1) x Option[Positive]
+    @evolve.field(1) x Option[Positive]
 }
 "#,
         )
@@ -12329,15 +12452,14 @@ pub pure fn reup(cur Other, retained_note Option[Text]) V2 {
         );
 
         // Evolution block with wrong parameter type (`up(old Other)`) MUST also fail cleanly!
-        let v1_evo = parse("@evolve(\"E\") pub record E { value Int64 where self >= 0 }").unwrap();
+        let v1_evo = parse("@evolve.schema(\"E\") pub record E { value Int64 where self >= 0 }").unwrap();
         let v2_evo_bad_sig = parse(
             r#"
 pub record Other { value Int64 where self >= 5 }
-@evolve("E") pub record E { value Int64 where self >= 5 }
-evolution E: v1 <-> v2 {
-    up(old Other) E@v2 { E@v2 { value = old.value } }
-    down(new E@v2) E@v1 { E@v1 { value = new.value } }
-}
+@evolve.schema("E") pub record E { value Int64 where self >= 5 }
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(old Other) E@v2 { E@v2 { value = old.value } }
+pub pure fn down(new E@v2) E@v1 { E@v1 { value = new.value } }
 "#,
         )
         .unwrap();
@@ -12363,9 +12485,9 @@ pub enum Sensor {
     Reading { value Int },
 }
 
-@evolve("iot.Sample")
+@evolve.schema("iot.Sample")
 pub record Sample {
-    @field(1) s Sensor
+    @evolve.field(1) s Sensor
 }
 "#,
         )
@@ -12378,9 +12500,9 @@ pub enum Sensor {
     Reading { value Int } where value > 0,
 }
 
-@evolve("iot.Sample")
+@evolve.schema("iot.Sample")
 pub record Sample {
-    @field(1) s Sensor
+    @evolve.field(1) s Sensor
 }
 "#,
         )
@@ -12405,19 +12527,18 @@ pub enum Sensor {
     Reading { value Int } where value > 0,
 }
 
-@evolve("iot.Sample")
+@evolve.schema("iot.Sample")
 pub record Sample {
-    @field(1) s Sensor
+    @evolve.field(1) s Sensor
 }
 
-evolution Sample: v1 <-> v2 {
-    up(old Sample@v1) Sample@v2 {
+@evolve.migration(entity = "Sample", from = "v1", to = "v2", down = down)
+pub pure fn up(old Sample@v1) Sample@v2 {
         Sample@v2 { s = old.s }
     }
-    down(new Sample@v2) Sample@v1 {
+pub pure fn down(new Sample@v2) Sample@v1 {
         Sample@v1 { s = new.s }
     }
-}
 "#,
         )
         .unwrap();
@@ -12437,17 +12558,17 @@ pub enum Sensor {
     Reading { value Int } where value > 0,
 }
 
-@evolve("iot.Sample")
+@evolve.schema("iot.Sample")
 pub record Sample {
-    @field(1) s Sensor
+    @evolve.field(1) s Sensor
 }
 
-evolution Sample: v1 <-> v2 {
-    archive NonPosReading {
+@evolve.archive
+pub record NonPosReading {
         orig Int where self <= 0
     }
-
-    up(old Sample@v1) (Sample@v2, Option[NonPosReading]) {
+@evolve.migration(entity = "Sample", from = "v1", to = "v2", down = down)
+pub pure fn up(old Sample@v1) (Sample@v2, Option[NonPosReading]) {
         match old.s {
             Reading(v) => {
                 if v <= 0 {
@@ -12458,8 +12579,7 @@ evolution Sample: v1 <-> v2 {
             }
         }
     }
-
-    down(new Sample@v2, arch Option[NonPosReading]) Sample@v1 {
+pub pure fn down(new Sample@v2, arch Option[NonPosReading]) Sample@v1 {
         match new.s {
             Reading(v) => match arch {
                 Some(a) if v == 1 => Sample@v1 { s = Reading(a.orig) }
@@ -12467,7 +12587,6 @@ evolution Sample: v1 <-> v2 {
             }
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -12485,10 +12604,10 @@ evolution Sample: v1 <-> v2 {
             r#"
 pub enum Void {}
 
-@evolve("cfg.Rec")
+@evolve.schema("cfg.Rec")
 pub record Rec {
-    @field(1) val    Int
-    @field(2) marker Option[Void]
+    @evolve.field(1) val    Int
+    @evolve.field(2) marker Option[Void]
 }
 "#,
         )
@@ -12499,10 +12618,10 @@ pub record Rec {
             r#"
 pub enum Void {}
 
-@evolve("cfg.Rec")
+@evolve.schema("cfg.Rec")
 pub record Rec {
-    @field(1) val    Int where self > 0
-    @field(2) marker Option[Void]
+    @evolve.field(1) val    Int where self > 0
+    @evolve.field(2) marker Option[Void]
 }
 "#,
         )
@@ -12534,20 +12653,19 @@ pub record Rec {
             r#"
 pub enum Void {}
 
-@evolve("cfg.Rec")
+@evolve.schema("cfg.Rec")
 pub record Rec {
-    @field(1) val    Int where self > 0
-    @field(2) marker Option[Void]
+    @evolve.field(1) val    Int where self > 0
+    @evolve.field(2) marker Option[Void]
 }
 
-evolution Rec: v1 <-> v2 {
-    up(old Rec@v1) Rec@v2 {
+@evolve.migration(entity = "Rec", from = "v1", to = "v2", down = down)
+pub pure fn up(old Rec@v1) Rec@v2 {
         Rec@v2 { val = 1, marker = None }
     }
-    down(new Rec@v2) Rec@v1 {
+pub pure fn down(new Rec@v2) Rec@v1 {
         Rec@v1 { val = 1, marker = None }
     }
-}
 "#,
         )
         .unwrap();
@@ -12570,10 +12688,10 @@ evolution Rec: v1 <-> v2 {
             r#"
 pub enum Void {}
 
-@evolve("cfg.Res")
+@evolve.schema("cfg.Res")
 pub record Res {
-    @field(1) val Int
-    @field(2) r   Result[Void, Int]
+    @evolve.field(1) val Int
+    @evolve.field(2) r   Result[Void, Int]
 }
 "#,
         )
@@ -12582,10 +12700,10 @@ pub record Res {
             r#"
 pub enum Void {}
 
-@evolve("cfg.Res")
+@evolve.schema("cfg.Res")
 pub record Res {
-    @field(1) val Int where self > 0
-    @field(2) r   Result[Void, Int]
+    @evolve.field(1) val Int where self > 0
+    @evolve.field(2) r   Result[Void, Int]
 }
 "#,
         )
@@ -12606,9 +12724,9 @@ pub record Payload {
     v Int
 }
 
-@evolve("msg.Envelope")
+@evolve.schema("msg.Envelope")
 pub record Envelope {
-    @field(1) p Payload
+    @evolve.field(1) p Payload
 }
 "#,
         )
@@ -12617,24 +12735,18 @@ pub record Envelope {
         let make_v2 = |arch_name: &str| {
             parse(&format!(
                 r#"
-@evolve("msg.Envelope")
+@evolve.schema("msg.Envelope")
 pub record Envelope {{
-    @field(1) v Int where self >= 0
+    @evolve.field(1) v Int where self >= 0
 }}
 
-evolution Envelope: v1 <-> v2 {{
-    archive {arch_name} {{
-        v Int where self >= 0
-    }}
-
-    up(old Envelope@v1) (Envelope@v2, Option[{arch_name}]) {{
+@evolve.migration(entity = "Envelope", from = "v1", to = "v2", down = down)
+pub pure fn up(old Envelope@v1) (Envelope@v2, Option[{arch_name}]) {{
         (Envelope@v2 {{ v = old.p.v }}, None)
     }}
-
-    down(new Envelope@v2, arch Option[{arch_name}]) Envelope@v1 {{
+pub pure fn down(new Envelope@v2, arch Option[{arch_name}]) Envelope@v1 {{
         Envelope@v1 {{ p = Payload {{ v = new.v }} }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -12659,17 +12771,17 @@ evolution Envelope: v1 <-> v2 {{
 
     #[test]
     fn round2_4_nested_record_stable_slot_renaming_and_swap() {
-        // 1. Swapping field names across stable slots `@field(1)` and `@field(2)` MUST reject!
+        // 1. Swapping field names across stable slots `@evolve.field(1)` and `@evolve.field(2)` MUST reject!
         let v1_swap = parse(
             r#"
 pub record Inner {
-    @field(1) a Int where self > 0
-    @field(2) b Int
+    @evolve.field(1) a Int where self > 0
+    @evolve.field(2) b Int
 }
 
-@evolve("nest.Outer")
+@evolve.schema("nest.Outer")
 pub record Outer {
-    @field(1) inner Inner
+    @evolve.field(1) inner Inner
 }
 "#,
         )
@@ -12677,13 +12789,13 @@ pub record Outer {
         let v2_swap = parse(
             r#"
 pub record Inner {
-    @field(1) b Int
-    @field(2) a Int where self > 0
+    @evolve.field(1) b Int
+    @evolve.field(2) a Int where self > 0
 }
 
-@evolve("nest.Outer")
+@evolve.schema("nest.Outer")
 pub record Outer {
-    @field(1) inner Inner
+    @evolve.field(1) inner Inner
 }
 "#,
         )
@@ -12701,16 +12813,16 @@ pub record Outer {
             rep_swap.entities[0]
         );
 
-        // 2. Renaming a single nested field while preserving `@field(1)` and constraint MUST pass!
+        // 2. Renaming a single nested field while preserving `@evolve.field(1)` and constraint MUST pass!
         let v1_rename = parse(
             r#"
 pub record Inner {
-    @field(1) old_a Int where self > 0
+    @evolve.field(1) old_a Int where self > 0
 }
 
-@evolve("nest.Outer")
+@evolve.schema("nest.Outer")
 pub record Outer {
-    @field(1) inner Inner
+    @evolve.field(1) inner Inner
 }
 "#,
         )
@@ -12718,12 +12830,12 @@ pub record Outer {
         let v2_rename = parse(
             r#"
 pub record Inner {
-    @field(1) new_a Int where self > 0
+    @evolve.field(1) new_a Int where self > 0
 }
 
-@evolve("nest.Outer")
+@evolve.schema("nest.Outer")
 pub record Outer {
-    @field(1) inner Inner
+    @evolve.field(1) inner Inner
 }
 "#,
         )
@@ -12731,7 +12843,7 @@ pub record Outer {
         let rep_rename = check_evolution(&v1_rename, &v2_rename);
         assert!(
             rep_rename.safe_to_release,
-            "renaming nested field with stable @field(1) must succeed: {:?}",
+            "renaming nested field with stable @evolve.field(1) must succeed: {:?}",
             rep_rename
         );
         assert_eq!(
@@ -12746,9 +12858,9 @@ pub record Outer {
     fn round2_5_reup_param_plan_shared_between_signature_and_law3b() {
         let v1 = parse(
             r#"
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) amount Int where self >= 0
+    @evolve.field(1) amount Int where self >= 0
 }
 "#,
         )
@@ -12757,39 +12869,35 @@ pub record Item {
         let make_v2 = |flag_expr: &str| {
             parse(&format!(
                 r#"
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {{
-    @field(1) amount Int where self > 0
-    @field(2) flag   Int = 0
+    @evolve.field(1) amount Int where self > 0
+    @evolve.field(2) flag   Int = 0
 }}
 
-evolution Item: v1 <-> v2 {{
-    up(old Item@v1) (Item@v2, Int) {{
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Item@v1) (Item@v2, Int) {{
         if old.amount == 0 {{
             (Item@v2 {{ amount = 1, flag = 0 }}, 0)
         }} else {{
             (Item@v2 {{ amount = old.amount, flag = 0 }}, 1)
         }}
     }}
-
-    down(new Item@v2, arch Int) Item@v1
-        retain(new.flag)
-    {{
+@evolve.retain(new.flag)
+pub pure fn down(new Item@v2, arch Int) Item@v1 {{
         if arch == 0 && new.amount == 1 {{
             Item@v1 {{ amount = 0 }}
         }} else {{
             Item@v1 {{ amount = new.amount }}
         }}
     }}
-
-    reup(current Item@v1, prev_arch Int, retained_flag Int) (Item@v2, Int) {{
+pub pure fn reup(current Item@v1, prev_arch Int, retained_flag Int) (Item@v2, Int) {{
         if current.amount == 0 {{
             (Item@v2 {{ amount = 1, flag = {flag_expr} }}, 0)
         }} else {{
             (Item@v2 {{ amount = current.amount, flag = {flag_expr} }}, 1)
         }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -12829,39 +12937,35 @@ evolution Item: v1 <-> v2 {{
         // field have type `Int` MUST fail signature validation before Z3!
         let v2_ambig = parse(
             r#"
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) amount Int where self > 0
-    @field(2) flag   Int = 0
+    @evolve.field(1) amount Int where self > 0
+    @evolve.field(2) flag   Int = 0
 }
 
-evolution Item: v1 <-> v2 {
-    up(old Item@v1) (Item@v2, Int) {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Item@v1) (Item@v2, Int) {
         if old.amount == 0 {
             (Item@v2 { amount = 1, flag = 0 }, 0)
         } else {
             (Item@v2 { amount = old.amount, flag = 0 }, 1)
         }
     }
-
-    down(new Item@v2, arch Int) Item@v1
-        retain(new.flag)
-    {
+@evolve.retain(new.flag)
+pub pure fn down(new Item@v2, arch Int) Item@v1 {
         if arch == 0 && new.amount == 1 {
             Item@v1 { amount = 0 }
         } else {
             Item@v1 { amount = new.amount }
         }
     }
-
-    reup(current Item@v1, a Int, b Int) (Item@v2, Int) {
+pub pure fn reup(current Item@v1, a Int, b Int) (Item@v2, Int) {
         if current.amount == 0 {
             (Item@v2 { amount = 1, flag = b }, 0)
         } else {
             (Item@v2 { amount = current.amount, flag = b }, 1)
         }
     }
-}
 "#,
         )
         .unwrap();
@@ -12929,9 +13033,9 @@ pub pure fn reup(current V1, prev_arch Int, retained_flag Int) (V2, Int) {{
     fn round3_1_named_args_rejected_fail_closed_to_match_jit_aot() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -12943,22 +13047,20 @@ pub record E {
             r#"
 pub pure fn first(a Int, b Int) Int { a }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(old E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(old E@v1) E@v2 {
         E@v2 { x = old.x, y = first(b = 0, a = 7) }
     }
-    down(new E@v2) E@v1
-        allow_loss(new.y)
-    {
+@evolve.allow_loss(new.y)
+pub pure fn down(new E@v2) E@v1 {
         E@v1 { x = new.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -12976,22 +13078,20 @@ evolution E: v1 <-> v2 {
             r#"
 pub pure fn first(a Int, b Int) Int { a }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(old E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(old E@v1) E@v2 {
         E@v2 { x = old.x, y = first(7, 0) }
     }
-    down(new E@v2) E@v1
-        allow_loss(new.y)
-    {
+@evolve.allow_loss(new.y)
+pub pure fn down(new E@v2) E@v1 {
         E@v1 { x = new.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13007,9 +13107,9 @@ evolution E: v1 <-> v2 {
     fn round3_2_narrow_int_helper_param_preserves_bit_width() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -13022,22 +13122,20 @@ pub pure fn twice(x Int8) Int {
     (x + x) as Int
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 200
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 200
 }
 
-evolution E: v1 <-> v2 {
-    up(old E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(old E@v1) E@v2 {
         E@v2 { x = old.x, y = twice(100) }
     }
-    down(new E@v2) E@v1
-        allow_loss(new.y)
-    {
+@evolve.allow_loss(new.y)
+pub pure fn down(new E@v2) E@v1 {
         E@v1 { x = new.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13057,22 +13155,20 @@ pub pure fn twice(x Int8) Int {
     (x + x) as Int
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 100
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 100
 }
 
-evolution E: v1 <-> v2 {
-    up(old E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(old E@v1) E@v2 {
         E@v2 { x = old.x, y = twice(50) }
     }
-    down(new E@v2) E@v1
-        allow_loss(new.y)
-    {
+@evolve.allow_loss(new.y)
+pub pure fn down(new E@v2) E@v1 {
         E@v1 { x = new.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13088,9 +13184,9 @@ evolution E: v1 <-> v2 {
     fn round3_3_local_archive_cannot_shadow_top_level_record_internal_field_type() {
         let v1 = parse(
             r#"
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) id Int
+    @evolve.field(1) id Int
 }
 "#,
         )
@@ -13107,24 +13203,23 @@ pub record Envelope {{
     p Payload
 }}
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {{
-    @field(1) id Int
+    @evolve.field(1) id Int
 }}
 
-evolution Item: v1 <-> v2 {{
-    archive {local_arch_name} {{
-        v Int
-    }}
+@evolve.archive
+pub record {local_arch_name} {{
+    v Int
+}}
 
-    up(old Item@v1) (Item@v2, Envelope) {{
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(old Item@v1) (Item@v2, Envelope) {{
         (Item@v2 {{ id = old.id }}, Envelope {{ p = Payload {{ v = 0 }} }})
     }}
-
-    down(new Item@v2, arch Envelope) Item@v1 {{
+pub pure fn down(new Item@v2, arch Envelope) Item@v1 {{
         Item@v1 {{ id = new.id }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -13151,9 +13246,9 @@ evolution Item: v1 <-> v2 {{
     fn round3_4_integer_widening_enforces_reup_v1_write_preservation() {
         let v1 = parse(
             r#"
-@evolve("inv.Line")
+@evolve.schema("inv.Line")
 pub record Line {
-    @field(1) qty Int32
+    @evolve.field(1) qty Int32
 }
 "#,
         )
@@ -13163,31 +13258,27 @@ pub record Line {
         // Law 3b MUST reject even when `qty` widens from `Int32` to `Int64`!
         let v2_buggy = parse(
             r#"
-@evolve("inv.Line")
+@evolve.schema("inv.Line")
 pub record Line {
-    @field(1) qty  Int64
-    @field(2) note Option[Text] = None
+    @evolve.field(1) qty  Int64
+    @evolve.field(2) note Option[Text] = None
 }
 
-evolution Line: v1 <-> v2 {
-    archive SavedQty {
+@evolve.archive
+pub record SavedQty {
         orig Int32
     }
-
-    up(old Line@v1) (Line@v2, SavedQty) {
+@evolve.migration(entity = "Line", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Line@v1) (Line@v2, SavedQty) {
         (Line@v2 { qty = old.qty as Int64, note = None }, SavedQty { orig = old.qty })
     }
-
-    down(new Line@v2, arch SavedQty) Line@v1
-        retain(new.note)
-    {
+@evolve.retain(new.note)
+pub pure fn down(new Line@v2, arch SavedQty) Line@v1 {
         Line@v1 { qty = arch.orig }
     }
-
-    reup(current Line@v1, retained_note Option[Text], prev_arch SavedQty) (Line@v2, SavedQty) {
+pub pure fn reup(current Line@v1, retained_note Option[Text], prev_arch SavedQty) (Line@v2, SavedQty) {
         (Line@v2 { qty = 0, note = retained_note }, SavedQty { orig = current.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -13208,31 +13299,27 @@ evolution Line: v1 <-> v2 {
         // Positive control: preserving `qty = current.qty as Int64` with lossless V2->V1 downgrade MUST pass!
         let v2_ok = parse(
             r#"
-@evolve("inv.Line")
+@evolve.schema("inv.Line")
 pub record Line {
-    @field(1) qty  Int64 where -2147483648 <= self && self <= 2147483647
-    @field(2) note Option[Text] = None
+    @evolve.field(1) qty  Int64 where -2147483648 <= self && self <= 2147483647
+    @evolve.field(2) note Option[Text] = None
 }
 
-evolution Line: v1 <-> v2 {
-    archive SavedQty {
+@evolve.archive
+pub record SavedQty {
         orig Int32
     }
-
-    up(old Line@v1) (Line@v2, SavedQty) {
+@evolve.migration(entity = "Line", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(old Line@v1) (Line@v2, SavedQty) {
         (Line@v2 { qty = old.qty as Int64, note = None }, SavedQty { orig = old.qty })
     }
-
-    down(new Line@v2, arch SavedQty) Line@v1
-        retain(new.note)
-    {
+@evolve.retain(new.note)
+pub pure fn down(new Line@v2, arch SavedQty) Line@v1 {
         Line@v1 { qty = new.qty as Int32 }
     }
-
-    reup(current Line@v1, retained_note Option[Text], prev_arch SavedQty) (Line@v2, SavedQty) {
+pub pure fn reup(current Line@v1, retained_note Option[Text], prev_arch SavedQty) (Line@v2, SavedQty) {
         (Line@v2 { qty = current.qty as Int64, note = retained_note }, SavedQty { orig = current.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -13252,9 +13339,9 @@ evolution Line: v1 <-> v2 {
             r#"
 pub enum Mode { Present, Absent }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) id Int
+    @evolve.field(1) id Int
 }
 "#,
         )
@@ -13266,22 +13353,20 @@ pub record Item {
 pub enum Mode { Present, Absent }
 pub enum Other { Present }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) id   Int
-    @field(2) mode Mode = Mode.Present
+    @evolve.field(1) id   Int
+    @evolve.field(2) mode Mode = Mode.Present
 }
 
-evolution Item: v1 <-> v2 {
-    up(old Item@v1) Item@v2 {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(old Item@v1) Item@v2 {
         Item@v2 { id = old.id, mode = Other.Present }
     }
-    down(new Item@v2) Item@v1
-        allow_loss(new.mode)
-    {
+@evolve.allow_loss(new.mode)
+pub pure fn down(new Item@v2) Item@v1 {
         Item@v1 { id = new.id }
     }
-}
 "#,
         )
         .unwrap();
@@ -13300,22 +13385,20 @@ evolution Item: v1 <-> v2 {
 pub enum Mode { Present, Absent }
 pub enum Other { Present }
 
-@evolve("cfg.Item")
+@evolve.schema("cfg.Item")
 pub record Item {
-    @field(1) id   Int
-    @field(2) mode Mode = Mode.Present
+    @evolve.field(1) id   Int
+    @evolve.field(2) mode Mode = Mode.Present
 }
 
-evolution Item: v1 <-> v2 {
-    up(old Item@v1) Item@v2 {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(old Item@v1) Item@v2 {
         Item@v2 { id = old.id, mode = Mode.Present }
     }
-    down(new Item@v2) Item@v1
-        allow_loss(new.mode)
-    {
+@evolve.allow_loss(new.mode)
+pub pure fn down(new Item@v2) Item@v1 {
         Item@v1 { id = new.id }
     }
-}
 "#,
         )
         .unwrap();
@@ -13331,9 +13414,9 @@ evolution Item: v1 <-> v2 {
     fn round3_6_if_branch_merge_rejects_mismatched_record_types_in_either_order() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -13349,19 +13432,18 @@ pub record Wrong {{
     x Int
 }}
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {{
-    @field(1) x Int
+    @evolve.field(1) x Int
 }}
 
-evolution E: v1 <-> v2 {{
-    up(old E@v1) E@v2 {{
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(old E@v1) E@v2 {{
         if {cond} {{ {then_rec} }} else {{ {else_rec} }}
     }}
-    down(new E@v2) E@v1 {{
+pub pure fn down(new E@v2) E@v1 {{
         E@v1 {{ x = new.x }}
     }}
-}}
 "#
             ))
             .unwrap();
@@ -13380,9 +13462,9 @@ evolution E: v1 <-> v2 {{
     fn round4_1_allow_loss_bound_to_version_and_stable_slot() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) note Int
+    @evolve.field(1) note Int
 }
 "#,
         )
@@ -13392,22 +13474,20 @@ pub record E {
         // Declaring ONLY `allow_loss(n.note)` (V2 slot 2) must NEVER exempt V1 slot 1 (`note`)!
         let v2_buggy = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) memo Int
-    @field(2) note Int
+    @evolve.field(1) memo Int
+    @evolve.field(2) note Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { memo = o.note, note = 0 }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.note)
-    {
+@evolve.allow_loss(n.note)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { note = 0 }
     }
-}
 "#,
         )
         .unwrap();
@@ -13423,22 +13503,20 @@ evolution E: v1 <-> v2 {
         // Positive control 1: restoring V1 slot 1 from `n.memo` while dropping V2 slot 2 (`n.note`) MUST pass!
         let v2_ok = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) memo Int
-    @field(2) note Int
+    @evolve.field(1) memo Int
+    @evolve.field(2) note Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { memo = o.note, note = 0 }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.note)
-    {
+@evolve.allow_loss(n.note)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { note = n.memo }
     }
-}
 "#,
         )
         .unwrap();
@@ -13452,23 +13530,21 @@ evolution E: v1 <-> v2 {
         // Positive control 2: explicitly allowing loss on BOTH slot 2 (`n.note`) and slot 1 (`n.memo`) passes!
         let v2_both_loss = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) memo Int
-    @field(2) note Int
+    @evolve.field(1) memo Int
+    @evolve.field(2) note Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { memo = o.note, note = 0 }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.note)
-        allow_loss(n.memo)
-    {
+@evolve.allow_loss(n.note)
+@evolve.allow_loss(n.memo)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { note = 0 }
     }
-}
 "#,
         )
         .unwrap();
@@ -13482,22 +13558,20 @@ evolution E: v1 <-> v2 {
         // Negative control: `allow_loss(o.note)` on `up` exempts V1 slot 1 ONLY, not V2 added slot 2!
         let v2_up_only = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) memo Int
-    @field(2) note Int
+    @evolve.field(1) memo Int
+    @evolve.field(2) note Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2
-        allow_loss(o.note)
-    {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+@evolve.allow_loss(o.note)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { memo = 0, note = 0 }
     }
-    down(n E@v2) E@v1 {
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { note = 0 }
     }
-}
 "#,
         )
         .unwrap();
@@ -13514,12 +13588,12 @@ evolution E: v1 <-> v2 {
         let v1 = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
+    @evolve.field(1) qty Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 "#,
         )
@@ -13530,31 +13604,30 @@ pub record Order {
         let v2_buggy = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig_qty Int
     }
-    up(o Order@v1) (Order@v2, Saved) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Saved) {
         (Order@v2 { line = Line { qty = o.line.qty, note = 0 } }, Saved { orig_qty = o.line.qty })
     }
-    down(n Order@v2, a Saved) Order@v1
-        allow_loss(n.line.note)
-    {
+@evolve.allow_loss(n.line.note)
+pub pure fn down(n Order@v2, a Saved) Order@v1 {
         Order@v1 { line = Line { qty = a.orig_qty } }
     }
-    reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
+pub pure fn reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
         (Order@v2 { line = Line { qty = 0, note = 0 } }, Saved { orig_qty = cur.line.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -13572,31 +13645,30 @@ evolution Order: v1 <-> v2 {
         let v2_ok = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig_qty Int
     }
-    up(o Order@v1) (Order@v2, Saved) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Saved) {
         (Order@v2 { line = Line { qty = o.line.qty, note = 0 } }, Saved { orig_qty = o.line.qty })
     }
-    down(n Order@v2, a Saved) Order@v1
-        allow_loss(n.line.note)
-    {
+@evolve.allow_loss(n.line.note)
+pub pure fn down(n Order@v2, a Saved) Order@v1 {
         Order@v1 { line = Line { qty = n.line.qty } }
     }
-    reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
+pub pure fn reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
         (Order@v2 { line = Line { qty = cur.line.qty, note = 0 } }, Saved { orig_qty = cur.line.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -13612,9 +13684,9 @@ evolution Order: v1 <-> v2 {
     fn round4_3_record_lit_narrow_int_preserves_bit_width() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -13627,23 +13699,21 @@ pub record R {
     x Int8
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 200
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 200
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let r = R { x = 100 }
         E@v2 { x = o.x, y = (r.x + r.x) as Int }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13663,23 +13733,21 @@ pub record R {
     x Int8
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 100
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 100
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let r = R { x = 50 }
         E@v2 { x = o.x, y = (r.x + r.x) as Int }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13695,9 +13763,9 @@ evolution E: v1 <-> v2 {
     fn round4_4_signed_unsigned_comparison_fails_closed_matching_runtime() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -13706,23 +13774,21 @@ pub record E {
         // `(1 as UInt64) > -1` returns 0 in JIT & LLVM AOT (unsigned icmp ugt), MUST NOT prove 7!
         let v2_mixed = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let v = if (1 as UInt64) > -1 { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13738,23 +13804,21 @@ evolution E: v1 <-> v2 {
         // Positive control: comparing UInt64 against non-negative literal `0` or another UInt64 MUST pass!
         let v2_ok = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let v = if (1 as UInt64) > 0 { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13770,9 +13834,9 @@ evolution E: v1 <-> v2 {
     fn round4_5_source_eq_dispatches_user_impl_eq_never_bypasses() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -13792,25 +13856,23 @@ impl Eq for R {
     }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = R { x = 1 }
         let b = R { x = 3 }
         let v = if a == b { 0 } else { 7 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13836,25 +13898,23 @@ impl Eq for R {
     }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = R { x = 1 }
         let b = R { x = 3 }
         let v = if a == b && !(a != b) { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13880,25 +13940,23 @@ pub record R {
     x Int
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = R { x = 1 }
         let b = R { x = 3 }
         let v = if a == b { 0 } else { 7 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13919,25 +13977,23 @@ pub record R {
     x Int
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = R { x = 1 }
         let b = R { x = 1 }
         let v = if a == b { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13953,9 +14009,9 @@ evolution E: v1 <-> v2 {
     fn round4_6_record_lit_version_tag_enforced() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -13964,22 +14020,20 @@ pub record E {
         // Case 1: V2 adds `note`; `up` returns `E@v1 { ... }` and `down` returns `E@v2 { ... }` -> MUST fail!
         let v2_swapped_added = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) note Int
+    @evolve.field(1) x Int
+    @evolve.field(2) note Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v1 { x = o.x, note = 0 }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.note)
-    {
+@evolve.allow_loss(n.note)
+pub pure fn down(n E@v2) E@v1 {
         E@v2 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -13995,19 +14049,18 @@ evolution E: v1 <-> v2 {
         // Case 2: Same fields in V1 & V2, only `down` uses wrong `@v2` tag -> Law 2 MUST fail!
         let v2_wrong_down_tag = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { x = o.x }
     }
-    down(n E@v2) E@v1 {
+pub pure fn down(n E@v2) E@v1 {
         E@v2 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14023,22 +14076,20 @@ evolution E: v1 <-> v2 {
         // Positive control: matching `@v2` in `up` and `@v1` in `down` MUST pass!
         let v2_ok = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) note Int
+    @evolve.field(1) x Int
+    @evolve.field(2) note Int
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { x = o.x, note = 0 }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.note)
-    {
+@evolve.allow_loss(n.note)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14058,9 +14109,9 @@ pub record R {
     x Int
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) a Int
+    @evolve.field(1) a Int
 }
 "#,
         )
@@ -14081,22 +14132,20 @@ pub pure fn calc() Int {
     (r.x + r.x) as Int
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) a Int
-    @field(2) y Int where self == 200
+    @evolve.field(1) a Int
+    @evolve.field(2) y Int where self == 200
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { a = o.a, y = calc() }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { a = n.a }
     }
-}
 "#,
         )
         .unwrap();
@@ -14122,22 +14171,20 @@ pub pure fn calc() Int {
     (r.x + r.x) as Int + r.pad
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) a Int
-    @field(2) y Int where self == 100
+    @evolve.field(1) a Int
+    @evolve.field(2) y Int where self == 100
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         E@v2 { a = o.a, y = calc() }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { a = n.a }
     }
-}
 "#,
         )
         .unwrap();
@@ -14153,9 +14200,9 @@ evolution E: v1 <-> v2 {
     fn round5_2_scalar_explicit_eq_method_dispatches_user_impl_eq() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -14171,24 +14218,22 @@ impl Eq for Int {
     }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 0
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 0
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = 1
         let v = if a.eq(3) { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14210,24 +14255,22 @@ impl Eq for Int {
     }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = 1
         let v = if a.eq(3) && !(a == 3) { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14243,9 +14286,9 @@ evolution E: v1 <-> v2 {
     fn round5_3_tuple_and_enum_source_eq_without_impl_eq_fail_closed() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -14254,25 +14297,23 @@ pub record E {
         // 1. Tuple `a == b`: JIT & LLVM AOT compare heap pointers (`false`), MUST fail closed!
         let v2_tuple_eq = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = (1, 2)
         let b = (1, 2)
         let v = if a == b { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14291,25 +14332,23 @@ pub enum Mode {
     B
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = Mode.A
         let b = Mode.A
         let v = if a == b { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14337,14 +14376,14 @@ impl Eq for Mode {
     }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = (1, 2)
         let b = (1, 2)
         let m1 = Mode.A
@@ -14352,12 +14391,10 @@ evolution E: v1 <-> v2 {
         let v = if a.0 == b.0 && a.1 == b.1 && m1 == m2 { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14374,12 +14411,12 @@ evolution E: v1 <-> v2 {
         let v1 = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
+    @evolve.field(1) qty Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 "#,
         )
@@ -14390,26 +14427,25 @@ pub record Order {
         let v2_silent_drop = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Option[Int]
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Option[Int]
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { qty = o.line.qty, note = None } }
     }
-    down(n Order@v2) Order@v1 {
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = Line { qty = n.line.qty } }
     }
-    reup(cur Order@v1) Order@v2 {
+pub pure fn reup(cur Order@v1) Order@v2 {
         Order@v2 { line = Line { qty = cur.line.qty, note = None } }
     }
-}
 "#,
         )
         .unwrap();
@@ -14426,28 +14462,26 @@ evolution Order: v1 <-> v2 {
         let v2_bad_reup = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Option[Int]
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Option[Int]
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { qty = o.line.qty, note = None } }
     }
-    down(n Order@v2) Order@v1
-        retain(n.line.note)
-    {
+@evolve.retain(n.line.note)
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = Line { qty = n.line.qty } }
     }
-    reup(cur Order@v1, retained_note Option[Int]) Order@v2 {
+pub pure fn reup(cur Order@v1, retained_note Option[Int]) Order@v2 {
         Order@v2 { line = Line { qty = cur.line.qty, note = None } }
     }
-}
 "#,
         )
         .unwrap();
@@ -14464,28 +14498,26 @@ evolution Order: v1 <-> v2 {
         let v2_good_retain = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Option[Int]
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Option[Int]
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { qty = o.line.qty, note = None } }
     }
-    down(n Order@v2) Order@v1
-        retain(n.line.note)
-    {
+@evolve.retain(n.line.note)
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = Line { qty = n.line.qty } }
     }
-    reup(cur Order@v1, retained_note Option[Int]) Order@v2 {
+pub pure fn reup(cur Order@v1, retained_note Option[Int]) Order@v2 {
         Order@v2 { line = Line { qty = cur.line.qty, note = retained_note } }
     }
-}
 "#,
         )
         .unwrap();
@@ -14501,9 +14533,9 @@ evolution Order: v1 <-> v2 {
     fn round5_5_expanded_tuple_enforces_reup_v1_write_preservation() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) pair (Int, Int)
+    @evolve.field(1) pair (Int, Int)
 }
 "#,
         )
@@ -14513,27 +14545,26 @@ pub record E {
         // `reup` overwrites slot 0 with `0` while stashing real `cur.pair.0` in archive -> MUST fail Law 3b!
         let v2_buggy = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) pair (Int, Int, Bool)
+    @evolve.field(1) pair (Int, Int, Bool)
 }
 
-evolution E: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig0 Int
     }
-    up(o E@v1) (E@v2, Saved) {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o E@v1) (E@v2, Saved) {
         (E@v2 { pair = (o.pair.0, o.pair.1, false) }, Saved { orig0 = o.pair.0 })
     }
-    down(n E@v2, a Saved) E@v1
-        allow_loss(n.pair.2)
-    {
+@evolve.allow_loss(n.pair.2)
+pub pure fn down(n E@v2, a Saved) E@v1 {
         E@v1 { pair = (a.orig0, n.pair.1) }
     }
-    reup(cur E@v1, prev Saved) (E@v2, Saved) {
+pub pure fn reup(cur E@v1, prev Saved) (E@v2, Saved) {
         (E@v2 { pair = (0, cur.pair.1, false) }, Saved { orig0 = cur.pair.0 })
     }
-}
 "#,
         )
         .unwrap();
@@ -14549,27 +14580,26 @@ evolution E: v1 <-> v2 {
         // Positive control: `reup` preserves `cur.pair.0` and `cur.pair.1` (and retains `pair.2`) -> MUST pass!
         let v2_ok = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) pair (Int, Int, Bool)
+    @evolve.field(1) pair (Int, Int, Bool)
 }
 
-evolution E: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig0 Int
     }
-    up(o E@v1) (E@v2, Saved) {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o E@v1) (E@v2, Saved) {
         (E@v2 { pair = (o.pair.0, o.pair.1, false) }, Saved { orig0 = o.pair.0 })
     }
-    down(n E@v2, a Saved) E@v1
-        retain(n.pair.2)
-    {
+@evolve.retain(n.pair.2)
+pub pure fn down(n E@v2, a Saved) E@v1 {
         E@v1 { pair = (n.pair.0, n.pair.1) }
     }
-    reup(cur E@v1, retained_pair_2 Bool, prev Saved) (E@v2, Saved) {
+pub pure fn reup(cur E@v1, retained_pair_2 Bool, prev Saved) (E@v2, Saved) {
         (E@v2 { pair = (cur.pair.0, cur.pair.1, retained_pair_2) }, Saved { orig0 = cur.pair.0 })
     }
-}
 "#,
         )
         .unwrap();
@@ -14585,9 +14615,9 @@ evolution E: v1 <-> v2 {
     fn round6_1_omitted_nonzero_default_field_fails_closed() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) a Int
+    @evolve.field(1) a Int
 }
 "#,
         )
@@ -14602,23 +14632,21 @@ pub record R {
     step Int = 7
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) a Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) a Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let r = R { x = 3 }
         E@v2 { a = o.a, y = r.step }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { a = n.a }
     }
-}
 "#,
         )
         .unwrap();
@@ -14639,23 +14667,21 @@ pub record R {
     step Int = 7
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) a Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) a Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let r = R { x = 3, step = 7 }
         E@v2 { a = o.a, y = r.step }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { a = n.a }
     }
-}
 "#,
         )
         .unwrap();
@@ -14671,9 +14697,9 @@ evolution E: v1 <-> v2 {
     fn round6_2_scalar_eq_distinguishes_int_vs_int64_and_rejects_missing_method() {
         let v1 = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
+    @evolve.field(1) x Int
 }
 "#,
         )
@@ -14691,24 +14717,22 @@ impl Eq for Int64 {
     pub pure fn eq(self, other Int64) Bool { true }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 0
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 0
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a Int64 = 1
         let v = if a.eq(a) { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14730,25 +14754,23 @@ impl Eq for Int64 {
     pub pure fn eq(self, other Int64) Bool { true }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a Int64 = 1
         let b Int = 1
         let v = if a.eq(a) && !b.eq(b) { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14762,24 +14784,22 @@ evolution E: v1 <-> v2 {
         // 2. No `eq` method defined on `Int` at all -> MUST fail closed (matching E0207)!
         let v2_no_eq = parse(
             r#"
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) x Int
-    @field(2) y Int where self == 7
+    @evolve.field(1) x Int
+    @evolve.field(2) y Int where self == 7
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let a = 1
         let v = if a.eq(a) { 7 } else { 0 }
         E@v2 { x = o.x, y = v }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.y)
-    {
+@evolve.allow_loss(n.y)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { x = n.x }
     }
-}
 "#,
         )
         .unwrap();
@@ -14800,9 +14820,9 @@ pub enum Mode {
     Off
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 "#,
         )
@@ -14817,20 +14837,20 @@ pub enum Mode {
     Config { val Int }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o E@v1) E@v2 {
         let m = match o.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
         }
         E@v2 { mode = m }
     }
-    down(n E@v2) E@v1 {
+pub pure fn down(n E@v2) E@v1 {
         let m = match n.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
@@ -14838,14 +14858,13 @@ evolution E: v1 <-> v2 {
         }
         E@v1 { mode = m }
     }
-    reup(cur E@v1) E@v2 {
+pub pure fn reup(cur E@v1) E@v2 {
         let m = match cur.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
         }
         E@v2 { mode = m }
     }
-}
 "#,
         )
         .unwrap();
@@ -14867,22 +14886,21 @@ pub enum Mode {
     Config { val Int }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o E@v1) E@v2 {
         let m = match o.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
         }
         E@v2 { mode = m }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.mode.Config)
-    {
+@evolve.allow_loss(n.mode.Config)
+pub pure fn down(n E@v2) E@v1 {
         let m = match n.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
@@ -14890,14 +14908,13 @@ evolution E: v1 <-> v2 {
         }
         E@v1 { mode = m }
     }
-    reup(cur E@v1) E@v2 {
+pub pure fn reup(cur E@v1) E@v2 {
         let m = match cur.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
         }
         E@v2 { mode = m }
     }
-}
 "#,
         )
         .unwrap();
@@ -14917,25 +14934,23 @@ pub enum Mode {
     Config { val Int }
 }
 
-@evolve("cfg.E")
+@evolve.schema("cfg.E")
 pub record E {
-    @field(1) mode Mode
+    @evolve.field(1) mode Mode
 }
 
-evolution E: v1 <-> v2 {
-    up(o E@v1) E@v2 {
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {
         let m = match o.mode {
             Mode.On => Mode.On
             Mode.Off => Mode.Off
         }
         E@v2 { mode = m }
     }
-    down(n E@v2) E@v1
-        allow_loss(n.mode.Config)
-    {
+@evolve.allow_loss(n.mode.Config)
+pub pure fn down(n E@v2) E@v1 {
         E@v1 { mode = Mode.On }
     }
-}
 "#,
         )
         .unwrap();
@@ -14952,47 +14967,46 @@ evolution E: v1 <-> v2 {
         let v1 = parse(
             r#"
 pub record LineV1 {
-    @field(1) qty Int
+    @evolve.field(1) qty Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line LineV1
+    @evolve.field(1) line LineV1
 }
 "#,
         )
         .unwrap();
 
-        // Negative reproducer: nested record renamed `LineV1` -> `LineV2`, both have `@field(1) qty`.
+        // Negative reproducer: nested record renamed `LineV1` -> `LineV2`, both have `@evolve.field(1) qty`.
         // `reup` overwrites visible `qty` with 0 while stashing real qty in archive -> MUST fail Law 3b!
         let v2_buggy = parse(
             r#"
 pub record LineV2 {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line LineV2
+    @evolve.field(1) line LineV2
 }
 
-evolution Order: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig_qty Int
     }
-    up(o Order@v1) (Order@v2, Saved) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = o.line.qty, note = 0 } }, Saved { orig_qty = o.line.qty })
     }
-    down(n Order@v2, a Saved) Order@v1
-        allow_loss(n.line.note)
-    {
+@evolve.allow_loss(n.line.note)
+pub pure fn down(n Order@v2, a Saved) Order@v1 {
         Order@v1 { line = LineV1 { qty = a.orig_qty } }
     }
-    reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
+pub pure fn reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = 0, note = 0 } }, Saved { orig_qty = cur.line.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -15009,31 +15023,30 @@ evolution Order: v1 <-> v2 {
         let v2_ok = parse(
             r#"
 pub record LineV2 {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line LineV2
+    @evolve.field(1) line LineV2
 }
 
-evolution Order: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig_qty Int
     }
-    up(o Order@v1) (Order@v2, Saved) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = o.line.qty, note = 0 } }, Saved { orig_qty = o.line.qty })
     }
-    down(n Order@v2, a Saved) Order@v1
-        allow_loss(n.line.note)
-    {
+@evolve.allow_loss(n.line.note)
+pub pure fn down(n Order@v2, a Saved) Order@v1 {
         Order@v1 { line = LineV1 { qty = n.line.qty } }
     }
-    reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
+pub pure fn reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = cur.line.qty, note = 0 } }, Saved { orig_qty = cur.line.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -15050,12 +15063,12 @@ evolution Order: v1 <-> v2 {
         let v1 = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
+    @evolve.field(1) qty Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Option[Line]
+    @evolve.field(1) line Option[Line]
 }
 "#,
         )
@@ -15065,31 +15078,30 @@ pub record Order {
         let v2_no_pol = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Option[Line]
+    @evolve.field(1) line Option[Line]
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(o Order@v1) Order@v2 {
         let l = match o.line {
             Some(x) => Some(Line { qty = x.qty, note = 0 })
             None => None
         }
         Order@v2 { line = l }
     }
-    down(n Order@v2) Order@v1 {
+pub pure fn down(n Order@v2) Order@v1 {
         let l = match n.line {
             Some(x) => Some(Line { qty = x.qty })
             None => None
         }
         Order@v1 { line = l }
     }
-}
 "#,
         )
         .unwrap();
@@ -15109,33 +15121,31 @@ evolution Order: v1 <-> v2 {
         let v2_exact_pol = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Option[Line]
+    @evolve.field(1) line Option[Line]
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(o Order@v1) Order@v2 {
         let l = match o.line {
             Some(x) => Some(Line { qty = x.qty, note = 0 })
             None => None
         }
         Order@v2 { line = l }
     }
-    down(n Order@v2) Order@v1
-        allow_loss(n.line.Some.note)
-    {
+@evolve.allow_loss(n.line.Some.note)
+pub pure fn down(n Order@v2) Order@v1 {
         let l = match n.line {
             Some(x) => Some(Line { qty = x.qty })
             None => None
         }
         Order@v1 { line = l }
     }
-}
 "#,
         )
         .unwrap();
@@ -15150,33 +15160,31 @@ evolution Order: v1 <-> v2 {
         let v2_drops_qty = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Option[Line]
+    @evolve.field(1) line Option[Line]
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(o Order@v1) Order@v2 {
         let l = match o.line {
             Some(x) => Some(Line { qty = x.qty, note = 0 })
             None => None
         }
         Order@v2 { line = l }
     }
-    down(n Order@v2) Order@v1
-        allow_loss(n.line.Some.note)
-    {
+@evolve.allow_loss(n.line.Some.note)
+pub pure fn down(n Order@v2) Order@v1 {
         let l = match n.line {
             Some(x) => Some(Line { qty = 0 })
             None => None
         }
         Order@v1 { line = l }
     }
-}
 "#,
         )
         .unwrap();
@@ -15193,13 +15201,13 @@ evolution Order: v1 <-> v2 {
         let v1 = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) token Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) token Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 "#,
         )
@@ -15209,25 +15217,23 @@ pub record Order {
         let v2_ok = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) token Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) token Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { qty = o.line.qty, token = o.line.token } }
     }
-    down(n Order@v2) Order@v1
-        allow_loss(n.line.token)
-    {
+@evolve.allow_loss(n.line.token)
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = Line { qty = n.line.qty, token = 0 } }
     }
-}
 "#,
         )
         .unwrap();
@@ -15242,25 +15248,23 @@ evolution Order: v1 <-> v2 {
         let v2_drops_qty = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(2) token Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) token Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { qty = o.line.qty, token = o.line.token } }
     }
-    down(n Order@v2) Order@v1
-        allow_loss(n.line.token)
-    {
+@evolve.allow_loss(n.line.token)
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = Line { qty = 0, token = 0 } }
     }
-}
 "#,
         )
         .unwrap();
@@ -15278,9 +15282,9 @@ evolution Order: v1 <-> v2 {
     fn round7_1_lhs_int_literal_arithmetic_preserves_rhs_int64_eq_dispatch() {
         let v1 = parse(
             r#"
-@evolve("calc.Box")
+@evolve.schema("calc.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -15303,22 +15307,20 @@ pub pure fn compute() Int {{
     if b.eq(b) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("calc.Box")
+@evolve.schema("calc.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -15347,9 +15349,9 @@ evolution Box: v1 <-> v2 {{
     fn round7_2_record_and_enum_alias_eq_dispatch_matches_runtime() {
         let v1 = parse(
             r#"
-@evolve("alias.Box")
+@evolve.schema("alias.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -15377,22 +15379,20 @@ pub pure fn compute() Int {{
     if a.eq(a) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("alias.Box")
+@evolve.schema("alias.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -15422,9 +15422,9 @@ evolution Box: v1 <-> v2 {{
     {
         let v1 = parse(
             r#"
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Int
+    @evolve.field(1) line Int
 }
 "#,
         )
@@ -15435,26 +15435,25 @@ pub record Order {
         let v2_lossy_reup = parse(
             r#"
 pub record Line {
-    @field(1) value Int
-    @field(2) note Text
+    @evolve.field(1) value Int
+    @evolve.field(2) note Text
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { value = o.line, note = "" } }
     }
-    down(n Order@v2) Order@v1 {
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = n.line.value }
     }
-    reup(cur Order@v1) Order@v2 {
+pub pure fn reup(cur Order@v1) Order@v2 {
         Order@v2 { line = Line { value = cur.line, note = "" } }
     }
-}
 "#,
         )
         .unwrap();
@@ -15471,23 +15470,22 @@ evolution Order: v1 <-> v2 {
         let v2_lossy_no_reup = parse(
             r#"
 pub record Line {
-    @field(1) value Int
-    @field(2) note Text
+    @evolve.field(1) value Int
+    @evolve.field(2) note Text
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { value = o.line, note = "" } }
     }
-    down(n Order@v2) Order@v1 {
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = n.line.value }
     }
-}
 "#,
         )
         .unwrap();
@@ -15502,29 +15500,29 @@ evolution Order: v1 <-> v2 {
         let v2_lossy_non_opt_arch = parse(
             r#"
 pub record Line {
-    @field(1) value Int
-    @field(2) note Text
+    @evolve.field(1) value Int
+    @evolve.field(2) note Text
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    archive Dummy {
+@evolve.archive
+pub record Dummy {
         tag Int
     }
-    up(o Order@v1) (Order@v2, Dummy) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Dummy) {
         (Order@v2 { line = Line { value = o.line, note = "" } }, Dummy { tag = 0 })
     }
-    down(n Order@v2, a Dummy) Order@v1 {
+pub pure fn down(n Order@v2, a Dummy) Order@v1 {
         Order@v1 { line = n.line.value }
     }
-    reup(cur Order@v1, prev Dummy) (Order@v2, Dummy) {
+pub pure fn reup(cur Order@v1, prev Dummy) (Order@v2, Dummy) {
         (Order@v2 { line = Line { value = cur.line, note = "" } }, prev)
     }
-}
 "#,
         )
         .unwrap();
@@ -15539,28 +15537,26 @@ evolution Order: v1 <-> v2 {
         let v2_retained = parse(
             r#"
 pub record Line {
-    @field(1) value Int
-    @field(2) note Text
+    @evolve.field(1) value Int
+    @evolve.field(2) note Text
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { value = o.line, note = "" } }
     }
-    down(n Order@v2) Order@v1
-        retain(n.line.note)
-    {
+@evolve.retain(n.line.note)
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = n.line.value }
     }
-    reup(cur Order@v1, retained_line_note Text) Order@v2 {
+pub pure fn reup(cur Order@v1, retained_line_note Text) Order@v2 {
         Order@v2 { line = Line { value = cur.line, note = retained_line_note } }
     }
-}
 "#,
         )
         .unwrap();
@@ -15575,28 +15571,26 @@ evolution Order: v1 <-> v2 {
         let v2_allow_loss = parse(
             r#"
 pub record Line {
-    @field(1) value Int
-    @field(2) note Text
+    @evolve.field(1) value Int
+    @evolve.field(2) note Text
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Line { value = o.line, note = "" } }
     }
-    down(n Order@v2) Order@v1
-        allow_loss(n.line.note)
-    {
+@evolve.allow_loss(n.line.note)
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = n.line.value }
     }
-    reup(cur Order@v1) Order@v2 {
+pub pure fn reup(cur Order@v1) Order@v2 {
         Order@v2 { line = Line { value = cur.line, note = "" } }
     }
-}
 "#,
         )
         .unwrap();
@@ -15612,25 +15606,24 @@ evolution Order: v1 <-> v2 {
         let v2_lossless_wrap = parse(
             r#"
 pub record Wrap {
-    @field(1) value Int
+    @evolve.field(1) value Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Wrap
+    @evolve.field(1) line Wrap
 }
 
-evolution Order: v1 <-> v2 {
-    up(o Order@v1) Order@v2 {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) Order@v2 {
         Order@v2 { line = Wrap { value = o.line } }
     }
-    down(n Order@v2) Order@v1 {
+pub pure fn down(n Order@v2) Order@v1 {
         Order@v1 { line = n.line.value }
     }
-    reup(cur Order@v1) Order@v2 {
+pub pure fn reup(cur Order@v1) Order@v2 {
         Order@v2 { line = Wrap { value = cur.line } }
     }
-}
 "#,
         )
         .unwrap();
@@ -15647,65 +15640,65 @@ evolution Order: v1 <-> v2 {
         let v1 = parse(
             r#"
 pub record LineV1 {
-    @field(1) qty Int
+    @evolve.field(1) qty Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line LineV1
+    @evolve.field(1) line LineV1
 }
 "#,
         )
         .unwrap();
 
-        // Negative 1 (with lens): duplicate `@field(1)` on nested `LineV2` MUST fail schema check
+        // Negative 1 (with lens): duplicate `@evolve.field(1)` on nested `LineV2` MUST fail schema check
         // before Z3 even when no policy mentions `LineV2`!
         let v2_dup_lens = parse(
             r#"
 pub record LineV2 {
-    @field(1) qty Int
-    @field(1) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(1) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line LineV2
+    @evolve.field(1) line LineV2
 }
 
-evolution Order: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig_qty Int
     }
-    up(o Order@v1) (Order@v2, Saved) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = o.line.qty, note = o.line.qty } }, Saved { orig_qty = o.line.qty })
     }
-    down(n Order@v2, a Saved) Order@v1 {
+pub pure fn down(n Order@v2, a Saved) Order@v1 {
         Order@v1 { line = LineV1 { qty = a.orig_qty } }
     }
-    reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
+pub pure fn reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = 0, note = cur.line.qty } }, Saved { orig_qty = cur.line.qty })
     }
-}
 "#,
         )
         .unwrap();
         let rep_dup_lens = check_evolution(&v1, &v2_dup_lens);
         assert!(
             !rep_dup_lens.safe_to_release,
-            "duplicate @field(1) on nested LineV2 must be rejected: {:?}",
+            "duplicate @evolve.field(1) on nested LineV2 must be rejected: {:?}",
             rep_dup_lens
         );
 
-        // Negative 2 (without lens): duplicate `@field(1)` on nested `Line` MUST fail HotfixCompatible!
+        // Negative 2 (without lens): duplicate `@evolve.field(1)` on nested `Line` MUST fail HotfixCompatible!
         let v1_same = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
+    @evolve.field(1) qty Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 "#,
         )
@@ -15713,13 +15706,13 @@ pub record Order {
         let v2_dup_nolens = parse(
             r#"
 pub record Line {
-    @field(1) qty Int
-    @field(1) note Int = 0
+    @evolve.field(1) qty Int
+    @evolve.field(1) note Int = 0
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line Line
+    @evolve.field(1) line Line
 }
 "#,
         )
@@ -15727,39 +15720,38 @@ pub record Order {
         let rep_dup_nolens = check_evolution(&v1_same, &v2_dup_nolens);
         assert!(
             !rep_dup_nolens.safe_to_release,
-            "duplicate @field(1) on nested record without lens must NOT be HotfixCompatible: {:?}",
+            "duplicate @evolve.field(1) on nested record without lens must NOT be HotfixCompatible: {:?}",
             rep_dup_nolens
         );
 
-        // Positive control: distinct `@field(2) note` + preserving `cur.line.qty` + `allow_loss(n.line.note)` passes!
+        // Positive control: distinct `@evolve.field(2) note` + preserving `cur.line.qty` + `allow_loss(n.line.note)` passes!
         let v2_ok = parse(
             r#"
 pub record LineV2 {
-    @field(1) qty Int
-    @field(2) note Int
+    @evolve.field(1) qty Int
+    @evolve.field(2) note Int
 }
 
-@evolve("shop.Order")
+@evolve.schema("shop.Order")
 pub record Order {
-    @field(1) line LineV2
+    @evolve.field(1) line LineV2
 }
 
-evolution Order: v1 <-> v2 {
-    archive Saved {
+@evolve.archive
+pub record Saved {
         orig_qty Int
     }
-    up(o Order@v1) (Order@v2, Saved) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = o.line.qty, note = 0 } }, Saved { orig_qty = o.line.qty })
     }
-    down(n Order@v2, a Saved) Order@v1
-        allow_loss(n.line.note)
-    {
+@evolve.allow_loss(n.line.note)
+pub pure fn down(n Order@v2, a Saved) Order@v1 {
         Order@v1 { line = LineV1 { qty = n.line.qty } }
     }
-    reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
+pub pure fn reup(cur Order@v1, prev Saved) (Order@v2, Saved) {
         (Order@v2 { line = LineV2 { qty = cur.line.qty, note = 0 } }, Saved { orig_qty = cur.line.qty })
     }
-}
 "#,
         )
         .unwrap();
@@ -15772,33 +15764,31 @@ evolution Order: v1 <-> v2 {
         //    must pass BOTH Law 2 AND Law 3b!
         let v1_opt = parse(
             r#"
-@evolve("opt.Box")
+@evolve.schema("opt.Box")
 pub record Box {
-    @field(1) x Option[Int]
+    @evolve.field(1) x Option[Int]
 }
 "#,
         )
         .unwrap();
         let v2_opt_ok = parse(
             r#"
-@evolve("opt.Box")
+@evolve.schema("opt.Box")
 pub record Box {
-    @field(1) x Option[Int]
+    @evolve.field(1) x Option[Int]
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 {
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Box@v1) Box@v2 {
         Box@v2 { x = o.x }
     }
-    down(n Box@v2) Box@v1
-        allow_loss(n.x.Some)
-    {
+@evolve.allow_loss(n.x.Some)
+pub pure fn down(n Box@v2) Box@v1 {
         Box@v1 { x = None }
     }
-    reup(cur Box@v1) Box@v2 {
+pub pure fn reup(cur Box@v1) Box@v2 {
         Box@v2 { x = None }
     }
-}
 "#,
         )
         .unwrap();
@@ -15814,24 +15804,22 @@ evolution Box: v1 <-> v2 {
         // Sibling protection: with `allow_loss(n.x.Some)`, turning `None` into `Some(0)` in `reup` MUST fail!
         let v2_opt_bad_none = parse(
             r#"
-@evolve("opt.Box")
+@evolve.schema("opt.Box")
 pub record Box {
-    @field(1) x Option[Int]
+    @evolve.field(1) x Option[Int]
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 {
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Box@v1) Box@v2 {
         Box@v2 { x = o.x }
     }
-    down(n Box@v2) Box@v1
-        allow_loss(n.x.Some)
-    {
+@evolve.allow_loss(n.x.Some)
+pub pure fn down(n Box@v2) Box@v1 {
         Box@v1 { x = None }
     }
-    reup(cur Box@v1) Box@v2 {
+pub pure fn reup(cur Box@v1) Box@v2 {
         Box@v2 { x = Some(0) }
     }
-}
 "#,
         )
         .unwrap();
@@ -15846,41 +15834,39 @@ evolution Box: v1 <-> v2 {
         //    while preserving `Ok(v)` must pass BOTH Law 2 AND Law 3b!
         let v1_res = parse(
             r#"
-@evolve("res.Box")
+@evolve.schema("res.Box")
 pub record Box {
-    @field(1) x Result[Int, Int]
+    @evolve.field(1) x Result[Int, Int]
 }
 "#,
         )
         .unwrap();
         let v2_res_ok = parse(
             r#"
-@evolve("res.Box")
+@evolve.schema("res.Box")
 pub record Box {
-    @field(1) x Result[Int, Int]
+    @evolve.field(1) x Result[Int, Int]
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 {
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Box@v1) Box@v2 {
         Box@v2 { x = o.x }
     }
-    down(n Box@v2) Box@v1
-        allow_loss(n.x.Err)
-    {
+@evolve.allow_loss(n.x.Err)
+pub pure fn down(n Box@v2) Box@v1 {
         let mapped = match n.x {
             Ok(v) => Ok(v)
             Err(_) => Ok(0)
         }
         Box@v1 { x = mapped }
     }
-    reup(cur Box@v1) Box@v2 {
+pub pure fn reup(cur Box@v1) Box@v2 {
         let mapped = match cur.x {
             Ok(v) => Ok(v)
             Err(_) => Ok(0)
         }
         Box@v2 { x = mapped }
     }
-}
 "#,
         )
         .unwrap();
@@ -15894,28 +15880,26 @@ evolution Box: v1 <-> v2 {
         // Sibling protection: corrupting `Ok(v)` to `Ok(0)` in `reup` MUST still fail!
         let v2_res_bad_ok = parse(
             r#"
-@evolve("res.Box")
+@evolve.schema("res.Box")
 pub record Box {
-    @field(1) x Result[Int, Int]
+    @evolve.field(1) x Result[Int, Int]
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 {
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Box@v1) Box@v2 {
         Box@v2 { x = o.x }
     }
-    down(n Box@v2) Box@v1
-        allow_loss(n.x.Err)
-    {
+@evolve.allow_loss(n.x.Err)
+pub pure fn down(n Box@v2) Box@v1 {
         let mapped = match n.x {
             Ok(v) => Ok(v)
             Err(_) => Ok(0)
         }
         Box@v1 { x = mapped }
     }
-    reup(cur Box@v1) Box@v2 {
+pub pure fn reup(cur Box@v1) Box@v2 {
         Box@v2 { x = Ok(0) }
     }
-}
 "#,
         )
         .unwrap();
@@ -15965,32 +15949,32 @@ evolution Box: v1 <-> v2 {
         // Case A: required `Stamp` archive alone must NOT skip V2 GetPut on `qty` (`0..=1` -> `0..=2`, down maps `2 -> 0`)!
         let v1 = parse(
             r#"
-@evolve("inv.Item")
+@evolve.schema("inv.Item")
 pub record Item {
-    @field(1) qty Int where 0 <= self && self <= 1
+    @evolve.field(1) qty Int where 0 <= self && self <= 1
 }
 "#,
         )
         .unwrap();
         let v2_stamp_only = parse(
             r#"
-@evolve("inv.Item")
+@evolve.schema("inv.Item")
 pub record Item {
-    @field(1) qty Int where 0 <= self && self <= 2
+    @evolve.field(1) qty Int where 0 <= self && self <= 2
 }
 
-evolution Item: v1 <-> v2 {
-    archive Stamp {
+@evolve.archive
+pub record Stamp {
         v Int where self == 0
     }
-    up(o Item@v1) (Item@v2, Stamp) {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(o Item@v1) (Item@v2, Stamp) {
         (Item@v2 { qty = o.qty }, Stamp { v = 0 })
     }
-    down(n Item@v2, a Stamp) Item@v1 {
+pub pure fn down(n Item@v2, a Stamp) Item@v1 {
         let q = if n.qty == 2 { 0 } else { n.qty }
         Item@v1 { qty = q }
     }
-}
 "#,
         )
         .unwrap();
@@ -16008,10 +15992,10 @@ evolution Item: v1 <-> v2 {
         // must STILL check `qty` and reject `qty=2`!
         let v1_two = parse(
             r#"
-@evolve("inv.Item")
+@evolve.schema("inv.Item")
 pub record Item {
-    @field(1) qty Int where 0 <= self && self <= 1
-    @field(2) tag Int
+    @evolve.field(1) qty Int where 0 <= self && self <= 1
+    @evolve.field(2) tag Int
 }
 "#,
         )
@@ -16019,27 +16003,27 @@ pub record Item {
         let v2_stamp_wrap = parse(
             r#"
 pub record Wrap {
-    @field(1) value Int
+    @evolve.field(1) value Int
 }
 
-@evolve("inv.Item")
+@evolve.schema("inv.Item")
 pub record Item {
-    @field(1) qty Int where 0 <= self && self <= 2
-    @field(2) tag Wrap
+    @evolve.field(1) qty Int where 0 <= self && self <= 2
+    @evolve.field(2) tag Wrap
 }
 
-evolution Item: v1 <-> v2 {
-    archive Stamp {
+@evolve.archive
+pub record Stamp {
         v Int where self == 0
     }
-    up(o Item@v1) (Item@v2, Stamp) {
+@evolve.migration(entity = "Item", from = "v1", to = "v2", down = down)
+pub pure fn up(o Item@v1) (Item@v2, Stamp) {
         (Item@v2 { qty = o.qty, tag = Wrap { value = o.tag } }, Stamp { v = 0 })
     }
-    down(n Item@v2, a Stamp) Item@v1 {
+pub pure fn down(n Item@v2, a Stamp) Item@v1 {
         let q = if n.qty == 2 { 0 } else { n.qty }
         Item@v1 { qty = q, tag = n.tag.value }
     }
-}
 "#,
         )
         .unwrap();
@@ -16058,9 +16042,9 @@ evolution Item: v1 <-> v2 {
     fn round8_3_alias_eq_preserved_across_if_and_match_branches() {
         let v1 = parse(
             r#"
-@evolve("branch.Box")
+@evolve.schema("branch.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16090,22 +16074,20 @@ pub pure fn compute() Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("branch.Box")
+@evolve.schema("branch.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16138,9 +16120,9 @@ impl Eq for Int64 {
     pure fn eq(self, other Int64) Bool { self > 0 }
 }
 
-@evolve("pred.Num")
+@evolve.schema("pred.Num")
 pub record Num {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16155,9 +16137,9 @@ impl Eq for Int64 {
     pure fn eq(self, other Int64) Bool { self > 0 }
 }
 
-@evolve("pred.Num")
+@evolve.schema("pred.Num")
 pub record Num {
-    @field(1) v Int64 where self.eq(self)
+    @evolve.field(1) v Int64 where self.eq(self)
 }
 "#,
         )
@@ -16187,9 +16169,9 @@ impl Eq for RR {
     pure fn eq(self, other RR) Bool { self.x > 0 }
 }
 
-@evolve("pred.Holder")
+@evolve.schema("pred.Holder")
 pub record Holder {
-    @field(1) r R
+    @evolve.field(1) r R
 }
 "#,
         )
@@ -16210,9 +16192,9 @@ impl Eq for RR {
     pure fn eq(self, other RR) Bool { self.x > 0 }
 }
 
-@evolve("pred.Holder")
+@evolve.schema("pred.Holder")
 pub record Holder {
-    @field(1) r RR where self.eq(self)
+    @evolve.field(1) r RR where self.eq(self)
 }
 "#,
         )
@@ -16230,9 +16212,9 @@ pub record Holder {
     fn round8_5_mixed_int_width_arithmetic_and_cmp_rejected_matching_e0205() {
         let v1 = parse(
             r#"
-@evolve("mix.Box")
+@evolve.schema("mix.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16247,22 +16229,20 @@ pub pure fn compute() Int {{
     ({expr}) as Int
 }}
 
-@evolve("mix.Box")
+@evolve.schema("mix.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) out Int where self == 7
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == 7
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, out = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.out)
-    {{
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16289,9 +16269,9 @@ evolution Box: v1 <-> v2 {{
     fn round9_1_inductive_archive_invariant_blocks_multi_round_reup_data_loss() {
         let v1 = parse(
             r#"
-@evolve("stage.Order")
+@evolve.schema("stage.Order")
 pub record Order {
-    @field(1) qty Int where self >= 1
+    @evolve.field(1) qty Int where self >= 1
 }
 "#,
         )
@@ -16301,31 +16281,31 @@ pub record Order {
         // reverts `qty` to archived `orig` at `stage == 2` -> 2nd reup loses V2 write `qty = 9`!
         let v2_stage2_bug = parse(
             r#"
-@evolve("stage.Order")
+@evolve.schema("stage.Order")
 pub record Order {
-    @field(1) qty Int where self >= 1
+    @evolve.field(1) qty Int where self >= 1
 }
 
-evolution Order: v1 <-> v2 {
-    archive Staged {
+@evolve.archive
+pub record Staged {
         stage Int where self >= 0
         orig Int where self >= 1
     }
-    up(o Order@v1) (Order@v2, Staged) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Staged) {
         (Order@v2 { qty = o.qty }, Staged { stage = 0, orig = o.qty })
     }
-    down(n Order@v2, a Staged) Order@v1 {
+pub pure fn down(n Order@v2, a Staged) Order@v1 {
         if a.stage == 2 {
             Order@v1 { qty = a.orig }
         } else {
             Order@v1 { qty = n.qty }
         }
     }
-    reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
+pub pure fn reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
         let next_stage = if prev.stage < 2 { prev.stage + 1 } else { 2 }
         (Order@v2 { qty = cur.qty }, Staged { stage = next_stage, orig = prev.orig })
     }
-}
 "#,
         )
         .unwrap();
@@ -16342,31 +16322,31 @@ evolution Order: v1 <-> v2 {
         // MUST fail Law 3b archive induction (`prev.stage = 1 -> next_stage = 2` violates `stage < 2`)!
         let v2_fake_inv = parse(
             r#"
-@evolve("stage.Order")
+@evolve.schema("stage.Order")
 pub record Order {
-    @field(1) qty Int where self >= 1
+    @evolve.field(1) qty Int where self >= 1
 }
 
-evolution Order: v1 <-> v2 {
-    archive Staged {
+@evolve.archive
+pub record Staged {
         stage Int where 0 <= self && self < 2
         orig Int where self >= 1
     }
-    up(o Order@v1) (Order@v2, Staged) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Staged) {
         (Order@v2 { qty = o.qty }, Staged { stage = 0, orig = o.qty })
     }
-    down(n Order@v2, a Staged) Order@v1 {
+pub pure fn down(n Order@v2, a Staged) Order@v1 {
         if a.stage == 2 {
             Order@v1 { qty = a.orig }
         } else {
             Order@v1 { qty = n.qty }
         }
     }
-    reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
+pub pure fn reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
         let next_stage = if prev.stage < 2 { prev.stage + 1 } else { 2 }
         (Order@v2 { qty = cur.qty }, Staged { stage = next_stage, orig = prev.orig })
     }
-}
 "#,
         )
         .unwrap();
@@ -16378,27 +16358,27 @@ evolution Order: v1 <-> v2 {
         // Positive control: `down` always preserves `n.qty` (inductively valid for all stages) -> passes!
         let v2_ok = parse(
             r#"
-@evolve("stage.Order")
+@evolve.schema("stage.Order")
 pub record Order {
-    @field(1) qty Int where self >= 1
+    @evolve.field(1) qty Int where self >= 1
 }
 
-evolution Order: v1 <-> v2 {
-    archive Staged {
+@evolve.archive
+pub record Staged {
         stage Int where self >= 0
         orig Int where self >= 1
     }
-    up(o Order@v1) (Order@v2, Staged) {
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = down, reup = reup)
+pub pure fn up(o Order@v1) (Order@v2, Staged) {
         (Order@v2 { qty = o.qty }, Staged { stage = 0, orig = o.qty })
     }
-    down(n Order@v2, a Staged) Order@v1 {
+pub pure fn down(n Order@v2, a Staged) Order@v1 {
         Order@v1 { qty = n.qty }
     }
-    reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
+pub pure fn reup(cur Order@v1, prev Staged) (Order@v2, Staged) {
         let next_stage = if prev.stage < 2 { prev.stage + 1 } else { 2 }
         (Order@v2 { qty = cur.qty }, Staged { stage = next_stage, orig = prev.orig })
     }
-}
 "#,
         )
         .unwrap();
@@ -16409,9 +16389,9 @@ evolution Order: v1 <-> v2 {
     fn round9_2_match_first_arm_pattern_binding_preserves_alias_eq() {
         let v1 = parse(
             r#"
-@evolve("pat.Box")
+@evolve.schema("pat.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16449,22 +16429,20 @@ pub pure fn compute() Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("pat.Box")
+@evolve.schema("pat.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16485,9 +16463,9 @@ evolution Box: v1 <-> v2 {{
     fn round9_3_compound_lhs_int_literal_keeps_int_source_ty_for_eq_dispatch() {
         let v1 = parse(
             r#"
-@evolve("cmp.Box")
+@evolve.schema("cmp.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16510,22 +16488,20 @@ pub pure fn compute() Int {{
     if b.eq(b) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("cmp.Box")
+@evolve.schema("cmp.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16550,9 +16526,9 @@ evolution Box: v1 <-> v2 {{
     fn round9_4_explicit_eq_checks_arg_against_resolved_method_param_type() {
         let v1 = parse(
             r#"
-@evolve("eqp.Box")
+@evolve.schema("eqp.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16571,22 +16547,20 @@ pub pure fn compute() Int {{
     if a.eq({arg_expr}) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("eqp.Box")
+@evolve.schema("eqp.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == 7
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == 7
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16608,9 +16582,9 @@ evolution Box: v1 <-> v2 {{
     fn round9_5_unsigned_arith_accepts_nonneg_const_expr_and_rejects_negative_const_expr() {
         let v1 = parse(
             r#"
-@evolve("u8.Box")
+@evolve.schema("u8.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16624,22 +16598,20 @@ pub pure fn compute() Int {{
     (a + {rhs}) as Int
 }}
 
-@evolve("u8.Box")
+@evolve.schema("u8.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) out Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, out = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.out)
-    {{
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16668,9 +16640,9 @@ impl Eq for Choice {
     pure fn eq(self, other Choice) Bool { true }
 }
 
-@evolve("opt.Holder")
+@evolve.schema("opt.Holder")
 pub record Holder {
-    @field(1) c Choice
+    @evolve.field(1) c Choice
 }
 "#,
         )
@@ -16683,9 +16655,9 @@ impl Eq for Choice {
     pure fn eq(self, other Choice) Bool { true }
 }
 
-@evolve("opt.Holder")
+@evolve.schema("opt.Holder")
 pub record Holder {
-    @field(1) c Choice where self.eq(self)
+    @evolve.field(1) c Choice where self.eq(self)
 }
 "#,
         )
@@ -16706,9 +16678,9 @@ impl Eq for Outcome {
     pure fn eq(self, other Outcome) Bool { true }
 }
 
-@evolve("res.Holder")
+@evolve.schema("res.Holder")
 pub record Holder {
-    @field(1) r Outcome
+    @evolve.field(1) r Outcome
 }
 "#,
         )
@@ -16721,9 +16693,9 @@ impl Eq for Outcome {
     pure fn eq(self, other Outcome) Bool { true }
 }
 
-@evolve("res.Holder")
+@evolve.schema("res.Holder")
 pub record Holder {
-    @field(1) r Outcome where self.eq(self)
+    @evolve.field(1) r Outcome where self.eq(self)
 }
 "#,
         )
@@ -16740,9 +16712,9 @@ pub record Holder {
     fn round10_1_compound_lhs_u64_comparison_matches_signed_runtime_semantics() {
         let v1 = parse(
             r#"
-@evolve("u64cmp.Box")
+@evolve.schema("u64cmp.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16757,22 +16729,20 @@ pub pure fn compute() Int {{
     if b > 0 {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("u64cmp.Box")
+@evolve.schema("u64cmp.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16797,9 +16767,9 @@ evolution Box: v1 <-> v2 {{
     fn round10_2_match_on_option_and_result_param_preserves_full_decl_ty_on_dead_variant() {
         let v1 = parse(
             r#"
-@evolve("optmatch.Box")
+@evolve.schema("optmatch.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16823,22 +16793,20 @@ pub pure fn pick(p Option[RR]) Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("optmatch.Box")
+@evolve.schema("optmatch.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = pick(None) }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16864,22 +16832,20 @@ pub pure fn pick(p Result[RR, Int]) Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("optmatch.Box")
+@evolve.schema("optmatch.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = pick(Err(5)) }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -16892,9 +16858,9 @@ evolution Box: v1 <-> v2 {{
     fn round10_3_inherent_eq_takes_precedence_over_impl_eq_regardless_of_order() {
         let v1 = parse(
             r#"
-@evolve("prec.Box")
+@evolve.schema("prec.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -16920,22 +16886,20 @@ pub pure fn compute() Int {{
     if {cond} {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("prec.Box")
+@evolve.schema("prec.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         Box@v2 {{ v = o.v, flag = compute() }}
     }}
-    down(n Box@v2) Box@v1
-        allow_loss(n.flag)
-    {{
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{
         Box@v1 {{ v = n.v }}
     }}
-}}
 "#
                     ))
                     .unwrap()
@@ -16964,9 +16928,9 @@ impl Eq for Int64 {
     pure fn eq(self, other Int64) Bool { self > 0 }
 }
 
-@evolve("def.Item")
+@evolve.schema("def.Item")
 pub record Item {
-    @field(1) id Int
+    @evolve.field(1) id Int
 }
 "#,
         )
@@ -16984,10 +16948,10 @@ impl Eq for Int64 {
     pure fn eq(self, other Int64) Bool { self > 0 }
 }
 
-@evolve("def.Item")
+@evolve.schema("def.Item")
 pub record Item {
-    @field(1) id Int
-    @field(2) flag Int64 where self.eq(self) = 0
+    @evolve.field(1) id Int
+    @evolve.field(2) flag Int64 where self.eq(self) = 0
 }
 "#,
         )
@@ -17010,10 +16974,10 @@ impl Eq for Int64 {
     pure fn eq(self, other Int64) Bool { self > 0 }
 }
 
-@evolve("def.Item")
+@evolve.schema("def.Item")
 pub record Item {
-    @field(1) id Int
-    @field(2) flag Int64 where self.eq(self) = 1
+    @evolve.field(1) id Int
+    @evolve.field(2) flag Int64 where self.eq(self) = 1
 }
 "#,
         )
@@ -17025,9 +16989,9 @@ pub record Item {
     fn round10_5_container_and_tuple_args_enforce_inner_integer_width_compat() {
         let v1 = parse(
             r#"
-@evolve("cont.Box")
+@evolve.schema("cont.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17049,16 +17013,16 @@ pub pure fn compute() Int {{
     take_opt(a)
 }}
 
-@evolve("cont.Box")
+@evolve.schema("cont.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) out Int where self >= 0
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self >= 0
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.out) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17082,16 +17046,16 @@ pub pure fn compute() Int {{
     take_tup(t)
 }}
 
-@evolve("cont.Box")
+@evolve.schema("cont.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) out Int where self == 3
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == 3
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.out) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17105,9 +17069,9 @@ evolution Box: v1 <-> v2 {{
     fn round10_6_helper_arg_uses_frontend_kind_for_compound_untyped_lhs_expr() {
         let v1 = parse(
             r#"
-@evolve("arg.Box")
+@evolve.schema("arg.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17124,22 +17088,20 @@ pub pure fn compute() Int {
     id_i8((1 + 1) + a)
 }
 
-@evolve("arg.Box")
+@evolve.schema("arg.Box")
 pub record Box {
-    @field(1) v Int
-    @field(2) out Int where self == 5
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == 5
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 {
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {
         Box@v2 { v = o.v, out = compute() }
     }
-    down(n Box@v2) Box@v1
-        allow_loss(n.out)
-    {
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 {
         Box@v1 { v = n.v }
     }
-}
 "#,
         )
         .unwrap();
@@ -17155,9 +17117,9 @@ evolution Box: v1 <-> v2 {
     fn round11_1_if_branch_merge_adopts_then_scalar_signedness_and_reinterprets_bits() {
         let v1 = parse(
             r#"
-@evolve("ifsign.Box")
+@evolve.schema("ifsign.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17172,16 +17134,16 @@ pub pure fn compute(v Int) Int {{
     if ({if_expr}) > 0 {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("ifsign.Box")
+@evolve.schema("ifsign.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute(o.v) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute(o.v) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17206,9 +17168,9 @@ evolution Box: v1 <-> v2 {{
     fn round11_2_nested_match_preserves_option_and_result_alias_payload_type() {
         let v1 = parse(
             r#"
-@evolve("nestmatch.Box")
+@evolve.schema("nestmatch.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17234,16 +17196,16 @@ pub pure fn pick(k Int, p Option[RR]) Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("nestmatch.Box")
+@evolve.schema("nestmatch.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(2, None) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(2, None) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17271,16 +17233,16 @@ pub pure fn pick(k Int, p Result[RR, Int]) Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("nestmatch.Box")
+@evolve.schema("nestmatch.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(2, Err(5)) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(2, Err(5)) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17293,9 +17255,9 @@ evolution Box: v1 <-> v2 {{
     fn round11_3_multiple_interfaces_providing_eq_follow_declaration_order() {
         let v1 = parse(
             r#"
-@evolve("twoiface.Box")
+@evolve.schema("twoiface.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17322,16 +17284,16 @@ pub pure fn compute() Int {{
     if {cmp_expr} {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("twoiface.Box")
+@evolve.schema("twoiface.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
                     ))
                     .unwrap()
@@ -17354,12 +17316,12 @@ interface Other { fn eq(self, other Self) Bool }
 pub record R { x Int }
 impl Other for R { pure fn eq(self, other R) Bool { true } }
 pub pure fn compute() Int { let a = R { x = 1 }; if a == a { 7 } else { 0 } }
-@evolve("twoiface.Box")
-pub record Box { @field(1) v Int, @field(2) flag Int where self == 7 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
-}
+@evolve.schema("twoiface.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17370,9 +17332,9 @@ evolution Box: v1 <-> v2 {
     fn round11_4_container_non_integer_type_arg_mismatch_rejected_even_on_inactive_variant() {
         let v1 = parse(
             r#"
-@evolve("contty.Box")
+@evolve.schema("contty.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17391,12 +17353,12 @@ pub pure fn compute() Int {
     let a Option[Bool] = None
     take_opt(a)
 }
-@evolve("contty.Box")
-pub record Box { @field(1) v Int, @field(2) out Int }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("contty.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17415,12 +17377,12 @@ pub pure fn compute() Int {
     let r Result[Int8, Text] = Ok(1 as Int8)
     take_res(r)
 }
-@evolve("contty.Box")
-pub record Box { @field(1) v Int, @field(2) out Int }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("contty.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17439,12 +17401,12 @@ pub pure fn compute() Int {
     let r Result[Int8, Bool] = Ok(1 as Int8)
     take_res(r)
 }
-@evolve("contty.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 1 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("contty.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 1 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17455,9 +17417,9 @@ evolution Box: v1 <-> v2 {
     fn round11_5_compound_int_expr_equality_and_let_bound_narrow_arg_enforce_e0205() {
         let v1 = parse(
             r#"
-@evolve("eqint.Box")
+@evolve.schema("eqint.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17469,15 +17431,15 @@ pub record Box {
 pub pure fn compute() Int {{
 {body}
 }}
-@evolve("eqint.Box")
+@evolve.schema("eqint.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17527,12 +17489,12 @@ pub pure fn compute() Int {
     let b = (1 + 1) + a
     id_i8(b)
 }
-@evolve("eqint.Box")
-pub record Box { @field(1) v Int, @field(2) flag Int where self == 5 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
-}
+@evolve.schema("eqint.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 5 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = compute() } }
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17543,9 +17505,9 @@ evolution Box: v1 <-> v2 {
     fn round12_1_match_returning_tuple_adopts_element_alias_eq_type() {
         let v1 = parse(
             r#"
-@evolve("tupmatch.Box")
+@evolve.schema("tupmatch.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17569,16 +17531,16 @@ pub pure fn pick(p Option[RR]) Int {{
     if t.0.eq(t.0) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("tupmatch.Box")
+@evolve.schema("tupmatch.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17591,9 +17553,9 @@ evolution Box: v1 <-> v2 {{
     fn round12_2_if_typed_none_else_some_b_preserves_option_alias_payload_on_match() {
         let v1 = parse(
             r#"
-@evolve("ifopt.Box")
+@evolve.schema("ifopt.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17618,16 +17580,16 @@ pub pure fn pick(v Int) Int {{
     }}
 }}
 
-@evolve("ifopt.Box")
+@evolve.schema("ifopt.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(o.v) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(o.v) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17644,9 +17606,9 @@ evolution Box: v1 <-> v2 {{
     fn round12_3_match_first_arm_let_tuple_destructure_preserves_alias_eq() {
         let v1 = parse(
             r#"
-@evolve("lettup.Box")
+@evolve.schema("lettup.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17673,16 +17635,16 @@ pub pure fn pick(p Option[RR]) Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("lettup.Box")
+@evolve.schema("lettup.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {expected}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {expected}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17695,9 +17657,9 @@ evolution Box: v1 <-> v2 {{
     fn round12_4_pure_helper_return_type_enforces_static_compatibility() {
         let v1 = parse(
             r#"
-@evolve("retchk.Box")
+@evolve.schema("retchk.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17708,12 +17670,12 @@ pub record Box {
             r#"
 pub pure fn f(x Int64) Int8 { x }
 pub pure fn compute() Int { f(7 as Int64) as Int }
-@evolve("retchk.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 7 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("retchk.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 7 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17724,12 +17686,12 @@ evolution Box: v1 <-> v2 {
             r#"
 pub pure fn f(x Int64) (Int8, Int) { (x, 1) }
 pub pure fn compute() Int { (f(7 as Int64).0 as Int) }
-@evolve("retchk.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 7 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("retchk.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 7 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17743,12 +17705,12 @@ pub pure fn compute() Int {
     let a Option[Bool] = None
     match f(a) { Some(v) => v as Int  None => 0 }
 }
-@evolve("retchk.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 0 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("retchk.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 0 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17760,12 +17722,12 @@ evolution Box: v1 <-> v2 {
 pub pure fn f(x Int64) Int8 { x as Int8 }
 pub pure fn g() Int8 { 7 }
 pub pure fn compute() Int { (f(3 as Int64) as Int) + (g() as Int) }
-@evolve("retchk.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 10 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("retchk.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 10 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17776,9 +17738,9 @@ evolution Box: v1 <-> v2 {
     fn round12_5_user_enum_constructor_enforces_payload_arg_type_compat() {
         let v1 = parse(
             r#"
-@evolve("enumarg.Box")
+@evolve.schema("enumarg.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17798,16 +17760,16 @@ pub pure fn compute() Int {{
     }}
 }}
 
-@evolve("enumarg.Box")
+@evolve.schema("enumarg.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) out Int where self == 7
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == 7
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.out) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, out = compute() }} }}
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17822,9 +17784,9 @@ evolution Box: v1 <-> v2 {{
     fn round12_6_match_argument_propagates_expected_narrow_int_kind() {
         let v1 = parse(
             r#"
-@evolve("matchi8.Box")
+@evolve.schema("matchi8.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17840,16 +17802,16 @@ pub pure fn compute() Int {
     })
 }
 
-@evolve("matchi8.Box")
+@evolve.schema("matchi8.Box")
 pub record Box {
-    @field(1) v Int
-    @field(2) out Int where self == 3
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == 3
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17866,16 +17828,16 @@ pub pure fn compute() Int {
     })
 }
 
-@evolve("matchi8.Box")
+@evolve.schema("matchi8.Box")
 pub record Box {
-    @field(1) v Int
-    @field(2) out Int where self == 4
+    @evolve.field(1) v Int
+    @evolve.field(2) out Int where self == 4
 }
 
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -17886,9 +17848,9 @@ evolution Box: v1 <-> v2 {
     fn round13_1_mismatched_record_types_in_const_if_and_single_arm_match_fail_closed() {
         let v1 = parse(
             r#"
-@evolve("recmix.Box")
+@evolve.schema("recmix.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17904,12 +17866,12 @@ pub pure fn compute() Int {{
     let q = if {cond} {{ {then_expr} }} else {{ {else_expr} }}
     q.a
 }}
-@evolve("recmix.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("recmix.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17933,12 +17895,12 @@ pub pure fn compute() Int {{
     }}
     q.a
 }}
-@evolve("recmix.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("recmix.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -17952,9 +17914,9 @@ evolution Box: v1 <-> v2 {{
     fn round13_2_some_alias_in_then_branch_is_not_overwritten_by_else_option_base() {
         let v1 = parse(
             r#"
-@evolve("somefirst.Box")
+@evolve.schema("somefirst.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -17977,20 +17939,20 @@ pub pure fn pick(k Bool, a RR, t Option[R]) Int {{
     }}
 }}
 
-@evolve("somefirst.Box")
+@evolve.schema("somefirst.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         let a RR = R {{ x = 1 }}
         let t Option[R] = Some(R {{ x = 2 }})
         Box@v2 {{ v = o.v, flag = pick(o.v > 0, a, t) }}
     }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18003,9 +17965,9 @@ evolution Box: v1 <-> v2 {{
     fn round13_3_let_tuple_explicit_type_annotation_preserved_in_dead_and_live_arms() {
         let v1 = parse(
             r#"
-@evolve("lettupann.Box")
+@evolve.schema("lettupann.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18032,16 +17994,16 @@ pub pure fn pick(p Option[R]) Int {{
     if c.eq(c) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("lettupann.Box")
+@evolve.schema("lettupann.Box")
 pub record Box {{
-    @field(1) v Int
-    @field(2) flag Int where self == {target}
+    @evolve.field(1) v Int
+    @evolve.field(2) flag Int where self == {target}
 }}
 
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick({call_arg}) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick({call_arg}) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18061,9 +18023,9 @@ evolution Box: v1 <-> v2 {{
     fn round13_4_builtin_option_and_result_constructors_enforce_arity() {
         let v1 = parse(
             r#"
-@evolve("ctarity.Box")
+@evolve.schema("ctarity.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18076,12 +18038,12 @@ pub pure fn compute() Int {{
     let q = {ctor_expr}
     {match_expr}
 }}
-@evolve("ctarity.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("ctarity.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18098,9 +18060,9 @@ evolution Box: v1 <-> v2 {{
     fn round13_5_helper_return_propagates_expected_int8_through_bare_literal_lhs_and_compound_rhs() {
         let v1 = parse(
             r#"
-@evolve("reti8.Box")
+@evolve.schema("reti8.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18113,12 +18075,12 @@ pub pure fn f() Int8 {
     1 + ((1 + 1) + a)
 }
 pub pure fn compute() Int { f() as Int }
-@evolve("reti8.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 6 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("reti8.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 6 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -18132,12 +18094,12 @@ pub pure fn f() Int8 {
     1 + a
 }
 pub pure fn compute() Int { f() as Int }
-@evolve("reti8.Box")
-pub record Box { @field(1) v Int, @field(2) out Int where self == 4 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
-    down(n Box@v2) Box@v1 allow_loss(n.out) { Box@v1 { v = n.v } }
-}
+@evolve.schema("reti8.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) out Int where self == 4 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, out = compute() } }
+@evolve.allow_loss(n.out)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -18148,9 +18110,9 @@ evolution Box: v1 <-> v2 {
     fn round14_1_uint64_match_negative_int_literal_matches_64bit_bit_pattern() {
         let v1 = parse(
             r#"
-@evolve("u64pat.Box")
+@evolve.schema("u64pat.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18166,12 +18128,12 @@ pub pure fn compute() Int {{
         _ => 0
     }}
 }}
-@evolve("u64pat.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("u64pat.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18189,9 +18151,9 @@ evolution Box: v1 <-> v2 {{
     fn round14_2_result_if_branch_keeps_first_branch_any_without_stealing_else_alias() {
         let v1 = parse(
             r#"
-@evolve("resany.Box")
+@evolve.schema("resany.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18216,16 +18178,16 @@ pub pure fn pick(k Bool, t Result[Int, RR]) Int {{
     if y.eq(y) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("resany.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.schema("resany.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         let rr RR = R {{ x = 1 }}
         let t Result[Int, RR] = Err(rr)
         Box@v2 {{ v = o.v, flag = pick(o.v > 0, t) }}
     }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18245,9 +18207,9 @@ evolution Box: v1 <-> v2 {{
     fn round14_3_dead_match_arm_bitwise_exprs_preserve_static_int64_eq_and_unknown_fails_closed() {
         let v1 = parse(
             r#"
-@evolve("bitarm.Box")
+@evolve.schema("bitarm.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18270,12 +18232,12 @@ pub pure fn pick(p Option[Int64]) Int {{
     if y.eq(y) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("bitarm.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("bitarm.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = pick(None) }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
                 ))
                 .unwrap()
@@ -18304,12 +18266,12 @@ pub pure fn pick(p Option[Int64]) Int {
     }
     if y.eq(y) { 7 } else { 0 }
 }
-@evolve("bitarm.Box")
-pub record Box { @field(1) v Int, @field(2) flag Int where self == 0 }
-evolution Box: v1 <-> v2 {
-    up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = pick(None) } }
-    down(n Box@v2) Box@v1 allow_loss(n.flag) { Box@v1 { v = n.v } }
-}
+@evolve.schema("bitarm.Box")
+pub record Box { @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 0 }
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 { Box@v2 { v = o.v, flag = pick(None) } }
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 { Box@v1 { v = n.v } }
 "#,
         )
         .unwrap();
@@ -18320,10 +18282,10 @@ evolution Box: v1 <-> v2 {
     fn round14_4_single_reachable_arm_match_rejects_mismatched_record_versions() {
         let v1 = parse(
             r#"
-@evolve("vermix.E")
+@evolve.schema("vermix.E")
 pub record E {
-    @field(1) a Int
-    @field(2) b Int
+    @evolve.field(1) a Int
+    @evolve.field(2) b Int
 }
 "#,
         )
@@ -18332,14 +18294,14 @@ pub record E {
         let make_v2 = |arm1_ver: &str| {
             parse(&format!(
                 r#"
-@evolve("vermix.E")
+@evolve.schema("vermix.E")
 pub record E {{
-    @field(2) b Int
-    @field(1) a Int
+    @evolve.field(2) b Int
+    @evolve.field(1) a Int
 }}
 
-evolution E: v1 <-> v2 {{
-    up(o E@v1) E@v2 {{
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {{
         let p Option[Int] = None
         let q = match p {{
             Some(_) => E@{arm1_ver} {{ a = o.a, b = o.b }}
@@ -18347,10 +18309,9 @@ evolution E: v1 <-> v2 {{
         }}
         E@v2 {{ b = q.b, a = q.a }}
     }}
-    down(n E@v2) E@v1 {{
+pub pure fn down(n E@v2) E@v1 {{
         E@v1 {{ a = n.a, b = n.b }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -18364,9 +18325,9 @@ evolution E: v1 <-> v2 {{
     fn round14_5_none_call_rejected_matching_e0201_e0207() {
         let v1 = parse(
             r#"
-@evolve("nonecall.Box")
+@evolve.schema("nonecall.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18382,12 +18343,12 @@ pub pure fn compute() Int {{
         None => 7
     }}
 }}
-@evolve("nonecall.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("nonecall.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18402,9 +18363,9 @@ evolution Box: v1 <-> v2 {{
     fn round15_1_nested_match_preserves_static_any_from_result_err_binding() {
         let v1 = parse(
             r#"
-@evolve("anynest.Box")
+@evolve.schema("anynest.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18430,15 +18391,15 @@ pub pure fn pick(t Result[Int, Int64], p Option[Int]) Int {{
     if y.eq(y) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("anynest.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.schema("anynest.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         let t Result[Int, Int64] = Err(5 as Int64)
         Box@v2 {{ v = o.v, flag = pick(t, None) }}
     }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18454,10 +18415,10 @@ evolution Box: v1 <-> v2 {{
     fn round15_2_unversioned_v2_record_lit_rejected_when_mixed_with_v1_in_dead_match_arm() {
         let v1 = parse(
             r#"
-@evolve("unvermix.E")
+@evolve.schema("unvermix.E")
 pub record E {
-    @field(1) a Int
-    @field(2) b Int
+    @evolve.field(1) a Int
+    @evolve.field(2) b Int
 }
 "#,
         )
@@ -18468,14 +18429,14 @@ pub record E {
         let make_v2 = |arm1: &str, arm2: &str| {
             parse(&format!(
                 r#"
-@evolve("unvermix.E")
+@evolve.schema("unvermix.E")
 pub record E {{
-    @field(2) b Int
-    @field(1) a Int
+    @evolve.field(2) b Int
+    @evolve.field(1) a Int
 }}
 
-evolution E: v1 <-> v2 {{
-    up(o E@v1) E@v2 {{
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {{
         let p Option[Int] = None
         let q = match p {{
             Some(_) => {arm1}
@@ -18483,10 +18444,9 @@ evolution E: v1 <-> v2 {{
         }}
         E@v2 {{ b = q.b, a = q.a }}
     }}
-    down(n E@v2) E@v1 {{
+pub pure fn down(n E@v2) E@v1 {{
         E@v1 {{ a = n.a, b = n.b }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -18502,9 +18462,9 @@ evolution E: v1 <-> v2 {{
     fn round15_3_dead_match_arm_rejects_illegal_none_and_option_none_calls() {
         let v1 = parse(
             r#"
-@evolve("deadnone.Box")
+@evolve.schema("deadnone.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18521,12 +18481,12 @@ pub pure fn compute() Int {{
     }}
     match q {{ Some(x) => x  None => 7 }}
 }}
-@evolve("deadnone.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("deadnone.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18542,9 +18502,9 @@ evolution Box: v1 <-> v2 {{
     fn round15_4_explicitly_declared_pure_fn_none_is_resolved_and_called() {
         let v1 = parse(
             r#"
-@evolve("fnnone.Box")
+@evolve.schema("fnnone.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18561,12 +18521,12 @@ pub pure fn compute() Int {{
         None => 0
     }}
 }}
-@evolve("fnnone.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("fnnone.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18580,9 +18540,9 @@ evolution Box: v1 <-> v2 {{
     fn round16_1_tuple_payload_preserves_static_any_in_nested_match() {
         let v1 = parse(
             r#"
-@evolve("tupany.Box")
+@evolve.schema("tupany.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18608,15 +18568,15 @@ pub pure fn pick(t Result[Int, (Int64, Int)], p Option[Int]) Int {{
     if y.0.eq(y.0) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("tupany.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.schema("tupany.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         let t Result[Int, (Int64, Int)] = Err((5 as Int64, 6))
         Box@v2 {{ v = o.v, flag = pick(t, None) }}
     }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18632,9 +18592,9 @@ evolution Box: v1 <-> v2 {{
     fn round16_2_if_true_and_false_and_symbolic_fallback_when_then_is_any() {
         let v1 = parse(
             r#"
-@evolve("ifany.Box")
+@evolve.schema("ifany.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18664,15 +18624,15 @@ pub pure fn pick(t Result[Int, Int64], p Option[Int], k Bool) Int {{
     if z.eq(z) {{ 7 }} else {{ 0 }}
 }}
 
-@evolve("ifany.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{
+@evolve.schema("ifany.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{
         let t Result[Int, Int64] = Err(5 as Int64)
         Box@v2 {{ v = o.v, flag = pick(t, None, o.v > 0) }}
     }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18696,9 +18656,9 @@ evolution Box: v1 <-> v2 {{
     fn round16_3_user_fn_shadowing_some_ok_err_keeps_compiler_static_type_inference() {
         let v1 = parse(
             r#"
-@evolve("shadow.Box")
+@evolve.schema("shadow.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18760,12 +18720,12 @@ interface Eq {{ fn eq(self, other Self) Bool }}
 impl Eq for Int {{ pure fn eq(self, other Int) Bool {{ false }} }}
 impl Eq for Int64 {{ pure fn eq(self, other Int64) Bool {{ true }} }}
 {fn_defs}
-@evolve("shadow.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == {target} }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("shadow.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == {target} }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
                 ))
                 .unwrap()
@@ -18786,9 +18746,9 @@ evolution Box: v1 <-> v2 {{
     fn round16_4_dead_arm_cast_and_annotated_let_and_ops_reject_illegal_calls() {
         let v1 = parse(
             r#"
-@evolve("deadcast.Box")
+@evolve.schema("deadcast.Box")
 pub record Box {
-    @field(1) v Int
+    @evolve.field(1) v Int
 }
 "#,
         )
@@ -18804,12 +18764,12 @@ pub pure fn compute() Int {{
         Some(_) => {dead_arm_expr}
     }}
 }}
-@evolve("deadcast.Box")
-pub record Box {{ @field(1) v Int, @field(2) flag Int where self == 7 }}
-evolution Box: v1 <-> v2 {{
-    up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
-    down(n Box@v2) Box@v1 allow_loss(n.flag) {{ Box@v1 {{ v = n.v }} }}
-}}
+@evolve.schema("deadcast.Box")
+pub record Box {{ @evolve.field(1) v Int, @evolve.field(2) flag Int where self == 7 }}
+@evolve.migration(entity = "Box", from = "v1", to = "v2", down = down)
+pub pure fn up(o Box@v1) Box@v2 {{ Box@v2 {{ v = o.v, flag = compute() }} }}
+@evolve.allow_loss(n.flag)
+pub pure fn down(n Box@v2) Box@v1 {{ Box@v1 {{ v = n.v }} }}
 "#
             ))
             .unwrap()
@@ -18842,10 +18802,10 @@ evolution Box: v1 <-> v2 {{
     fn round16_5_match_record_version_mismatch_rejected_regardless_of_dead_arm_position() {
         let v1 = parse(
             r#"
-@evolve("verpos.E")
+@evolve.schema("verpos.E")
 pub record E {
-    @field(1) a Int
-    @field(2) b Int
+    @evolve.field(1) a Int
+    @evolve.field(2) b Int
 }
 "#,
         )
@@ -18854,14 +18814,14 @@ pub record E {
         let make_v2 = |arm1: &str, arm2: &str| {
             parse(&format!(
                 r#"
-@evolve("verpos.E")
+@evolve.schema("verpos.E")
 pub record E {{
-    @field(2) b Int
-    @field(1) a Int
+    @evolve.field(2) b Int
+    @evolve.field(1) a Int
 }}
 
-evolution E: v1 <-> v2 {{
-    up(o E@v1) E@v2 {{
+@evolve.migration(entity = "E", from = "v1", to = "v2", down = down)
+pub pure fn up(o E@v1) E@v2 {{
         let p Option[Int] = None
         let q = match p {{
             None => {arm1}
@@ -18869,10 +18829,9 @@ evolution E: v1 <-> v2 {{
         }}
         E@v2 {{ b = q.b, a = q.a }}
     }}
-    down(n E@v2) E@v1 {{
+pub pure fn down(n E@v2) E@v1 {{
         E@v1 {{ a = n.a, b = n.b }}
     }}
-}}
 "#
             ))
             .unwrap()
@@ -18914,22 +18873,22 @@ evolution E: v1 <-> v2 {{
     fn pure_fn_migration_attribute_registration_verified_end_to_end() {
         let v1 = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self >= 0
+    @evolve.field(1) amount Int64 where self >= 0
 }
 "#,
         )
         .unwrap();
 
-        // 1. Positive control: pure `upgrade` + `downgrade` registered via `@migration(...)`
+        // 1. Positive control: pure `upgrade` + `downgrade` registered via `@evolve.migration(...)`
         //    WITHOUT any `evolution` DSL block!
         let v2_ok = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self > 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
 pub enum OrderArchive {
@@ -18937,7 +18896,7 @@ pub enum OrderArchive {
     Unchanged,
 }
 
-@migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
 pub pure fn upgrade_order(old Order@v1) (Order@v2, OrderArchive) {
     if old.amount == 0 {
         (Order@v2 { amount = 1, note = None }, WasZero)
@@ -18958,7 +18917,7 @@ pub pure fn downgrade_order(cur Order@v2, mark OrderArchive) Order@v1 {
         let rep_ok = check_evolution(&v1, &v2_ok);
         assert!(
             rep_ok.safe_to_release,
-            "valid @migration pure fn registration must pass: {:?}",
+            "valid @evolve.migration pure fn registration must pass: {:?}",
             rep_ok
         );
         let lens = rep_ok.entities[0].lens_verified.as_ref().unwrap();
@@ -18967,10 +18926,10 @@ pub pure fn downgrade_order(cur Order@v2, mark OrderArchive) Order@v1 {
         // 2. Negative control: buggy downgrade forgets WasZero case -> Z3 counterexample!
         let v2_buggy = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
-    @field(2) note   Option[Text] = None
+    @evolve.field(1) amount Int64 where self > 0
+    @evolve.field(2) note   Option[Text] = None
 }
 
 pub enum OrderArchive {
@@ -18978,7 +18937,7 @@ pub enum OrderArchive {
     Unchanged,
 }
 
-@migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order, retain = ["note"])
 pub pure fn upgrade_order(old Order@v1) (Order@v2, OrderArchive) {
     if old.amount == 0 {
         (Order@v2 { amount = 1, note = None }, WasZero)
@@ -18996,20 +18955,20 @@ pub pure fn downgrade_order(cur Order@v2, mark OrderArchive) Order@v1 {
         let rep_bad = check_evolution(&v1, &v2_buggy);
         assert!(
             !rep_bad.safe_to_release,
-            "buggy @migration downgrade must be rejected: {:?}",
+            "buggy @evolve.migration downgrade must be rejected: {:?}",
             rep_bad
         );
         assert!(!rep_bad.entities[0].lens_verified.as_ref().unwrap().roundtrip_proved);
 
-        // 3. Negative control: impure `@migration` function must fail closed!
+        // 3. Negative control: impure `@evolve.migration` function must fail closed!
         let v2_impure = parse(
             r#"
-@evolve("billing.Order")
+@evolve.schema("billing.Order")
 pub record Order {
-    @field(1) amount Int64 where self > 0
+    @evolve.field(1) amount Int64 where self > 0
 }
 
-@migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order)
+@evolve.migration(entity = "Order", from = "v1", to = "v2", down = downgrade_order)
 pub fn upgrade_order(old Order@v1) Order@v2 {
     Order@v2 { amount = old.amount + 1 }
 }
@@ -19023,7 +18982,7 @@ pub pure fn downgrade_order(cur Order@v2) Order@v1 {
         let rep_impure = check_evolution(&v1, &v2_impure);
         assert!(
             !rep_impure.safe_to_release,
-            "impure @migration fn must fail closed: {:?}",
+            "impure @evolve.migration fn must fail closed: {:?}",
             rep_impure
         );
     }

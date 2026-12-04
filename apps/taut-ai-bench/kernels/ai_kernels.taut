@@ -1,5 +1,5 @@
 // apps/taut-ai-bench/kernels/ai_kernels.taut
-// 100% Pure-Taut Formally Verified `@kernel` GPU Compute Shader Library
+// 100% Pure-Taut Formally Verified `@gpu.kernel` GPU Compute Shader Library
 // (Apple Silicon Hardware `simdgroup_half8x8` Tensor-Core MMA + Direct FlashAttention-2)
 //
 // Powers BOTH:
@@ -21,7 +21,7 @@
 
 import std.core.types
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record GpuParams {
     p0 Int32
     p1 Int32
@@ -42,7 +42,7 @@ pub record GpuParams {
 // =========================================================================
 
 // 1. Dequantize 1 row (`p0 = tok_id`, `p1 = d_model`) of Q8_0 `token_embd.weight` -> F32 `out`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q8_0(w List[UInt8], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let d_model = p.p1 as Int
@@ -61,7 +61,7 @@ pub fn k_embed_q8_0(w List[UInt8], inout out List[Float32], p GpuParams) {
 }
 
 // 1b. Batched Q8_0 Token Embedding Lookup for Prompt Prefill (`p0 = seq_len`, `p1 = d_model`)
-@kernel
+@gpu.kernel
 pub fn k_embed_q8_0_batch(
     w List[UInt8],
     tok_ids List[Int32],
@@ -88,7 +88,7 @@ pub fn k_embed_q8_0_batch(
 }
 
 // 2. RMSNorm (Decode M=1 -> Float32): 1 TG of 256 threads per row (`p0 = d_model`, `f0 = eps`)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p GpuParams) {
     var sh = gpu_shared_f32(8)
     let row = gpu_group_id_x()
@@ -127,7 +127,7 @@ pub fn k_rmsnorm(x List[Float32], w List[Float32], inout out List[Float32], p Gp
 }
 
 // 2b. RMSNorm (Batched Prefill -> Float16 directly for hardware MMA!)
-@kernel
+@gpu.kernel
 pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], p GpuParams) {
     var sh = gpu_shared_f32(8)
     let row = gpu_group_id_x()
@@ -167,7 +167,7 @@ pub fn k_rmsnorm_f16(x List[Float32], w List[Float32], inout out List[Float16], 
 
 // 3. Hardware Simdgroup Q8_0 GEMV (Decode M=1): 128 threads/TG = 4 simdgroups -> 4 output rows per TG!
 //    `p0 = n_rows`, `p1 = k_dim`, `p2 = add_out (0=write, 1=residual +=)`
-@kernel(workgroup_size = (128, 1, 1))
+@gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_q8_0_gemv(w List[UInt8], x List[Float32], inout out List[Float32], p GpuParams) {
     let row = gpu_group_id_x() * 4 + gpu_simdgroup_id()
     let n_rows = p.p0 as Int
@@ -219,7 +219,7 @@ pub fn k_q8_0_gemv(w List[UInt8], x List[Float32], inout out List[Float32], p Gp
 //     Only 4 MMA acc regs/sg + 9 KB shared mem -> 13.5 ms across ALL 112 projections of Llama-3.2-1B!
 //     Dispatch: tg=(128, 1, 1), grid=(ceil(N/16), ceil(M/64), k_splits)
 //     `p0 = M`, `p1 = N`, `p2 = K (mult of 32*k_splits)`, `p3 = add_out (only if k_splits==1)`, `p4 = k_splits`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sa = gpu_shared_f16(2048)   // 64 x 32 halfs (4 KB)
     var sb = gpu_shared_f16(512)    // 16 x 32 halfs (1 KB)
@@ -332,7 +332,7 @@ pub fn k_q8_0_gemm_mma(w List[UInt16], x List[Float16], inout out List[Float32],
 }
 
 // 3c. Split-K Reduction: sums `k_splits` partial slices of `total = M*N` floats -> `out` (optional `add_out`)!
-@kernel
+@gpu.kernel
 pub fn k_splitk_reduce(partial List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let total = p.p0 as Int
@@ -354,7 +354,7 @@ pub fn k_splitk_reduce(partial List[Float32], inout out List[Float32], p GpuPara
 //     reading Q8_0 `UInt16` weights ONCE across all `B` sequences (~3,500+ tok/s aggregate on M4 Max!).
 //     Dispatch: tg=(128, 1, 1), grid=(ceil(N/64), ceil(M/16), k_splits)
 //     `p0 = M (batch B)`, `p1 = N (out_dim)`, `p2 = K (mult of 32*k_splits)`, `p3 = add_out (if k_splits<=1)`, `p4 = k_splits`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Float32], p GpuParams) {
     var sa = gpu_shared_f16(512)      // 16 x 32 halfs (1 KB)
     var sb = gpu_shared_f16(2048)     // 64 x 32 halfs (4 KB)
@@ -472,7 +472,7 @@ pub fn k_q8_0_gemm_batch_mma(w List[UInt16], x List[Float16], inout out List[Flo
 }
 
 // 4. Fused Llama-3.2 YaRN RoPE + FP16 KV Cache Write (Decode M=1)
-@kernel(workgroup_size = (32, 1, 1))
+@gpu.kernel(workgroup_size = (32, 1, 1))
 pub fn k_rope_kv_write(
     inout q List[Float32],
     inout k List[Float32],
@@ -524,7 +524,7 @@ pub fn k_rope_kv_write(
 }
 
 // 4b. Batched Llama-3.2 YaRN RoPE + FP16 KV Cache Write for Prompt Prefill
-@kernel
+@gpu.kernel
 pub fn k_rope_kv_batch(
     inout q List[Float32],
     inout k List[Float32],
@@ -580,7 +580,7 @@ pub fn k_rope_kv_batch(
 }
 
 // 5. Zero-Barrier Simdgroup Online-Softmax GQA Attention for Decode (4 heads/TG)
-@kernel(workgroup_size = (128, 1, 1))
+@gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_gqa_attn(
     q List[Float32],
     kc List[Float16],
@@ -631,7 +631,7 @@ pub fn k_gqa_attn(
 }
 
 // 5b. Zero-Barrier Simdgroup Causal GQA Attention for Batched Prefill -> Float16 directly for `o_proj` MMA!
-@kernel
+@gpu.kernel
 pub fn k_gqa_prefill_attn(
     q List[Float32],
     kc List[Float16],
@@ -687,7 +687,7 @@ pub fn k_gqa_prefill_attn(
 // 5c. Per-Token Position YaRN RoPE in-place for Continuous Batching & Prefix-Cached Prefill
 //     `p0 = n_tok`, `p1 = n_heads`, `p2 = n_kv`, `p3 = head_dim`, `p4 = has_freqs`, `f0 = rope_theta`
 //     Dispatch: grid = (1, n_heads, n_tok), tg = (32, 1, 1)
-@kernel
+@gpu.kernel
 pub fn k_rope_pos_batch(
     inout q List[Float32],
     inout k List[Float32],
@@ -734,7 +734,7 @@ pub fn k_rope_pos_batch(
 
 // 5d. PagedAttention KV Cache Scatter (`BLOCK_SIZE = 16`, layout `[num_blocks, n_kv, 16, 64]` per layer)
 //     `p0 = n_tok`, `p1 = n_kv`, `p2 = head_dim (64)`
-@kernel
+@gpu.kernel
 pub fn k_paged_kv_scatter(
     k List[Float32],
     v List[Float32],
@@ -767,7 +767,7 @@ pub fn k_paged_kv_scatter(
 // 5e. Batched PagedAttention GQA Decode (`B` active sequences simultaneously -> Float16 for Batched MMA!)
 //     `p0 = B`, `p1 = n_heads`, `p2 = n_kv`, `p3 = max_blocks_per_seq`, `f0 = attn_scale`
 //     Dispatch: grid = (ceil(n_heads / 4), B, 1), tg = (128, 1, 1)
-@kernel
+@gpu.kernel
 pub fn k_paged_gqa_decode(
     q List[Float32],
     kc List[Float16],
@@ -831,7 +831,7 @@ pub fn k_paged_gqa_decode(
 }
 
 // 5f. Single-Stream PagedAttention GQA Decode (`B == 1` -> Float32 directly for 250+ tok/s `k_q8_0_gemv`!)
-@kernel
+@gpu.kernel
 pub fn k_paged_gqa_decode_f32(
     q List[Float32],
     kc List[Float16],
@@ -899,7 +899,7 @@ pub fn k_paged_gqa_decode_f32(
 //     while attending to ALL causal KV blocks `[0 .. start_pos + qi]` via `block_table`!
 //     `p0 = start_pos`, `p1 = n_heads`, `p2 = n_kv`, `p3 = head_dim (64)`, `p4 = n_new`, `f0 = attn_scale`
 //     Dispatch: grid = (ceil(n_new / 4), n_heads, 1), tg = (128, 1, 1)
-@kernel
+@gpu.kernel
 pub fn k_paged_gqa_prefill(
     q List[Float32],
     kc List[Float16],
@@ -961,7 +961,7 @@ pub fn k_paged_gqa_prefill(
 }
 
 // 6. SwiGLU Fused Activation (Decode -> Float32, Prefill -> Float16 directly for `down_proj` MMA!)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_swiglu_mul(gate List[Float32], up List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -972,7 +972,7 @@ pub fn k_swiglu_mul(gate List[Float32], up List[Float32], inout out List[Float32
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_swiglu_mul_f16(gate List[Float32], up List[Float32], inout out List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -984,7 +984,7 @@ pub fn k_swiglu_mul_f16(gate List[Float32], up List[Float32], inout out List[Flo
 }
 
 // 7. Residual Vector Add (`Float32`)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_add_vec(a List[Float32], b List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -993,7 +993,7 @@ pub fn k_add_vec(a List[Float32], b List[Float32], inout out List[Float32], p Gp
 }
 
 // 8. Two-Stage Parallel GPU Argmax over 128,256 vocab logits -> 1 Int32 token ID per batch row (`tgid.y = row`)!
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_argmax_stage1(
     logits List[Float32],
     inout part_val List[Float32],
@@ -1042,7 +1042,7 @@ pub fn k_argmax_stage1(
     }
 }
 
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_argmax_stage2(
     part_val List[Float32],
     part_idx List[Int32],
@@ -1081,12 +1081,12 @@ pub fn k_argmax_stage2(
 
 // =========================================================================
 // PART A2: Pure-Taut Q4_0 / Q4_1 / Q6_K Quantized Kernels & Sparse MoE Router
-//          Single-source `@kernel` compiled to BOTH Apple Metal MSL & Browser WebGPU WGSL!
+//          Single-source `@gpu.kernel` compiled to BOTH Apple Metal MSL & Browser WebGPU WGSL!
 // =========================================================================
 
 // A2.1. Dequantize 1 row (`p0 = tok_id`, `p1 = d_model`) of Q4_0 `token_embd.weight` -> F32 `out`
 //       Q4_0 block = 18 bytes = 9 UInt16 (`w[0] = f16 scale`, `w[1..8] = 16 bytes = 32 4-bit nibbles`)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q4_0(w List[UInt16], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let d_model = p.p1 as Int
@@ -1107,7 +1107,7 @@ pub fn k_embed_q4_0(w List[UInt16], inout out List[Float32], p GpuParams) {
 
 // A2.2. Dequantize 1 row (`p0 = tok_id`, `p1 = d_model`) of Q6_K `token_embd.weight` -> F32 `out`
 //       Q6_K block = 210 bytes / 256 elems: `ql[128]`, `qh[64]`, `scales[16]` (i8), `d` (f16 @ 208)
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_embed_q6_k(w List[UInt8], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     let d_model = p.p1 as Int
@@ -1151,7 +1151,7 @@ pub fn k_embed_q6_k(w List[UInt8], inout out List[Float32], p GpuParams) {
 //       Amortizes x loads & `-8*sum(x)` shift across 4 output rows using 2-byte aligned `List[UInt16]`.
 //       Dispatch: tg=(64, 1, 1), grid=(ceil(n_rows/8), 1, 1)
 //       `p0 = n_rows`, `p1 = k_dim`, `p2 = add_out (0=write, 1=residual +=)`
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q4_0_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p GpuParams) {
     let row0 = (gpu_group_id_x() * 2 + gpu_simdgroup_id()) * 4
     let n_rows = p.p0 as Int
@@ -1256,7 +1256,7 @@ pub fn k_q4_0_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p G
 
 // A2.4. Peak-Bandwidth 4-Row/SG Q4_1 GEMV (2 SGs/TG = 8 rows/TG, 64 thr/TG, 4 thr/block)!
 //       Q4_1 block = 20 bytes = 10 UInt16 (`w[0]=f16 d`, `w[1]=f16 m`, `w[2..9]=16 bytes nibbles`)
-@kernel(workgroup_size = (64, 1, 1))
+@gpu.kernel(workgroup_size = (64, 1, 1))
 pub fn k_q4_1_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p GpuParams) {
     let row0 = (gpu_group_id_x() * 2 + gpu_simdgroup_id()) * 4
     let n_rows = p.p0 as Int
@@ -1362,7 +1362,7 @@ pub fn k_q4_1_gemv(w List[UInt16], x List[Float32], inout out List[Float32], p G
 // A2.5. High-Bandwidth Q6_K GEMV (4 rows/TG, 128 thr/TG, 4 thr/256-elem superblock)!
 //       Dispatch: tg=(128, 1, 1), grid=(ceil(n_rows/4), 1, 1)
 //       `p0 = n_rows`, `p1 = k_dim`, `p2 = add_out (0=write, 1=residual +=)`
-@kernel(workgroup_size = (128, 1, 1))
+@gpu.kernel(workgroup_size = (128, 1, 1))
 pub fn k_q6_k_gemv(w List[UInt8], x List[Float32], inout out List[Float32], p GpuParams) {
     let row = gpu_group_id_x() * 4 + gpu_simdgroup_id()
     let n_rows = p.p0 as Int
@@ -1432,7 +1432,7 @@ pub fn k_q6_k_gemv(w List[UInt8], x List[Float32], inout out List[Float32], p Gp
 //       Runs 100% on GPU in BOTH Apple Metal & Browser WebGPU!
 //       `p0 = n_experts (<= 256)`, `p1 = top_k (<= 16)`, `p2 = mode (0=Softmax, 1=Sigmoid+Bias)`,
 //       `p3 = renorm (1=renormalize top_k weights)`, `p4 = has_bias (0/1)`, `f0 = routed_scale`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_moe_topk_router(
     logits List[Float32],
     bias List[Float32],
@@ -1540,7 +1540,7 @@ pub fn k_moe_topk_router(
 // A2.7. Pure-Taut MoE Weighted Expert Output Accumulator (`y[i] += wts[slot] * expert_out[i]`)
 //       Reads routing weight directly from GPU buffer (zero CPU stall!) or optional scalar `f0` when `p1 < 0`.
 //       `p0 = d_model`, `p1 = slot_idx (-1 => use f0)`, `p2 = clear_first (0/1)`
-@kernel(workgroup_size = (256, 1, 1))
+@gpu.kernel(workgroup_size = (256, 1, 1))
 pub fn k_moe_expert_accum(
     expert_out List[Float32],
     wts List[Float32],
@@ -1569,7 +1569,7 @@ pub fn k_moe_expert_accum(
 //    Requires M, N multiples of 64 (or padded buffers) and K multiple of 8. ZERO `threadgroup_barrier()`!
 //    Dispatch: tg=(128, 1, 1), grid=(N/64, M/64, batch_z)
 //    `p0=M, p1=N, p2=K, p3=has_bias, p4=add_out, p5=use_scale, p6=batched(0/1), f0=scale`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_gemm_f16_tiled(
     a List[Float16],
     b List[Float16],
@@ -1675,7 +1675,7 @@ pub fn k_gemm_f16_tiled(
 //     Caller pads A buffer rows to multiple of 16 (e.g. 96 for CLIP M=77, 16 for M=1/H=8); epilogue clamps `gr < M`.
 //     Dispatch: tg=(128, 1, 1), grid=(ceil(N/32), ceil(M/32), batch_z)
 //     `p0=M, p1=N, p2=K, p3=has_bias, p4=add_out, p5=0, p6=batched(0/1)`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_gemm_f16_small(
     a List[Float16],
     b List[Float16],
@@ -1745,7 +1745,7 @@ pub fn k_gemm_f16_small(
 }
 
 // 9c. Winograd F(2x2, 3x3) Weight Transform: `w[Cout, Cin, 3, 3]` -> `U[16, Cout, Cin]` (2.25x fewer FLOPs!)
-@kernel
+@gpu.kernel
 pub fn k_wino_w_trans(w List[Float16], inout u List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let total = (p.p0 as Int) * (p.p1 as Int)
@@ -1777,7 +1777,7 @@ pub fn k_wino_w_trans(w List[Float16], inout u List[Float16], p GpuParams) {
 
 // 9d. Winograd F(2x2, 3x3) Input Transform: padded `[H+2, W+2, Cin]` strip -> `V[16, P, Cin]` (pure add/sub!)
 //     `p0=Wp(W+2), p1=Cin, p2=tw(W/2), p3=ty_off, p4=P(tw*th_strip)`
-@kernel
+@gpu.kernel
 pub fn k_wino_in_trans(inp List[Float16], inout v List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let wp = p.p0 as Int
@@ -1828,7 +1828,7 @@ pub fn k_wino_in_trans(inp List[Float16], inout v List[Float16], p GpuParams) {
 
 // 9e. Winograd F(2x2, 3x3) Output Transform: `M[16, P, Cout]` + bias -> `out[H, W, Cout]`!
 //     `p0=W, p1=Cout, p2=tw(W/2), p3=ty_off, p4=P`
-@kernel
+@gpu.kernel
 pub fn k_wino_out_trans(m List[Float16], bias List[Float16], inout out List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let w_dim = p.p0 as Int
@@ -1862,7 +1862,7 @@ pub fn k_wino_out_trans(m List[Float16], bias List[Float16], inout out List[Floa
 
 // 10. 328 GB/s Coalesced Shared-Memory 3x3 Conv Weight Transpose: `[Cout, Cin, 9] -> [9, Cout, Cin]`!
 //     Dispatch: grid=(Cin/32, ceil(Cout/4), 1), tg=(128, 1, 1) -> 4 sgs x 32 lanes
-@kernel
+@gpu.kernel
 pub fn k_transpose_conv_w(src List[Float16], inout dst List[Float16], p GpuParams) {
     var sh = gpu_shared_f16(1152) // 4 sgs x 288 halfs
     let sg = gpu_simdgroup_id()
@@ -1893,7 +1893,7 @@ pub fn k_transpose_conv_w(src List[Float16], inout dst List[Float16], p GpuParam
 }
 
 // 11. NHWC 1-Pixel Zero Padding: `[H, W, C]` -> `[H+2, W+2, C]` (used for stride-2 downsamplers)
-@kernel
+@gpu.kernel
 pub fn k_pad_nhwc_f16(src List[Float16], inout dst List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let h = p.p0 as Int
@@ -1919,7 +1919,7 @@ pub fn k_pad_nhwc_f16(src List[Float16], inout dst List[Float16], p GpuParams) {
 //     Supports BOTH `stride = 1` and `stride = 2`! ZERO `threadgroup_barrier()`, ZERO edge branches!
 //     Dispatch: grid=(Cout/64, W_out/8, H_out/8), tg=(128, 1, 1)
 //     `p0=H_out, p1=W_out, p2=Cin, p3=Cout, p4=W_pad(W_in+2), p5=stride(1 or 2), p6=add_out(0/1)`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_conv2d_nhwc_direct(
     inp List[Float16],
     w List[Float16],
@@ -2028,7 +2028,7 @@ pub fn k_conv2d_nhwc_direct(
 // 12b. Small-Channel NHWC Conv2D (`Cin < 32 || Cout < 32`, e.g. 4->320, 320->4, 4->4, 4->512, 128->3)
 //      Reads unpadded `inp [H, W, Cin]` and PyTorch `[Cout, Cin, K, K]` weights directly!
 //      `p0=Cin, p1=Cout, p2=H, p3=W, p4=K(1 or 3), p5=pad(0 or 1)`
-@kernel
+@gpu.kernel
 pub fn k_conv2d_nhwc_small_f16(
     inp List[Float16],
     w List[Float16],
@@ -2081,7 +2081,7 @@ pub fn k_conv2d_nhwc_small_f16(
 //      Splits the 9 `(ky, kx)` taps across `tgid.z = 0..8` so 40 GPU cores stay 100% saturated (360 TGs vs 20 TGs)!
 //      Dispatch: grid=(Cout/32, 1, 9), tg=(128, 1, 1) -> writes 9 partial slices of `[64, Cout]` FP32 into `partial`.
 //      `p0=H(8), p1=W(8), p2=Cin, p3=Cout, p4=W_pad(10)`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_conv2d_h8_splittap(
     inp List[Float16],
     w List[Float16],
@@ -2162,7 +2162,7 @@ pub fn k_conv2d_h8_splittap(
 }
 
 // 12d. Reduce 9 Split-Tap FP32 partials + FP16 bias -> FP16 output!
-@kernel
+@gpu.kernel
 pub fn k_conv2d_h8_reduce9(
     partial List[Float32],
     bias List[Float16],
@@ -2185,7 +2185,7 @@ pub fn k_conv2d_h8_reduce9(
 }
 
 // 13. CLIP Token + Position Embedding Lookup (`[seq_len, dim]` -> Float16)
-@kernel
+@gpu.kernel
 pub fn k_clip_embed(
     tok_emb List[Float16],
     pos_emb List[Float16],
@@ -2206,7 +2206,7 @@ pub fn k_clip_embed(
 }
 
 // 14. LayerNorm with FP16 IO & FP32 accumulation (`1 TG of 256 threads per row`)
-@kernel
+@gpu.kernel
 pub fn k_layernorm_f16(
     x List[Float16],
     w List[Float16],
@@ -2270,7 +2270,7 @@ pub fn k_layernorm_f16(
 //      64 TGs x 256 threads read `[p_start..p_end, 0..C)` with 1x DRAM traffic -> writes 64 x 32 partials!
 //      Dispatch: grid=(n_tgs, 1, 1), tg=(256, 1, 1) where `n_tgs = min(64, HW)`
 //      `p0=HW, p1=C, p2=n_groups(32), p3=n_tgs`
-@kernel
+@gpu.kernel
 pub fn k_gn_nhwc_stats_f16(
     x List[Float16],
     inout part_sum List[Float32],
@@ -2374,7 +2374,7 @@ pub fn k_gn_nhwc_stats_f16(
 // 15b. Coalesced 2-Pass NHWC GroupNorm(32) Pass 2: Normalize + Optional SiLU + Optional 1px Zero-Pad!
 //      Dispatch: grid=(H + 2*out_pad, 1, 1), tg=(256, 1, 1) -> 1 TG per output row, 100% coalesced!
 //      `p0=H, p1=W, p2=C, p3=n_groups(32), p4=n_tgs, p5=do_silu(0/1), p6=out_pad(0/1), f0=eps`
-@kernel
+@gpu.kernel
 pub fn k_gn_nhwc_norm_f16(
     x List[Float16],
     w List[Float16],
@@ -2487,7 +2487,7 @@ pub fn k_gn_nhwc_norm_f16(
 //     Each simdgroup owns 8 query rows x 64 dims (`o[0..7]` in `_tn_mma_c[0..7]`, `s[0..3]` in `_tn_mma_c[8..11]`).
 //     Dispatch: grid=(seq_q/32, n_heads, 1), tg=(128, 1, 1) (requires seq_q, seq_kv multiples of 32!)
 //     `p0=seq_q, p1=seq_kv, p2=n_heads, f0=scale(0.125)`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_flash_attn_d64_mma(
     q List[Float16],
     k List[Float16],
@@ -2654,7 +2654,7 @@ pub fn k_flash_attn_d64_mma(
 }
 
 // 17. Zero-Barrier Simdgroup FlashAttention `D=64` (FP16 IO, for CLIP causal 77-tok & UNet Cross-Attn!)
-@kernel
+@gpu.kernel
 pub fn k_mha_d64(
     q List[Float16],
     k List[Float16],
@@ -2703,7 +2703,7 @@ pub fn k_mha_d64(
 
 // 18. Row-wise In-Place Softmax (`Float16` IO, FP32 accum) — Stage 2 of 3-Stage MMA VAE Mid-Attention!
 //     Dispatch: grid=(rows, 1, 1), tg=(256, 1, 1), `p0=rows, p1=cols`
-@kernel
+@gpu.kernel
 pub fn k_softmax_rows_f16(inout x List[Float16], p GpuParams) {
     var sh = gpu_shared_f32(16)
     let row = gpu_group_id_x()
@@ -2759,7 +2759,7 @@ pub fn k_softmax_rows_f16(inout x List[Float16], p GpuParams) {
 }
 
 // 19. 2D Matrix Transpose `[rows, cols] -> [cols, rows]` (`Float16`, for VAE `V^T`!)
-@kernel
+@gpu.kernel
 pub fn k_transpose_2d_f16(src List[Float16], inout dst List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let rows = p.p0 as Int
@@ -2772,7 +2772,7 @@ pub fn k_transpose_2d_f16(src List[Float16], inout dst List[Float16], p GpuParam
 }
 
 // 20. FP16 Elementwise Activations & NHWC Spatial Utilities
-@kernel
+@gpu.kernel
 pub fn k_gelu_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -2783,7 +2783,7 @@ pub fn k_gelu_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_geglu_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let rows = p.p0 as Int
@@ -2800,7 +2800,7 @@ pub fn k_geglu_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_silu_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -2810,7 +2810,7 @@ pub fn k_silu_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_add_temb_nhwc_f16(x List[Float16], temb List[Float16], inout out List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let c_dim = p.p0 as Int
@@ -2823,7 +2823,7 @@ pub fn k_add_temb_nhwc_f16(x List[Float16], temb List[Float16], inout out List[F
 
 // 21. 2x Nearest Upsample NHWC + Optional Fused 1-Pixel Zero-Pad (`out_pad = 0 or 1`)!
 //     `p0=C, p1=H_in, p2=W_in, p3=out_pad(0/1)`
-@kernel
+@gpu.kernel
 pub fn k_upsample2x_nhwc_f16(src List[Float16], inout dst List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let c_dim = p.p0 as Int
@@ -2850,7 +2850,7 @@ pub fn k_upsample2x_nhwc_f16(src List[Float16], inout dst List[Float16], p GpuPa
 }
 
 // 22. NHWC Channel Concat: `[HW, C1]` + `[HW, C2]` -> `[HW, C1+C2]` (FP16)
-@kernel
+@gpu.kernel
 pub fn k_concat_nhwc_f16(a List[Float16], b List[Float16], inout out List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let c1 = p.p0 as Int
@@ -2864,7 +2864,7 @@ pub fn k_concat_nhwc_f16(a List[Float16], b List[Float16], inout out List[Float1
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_add_vec_f16(a List[Float16], b List[Float16], inout out List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -2872,7 +2872,7 @@ pub fn k_add_vec_f16(a List[Float16], b List[Float16], inout out List[Float16], 
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_copy_f16(src List[Float16], inout dst List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -2881,7 +2881,7 @@ pub fn k_copy_f16(src List[Float16], inout dst List[Float16], p GpuParams) {
 }
 
 // 23. Boundary Conversions between FP32 CHW Latents and FP16 NHWC Network + RGB24 Output
-@kernel
+@gpu.kernel
 pub fn k_chw_f32_to_nhwc_f16(src List[Float32], inout dst List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let c_dim = p.p0 as Int
@@ -2893,7 +2893,7 @@ pub fn k_chw_f32_to_nhwc_f16(src List[Float32], inout dst List[Float16], p GpuPa
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_nhwc_f16_to_chw_f32(src List[Float16], inout dst List[Float32], p GpuParams) {
     let idx = gpu_global_id_x()
     let c_dim = p.p0 as Int
@@ -2905,7 +2905,7 @@ pub fn k_nhwc_f16_to_chw_f32(src List[Float16], inout dst List[Float32], p GpuPa
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_f32_to_f16(src List[Float32], inout dst List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -2913,7 +2913,7 @@ pub fn k_f32_to_f16(src List[Float32], inout dst List[Float16], p GpuParams) {
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_axpby_f32(a List[Float32], b List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -2921,7 +2921,7 @@ pub fn k_axpby_f32(a List[Float32], b List[Float32], inout out List[Float32], p 
     }
 }
 
-@kernel
+@gpu.kernel
 pub fn k_nhwc_f16_to_rgb24(src List[Float16], inout out List[UInt8], p GpuParams) {
     let px = gpu_global_id_x()
     let hw = p.p0 as Int
@@ -2946,7 +2946,7 @@ pub fn k_nhwc_f16_to_rgb24(src List[Float16], inout out List[UInt8], p GpuParams
 //      Uses 1 TG (256 threads) per frame (`grid=(3000,1,1)`), loading 400-pt Hann + cos/sin table into shared mem!
 //      `tbl` layout (1200 floats): `[0..399]=hann_win, [400..799]=cos(2pi*m/400), [800..1199]=-sin(2pi*m/400)`
 //      `p0 = n_frames (3000), p1 = hop (160), p2 = n_mels (80)`
-@kernel
+@gpu.kernel
 pub fn k_whisper_mel_s1(
     sig List[Float32],
     tbl List[Float32],
@@ -3032,7 +3032,7 @@ pub fn k_whisper_mel_s1(
 }
 
 // 24b. Global max over `n_frames` (3000) -> `gmax[0]` (`grid=(1,1,1), tg=(256,1,1)`)
-@kernel
+@gpu.kernel
 pub fn k_whisper_mel_max(frame_max List[Float32], inout gmax List[Float32], p GpuParams) {
     var sh = gpu_shared_f32(256)
     let tid = gpu_local_id_x()
@@ -3060,7 +3060,7 @@ pub fn k_whisper_mel_max(frame_max List[Float32], inout gmax List[Float32], p Gp
 }
 
 // 24c. Dynamic-range clamp `max(x, gmax - 8.0)` and scale `(x + 4.0) / 4.0` -> FP16 `[3000, 80]`!
-@kernel
+@gpu.kernel
 pub fn k_whisper_mel_norm(
     mel_f32 List[Float32],
     gmax List[Float32],
@@ -3081,7 +3081,7 @@ pub fn k_whisper_mel_norm(
 //     4 simdgroups/TG (128 threads/TG): each simdgroup computes 1 output `(t_out, oc)` with 32 lanes striding `C_in`!
 //     Dispatch: grid=(ceil(T_out * C_out / 4), 1, 1), tg=(128, 1, 1)
 //     `p0 = T_in, p1 = C_in, p2 = C_out, p3 = T_out, p4 = stride`
-@kernel
+@gpu.kernel
 pub fn k_conv1d_f16(
     inp List[Float16],
     w List[Float16],
@@ -3134,7 +3134,7 @@ pub fn k_conv1d_f16(
 }
 
 // 26. Exact ERF GELU (`0.5 * x * (1 + erf(x / sqrt(2)))`, Abramowitz-Stegun < 1.5e-7 error, FP16 IO)!
-@kernel
+@gpu.kernel
 pub fn k_gelu_exact_f16(x List[Float16], inout out List[Float16], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -3152,7 +3152,7 @@ pub fn k_gelu_exact_f16(x List[Float16], inout out List[Float16], p GpuParams) {
 }
 
 // 27. Whisper Token + Position Embedding Lookup with `pos_offset` (`p0=seq_len, p1=dim, p2=pos_offset`)
-@kernel
+@gpu.kernel
 pub fn k_whisper_embed_f16(
     tok_emb List[Float16],
     pos_emb List[Float16],
@@ -3175,7 +3175,7 @@ pub fn k_whisper_embed_f16(
 
 // 28a. Hardware Simdgroup FP16 GEMV (Decode M=1 -> Float16): 4 output rows per TG (128 threads/TG)!
 //      `p0 = N (out_dim), p1 = K (in_dim), p2 = has_bias (0/1), p3 = add_out (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_f16(
     x List[Float16],
     w List[Float16],
@@ -3210,7 +3210,7 @@ pub fn k_gemv_f16(
 
 // 28b. Hardware Simdgroup FP16 GEMV -> Float32 Logits (for 51,865-vocab tied Whisper LM Head -> `k_argmax_stage1`)!
 //      `p0 = N (vocab), p1 = K (d_model), p2 = has_bias (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_f16_f32(
     x List[Float16],
     w List[Float16],
@@ -3247,7 +3247,7 @@ pub fn k_gemv_f16_f32(
 
 // 29. ALBERT Embedding Lookup: `word_emb[id] + pos_emb[pos] + tok_type_emb[0]` -> `[T, dim]` FP32
 //     `p0 = T, p1 = dim (128)`
-@kernel
+@gpu.kernel
 pub fn k_albert_embed_f32(
     word_emb List[Float32],
     pos_emb List[Float32],
@@ -3269,7 +3269,7 @@ pub fn k_albert_embed_f32(
 
 // 30. Token Embedding Lookup (TextEncoder): `emb[tok_ids[pos]]` -> `[T, dim]` FP32
 //     `p0 = T, p1 = dim (512)`
-@kernel
+@gpu.kernel
 pub fn k_embed_f32(
     emb List[Float32],
     tok_ids List[Int32],
@@ -3289,7 +3289,7 @@ pub fn k_embed_f32(
 
 // 31. Exact 2-Pass LayerNorm FP32 (`1 TG of 256 threads per row`)
 //     `p0 = rows, p1 = dim, f0 = eps (1e-12 for ALBERT, 1e-5 for TextEncoder)`
-@kernel
+@gpu.kernel
 pub fn k_layernorm_f32(
     x List[Float32],
     w List[Float32],
@@ -3351,7 +3351,7 @@ pub fn k_layernorm_f32(
 
 // 32. AdaLayerNorm FP32 (DurationEncoder): `LayerNorm(x, eps) * (1 + gamma) + beta`
 //     `gb[0..dim-1] = gamma, gb[dim..2*dim-1] = beta`, `p0 = rows, p1 = dim, f0 = eps (1e-5)`
-@kernel
+@gpu.kernel
 pub fn k_adalayernorm_f32(
     x List[Float32],
     gb List[Float32],
@@ -3411,7 +3411,7 @@ pub fn k_adalayernorm_f32(
 }
 
 // 33. ALBERT `gelu_new` (tanh approximation) in exact FP32
-@kernel
+@gpu.kernel
 pub fn k_gelu_tanh_f32(x List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -3423,7 +3423,7 @@ pub fn k_gelu_tanh_f32(x List[Float32], inout out List[Float32], p GpuParams) {
 }
 
 // 34. LeakyReLU FP32 (`p0 = n, f0 = negative_slope`) — supports in-place!
-@kernel
+@gpu.kernel
 pub fn k_leaky_relu_f32(x List[Float32], inout out List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -3434,7 +3434,7 @@ pub fn k_leaky_relu_f32(x List[Float32], inout out List[Float32], p GpuParams) {
 
 // 35. Broadcast-Concat `[T, Cx]` + `style[Cs]` -> `[T, Cx + Cs]` FP32
 //     `p0 = T, p1 = Cx, p2 = Cs`
-@kernel
+@gpu.kernel
 pub fn k_concat_style_f32(
     x List[Float32],
     style List[Float32],
@@ -3455,7 +3455,7 @@ pub fn k_concat_style_f32(
 
 // 36. 3- or 4-Way Channel Concat `[T, ca] + [T, cb] + [T, cc] (+ [T, cd])` -> `[T, ca+cb+cc+cd]` FP32
 //     `p0 = T, p1 = ca, p2 = cb, p3 = cc, p4 = cd (0 if 3-way)`
-@kernel
+@gpu.kernel
 pub fn k_concat4_f32(
     a List[Float32],
     b List[Float32],
@@ -3487,7 +3487,7 @@ pub fn k_concat4_f32(
 }
 
 // 37. Alignment Row Gather: `out[t, c] = src[idx_map[t], c]` (`p0 = T_out, p1 = C`)
-@kernel
+@gpu.kernel
 pub fn k_gather_rows_f32(
     src List[Float32],
     idx_map List[Int32],
@@ -3507,7 +3507,7 @@ pub fn k_gather_rows_f32(
 
 // 38. Duration Sigmoid Sum: `out[t] = (sum_{j=0..max_dur-1} sigmoid(logits[t, j])) * inv_speed`
 //     `p0 = T_txt, p1 = max_dur (50), f0 = inv_speed`
-@kernel
+@gpu.kernel
 pub fn k_dur_sigmoid_sum_f32(logits List[Float32], inout out List[Float32], p GpuParams) {
     let t = gpu_global_id_x()
     let t_len = p.p0 as Int
@@ -3527,7 +3527,7 @@ pub fn k_dur_sigmoid_sum_f32(logits List[Float32], inout out List[Float32], p Gp
 }
 
 // 39. 3-Way Average / Scaled Sum: `out[i] = (a[i] + b[i] + c[i]) * f0`
-@kernel
+@gpu.kernel
 pub fn k_add3_scale_f32(
     a List[Float32],
     b List[Float32],
@@ -3542,7 +3542,7 @@ pub fn k_add3_scale_f32(
 }
 
 // 40. ReflectionPad1d((1, 0)): prepends `x[1, c]` at `t = 0` (`p0 = T_in, p1 = C`)
-@kernel
+@gpu.kernel
 pub fn k_reflect_pad_left1_f32(x List[Float32], inout out List[Float32], p GpuParams) {
     let idx = gpu_global_id_x()
     let t_in = p.p0 as Int
@@ -3560,7 +3560,7 @@ pub fn k_reflect_pad_left1_f32(x List[Float32], inout out List[Float32], p GpuPa
 //     Handles ANY `(M, N, K)` cleanly with zero alignment restrictions!
 //     Dispatch: grid=(ceil(N/32), ceil(M/32), 1), tg=(256, 1, 1) [16x16 threads, 2x2 micro-tile/thread]
 //     `p0 = M, p1 = N, p2 = K, p3 = has_bias (0/1), p4 = add_out (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemm_f32(
     x List[Float32],
     w List[Float32],
@@ -3650,7 +3650,7 @@ pub fn k_gemm_f32(
 
 // 42. Simdgroup FP32 GEMV (`M == 1`, 4 output rows per TG, 128 threads/TG) — fast AdaIN/AdaLN `fc(s)`!
 //     `p0 = N, p1 = K, p2 = has_bias (0/1), p3 = add_out (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_f32(
     x List[Float32],
     w List[Float32],
@@ -3683,7 +3683,7 @@ pub fn k_gemv_f32(
 //     Handles ANY `seq_len` (no 32-alignment restriction!) — ALBERT 12 heads x 64 dim!
 //     Dispatch: grid=(ceil(Q_len/4), n_heads, 1), tg=(128, 1, 1)
 //     `p0 = Q_len, p1 = KV_len, p2 = n_heads, p3 = causal (0/1), f0 = scale (0.125)`
-@kernel
+@gpu.kernel
 pub fn k_mha_d64_f32(
     q List[Float32],
     k List[Float32],
@@ -3734,7 +3734,7 @@ pub fn k_mha_d64_f32(
 
 // 44. 2D Matrix Transpose FP32 (`[rows, cols] -> [cols, rows]`) — used once at load for BiLSTM `W_hh^T`!
 //     `p0 = rows, p1 = cols`
-@kernel
+@gpu.kernel
 pub fn k_transpose_2d_f32(src List[Float32], inout dst List[Float32], p GpuParams) {
     let idx = gpu_global_id_x()
     let rows = p.p0 as Int
@@ -3751,7 +3751,7 @@ pub fn k_transpose_2d_f32(src List[Float32], inout dst List[Float32], p GpuParam
 //     `w_hh_t`: `[2, 256, 1024]` (pre-transposed `W_hh^T` so all 256 threads read 100% coalesced!)
 //     `out`   : `[T, 512]` (`[0..255]=fwd, [256..511]=bwd`)
 //     Dispatch: grid=(2, 1, 1), tg=(256, 1, 1) | `p0 = T`
-@kernel
+@gpu.kernel
 pub fn k_bilstm_recur_f32(
     x_proj List[Float32],
     w_hh_t List[Float32],
@@ -3838,7 +3838,7 @@ pub fn k_bilstm_recur_f32(
 //     1 TG of 256 threads (8 rows x 32 contiguous channels) per 32 channels -> 100% coalesced DRAM reads!
 //     Dispatch: grid=(ceil(C/32), 1, 1), tg=(256, 1, 1)
 //     `p0 = T, p1 = C, f0 = eps (1e-5)` -> writes `stats[0..C-1] = mean`, `stats[C..2*C-1] = inv_std`
-@kernel
+@gpu.kernel
 pub fn k_adain_stats_f32(
     x List[Float32],
     inout stats List[Float32],
@@ -3896,7 +3896,7 @@ pub fn k_adain_stats_f32(
 
 // 47. Fused AdaIN1d + LeakyReLU(0.2) FP32 (for `AdainResBlk1d` in Predictor & Decoder)
 //     `p0 = T, p1 = C, f0 = slope (0.2)`
-@kernel
+@gpu.kernel
 pub fn k_adain_lrelu_f32(
     x List[Float32],
     stats List[Float32],
@@ -3917,7 +3917,7 @@ pub fn k_adain_lrelu_f32(
 
 // 48a. Fused AdaIN1d + Snake1D (exact FP32) -> Zero-Padded Float16 `[T + 2*pad + 32, C]` for Hardware MMA Conv1d!
 //      `p0 = T, p1 = C, p2 = pad, p3 = T_pad_total`
-@kernel
+@gpu.kernel
 pub fn k_adain_snake_pad_f16(
     x List[Float32],
     stats List[Float32],
@@ -3950,7 +3950,7 @@ pub fn k_adain_snake_pad_f16(
 
 // 48b. Fused AdaIN1d + Snake1D in pure FP32 (for exact FP32 reference ablation!)
 //      `p0 = T, p1 = C`
-@kernel
+@gpu.kernel
 pub fn k_adain_snake_f32(
     x List[Float32],
     stats List[Float32],
@@ -3977,7 +3977,7 @@ pub fn k_adain_snake_f32(
 //     4 simdgroups/TG (128 threads/TG): each simdgroup computes 1 output `(t_out, oc)` with 32 lanes striding `C_in`!
 //     Dispatch: grid=(ceil(T_out * C_out / 4), 1, 1), tg=(128, 1, 1)
 //     `p0 = T_in, p1 = C_in, p2 = C_out, p3 = T_out, p4 = K, p5 = stride, p6 = pad, p7 = dilation`
-@kernel
+@gpu.kernel
 pub fn k_conv1d_f32(
     inp List[Float32],
     w List[Float32],
@@ -4025,7 +4025,7 @@ pub fn k_conv1d_f32(
 
 // 50. Transpose & Cast PyTorch Conv1d Weight `[C_out, C_in, K]` FP32 -> `[K, C_out, C_in]` FP16 (run once at load!)
 //     `p0 = C_out, p1 = C_in, p2 = K`
-@kernel
+@gpu.kernel
 pub fn k_transpose_conv1d_w_f16(src List[Float32], inout dst List[Float16], p GpuParams) {
     let idx = gpu_global_id_x()
     let c_out = p.p0 as Int
@@ -4048,7 +4048,7 @@ pub fn k_transpose_conv1d_w_f16(src List[Float32], inout dst List[Float16], p Gp
 //     Reads zero-padded `inp_pad_f16 [T + 2*pad + 64, C_in]` & transposed `w_f16 [K, C_out, C_in]` directly into MMA regs!
 //     Dispatch: grid=(C_out / 64, ceil(T / 64), 1), tg=(128, 1, 1)
 //     `p0 = T, p1 = C_in, p2 = C_out, p3 = K, p4 = dilation, p5 = add_resid (0/1)`
-@kernel(simdgroup_mma = true)
+@gpu.kernel(simdgroup_mma = true)
 pub fn k_conv1d_dilated_mma(
     inp_pad List[Float16],
     w List[Float16],
@@ -4150,7 +4150,7 @@ pub fn k_conv1d_dilated_mma(
 // 52. Depthwise ConvTranspose1d (`k=3, stride=2, pad=1, output_padding=1, groups=C`) FP32
 //     Exact 2-case formula for `AdainResBlk1d.pool`: `out[2*T_in, C]`
 //     `p0 = T_in, p1 = C`
-@kernel
+@gpu.kernel
 pub fn k_dw_conv_transpose1d_k3_s2_f32(
     x List[Float32],
     w List[Float32],
@@ -4181,7 +4181,7 @@ pub fn k_dw_conv_transpose1d_k3_s2_f32(
 }
 
 // 53. Nearest 2x 1D Upsample FP32 (`[T_in, C] -> [2*T_in, C]`, `p0 = T_in, p1 = C`)
-@kernel
+@gpu.kernel
 pub fn k_upsample2x_1d_f32(x List[Float32], inout out List[Float32], p GpuParams) {
     let idx = gpu_global_id_x()
     let t_in = p.p0 as Int
@@ -4196,7 +4196,7 @@ pub fn k_upsample2x_1d_f32(x List[Float32], inout out List[Float32], p GpuParams
 
 // 54. Transpose PyTorch ConvTranspose1d Weight `[C_in, C_out, K] -> [K, C_out, C_in]` FP32 (once at load!)
 //     `p0 = C_in, p1 = C_out, p2 = K`
-@kernel
+@gpu.kernel
 pub fn k_transpose_convt1d_w_f32(src List[Float32], inout dst List[Float32], p GpuParams) {
     let idx = gpu_global_id_x()
     let c_in = p.p0 as Int
@@ -4217,7 +4217,7 @@ pub fn k_transpose_convt1d_w_f32(src List[Float32], inout dst List[Float32], p G
 //     Uses pre-transposed `w_t [K, C_out, C_in]` so all 32 lanes read contiguous `C_in`!
 //     Dispatch: grid=(ceil(T_out * C_out / 4), 1, 1), tg=(128, 1, 1)
 //     `p0 = T_in, p1 = C_in, p2 = C_out, p3 = T_out, p4 = K, p5 = stride, p6 = pad`
-@kernel
+@gpu.kernel
 pub fn k_conv_transpose1d_f32(
     inp List[Float32],
     w_t List[Float32],
@@ -4268,7 +4268,7 @@ pub fn k_conv_transpose1d_f32(
 // 56a. SineGen Phase Prefix Sum (`[T_f0] -> phase_down[T_f0, 9]`, exact Python `% 1.0` + `cumsum * 2*pi * 300`)!
 //      Dispatch: grid=(1, 1, 1), tg=(32, 1, 1) — 9 harmonics in parallel!
 //      `p0 = T_f0, p1 = upsample_scale (300), f0 = sampling_rate (24000.0)`
-@kernel
+@gpu.kernel
 pub fn k_sinegen_phase_f32(
     f0_pred List[Float32],
     inout phase_down List[Float32],
@@ -4303,7 +4303,7 @@ pub fn k_sinegen_phase_f32(
 //      AND standalone GPU Box-Muller PRNG (`p2 = 0`, seeded by `p3`)!
 //      `p0 = T_f0, p1 = T_audio, p2 = use_ext_randn (0/1), p3 = seed, p4 = upsample_scale (300)`
 //      `f0 = voiced_threshold (10.0), f1 = sine_amp (0.1), f2 = noise_std (0.003)`
-@kernel
+@gpu.kernel
 pub fn k_sinegen_source_f32(
     f0_pred List[Float32],
     phase_down List[Float32],
@@ -4380,7 +4380,7 @@ pub fn k_sinegen_source_f32(
 // 57. Exact 20-Point Periodic Hann Forward STFT (`n_fft=20, hop=5, center=True, reflect pad 10`) -> `har[T_stft, 22]`!
 //     Matches PyTorch `TorchSTFT.transform` to `< 1.2e-6` (including exact DC/Nyquist zero-imag + Hastings atan2)!
 //     `p0 = T_audio, p1 = T_stft`
-@kernel
+@gpu.kernel
 pub fn k_kokoro_stft_f32(
     har_source List[Float32],
     inout har List[Float32],
@@ -4439,7 +4439,7 @@ pub fn k_kokoro_stft_f32(
 // 58. Exact Fused `exp/sin` + 20-Point Periodic Hann Inverse STFT (`n_fft=20, hop=5, center=True`) -> `audio[T_audio]`!
 //     Uses exact trig fusion `cos(phase + 2*pi*k*m/20)` & exact window-squared OLA normalization (< 1e-7 vs torch.istft)!
 //     `p0 = T_stft, p1 = T_audio`
-@kernel
+@gpu.kernel
 pub fn k_kokoro_istft_f32(
     conv_post_out List[Float32],
     inout audio List[Float32],
@@ -4485,7 +4485,7 @@ pub fn k_kokoro_istft_f32(
 
 // 59. Optional Debug Extraction of `spec = exp(x[:, :11])` and `phase = sin(x[:, 11:])` for Stage A Tensor Parity
 //     `p0 = T_stft`
-@kernel
+@gpu.kernel
 pub fn k_kokoro_spec_phase_f32(
     conv_post_out List[Float32],
     inout spec_out List[Float32],
@@ -4508,7 +4508,7 @@ pub fn k_kokoro_spec_phase_f32(
 // 60a. High-Occupancy 2-Stage Parallel InstanceNorm1d Mean Pass 1 (saturates all 40 M4 Max GPU cores!)
 //      Splits `T` across `n_blk = 32` blocks in `gid_y` (`grid=(ceil(C/32), n_blk, 1), tg=(256, 1, 1)`).
 //      `p0 = T, p1 = C, p2 = n_blk` -> writes `part[blk * C + c]`
-@kernel
+@gpu.kernel
 pub fn k_adain_stats_p1_f32(
     x List[Float32],
     inout part List[Float32],
@@ -4549,7 +4549,7 @@ pub fn k_adain_stats_p1_f32(
 
 // 60b. Reduce `n_blk` mean partials -> `stats[0..C-1] = mean` (`grid=(ceil(C/32), 1, 1), tg=(32, 1, 1)`)
 //      `p0 = T, p1 = C, p2 = n_blk`
-@kernel
+@gpu.kernel
 pub fn k_adain_mean_reduce_f32(
     part List[Float32],
     inout stats List[Float32],
@@ -4572,7 +4572,7 @@ pub fn k_adain_mean_reduce_f32(
 
 // 60c. High-Occupancy 2-Stage Exact InstanceNorm1d Variance Pass 2 (`grid=(ceil(C/32), n_blk, 1), tg=(256, 1, 1)`)
 //      `p0 = T, p1 = C, p2 = n_blk` -> writes `part[blk * C + c] = sum (x - mean)^2`
-@kernel
+@gpu.kernel
 pub fn k_adain_stats_p2_f32(
     x List[Float32],
     stats List[Float32],
@@ -4616,7 +4616,7 @@ pub fn k_adain_stats_p2_f32(
 
 // 60d. Reduce `n_blk` variance partials -> `stats[C..2*C-1] = rsqrt(var + eps)` (`grid=(ceil(C/32), 1, 1), tg=(32, 1, 1)`)
 //      `p0 = T, p1 = C, p2 = n_blk, f0 = eps`
-@kernel
+@gpu.kernel
 pub fn k_adain_var_reduce_f32(
     part List[Float32],
     inout stats List[Float32],
@@ -4641,7 +4641,7 @@ pub fn k_adain_var_reduce_f32(
 //     Reads `inp[T, C_in]` and PyTorch `w[C_out, C_in, K]` directly, writes exact FP32 `out[T, C_out]`!
 //     Dispatch: grid=(ceil(C_out/32), ceil(T/32), 1), tg=(256, 1, 1) [16x16 threads, 2x2 micro-tile/thread]
 //     `p0 = T, p1 = C_in, p2 = C_out, p3 = K, p4 = pad, p5 = dilation`
-@kernel
+@gpu.kernel
 pub fn k_conv1d_tiled_f32(
     inp List[Float32],
     w List[Float32],
@@ -4724,7 +4724,7 @@ pub fn k_conv1d_tiled_f32(
 //     by accumulating only the 2 taps `(ti = q, k = ph)` and `(ti = q - 1, k = ph + stride)`!
 //     Dispatch: grid=(ceil(C_out/32), ceil((T_in + 1)/32), stride), tg=(256, 1, 1)
 //     `p0 = T_in, p1 = C_in, p2 = C_out, p3 = T_out, p4 = K, p5 = stride, p6 = pad`
-@kernel
+@gpu.kernel
 pub fn k_conv_transpose1d_tiled_f32(
     inp List[Float32],
     w_t List[Float32],
@@ -4815,7 +4815,7 @@ pub fn k_conv_transpose1d_tiled_f32(
 // 48a. Raw RGB UInt8 `[H, W, 3]` -> Normalized SigLIP Patch Matrix `[grid*grid, 3*P*P]` FP16
 //      `(u8 * (2/255) - 1)` directly laid out as `[oc_k = c*P*P + kh*P + kw]` so patch Conv2d is ONE hardware MMA GEMM!
 //      `p0 = grid_side (32), p1 = patch_size (16)`
-@kernel
+@gpu.kernel
 pub fn k_vlm_rgb_to_patches_f16(
     rgb List[UInt8],
     inout out List[Float16],
@@ -4849,7 +4849,7 @@ pub fn k_vlm_rgb_to_patches_f16(
 
 // 48b. Pre-normalized CHW Float32 `[3, H, W]` -> Patch Matrix `[grid*grid, 3*P*P]` FP16 (Stage A exact parity path)
 //      `p0 = grid_side (32), p1 = patch_size (16)`
-@kernel
+@gpu.kernel
 pub fn k_vlm_chw_to_patches_f16(
     chw List[Float32],
     inout out List[Float16],
@@ -4884,7 +4884,7 @@ pub fn k_vlm_chw_to_patches_f16(
 //     Exact match to HF `SmolVLMConnector.pixel_shuffle(scale_factor=4)`:
 //     `out[ho*8 + wo, (dh*4 + dw)*768 + c] = src[(ho*4 + dh)*32 + (wo*4 + dw), c]`
 //     `p0 = grid_side (32), p1 = scale (4), p2 = embed_dim (768)`
-@kernel
+@gpu.kernel
 pub fn k_vlm_pixel_shuffle_f16(
     src List[Float16],
     inout dst List[Float16],
@@ -4917,7 +4917,7 @@ pub fn k_vlm_pixel_shuffle_f16(
 //     Scatters `img_emb[0..n_img]` into positions `[img_start .. img_start + n_img)` where `tok_ids[s] == img_tok_id`,
 //     and embeds all text tokens from `tok_emb[tid]` in a single pass!
 //     `p0 = seq_len, p1 = d_model (960), p2 = img_tok_id (49190), p3 = img_start, p4 = n_img (64 or 0)`
-@kernel
+@gpu.kernel
 pub fn k_vlm_embed_scatter_f16(
     tok_emb List[Float16],
     img_emb List[Float16],
@@ -4945,7 +4945,7 @@ pub fn k_vlm_embed_scatter_f16(
 
 // 51. FP16-IO RMSNorm (FP32 variance/rsqrt accumulation, 1 TG of 256 threads per row)
 //     `p0 = d_model (960), f0 = eps (1e-5)`
-@kernel
+@gpu.kernel
 pub fn k_rmsnorm_f16_io(
     x List[Float16],
     w List[Float16],
@@ -4994,7 +4994,7 @@ pub fn k_rmsnorm_f16_io(
 //     `idx0 = i`, `idx1 = i + head_dim/2` (standard non-interleaved HF Llama RoPE!).
 //     Dispatch: grid=(1, n_heads, seq_len), tg=(32, 1, 1)
 //     `p0 = start_pos, p1 = n_heads (15), p2 = n_kv (5), p3 = head_dim (64), p4 = seq_len, f0 = rope_theta (100000.0)`
-@kernel
+@gpu.kernel
 pub fn k_rope_split_kv_f16(
     inout q List[Float16],
     k List[Float16],
@@ -5044,7 +5044,7 @@ pub fn k_rope_split_kv_f16(
 // 53a. Zero-Barrier Simdgroup Causal GQA Prefill Attention (`head_dim = 64`, 100% FP16 IO, FP32 accum)
 //      Dispatch: grid=(ceil_div(seq_len, 4), n_heads, 1), tg=(128, 1, 1)
 //      `p0 = start_pos, p1 = n_heads (15), p2 = n_kv (5), p3 = head_dim (64), p4 = seq_len, f0 = attn_scale (0.125)`
-@kernel
+@gpu.kernel
 pub fn k_gqa_prefill_f16(
     q List[Float16],
     kc List[Float16],
@@ -5100,7 +5100,7 @@ pub fn k_gqa_prefill_f16(
 // 53b. Zero-Barrier Simdgroup GQA Decode Attention (`M=1`, `head_dim = 64`, 4 heads/TG, 100% FP16 IO!)
 //      Dispatch: grid=(ceil_div(n_heads, 4), 1, 1), tg=(128, 1, 1)
 //      `p0 = kv_len, p1 = n_heads (15), p2 = n_kv (5), p3 = head_dim (64), f0 = attn_scale (0.125)`
-@kernel
+@gpu.kernel
 pub fn k_gqa_decode_f16(
     q List[Float16],
     kc List[Float16],
@@ -5151,7 +5151,7 @@ pub fn k_gqa_decode_f16(
 }
 
 // 54. FP16-IO SwiGLU Activation (`silu(gate) * up`, FP32 math -> FP16 store)
-@kernel
+@gpu.kernel
 pub fn k_swiglu_f16_io(
     gate List[Float16],
     up List[Float16],
@@ -5169,7 +5169,7 @@ pub fn k_swiglu_f16_io(
 }
 
 // 55. FP16 -> FP32 Copy Cast (for exact Stage A intermediate tensor parity verification)
-@kernel
+@gpu.kernel
 pub fn k_f16_to_f32(src List[Float16], inout dst List[Float32], p GpuParams) {
     let i = gpu_global_id_x()
     if i < (p.p0 as Int) {
@@ -5181,7 +5181,7 @@ pub fn k_f16_to_f32(src List[Float16], inout dst List[Float32], p GpuParams) {
 //      1 row/simdgroup -> 2x more TGs for latency hiding on N=960/2560 + half VGPRs + 512B in-flight/iter!
 //      Dispatch: grid=(ceil_div(N, 4), 1, 1), tg=(128, 1, 1)
 //      `p0 = N (out_dim), p1 = K (even in_dim), p2 = has_bias (0/1), p3 = add_out (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_f16_fast(
     x List[UInt32],
     w List[UInt32],
@@ -5234,7 +5234,7 @@ pub fn k_gemv_f16_fast(
 // 56b. High-Bandwidth 128B-Coalesced 4x-Unrolled Packed-U32 FP16 GEMV -> Float32 Logits (49,280-vocab LM head!)
 //      Dispatch: grid=(ceil_div(N, 8), 1, 1), tg=(128, 1, 1)
 //      `p0 = N (vocab), p1 = K (even d_model), p2 = has_bias (0/1)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_f16_f32_fast(
     x List[UInt32],
     w List[UInt32],
@@ -5305,7 +5305,7 @@ pub fn k_gemv_f16_f32_fast(
 //     Eliminates 2 serial GPU pipeline drains per layer (64 drains/tok) with ZERO shared memory & ZERO barriers!
 //     Dispatch: grid=(ceil_div(n_q + 2*n_kv, 4), 1, 1), tg=(128, 1, 1)
 //     `p0 = n_q (960), p1 = n_kv (320), p2 = k_dim (960)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_qkv_f16(
     x List[UInt32],
     wq List[UInt32],
@@ -5410,7 +5410,7 @@ pub fn k_gemv_qkv_f16(
 //     Reads `x` ONCE from L2 for both `W_gate` and `W_up`, ZERO shared mem, ZERO barriers, 64 fewer drains/tok!
 //     Dispatch: grid=(ceil_div(d_ff, 4), 1, 1), tg=(128, 1, 1)
 //     `p0 = d_ff (2560), p1 = d_model (960)`
-@kernel
+@gpu.kernel
 pub fn k_gemv_swiglu_f16(
     x List[UInt32],
     wg List[UInt32],
@@ -5464,7 +5464,7 @@ pub fn k_gemv_swiglu_f16(
 // 59. GPU-Side Autoregressive Step Embed + Token History Record (enables multi-token Metal CommandBuffer batching!)
 //     Reads `tid = prev_tok[0]`, writes `hist[step_idx] = tid`, and embeds `out[d] = tok_emb[tid * d_model + d]`!
 //     `p0 = d_model (960), p1 = step_idx`
-@kernel
+@gpu.kernel
 pub fn k_vlm_embed_step_f16(
     tok_emb List[Float16],
     prev_tok List[Int32],

@@ -18,7 +18,7 @@ import std.os.io
 import std.gpu.tensor
 
 // =========================================================================
-// 1. Refined Types & Zero-Boilerplate `@checkfree` Loops (No Bounds/Div Checks!)
+// 1. Refined Types & Zero-Boilerplate `@verify.checkfree` Loops (No Bounds/Div Checks!)
 // =========================================================================
 
 pub type Percentage = Int where 0 <= self && self <= 100
@@ -112,11 +112,11 @@ pub fn run_safe_transaction() Int {
 }
 
 // =========================================================================
-// 4. Dependent-Shape Tensors + Declarative `@kernel` / `@gpu_graph`
+// 4. Dependent-Shape Tensors + Declarative `@gpu.kernel` / `@gpu.graph`
 //    Matrix dimension mismatches are caught at COMPILE TIME!
 // =========================================================================
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn tour_scale_kernel(src List[Float32], inout dst List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {

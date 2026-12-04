@@ -1,7 +1,7 @@
 //! Exact scalar width metadata, SIMD vector descriptors, and C-ABI struct/union/bitfield layout engine.
 //!
 //! Shared across `taut-verify`, `taut-codegen` (Cranelift JIT & LLVM 22 AOT), and C header generation
-//! so `size_of[T]()`, `align_of[T]()`, `offset_of(T, f)`, `@repr(C)`, `@packed`, `@align(N)`, `union`,
+//! so `size_of[T]()`, `align_of[T]()`, `offset_of(T, f)`, `@ffi.repr(C)`, `@ffi.packed`, `@ffi.align(N)`, `union`,
 //! and `bitfield` agree down to the exact bit and byte.
 
 use crate::ast::*;
@@ -288,7 +288,7 @@ pub struct BitfieldLayout {
 
 pub fn has_repr_c(attrs: &[Attr]) -> bool {
     attrs.iter().any(|a| {
-        if a.name == "repr" {
+        if a.name == "ffi.repr" {
             a.args.iter().any(|arg| {
                 matches!(&arg.value.kind, ExprKind::Ident(s) | ExprKind::Str(s) if s == "C" || s == "c")
             })
@@ -300,8 +300,8 @@ pub fn has_repr_c(attrs: &[Attr]) -> bool {
 
 pub fn has_packed_attr(attrs: &[Attr]) -> bool {
     attrs.iter().any(|a| {
-        a.name == "packed"
-            || (a.name == "repr"
+        a.name == "ffi.packed"
+            || (a.name == "ffi.repr"
                 && a.args.iter().any(|arg| {
                     matches!(&arg.value.kind, ExprKind::Ident(s) | ExprKind::Str(s) if s == "packed")
                 }))
@@ -310,7 +310,7 @@ pub fn has_packed_attr(attrs: &[Attr]) -> bool {
 
 pub fn explicit_align_attr(attrs: &[Attr]) -> Option<usize> {
     for a in attrs {
-        if a.name == "align" {
+        if a.name == "ffi.align" {
             if let Some(arg) = a.args.first() {
                 if let ExprKind::Int(n) = arg.value.kind {
                     if n > 0 && (n as usize).is_power_of_two() {
@@ -324,12 +324,12 @@ pub fn explicit_align_attr(attrs: &[Attr]) -> Option<usize> {
 }
 
 pub fn has_gpu_struct(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| a.name == "gpu_struct")
+    attrs.iter().any(|a| a.name == "gpu.struct")
 }
 
 pub fn gpu_struct_mode(attrs: &[Attr]) -> Option<String> {
     for a in attrs {
-        if a.name == "gpu_struct" {
+        if a.name == "gpu.struct" {
             if let Some(arg) = a.args.first() {
                 if let ExprKind::Str(s) | ExprKind::Ident(s) = &arg.value.kind {
                     return Some(s.clone());
@@ -350,7 +350,7 @@ pub fn is_c_layout_attrs(attrs: &[Attr]) -> bool {
 
 pub fn extract_export_name(attrs: &[Attr], default_name: &str) -> Option<String> {
     for a in attrs {
-        if a.name == "export" {
+        if a.name == "ffi.export" {
             if let Some(arg) = a.args.first() {
                 if let ExprKind::Str(s) = &arg.value.kind {
                     return Some(s.clone());
@@ -397,7 +397,7 @@ pub fn extract_link_libs(attrs: &[Attr]) -> Vec<String> {
 pub fn extract_link_libs_for_os(attrs: &[Attr], target_os: &str) -> Vec<String> {
     let mut libs = Vec::new();
     for a in attrs {
-        if a.name == "link" && attr_matches_target_os(a, target_os) {
+        if a.name == "ffi.link" && attr_matches_target_os(a, target_os) {
             for arg in &a.args {
                 if matches!(arg.key.as_deref(), Some("framework") | Some("os")) {
                     continue;
@@ -418,7 +418,7 @@ pub fn extract_link_frameworks(attrs: &[Attr]) -> Vec<String> {
 pub fn extract_link_frameworks_for_os(attrs: &[Attr], target_os: &str) -> Vec<String> {
     let mut fws = Vec::new();
     for a in attrs {
-        if a.name == "link" && attr_matches_target_os(a, target_os) {
+        if a.name == "ffi.link" && attr_matches_target_os(a, target_os) {
             for arg in &a.args {
                 if arg.key.as_deref() == Some("framework") {
                     if let ExprKind::Str(s) = &arg.value.kind {
@@ -431,8 +431,8 @@ pub fn extract_link_frameworks_for_os(attrs: &[Attr], target_os: &str) -> Vec<St
     fws
 }
 
-/// Extracts `@c_src("relative/or/repo/path.c|.m")` companion native sources attached to extern/fn items.
-/// Supports optional OS scoping: `@c_src(os = "macos", path = "metal_hal.m")`.
+/// Extracts `@ffi.c_src("relative/or/repo/path.c|.m")` companion native sources attached to extern/fn items.
+/// Supports optional OS scoping: `@ffi.c_src(os = "macos", path = "metal_hal.m")`.
 pub fn extract_c_sources(attrs: &[Attr]) -> Vec<String> {
     extract_c_sources_for_os(attrs, host_target_os())
 }
@@ -440,7 +440,7 @@ pub fn extract_c_sources(attrs: &[Attr]) -> Vec<String> {
 pub fn extract_c_sources_for_os(attrs: &[Attr], target_os: &str) -> Vec<String> {
     let mut srcs = Vec::new();
     for a in attrs {
-        if a.name == "c_src" && attr_matches_target_os(a, target_os) {
+        if a.name == "ffi.c_src" && attr_matches_target_os(a, target_os) {
             for arg in &a.args {
                 if arg.key.as_deref() == Some("os") {
                     continue;

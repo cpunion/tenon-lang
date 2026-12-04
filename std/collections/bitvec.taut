@@ -14,7 +14,7 @@ pub record BitVec {
     nbits types.NonNegative
 }
 
-@no_heap_alloc
+@mem.no_heap
 pure fn bitvec_word_count(nbits types.NonNegative) types.NonNegative {
     if nbits == 0 {
         return 0
@@ -22,7 +22,7 @@ pure fn bitvec_word_count(nbits types.NonNegative) types.NonNegative {
     types.clamp_non_neg((nbits + 63) / 64)
 }
 
-@no_heap_alloc
+@mem.no_heap
 pure fn bitvec_tail_mask(nbits types.NonNegative) Int {
     let rem = nbits % 64
     if rem == 0 {

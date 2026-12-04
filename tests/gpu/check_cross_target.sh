@@ -48,7 +48,7 @@ check_rejection() {
         echo "unexpected success: $*" >&2
         exit 1
     fi
-    grep -F 'StableHLO cannot lower @kernel `bounded`' "$tmp/diagnostic"
+    grep -F 'StableHLO cannot lower @gpu.kernel `bounded`' "$tmp/diagnostic"
 }
 check_rejection "$taut" build tests/gpu/bounded_copy.taut -o "$tmp/host" --emit-stablehlo "$tmp/gather.mlir"
 test ! -e "$tmp/gather.mlir"

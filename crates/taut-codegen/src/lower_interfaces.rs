@@ -7610,7 +7610,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
                 ctx.type_aliases.insert(ta.name.clone(), ta.clone());
             }
             Item::Fn(f) => {
-                if f.is_ghost || ctx.ghost_fns.contains(&f.name) {
+                if f.is_ghost || f.is_evolution_lens_fn() || ctx.ghost_fns.contains(&f.name) {
                     ctx.ghost_fns.insert(f.name.clone());
                 } else {
                     *top_fn_counts.entry(f.name.clone()).or_insert(0) += 1;
@@ -7664,7 +7664,7 @@ pub fn prepare_program_for_codegen(program: &Program) -> Result<PreparedProgram,
                 ctx.interfaces.insert(iface.name.clone(), iface.clone());
             }
             Item::Fn(f) => {
-                if f.is_ghost || ctx.ghost_fns.contains(&f.name) {
+                if f.is_ghost || f.is_evolution_lens_fn() || ctx.ghost_fns.contains(&f.name) {
                     ctx.ghost_fns.insert(f.name.clone());
                 } else {
                     let is_overloaded = top_fn_counts.get(&f.name).copied().unwrap_or(0) > 1;

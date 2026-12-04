@@ -1,6 +1,6 @@
 /// Builtin surface tiers:
 /// - `Core`: minimal universal language primitives (~11 total; zero math helpers like `min`/`max`/`round`!).
-/// - `GpuKernel`: `@kernel` shader intrinsics (`gpu_*`).
+/// - `GpuKernel`: `@gpu.kernel` shader intrinsics (`gpu_*`).
 /// - `StdIntrinsic`: low-level runtime/OS/bytes/SIMD/concurrency primitives backing `std.*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinTier {

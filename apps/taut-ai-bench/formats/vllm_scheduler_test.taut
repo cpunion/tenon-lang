@@ -4,7 +4,8 @@
 import std.core.types
 import vllm_scheduler
 
-test fn test_paged_pool_radix_prefix_share_and_release() {
+@test
+fn test_paged_pool_radix_prefix_share_and_release() {
     var pool = vllm_scheduler.kv_pool_new(8)
     assert(vllm_scheduler.kv_pool_free_blocks(pool) == 8)
     assert(vllm_scheduler.kv_pool_used_blocks(pool) == 0)
@@ -78,7 +79,8 @@ test fn test_paged_pool_radix_prefix_share_and_release() {
     assert(vllm_scheduler.kv_pool_cached_blocks(pool) == 2)
 }
 
-test fn test_paged_pool_lru_eviction_and_backpressure() {
+@test
+fn test_paged_pool_lru_eviction_and_backpressure() {
     var pool = vllm_scheduler.kv_pool_new(3)
     var p_a List[Int] = list_filled(32, 42)
     let ba0 = vllm_scheduler.kv_pool_alloc_block(pool)
@@ -105,7 +107,8 @@ test fn test_paged_pool_lru_eviction_and_backpressure() {
     assert(vllm_scheduler.kv_pool_used_blocks(pool) == 0)
 }
 
-test fn test_prefix_match_leaves_at_least_one_uncached_token() {
+@test
+fn test_prefix_match_leaves_at_least_one_uncached_token() {
     var pool = vllm_scheduler.kv_pool_new(4)
     var p32 List[Int] = list_filled(32, 7)
     let b0 = vllm_scheduler.kv_pool_alloc_block(pool)

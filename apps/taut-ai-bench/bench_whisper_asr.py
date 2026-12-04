@@ -7,7 +7,7 @@ Compares on IDENTICAL audio files, weights, and greedy decoding parameters
 (temperature=0.0, beam_size=1, language="en", task="transcribe", no_timestamps=True,
  forced prefix [50258, 50259, 50359, 50363], max 224 new tokens, stop on 50257):
 
-  1. 100% Pure-Taut Metal (`pure_whisper.taut` + `gpu_nn.taut` Sequential + `@kernel` MSL)
+  1. 100% Pure-Taut Metal (`pure_whisper.taut` + `gpu_nn.taut` Sequential + `@gpu.kernel` MSL)
   2. whisper.cpp Metal (`/opt/homebrew/bin/whisper-cli` + `ggml-tiny.bin`)
   3. PyTorch MPS FP16 (`transformers.WhisperForConditionalGeneration`)
   4. PyTorch CPU FP32 (`transformers.WhisperForConditionalGeneration`)

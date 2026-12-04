@@ -1,4 +1,4 @@
-// packages/taut-game/math3d.taut — GPU-Aligned `@repr(C)` 2D/3D Math & `@no_heap_alloc` Frame Hot-Path
+// packages/taut-game/math3d.taut — GPU-Aligned `@ffi.repr(C)` 2D/3D Math & `@mem.no_heap` Frame Hot-Path
 // Designed to build 2D & 3D engines from scratch with zero GC pauses and Metal/Vulkan/WGSL ABI layout parity.
 
 import std.core.types
@@ -9,14 +9,14 @@ pub const TARGET_FPS types.Positive = comptime { 60 }
 pub const MAX_FRAME_SUBSTEPS types.Positive = comptime { 8 }
 
 /// 8-byte C/GPU-aligned 2D vector (exact match for WGSL `vec2<f32>` / MSL `float2`).
-@repr(C)
+@ffi.repr(C)
 pub record Vec2f {
     x Float32
     y Float32
 }
 
 /// 16-byte GPU Uniform-aligned 3D/4D vector (`vec4<f32>` / `float4` std140/std430).
-@repr(C)
+@ffi.repr(C)
 pub record Vec4f {
     x Float32
     y Float32
@@ -25,7 +25,7 @@ pub record Vec4f {
 }
 
 /// 16-byte GPU-aligned unit quaternion for 3D rotations.
-@repr(C)
+@ffi.repr(C)
 pub record Quatf {
     x Float32
     y Float32
@@ -34,7 +34,7 @@ pub record Quatf {
 }
 
 /// 64-byte column-major 4x4 projection/model-view matrix (exact GPU UBO layout).
-@repr(C)
+@ffi.repr(C)
 pub record Mat4f {
     m00 Float32
     m01 Float32
@@ -63,20 +63,20 @@ comptime {
     ""
 }
 
-/// Strictly allocation-free (`@no_heap_alloc`) 2D/3D hot-path math primitives:
+/// Strictly allocation-free (`@mem.no_heap`) 2D/3D hot-path math primitives:
 /// statically verified by `E0701` to perform ZERO heap allocations per frame!
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn dot2_scalar(ax Float, ay Float, bx Float, by Float) Float {
     ax * bx + ay * by
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn dot3_scalar(ax Float, ay Float, az Float, bx Float, by Float, bz Float) Float {
     ax * bx + ay * by + az * bz
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn aabb2_overlaps(
     ax Float, ay Float, aw Float, ah Float,
     bx Float, by Float, bw Float, bh Float
@@ -86,7 +86,7 @@ pub pure fn aabb2_overlaps(
     ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn aabb3_overlaps(
     ax0 Float, ay0 Float, az0 Float, ax1 Float, ay1 Float, az1 Float,
     bx0 Float, by0 Float, bz0 Float, bx1 Float, by1 Float, bz1 Float
@@ -99,7 +99,7 @@ pub pure fn aabb3_overlaps(
 
 /// Fixed-timestep accumulator step count: statically verified zero-allocation and bounded
 /// by `MAX_FRAME_SUBSTEPS` to prevent spiral-of-death frame stalls!
-@no_heap_alloc
+@mem.no_heap
 pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms types.Positive) Int
     requires accum_ms >= 0 && frame_dt_ms >= 0
     ensures result >= 0 && result <= MAX_FRAME_SUBSTEPS
@@ -110,7 +110,7 @@ pub pure fn fixed_timestep_steps(accum_ms Int, frame_dt_ms Int, step_ms types.Po
 }
 
 /// Deterministic 2D spatial hash grid cell index (allocation-free broad-phase collision key).
-@no_heap_alloc
+@mem.no_heap
 pub pure fn spatial_cell_index(cx types.NonNegative, cy types.NonNegative, grid_w types.Positive) types.NonNegative
     requires cx < grid_w
 {
@@ -277,8 +277,8 @@ pub pure fn quat_normalize(q Quatf) Quatf {
     }
 }
 
-/// Strictly allocation-free (`@no_heap_alloc`) 3D Ray vs AABB slab intersection test.
-@no_heap_alloc
+/// Strictly allocation-free (`@mem.no_heap`) 3D Ray vs AABB slab intersection test.
+@mem.no_heap
 pub pure fn ray_aabb3_intersect(
     ox Float, oy Float, oz Float,
     inv_dx Float, inv_dy Float, inv_dz Float,

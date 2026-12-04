@@ -1,12 +1,12 @@
-// packages/taut-game/physics3d.taut — `@no_heap_alloc` 3D Narrowphase Collision & Rigid-Body Solver
+// packages/taut-game/physics3d.taut — `@mem.no_heap` 3D Narrowphase Collision & Rigid-Body Solver
 // Statically proven zero-heap-allocation hot-path collision primitives (Sphere, Capsule, AABB3)
 // and Newtonian impulse resolution for jitter-free 60/120fps physics ticks.
 
 import std.core.types
 import std.math
 
-/// `@no_heap_alloc` 3D sphere-sphere overlap test (squared distance avoids sqrt).
-@no_heap_alloc
+/// `@mem.no_heap` 3D sphere-sphere overlap test (squared distance avoids sqrt).
+@mem.no_heap
 pub pure fn sphere_sphere_overlaps(
     ax Float, ay Float, az Float, ra Float,
     bx Float, by Float, bz Float, rb Float,
@@ -20,8 +20,8 @@ pub pure fn sphere_sphere_overlaps(
     dx * dx + dy * dy + dz * dz <= rsum * rsum
 }
 
-/// `@no_heap_alloc` 3D sphere-sphere penetration depth (`> 0` when overlapping, `0.0` when separated).
-@no_heap_alloc
+/// `@mem.no_heap` 3D sphere-sphere penetration depth (`> 0` when overlapping, `0.0` when separated).
+@mem.no_heap
 pub pure fn sphere_sphere_penetration(
     ax Float, ay Float, az Float, ra Float,
     bx Float, by Float, bz Float, rb Float,
@@ -40,8 +40,8 @@ pub pure fn sphere_sphere_penetration(
     }
 }
 
-/// `@no_heap_alloc` 3D sphere vs AABB overlap test (closest-point projection).
-@no_heap_alloc
+/// `@mem.no_heap` 3D sphere vs AABB overlap test (closest-point projection).
+@mem.no_heap
 pub pure fn sphere_aabb3_overlaps(
     cx Float, cy Float, cz Float, r Float,
     min_x Float, min_y Float, min_z Float,
@@ -58,8 +58,8 @@ pub pure fn sphere_aabb3_overlaps(
     dx * dx + dy * dy + dz * dz <= r * r
 }
 
-/// `@no_heap_alloc` 3D capsule (segment A->B with radius `rc`) vs sphere (center P, radius `rs`).
-@no_heap_alloc
+/// `@mem.no_heap` 3D capsule (segment A->B with radius `rc`) vs sphere (center P, radius `rs`).
+@mem.no_heap
 pub pure fn capsule_sphere_overlaps(
     ax Float, ay Float, az Float,
     bx Float, by Float, bz Float,
@@ -89,9 +89,9 @@ pub pure fn capsule_sphere_overlaps(
     dx * dx + dy * dy + dz * dz <= rsum * rsum
 }
 
-/// `@no_heap_alloc` Newtonian 1D contact impulse scalar `j >= 0` along unit normal from A to B.
+/// `@mem.no_heap` Newtonian 1D contact impulse scalar `j >= 0` along unit normal from A to B.
 /// `rel_vn = (v_b - v_a) . n`: negative when bodies are approaching.
-@no_heap_alloc
+@mem.no_heap
 pub pure fn compute_contact_impulse(
     rel_vn Float,
     restitution Float,

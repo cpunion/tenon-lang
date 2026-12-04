@@ -38,7 +38,8 @@ pure fn push_raw_text(inout b Bytes, s Text) {
     }
 }
 
-test fn test_pure_gguf_v3_and_tokenizer_roundtrip() {
+@test
+fn test_pure_gguf_v3_and_tokenizer_roundtrip() {
     var b = bytes_new(0)
     // Header: magic="GGUF", version=3, n_tensors=2, n_kv=4
     push_u32_le(b, 1179993927)
@@ -113,7 +114,8 @@ test fn test_pure_gguf_v3_and_tokenizer_roundtrip() {
     assert(pure_gguf.gguf_decode_token(meta, 2) == "!")
 }
 
-test fn test_pure_safetensors_o1_index() {
+@test
+fn test_pure_safetensors_o1_index() {
     let hdr_json = "{\"__metadata__\":{\"format\":\"pt\"},\"conv_in.weight\":{\"dtype\":\"F16\",\"shape\":[320,4,3,3],\"data_offsets\":[0,23040]},\"conv_in.bias\":{\"dtype\":\"F16\",\"shape\":[320],\"data_offsets\":[23040,23680]}}"
     var b = bytes_new(0)
     push_u64_le(b, len(hdr_json))

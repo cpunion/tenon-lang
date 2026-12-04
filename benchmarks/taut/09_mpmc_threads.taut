@@ -1,5 +1,5 @@
 // Benchmark 09: 4-Thread Parallel SplitMix64 (4 x 25M = 100M iters) + MPMC Channel Aggregation
-@no_heap_alloc
+@mem.no_heap
 pub pure fn worker_mix(seed Int, iters Int) Int {
     var x = seed
     var acc = 0

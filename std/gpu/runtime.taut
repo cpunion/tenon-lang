@@ -1,10 +1,10 @@
 // Hosted FP32 graphs. Each bias is [M,N] or a broadcast [1,N] row.
 import std.gpu.tensor
 
-@c_src("native/linear_relu.m")
-@c_src("native/linear_cuda.c")
-@link(framework = "Metal")
-@link(framework = "Foundation")
+@ffi.c_src("native/linear_relu.m")
+@ffi.c_src("native/linear_cuda.c")
+@ffi.link(framework = "Metal")
+@ffi.link(framework = "Foundation")
 extern "C" {
     fn tn_linear_relu_last() Int
     fn tn_linear_relu_record(value Int) Int

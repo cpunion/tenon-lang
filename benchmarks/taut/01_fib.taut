@@ -1,5 +1,5 @@
 // Benchmark 01: Recursive Fibonacci — pure scalar compute & call convention
-@no_heap_alloc
+@mem.no_heap
 pub pure fn fib(n Int) Int {
     if n <= 1 {
         return n

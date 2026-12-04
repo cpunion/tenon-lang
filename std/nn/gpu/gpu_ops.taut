@@ -1,15 +1,15 @@
-// std/nn/gpu_ops.taut — Single-Source Apple Silicon Metal GPU Forward Kernels & Auto-Fused `@gpu_graph` for Taut-Torch!
+// std/nn/gpu_ops.taut — Single-Source Apple Silicon Metal GPU Forward Kernels & Auto-Fused `@gpu.graph` for Taut-Torch!
 //
 // Zero `--c-src` flags, zero external `.metal` files (`gpu_embedded_msl()`):
-//   - `@kernel nn_matmul_kernel`: general `[B, In] @ [In, Out]` matrix multiply on Metal GPU
-//   - `@kernel nn_bias_add` + `@kernel nn_relu_act`: automatically AST-fused by `@gpu_graph` into
+//   - `@gpu.kernel nn_matmul_kernel`: general `[B, In] @ [In, Out]` matrix multiply on Metal GPU
+//   - `@gpu.kernel nn_bias_add` + `@gpu.kernel nn_relu_act`: automatically AST-fused by `@gpu.graph` into
 //     `nn_bias_add__fused__nn_relu_act` (eliminating transient VRAM traffic!)
 //   - `@linear GpuBuffer` & `GpuComputePipeline`: statically verified zero VRAM leaks!
 
 import std.core.types
 import std.gpu.metal.gpu
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record NnLinearDims {
     batch   UInt32
     in_dim  UInt32
@@ -17,7 +17,7 @@ pub record NnLinearDims {
     pad     UInt32
 }
 
-@kernel
+@gpu.kernel
 pub fn nn_matmul_kernel(
     x List[Float32],
     w List[Float32],
@@ -42,7 +42,7 @@ pub fn nn_matmul_kernel(
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn nn_bias_add(
     x List[Float32],
     bias_exp List[Float32],
@@ -55,7 +55,7 @@ pub fn nn_bias_add(
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub fn nn_relu_act(
     x List[Float32],
     inout out List[Float32],
@@ -70,7 +70,7 @@ pub fn nn_relu_act(
 
 /// Compiler proves DAG acyclicity + E0842/E0843 safety and AST-fuses `nn_bias_add__fused__nn_relu_act`
 /// directly into `gpu_embedded_msl()`!
-@gpu_graph
+@gpu.graph
 pub fn nn_linear_relu_graph(
     x List[Float32],
     w List[Float32],

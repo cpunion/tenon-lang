@@ -15,37 +15,38 @@ pub const CACHE_LINE   USize  = 64
 
 pub type UnitFloat = Float where 0.0 <= self && self <= 1.0
 
-// Exact C memory layout: @repr(C), @packed, @align(N)
-@repr(C)
+// Exact C memory layout: @ffi.repr(C), @ffi.packed, @ffi.align(N)
+@ffi.repr(C)
 pub record CPoint {
     tag UInt8
     x   Int32
     y   Float32
 }
 
-@packed
+@ffi.packed
 pub record PackedHdr {
     ver  UInt8
     port UInt16
     seq  UInt32
 }
 
-@repr(C)
-@align(64)
+@ffi.repr(C)
+@ffi.align(64)
 pub record CacheAligned {
     value Int64
 }
 
 // First-class zero-alloc bitfield (lives in a UInt16 register!)
-pub bitfield TcpFlags : UInt16 {
-    fin : 1
-    syn : 1
-    rst : 1
-    psh : 1
-    ack : 1
-    urg : 1
-    reserved : 6
-    data_off : 4
+@bitfield(UInt16)
+pub record TcpFlags {
+    @bits(1) fin UInt16
+    @bits(1) syn UInt16
+    @bits(1) rst UInt16
+    @bits(1) psh UInt16
+    @bits(1) ack UInt16
+    @bits(1) urg UInt16
+    @bits(6) reserved UInt16
+    @bits(4) data_off UInt16
 }
 
 // Untagged C union for IEEE-754 bit reinterpretation
@@ -208,7 +209,7 @@ pub fn main() Int {
     assert v3 == 300
     assert store.is_valid(h2)
 
-    // 6. S2: Exact C layouts (`@repr(C)`, `@packed`, `@align`), `size_of`, `align_of`, `offset_of`
+    // 6. S2: Exact C layouts (`@ffi.repr(C)`, `@ffi.packed`, `@ffi.align`), `size_of`, `align_of`, `offset_of`
     assert size_of[CPoint]() == 12
     assert align_of[CPoint]() == 4
     assert offset_of(CPoint, "tag") == 0

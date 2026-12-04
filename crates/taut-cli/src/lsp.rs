@@ -7,7 +7,7 @@
 //! Supported LSP capabilities:
 //! - `textDocument/didOpen`, `didChange`, `didSave`, `didClose`
 //! - `textDocument/publishDiagnostics` (syntax + L0/L1 formal verification + counterexamples)
-//! - `textDocument/hover` (signatures, `where`/`requires`/`ensures`, `@repr(C)`/`@packed` byte layout, proof counts)
+//! - `textDocument/hover` (signatures, `where`/`requires`/`ensures`, `@ffi.repr(C)`/`@ffi.packed` byte layout, proof counts)
 //! - `textDocument/definition` (same-file and cross-package symbol definitions)
 //! - `textDocument/completion` (keywords, primitive/SIMD types, in-scope items, `@attr`, and `.` member/package completion)
 //! - `textDocument/documentSymbol` (outline hierarchy)
@@ -736,8 +736,8 @@ impl LspServer {
             return Value::Null;
         };
 
-        // Declared attributes (`pub attr get(path Text)`) jump straight to their `attr` declaration!
-        // Built-in compiler directives (`@repr(C)`, `@packed`, `@derive`) return null (no source file).
+        // Declared attributes (`pub attr web.get(path Text)`) jump straight to their `attr` declaration!
+        // Built-in compiler directives (`@ffi.repr(C)`, `@ffi.packed`, `@derive`) return null (no source file).
         if tok.is_attr {
             if let Some(ad) = find_attr_decl(prog, &tok.word) {
                 let target_uri = span_file_uri(prog, ad.span, &uri);
@@ -822,15 +822,34 @@ impl LspServer {
                 }
             }
             for (attr, detail) in [
-                ("repr(C)", "C-ABI compatible struct layout"),
-                ("packed", "Unaligned packed struct layout (1-byte alignment)"),
-                ("align(16)", "Explicit minimum byte alignment"),
-                ("export", "Export symbol with C ABI for static/shared library FFI"),
-                ("link(\"m\")", "Link external C/native library"),
+                ("test", "Unit test function discovered by `taut test`"),
+                ("ghost", "Proof-only field or function erased before codegen"),
+                ("bitfield(UInt16)", "Bit-packed record backed by unsigned integer (`@bits(N)` on fields)"),
+                ("must_use", "Require callers to consume or explicitly `discard` return value"),
+                ("gpu.kernel", "Single-source GPU compute kernel (Metal/CUDA/WGSL/SPIR-V)"),
+                ("gpu.graph", "Fused GPU kernel pipeline graph"),
+                ("gpu.struct", "GPU-compatible struct layout"),
+                ("mem.no_heap", "Zero heap allocation contract (`E0701`)"),
+                ("mem.arena", "Scoped arena allocation"),
+                ("mem.fip", "Functional-In-Place zero-allocation reuse (`E0702`)"),
+                ("ffi.repr(C)", "C-ABI compatible struct layout"),
+                ("ffi.packed", "Unaligned packed struct layout (1-byte alignment)"),
+                ("ffi.align(16)", "Explicit minimum byte alignment"),
+                ("ffi.export", "Export symbol with C ABI for static/shared library FFI"),
+                ("ffi.link(\"m\")", "Link external C/native library"),
+                ("verify.model_check", "Exhaustive Shared-MIR StateMachine model check"),
+                ("verify.lemma", "Zero-overhead proof lemma whose `ensures` facts inject into callers"),
+                ("verify.checkfree", "Require zero runtime bounds/safety checks (`E0704`)"),
+                ("verify.strict_match", "Disallow top-level wildcard `_` in `match` (`E0302`)"),
+                ("lock.lattice", "Deadlock-free total lock ordering enum"),
+                ("lock.acquires(...)", "Declare acquired locks checked against `@lock.lattice`"),
+                ("evolve.schema(\"entity.Name\")", "Versioned schema evolution entity"),
+                ("evolve.field(1)", "Stable schema evolution field ID"),
+                ("evolve.migration(...)", "Verified bidirectional schema migration lens"),
+                ("sync.view", "Bounded reactive sync view"),
+                ("sync.stream", "Distributed event stream"),
                 ("cfg(os = \"macos\")", "Conditional compilation attribute"),
                 ("derive(ToJson, FromJson)", "Derive JSON serialization/deserialization"),
-                ("evolve(\"entity.Name\")", "Versioned schema evolution entity"),
-                ("field(1)", "Stable schema evolution field ID"),
             ] {
                 let key = attr.split('(').next().unwrap_or(attr);
                 if seen.insert(key.to_string()) {
@@ -1224,7 +1243,7 @@ impl LspServer {
             }
         }
 
-        // 2. Per-function static verification badges (`✓ L0/Z3`, `⚡ bounds`, `⚡ @fip`, `⚡ no-ov`)
+        // 2. Per-function static verification badges (`✓ L0/Z3`, `⚡ bounds`, `⚡ @mem.fip`, `⚡ no-ov`)
         if let Some(prog) = analyzed.raw_program.as_ref() {
             for item in &prog.items {
                 if let Item::Fn(f) = item {
@@ -1272,7 +1291,7 @@ impl LspServer {
                             parts.push(format!("⚡ {} nsw", fn_no_ov));
                         }
                         if is_fip {
-                            parts.push("⚡ @fip".into());
+                            parts.push("⚡ @mem.fip".into());
                         }
                         if let Some(line_str) = lines.get(fn_line as usize) {
                             hints.push(json!({
@@ -1926,7 +1945,7 @@ impl LspServer {
                             if bounds_elided == 1 { "" } else { "s" }
                         ));
                     }
-                    if f.attrs.iter().any(|a| a.name == "kernel") {
+                    if f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                         let has_barrier_err = rep.diagnostics.iter().any(|d| {
                             d.code == "E0842"
                                 && d.span.start >= fn_start
@@ -1959,7 +1978,7 @@ impl LspServer {
                             "E0843 write-disjoint unproved"
                         };
                         badges.push(format!(
-                            "⚡ @kernel: {} · {} (MSL + WGSL)",
+                            "⚡ @gpu.kernel: {} · {} (MSL + WGSL)",
                             barrier_lbl, write_lbl
                         ));
                     }
@@ -1971,7 +1990,7 @@ impl LspServer {
                             format!("{} fused ({})", plan.fusions.len(), names.join(", "))
                         };
                         badges.push(format!(
-                            "⚡ @gpu_graph: {} pass(es) · {} · {} barrier(s) · {} VRAM slot(s)",
+                            "⚡ @gpu.graph: {} pass(es) · {} · {} barrier(s) · {} VRAM slot(s)",
                             plan.nodes.len(),
                             fused_summary,
                             plan.barriers,
@@ -1979,13 +1998,13 @@ impl LspServer {
                         ));
                     }
                     if rep.mir.checkfree_verified_fns.contains(&f.name) {
-                        badges.push("⚡ @checkfree".into());
+                        badges.push("⚡ @verify.checkfree".into());
                     }
                     if rep.mir.fip_verified_fns.contains(&f.name) {
-                        badges.push("♻ @fip".into());
+                        badges.push("♻ @mem.fip".into());
                     }
                     if rep.mir.arena_verified_fns.contains(&f.name) {
-                        badges.push("⛁ @arena".into());
+                        badges.push("⛁ @mem.arena".into());
                     }
                     if !badges.is_empty() {
                         badges.push(format!("⏱ {}ms", an.verify_ms));
@@ -2437,19 +2456,39 @@ fn word_at_position(text: &str, line: usize, ch: usize) -> Option<CursorToken> {
         i += 1;
     }
 
-    let is_attr = !in_str && start > 0 && chars[start - 1] == '@';
-    let qual_prefix = if !in_str && !is_attr && start >= 2 && chars[start - 1] == '.' {
-        let mut pstart = start - 1;
-        while pstart > 0 && is_ident(chars[pstart - 1]) {
-            pstart -= 1;
+    // Recognize dotted attributes `@domain.name` regardless of which segment the cursor sits on.
+    let mut attr_start = start;
+    while attr_start >= 2 && chars[attr_start - 1] == '.' && is_ident(chars[attr_start - 2]) {
+        attr_start -= 1;
+        while attr_start > 0 && is_ident(chars[attr_start - 1]) {
+            attr_start -= 1;
         }
-        if pstart < start - 1 {
-            Some(chars[pstart..start - 1].iter().collect())
+    }
+    let is_attr = !in_str && attr_start > 0 && chars[attr_start - 1] == '@';
+    let (word, qual_prefix) = if is_attr {
+        let mut attr_end = end;
+        while attr_end + 1 < chars.len() && chars[attr_end] == '.' && is_ident(chars[attr_end + 1]) {
+            attr_end += 1;
+            while attr_end < chars.len() && is_ident(chars[attr_end]) {
+                attr_end += 1;
+            }
+        }
+        (chars[attr_start..attr_end].iter().collect(), None)
+    } else {
+        let qual_prefix = if !in_str && start >= 2 && chars[start - 1] == '.' {
+            let mut pstart = start - 1;
+            while pstart > 0 && is_ident(chars[pstart - 1]) {
+                pstart -= 1;
+            }
+            if pstart < start - 1 {
+                Some(chars[pstart..start - 1].iter().collect())
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
+        };
+        (word, qual_prefix)
     };
     Some(CursorToken {
         word,
@@ -2626,20 +2665,35 @@ fn format_member_hover(
 
 fn attribute_hover(name: &str) -> Option<String> {
     let desc = match name {
-        "get" => "```taut\n@get(\"/path\")\n```\n\nHTTP `GET` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()` with zero runtime reflection.",
-        "post" => "```taut\n@post(\"/path\")\n```\n\nHTTP `POST` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
-        "put" => "```taut\n@put(\"/path\")\n```\n\nHTTP `PUT` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
-        "delete" => "```taut\n@delete(\"/path\")\n```\n\nHTTP `DELETE` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
-        "repr" => "```taut\n@repr(C)\n```\n\nC-ABI compatible record memory layout for FFI and deterministic byte offsets (`size_of`, `align_of`, `offset_of`).",
-        "packed" => "```taut\n@packed\n```\n\nUnaligned packed struct layout (`align = 1`, zero inter-field padding).",
-        "align" => "```taut\n@align(N)\n```\n\nExplicit minimum power-of-two byte alignment for a record or union.",
-        "export" => "```taut\n@export\n```\n\nExport function with C ABI symbol name for `--lib static|shared` and `--emit-header`.",
-        "link" => "```taut\n@link(\"libname\")\n```\n\nLink an external C/native library for `extern \"C\"` declarations.",
+        "web.get" => "```taut\n@web.get(\"/path\")\n```\n\nHTTP `GET` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()` with zero runtime reflection.",
+        "web.post" => "```taut\n@web.post(\"/path\")\n```\n\nHTTP `POST` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
+        "web.put" => "```taut\n@web.put(\"/path\")\n```\n\nHTTP `PUT` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
+        "web.delete" => "```taut\n@web.delete(\"/path\")\n```\n\nHTTP `DELETE` route handler attribute. Discovered at compile time by `routes_of()` and `mount_annotated_routes!()`.",
+        "ffi.repr" => "```taut\n@ffi.repr(C)\n```\n\nC-ABI compatible record memory layout for FFI and deterministic byte offsets (`size_of`, `align_of`, `offset_of`).",
+        "ffi.packed" => "```taut\n@ffi.packed\n```\n\nUnaligned packed struct layout (`align = 1`, zero inter-field padding).",
+        "ffi.align" => "```taut\n@ffi.align(N)\n```\n\nExplicit minimum power-of-two byte alignment for a record or union.",
+        "ffi.export" => "```taut\n@ffi.export\n```\n\nExport function with C ABI symbol name for `--lib static|shared` and `--emit-header`.",
+        "ffi.link" => "```taut\n@ffi.link(\"libname\")\n```\n\nLink an external C/native library for `extern \"C\"` declarations.",
         "cfg" => "```taut\n@cfg(os = \"macos\")\n```\n\nCompile-time conditional compilation predicate (`os`, `arch`, `family`, `target_pointer_width`, `not(...)`).",
         "derive" => "```taut\n@derive(Eq, Hash, ToJson, FromJson, JsonSchema)\n```\n\nCompile-time interface derivation with automatic refinement-preserving validation.",
-        "evolve" => "```taut\n@evolve(\"namespace.Entity\")\n```\n\nMarks a record for versioned schema evolution and SMT compatibility verification (`taut evolve check`).",
-        "field" => "```taut\n@field(N)\n```\n\nOptional explicit stable wire/storage field ID for `@evolve` records.",
-        "no_heap_alloc" => "```taut\n@no_heap_alloc\n```\n\nCompile-time contract guaranteeing the function performs zero heap allocations (`E0701`).",
+        "evolve.schema" => "```taut\n@evolve.schema(\"namespace.Entity\")\n```\n\nMarks a record for versioned schema evolution and SMT compatibility verification (`taut evolve check`).",
+        "evolve.field" => "```taut\n@evolve.field(N)\n```\n\nOptional explicit stable wire/storage field ID for `@evolve.schema` records.",
+        "evolve.migration" => "```taut\n@evolve.migration(entity = \"T\", from = \"v1\", to = \"v2\", down = fn_name)\n```\n\nRegisters pure-function schema evolution verified by `taut evolve check`.",
+        "mem.no_heap" => "```taut\n@mem.no_heap\n```\n\nCompile-time contract guaranteeing the function performs zero heap allocations (`E0701`).",
+        "mem.fip" => "```taut\n@mem.fip\n```\n\nFunctional-In-Place reuse contract guaranteeing zero fresh heap allocation (`E0702`).",
+        "mem.arena" => "```taut\n@mem.arena\n```\n\nScoped bump-arena memory management for the function.",
+        "gpu.kernel" => "```taut\n@gpu.kernel\n```\n\nSingle-source GPU compute kernel lowered to Metal, CUDA, WGSL, and SPIR-V.",
+        "gpu.graph" => "```taut\n@gpu.graph\n```\n\nFused GPU kernel pipeline graph.",
+        "verify.model_check" => "```taut\n@verify.model_check(name = \"...\", init = ..., events = ..., invariants = [...])\n```\n\nExhaustive Shared-MIR state-machine model check (also exportable to TLA+).",
+        "verify.lemma" => "```taut\n@verify.lemma\n```\n\nZero-overhead proof lemma whose `ensures` facts are injected into callers.",
+        "verify.checkfree" => "```taut\n@verify.checkfree\n```\n\nRequires all array/slice bounds checks to be proved away statically (`E0704`).",
+        "verify.strict_match" => "```taut\n@verify.strict_match\n```\n\nEnforces explicit pattern coverage without top-level wildcard `_` fallback (`E0302`).",
+        "lock.lattice" => "```taut\n@lock.lattice\n```\n\nDeclares an enum whose variant order defines a deadlock-free lock acquisition lattice.",
+        "lock.acquires" => "```taut\n@lock.acquires(LockA, LockB)\n```\n\nDeclares the sequence of locks acquired by a function, verified against `@lock.lattice`.",
+        "test" => "```taut\n@test\nfn my_test() { ... }\n```\n\nMarks a test function discovered and executed by `taut test`.",
+        "ghost" => "```taut\n@ghost\n```\n\nMarks a proof-only field or function that is statically verified and erased before codegen.",
+        "bitfield" => "```taut\n@bitfield(UInt16)\npub record Flags { @bits(1) syn UInt16 }\n```\n\nDeclares a bit-packed record backed by an unsigned integer type.",
+        "must_use" => "```taut\n@must_use\n```\n\nRequires callers to consume or explicitly `discard` the return value (`E0215`).",
         _ => return None,
     };
     Some(desc.to_string())
@@ -2721,7 +2775,7 @@ fn item_completion_info(item: &Item) -> Option<(String, u32, String)> {
         Item::Bitfield(b) => Some((
             b.name.clone(),
             22,
-            format!("bitfield {} : {}", b.name, b.backing_ty.display_name()),
+            format!("@bitfield({}) record {}", b.backing_ty.display_name(), b.name),
         )),
         Item::Enum(e) => Some((e.name.clone(), 13, format!("enum {}", e.name))),
         Item::Interface(i) => Some((i.name.clone(), 8, format!("interface {}", i.name))),
@@ -2925,9 +2979,9 @@ fn format_record_hover(r: &RecordDecl, layout: &LayoutEngine) -> String {
 
     if let Some(sl) = layout.struct_layout(&r.name) {
         let repr = if sl.is_packed {
-            "@packed"
+            "@ffi.packed"
         } else if sl.is_c_repr {
-            "@repr(C)"
+            "@ffi.repr(C)"
         } else {
             "default"
         };
@@ -2968,17 +3022,13 @@ fn format_union_hover(u: &UnionDecl, layout: &LayoutEngine) -> String {
 }
 
 fn format_bitfield_hover(b: &BitfieldDecl, layout: &LayoutEngine) -> String {
-    let mut out = String::from("```taut\n");
+    let mut out = format!("```taut\n@bitfield({})\n", b.backing_ty.display_name());
     if b.is_pub {
         out.push_str("pub ");
     }
-    out.push_str(&format!(
-        "bitfield {} : {} {{\n",
-        b.name,
-        b.backing_ty.display_name()
-    ));
+    out.push_str(&format!("record {} {{\n", b.name));
     for f in &b.fields {
-        out.push_str(&format!("    {}: {}\n", f.name, f.bits));
+        out.push_str(&format!("    @bits({}) {} {}\n", f.bits, f.name, b.backing_ty.display_name()));
     }
     out.push_str("}\n```");
     if let Some(bl) = layout.bitfield_layout(&b.name) {
@@ -3209,11 +3259,11 @@ fn builtin_hover(word: &str) -> Option<String> {
         "comptime" => "`comptime`: Compile-time evaluation (`comptime { ... }`, `comptime fn`, `comptime if`, `comptime for`).",
         "size_of" => "`size_of[T]() USize`: Compile-time byte size of type `T`.",
         "align_of" => "`align_of[T]() USize`: Compile-time byte alignment of type `T`.",
-        "offset_of" => "`offset_of(T, \"field\") USize`: Compile-time byte offset of field in `@repr(C)`/`@packed` record.",
+        "offset_of" => "`offset_of(T, \"field\") USize`: Compile-time byte offset of field in `@ffi.repr(C)`/`@ffi.packed` record.",
         "refine_cast" => "`refine_cast[T](x)`: Subtype-dependent refinement cast — returns `T` (zero-cost) when `S <: T` is proved, `Result[T, Text]` when `S ∩ T ≠ ∅`, or compile error `E0416` when disjoint.",
         "is_subtype" => "`is_subtype[S, T]() Bool`: Compile-time predicate (in `comptime if`) testing whether refinement type `S` statically implies `T`.",
-        "ghost" => "`ghost { ... }` / `ghost fn`: Statically verified proof code erased completely before codegen (zero runtime overhead).",
-        "lemma" => "`lemma name(...) requires ... ensures ... { ... }`: Zero-overhead proof lemma whose `ensures` facts are injected into callers.",
+        "ghost" => "`@ghost` / `ghost { ... }`: Statically verified proof fields, functions, and blocks erased completely before codegen (zero runtime overhead).",
+        "lemma" => "`@verify.lemma pure fn name(...) requires ... ensures ... { ... }`: Zero-overhead proof lemma whose `ensures` facts are injected into callers.",
         "old" => "`old(expr)`: Refers to the pre-state value of an `inout` parameter or field inside `ensures` postconditions.",
         "decreases" => "`decreases expr`: Loop termination variant proved `>= 0` and strictly decreasing on every `while` iteration (`E0433`).",
         "quote" => "`quote expr { ... }` / `quote items { ... }`: Hygienic AST fragment quoting for declarative macros (ADR-0004).",
@@ -3221,8 +3271,8 @@ fn builtin_hover(word: &str) -> Option<String> {
         "implements" => "`implements[T, I]() Bool`: Compile-time predicate testing whether type `T` implements interface `I`.",
         "has_attr" => "`has_attr(info, \"name\") Bool`: Compile-time reflection helper checking whether a `TypeInfo` or `FieldInfo` carries attribute `@name` (ADR-0005).",
         "derive_impl" => "`@derive_impl(Trait)`: Registers a `comptime fn(info TypeInfo) Text` generator invoked by `@derive(Trait)` (ADR-0005).",
-        "strict_match" => "`@strict_match`: Enforces explicit pattern coverage without top-level wildcard `_` fallback (`E0302`, ADR-0004).",
-        "migration" => "`@migration(entity = \"T\", from = \"v1\", to = \"v2\", down = fn_name, retain = [...])`: Registers pure-function schema evolution verified by `taut evolve check` (ADR-0002).",
+        "verify.strict_match" | "strict_match" => "`@verify.strict_match`: Enforces explicit pattern coverage without top-level wildcard `_` fallback (`E0302`, ADR-0004).",
+        "evolve.migration" | "migration" => "`@evolve.migration(entity = \"T\", from = \"v1\", to = \"v2\", down = fn_name)`: Registers pure-function schema evolution verified by `taut evolve check`.",
         _ => return None,
     };
     Some(desc.to_string())
@@ -3322,7 +3372,7 @@ mod tests {
 
     #[test]
     fn lsp_full_protocol_lifecycle_diagnostics_hover_def_completion_symbols_fmt() {
-        let sample_src = r#"@repr(C)
+        let sample_src = r#"@ffi.repr(C)
 pub record Packet {
     kind UInt8
     len  UInt16
@@ -3362,7 +3412,7 @@ pub fn bad_call() Int {
             "jsonrpc": "2.0", "method": "textDocument/didOpen",
             "params": { "textDocument": { "uri": uri, "languageId": "taut", "version": 1, "text": valid_with_refinement_err } }
         })));
-        // Hover over `Packet` (line 1, col 12) -> should include @repr(C) layout (`size_of = 8 B`)!
+        // Hover over `Packet` (line 1, col 12) -> should include @ffi.repr(C) layout (`size_of = 8 B`)!
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "textDocument/hover",
             "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 12 } }
@@ -3419,10 +3469,10 @@ pub fn bad_call() Int {
         let diags = diag_notif["params"]["diagnostics"].as_array().unwrap();
         assert!(!diags.is_empty(), "expected refinement diagnostic for double_port(0)");
 
-        // 3. Hover over `@repr(C)` record `Packet` includes exact byte layout
+        // 3. Hover over `@ffi.repr(C)` record `Packet` includes exact byte layout
         let hover_pkt = msgs.iter().find(|m| m.get("id") == Some(&json!(2))).unwrap();
         let hover_md = hover_pkt["result"]["contents"]["value"].as_str().unwrap();
-        assert!(hover_md.contains("@repr(C)"), "hover missing @repr(C): {}", hover_md);
+        assert!(hover_md.contains("@ffi.repr(C)"), "hover missing @ffi.repr(C): {}", hover_md);
         assert!(hover_md.contains("size_of = 8 B"), "hover missing size_of = 8 B: {}", hover_md);
 
         // 4. Hover over `double_port` includes `ensures result >= 2`
@@ -3583,12 +3633,13 @@ pub fn demo(r Range[3, 5], inout b Boxed) Int {
 
     #[test]
     fn lsp_signature_help_workspace_symbol_and_code_lens() {
-        let src = r#"@checkfree
+        let src = r#"@verify.checkfree
 pub pure fn safe_add(a Int where 0 <= self && self <= 100, b Int where 0 <= self && self <= 100) Int {
     a + b
 }
 
-test fn test_safe_add() {
+@test
+fn test_safe_add() {
     let v = safe_add(10, 20)
     assert v == 30
 }
@@ -3602,7 +3653,7 @@ test fn test_safe_add() {
         })));
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 2, "method": "textDocument/signatureHelp",
-            "params": { "textDocument": { "uri": uri }, "position": { "line": 6, "character": 25 } }
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 7, "character": 25 } }
         })));
         input.extend_from_slice(&frame(&json!({
             "jsonrpc": "2.0", "id": 3, "method": "workspace/symbol",
@@ -3640,15 +3691,15 @@ test fn test_safe_add() {
             lenses
         );
         assert!(
-            lenses.iter().any(|l| l["command"]["title"].as_str().unwrap_or("").contains("@checkfree")),
-            "expected @checkfree CodeLens badge, got {:?}",
+            lenses.iter().any(|l| l["command"]["title"].as_str().unwrap_or("").contains("@verify.checkfree")),
+            "expected @verify.checkfree CodeLens badge, got {:?}",
             lenses
         );
     }
 
     #[test]
     fn lsp_h5_gpu_code_lens_and_counterexample_quickfix() {
-        let gpu_src = r#"@kernel("elementwise")
+        let gpu_src = r#"@gpu.kernel("elementwise")
 pub pure fn add_bias(x List[Float32], b List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x() as Int
     if i < (n as Int) {
@@ -3656,7 +3707,7 @@ pub pure fn add_bias(x List[Float32], b List[Float32], inout out List[Float32], 
     }
 }
 
-@kernel("elementwise")
+@gpu.kernel("elementwise")
 pub pure fn relu_act(x List[Float32], inout out List[Float32], n UInt32) {
     let i = gpu_global_id_x() as Int
     if i < (n as Int) {
@@ -3665,7 +3716,7 @@ pub pure fn relu_act(x List[Float32], inout out List[Float32], n UInt32) {
     }
 }
 
-@gpu_graph
+@gpu.graph
 pub pure fn mlp_graph(x List[Float32], b List[Float32], n UInt32) List[Float32] {
     var biased List[Float32] = list_filled(16, 0.0 as Float32)
     var out List[Float32] = list_filled(16, 0.0 as Float32)
@@ -3716,20 +3767,20 @@ pub pure fn bad_pos(x Int where self >= 0) Pos {
         assert!(
             lenses.iter().any(|l| {
                 let t = l["command"]["title"].as_str().unwrap_or("");
-                t.contains("@kernel")
+                t.contains("@gpu.kernel")
                     && t.contains("E0842 barrier-uniform")
                     && t.contains("E0843 write-disjoint unproved")
                     && !t.contains("race-free")
             }),
-            "expected honest @kernel CodeLens without false race-free claim, got {:?}",
+            "expected honest @gpu.kernel CodeLens without false race-free claim, got {:?}",
             lenses
         );
         assert!(
             lenses.iter().any(|l| {
                 let t = l["command"]["title"].as_str().unwrap_or("");
-                t.contains("@gpu_graph") && t.contains("add_bias__fused__relu_act")
+                t.contains("@gpu.graph") && t.contains("add_bias__fused__relu_act")
             }),
-            "expected @gpu_graph fusion CodeLens, got {:?}",
+            "expected @gpu.graph fusion CodeLens, got {:?}",
             lenses
         );
 
@@ -3740,7 +3791,7 @@ pub pure fn bad_pos(x Int where self >= 0) Pos {
                     && a["edit"]["changes"][bad_uri][0]["newText"]
                         .as_str()
                         .unwrap_or("")
-                        .contains("test fn ")
+                        .contains("@test fn ")
             }),
             "expected Z3 counterexample unit test quickfix, got {:?}",
             actions

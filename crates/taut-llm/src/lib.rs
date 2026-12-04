@@ -1632,7 +1632,7 @@ USAGE:
   taut llm <model.gguf> [--prompt <text>] [--max-tokens <N>] [--temp <F>]
   taut llm <model.gguf> --serve <host:port>
 
-Powered 100% by Pure-Taut (`std/ai/llm.taut` + single-source `@kernel` MSL/CUDA/WGSL shaders)
+Powered 100% by Pure-Taut (`std/ai/llm.taut` + single-source `@gpu.kernel` MSL/CUDA/WGSL shaders)
 on top of thin zero-AI hardware HALs (`metal_hal.m` / `cuda_hal.c`)."#
     );
 }

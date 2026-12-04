@@ -5,7 +5,7 @@
 //
 // Four Taut superpowers unified in ONE 140 KB native binary:
 //   1. Verified Quant Math: zero NaN, zero division-by-zero, zero bounds faults proved at compile time
-//   2. Real Apple Silicon Metal GPU Compute (`@kernel` + `gpu_embedded_msl()`): sweeps a 10x10 = 100-combination
+//   2. Real Apple Silicon Metal GPU Compute (`@gpu.kernel` + `gpu_embedded_msl()`): sweeps a 10x10 = 100-combination
 //      Dual-MA `(fast=2..11, slow=10..28)` parameter grid in parallel directly on Metal GPU in sub-millisecond time!
 //   3. Interactive Clickable Alpha Heatmap: click ANY cell in the 10x10 GPU heatmap (or the "Apply Optimal" card)
 //      to instantly load those MA parameters onto the candlestick chart + Buy/Sell signals + Equity Curve!
@@ -40,7 +40,7 @@ pub record BacktestResult {
     wins      Int
 }
 
-@gpu_struct("std430")
+@gpu.struct("std430")
 pub record SweepParams {
     num_bars  UInt32
     fast_min  UInt32
@@ -48,9 +48,9 @@ pub record SweepParams {
     slow_step UInt32
 }
 
-/// Real Apple Silicon Metal `@kernel` — 100 GPU threads simultaneously backtest 100 `(fast, slow)` Dual-MA
+/// Real Apple Silicon Metal `@gpu.kernel` — 100 GPU threads simultaneously backtest 100 `(fast, slow)` Dual-MA
 /// parameter pairs across the entire OHLCV close series (with 5bps trading fee) and write net return % to `out_ret[gid]`!
-@kernel
+@gpu.kernel
 pub fn sweep_dual_ma_grid(
     closes List[Float32],
     scratch List[Float32],

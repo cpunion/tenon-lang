@@ -4,8 +4,8 @@
 import std.core.types
 import std.math
 
-/// `@no_heap_alloc` GGX Trowbridge-Reitz Normal Distribution Function (NDF).
-@no_heap_alloc
+/// `@mem.no_heap` GGX Trowbridge-Reitz Normal Distribution Function (NDF).
+@mem.no_heap
 pub pure fn pbr_ggx_ndf(ndoth Float, roughness Float) Float {
     let r = if roughness < 0.05 { 0.05 } else if roughness > 1.0 { 1.0 } else { roughness }
     let a = r * r
@@ -15,8 +15,8 @@ pub pure fn pbr_ggx_ndf(ndoth Float, roughness Float) Float {
     a2 / (3.14159265 * denom * denom + 0.000001)
 }
 
-/// `@no_heap_alloc` Schlick Fresnel approximation `F0 + (1 - F0) * (1 - cos_theta)^5`.
-@no_heap_alloc
+/// `@mem.no_heap` Schlick Fresnel approximation `F0 + (1 - F0) * (1 - cos_theta)^5`.
+@mem.no_heap
 pub pure fn pbr_schlick_fresnel(cos_theta Float, f0 Float) Float {
     let ct = if cos_theta < 0.0 { 0.0 } else if cos_theta > 1.0 { 1.0 } else { cos_theta }
     let m = 1.0 - ct
@@ -25,8 +25,8 @@ pub pure fn pbr_schlick_fresnel(cos_theta Float, f0 Float) Float {
     f0 + (1.0 - f0) * m5
 }
 
-/// `@no_heap_alloc` ACES Filmic Tonemapping curve (maps HDR linear radiance -> `[0.0, 1.0]`).
-@no_heap_alloc
+/// `@mem.no_heap` ACES Filmic Tonemapping curve (maps HDR linear radiance -> `[0.0, 1.0]`).
+@mem.no_heap
 pub pure fn aces_tonemap_channel(x Float) Float {
     let v = if x < 0.0 { 0.0 } else { x }
     let num = v * (2.51 * v + 0.03)
@@ -35,8 +35,8 @@ pub pure fn aces_tonemap_channel(x Float) Float {
     if out < 0.0 { 0.0 } else if out > 1.0 { 1.0 } else { out }
 }
 
-/// Verified single-source `@kernel` GPU post-process ACES tonemap pass (MSL/WGSL/CUDA/SPIR-V ready).
-@kernel("elementwise")
+/// Verified single-source `@gpu.kernel` GPU post-process ACES tonemap pass (MSL/WGSL/CUDA/SPIR-V ready).
+@gpu.kernel("elementwise")
 pub fn pbr_tonemap_kernel(hdr List[Float32], inout ldr List[Float32], n UInt32) {
     let i = gpu_global_id_x()
     if i < (n as Int) {

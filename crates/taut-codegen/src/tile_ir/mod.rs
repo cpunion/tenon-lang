@@ -1,7 +1,7 @@
 //! Taut Universal Tile-IR & Multi-Stage Hardware-Ceiling Compiler (`tile_ir`).
 //!
 //! Architecture-agnostic, operator-agnostic declarative compiler pipeline that lowers ANY
-//! `@gpu_graph` dependent-typed tensor dataflow into near-silicon-ceiling code across:
+//! `@gpu.graph` dependent-typed tensor dataflow into near-silicon-ceiling code across:
 //!   - Apple Silicon Metal (`simdgroup_half8x8` AMX, 128-bit coalesced SIMD, XOR swizzle, Single-CB)
 //!   - NVIDIA CUDA / PTX (`sm_89` FP8/FP16 MMA + `cp.async`, `sm_90` TMA/WGMMA Warp-Specialization)
 //!   - Google Cloud TPU (StableHLO MLIR, Algebraic Fused RMSNorm+INT8, Online FlashAttn, Buffer Donation, SPMD)
@@ -975,7 +975,7 @@ pub struct IrNode {
     pub is_backward: bool,
 }
 
-/// Full Universal Tensor IR Graph extracted from `@gpu_graph`.
+/// Full Universal Tensor IR Graph extracted from `@gpu.graph`.
 #[derive(Debug, Clone)]
 pub struct TensorIrGraph {
     pub fn_name: String,
@@ -1179,13 +1179,13 @@ fn float_literal(expr: &Expr) -> Option<f32> {
     }
 }
 
-/// Extracts all `@gpu_graph` declarative functions into Universal `TensorIrGraph`s and compiles
+/// Extracts all `@gpu.graph` declarative functions into Universal `TensorIrGraph`s and compiles
 /// them through the full toggleable Stage 1 -> Stage 2 -> Stage 3 optimization pipeline!
 pub fn compile_universal_graphs(program: &Program, config: GpuOptConfig) -> Vec<CompiledUniversalGraph> {
     let mut out = Vec::new();
     for item in &program.items {
         let Item::Fn(f) = item else { continue };
-        let Some(attr) = f.attrs.iter().find(|a| a.name == "gpu_graph") else { continue };
+        let Some(attr) = f.attrs.iter().find(|a| a.name == "gpu.graph") else { continue };
         let attr_mode = attr
             .args
             .first()
@@ -1455,7 +1455,7 @@ pub fn run_optimization_pipeline(mut g: TensorIrGraph, mut cfg: GpuOptConfig) ->
     let raw_flops = estimate_graph_flops(&g);
     let naive_bytes = estimate_naive_bytes(&g);
 
-    // Honor graph-level attribute hints (`@gpu_graph("autograd")`, `@gpu_graph("spmd:4")`)
+    // Honor graph-level attribute hints (`@gpu.graph("autograd")`, `@gpu.graph("spmd:4")`)
     let wants_autograd = g.attr_mode.contains("autograd") || g.attr_mode.contains("train");
     if let Some(rest) = g.attr_mode.strip_prefix("spmd:") {
         if let Ok(n) = rest.parse::<usize>() {

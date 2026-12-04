@@ -22,7 +22,8 @@ pure fn t_push_raw(inout b Bytes, s Text) {
     }
 }
 
-test fn test_gpu_tensor_views_and_zero_copy_slicing() {
+@test
+fn test_gpu_tensor_views_and_zero_copy_slicing() {
     let x = tensor_nn.GpuTensor.view_2d(7, 512, tensor_nn.DTYPE_F32, 4, 2048)
     assert(x.is_valid())
     assert(x.numel() == 8192)
@@ -37,7 +38,8 @@ test fn test_gpu_tensor_views_and_zero_copy_slicing() {
     assert(wq.nbytes() == (2048 * 2048 / 32) * 34)
 }
 
-test fn test_arena_bump_align_mark_rewind() {
+@test
+fn test_arena_bump_align_mark_rewind() {
     var a = tensor_nn.ArenaAlloc.new(42, 65536)
     let m0 = a.mark()
     assert(a.total_used() == 0)
@@ -70,7 +72,8 @@ test fn test_arena_bump_align_mark_rewind() {
     assert(q.off == 0 && k.off == 0 && v.off == 0)
 }
 
-test fn test_varbuilder_hierarchical_pp_over_safetensors() {
+@test
+fn test_varbuilder_hierarchical_pp_over_safetensors() {
     let hdr_json = "{\"blocks.0.attn.q_proj.weight\":{\"dtype\":\"F16\",\"shape\":[512,512],\"data_offsets\":[0,524288]},\"blocks.0.attn.q_proj.bias\":{\"dtype\":\"F16\",\"shape\":[512],\"data_offsets\":[524288,525312]}}"
     var b = bytes_new(0)
     t_push_u64_le(b, len(hdr_json))

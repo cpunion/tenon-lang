@@ -93,7 +93,7 @@ let output = run.output
 ```
 
 1. **验证请求。** 检查数据类型、shape、索引、量化参数、输入长度和算子定义域。可静态证明的关系保留至 MIR/图 IR；动态条件变成可定位的入口检查。错误输入即返回错误。
-2. **筛选实现。** 每个候选声明能处理的算子或子图、数值契约、前向/反向、布局、对齐、尺寸范围、内存、原子操作和同步要求。与实际设备、驱动及后端能力求交。原始 `@kernel` 还需满足调度网格、索引及屏障的既有检查。对无法表达 Float64 的便携着色器，保留当前导出诊断；具备 CPU 语义的高层纯图可另选 CPU。[有界内核契约](gpu-bounded-execution.md) · [Vulkan 浮点能力](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html) · [WGSL 浮点规则](https://www.w3.org/TR/WGSL/#floating-point-evaluation)
+2. **筛选实现。** 每个候选声明能处理的算子或子图、数值契约、前向/反向、布局、对齐、尺寸范围、内存、原子操作和同步要求。与实际设备、驱动及后端能力求交。原始 `@gpu.kernel` 还需满足调度网格、索引及屏障的既有检查。对无法表达 Float64 的便携着色器，保留当前导出诊断；具备 CPU 语义的高层纯图可另选 CPU。[有界内核契约](gpu-bounded-execution.md) · [Vulkan 浮点能力](https://docs.vulkan.org/refpages/latest/refpages/source/VkPhysicalDeviceFloatControlsProperties.html) · [WGSL 浮点规则](https://www.w3.org/TR/WGSL/#floating-point-evaluation)
 3. **规划整图。** 可使用厂商融合、Tile-IR、多个设备阶段或 CPU 实现。候选必须保留每个可观察的中间舍入、异常、随机数和别名语义。估价包括编译、上传、重排、临时空间、同步和回读；跨后端切分先计价再选。可比较预热后的延迟、吞吐或峰值内存。硬性内存预算参与筛选，目标延迟只用于排序，除非部署环境另有可兑现的时限保证。[ONNX Runtime 图分区](https://onnxruntime.ai/docs/reference/high-level-design.html)
 4. **运行和回执。** 记录每一阶段的实际后端、设备、有效计算及累加类型、命中或拒绝原因、拷贝方向和字节数、工作区、融合及编译缓存情况。异步执行区分提交成功、设备完成和结果可读，错误归到相应算子。缓存键包括算子与数值规则版本、形状约束、布局、设备能力、驱动和编译选项；输入超出已验证范围时重新规划或报告原因。
 5. **失败与恢复。** 能力不足发生在执行前：纯图有等价候选且满足放置约束即可选择，包括 CPU。所有候选失败时说明首个冲突，例如“节点 7 的点积要求 Float64 累加，现有实现仅支持 Float32；输入禁止主机回传”。设备失联、OOM 或部分执行后的错误单独报告。仅当输入仍有效且可确认尚无可见提交，或具有完整回滚点时才能重试。KV 写入、随机状态推进、优化器更新和 collective 都要有可识别的提交边界。

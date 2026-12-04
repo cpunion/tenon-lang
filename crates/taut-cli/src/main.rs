@@ -447,7 +447,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
         );
         for item in &prog.items {
             if let Item::Fn(f) = item {
-                if f.attrs.iter().any(|a| a.name == "kernel") {
+                if f.attrs.iter().any(|a| a.name == "gpu.kernel") {
                     if !report.proofs.iter().any(|p| p.span == f.span && p.obligation.starts_with("E0843 disjoint-write")) {
                         println!("  E0843 write-disjoint unproved for {} (no bounded dispatch proof)", f.name);
                     }
@@ -495,7 +495,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
                 println!("  {:<30} {:>6} {:>6} {:>7} {:>7}  {}", nm, fl0, fl1, fb, fo, inf);
             }
             if !report.mir.gpu_graphs.is_empty() {
-                println!("=== Verified @gpu_graph Plans ===");
+                println!("=== Verified @gpu.graph Plans ===");
                 for g in &report.mir.gpu_graphs {
                     println!(
                         "  {}: {} pass(es), {} fused, {} barrier(s), {} VRAM slot(s)",
@@ -2460,7 +2460,7 @@ fn try_bindgen_via_clang_ast(
                     }
                 }
                 if !fields.is_empty() && seen_structs.insert(sname.to_string()) {
-                    let mut s = format!("@repr(C)\npub record {} {{\n", sname);
+                    let mut s = format!("@ffi.repr(C)\npub record {} {{\n", sname);
                     for (fnm, fty) in fields {
                         s.push_str(&format!("    {} {}\n", fnm, fty));
                     }
@@ -2561,7 +2561,7 @@ fn try_bindgen_via_clang_ast(
     }
     if !extern_fns.is_empty() {
         if let Some(lib) = link_lib {
-            rendered.push_str(&format!("@link(\"{}\")\n", lib));
+            rendered.push_str(&format!("@ffi.link(\"{}\")\n", lib));
         }
         rendered.push_str("extern \"C\" {\n");
         for ef in &extern_fns {
@@ -2574,7 +2574,7 @@ fn try_bindgen_via_clang_ast(
 }
 
 /// Industrial Clang AST JSON C `.h` header importer (`taut bindgen <header.h> [-o <out.taut>] [-I <dir>] [-D <MACRO>] [--lib <name>]`):
-/// translates C structs/enums/constants/prototypes into `@repr(C)` Taut records & `extern "C"` blocks!
+/// translates C structs/enums/constants/prototypes into `@ffi.repr(C)` Taut records & `extern "C"` blocks!
 fn cmd_bindgen(args: &[String]) -> ExitCode {
     if args.is_empty() {
         eprintln!("usage: taut bindgen <header.h> [-o <out.taut>] [-I <dir>] [-D <MACRO>] [--lib <name>] [--sysroot <dir>] [--no-clang]");
@@ -2733,7 +2733,7 @@ fn cmd_bindgen(args: &[String]) -> ExitCode {
                 li += 1;
             }
             if !sname.is_empty() {
-                out.push_str("@repr(C)\npub record ");
+                out.push_str("@ffi.repr(C)\npub record ");
                 out.push_str(&sname);
                 out.push_str(" {\n");
                 for (fnm, fty) in &fields {
@@ -2976,7 +2976,7 @@ fn cmd_pkg(args: &[String]) -> ExitCode {
             }
             let lib = dir.join("lib.taut");
             if !lib.exists() {
-                let _ = fs::write(&lib, "@export\npub fn pkg_version() Int { 1 }\n");
+                let _ = fs::write(&lib, "@ffi.export\npub fn pkg_version() Int { 1 }\n");
             }
             println!("Initialized Taut package `{}` in `{}`", name, dir.display());
             ExitCode::SUCCESS
@@ -3906,16 +3906,16 @@ fn cmd_new(args: &[String]) -> ExitCode {
                 "// {} — Verified Taut Library\n\npub type Positive = Int where self > 0\n\npub pure fn add_pos(a Positive, b Positive) Positive {{\n    a + b\n}}\n",
                 pkg_name
             );
-            let test_src = "test fn test_add_pos() {\n    assert add_pos(2, 3) == 5\n}\n";
+            let test_src = "@test fn test_add_pos() {\n    assert add_pos(2, 3) == 5\n}\n";
             let _ = fs::write(dir.join("lib.taut"), lib_src);
             let _ = fs::write(dir.join("lib_test.taut"), test_src);
         }
         "web" => {
             let web_src = format!(
-                "// {} — Taut Web Service\nimport \"std/web/app.taut\"\n\n@get(\"/health\")\npub pure fn health(ctx Context) HttpResponse {{\n    ctx.ok(\"ok\")\n}}\n\ngen!(mount_annotated_routes())\n\npub fn main() Int {{\n    let app = mount_routes(web_app_new())\n    let h = app.into_handler()\n    let req = HttpRequest {{ method = \"GET\", target = \"/health\", path = \"/health\", query = \"\", headers = [], body = \"\", keep_alive = true }}\n    h(req).status\n}}\n",
+                "// {} — Taut Web Service\nimport \"std/web/app.taut\"\n\n@web.get(\"/health\")\npub pure fn health(ctx Context) HttpResponse {{\n    ctx.ok(\"ok\")\n}}\n\ngen!(mount_annotated_routes())\n\npub fn main() Int {{\n    let app = mount_routes(web_app_new())\n    let h = app.into_handler()\n    let req = HttpRequest {{ method = \"GET\", target = \"/health\", path = \"/health\", query = \"\", headers = [], body = \"\", keep_alive = true }}\n    h(req).status\n}}\n",
                 pkg_name
             );
-            let test_src = "test fn test_health() {\n    assert main() == 200\n}\n";
+            let test_src = "@test fn test_health() {\n    assert main() == 200\n}\n";
             let _ = fs::write(dir.join("main.taut"), web_src);
             let _ = fs::write(dir.join("main_test.taut"), test_src);
         }
@@ -3928,7 +3928,7 @@ fn cmd_new(args: &[String]) -> ExitCode {
         }
         "openui-web" => {
             let wasm_src = format!(
-                "// {} — OpenUI + Wasm32 Surgical VDOM Kernel\n// Build:\n//   taut build --target wasm32 --emit-mjs dist/app.mjs -o dist/app.wasm main.taut\nimport \"std/core/types.taut\"\nimport \"std/ui/vdom.taut\"\nimport \"std/ui/openui.taut\"\n\n@export\npub pure fn render_openui_html(src Text, value Text) Text {{\n    let doc = openui_parse_stream(src, true)\n    let store = ui_store_set(ui_store_new(), \"val\", value)\n    vnode_to_html(openui_to_vdom(doc, store))\n}}\n\n@export\npub pure fn diff_openui_json(src Text, old_val Text, new_val Text) Text {{\n    let doc = openui_parse_stream(src, true)\n    let t1 = openui_to_vdom(doc, ui_store_set(ui_store_new(), \"val\", old_val))\n    let t2 = openui_to_vdom(doc, ui_store_set(ui_store_new(), \"val\", new_val))\n    patches_to_json(diff_vdom(t1, t2))\n}}\n\npub fn main() Int {{ 0 }}\n",
+                "// {} — OpenUI + Wasm32 Surgical VDOM Kernel\n// Build:\n//   taut build --target wasm32 --emit-mjs dist/app.mjs -o dist/app.wasm main.taut\nimport \"std/core/types.taut\"\nimport \"std/ui/vdom.taut\"\nimport \"std/ui/openui.taut\"\n\n@ffi.export\npub pure fn render_openui_html(src Text, value Text) Text {{\n    let doc = openui_parse_stream(src, true)\n    let store = ui_store_set(ui_store_new(), \"val\", value)\n    vnode_to_html(openui_to_vdom(doc, store))\n}}\n\n@ffi.export\npub pure fn diff_openui_json(src Text, old_val Text, new_val Text) Text {{\n    let doc = openui_parse_stream(src, true)\n    let t1 = openui_to_vdom(doc, ui_store_set(ui_store_new(), \"val\", old_val))\n    let t2 = openui_to_vdom(doc, ui_store_set(ui_store_new(), \"val\", new_val))\n    patches_to_json(diff_vdom(t1, t2))\n}}\n\npub fn main() Int {{ 0 }}\n",
                 pkg_name
             );
             let html_src = format!(
@@ -3943,16 +3943,16 @@ fn cmd_new(args: &[String]) -> ExitCode {
                 "// {} — Verified Double-Buffered ANSI TUI App\nimport \"std/core/types.taut\"\nimport \"std/ui/vdom.taut\"\nimport \"std/ui/openui.taut\"\nimport \"std/ui/tui.taut\"\n\npub fn main() Int {{\n    let src = \"root = Card([hdr, row])\\nhdr = Header(\\\"{}\\\", \\\"OpenUI -> VDOM -> Double-Buffered TUI\\\")\\nrow = Row([m1, m2])\\nm1 = Metric(\\\"Status\\\", $status, \\\"OK\\\")\\nm2 = Metric(\\\"Leaks\\\", \\\"0\\\", \\\"Perceus\\\")\\n\"\n    let doc = openui_parse_stream(src, true)\n    let b1 = render_vdom_to_tui(openui_to_vdom(doc, ui_store_set(ui_store_new(), \"status\", \"BOOT\")), 64, 14)\n    let b2 = render_vdom_to_tui(openui_to_vdom(doc, ui_store_set(ui_store_new(), \"status\", \"LIVE\")), 64, 14)\n    let diff = tui_diff_ansi(b1, b2)\n    println(tui_buffer_to_plain_text(b2))\n    println(\"ANSI minimal diff bytes = \" ++ int_to_text(len(diff)))\n    0\n}}\n",
                 pkg_name, pkg_name
             );
-            let test_src = "test fn test_tui_main() {\n    assert main() == 0\n}\n";
+            let test_src = "@test fn test_tui_main() {\n    assert main() == 0\n}\n";
             let _ = fs::write(dir.join("main.taut"), tui_src);
             let _ = fs::write(dir.join("main_test.taut"), test_src);
         }
         "gpu" => {
             let gpu_src = format!(
-                "// {} — Single-Source Declarative GPU Compute App (`@kernel` + `@gpu_graph`)\n// Emit MSL + WGSL + Browser WebGPU ESM:\n//   taut build --emit-msl dist/kernels.metal --emit-wgsl dist/kernels.wgsl --emit-webgpu dist/gpu.mjs -o target/{} main.taut\n\n@gpu_struct\npub record ScaleParams {{\n    n    UInt32\n    gain Float32\n}}\n\n@kernel(\"elementwise\")\npub pure fn scale_bias(x List[Float32], bias List[Float32], inout out List[Float32], total UInt32) {{\n    let i = gpu_global_id_x() as Int\n    if i < (total as Int) {{\n        out[i] = x[i] + bias[i]\n    }}\n}}\n\n@kernel(\"elementwise\")\npub pure fn relu_clamp(x List[Float32], inout out List[Float32], total UInt32) {{\n    let i = gpu_global_id_x() as Int\n    if i < (total as Int) {{\n        let v = x[i]\n        out[i] = if v > (0.0 as Float32) {{ v }} else {{ 0.0 as Float32 }}\n    }}\n}}\n\n@gpu_graph\npub pure fn fused_pipeline(x List[Float32], bias List[Float32], total UInt32) List[Float32] {{\n    var biased List[Float32] = list_filled(16, 0.0 as Float32)\n    var out List[Float32] = list_filled(16, 0.0 as Float32)\n    scale_bias(x, bias, biased, total)\n    relu_clamp(biased, out, total)\n    out\n}}\n\npub fn main() Int {{\n    let _ = sys_write_stdout(\"{}: verified @kernel (E0842/E0843) & fused @gpu_graph ready for MSL/WGSL/WebGPU!\\n\")\n    0\n}}\n",
+                "// {} — Single-Source Declarative GPU Compute App (`@gpu.kernel` + `@gpu.graph`)\n// Emit MSL + WGSL + Browser WebGPU ESM:\n//   taut build --emit-msl dist/kernels.metal --emit-wgsl dist/kernels.wgsl --emit-webgpu dist/gpu.mjs -o target/{} main.taut\n\n@gpu.struct\npub record ScaleParams {{\n    n    UInt32\n    gain Float32\n}}\n\n@gpu.kernel(\"elementwise\")\npub pure fn scale_bias(x List[Float32], bias List[Float32], inout out List[Float32], total UInt32) {{\n    let i = gpu_global_id_x() as Int\n    if i < (total as Int) {{\n        out[i] = x[i] + bias[i]\n    }}\n}}\n\n@gpu.kernel(\"elementwise\")\npub pure fn relu_clamp(x List[Float32], inout out List[Float32], total UInt32) {{\n    let i = gpu_global_id_x() as Int\n    if i < (total as Int) {{\n        let v = x[i]\n        out[i] = if v > (0.0 as Float32) {{ v }} else {{ 0.0 as Float32 }}\n    }}\n}}\n\n@gpu.graph\npub pure fn fused_pipeline(x List[Float32], bias List[Float32], total UInt32) List[Float32] {{\n    var biased List[Float32] = list_filled(16, 0.0 as Float32)\n    var out List[Float32] = list_filled(16, 0.0 as Float32)\n    scale_bias(x, bias, biased, total)\n    relu_clamp(biased, out, total)\n    out\n}}\n\npub fn main() Int {{\n    let _ = sys_write_stdout(\"{}: verified @gpu.kernel (E0842/E0843) & fused @gpu.graph ready for MSL/WGSL/WebGPU!\\n\")\n    0\n}}\n",
                 pkg_name, pkg_name, pkg_name
             );
-            let test_src = "test fn test_gpu_main() {\n    assert main() == 0\n}\n";
+            let test_src = "@test fn test_gpu_main() {\n    assert main() == 0\n}\n";
             let _ = fs::write(dir.join("main.taut"), gpu_src);
             let _ = fs::write(dir.join("main_test.taut"), test_src);
         }
@@ -3961,7 +3961,7 @@ fn cmd_new(args: &[String]) -> ExitCode {
                 "// {} — Verified Taut CLI Application\n\npub type Range[LO Int, HI Int] = Int where self >= LO && self <= HI\n\npub pure fn clamp_score(x Range[0, 100]) Range[0, 200] {{\n    x * 2\n}}\n\npub fn main() Int {{\n    clamp_score(21)\n}}\n",
                 pkg_name
             );
-            let test_src = "test fn test_clamp_score() {\n    assert clamp_score(21) == 42\n}\n";
+            let test_src = "@test fn test_clamp_score() {\n    assert clamp_score(21) == 42\n}\n";
             let _ = fs::write(dir.join("main.taut"), cli_src);
             let _ = fs::write(dir.join("main_test.taut"), test_src);
         }

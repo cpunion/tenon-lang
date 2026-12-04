@@ -119,7 +119,7 @@
           </article>
 
           <article class="pillar-card">
-            <span class="language-token">StateMachine · @model_check · ghost</span>
+            <span class="language-token">StateMachine · @verify.model_check · ghost</span>
             <h3>2. Code-as-Verification</h3>
             <p class="pillar-lead">Model-check the exact production MIR — zero TLA+ drift.</p>
             <ul class="pillar-points">
@@ -134,12 +134,12 @@
           </article>
 
           <article class="pillar-card">
-            <span class="language-token">Perceus RC · @fip · @repr(C)</span>
+            <span class="language-token">Perceus RC · @mem.fip · @ffi.repr(C)</span>
             <h3>3. Zero-GC Systems &amp; Self-Hosting</h3>
             <p class="pillar-lead">C-class speed and 33 KB binaries without GC pauses or lifetime syntax.</p>
             <ul class="pillar-points">
-              <li>Deterministic Perceus RC with <code>@fip</code> in-place reuse</li>
-              <li><code>@no_heap_alloc</code>, <code>@arena</code>, C-ABI <code>@repr(C)</code> &amp; SIMD</li>
+              <li>Deterministic Perceus RC with <code>@mem.fip</code> in-place reuse</li>
+              <li><code>@mem.no_heap</code>, <code>@mem.arena</code>, C-ABI <code>@ffi.repr(C)</code> &amp; SIMD</li>
               <li>Cranelift JIT, LLVM AOT, Wasm32 &amp; Stage-3/4 self-hosted (0% Rust)</li>
             </ul>
             <div class="card-foot">
@@ -149,7 +149,7 @@
           </article>
 
           <article class="pillar-card">
-            <span class="language-token">@kernel · @gpu_graph · GpuModule</span>
+            <span class="language-token">@gpu.kernel · @gpu.graph · GpuModule</span>
             <h3>4. Single-Source GPU &amp; Multimodal AI</h3>
             <p class="pillar-lead">Write compute kernels once and target five GPU backends natively.</p>
             <ul class="pillar-points">
@@ -164,17 +164,17 @@
           </article>
 
           <article class="pillar-card">
-            <span class="language-token">evolution · lock_lattice · FFI</span>
+            <span class="language-token">@evolve.* · @lock.* · @ffi.*</span>
             <h3>5. Schema Lenses &amp; Polyglot FFI</h3>
             <p class="pillar-lead">Safe upgrades across services, databases, and host languages.</p>
             <ul class="pillar-points">
-              <li>SMT-proved bidirectional <code>evolution</code> migrations &amp; SQL</li>
-              <li>Static deadlock freedom via <code>lock_lattice</code></li>
+              <li>SMT-proved bidirectional <code>@evolve.migration</code> lenses &amp; SQL</li>
+              <li>Static deadlock freedom via <code>@lock.lattice</code> + <code>@lock.acquires</code></li>
               <li>Zero-copy Python N-D DLPack, C++17, Safe Rust &amp; ABI JSON</li>
             </ul>
             <div class="card-foot">
               <a href="./cookbook/#evolution">Evolution recipe</a>
-              <a href="./playground/#preset=protocol-desugar">Try lock_lattice &rarr;</a>
+              <a href="./playground/#preset=protocol-desugar">Try @lock.lattice &rarr;</a>
             </div>
           </article>
         </div>
@@ -288,7 +288,7 @@ pub fn run_local_llm(gguf_path Text, prompt Text) Result[Int, Text] {
 
               <div class="command-card">
                 <div class="command-header">
-                  <span>LLM Training: <code>@gpu_graph</code> FP16 AdamW &amp; Verified VJP</span>
+                  <span>LLM Training: <code>@gpu.graph</code> FP16 AdamW &amp; Verified VJP</span>
                   <span class="badge badge-ok">std/nn/train.taut</span>
                 </div>
                 <pre><code data-lang="taut" data-taut="no_run">import std.core.types
@@ -296,7 +296,7 @@ import std.gpu.tensor
 import std.nn as nn
 
 // Declarative GPU training graph (Philox SR FP16 AdamW, -50% VRAM)
-@gpu_graph("tensor_dataflow")
+@gpu.graph("tensor_dataflow")
 pub pure fn llm_adamw_fp16(
     p tensor.Matrix[1024, 4096, DType = Float16],
     g tensor.Matrix[1024, 4096, DType = Float16],
@@ -361,12 +361,12 @@ pub fn main() Int {
               <div class="command-card">
                 <div class="command-header">
                   <span>Subclass Python Classes with Native LLVM Taut Methods</span>
-                  <span class="badge badge-info">Native @export</span>
+                  <span class="badge badge-info">Native @ffi.export</span>
                 </div>
                 <pre><code data-lang="taut" data-taut="no_run">import std.interop.python
 
 // Compiled by LLVM to native machine code, attached to a Python class!
-@export
+@ffi.export
 pub fn taut_fast_score(py_self Int, x Int, y Int) Int {
     let self_obj = python.PyObj { handle = py_self }
     let mult_obj = self_obj.attr("multiplier")
@@ -574,7 +574,7 @@ pure fn remaining(used Percent) Percent { 100 - used }</code></pre>
               <h3>Executable Model Checking</h3>
               <p>Exhaustively verify concurrency, crashes, <code>WF</code>/<code>SF</code> liveness, and erased <code>ghost</code> history on production MIR.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="taut" data-taut="no_run">pub record Ledger { balance Int, ghost ever_settled Bool } // 0 B runtime, E0703
+            <pre class="ladder-snippet"><code data-lang="taut" data-taut="no_run">pub record Ledger { balance Int, @ghost ever_settled Bool } // 0 B runtime, E0703
 pub pure fn safe_inv(l Ledger) Bool { l.balance &gt;= 0 }</code></pre>
           </article>
 
@@ -582,9 +582,9 @@ pub pure fn safe_inv(l Ledger) Bool { l.balance &gt;= 0 }</code></pre>
             <div class="ladder-level"><span class="badge badge-warn">Level 3</span><span style="font-size:.82rem;color:var(--muted);">Hardware &amp; Audit</span></div>
             <div>
               <h3>Verified Kernels &amp; Proof Certificates</h3>
-              <p>Prove GPU write-disjointness, constant-space <code>@fip</code> reuse, and independently replay <code>.smt2</code> proofs.</p>
+              <p>Prove GPU write-disjointness, constant-space <code>@mem.fip</code> reuse, and independently replay <code>.smt2</code> proofs.</p>
             </div>
-            <pre class="ladder-snippet"><code data-lang="taut" data-taut="no_run">@kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
+            <pre class="ladder-snippet"><code data-lang="taut" data-taut="no_run">@gpu.kernel(grid_x = 8, grid_y = 1, grid_z = 1, group_x = 4, group_y = 1, group_z = 1)
 pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] = x[gpu_global_id_x()] }</code></pre>
           </article>
         </div>
@@ -615,7 +615,7 @@ pub fn saxpy(x List[Float32], inout out List[Float32]) { out[gpu_global_id_x()] 
             <span class="link-kind">Specification</span>
           </a>
           <a href="./cookbook/">
-            <span><strong>Practical Cookbook</strong><span>11 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @repr(C)/@fip, GPU kernels, PyTorch/std/nn, Llama inference &amp; training, and Python interop.</span></span>
+            <span><strong>Practical Cookbook</strong><span>11 end-to-end recipes covering refinements, EffectBudget + ghost, WF/SF liveness, @ffi.repr(C)/@mem.fip, GPU kernels, PyTorch/std/nn, Llama inference &amp; training, and Python interop.</span></span>
             <span class="link-kind">11 Recipes</span>
           </a>
           <a href="./stdlib/">

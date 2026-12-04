@@ -31,7 +31,8 @@ pure fn vi_push_u32_le(inout b Bytes, v Int) {
     b = bytes_push(b, (v >> 24) & 255)
 }
 
-test fn test_ppm_p6_decode_and_siglip_norm() {
+@test
+fn test_ppm_p6_decode_and_siglip_norm() {
     var raw = bytes_new(0)
     vi_push_str(raw, "P6\n# test comment\n2 2\n255\n")
     // 4 pixels: (0, 128, 255), (255, 0, 128), (64, 64, 64), (192, 32, 16)
@@ -65,7 +66,8 @@ test fn test_ppm_p6_decode_and_siglip_norm() {
     assert(vi_approx_eq(chw[8] as Float, 1.0, 1.0e-5))            // B(0,0) = 255
 }
 
-test fn test_bmp_24bit_bottom_up_decode_and_resize() {
+@test
+fn test_bmp_24bit_bottom_up_decode_and_resize() {
     // 2x2 24-bit bottom-up BMP: row_stride = ((2*3 + 3)/4)*4 = 8 bytes/row (2 bytes pad)
     var bmp = bytes_new(0)
     vi_push_str(bmp, "BM")
@@ -116,7 +118,8 @@ test fn test_bmp_24bit_bottom_up_decode_and_resize() {
     assert((bytes_get(up.rgb, 2) as Int) == 50)
 }
 
-test fn test_vlm_bpe_tokenizer_encode_chat_and_decode() {
+@test
+fn test_vlm_bpe_tokenizer_encode_chat_and_decode() {
     let mini_json = "{" ++
         "\"added_tokens\":[" ++
             "{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true}," ++

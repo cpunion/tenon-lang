@@ -923,7 +923,7 @@ pub fn compile_program_to_wasm32_llvm(
                 let export_name = f
                     .attrs
                     .iter()
-                    .find(|a| a.name == "export")
+                    .find(|a| a.name == "ffi.export")
                     .and_then(|a| a.args.first())
                     .and_then(|a| match &a.value.kind {
                         ExprKind::Str(s) => Some(s.clone()),

@@ -29,7 +29,7 @@ pub record Map[K ops.Hash + ops.Eq, V] {
     seed    Int
 }
 
-@no_heap_alloc
+@mem.no_heap
 pub pure fn map_next_pow2_cap(min_cap types.NonNegative) types.Positive
     ensures result >= 8
 {
@@ -44,7 +44,7 @@ pub pure fn map_next_pow2_cap(min_cap types.NonNegative) types.Positive
 }
 
 @inline
-@no_heap_alloc
+@mem.no_heap
 pure fn u64_rotl(x Int, r Int, mask_hi Int) Int {
     (x << r) | ((x >> (64 - r)) & mask_hi)
 }
@@ -146,7 +146,7 @@ pub pure fn siphash13_text(s Text, k0 Int, k1 Int) types.NonNegative {
 
 /// Keyed avalanche mixer for HashDoS-resistant `Map` / `Set` instances (`seed == 0` -> zero-overhead fast path).
 @inline
-@no_heap_alloc
+@mem.no_heap
 pub pure fn map_mix_hash(raw Int, seed Int) Int {
     if seed == 0 {
         return raw

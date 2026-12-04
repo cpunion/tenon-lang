@@ -6,7 +6,7 @@ import std.os.io
 import std.sync.sched
 import std.text.text
 
-@c_src("../../benchmarks/c/bench_ffi_helper.c")
+@ffi.c_src("../../benchmarks/c/bench_ffi_helper.c")
 extern "C" {
     fn tn_bench_c_hash(x Int) Int
 }

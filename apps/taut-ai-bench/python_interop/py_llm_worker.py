@@ -3,7 +3,7 @@
 apps/taut-ai-bench/python_interop/py_llm_worker.py
 PyTorch MPS (Apple Silicon) Llama-3.2-1B-Instruct Worker loading the EXACT SAME
 `/tmp/models/v14/Llama-3.2-1B-Instruct-Q8_0.gguf` weights for an apples-to-apples
-comparison against the 100% Pure-Taut Metal `@kernel` engine.
+comparison against the 100% Pure-Taut Metal `@gpu.kernel` engine.
 
 Supports:
   --bench                  Run standalone cold + warm benchmark & print JSON_METRIC

@@ -31,7 +31,7 @@
       "patterns": [
         {
           "name": "meta.attribute.taut",
-          "match": "@[a-zA-Z_][a-zA-Z0-9_]*"
+          "match": "@[a-zA-Z_][a-zA-Z0-9_]*(\\.[a-zA-Z_][a-zA-Z0-9_]*)*"
         }
       ]
     },
@@ -89,11 +89,11 @@
         },
         {
           "name": "keyword.declaration.taut",
-          "match": "\\b(fn|pure|comptime|record|enum|interface|impl|type|const|union|bitfield|import|as|extern|test|let|var)\\b"
+          "match": "\\b(fn|pure|comptime|record|enum|interface|impl|type|const|union|import|as|extern|let|var)\\b"
         },
         {
           "name": "keyword.other.contextual.taut",
-          "match": "\\b(macro|attr|evolution|protocol|stream|view|subscriber|lemma|ghost|quote)\\b"
+          "match": "\\b(macro|attr|ghost|quote)\\b"
         },
         {
           "name": "storage.modifier.taut",

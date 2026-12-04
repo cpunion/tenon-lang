@@ -1,7 +1,7 @@
 //! Stage 6 Universal Heterogeneous Out-of-Core Streaming Compiler Pass (`hetero_stream.rs`).
 //!
 //! Unifies Taut's hard-VRAM-capped multi-tier streaming architecture (Metal + CUDA + AVX2/NEON)
-//! directly inside the declarative Tile-IR compiler pipeline (`@gpu_graph("stream:...")`):
+//! directly inside the declarative Tile-IR compiler pipeline (`@gpu.graph("stream:...")`):
 //!   - **Facility #14 (`vram_budget_plan`)**: Hard-VRAM-Cap Budget Solver — partitions Core Attention,
 //!     KV-Cache (`Q8_0` 1.0625 B/elem vs `FP16` 2.0 B/elem), Dense prefix GPU FFNs or Sparse MoE
 //!     Per-Layer LRU slots, `F_NOCACHE`/`POSIX_FADV_DONTNEED` NVMe mode, and Batched Prefill chunk size!
@@ -209,7 +209,7 @@ pub fn plan_hetero_stream(
         return HeteroStreamPlan::default();
     }
 
-    // Parse optional `@gpu_graph("stream:vram=24G,ram=64G,layers=80,experts=0,ctx=16384,kv=auto,ddr=70,pcie=24")`
+    // Parse optional `@gpu.graph("stream:vram=24G,ram=64G,layers=80,experts=0,ctx=16384,kv=auto,ddr=70,pcie=24")`
     let mut vram_cap_bytes: u64 = 24u64 * 1024 * 1024 * 1024;
     let mut ram_cap_bytes: u64 = 64u64 * 1024 * 1024 * 1024;
     let mut n_layers: usize = 1;
@@ -373,7 +373,7 @@ pub fn plan_hetero_stream(
         }
     }
 
-    // Measure single-layer Attn vs FFN weight sizes directly from the declarative `@gpu_graph` params!
+    // Measure single-layer Attn vs FFN weight sizes directly from the declarative `@gpu.graph` params!
     let mut single_layer_attn_bytes: u64 = 0;
     let mut single_layer_ffn_bytes: u64 = 0;
     let mut inferred_kv_dim: usize = 1024;

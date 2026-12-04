@@ -1,6 +1,6 @@
 //! Industrial Polyglot Native Bridge & Extension Generators (Exceeding PyO3 Ergonomics).
 //!
-//! From ONE single zero-boilerplate verified Taut `.taut` file (`@export` functions + `pub record`s + `impl` methods),
+//! From ONE single zero-boilerplate verified Taut `.taut` file (`@ffi.export` functions + `pub record`s + `impl` methods),
 //! Taut automatically emits ready-to-compile native bridges with deterministic Perceus RC (`live_objects == 0`):
 //! - **Python 3 (CPython C-API `.so` + `.pyi`)**: native `PyTypeObject` classes, properties, `impl` methods,
 //!   UTF-8 `str`, `list[int]`/`list[float]`, and automatic GIL release (`Py_BEGIN_ALLOW_THREADS`)!
@@ -31,8 +31,8 @@ fn collect_c_structs(program: &Program) -> Vec<RecordDecl> {
     let mut out = Vec::new();
     for item in &program.items {
         if let Item::Record(r) = item {
-            let exported = r.attrs.iter().any(|a| a.name == "export");
-            let is_c = r.attrs.iter().any(|a| a.name == "repr" || a.name == "packed" || a.name == "align");
+            let exported = r.attrs.iter().any(|a| a.name == "ffi.export");
+            let is_c = r.attrs.iter().any(|a| a.name == "ffi.repr" || a.name == "ffi.packed" || a.name == "ffi.align");
             let rt_fields: Vec<FieldDecl> = r.fields.iter().filter(|f| !f.is_ghost).cloned().collect();
             if is_c
                 && (exported || (r.is_pub && is_user_source_file(program, r.span.file_id)))
@@ -93,8 +93,8 @@ fn collect_export_records(program: &Program) -> Vec<RecordDecl> {
     let mut out = Vec::new();
     for item in &program.items {
         if let Item::Record(r) = item {
-            let exported = r.attrs.iter().any(|a| a.name == "export");
-            let is_c = r.attrs.iter().any(|a| a.name == "repr");
+            let exported = r.attrs.iter().any(|a| a.name == "ffi.export");
+            let is_c = r.attrs.iter().any(|a| a.name == "ffi.repr");
             let rt_fields: Vec<FieldDecl> = r.fields.iter().filter(|f| !f.is_ghost).cloned().collect();
             if (exported || (r.is_pub && is_user_source_file(program, r.span.file_id)))
                 && !is_c
@@ -136,14 +136,14 @@ fn collect_export_fns(program: &Program) -> Vec<(&FnDecl, String)> {
     let mut out = Vec::new();
     for item in &program.items {
         if let Item::Fn(f) = item {
-            if f.attrs.iter().any(|a| a.name == "export")
+            if f.attrs.iter().any(|a| a.name == "ffi.export")
                 && !f.is_ghost
                 && !f.is_test
                 && f.type_params.is_empty()
             {
                 let mut csym = f.name.clone();
                 for a in &f.attrs {
-                    if a.name == "export" {
+                    if a.name == "ffi.export" {
                         if let Some(arg) = a.args.first() {
                             if let ExprKind::Str(s) = &arg.value.kind {
                                 csym = s.clone();
@@ -238,7 +238,7 @@ fn sanitize_ident(s: &str) -> String {
 // ============================================================================
 
 /// Generates a complete, self-contained CPython 3 C-API native extension source (`.c`)
-/// exposing ALL `@export` functions, `pub record` classes (with `__init__`, properties, `__repr__`,
+/// exposing ALL `@ffi.export` functions, `pub record` classes (with `__init__`, properties, `__repr__`,
 /// `tp_dealloc`, and `impl` methods!), UTF-8 strings, `list[int]`/`list[float]`, and automatic GIL release!
 pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
     let aliases = collect_aliases(program);
@@ -654,7 +654,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         mident
     ));
 
-    // Emit `@repr(C)` / `@packed` / `@align` C struct typedefs & Python value-type wrappers!
+    // Emit `@ffi.repr(C)` / `@ffi.packed` / `@ffi.align` C struct typedefs & Python value-type wrappers!
     for cs in &c_structs {
         let cn = sanitize_ident(&cs.name);
         let mut attrs_c = String::new();
@@ -741,7 +741,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         for f in &cs.fields {
             let fnm = sanitize_ident(&f.name);
             out.push_str(&format!(
-                "    {{\"{}\", (getter)PyTautC_{cn}_get_{fnm}, (setter)PyTautC_{cn}_set_{fnm}, \"@repr(C) field `{}`\", NULL}},\n",
+                "    {{\"{}\", (getter)PyTautC_{cn}_get_{fnm}, (setter)PyTautC_{cn}_set_{fnm}, \"@ffi.repr(C) field `{}`\", NULL}},\n",
                 f.name, f.name
             ));
         }
@@ -758,7 +758,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                  .tp_name = \"{mident}.{}\",\n\
                  .tp_basicsize = sizeof(PyTautC_{cn}),\n\
                  .tp_flags = Py_TPFLAGS_DEFAULT,\n\
-                 .tp_doc = \"Taut @repr(C) value struct `{}`\",\n\
+                 .tp_doc = \"Taut @ffi.repr(C) value struct `{}`\",\n\
                  .tp_methods = PyTautC_{cn}_methods,\n\
                  .tp_getset = PyTautC_{cn}_getset,\n\
                  .tp_init = (initproc)PyTautC_{cn}_init,\n\
@@ -1122,7 +1122,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
         ));
     }
 
-    // Module-level @export functions — PEP 590 METH_FASTCALL (ZERO PyTuple / PyArg_ParseTuple!)
+    // Module-level @ffi.export functions — PEP 590 METH_FASTCALL (ZERO PyTuple / PyArg_ParseTuple!)
     for (f, csym) in &fns {
         let fn_ident = sanitize_ident(&f.name);
         let rt = f
@@ -1179,7 +1179,7 @@ pub fn emit_python_c_ext(program: &Program, mod_name: &str) -> String {
                 }
                 BridgeTy::CStruct(sub) => {
                     let sc = sanitize_ident(sub);
-                    out.push_str(&format!("    if (!PyObject_TypeCheck(args[{pi}], &PyTautC_{sc}_Type)) {{ PyErr_SetString(PyExc_TypeError, \"expected @repr(C) {sub}\"); return NULL; }}\n"));
+                    out.push_str(&format!("    if (!PyObject_TypeCheck(args[{pi}], &PyTautC_{sc}_Type)) {{ PyErr_SetString(PyExc_TypeError, \"expected @ffi.repr(C) {sub}\"); return NULL; }}\n"));
                     call_args.push(format!("((PyTautC_{sc}*)args[{pi}])->data"));
                 }
                 _ => {
@@ -1741,7 +1741,7 @@ pub fn emit_napi_c_addon(program: &Program, mod_name: &str) -> String {
         out.push('\n');
     }
 
-    // Module-level @export functions
+    // Module-level @ffi.export functions
     for (f, csym) in &fns {
         let fn_ident = sanitize_ident(&f.name);
         let rt = f
@@ -2704,7 +2704,7 @@ pub fn emit_zig_bindings(program: &Program) -> String {
 
 /// Emits a stable, versioned machine-readable JSON ABI manifest (`--emit-abi-json`)
 /// describing exported functions (including `is_async` / `is_pure` / contracts), Perceus RC records,
-/// `@repr(C)` structs with exact `LayoutEngine` byte sizes/aligns/offsets, and enums so external
+/// `@ffi.repr(C)` structs with exact `LayoutEngine` byte sizes/aligns/offsets, and enums so external
 /// polyglot bindgens can operate cleanly outside compiler internals.
 pub fn emit_abi_json(program: &Program, mod_name: &str) -> String {
     let aliases = collect_aliases(program);
@@ -2872,7 +2872,7 @@ mod tests {
     #[test]
     fn emits_all_polyglot_bridges_cleanly() {
         let src = r#"
-@repr(C)
+@ffi.repr(C)
 pub record Vec2C {
     x Float32
     y Float32
@@ -2884,11 +2884,11 @@ pub record Box2D {
 impl Box2D {
     pub fn area(self, height Float) Float { self.width * height }
 }
-@export
+@ffi.export
 pub fn greet(who Text) Text { "hi " ++ who }
-@export
+@ffi.export
 pub fn add_i(a Int, b Int) Int { a + b }
-@export
+@ffi.export
 pub fn scale_vec(v Vec2C, k Float32) Vec2C {
     Vec2C { x = v.x * k, y = v.y * k }
 }

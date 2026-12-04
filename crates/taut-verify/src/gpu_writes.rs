@@ -551,7 +551,7 @@ fn analyze(f: &FnDecl, attr: &Attr) -> Result<WriteCheck> {
 
 pub fn bounded_attribute(f: &FnDecl) -> Option<&Attr> {
     f.attrs.iter().find(|a| {
-        a.name == "kernel"
+        a.name == "gpu.kernel"
             && a.args.iter().any(|v| {
                 v.key
                     .as_deref()
@@ -682,7 +682,7 @@ mod tests {
     use super::*;
     fn check(dims: &str, body: &str) -> std::result::Result<ProofRecord, Diagnostic> {
         let src = format!(
-            "@kernel({dims})\npub fn k(inout out List[Float32]) {{ let i = gpu_global_id_x(); {body} }}"
+            "@gpu.kernel({dims})\npub fn k(inout out List[Float32]) {{ let i = gpu_global_id_x(); {body} }}"
         );
         let p = taut_syntax::parse(&src).unwrap();
         let Item::Fn(f) = &p.items[0] else {

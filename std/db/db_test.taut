@@ -68,7 +68,8 @@ pure fn pg_sasl_continue(sf Text) Bytes {
     b
 }
 
-test fn test_sha256_hmac_and_scram_sha256_vectors() {
+@test
+fn test_sha256_hmac_and_scram_sha256_vectors() {
     // Official NIST FIPS 180-4 SHA-256("abc") test vector
     assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -94,7 +95,8 @@ test fn test_sha256_hmac_and_scram_sha256_vectors() {
     }
 }
 
-test fn test_postgres_wire_v3_and_live_scram_extended_query_server() {
+@test
+fn test_postgres_wire_v3_and_live_scram_extended_query_server() {
     let lfd = net_tcp_listen("127.0.0.1:0")
     assert lfd >= 0
     let port = net_tcp_local_port(lfd)
@@ -167,7 +169,8 @@ test fn test_postgres_wire_v3_and_live_scram_extended_query_server() {
     assert srv_ok == 1
 }
 
-test fn test_conn_pool_and_refinement_sql_ddl() {
+@test
+fn test_conn_pool_and_refinement_sql_ddl() {
     let pool = conn_pool_new([101, 102])
     assert pool.active_count() == 0
     let c1 = match pool.acquire() { Some(v) => v None => 0 }

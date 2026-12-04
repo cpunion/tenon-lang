@@ -1,62 +1,161 @@
-// Taut M2 Generic Protocol Model Checking Demo
-// Both `lock_lattice` and `protocol state_machine` are compiled directly from `.taut` AST
-// into the built-in Rust BFS explorer AND exported to TLA+ (`.tla` + `.cfg`)!
+// Taut Protocol Model Checking Demo
+// Both `@lock.lattice` and executable `impl StateMachine` + `@verify.model_check`
+// are verified directly on Shared-MIR and exportable to TLA+ (`.tla` + `.cfg`)!
 
-pub lock_lattice KernelLocks {
-    SessionLock < StorageTxnLock < ReceiptLock
+@lock.lattice
+pub enum KernelLocks {
+    SessionLock
+    StorageTxnLock
+    ReceiptLock
 }
 
-@acquires("SessionLock", "StorageTxnLock", "ReceiptLock")
+@lock.acquires(KernelLocks.SessionLock, KernelLocks.StorageTxnLock, KernelLocks.ReceiptLock)
 pub fn safe_multi_lock_step(x Int) Int {
     x + 1
 }
 
-pub protocol state_machine CustomFencedLease {
-    state {
-        auth_epoch   Int  = 1
-        w1_epoch     Int  = 1
-        w2_epoch     Int  = 0
-        stale_commit Bool = false
-    }
+// --- 1. Fenced Lease State Machine ---
 
-    action Worker2Takeover when auth_epoch < 3 {
-        auth_epoch = auth_epoch + 1
-        w2_epoch = auth_epoch + 1
-    }
+pub enum LeaseEvent {
+    Worker2Takeover
+    Worker1FencedCommit
+    DropStorageFence
+}
 
-    action Worker1FencedCommit when w1_epoch == auth_epoch {
-        stale_commit = false
-    }
+pub enum LeaseReject {
+    Disabled
+}
 
-    fault DropStorageFence when w1_epoch < auth_epoch {
-        stale_commit = true
-    }
+pub record CustomFencedLease {
+    auth_epoch   Int
+    w1_epoch     Int
+    w2_epoch     Int
+    stale_commit Bool
+}
 
-    laws {
-        invariant NoStaleCommit: !stale_commit
-        invariant EpochPositive: auth_epoch >= 1
+pub pure fn init_lease() CustomFencedLease {
+    CustomFencedLease { auth_epoch = 1, w1_epoch = 1, w2_epoch = 0, stale_commit = false }
+}
+
+pub pure fn lease_safe_events(s CustomFencedLease) List[LeaseEvent] {
+    [Worker2Takeover, Worker1FencedCommit]
+}
+
+pub pure fn lease_fault_events(s CustomFencedLease) List[LeaseEvent] {
+    [Worker2Takeover, Worker1FencedCommit, DropStorageFence]
+}
+
+pub pure fn no_stale_commit(s CustomFencedLease) Bool { !s.stale_commit }
+pub pure fn epoch_positive(s CustomFencedLease) Bool { s.auth_epoch >= 1 }
+
+@verify.model_check(
+    name = "safe_lease",
+    init = init_lease,
+    events = lease_safe_events,
+    invariants = [no_stale_commit, epoch_positive],
+    max_states = 256
+)
+@verify.model_check(
+    name = "fault_drop_storage_fence",
+    baseline = safe_lease,
+    fault_action = DropStorageFence,
+    init = init_lease,
+    events = lease_fault_events,
+    invariants = [no_stale_commit, epoch_positive],
+    expect_violation = "no_stale_commit",
+    max_states = 256
+)
+impl StateMachine for CustomFencedLease {
+    type Event = LeaseEvent
+    type Rejection = LeaseReject
+
+    pub pure fn step(self, ev LeaseEvent) Result[CustomFencedLease, LeaseReject] {
+        match ev {
+            Worker2Takeover => {
+                if self.auth_epoch < 3 {
+                    let ne = self.auth_epoch + 1
+                    Ok(CustomFencedLease { auth_epoch = ne, w1_epoch = self.w1_epoch, w2_epoch = ne + 1, stale_commit = self.stale_commit })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            Worker1FencedCommit => {
+                if self.w1_epoch == self.auth_epoch {
+                    Ok(CustomFencedLease { auth_epoch = self.auth_epoch, w1_epoch = self.w1_epoch, w2_epoch = self.w2_epoch, stale_commit = false })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            DropStorageFence => {
+                if self.w1_epoch < self.auth_epoch {
+                    Ok(CustomFencedLease { auth_epoch = self.auth_epoch, w1_epoch = self.w1_epoch, w2_epoch = self.w2_epoch, stale_commit = true })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
     }
 }
 
-pub protocol state_machine QuotaBudgetProtocol {
-    state {
-        used  Int = 0
-        limit Int = 3
-    }
+// --- 2. Quota Budget State Machine ---
 
-    action Spend when used < limit {
-        used = used + 1
-    }
+pub enum QuotaEvent {
+    Spend
+    Refund
+    UncheckedSpend
+}
 
-    action Refund when used > 0 {
-        used = used - 1
-    }
+pub enum QuotaReject {
+    Blocked
+}
 
-    fault UncheckedSpend when used == limit {
-        used = used + 1
-    }
+pub record QuotaBudgetProtocol {
+    used  Int
+    limit Int
+}
 
-    laws {
-        invariant WithinBudget: used >= 0 && used <= limit
+pub pure fn init_quota() QuotaBudgetProtocol {
+    QuotaBudgetProtocol { used = 0, limit = 3 }
+}
+
+pub pure fn quota_safe_events(s QuotaBudgetProtocol) List[QuotaEvent] {
+    [Spend, Refund]
+}
+
+pub pure fn quota_fault_events(s QuotaBudgetProtocol) List[QuotaEvent] {
+    [Spend, Refund, UncheckedSpend]
+}
+
+pub pure fn within_budget(s QuotaBudgetProtocol) Bool {
+    s.used >= 0 && s.used <= s.limit
+}
+
+@verify.model_check(
+    name = "safe_quota",
+    init = init_quota,
+    events = quota_safe_events,
+    invariants = [within_budget],
+    max_states = 128
+)
+@verify.model_check(
+    name = "fault_unchecked_spend",
+    baseline = safe_quota,
+    fault_action = UncheckedSpend,
+    init = init_quota,
+    events = quota_fault_events,
+    invariants = [within_budget],
+    expect_violation = "within_budget",
+    max_states = 128
+)
+impl StateMachine for QuotaBudgetProtocol {
+    type Event = QuotaEvent
+    type Rejection = QuotaReject
+
+    pub pure fn step(self, ev QuotaEvent) Result[QuotaBudgetProtocol, QuotaReject] {
+        match ev {
+            Spend => if self.used < self.limit { Ok(QuotaBudgetProtocol { used = self.used + 1, limit = self.limit }) } else { Err(Blocked) }
+            Refund => if self.used > 0 { Ok(QuotaBudgetProtocol { used = self.used - 1, limit = self.limit }) } else { Err(Blocked) }
+            UncheckedSpend => if self.used == self.limit { Ok(QuotaBudgetProtocol { used = self.used + 1, limit = self.limit }) } else { Err(Blocked) }
+        }
     }
 }

@@ -1,6 +1,6 @@
 // std/nn/dlpack.taut — Bit-Exact DLPack v1.0 Zero-Copy Tensor ABI (PyTorch / NumPy / MLX / JAX Interop)
 //
-// Exact `@repr(C)` layout matching `dlpack/dlpack.h` so Taut `List[Float16]`, `List[BFloat16]`,
+// Exact `@ffi.repr(C)` layout matching `dlpack/dlpack.h` so Taut `List[Float16]`, `List[BFloat16]`,
 // `List[Float32]`, and Metal `MTLBuffer` pointers can be exchanged with PyTorch, NumPy, and Apple MLX
 // with ZERO memory copies!
 
@@ -17,20 +17,20 @@ pub const kDLUInt UInt8 = 1 as UInt8
 pub const kDLFloat UInt8 = 2 as UInt8
 pub const kDLBfloat UInt8 = 4 as UInt8
 
-@repr(C)
+@ffi.repr(C)
 pub record DLDevice {
     device_type Int32
     device_id   Int32
 }
 
-@repr(C)
+@ffi.repr(C)
 pub record DLDataType {
     code  UInt8
     bits  UInt8
     lanes UInt16
 }
 
-@repr(C)
+@ffi.repr(C)
 pub record DLTensor {
     data        Ptr[UInt8]
     device      DLDevice

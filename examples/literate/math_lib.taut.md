@@ -10,7 +10,8 @@ pub pure fn clamp_percent(x Int) Int
     if x < 0 { 0 } else if x > 100 { 100 } else { x }
 }
 
-test fn clamp_percent_bounds() {
+@test
+fn clamp_percent_bounds() {
     assert clamp_percent(-5) == 0
     assert clamp_percent(42) == 42
     assert clamp_percent(150) == 100

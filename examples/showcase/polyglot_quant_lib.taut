@@ -30,7 +30,7 @@ impl Portfolio {
     }
 }
 
-@export
+@ffi.export
 pub fn fib_fast(n Int) Int {
     if n <= 1 {
         return n
@@ -47,17 +47,17 @@ pub fn fib_fast(n Int) Int {
     b
 }
 
-@export
+@ffi.export
 pub fn vwap_delta(spot Float, avg_price Float, shares Int) Float {
     (spot - avg_price) * int_to_float(shares)
 }
 
-@export
+@ffi.export
 pub fn format_order(symbol Text, qty Int) Text {
     "ORDER[" ++ symbol ++ "]x" ++ text.int_to_text(qty)
 }
 
-@export
+@ffi.export
 pub fn sum_int_list(xs List[Int]) Int {
     var acc = 0
     var i = 0
@@ -68,7 +68,7 @@ pub fn sum_int_list(xs List[Int]) Int {
     acc
 }
 
-@export
+@ffi.export
 pub fn scale_float_list(xs List[Float], factor Float) List[Float] {
     var out List[Float] = list_filled(len(xs), 0.0)
     var i = 0
@@ -79,7 +79,7 @@ pub fn scale_float_list(xs List[Float], factor Float) List[Float] {
     out
 }
 
-@export
+@ffi.export
 pub fn make_portfolio(ticker Text, shares Int, avg_price Float) Portfolio {
     Portfolio { ticker = ticker, shares = shares, avg_price = avg_price }
 }

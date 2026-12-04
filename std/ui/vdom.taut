@@ -4,7 +4,7 @@
 // A single `VNode` tree renders cleanly to:
 //   1. Web DOM via minimal keyed `VDomPatch` JSON stream (`diff_vdom` -> `patches_to_json`) or SSR HTML (`vnode_to_html`)
 //   2. Terminal TUI via double-buffered 2D cell grid (`std/ui/tui.taut`)
-//   3. Native GPU (`taut-gpui`) via `@arena` Flexbox layout + batched `QuadInstance` scene graph (`std/ui/layout.taut`, `std/ui/scene.taut`)
+//   3. Native GPU (`taut-gpui`) via `@mem.arena` Flexbox layout + batched `QuadInstance` scene graph (`std/ui/layout.taut`, `std/ui/scene.taut`)
 
 import std.core.types
 import std.text.text
