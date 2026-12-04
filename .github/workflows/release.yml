@@ -245,26 +245,25 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: Generate SHA256SUMS.txt and package-manager manifests
+      - name: Generate SHA256SUMS.txt and package-manager manifests (kept outside dist/)
         shell: bash
         run: |
           set -euo pipefail
           (cd dist && shopt -s nullglob && sha256sum taut-*.tar.gz taut-*.zip taut_*.deb taut-*.rpm > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-          chmod +x packaging/scripts/update-homebrew.sh packaging/scripts/generate-winget.sh
+          chmod +x packaging/scripts/update-homebrew.sh packaging/scripts/generate-winget.sh packaging/scripts/submit-winget-pr.sh
           packaging/scripts/update-homebrew.sh \
             "${{ steps.meta.outputs.tag }}" \
             "dist/SHA256SUMS.txt" \
             "${{ github.repository }}" \
-            "dist/taut.rb"
+            "$RUNNER_TEMP/taut.rb"
 
           packaging/scripts/generate-winget.sh \
             "${{ steps.meta.outputs.tag }}" \
             "dist/SHA256SUMS.txt" \
             "${{ github.repository }}" \
-            "dist/winget"
-          (cd dist && tar -czf "taut-${{ steps.meta.outputs.tag }}-winget-manifests.tar.gz" winget && rm -rf winget)
+            "$RUNNER_TEMP/winget"
 
       - name: Publish GitHub Release
         env:
@@ -285,6 +284,12 @@ jobs:
           Multi-platform release of the **Taut** compiler toolchain (\`taut\`, \`taut-llm\`, \`taut-dist\`, and full 21-namespace \`std/\` library).
 
           ### Quick Install
+          **Homebrew (macOS & Linux):**
+          \`\`\`bash
+          brew tap taut-lang/tap
+          brew install taut
+          \`\`\`
+
           **macOS & Linux (SHA-256 verified):**
           \`\`\`bash
           TAUT_VERSION=${TAG} TAUT_REPO=${REPO} curl -fsSL https://raw.githubusercontent.com/${REPO}/main/packaging/install.sh | sh
@@ -304,11 +309,11 @@ jobs:
           \`\`\`
 
           ### Included Platforms & Packages (9 Targets)
-          - **macOS (64-bit)**: Apple Silicon (\`aarch64-apple-darwin\`) & Intel (\`x86_64-apple-darwin\`) — \`.tar.gz\`, Homebrew
+          - **macOS (64-bit)**: Apple Silicon (\`aarch64-apple-darwin\`) & Intel (\`x86_64-apple-darwin\`) — \`.tar.gz\`, Homebrew (\`taut-lang/homebrew-tap\`)
           - **Linux (64-bit)**: AMD64 (\`x86_64-unknown-linux-gnu\`) & ARM64 (\`aarch64-unknown-linux-gnu\`) — \`.tar.gz\`, \`.deb\`, \`.rpm\`
           - **Linux (32-bit)**: x86 (\`i686-unknown-linux-gnu\`) & ARMv7 (\`armv7-unknown-linux-gnueabihf\`) — \`.tar.gz\`, \`.deb\`, \`.rpm\`
-          - **Windows (64-bit & 32-bit)**: AMD64 (\`x86_64-pc-windows-msvc\`), ARM64 (\`aarch64-pc-windows-msvc\`) & x86 (\`i686-pc-windows-msvc\`) — \`.zip\`, multi-arch WinGet
-          - Generated Homebrew formula (\`taut.rb\`), WinGet manifests bundle (\`x64\` / \`arm64\` / \`x86\`), and \`SHA256SUMS.txt\`
+          - **Windows (64-bit & 32-bit)**: AMD64 (\`x86_64-pc-windows-msvc\`), ARM64 (\`aarch64-pc-windows-msvc\`) & x86 (\`i686-pc-windows-msvc\`) — \`.zip\`, WinGet (\`microsoft/winget-pkgs\`)
+          - \`SHA256SUMS.txt\` (SHA-256 checksums for every archive & package)
 
           Try Taut instantly in the **[Taut Playground](https://taut-lang.github.io/playground/)**.
           EOF
@@ -322,6 +327,52 @@ jobs:
               --notes-file release_notes.md \
               ${PRE_FLAG}
           fi
+
+      - name: Update Homebrew tap (taut-lang/homebrew-tap) on stable releases
+        if: steps.meta.outputs.prerelease == 'false'
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'taut-lang/homebrew-tap' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured; skipping automated Homebrew tap update."
+            exit 0
+          fi
+          TAG="${{ steps.meta.outputs.tag }}"
+          TAP_DIR="$RUNNER_TEMP/homebrew-tap"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" "${TAP_DIR}"
+          mkdir -p "${TAP_DIR}/Formula"
+          cp "$RUNNER_TEMP/taut.rb" "${TAP_DIR}/Formula/taut.rb"
+          cd "${TAP_DIR}"
+          git config user.name "taut-release-bot"
+          git config user.email "release-bot@taut-lang.org"
+          if git diff --quiet Formula/taut.rb; then
+            echo "Formula/taut.rb is already up to date for ${TAG}."
+            exit 0
+          fi
+          git add Formula/taut.rb
+          git commit -m "feat(taut): bump Taut formula to ${TAG} (macOS & Linux)"
+          git push origin main
+
+      - name: Submit WinGet PR to microsoft/winget-pkgs on stable releases
+        if: steps.meta.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.WINGET_PR_TOKEN }}
+          WINGET_FORK: ${{ vars.WINGET_FORK || 'cpunion/winget-pkgs' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "WINGET_PR_TOKEN not configured; skipping automated microsoft/winget-pkgs PR."
+            exit 0
+          fi
+          packaging/scripts/submit-winget-pr.sh \
+            "${{ steps.meta.outputs.tag }}" \
+            "$RUNNER_TEMP/winget" \
+            "${WINGET_FORK}" \
+            "${{ github.repository }}"
 
       - name: Push Linux packages to Gemfury (fury.io) on stable releases
         if: steps.meta.outputs.prerelease == 'false'
